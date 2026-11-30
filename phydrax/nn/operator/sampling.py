@@ -21,9 +21,11 @@ from ...graph._operator_topology import take_operator_topology
 from ...typing import parse
 from .data import (
     FunctionSamples,
+    NURBSPatchSamples,
     OperatorBatch,
     OperatorCaseProvenance,
     OperatorFieldBatch,
+    OperatorInputSamples,
     OperatorTargetBatch,
     slice_operator_batch,
 )
@@ -71,7 +73,7 @@ class SampleSelection:
 class OperatorCaseMetadata:
     """Geometry-only metadata that a lazy source can read cheaply."""
 
-    inputs: Mapping[str, FunctionSamples]
+    inputs: Mapping[str, OperatorInputSamples]
     queries: Mapping[str, FunctionSamples]
     provenance: OperatorCaseProvenance | None = None
 
@@ -168,6 +170,29 @@ def _geometry_only(samples: FunctionSamples, /) -> FunctionSamples:
         topology=samples.topology,
         dtype=samples.geometry_dtype,
     )
+
+
+def _input_geometry_only(samples: OperatorInputSamples, /) -> OperatorInputSamples:
+    if isinstance(samples, NURBSPatchSamples):
+        if samples.patch_features is None:
+            return samples
+        return NURBSPatchSamples(
+            control_points=samples.control_points,
+            control_weights=samples.control_weights,
+            control_param_coords=samples.control_param_coords,
+            control_mask=samples.control_mask,
+            knot_vectors=samples.knot_vectors,
+            knot_masks=samples.knot_masks,
+            degrees=samples.degrees,
+            patch_mask=samples.patch_mask,
+            patch_measure=samples.patch_measure,
+            patch_centroids=samples.patch_centroids,
+            patch_features=None,
+            support_id=samples.support_id,
+            measure_id=samples.measure_id,
+            dtype=samples.geometry_dtype,
+        )
+    return _geometry_only(samples)
 
 
 def _selection_arrays(
@@ -394,8 +419,14 @@ class AnchorQuerySamplingPolicy:
         for name, count in self.anchor_counts:
             if name not in metadata.inputs:
                 raise KeyError(f"Sampling policy requests unknown input branch {name!r}.")
+            input_meta = metadata.inputs[name]
+            if not isinstance(input_meta, FunctionSamples):
+                raise TypeError(
+                    f"Anchor sampling input {name!r} requires FunctionSamples; "
+                    f"got {type(input_meta).__name__}."
+                )
             selections[name] = select_function_samples(
-                metadata.inputs[name],
+                input_meta,
                 count,
                 strategy=self.strategy,
                 seed=self._seed(
@@ -461,7 +492,8 @@ class InMemoryOperatorCaseSource(OperatorCaseSource):
         assert self.dataset.provenance is not None
         return OperatorCaseMetadata(
             inputs={
-                name: _geometry_only(samples) for name, samples in batch.inputs.items()
+                name: _input_geometry_only(samples)
+                for name, samples in batch.inputs.items()
             },
             queries={
                 name: _geometry_only(samples) for name, samples in batch.queries.items()
@@ -491,14 +523,19 @@ class InMemoryOperatorCaseSource(OperatorCaseSource):
                 case_log_weight=case_log_weight,
                 case_active=case_active,
             )
-        inputs = {
-            name: (
-                take_function_samples(samples, request.input_selections[name])
-                if name in request.input_selections
-                else samples
-            )
-            for name, samples in batch.inputs.items()
-        }
+        inputs: dict[str, OperatorInputSamples] = {}
+        for name, samples in batch.inputs.items():
+            if name in request.input_selections:
+                if not isinstance(samples, FunctionSamples):
+                    raise TypeError(
+                        f"Anchor selection for input {name!r} requires FunctionSamples; "
+                        f"got {type(samples).__name__}."
+                    )
+                inputs[name] = take_function_samples(
+                    samples, request.input_selections[name]
+                )
+            else:
+                inputs[name] = samples
         selected_fields = dict(targets.fields)
         queries = dict(batch.queries)
         for query_name, selection in request.query_selections.items():

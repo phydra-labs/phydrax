@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from enum import IntEnum
+from typing import assert_never, final, Literal
 
 import equinox as eqx
 import jax
@@ -20,7 +21,7 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._tree_math import tree_allfinite
-from ...typing import checked
+from ...typing import checked, parse
 from ._rigid_body import (
     _principal_angle,
     _quaternion_conjugate,
@@ -354,12 +355,285 @@ class DistanceJointSetPlan(StrictModule, NonTrainableState):
         return self.joint_ids.shape[0]
 
 
+type D6RotationMode = Literal["none", "axial-1", "euler-2", "spherical"]
+
+
+def _d6_rotation_widths(mode: D6RotationMode, /) -> tuple[int, int]:
+    match mode:
+        case "none":
+            return 0, 0
+        case "axial-1":
+            return 1, 1
+        case "euler-2":
+            return 2, 2
+        case "spherical":
+            return 4, 3
+        case unknown:
+            assert_never(unknown)
+
+
+def _validate_d6_translation_mask(
+    mask: tuple[bool, bool, bool], /
+) -> tuple[bool, bool, bool]:
+    if not isinstance(mask, tuple) or not all(
+        isinstance(flag, bool | np.bool_) for flag in mask
+    ):
+        raise TypeError("D6 translation_mask must be a tuple of booleans.")
+    if len(mask) != 3:
+        raise ValueError("D6 translation_mask must have length three.")
+    return (bool(mask[0]), bool(mask[1]), bool(mask[2]))
+
+
+def _validate_d6_frames(
+    reference_frames: ArrayLike | None,
+    count: int,
+    default_dtype: np.dtype,
+    /,
+) -> np.ndarray:
+    if reference_frames is None:
+        return np.broadcast_to(np.eye(3, dtype=default_dtype), (count, 3, 3)).copy()
+    frames = np.asarray(reference_frames)
+    if np.issubdtype(frames.dtype, np.bool_):
+        raise TypeError("D6 reference_frames must contain numeric rotation matrices.")
+    if not np.issubdtype(frames.dtype, np.floating):
+        frames = frames.astype(np.float64)
+    if frames.shape != (count, 3, 3):
+        raise ValueError(f"D6 reference_frames must have shape ({count}, 3, 3).")
+    if not np.all(np.isfinite(frames)):
+        raise ValueError("D6 reference_frames must be finite.")
+    if count > 0:
+        tolerance = 1.0e-6 if frames.dtype == np.float64 else 1.0e-5
+        gram = contract("nji,njk->nik", frames, frames)
+        eye = np.eye(3, dtype=frames.dtype)
+        if not np.allclose(gram, eye, rtol=0.0, atol=tolerance):
+            raise ValueError("D6 reference_frames must be orthogonal.")
+        determinant = np.linalg.det(frames)
+        if not np.allclose(determinant, 1.0, rtol=0.0, atol=tolerance):
+            raise ValueError("D6 reference_frames must be proper SO(3) rotations.")
+    return frames
+
+
+@final
+class D6JointSetPlan(StrictModule, NonTrainableState):
+    """Three-dimensional multi-DOF joint set with selective translation and rotation.
+
+    ``reference_frames`` specifies each joint's proper SO(3) frame in the world
+    reference pose (columns are the local x, y, z joint axes). ``translation_mask``
+    selects free translation along those three axes, and ``rotation_mode`` selects
+    zero, axial-1, euler-2, or spherical (unit quaternion) rotational freedom.
+    """
+
+    joint_ids: Array
+    left_body_ids: Array
+    right_body_ids: Array
+    reference_anchors: Array
+    reference_frames: Array
+    translation_mask: tuple[bool, bool, bool] = eqx.field(static=True)
+    rotation_mode: D6RotationMode = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        joint_ids: ArrayLike,
+        left_body_ids: ArrayLike,
+        right_body_ids: ArrayLike,
+        reference_anchors: ArrayLike,
+        *,
+        reference_frames: ArrayLike | None = None,
+        translation_mask: tuple[bool, bool, bool] = (False, False, False),
+        rotation_mode: D6RotationMode = "none",
+        plan_id: str | None = None,
+    ) -> None:
+        identifiers, left, right = _joint_vectors(
+            "D6", joint_ids, left_body_ids, right_body_ids
+        )
+        anchors = _reference_vectors(
+            "D6 reference_anchors", reference_anchors, identifiers.size
+        )
+        if anchors.shape[1] != 3:
+            raise ValueError("D6 reference geometry must be three-dimensional.")
+        if not np.issubdtype(anchors.dtype, np.floating):
+            anchors = anchors.astype(np.float64)
+        mask = _validate_d6_translation_mask(translation_mask)
+        mode = parse(rotation_mode, D6RotationMode, "rotation_mode")
+        frames = _validate_d6_frames(reference_frames, identifiers.size, anchors.dtype)
+        generated = canonical_fingerprint(
+            {
+                "kind": "d6-joint-set-plan",
+                "translation_mask": list(mask),
+                "rotation_mode": mode,
+                "values": array_tree_fingerprint(
+                    {
+                        "joint_ids": identifiers,
+                        "left": left,
+                        "right": right,
+                        "anchors": anchors,
+                        "frames": frames,
+                    }
+                ),
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.joint_ids = jnp.asarray(identifiers)
+        self.left_body_ids = jnp.asarray(left)
+        self.right_body_ids = jnp.asarray(right)
+        self.reference_anchors = jnp.asarray(anchors)
+        self.reference_frames = jnp.asarray(frames)
+        self.translation_mask = mask
+        self.rotation_mode = mode
+        self.plan_id = identifier
+
+    @property
+    def count(self) -> int:
+        return self.joint_ids.shape[0]
+
+    @property
+    def configuration_width(self) -> int:
+        q_rot, _ = _d6_rotation_widths(self.rotation_mode)
+        return sum(self.translation_mask) + q_rot
+
+    @property
+    def velocity_width(self) -> int:
+        _, v_rot = _d6_rotation_widths(self.rotation_mode)
+        return sum(self.translation_mask) + v_rot
+
+
+def _validate_mimic_acyclic(followers: np.ndarray, leaders: np.ndarray, /) -> None:
+    leader_of = {
+        int(follower): int(leader)
+        for follower, leader in zip(followers.tolist(), leaders.tolist())
+    }
+    state: dict[int, int] = {}
+    for start in leader_of:
+        if state.get(start, 0) != 0:
+            continue
+        node = start
+        path: list[int] = []
+        while node in leader_of and state.get(node, 0) == 0:
+            state[node] = 1
+            path.append(node)
+            node = leader_of[node]
+        if state.get(node, 0) == 1:
+            raise ValueError("Mimic joint coupling graph must be acyclic.")
+        for visited in path:
+            state[visited] = 2
+
+
+def _validate_mimic_joint_ids(
+    follower_joint_ids: ArrayLike,
+    leader_joint_ids: ArrayLike,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    followers = np.asarray(follower_joint_ids)
+    leaders = np.asarray(leader_joint_ids)
+    if not np.issubdtype(followers.dtype, np.integer) or not np.issubdtype(
+        leaders.dtype, np.integer
+    ):
+        raise TypeError(
+            "Mimic follower_joint_ids and leader_joint_ids must contain integers."
+        )
+    if followers.ndim != 1 or leaders.shape != followers.shape:
+        raise ValueError(
+            "Mimic follower_joint_ids and leader_joint_ids must be matching 1D vectors."
+        )
+    followers_ = followers.astype(np.int64, copy=False)
+    leaders_ = leaders.astype(np.int64, copy=False)
+    if np.unique(followers_).size != followers_.size:
+        raise ValueError("Mimic follower_joint_ids must be unique.")
+    if np.any(followers_ == leaders_):
+        raise ValueError("A joint cannot mimic itself.")
+    _validate_mimic_acyclic(followers_, leaders_)
+    return followers_, leaders_
+
+
+def _validate_mimic_coefficients(
+    multiplier: ArrayLike,
+    offset: ArrayLike | None,
+    expected_shape: tuple[int, ...],
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    raw_multiplier = np.asarray(multiplier)
+    if np.issubdtype(raw_multiplier.dtype, np.bool_):
+        raise TypeError("Mimic multiplier must be numeric.")
+    multiplier_ = raw_multiplier.astype(np.float64, copy=False)
+    if offset is None:
+        offset_ = np.zeros(expected_shape, dtype=np.float64)
+    else:
+        raw_offset = np.asarray(offset)
+        if np.issubdtype(raw_offset.dtype, np.bool_):
+            raise TypeError("Mimic offset must be numeric.")
+        offset_ = raw_offset.astype(np.float64, copy=False)
+    if multiplier_.shape != expected_shape or offset_.shape != expected_shape:
+        raise ValueError(
+            "Mimic multiplier and offset must be 1D vectors matching follower_joint_ids."
+        )
+    if not np.all(np.isfinite(multiplier_)) or not np.all(np.isfinite(offset_)):
+        raise ValueError("Mimic multiplier and offset must be finite.")
+    return multiplier_, offset_
+
+
+@final
+class MimicJointCouplingPlan(StrictModule, NonTrainableState):
+    """Affine kinematic coupling ``q_follower = multiplier * q_leader + offset``."""
+
+    follower_joint_ids: Array
+    leader_joint_ids: Array
+    multiplier: Array
+    offset: Array
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        follower_joint_ids: ArrayLike,
+        leader_joint_ids: ArrayLike,
+        multiplier: ArrayLike,
+        offset: ArrayLike | None = None,
+        *,
+        plan_id: str | None = None,
+    ) -> None:
+        followers_, leaders_ = _validate_mimic_joint_ids(
+            follower_joint_ids, leader_joint_ids
+        )
+        multiplier_, offset_ = _validate_mimic_coefficients(
+            multiplier, offset, followers_.shape
+        )
+        generated = canonical_fingerprint(
+            {
+                "kind": "mimic-joint-coupling-plan",
+                "values": array_tree_fingerprint(
+                    {
+                        "follower_joint_ids": followers_,
+                        "leader_joint_ids": leaders_,
+                        "multiplier": multiplier_,
+                        "offset": offset_,
+                    }
+                ),
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.follower_joint_ids = jnp.asarray(followers_)
+        self.leader_joint_ids = jnp.asarray(leaders_)
+        self.multiplier = jnp.asarray(multiplier_)
+        self.offset = jnp.asarray(offset_)
+        self.plan_id = identifier
+
+    @property
+    def count(self) -> int:
+        return self.follower_joint_ids.shape[0]
+
+
 class RigidJointGraphPlan(StrictModule, NonTrainableState):
     fixed: FixedJointSetPlan | None
     ball: BallJointSetPlan | None
     hinge: HingeJointSetPlan | None
     prismatic: PrismaticJointSetPlan | None
     distance: DistanceJointSetPlan | None
+    d6: D6JointSetPlan | None
+    allow_redundant_constraints: bool = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -370,14 +644,19 @@ class RigidJointGraphPlan(StrictModule, NonTrainableState):
         hinge: HingeJointSetPlan | None = None,
         prismatic: PrismaticJointSetPlan | None = None,
         distance: DistanceJointSetPlan | None = None,
+        d6: D6JointSetPlan | None = None,
+        allow_redundant_constraints: bool = False,
         plan_id: str | None = None,
     ) -> None:
+        if not isinstance(allow_redundant_constraints, bool):
+            raise TypeError("allow_redundant_constraints must be a bool.")
         expected = (
             ("fixed", fixed, FixedJointSetPlan),
             ("ball", ball, BallJointSetPlan),
             ("hinge", hinge, HingeJointSetPlan),
             ("prismatic", prismatic, PrismaticJointSetPlan),
             ("distance", distance, DistanceJointSetPlan),
+            ("d6", d6, D6JointSetPlan),
         )
         for name, value, kind in expected:
             if value is not None and not isinstance(value, kind):
@@ -396,6 +675,7 @@ class RigidJointGraphPlan(StrictModule, NonTrainableState):
                     name: None if value is None else value.plan_id
                     for name, value, _ in expected
                 },
+                "allow_redundant_constraints": allow_redundant_constraints,
             }
         )
         self.fixed = fixed
@@ -403,6 +683,8 @@ class RigidJointGraphPlan(StrictModule, NonTrainableState):
         self.hinge = hinge
         self.prismatic = prismatic
         self.distance = distance
+        self.d6 = d6
+        self.allow_redundant_constraints = allow_redundant_constraints
         self.plan_id = generated if plan_id is None else str(plan_id)
         if not self.plan_id:
             raise ValueError("plan_id must be nonempty.")
@@ -418,6 +700,7 @@ class RigidJointGraphPlan(StrictModule, NonTrainableState):
             + (dimension - 1 + angular)
             * (0 if self.prismatic is None else self.prismatic.count)
             + (0 if self.distance is None else self.distance.count)
+            + (0 if self.d6 is None else (6 - self.d6.velocity_width) * self.d6.count)
         )
 
     @property
@@ -442,6 +725,8 @@ class RigidJointResiduals(StrictModule):
     prismatic_translation: Array
     prismatic_rotation: Array
     distance: Array
+    d6_translation: Array | None = None
+    d6_rotation: Array | None = None
 
 
 class RigidJointMultipliers(StrictModule):
@@ -453,6 +738,8 @@ class RigidJointMultipliers(StrictModule):
     prismatic_translation: Array
     prismatic_rotation: Array
     distance: Array
+    d6_translation: Array | None = None
+    d6_rotation: Array | None = None
 
 
 class _RigidMobileIncrement(StrictModule):
@@ -466,6 +753,8 @@ class RigidJointKind(IntEnum):
     HINGE = 3
     PRISMATIC = 4
     DISTANCE = 5
+    FREE = 6
+    D6 = 7
 
 
 class RigidJointRowLayout(StrictModule, NonTrainableState):
@@ -526,20 +815,27 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
     distance_anchor_left: Array
     distance_anchor_right: Array
     distance_rest_length: Array
+    d6_left: Array
+    d6_right: Array
+    d6_anchor_left: Array
+    d6_anchor_right: Array
+    d6_frame_left: Array
+    d6_frame_right: Array
     prepared_id: str = eqx.field(static=True)
 
-    @checked
-    def __init__(
-        self,
+    @staticmethod
+    def _validate_reference(
         plan: RigidJointGraphPlan,
         bodies: PreparedRigidBodySet,
         reference: RigidBodyKinematics,
         /,
-    ) -> None:
+    ) -> tuple[int, int]:
         dimension = bodies.ambient_dimension
         angular_dimension = bodies.angular_dimension
         if dimension == 2 and plan.hinge is not None:
             raise ValueError("HingeJointSetPlan is three-dimensional only.")
+        if dimension == 2 and plan.d6 is not None:
+            raise ValueError("D6JointSetPlan is three-dimensional only.")
         expected_position = (bodies.capacity, dimension)
         if (
             reference.position.shape != expected_position
@@ -570,6 +866,17 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Joint reference geometry dimension does not match bodies."
                 )
+        return dimension, angular_dimension
+
+    @checked
+    def __init__(
+        self,
+        plan: RigidJointGraphPlan,
+        bodies: PreparedRigidBodySet,
+        reference: RigidBodyKinematics,
+        /,
+    ) -> None:
+        dimension, angular_dimension = self._validate_reference(plan, bodies, reference)
 
         active = np.asarray(bodies.particles.active_mask, dtype=np.bool_)
         fixed_mask = np.asarray(bodies.fixed_mask, dtype=np.bool_)
@@ -585,98 +892,14 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
         distance_left, distance_right = self._endpoints(
             plan.distance, bodies, active, fixed_mask
         )
+        d6_left, d6_right = self._endpoints(plan.d6, bodies, active, fixed_mask)
         if (
-            plan.constraint_count_for_dimension(dimension)
+            not plan.allow_redundant_constraints
+            and plan.constraint_count_for_dimension(dimension)
             > (dimension + angular_dimension) * mobile_indices.size
         ):
             raise ValueError("Joint rows exceed available mobile rigid-body coordinates.")
-        layout_parts = (
-            (
-                plan.fixed,
-                RigidJointKind.FIXED,
-                dimension + angular_dimension,
-            ),
-            (plan.ball, RigidJointKind.BALL, dimension),
-            (plan.hinge, RigidJointKind.HINGE, 5),
-            (
-                plan.prismatic,
-                RigidJointKind.PRISMATIC,
-                dimension - 1 + angular_dimension,
-            ),
-            (plan.distance, RigidJointKind.DISTANCE, 1),
-        )
-        joint_ids_parts = []
-        joint_kind_parts = []
-        row_slot_parts = []
-        row_kind_parts = []
-        row_local_parts = []
-        joint_offset = 0
-        for joint_plan, kind, rows_per_joint in layout_parts:
-            if joint_plan is None:
-                continue
-            count = joint_plan.count
-            joint_ids_parts.append(np.asarray(joint_plan.joint_ids, dtype=np.int64))
-            joint_kind_parts.append(np.full((count,), int(kind), dtype=np.int32))
-            row_slot_parts.append(
-                np.repeat(
-                    np.arange(joint_offset, joint_offset + count, dtype=np.int32),
-                    rows_per_joint,
-                )
-            )
-            row_kind_parts.append(
-                np.full((count * rows_per_joint,), int(kind), dtype=np.int32)
-            )
-            row_local_parts.append(
-                np.tile(np.arange(rows_per_joint, dtype=np.int32), count)
-            )
-            joint_offset += count
-        joint_ids_layout = (
-            np.concatenate(joint_ids_parts)
-            if joint_ids_parts
-            else np.empty((0,), dtype=np.int64)
-        )
-        joint_kinds_layout = (
-            np.concatenate(joint_kind_parts)
-            if joint_kind_parts
-            else np.empty((0,), dtype=np.int32)
-        )
-        row_slots_layout = (
-            np.concatenate(row_slot_parts)
-            if row_slot_parts
-            else np.empty((0,), dtype=np.int32)
-        )
-        row_kinds_layout = (
-            np.concatenate(row_kind_parts)
-            if row_kind_parts
-            else np.empty((0,), dtype=np.int32)
-        )
-        row_local_layout = (
-            np.concatenate(row_local_parts)
-            if row_local_parts
-            else np.empty((0,), dtype=np.int32)
-        )
-        row_layout = RigidJointRowLayout(
-            jnp.asarray(joint_ids_layout),
-            jnp.asarray(joint_kinds_layout),
-            jnp.asarray(row_slots_layout),
-            jnp.asarray(row_kinds_layout),
-            jnp.asarray(row_local_layout),
-            canonical_fingerprint(
-                {
-                    "kind": "rigid-joint-row-layout",
-                    "dimension": dimension,
-                    "values": array_tree_fingerprint(
-                        {
-                            "joint_ids": joint_ids_layout,
-                            "joint_kinds": joint_kinds_layout,
-                            "row_slots": row_slots_layout,
-                            "row_kinds": row_kinds_layout,
-                            "row_local": row_local_layout,
-                        }
-                    ),
-                }
-            ),
-        )
+        row_layout = self._build_row_layout(plan, dimension, angular_dimension)
 
         position = np.asarray(reference.position)
         orientation = reference.orientation
@@ -814,6 +1037,10 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
                 axis=-1,
             )
 
+        d6_anchor_left, d6_anchor_right, d6_frame_left, d6_frame_right = (
+            self._prepare_d6_geometry(plan.d6, d6_left, d6_right, position, rotation)
+        )
+
         self.plan = plan
         self.bodies = bodies
         self.mobile_indices = jnp.asarray(mobile_indices)
@@ -865,6 +1092,12 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
         self.distance_rest_length = jnp.asarray(
             distance_rest_length, dtype=position.dtype
         )
+        self.d6_left = jnp.asarray(d6_left)
+        self.d6_right = jnp.asarray(d6_right)
+        self.d6_anchor_left = jnp.asarray(d6_anchor_left, dtype=position.dtype)
+        self.d6_anchor_right = jnp.asarray(d6_anchor_right, dtype=position.dtype)
+        self.d6_frame_left = jnp.asarray(d6_frame_left, dtype=position.dtype)
+        self.d6_frame_right = jnp.asarray(d6_frame_right, dtype=position.dtype)
         self.prepared_id = canonical_fingerprint(
             {
                 "kind": "prepared-rigid-joint-graph",
@@ -880,12 +1113,137 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
         )
 
     @staticmethod
+    def _build_row_layout(
+        plan: RigidJointGraphPlan,
+        dimension: int,
+        angular_dimension: int,
+        /,
+    ) -> RigidJointRowLayout:
+        d6_rows = 0 if plan.d6 is None else 6 - plan.d6.velocity_width
+        layout_parts = (
+            (
+                plan.fixed,
+                RigidJointKind.FIXED,
+                dimension + angular_dimension,
+            ),
+            (plan.ball, RigidJointKind.BALL, dimension),
+            (plan.hinge, RigidJointKind.HINGE, 5),
+            (
+                plan.prismatic,
+                RigidJointKind.PRISMATIC,
+                dimension - 1 + angular_dimension,
+            ),
+            (plan.distance, RigidJointKind.DISTANCE, 1),
+            (plan.d6, RigidJointKind.D6, d6_rows),
+        )
+        joint_ids_parts: list[np.ndarray] = []
+        joint_kind_parts: list[np.ndarray] = []
+        row_slot_parts: list[np.ndarray] = []
+        row_kind_parts: list[np.ndarray] = []
+        row_local_parts: list[np.ndarray] = []
+        joint_offset = 0
+        for joint_plan, kind, rows_per_joint in layout_parts:
+            if joint_plan is None:
+                continue
+            count = joint_plan.count
+            joint_ids_parts.append(np.asarray(joint_plan.joint_ids, dtype=np.int64))
+            joint_kind_parts.append(np.full((count,), int(kind), dtype=np.int32))
+            row_slot_parts.append(
+                np.repeat(
+                    np.arange(joint_offset, joint_offset + count, dtype=np.int32),
+                    rows_per_joint,
+                )
+            )
+            row_kind_parts.append(
+                np.full((count * rows_per_joint,), int(kind), dtype=np.int32)
+            )
+            row_local_parts.append(
+                np.tile(np.arange(rows_per_joint, dtype=np.int32), count)
+            )
+            joint_offset += count
+        joint_ids_layout = (
+            np.concatenate(joint_ids_parts)
+            if joint_ids_parts
+            else np.empty((0,), dtype=np.int64)
+        )
+        joint_kinds_layout = (
+            np.concatenate(joint_kind_parts)
+            if joint_kind_parts
+            else np.empty((0,), dtype=np.int32)
+        )
+        row_slots_layout = (
+            np.concatenate(row_slot_parts)
+            if row_slot_parts
+            else np.empty((0,), dtype=np.int32)
+        )
+        row_kinds_layout = (
+            np.concatenate(row_kind_parts)
+            if row_kind_parts
+            else np.empty((0,), dtype=np.int32)
+        )
+        row_local_layout = (
+            np.concatenate(row_local_parts)
+            if row_local_parts
+            else np.empty((0,), dtype=np.int32)
+        )
+        return RigidJointRowLayout(
+            jnp.asarray(joint_ids_layout),
+            jnp.asarray(joint_kinds_layout),
+            jnp.asarray(row_slots_layout),
+            jnp.asarray(row_kinds_layout),
+            jnp.asarray(row_local_layout),
+            canonical_fingerprint(
+                {
+                    "kind": "rigid-joint-row-layout",
+                    "dimension": dimension,
+                    "values": array_tree_fingerprint(
+                        {
+                            "joint_ids": joint_ids_layout,
+                            "joint_kinds": joint_kinds_layout,
+                            "row_slots": row_slots_layout,
+                            "row_kinds": row_kinds_layout,
+                            "row_local": row_local_layout,
+                        }
+                    ),
+                }
+            ),
+        )
+
+    @classmethod
+    def _prepare_d6_geometry(
+        cls,
+        plan: D6JointSetPlan | None,
+        left: np.ndarray,
+        right: np.ndarray,
+        position: np.ndarray,
+        rotation: np.ndarray,
+        /,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        anchor_left, anchor_right = cls._local_anchors(
+            None
+            if plan is None
+            else np.asarray(plan.reference_anchors, dtype=position.dtype),
+            left,
+            right,
+            position,
+            rotation,
+        )
+        if plan is None:
+            empty_frames = np.empty((0, 3, 3), dtype=position.dtype)
+            return anchor_left, anchor_right, empty_frames, empty_frames
+        frames = np.asarray(plan.reference_frames, dtype=position.dtype)
+        frame_left = contract("nji,njk->nik", rotation[left], frames)
+        frame_right = contract("nji,njk->nik", rotation[right], frames)
+        return anchor_left, anchor_right, frame_left, frame_right
+
+    @staticmethod
     def _endpoints(
         plan: FixedJointSetPlan
         | BallJointSetPlan
         | HingeJointSetPlan
         | PrismaticJointSetPlan
         | DistanceJointSetPlan
+        | D6JointSetPlan
         | None,
         bodies: PreparedRigidBodySet,
         active: np.ndarray,
@@ -944,26 +1302,32 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
         return self.plan.constraint_count_for_dimension(self.bodies.ambient_dimension)
 
     def pack_residuals(self, value: RigidJointResiduals, /) -> Array:
-        return jnp.concatenate(
-            (
-                jnp.concatenate(
-                    (value.fixed_translation, value.fixed_rotation), axis=-1
-                ).reshape(-1),
-                value.ball_anchor.reshape(-1),
-                jnp.concatenate((value.hinge_anchor, value.hinge_axis), axis=-1).reshape(
-                    -1
+        parts = [
+            jnp.concatenate(
+                (value.fixed_translation, value.fixed_rotation), axis=-1
+            ).reshape(-1),
+            value.ball_anchor.reshape(-1),
+            jnp.concatenate((value.hinge_anchor, value.hinge_axis), axis=-1).reshape(-1),
+            jnp.concatenate(
+                (
+                    value.prismatic_translation,
+                    value.prismatic_rotation,
                 ),
+                axis=-1,
+            ).reshape(-1),
+            value.distance.reshape(-1),
+        ]
+        if value.d6_translation is not None or value.d6_rotation is not None:
+            if value.d6_translation is None or value.d6_rotation is None:
+                raise ValueError(
+                    "D6 translation and rotation residuals must be provided together."
+                )
+            parts.append(
                 jnp.concatenate(
-                    (
-                        value.prismatic_translation,
-                        value.prismatic_rotation,
-                    ),
-                    axis=-1,
-                ).reshape(-1),
-                value.distance.reshape(-1),
-            ),
-            axis=0,
-        )
+                    (value.d6_translation, value.d6_rotation), axis=-1
+                ).reshape(-1)
+            )
+        return jnp.concatenate(tuple(parts), axis=0)
 
     def pack_multipliers(self, value: RigidJointMultipliers, /) -> Array:
         return self.pack_residuals(
@@ -976,6 +1340,8 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
                 value.prismatic_translation,
                 value.prismatic_rotation,
                 value.distance,
+                value.d6_translation,
+                value.d6_rotation,
             )
         )
 
@@ -985,6 +1351,13 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
         dtype_ = self.bodies.particles.safe_masses.dtype if dtype is None else dtype
         dimension = self.bodies.ambient_dimension
         angular = self.bodies.angular_dimension
+        d6_translation: Array | None = None
+        d6_rotation: Array | None = None
+        if self.plan.d6 is not None:
+            locked_t = 3 - sum(self.plan.d6.translation_mask)
+            locked_r = 3 - _d6_rotation_widths(self.plan.d6.rotation_mode)[1]
+            d6_translation = jnp.zeros((self.d6_left.shape[0], locked_t), dtype=dtype_)
+            d6_rotation = jnp.zeros((self.d6_left.shape[0], locked_r), dtype=dtype_)
         return RigidJointMultipliers(
             jnp.zeros((self.fixed_left.shape[0], dimension), dtype=dtype_),
             jnp.zeros((self.fixed_left.shape[0], angular), dtype=dtype_),
@@ -994,6 +1367,8 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
             jnp.zeros((self.prismatic_left.shape[0], dimension - 1), dtype=dtype_),
             jnp.zeros((self.prismatic_left.shape[0], angular), dtype=dtype_),
             jnp.zeros((self.distance_left.shape[0],), dtype=dtype_),
+            d6_translation,
+            d6_rotation,
         )
 
     def empty_increment(self, dtype: DTypeLike | None = None, /) -> _RigidMobileIncrement:
@@ -1020,6 +1395,84 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
             .set(increment.rotation)
         )
         return _rigid_body_retract_pose(self.bodies, base, translation, rotation)
+
+    def _d6_residuals(
+        self,
+        kinematics: RigidBodyKinematics,
+        rotation: Array,
+        /,
+    ) -> tuple[Array | None, Array | None]:
+        d6_plan = self.plan.d6
+        if d6_plan is None:
+            return None, None
+        dtype = kinematics.position.dtype
+        count = self.d6_left.shape[0]
+        frame_left_world = contract(
+            "...ij,...jk->...ik", rotation[self.d6_left], self.d6_frame_left
+        )
+        frame_right_world = contract(
+            "...ij,...jk->...ik", rotation[self.d6_right], self.d6_frame_right
+        )
+        locked_axes = tuple(
+            axis for axis, free in enumerate(d6_plan.translation_mask) if not free
+        )
+        if locked_axes:
+            d6_left_offset = contract(
+                "...ij,...j->...i", rotation[self.d6_left], self.d6_anchor_left
+            )
+            d6_right_offset = contract(
+                "...ij,...j->...i", rotation[self.d6_right], self.d6_anchor_right
+            )
+            separation = (
+                kinematics.position[self.d6_right]
+                + d6_right_offset
+                - kinematics.position[self.d6_left]
+                - d6_left_offset
+            )
+            d6_translation = jnp.stack(
+                tuple(
+                    jnp.sum(frame_left_world[..., :, axis] * separation, axis=-1)
+                    for axis in locked_axes
+                ),
+                axis=-1,
+            )
+        else:
+            d6_translation = jnp.zeros((count, 0), dtype=dtype)
+
+        r_rel = contract("...ji,...jk->...ik", frame_left_world, frame_right_world)
+        match d6_plan.rotation_mode:
+            case "none":
+                half = jnp.asarray(0.5, dtype=dtype)
+                one = jnp.asarray(1.0, dtype=dtype)
+                zero = jnp.asarray(0.0, dtype=dtype)
+                six = jnp.asarray(6.0, dtype=dtype)
+                tol = jnp.asarray(1.0e-12, dtype=dtype)
+                skew_vec = half * jnp.stack(
+                    (
+                        r_rel[..., 2, 1] - r_rel[..., 1, 2],
+                        r_rel[..., 0, 2] - r_rel[..., 2, 0],
+                        r_rel[..., 1, 0] - r_rel[..., 0, 1],
+                    ),
+                    axis=-1,
+                )
+                cosine = half * (
+                    r_rel[..., 0, 0] + r_rel[..., 1, 1] + r_rel[..., 2, 2] - one
+                )
+                sq = jnp.sum(skew_vec * skew_vec, axis=-1)
+                small = (sq < tol) & (cosine > zero)
+                safe_sq = jnp.where(small, one, sq)
+                sine = jnp.sqrt(safe_sq)
+                scale = jnp.where(small, one + sq / six, jnp.arctan2(sine, cosine) / sine)
+                d6_rotation = scale[..., None] * skew_vec
+            case "axial-1":
+                d6_rotation = jnp.stack((r_rel[..., 2, 0], r_rel[..., 2, 1]), axis=-1)
+            case "euler-2":
+                d6_rotation = r_rel[..., 0, 1][..., None]
+            case "spherical":
+                d6_rotation = jnp.zeros((count, 0), dtype=dtype)
+            case unknown:
+                assert_never(unknown)
+        return d6_translation, d6_rotation
 
     def residuals(self, kinematics: RigidBodyKinematics, /) -> RigidJointResiduals:
         rotation = _rigid_body_rotation_matrix(self.bodies, kinematics.orientation)
@@ -1162,6 +1615,7 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
             jnp.sum(distance_vector * distance_vector, axis=-1)
             - self.distance_rest_length * self.distance_rest_length
         ) / (2.0 * self.distance_rest_length)
+        d6_translation, d6_rotation = self._d6_residuals(kinematics, rotation)
         return RigidJointResiduals(
             fixed_translation,
             fixed_rotation,
@@ -1171,6 +1625,8 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
             prismatic_translation,
             prismatic_rotation,
             distance,
+            d6_translation,
+            d6_rotation,
         )
 
     def hinge_alignment(self, kinematics: RigidBodyKinematics, /) -> Array:
@@ -1216,6 +1672,7 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
                     self.hinge_left,
                     self.prismatic_left,
                     self.distance_left,
+                    self.d6_left,
                 )
             ),
             jnp.concatenate(
@@ -1225,6 +1682,7 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
                     self.hinge_right,
                     self.prismatic_right,
                     self.distance_right,
+                    self.d6_right,
                 )
             ),
         )
@@ -1254,9 +1712,9 @@ class PreparedRigidJointGraph(StrictModule, NonTrainableState):
         dimension = self.bodies.ambient_dimension
         width = dimension + self.bodies.angular_dimension
         mobile_colors = body_colors[self.mobile_indices]
-        selected = mobile_colors[None, :] == jnp.arange(2, dtype=body_colors.dtype)[
-            :, None
-        ]
+        selected = (
+            mobile_colors[None, :] == jnp.arange(2, dtype=body_colors.dtype)[:, None]
+        )
         basis = jnp.eye(width, dtype=dtype)
         tangents = jnp.where(
             selected[:, None, :, None], basis[None, :, None, :], 0
@@ -1291,7 +1749,7 @@ def rigid_joint_pairing(
     residuals: RigidJointResiduals,
     /,
 ) -> Array:
-    return (
+    total = (
         jnp.vdot(multipliers.fixed_translation, residuals.fixed_translation)
         + jnp.vdot(multipliers.fixed_rotation, residuals.fixed_rotation)
         + jnp.vdot(multipliers.ball_anchor, residuals.ball_anchor)
@@ -1300,7 +1758,12 @@ def rigid_joint_pairing(
         + jnp.vdot(multipliers.prismatic_translation, residuals.prismatic_translation)
         + jnp.vdot(multipliers.prismatic_rotation, residuals.prismatic_rotation)
         + jnp.vdot(multipliers.distance, residuals.distance)
-    ).real
+    )
+    if multipliers.d6_translation is not None and residuals.d6_translation is not None:
+        total = total + jnp.vdot(multipliers.d6_translation, residuals.d6_translation)
+    if multipliers.d6_rotation is not None and residuals.d6_rotation is not None:
+        total = total + jnp.vdot(multipliers.d6_rotation, residuals.d6_rotation)
+    return total.real
 
 
 def rigid_joint_maximum_residual(residuals: RigidJointResiduals, /) -> Array:
@@ -1313,16 +1776,19 @@ def rigid_joint_maximum_residual(residuals: RigidJointResiduals, /) -> Array:
 
 
 __all__ = [
-    "DistanceJointSetPlan",
     "BallJointSetPlan",
+    "D6JointSetPlan",
+    "D6RotationMode",
+    "DistanceJointSetPlan",
     "FixedJointSetPlan",
     "HingeJointSetPlan",
-    "PrismaticJointSetPlan",
+    "MimicJointCouplingPlan",
     "PreparedRigidJointGraph",
+    "PrismaticJointSetPlan",
     "RigidJointGraphPlan",
     "RigidJointKind",
-    "RigidJointRowLayout",
     "RigidJointMultipliers",
     "RigidJointResiduals",
+    "RigidJointRowLayout",
     "rigid_joint_maximum_residual",
 ]

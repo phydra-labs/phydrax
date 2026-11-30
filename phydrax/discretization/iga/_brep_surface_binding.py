@@ -13,15 +13,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from fractions import Fraction
+from numbers import Real
+from typing import final
 
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax.typing import ArrayLike
 
 from ..._fingerprint import canonical_fingerprint
+from ..._strict import StrictModule
+from ..._trainable import NonTrainableState
 from ...geometry._atlas import BoundaryAtlas
 from ...geometry.brep._model import BRepBoundaryMap, BRepEntityId, BRepModel
 from ...geometry.brep._patches import BSplineSurfacePatch
+from ...geometry.brep._untrim import UntrimmedBRepAtlas
+from ...linalg import ArraySpace, ConstraintMap
+from ...sparse import EdgeRelation, SparseCoordinateOperator
+from ...typing import checked
+from ._basis import SplineAxisPlan, TensorSplineBasisSpec
+from ._geometry import NURBSGeometryState
+from ._identity import InterfaceId
 from ._manifold import (
     AtlasManifold,
     ManifoldBasisRealization,
@@ -29,6 +41,7 @@ from ._manifold import (
     ParametricBasisPayload,
     realize_manifold_basis,
 )
+from ._topology import CellComplex, PatchAtlas, SplineSpanTopology
 
 
 def _at_interior_knot(
@@ -179,3 +192,240 @@ class BRepSplineManifoldBinding:
     ) -> ManifoldBasisRealization:
         """Transform a supplied basis through this face's second geometry jet."""
         return realize_manifold_basis(payload, self.evaluate(reference))
+
+
+# Maps UntrimmedBRepAtlas side index (0=v0, 1=u1, 2=v1, 3=u0) to IGA (axis, side).
+_SIDE_TO_IGA_ROUTE: tuple[tuple[int, int], ...] = (
+    (1, -1),
+    (0, 1),
+    (1, 1),
+    (0, -1),
+)
+
+
+@final
+class UntrimmedIGAComplex(StrictModule, NonTrainableState):
+    """Multi-patch IGA complex, manifold, and strong C0 constraint built from an untrimmed atlas."""
+
+    atlas: UntrimmedBRepAtlas
+    patch_ids: tuple[str, ...] = eqx.field(static=True)
+    bases: tuple[TensorSplineBasisSpec, ...]
+    geometries: tuple[NURBSGeometryState, ...]
+    patch_atlas: PatchAtlas
+    cell_complex: CellComplex
+    boundary_atlas: BoundaryAtlas
+    manifold: AtlasManifold
+    c0_constraint: ConstraintMap
+    patch_dof_offsets: tuple[int, ...] = eqx.field(static=True)
+    complex_id: str = eqx.field(static=True)
+
+    @property
+    def num_patches(self) -> int:
+        return len(self.patch_ids)
+
+    @property
+    def num_full_dofs(self) -> int:
+        return self.c0_constraint.full_space.size
+
+    @property
+    def num_reduced_dofs(self) -> int:
+        return self.c0_constraint.reduced_space.size
+
+
+def _build_c0_pool_to_reduced_map(
+    num_pool_points: int,
+    pole_vertex_groups: tuple[tuple[int, ...], ...],
+    /,
+) -> tuple[np.ndarray, int]:
+    """Map homogeneous pool IDs to reduced scalar DOFs, collapsing pole groups to 1 DOF."""
+    pool_to_rep = {pid: group[0] for group in pole_vertex_groups for pid in group}
+    rep_to_reduced: dict[int, int] = {}
+    mapping = np.empty((num_pool_points,), dtype=np.int32)
+    for pid in range(num_pool_points):
+        rep = pool_to_rep.get(pid, pid)
+        reduced = rep_to_reduced.get(rep)
+        if reduced is None:
+            reduced = len(rep_to_reduced)
+            rep_to_reduced[rep] = reduced
+        mapping[pid] = reduced
+    return mapping, len(rep_to_reduced)
+
+
+def _build_iga_patch_components(
+    atlas: UntrimmedBRepAtlas, patch_ids: tuple[str, ...], /
+) -> tuple[
+    tuple[TensorSplineBasisSpec, ...],
+    tuple[NURBSGeometryState, ...],
+    list[SplineSpanTopology],
+    tuple[int, ...],
+    np.ndarray,
+    int,
+]:
+    bases_list: list[TensorSplineBasisSpec] = []
+    geometries_list: list[NURBSGeometryState] = []
+    topologies_list: list[SplineSpanTopology] = []
+    dof_offsets: list[int] = []
+    pool_route_chunks: list[np.ndarray] = []
+    running_offset = 0
+
+    for pid, patch, pool_idx in zip(
+        patch_ids, atlas.patches, atlas.patch_pool_indices, strict=True
+    ):
+        u_axis = SplineAxisPlan("u", patch.u_knots, degree=patch.u_degree)
+        v_axis = SplineAxisPlan("v", patch.v_knots, degree=patch.v_degree)
+        basis = TensorSplineBasisSpec((u_axis, v_axis))
+        bases_list.append(basis)
+        geometries_list.append(NURBSGeometryState(patch.control_points, patch.weights))
+        topologies_list.append(SplineSpanTopology(basis, patch_id=pid))
+        dof_offsets.append(running_offset)
+        flat_idx = np.asarray(pool_idx, dtype=np.int32).reshape((-1,))
+        pool_route_chunks.append(flat_idx)
+        running_offset += flat_idx.size
+
+    return (
+        tuple(bases_list),
+        tuple(geometries_list),
+        topologies_list,
+        tuple(dof_offsets),
+        np.concatenate(pool_route_chunks, axis=0),
+        running_offset,
+    )
+
+
+def _build_iga_c0_constraint(
+    atlas: UntrimmedBRepAtlas,
+    cell_complex: CellComplex,
+    pool_route: np.ndarray,
+    full_size: int,
+    /,
+) -> ConstraintMap:
+    pool_to_reduced, reduced_size = _build_c0_pool_to_reduced_map(
+        atlas.num_pool_points, atlas.pole_vertex_groups
+    )
+    reduced_route = pool_to_reduced[pool_route]
+    full_space = ArraySpace(
+        (full_size,),
+        dtype=jnp.float64,
+        space_id=canonical_fingerprint(
+            {
+                "kind": "iga-untrimmed-full-space",
+                "atlas_id": atlas.atlas_id,
+                "full_size": full_size,
+            }
+        ),
+    )
+    reduced_space = ArraySpace(
+        (reduced_size,),
+        dtype=jnp.float64,
+        space_id=canonical_fingerprint(
+            {
+                "kind": "iga-untrimmed-c0-reduced-space",
+                "atlas_id": atlas.atlas_id,
+                "reduced_size": reduced_size,
+                "pole_vertex_groups": atlas.pole_vertex_groups,
+            }
+        ),
+    )
+    relation = EdgeRelation(
+        reduced_route,
+        np.arange(full_size, dtype=np.int32),
+        source_size=reduced_size,
+        target_size=full_size,
+    )
+    prolongation = SparseCoordinateOperator(
+        relation,
+        jnp.ones((full_size,), dtype=jnp.float64),
+        source=reduced_space,
+        target=full_space,
+        operator_id=canonical_fingerprint(
+            {
+                "kind": "iga-untrimmed-c0-prolongation",
+                "atlas_id": atlas.atlas_id,
+                "complex_id": cell_complex.complex_id,
+                "pole_vertex_groups": atlas.pole_vertex_groups,
+            }
+        ),
+    )
+    return ConstraintMap(
+        full_space,
+        reduced_space,
+        prolongation,
+        constraint_id=canonical_fingerprint(
+            {
+                "kind": "iga-untrimmed-c0-constraint",
+                "atlas_id": atlas.atlas_id,
+                "complex_id": cell_complex.complex_id,
+                "pole_vertex_groups": atlas.pole_vertex_groups,
+            }
+        ),
+    )
+
+
+@checked
+def iga_complex_from_untrimmed_atlas(
+    atlas: UntrimmedBRepAtlas,
+    /,
+    *,
+    rank_tolerance: float = 1.0e-10,
+) -> UntrimmedIGAComplex:
+    """Build per-patch IGA bases, ``PatchAtlas``, ``CellComplex``, ``AtlasManifold``, and C0 ``ConstraintMap``."""
+    if atlas.num_patches == 0:
+        raise ValueError("iga_complex_from_untrimmed_atlas requires at least one patch.")
+    if not atlas.evidence.accepted:
+        raise ValueError(
+            "iga_complex_from_untrimmed_atlas requires an accepted UntrimmedBRepAtlas."
+        )
+    if isinstance(rank_tolerance, bool) or not isinstance(rank_tolerance, Real):
+        raise TypeError("rank_tolerance must be a finite positive real number.")
+    tol = float(rank_tolerance)
+    if not np.isfinite(tol) or tol <= 0.0:
+        raise ValueError("rank_tolerance must be finite and positive.")
+
+    patch_ids = tuple(f"patch_{idx}" for idx in range(atlas.num_patches))
+    bases, geometries, topologies, dof_offsets, pool_route, full_size = (
+        _build_iga_patch_components(atlas, patch_ids)
+    )
+    patch_atlas = PatchAtlas(topologies)
+    interfaces = tuple(
+        InterfaceId(
+            patch_ids[adj.left_patch],
+            patch_ids[adj.right_patch],
+            _SIDE_TO_IGA_ROUTE[adj.left_side],
+            _SIDE_TO_IGA_ROUTE[adj.right_side],
+            periodic=(adj.left_patch == adj.right_patch),
+        )
+        for adj in atlas.adjacencies
+    )
+    cell_complex = CellComplex(patch_atlas, interfaces)
+    boundary_atlas = atlas.to_boundary_atlas()
+    manifold = AtlasManifold(boundary_atlas, rank_tolerance=tol)
+    c0_constraint = _build_iga_c0_constraint(atlas, cell_complex, pool_route, full_size)
+    complex_id = canonical_fingerprint(
+        {
+            "kind": "untrimmed-iga-complex",
+            "atlas_id": atlas.atlas_id,
+            "cell_complex": cell_complex.complex_id,
+            "c0_constraint": c0_constraint.constraint_id,
+            "rank_tolerance": tol,
+        }
+    )
+    return UntrimmedIGAComplex(
+        atlas=atlas,
+        patch_ids=patch_ids,
+        bases=bases,
+        geometries=geometries,
+        patch_atlas=patch_atlas,
+        cell_complex=cell_complex,
+        boundary_atlas=boundary_atlas,
+        manifold=manifold,
+        c0_constraint=c0_constraint,
+        patch_dof_offsets=dof_offsets,
+        complex_id=complex_id,
+    )
+
+
+__all__ = [
+    "BRepSplineManifoldBinding",
+    "UntrimmedIGAComplex",
+    "iga_complex_from_untrimmed_atlas",
+]

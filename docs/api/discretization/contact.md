@@ -163,7 +163,10 @@ deduplicating them.
 Every search backend returns the same `ContactCandidateEpoch` schema: six
 fixed-capacity route batches, the searched coverage boxes, per-object envelope
 radius, path interval and numeric revision, bound geometry (extents and planes),
-a `ContactSearchStatus`, and `complete`. `covers` compares candidate boxes with
+a `ContactSearchStatus`, and `complete`. `epoch.watermarks` exposes
+`ContactCapacityWatermarks` (per-kind requested, overflow, and utilization counts
+plus peak LBVH traversal visits) so callers can monitor capacity headroom without
+weakening fail-closed overflow refusal. `covers` compares candidate boxes with
 the searched coverage; `binds` refuses a foreign catalogue, topology or routing
 identity and returns false for numerically changed geometry. The envelope is per
 object, so two moving primitives consume twice that envelope. Output overflow,
@@ -195,6 +198,10 @@ certification later uses.
 ---
 
 ::: phydrax.discretization.ContactCandidateEpoch
+
+---
+
+::: phydrax.discretization.ContactCapacityWatermarks
 
 ---
 

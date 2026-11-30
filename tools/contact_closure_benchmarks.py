@@ -99,7 +99,16 @@ from phydrax.applications.contact import (
     solve_contact_cone,
     solve_contact_sap,
 )
-from phydrax.applications.contact._cone import contact_cone_result_is_certified
+from phydrax.applications.contact._cone import (
+    contact_cone_result_is_certified,
+    ContactBlockIdentity,
+    ContactBlockLaw,
+)
+from phydrax.applications.contact._cone_pgs import (
+    ContactColoringPlan,
+    MatrixFreePGSContactSolverPlan,
+    solve_contact_pgs,
+)
 from phydrax.discretization import ContactKinematicsEpoch
 from phydrax.linalg.svd import DenseSVD, SVDResourcePolicy, SVDSolvePolicy
 
@@ -107,7 +116,9 @@ from phydrax.linalg.svd import DenseSVD, SVDResourcePolicy, SVDSolvePolicy
 Coupling: TypeAlias = Literal["block-diagonal", "stack", "clustered", "redundant"]
 DTypeName: TypeAlias = Literal["float32", "float64"]
 Profile: TypeAlias = Literal["legacy", "smoke", "scaling"]
-Section: TypeAlias = Literal["closure", "kinematic-cone", "operator-cone", "rough"]
+Section: TypeAlias = Literal[
+    "closure", "kinematic-cone", "operator-cone", "extended-laws", "rough"
+]
 
 _ROOT = Path(__file__).resolve().parents[1]
 _WIDTH = 3
@@ -1130,17 +1141,45 @@ def _cone_campaign(
     settings: CampaignSettings,
     preparation: dict[str, float],
     seed: int,
+    *,
+    coloring: ContactColoringPlan | None = None,
 ) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
     valid = np.asarray(native.valid)
     solver = controls.solver
     sap = controls.sap
+    sap_cosine = SAPContactSolverPlan(
+        maximum_iterations=sap.maximum_iterations,
+        tolerance=sap.tolerance,
+        restart="cosine-damped",
+    )
+    pgs_gs = MatrixFreePGSContactSolverPlan(
+        maximum_iterations=min(sap.maximum_iterations, 400),
+        tolerance=controls.precision.sap_tolerance,
+        local_solver="coupled-3d" if native.local_dimension == 3 else "elliptic",
+        sweep_order="gauss-seidel",
+    )
+    pgs_sym = MatrixFreePGSContactSolverPlan(
+        maximum_iterations=min(sap.maximum_iterations, 400),
+        tolerance=controls.precision.sap_tolerance,
+        local_solver="coupled-3d" if native.local_dimension == 3 else "elliptic",
+        sweep_order="symmetric-gauss-seidel",
+    )
 
     def solve(program: ContactConeProgram) -> ContactConeResult:
         return solve_contact_cone(program, solver=solver)
 
     def solve_sap(program: ContactConeProgram) -> ContactConeResult:
         return solve_contact_sap(program, solver=sap)
+
+    def solve_sap_cosine(program: ContactConeProgram) -> ContactConeResult:
+        return solve_contact_sap(program, solver=sap_cosine)
+
+    def solve_pgs_gs(program: ContactConeProgram) -> ContactConeResult:
+        return solve_contact_pgs(program, solver=pgs_gs)
+
+    def solve_pgs_sym(program: ContactConeProgram) -> ContactConeResult:
+        return solve_contact_pgs(program, solver=pgs_sym)
 
     result, solve_phase, solve_record = _measure_phase(solve, (native,), settings)
     solve_record["outcome"] = _solve_outcome(result, valid)
@@ -1155,6 +1194,29 @@ def _cone_campaign(
         if both
         else None
     )
+    sap_cos_res, _, sap_cos_rec = _measure_phase(solve_sap_cosine, (native,), settings)
+    sap_cos_rec["outcome"] = _solve_outcome(sap_cos_res, valid)
+    pgs_gs_res, _, pgs_gs_rec = _measure_phase(solve_pgs_gs, (native,), settings)
+    pgs_gs_rec["outcome"] = _solve_outcome(pgs_gs_res, valid)
+    pgs_sym_res, _, pgs_sym_rec = _measure_phase(solve_pgs_sym, (native,), settings)
+    pgs_sym_rec["outcome"] = _solve_outcome(pgs_sym_res, valid)
+    pgs_colored_rec: dict[str, Any] | None = None
+    if coloring is not None:
+        pgs_col = MatrixFreePGSContactSolverPlan(
+            maximum_iterations=min(sap.maximum_iterations, 400),
+            tolerance=controls.precision.sap_tolerance,
+            local_solver="coupled-3d" if native.local_dimension == 3 else "elliptic",
+            sweep_order="colored",
+        )
+
+        def solve_pgs_col(program: ContactConeProgram) -> ContactConeResult:
+            return solve_contact_pgs(program, solver=pgs_col, coloring=coloring)
+
+        pgs_col_res, _, pgs_colored_rec = _measure_phase(
+            solve_pgs_col, (native,), settings
+        )
+        pgs_colored_rec["outcome"] = _solve_outcome(pgs_col_res, valid)
+        pgs_colored_rec["color_count"] = coloring.color_count
     derivatives, tangent, direction = _derivative_campaign(
         native, result, solve_phase, controls, settings, rng
     )
@@ -1169,6 +1231,10 @@ def _cone_campaign(
             "program_logical_bytes": logical_array_bytes(native),
             "solve": solve_record,
             "sap": sap_record,
+            "sap_cosine_damped": sap_cos_rec,
+            "pgs_gauss_seidel": pgs_gs_rec,
+            "pgs_symmetric_gauss_seidel": pgs_sym_rec,
+            "pgs_colored": pgs_colored_rec,
             "cold_path": _cold_path(preparation, solve_record),
             "derivatives": derivatives,
         },
@@ -1607,6 +1673,12 @@ def _operator_row(
         2 * jacobian_bytes + 2 * rows * rows * float_bytes,
         lambda: _host_body_response(factors),
     )
+    coloring = ContactColoringPlan.from_body_pairs(
+        factors.left,
+        factors.right,
+        factors.valid,
+        static_body_ids=(factors.body_count,),
+    )
     campaign = _cone_campaign(
         native,
         source,
@@ -1618,6 +1690,7 @@ def _operator_row(
             "program_binding_synchronized_seconds": binding_seconds,
         },
         seed,
+        coloring=coloring,
     )
     touched = np.unique(
         np.concatenate((factors.left[factors.valid], factors.right[factors.valid]))
@@ -1652,6 +1725,102 @@ def _operator_row(
         }
     )
     return campaign
+
+
+def _extended_law_row(
+    label: str,
+    width: int,
+    law_code: ContactBlockLaw,
+    *,
+    adhesion_value: float,
+    torsional_value: float,
+    rolling_value: float,
+    settings: CampaignSettings,
+    seed: int,
+) -> dict[str, Any]:
+    """Phase-separated benchmark for CONDIM4/CONDIM6 and adhesive laws."""
+    count = 16
+    rng = np.random.default_rng(seed)
+    precision = _PRECISION["float64"]
+
+    def build_host() -> tuple[np.ndarray, np.ndarray]:
+        mats = rng.normal(size=(count, width, width))
+        spd = (mats @ np.swapaxes(mats, -1, -2)) / float(width) + np.eye(width)[None]
+        free = rng.normal(scale=0.5, size=(count, width))
+        free[:, 0] = -np.abs(free[:, 0]) - 0.5
+        return spd, free
+
+    (host_blocks, host_free), host_seconds = measure_host(build_host)
+    (blocks, free), transfer_seconds = measure_synchronized(
+        lambda: jax.device_put((host_blocks, host_free))
+    )
+    certificate = ContactCertificatePolicy(
+        ("extended",),
+        reference_velocity=1.0,
+        impulse_tolerance=1.0e-7,
+        law_velocity_tolerance=1.0e-7,
+        slip_speed_tolerance=1.0e-7,
+        complementarity_work_tolerance=1.0e-7,
+        friction_work_tolerance=1.0e-7,
+        characteristic_length=0.25,
+    )
+    layout = ContactBlockLayout(
+        jnp.full((count,), int(law_code), dtype=jnp.int32),
+        jnp.full((count,), int(ContactBlockIdentity.CONTACT_ROUTE), dtype=jnp.int32),
+        jnp.ones((count, width), dtype=jnp.bool_),
+        jnp.zeros((count,), dtype=jnp.int32),
+        family_count=1,
+    )
+    valid = jnp.ones((count,), dtype=jnp.bool_)
+
+    def bind() -> ContactConeProgram:
+        return ContactConeProgram(
+            local_block_contact_response(blocks),
+            free,
+            1.0e-6,
+            jnp.full((count,), 0.5, dtype=jnp.float64),
+            jnp.arange(count, dtype=jnp.int64),
+            valid,
+            layout,
+            certificate,
+            f"contact-closure-benchmark/{label}",
+            adhesion=jnp.full((count,), adhesion_value, dtype=jnp.float64),
+            torsional_friction=jnp.full((count,), torsional_value, dtype=jnp.float64),
+            rolling_friction=jnp.full((count,), rolling_value, dtype=jnp.float64),
+        )
+
+    program, binding_seconds = measure_synchronized(bind)
+    sap_cos = SAPContactSolverPlan(
+        maximum_iterations=min(settings.solver_iterations, 800),
+        tolerance=precision.sap_tolerance,
+        restart="cosine-damped",
+    )
+    pgs_plan = MatrixFreePGSContactSolverPlan(
+        maximum_iterations=min(settings.solver_iterations, 400),
+        tolerance=precision.sap_tolerance,
+        local_solver="elliptic" if width >= 4 else "coupled-3d",
+        sweep_order="gauss-seidel",
+    )
+    sap_res, _, sap_rec = _measure_phase(
+        lambda prog: solve_contact_sap(prog, solver=sap_cos), (program,), settings
+    )
+    sap_rec["outcome"] = _solve_outcome(sap_res, np.asarray(valid))
+    pgs_res, _, pgs_rec = _measure_phase(
+        lambda prog: solve_contact_pgs(prog, solver=pgs_plan), (program,), settings
+    )
+    pgs_rec["outcome"] = _solve_outcome(pgs_res, np.asarray(valid))
+    return {
+        "label": label,
+        "width": width,
+        "law": law_code.name,
+        "preparation": {
+            "host_seconds": host_seconds,
+            "transfer_seconds": transfer_seconds,
+            "binding_seconds": binding_seconds,
+        },
+        "sap_cosine_damped": sap_rec,
+        "pgs_gauss_seidel": pgs_rec,
+    }
 
 
 def _rough_row(grid: int, settings: CampaignSettings) -> dict[str, Any]:
@@ -1845,6 +2014,39 @@ def run(
             _reset()
             operator.append(_operator_row(spec, settings, index))
         records["operator_cone"] = operator
+    if "extended-laws" in sections:
+        records["extended_laws"] = [
+            _extended_law_row(
+                "adhesion-coulomb",
+                3,
+                ContactBlockLaw.COULOMB,
+                adhesion_value=0.25,
+                torsional_value=0.0,
+                rolling_value=0.0,
+                settings=settings,
+                seed=settings.seed + 101,
+            ),
+            _extended_law_row(
+                "condim4-torsional",
+                4,
+                ContactBlockLaw.COULOMB_TORSIONAL,
+                adhesion_value=0.0,
+                torsional_value=0.15,
+                rolling_value=0.0,
+                settings=settings,
+                seed=settings.seed + 102,
+            ),
+            _extended_law_row(
+                "condim6-spatial",
+                6,
+                ContactBlockLaw.COULOMB_SPATIAL,
+                adhesion_value=0.1,
+                torsional_value=0.15,
+                rolling_value=0.08,
+                settings=settings,
+                seed=settings.seed + 103,
+            ),
+        ]
     if "rough" in sections:
         _reset()
         records["rough"] = _rough_row(rough_grid, settings)

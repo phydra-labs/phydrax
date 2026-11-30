@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any, final, Literal, TypeAlias
 
@@ -73,7 +74,10 @@ class OperatorFieldSpec(StrictModule):
         if not resolved_name:
             raise ValueError("Operator field name must not be empty.")
         role = parse(role, OperatorFieldRole, "role")
-        channel_count = _get_size(channels)
+        if channels == 0 and not isinstance(channels, bool):
+            channel_count = 0
+        else:
+            channel_count = _get_size(channels)
         if form_type is not None and not isinstance(form_type, FormType):
             raise TypeError("form_type must be a FormType or None.")
         if representation is None:
@@ -83,6 +87,8 @@ class OperatorFieldSpec(StrictModule):
                 resolved_representation = "clifford_multivector"
             elif tensor_layout is not None:
                 resolved_representation = "tensor"
+            elif channel_count == 0:
+                resolved_representation = "geometry"
             elif channels == "scalar":
                 resolved_representation = "scalar"
             else:
@@ -94,6 +100,13 @@ class OperatorFieldSpec(StrictModule):
             OperatorFieldRepresentation,
             "resolved_representation",
         )
+        if channel_count == 0 and (
+            role != "source" or resolved_representation != "geometry"
+        ):
+            raise ValueError(
+                "Zero channels are permitted only for source fields with "
+                "representation='geometry'."
+            )
         names = tuple(str(value) for value in component_names)
         if names and (len(names) != channel_count or len(set(names)) != len(names)):
             raise ValueError("component_names must uniquely name every field channel.")
@@ -107,7 +120,7 @@ class OperatorFieldSpec(StrictModule):
             else:
                 result = tuple(float(item) for item in value)
             if len(result) != channel_count or any(
-                not jnp.isfinite(item) for item in result
+                not math.isfinite(item) for item in result
             ):
                 raise ValueError(f"{label} must provide one finite value per channel.")
             return result
@@ -222,6 +235,8 @@ class OperatorFieldSpec(StrictModule):
 
     @property
     def channel_count(self) -> int:
+        if self.channels == 0 and not isinstance(self.channels, bool):
+            return 0
         return _get_size(self.channels)
 
     @property
@@ -242,6 +257,10 @@ class OperatorFieldSpec(StrictModule):
         array = jnp.asarray(values)
         if self.is_classification:
             return array
+        if self.channel_count == 0:
+            raise ValueError(
+                f"Geometry-only field {self.name!r} has zero value channels."
+            )
         scale = jnp.asarray(self.scale, dtype=array.dtype)
         offset = jnp.asarray(self.offset, dtype=array.dtype)
         if self.channels == "scalar":
@@ -256,6 +275,10 @@ class OperatorFieldSpec(StrictModule):
         array = jnp.asarray(values)
         if self.is_classification:
             return array
+        if self.channel_count == 0:
+            raise ValueError(
+                f"Geometry-only field {self.name!r} has zero value channels."
+            )
         scale = jnp.asarray(self.scale, dtype=array.dtype)
         offset = jnp.asarray(self.offset, dtype=array.dtype)
         if self.channels == "scalar":
@@ -285,6 +308,10 @@ class OperatorFieldSpec(StrictModule):
         undeclared.
         """
         count = self.channel_count
+        if count == 0:
+            raise ValueError(
+                f"Geometry-only field {self.name!r} with zero channels does not define a ValuePort."
+            )
         if self.component_names:
             components = self.component_names
         elif self.channels == "scalar":

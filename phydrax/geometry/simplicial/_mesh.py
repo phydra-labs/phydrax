@@ -326,9 +326,14 @@ def _closest_triangle_features(point: Array, triangles: Array) -> tuple[Array, A
         (normal * normal, ab * ab, ab * ac, ac * ac, bc * bc, ca * ca)
     )
     normal_norm_sq, d00, d01, d11 = _sum3(nn), _sum3(aa), _sum3(ax), _sum3(xx)
-    offset_a = point - a
+    point_row = point[None, :]
+    point_cand = point[None, None, :]
+    zero = jnp.asarray(0.0, dtype=triangles.dtype)
+    one = jnp.asarray(1.0, dtype=triangles.dtype)
+    inf_val = jnp.asarray(jnp.inf, dtype=triangles.dtype)
+    offset_a = point_row - a
     on_normal, on_ab, on_bc, on_ca = barrier(
-        (offset_a * normal, offset_a * ab, (point - b) * bc, (point - c) * ca)
+        (offset_a * normal, offset_a * ab, (point_row - b) * bc, (point_row - c) * ca)
     )
     height = _sum3(on_normal) / normal_norm_sq
     parameters = jnp.clip(
@@ -340,8 +345,8 @@ def _closest_triangle_features(point: Array, triangles: Array) -> tuple[Array, A
             ),
             axis=1,
         ),
-        0.0,
-        1.0,
+        zero,
+        one,
     )
     lifted, along_ab, along_bc, along_ca, d00d11, d01d01 = barrier(
         (
@@ -353,20 +358,20 @@ def _closest_triangle_features(point: Array, triangles: Array) -> tuple[Array, A
             d01 * d01,
         )
     )
-    projection = point - lifted
+    projection = point_row - lifted
     candidates = jnp.stack((projection, a + along_ab, b + along_bc, c + along_ca), axis=1)
     v2 = projection - a
-    offsets = candidates - point
+    offsets = candidates - point_cand
     v2ab, v2ac, squares = barrier((v2 * ab, v2 * ac, offsets * offsets))
     d20, d21 = _sum3(v2ab), _sum3(v2ac)
     p1, p2, p3, p4 = barrier((d11 * d20, d01 * d21, d00 * d21, d01 * d20))
     denominator = d00d11 - d01d01
     second = (p1 - p2) / denominator
     third = (p3 - p4) / denominator
-    first = 1.0 - second - third
-    inside = (first >= 0.0) & (second >= 0.0) & (third >= 0.0)
+    first = one - second - third
+    inside = (first >= zero) & (second >= zero) & (third >= zero)
     distance_sq = _sum3(squares)
-    distance_sq = distance_sq.at[:, 0].set(jnp.where(inside, distance_sq[:, 0], jnp.inf))
+    distance_sq = distance_sq.at[:, 0].set(jnp.where(inside, distance_sq[:, 0], inf_val))
     selected = jnp.argmin(distance_sq, axis=1)
     closest = jnp.take_along_axis(candidates, selected[:, None, None], axis=1)[:, 0]
     # A clamped edge parameter lands on the edge's start or end corner.
@@ -375,11 +380,15 @@ def _closest_triangle_features(point: Array, triangles: Array) -> tuple[Array, A
     )[:, 0]
     feature = jnp.where(
         selected == 0,
-        0,
+        jnp.asarray(0, dtype=selected.dtype),
         jnp.where(
-            edge_parameter == 0.0,
-            3 + selected,
-            jnp.where(edge_parameter == 1.0, 4 + selected % 3, selected),
+            edge_parameter == zero,
+            jnp.asarray(3, dtype=selected.dtype) + selected,
+            jnp.where(
+                edge_parameter == one,
+                jnp.asarray(4, dtype=selected.dtype) + selected % 3,
+                selected,
+            ),
         ),
     ).astype(jnp.int32)
     return closest, feature

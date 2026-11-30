@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 from math import isfinite
+from typing import final
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
 from phydrax.ein import contract
 
@@ -33,7 +34,10 @@ from ._rigid_body import (
     rigid_body_world_inertia,
     RigidBodyKinematics,
 )
-from ._rigid_joint_coordinates import reduced_scalar_joint_dofs
+from ._rigid_joint_coordinates import (
+    reduced_scalar_joint_coordinate_dofs,
+    reduced_scalar_joint_dofs,
+)
 from ._rigid_joints import PreparedRigidJointGraph
 
 
@@ -1023,10 +1027,12 @@ class PreparedReducedJointStops(StrictModule, NonTrainableState):
     row_valid: Array
     velocity_space: ArraySpace
     row_space: ArraySpace
+    row_q_dof: Array
     row_units: tuple[str, ...] = eqx.field(static=True)
     nv: int = eqx.field(static=True)
     capacity: int = eqx.field(static=True)
     prepared_id: str = eqx.field(static=True)
+    nq: int = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -1035,7 +1041,7 @@ class PreparedReducedJointStops(StrictModule, NonTrainableState):
         articulation: PreparedReducedArticulation,
         /,
     ) -> None:
-        dofs, hinge = reduced_scalar_joint_dofs(
+        q_dofs, v_dofs, hinge = reduced_scalar_joint_coordinate_dofs(
             articulation, np.asarray(plan.joint_ids), "Joint stop"
         )
         lower = np.asarray(plan.lower)
@@ -1054,10 +1060,9 @@ class PreparedReducedJointStops(StrictModule, NonTrainableState):
         self.plan = plan
         self.row_joint_ids = jnp.asarray(np.repeat(np.asarray(plan.joint_ids), 2))
         self.row_sides = jnp.asarray(np.tile(np.asarray([0, 1], dtype=np.int32), count))
-        self.row_dof = jnp.asarray(np.repeat(dofs, 2))
-        self.row_sign = jnp.asarray(
-            np.tile(np.asarray([1.0, -1.0], dtype=dtype), count)
-        )
+        self.row_dof = jnp.asarray(np.repeat(v_dofs, 2))
+        self.row_q_dof = jnp.asarray(np.repeat(q_dofs, 2))
+        self.row_sign = jnp.asarray(np.tile(np.asarray([1.0, -1.0], dtype=dtype), count))
         self.row_bound = jnp.asarray(np.where(valid, bounds, 0.0).astype(dtype))
         self.row_valid = jnp.asarray(valid)
         self.velocity_space = articulation.generalized_velocity_space
@@ -1068,6 +1073,7 @@ class PreparedReducedJointStops(StrictModule, NonTrainableState):
             "rad" if bool(flag) else "m" for flag in np.repeat(hinge, 2)
         )
         self.nv = articulation.nv
+        self.nq = articulation.nq
         self.capacity = 2 * count
         self.prepared_id = prepared_id
 
@@ -1080,9 +1086,9 @@ class PreparedReducedJointStops(StrictModule, NonTrainableState):
     def gaps(self, lifted_configuration: ArrayLike, /) -> Array:
         """Signed stop gaps; masked (absent) rows report zero."""
 
-        point = self._vector(lifted_configuration, self.nv, "lifted_configuration")
+        point = self._vector(lifted_configuration, self.nq, "lifted_configuration")
         gap = self.row_sign.astype(point.dtype) * (
-            point[self.row_dof] - self.row_bound.astype(point.dtype)
+            point[self.row_q_dof] - self.row_bound.astype(point.dtype)
         )
         return jnp.where(self.row_valid, gap, 0.0)
 
@@ -1091,9 +1097,7 @@ class PreparedReducedJointStops(StrictModule, NonTrainableState):
     ) -> Array:
         """Exact row minima over the lifted segment between two coordinates."""
 
-        return jnp.minimum(
-            self.gaps(start_configuration), self.gaps(end_configuration)
-        )
+        return jnp.minimum(self.gaps(start_configuration), self.gaps(end_configuration))
 
     def row_velocity(self, generalized_velocity: ArrayLike, /) -> Array:
         """``G v``: the signed joint rate of every valid row."""
@@ -1126,6 +1130,228 @@ class PreparedReducedJointStops(StrictModule, NonTrainableState):
         )
 
 
+def _velocity_limit_bounds(
+    name: str, value: ArrayLike, shape: tuple[int, ...], /
+) -> np.ndarray:
+    raw = np.asarray(value)
+    if np.issubdtype(raw.dtype, np.bool_):
+        raise TypeError(f"{name} must be numeric.")
+    array = raw.astype(np.float64, copy=False)
+    if array.ndim == 0:
+        return np.full(shape, array, dtype=np.float64)
+    if array.shape != shape:
+        raise ValueError(f"{name} must be scalar or have shape {shape}.")
+    return array
+
+
+@final
+class JointVelocityLimitPlan(StrictModule, NonTrainableState):
+    """Unilateral lower/upper velocity bounds on reduced scalar joints.
+
+    Enforces ``v_j - lower_velocity >= 0`` and ``upper_velocity - v_j >= 0`` as
+    normal-only unilateral rows coupled with the generalized contact response.
+    An infinite bound declares an absent side; every listed joint must have at
+    least one finite side, and ``lower_velocity <= upper_velocity``.
+    """
+
+    joint_ids: Array
+    lower_velocity: Array
+    upper_velocity: Array
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        joint_ids: ArrayLike,
+        lower_velocity: ArrayLike,
+        upper_velocity: ArrayLike,
+        *,
+        plan_id: str | None = None,
+    ) -> None:
+        identifiers = np.asarray(joint_ids)
+        if identifiers.ndim != 1 or not np.issubdtype(identifiers.dtype, np.integer):
+            raise TypeError("joint_ids must be a rank-1 integer array.")
+        identifiers = identifiers.astype(np.int64, copy=False)
+        if np.unique(identifiers).size != identifiers.size:
+            raise ValueError("Joint velocity-limit joint IDs must be unique.")
+        lower_ = _velocity_limit_bounds(
+            "lower_velocity", lower_velocity, identifiers.shape
+        )
+        upper_ = _velocity_limit_bounds(
+            "upper_velocity", upper_velocity, identifiers.shape
+        )
+        if (
+            np.any(np.isnan(lower_))
+            or np.any(np.isnan(upper_))
+            or np.any(lower_ == np.inf)
+            or np.any(upper_ == -np.inf)
+            or np.any(lower_ > upper_)
+        ):
+            raise ValueError(
+                "Joint velocity lower bounds must not exceed upper bounds; +inf "
+                "lower and -inf upper bounds are invalid."
+            )
+        if np.any(~np.isfinite(lower_) & ~np.isfinite(upper_)):
+            raise ValueError(
+                "Every joint velocity limit must have at least one finite side."
+            )
+        generated = canonical_fingerprint(
+            {
+                "kind": "joint-velocity-limit-plan",
+                "values": array_tree_fingerprint(
+                    {
+                        "joint_ids": identifiers,
+                        "lower_velocity": lower_,
+                        "upper_velocity": upper_,
+                    }
+                ),
+            }
+        )
+        identifier = generated if plan_id is None else str(plan_id)
+        if not identifier:
+            raise ValueError("plan_id must be nonempty.")
+        self.joint_ids = jnp.asarray(identifiers)
+        self.lower_velocity = jnp.asarray(lower_)
+        self.upper_velocity = jnp.asarray(upper_)
+        self.plan_id = identifier
+
+    @property
+    def count(self) -> int:
+        return self.joint_ids.shape[0]
+
+    def prepare(
+        self, articulation: PreparedReducedArticulation, /
+    ) -> PreparedJointVelocityLimits:
+        return PreparedJointVelocityLimits(self, articulation)
+
+
+@final
+class PreparedJointVelocityLimits(StrictModule, NonTrainableState):
+    """Unilateral velocity-limit rows bound to reduced velocity DOFs.
+
+    Rows are ordered ``(joint, side)`` with ``side`` 0 for the lower limit
+    (``sign = +1``, velocity gap ``v - lower``) and 1 for the upper limit
+    (``sign = -1``, velocity gap ``upper - v``). Absent (infinite) sides are
+    masked by ``row_valid`` and contribute zero.
+    """
+
+    plan: JointVelocityLimitPlan
+    row_joint_ids: Array
+    row_sides: Array
+    row_dof: Array
+    row_sign: Array
+    row_bound: Array
+    row_valid: Array
+    velocity_space: ArraySpace
+    row_space: ArraySpace
+    row_units: tuple[str, ...] = eqx.field(static=True)
+    nv: int = eqx.field(static=True)
+    capacity: int = eqx.field(static=True)
+    prepared_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        plan: JointVelocityLimitPlan,
+        articulation: PreparedReducedArticulation,
+        /,
+    ) -> None:
+        v_dofs, hinge = reduced_scalar_joint_dofs(
+            articulation, np.asarray(plan.joint_ids), "Joint velocity limit"
+        )
+        lower = np.asarray(plan.lower_velocity)
+        upper = np.asarray(plan.upper_velocity)
+        count = plan.count
+        bounds = np.stack((lower, upper), axis=-1).reshape((-1,))
+        valid = np.isfinite(bounds)
+        prepared_id = canonical_fingerprint(
+            {
+                "kind": "prepared-joint-velocity-limits",
+                "plan": plan.plan_id,
+                "articulation": articulation.prepared_id,
+            }
+        )
+        dtype = np.dtype(articulation.reference_position.dtype)
+        self.plan = plan
+        self.row_joint_ids = jnp.asarray(np.repeat(np.asarray(plan.joint_ids), 2))
+        self.row_sides = jnp.asarray(np.tile(np.asarray([0, 1], dtype=np.int32), count))
+        self.row_dof = jnp.asarray(np.repeat(v_dofs, 2))
+        self.row_sign = jnp.asarray(np.tile(np.asarray([1.0, -1.0], dtype=dtype), count))
+        self.row_bound = jnp.asarray(np.where(valid, bounds, 0.0).astype(dtype))
+        self.row_valid = jnp.asarray(valid)
+        self.velocity_space = articulation.generalized_velocity_space
+        self.row_space = ArraySpace(
+            (2 * count,), dtype=dtype, space_id=f"{prepared_id}:velocity-limit-rows"
+        )
+        self.row_units = tuple(
+            "rad/s" if bool(flag) else "m/s" for flag in np.repeat(hinge, 2)
+        )
+        self.nv = articulation.nv
+        self.capacity = 2 * count
+        self.prepared_id = prepared_id
+
+    def _vector(self, value: ArrayLike, size: int, name: str, /) -> Array:
+        array = jnp.asarray(value)
+        if array.shape != (size,) or not jnp.issubdtype(array.dtype, jnp.floating):
+            raise ValueError(f"{name} must be a floating vector of shape {(size,)}.")
+        return array
+
+    def velocity_gaps(self, generalized_velocity: ArrayLike, /) -> Array:
+        """Signed velocity margins ``v - lower`` and ``upper - v``; masked rows report zero."""
+
+        rate = self._vector(generalized_velocity, self.nv, "generalized_velocity")
+        gap = self.row_sign.astype(rate.dtype) * (
+            rate[self.row_dof] - self.row_bound.astype(rate.dtype)
+        )
+        return jnp.where(self.row_valid, gap, 0.0)
+
+    def row_velocity(self, generalized_velocity: ArrayLike, /) -> Array:
+        """``G v``: signed joint rate of every valid velocity-limit row."""
+
+        rate = self._vector(generalized_velocity, self.nv, "generalized_velocity")
+        return jnp.where(
+            self.row_valid,
+            self.row_sign.astype(rate.dtype) * rate[self.row_dof],
+            0.0,
+        )
+
+    def generalized_impulse(self, row_impulse: ArrayLike, /) -> Array:
+        """``G* p``: generalized impulse produced by velocity-limit row impulses."""
+
+        impulse = self._vector(row_impulse, self.capacity, "row_impulse")
+        signed = jnp.where(
+            self.row_valid, self.row_sign.astype(impulse.dtype) * impulse, 0.0
+        )
+        return jnp.zeros((self.nv,), dtype=impulse.dtype).at[self.row_dof].add(signed)
+
+    def jacobian_operator(
+        self, dtype: DTypeLike | None = None, /
+    ) -> FunctionLinearOperator:
+        """Row Jacobian ``G`` from generalized velocity to velocity-limit rows."""
+
+        if dtype is None:
+            source = self.velocity_space
+            target = self.row_space
+        else:
+            target_dtype = np.dtype(dtype)
+            source = ArraySpace(
+                (self.nv,),
+                dtype=target_dtype,
+                space_id=self.velocity_space.space_id,
+            )
+            target = ArraySpace(
+                (self.capacity,),
+                dtype=target_dtype,
+                space_id=self.row_space.space_id,
+            )
+        return FunctionLinearOperator(
+            self.row_velocity,
+            source=source,
+            target=target,
+            transpose_action=self.generalized_impulse,
+            operator_id=f"{self.prepared_id}:velocity-limit-jacobian",
+        )
+
+
 __all__ = [
     "FixedCapacityUnilateralPlan",
     "JointLimitCertificate",
@@ -1133,7 +1359,9 @@ __all__ = [
     "JointLimitPlan",
     "JointLimitState",
     "JointLimitStepResult",
+    "JointVelocityLimitPlan",
     "PreparedJointLimits",
+    "PreparedJointVelocityLimits",
     "PreparedReducedJointStops",
     "PreparedUnilateralRows",
     "ReducedJointStopPlan",
@@ -1142,7 +1370,7 @@ __all__ = [
     "UnilateralState",
     "UnilateralStepResult",
     "accept_joint_limit_candidate",
-    "joint_limit_candidate",
     "accept_unilateral_candidate",
+    "joint_limit_candidate",
     "unilateral_candidate",
 ]

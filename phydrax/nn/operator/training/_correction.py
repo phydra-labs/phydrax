@@ -17,23 +17,61 @@ from ....typing import checked
 from ..data import (
     function_samples_with_values,
     FunctionSamples,
+    NURBSPatchSamples,
     OperatorBatch,
     OperatorCaseProvenance,
+    OperatorInputSamples,
 )
 from ..sampling import OperatorCase
 from ._dataset import operator_dataset_from_cases, OperatorDataset
 
 
 def _stopped_batch(batch: OperatorBatch, /) -> OperatorBatch:
-    def stopped(samples: FunctionSamples) -> FunctionSamples:
+    def stopped_function(samples: FunctionSamples) -> FunctionSamples:
         return function_samples_with_values(
             samples,
             None if samples.values is None else jax.lax.stop_gradient(samples.values),
         )
 
+    def stopped_input(samples: OperatorInputSamples) -> OperatorInputSamples:
+        if isinstance(samples, NURBSPatchSamples):
+            return NURBSPatchSamples(
+                control_points=jax.lax.stop_gradient(samples.control_points),
+                control_weights=jax.lax.stop_gradient(samples.control_weights),
+                control_param_coords=jax.lax.stop_gradient(samples.control_param_coords),
+                control_mask=samples.control_mask,
+                knot_vectors=tuple(
+                    jax.lax.stop_gradient(kv) for kv in samples.knot_vectors
+                ),
+                knot_masks=samples.knot_masks,
+                degrees=samples.degrees,
+                patch_mask=samples.patch_mask,
+                patch_measure=(
+                    None
+                    if samples.patch_measure is None
+                    else jax.lax.stop_gradient(samples.patch_measure)
+                ),
+                patch_centroids=(
+                    None
+                    if samples.patch_centroids is None
+                    else jax.lax.stop_gradient(samples.patch_centroids)
+                ),
+                patch_features=(
+                    None
+                    if samples.patch_features is None
+                    else jax.lax.stop_gradient(samples.patch_features)
+                ),
+                support_id=samples.support_id,
+                measure_id=samples.measure_id,
+                dtype=samples.geometry_dtype,
+            )
+        return stopped_function(samples)
+
     return OperatorBatch(
-        inputs={name: stopped(samples) for name, samples in batch.inputs.items()},
-        queries={name: stopped(samples) for name, samples in batch.queries.items()},
+        inputs={name: stopped_input(samples) for name, samples in batch.inputs.items()},
+        queries={
+            name: stopped_function(samples) for name, samples in batch.queries.items()
+        },
         case_axes=batch.case_axes,
         case_shape=batch.case_shape,
     )
@@ -41,6 +79,22 @@ def _stopped_batch(batch: OperatorBatch, /) -> OperatorBatch:
 
 def _require_finite_active_inputs(case: OperatorCase, /) -> None:
     for name, samples in case.batch.inputs.items():
+        if isinstance(samples, NURBSPatchSamples):
+            patch_mask = np.asarray(samples.patch_mask, dtype=np.bool_)
+            active_ctrl = (
+                np.asarray(samples.control_mask, dtype=np.bool_) & patch_mask[..., None]
+            )
+            if not np.all(np.isfinite(np.asarray(samples.control_points)[active_ctrl])):
+                raise ValueError(
+                    f"Residual corpus NURBS source {name!r} has non-finite active control points."
+                )
+            if samples.patch_features is not None and not np.all(
+                np.isfinite(np.asarray(samples.patch_features)[patch_mask])
+            ):
+                raise ValueError(
+                    f"Residual corpus NURBS source {name!r} has non-finite active patch features."
+                )
+            continue
         if samples.values is None:
             raise ValueError(f"Residual corpus source {name!r} requires values.")
         values = np.asarray(samples.values)

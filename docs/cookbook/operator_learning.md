@@ -2492,3 +2492,304 @@ loaded operator may enter `LearnedStressBindingPlan`.
 The initial deployment adapter has one fixed feature input and fixed query
 geometry. Runtime conditioning must be represented by declared operator inputs,
 not hidden predictor arguments.
+
+## CAD-Native Transformer Operator (`CANTO`) training and differentiable inverse design
+
+`CANTO` operates directly on rational multi-patch NURBS CAD geometry without
+meshing or voxelization. Use `nurbs_patch_samples_from_untrimmed_atlas` or
+`nurbs_patch_samples_from_split` to convert watertight untrimmed B-Rep atlases
+into `NURBSPatchSamples`, bind them into an `OperatorTask` whose geometry
+source declares `channels=0` and `representation="geometry"`, wrap the trained
+model in `TrainedOperator`, integrate predicted surface pressure and wall shear
+through `integrate_aerodynamic_surface_loads`, and drive watertight CAD shape
+optimization through `CADSurrogateDesignEvaluator` followed by host
+certification with `certify_cad_design`.
+
+!!! example
+    ```python
+    import equinox as eqx
+    import jax
+    import jax.numpy as jnp
+    import jax.random as jr
+    import optax
+    import phydrax as phx
+    from phydrax.applications.compressible_flow import (
+        AerodynamicCADSurfaceFunctional,
+        CompressibleAerodynamicReference,
+        integrate_aerodynamic_surface_loads,
+    )
+    from phydrax.geometry.brep import (
+        FixedTopologyBRepSource,
+        PlanarProfile,
+        ProfileLoop,
+        ProfilePlane,
+        UntrimmedAtlasParameterMap,
+        brep_extrusion,
+        prepare_nurbs_patch_split,
+        prepare_nurbs_quadrature,
+        untrim_brep_model,
+    )
+    from phydrax.geometry.design import (
+        CADSurrogateDesignEvaluator,
+        DesignParameterization,
+        SurfaceCurvatureUpperBound,
+        SurfaceRegularityLowerBound,
+        SurfaceVolumeLowerBound,
+        certify_cad_design,
+    )
+    from phydrax.nn.operator import (
+        CANTO,
+        FunctionSamples,
+        OperatorBatch,
+        OperatorFieldBatch,
+        OperatorFieldSpec,
+        OperatorOutputSpec,
+        OperatorQuerySpec,
+        OperatorTargetBatch,
+        OperatorTask,
+        OperatorTrainingEvidence,
+        nurbs_patch_samples_from_split,
+        stack_operator_batches,
+    )
+    from phydrax.nn.operator.training import (
+        OperatorDTypePolicy,
+        TrainedOperator,
+        fit_operator_normalization,
+    )
+
+    # 1. Author a trimmed multi-loop CAD solid and untrim to a watertight NURBS atlas.
+    si = phx.SpatialCoordinateContract.si()
+    xy = ProfilePlane((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+    outer = ProfileLoop.polygon(((0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)))
+    hole = ProfileLoop.polygon(((1.0, 1.0), (1.0, 3.0), (3.0, 3.0), (3.0, 1.0)))
+    plate = brep_extrusion(
+        PlanarProfile(xy, outer, (hole,)),
+        (0.0, 0.0, 1.0),
+        coordinate_contract=si,
+    )
+    atlas = untrim_brep_model(plate)
+    assert atlas.evidence.accepted and atlas.evidence.watertight
+
+    # 2. Prepare per-span NURBS surface quadrature and exact Boehm patch splitting.
+    quad_plan = prepare_nurbs_quadrature(atlas, rule="gauss_legendre", order=2)
+    split_plan = prepare_nurbs_patch_split(atlas, strategy="area_balanced", target_patches=24)
+
+    # Pack the Boehm-subdivided child patches for nominal and deformed pools.
+    split_samples_a = nurbs_patch_samples_from_split(split_plan, atlas)
+    perturbed_pool = atlas.homogeneous_pool.at[:, 2].add(
+        0.05 * atlas.homogeneous_pool[:, 3]
+    )
+    split_samples_b = nurbs_patch_samples_from_split(
+        split_plan, atlas, homogeneous_pool=perturbed_pool
+    )
+
+    q_state_a = quad_plan.evaluate(atlas)
+    q_state_b = quad_plan.evaluate(atlas, homogeneous_pool=perturbed_pool)
+
+    # 3. Declare an OperatorTask with representation="geometry" for the NURBS input.
+    task = OperatorTask(
+        "cad-surface-loads",
+        revision="1",
+        dimension_basis=("length",),
+        fields=(
+            OperatorFieldSpec(
+                "geometry",
+                channels=0,
+                role="source",
+                source_name="geometry",
+                representation="geometry",
+            ),
+            OperatorFieldSpec(
+                "surface",
+                channels=4,  # packed [pressure, tau_x, tau_y, tau_z]
+                role="target",
+                query_name="surface",
+                dimension=phx.units.DIMENSIONLESS,
+            ),
+        ),
+        queries=(
+            OperatorQuerySpec(
+                "surface",
+                geometry_kind="point_cloud",
+                coordinate_components=("x", "y", "z"),
+                coordinate_dimensions=(
+                    phx.units.LENGTH,
+                    phx.units.LENGTH,
+                    phx.units.LENGTH,
+                ),
+                quadrature="physical_required",
+            ),
+        ),
+    )
+
+    def _make_surface_batch(samples, q_state) -> OperatorBatch:
+        query = FunctionSamples(
+            values=None,
+            coordinates=q_state.coordinates,
+            quadrature_weights=q_state.area_weights,
+            mask=quad_plan.active_mask,
+        )
+        return OperatorBatch(inputs={"geometry": samples}, queries={"surface": query})
+
+    batch = stack_operator_batches(
+        (_make_surface_batch(split_samples_a, q_state_a), _make_surface_batch(split_samples_b, q_state_b))
+    )
+    task.validate_batch(batch)
+
+    # Synthetic surface pressure + viscous traction targets on quadrature points.
+    def _synthetic_surface_field(q_state) -> jax.Array:
+        p = 101325.0 + 150.0 * jnp.cos(0.5 * q_state.coordinates[:, 0])
+        tau = jnp.stack(
+            (
+                2.5 * jnp.ones_like(p),
+                jnp.zeros_like(p),
+                jnp.zeros_like(p),
+            ),
+            axis=-1,
+        )
+        return jnp.concatenate((p[:, None], tau), axis=-1)
+
+    target_values = jnp.stack(
+        (_synthetic_surface_field(q_state_a), _synthetic_surface_field(q_state_b)),
+        axis=0,
+    )
+    targets = OperatorTargetBatch(
+        {
+            "surface": OperatorFieldBatch(
+                target_values,
+                query_name="surface",
+                spec=OperatorOutputSpec(4),
+            )
+        },
+        case_axes=batch.case_axes,
+        case_shape=batch.case_shape,
+    )
+
+    # 4. Fit training normalization, then train CANTO on normalized batches and targets.
+    normalization = fit_operator_normalization(
+        batch,
+        targets,
+        normalize_coordinates=True,
+        fields=task.fields,
+    )
+    norm_batch = normalization.normalize_batch(batch)
+    norm_target_values = normalization.normalize_targets(targets).field("surface").values
+
+    canto = CANTO(
+        coord_dim=3,
+        param_dim=2,
+        surface_out_channels=4,
+        surface_query_key="surface",
+        width=16,
+        geometry_depth=1,
+        physics_depth=1,
+        decoder_depth=1,
+        num_heads=2,
+        feed_forward_multiplier=2.0,
+        control_latents=2,
+        knot_latents=1,
+        measure_mode="area",
+        key=jr.key(0),
+    )
+    optimizer = optax.adam(1.0e-3)
+    opt_state = optimizer.init(eqx.filter(canto, eqx.is_inexact_array))
+
+    def _train_loss(model: CANTO) -> jax.Array:
+        pred = model(norm_batch)
+        weights = norm_batch.query("surface").quadrature_weights
+        err_sq = jnp.sum((pred - norm_target_values) ** 2, axis=-1)
+        return jnp.mean(jnp.sum(err_sq * weights, axis=-1) / jnp.sum(weights, axis=-1))
+
+    for _ in range(3):
+        _, grads = eqx.filter_value_and_grad(_train_loss)(canto)
+        updates, opt_state = optimizer.update(
+            grads, opt_state, eqx.filter(canto, eqx.is_inexact_array)
+        )
+        canto = eqx.apply_updates(canto, updates)
+
+    surface_port = task.field_by_name["surface"].value_port()
+    trained = TrainedOperator(
+        canto,
+        task,
+        training_evidence=OperatorTrainingEvidence(regime="task_specific"),
+        output_ports={"surface": surface_port},
+        port_mapping=phx.PortMapping(
+            outputs=((surface_port.port_id, surface_port.port_id),)
+        ),
+        normalization=normalization,
+        dtype_policy=OperatorDTypePolicy(
+            parameter_dtype="float64", compute_dtype="float64"
+        ),
+    )
+
+    # 5. Integrate predicted surface tractions into aerodynamic forces and moments.
+    aero_ref = CompressibleAerodynamicReference(
+        101325.0,
+        1.225,
+        30.0,
+        16.0,
+        4.0,
+        (2.0, 2.0, 0.5),
+        jnp.eye(3, dtype=jnp.float64),
+    )
+    single_pred = trained.predict(_make_surface_batch(split_samples_a, q_state_a))
+    packed = single_pred.field("surface").values
+    loads = integrate_aerodynamic_surface_loads(
+        q_state_a.coordinates,
+        q_state_a.normals,
+        q_state_a.area_weights,
+        packed[:, 0],
+        packed[:, 1:],
+        aero_ref,
+        normal_orientation="body_outward",
+    )
+    assert bool(loads.finite)
+
+    # 6. Differentiable watertight CAD inverse design with frozen surrogate and constraints.
+    untrimmed_model = atlas.to_brep_model()
+    param_map = UntrimmedAtlasParameterMap(atlas, weight_lower_bound=1.0e-4)
+    compiled = FixedTopologyBRepSource(
+        untrimmed_model,
+        parameter_map=param_map,
+        quadrature_plan=quad_plan,
+    ).compile()
+    parameterization = DesignParameterization(compiled.state)
+    functional = AerodynamicCADSurfaceFunctional(
+        aero_ref,
+        drag_axis=0,
+        lift_axis=2,
+        maximum_lift=0.5,
+        pressure_field_name="surface",
+        viscous_field_name="surface",
+    )
+    evaluator = CADSurrogateDesignEvaluator(
+        trained,
+        compiled,
+        parameterization,
+        quad_plan,
+        functional,
+        surface_split=split_plan,
+        surface_anchor_input_name=None,
+        geometric_constraints=(
+            SurfaceVolumeLowerBound(10.0, quad_plan, scale=10.0),
+            SurfaceRegularityLowerBound(1.0e-3, quad_plan, scale=1.0),
+            SurfaceCurvatureUpperBound(10.0, quad_plan, kind="principal", scale=10.0),
+        ),
+    )
+    x0 = parameterization.initial_coordinates
+    cd0, grad_cd = jax.value_and_grad(lambda x: evaluator.evaluate(x).objective)(x0)
+    assert bool(jnp.isfinite(cd0)) and bool(jnp.all(jnp.isfinite(grad_cd)))
+    problem = evaluator.minimization_problem(problem_id="canto-plate-drag-min")
+
+    # 7. Independently certify the final concrete NURBS B-Rep on the host.
+    certification = certify_cad_design(untrimmed_model, volume_relative_tolerance=1.0e-6)
+    assert certification.accepted
+    ```
+
+!!! note
+    `CADSurrogateDesignEvaluator` freezes the surrogate under `ExplicitFreeze`
+    and `jax.lax.stop_gradient`, so design gradients flow strictly into the
+    watertight `UntrimmedAtlasParameterMap` homogeneous pool. For high-fidelity
+    trust-region anchoring, expose `evaluator.anchored_response_model()` to
+    `phydrax.optim.AnchoredTargetProblem`; see
+    [Differentiable fixed-topology geometry](../guides_differentiable_geometry.md#differentiable-cad-native-surrogate-inverse-design).

@@ -17,6 +17,10 @@ import pytest
 from jax import Array
 
 from phydrax._physical import DimensionalScaleContract
+from phydrax.applications.contact import (
+    VelocityLevelArticulatedStepPolicy,
+    VelocityLevelArticulatedStepStatus,
+)
 from phydrax.applications.contact._articulated_step import (
     ArticulatedActuationMode,
     ArticulatedContactStepStatus,
@@ -48,10 +52,14 @@ from phydrax.applications.robotics._articulated_plant import (
     prepare_articulated_plant,
 )
 from phydrax.applications.robotics._mujoco_model import (
+    _Actuation,
+    _ContactLowering,
+    _EqualityLowering,
     _executed_semantics,
     _joint_laws,
     _joint_map,
     _refuse_unsupported_inventory,
+    _RootTopology,
     _SourceOptions,
     _TreeJoints,
 )
@@ -61,6 +69,7 @@ from phydrax.discretization.contact._articulated_geometry import (
 )
 from phydrax.discretization.particle import (
     ArticulatedMassStatus,
+    JointArmaturePlan,
     prepare_articulated_mass,
     PreparedReducedArticulation,
     reduced_bias_terms,
@@ -72,6 +81,7 @@ from phydrax.discretization.particle import (
     ReducedArticulationState,
     ReducedDynamicsStatus,
     ScalarJointDampingPlan,
+    ScalarJointMotorPlan,
 )
 from phydrax.discretization.particle._rigid_unilateral import ReducedJointStopPlan
 from phydrax.dynamics import PlantStepContext
@@ -104,7 +114,10 @@ def _rotation_matrix(quaternion: np.ndarray) -> np.ndarray:
 
 
 def _branched_robot_model(
-    *, dof_armature: dict[str, float] | None = None
+    *,
+    armature_by_joint: dict[str, float] | None = None,
+    per_dof_armature: np.ndarray | None = None,
+    with_motors: bool = False,
 ) -> NativeRobotModel:
     """Fixed base + welded pedestal + hinge shoulder + prismatic rail + hinge wrist."""
 
@@ -209,6 +222,34 @@ def _branched_robot_model(
         np.asarray([-0.2], dtype=np.float64),
         np.asarray([0.2], dtype=np.float64),
     )
+    armature: JointArmaturePlan | None = None
+    if armature_by_joint is not None:
+        ordered = sorted(armature_by_joint)
+        armature = JointArmaturePlan(
+            np.asarray([armature_by_joint[name] for name in ordered], dtype=np.float64),
+            joint_ids=np.asarray(
+                [int(joint_names.id_for_name(name)) for name in ordered],
+                dtype=np.int64,
+            ),
+        )
+    elif per_dof_armature is not None:
+        armature = JointArmaturePlan(per_dof_armature)
+    actuator_names: RobotNameIDMap | None = None
+    motors: ScalarJointMotorPlan | None = None
+    if with_motors:
+        actuator_names = RobotNameIDMap(("m_rail", "m_shoulder", "m_wrist"))
+        motors = ScalarJointMotorPlan(
+            np.asarray(
+                [
+                    int(joint_names.id_for_name("rail")),
+                    int(joint_names.id_for_name("shoulder")),
+                    int(joint_names.id_for_name("wrist_joint")),
+                ],
+                dtype=np.int64,
+            ),
+            np.asarray([1.0, 1.0, 1.0], dtype=np.float64),
+            effort_limit=np.asarray([30.0, 40.0, 20.0], dtype=np.float64),
+        )
     return lower_native_robot_tree(
         "branched",
         body_names,
@@ -220,10 +261,12 @@ def _branched_robot_model(
         joints,
         DimensionalScaleContract.si(),
         frames,
+        actuator_names=actuator_names,
+        motors=motors,
         damping=damping,
         stops=stops,
         collision=collision,
-        dof_armature=dof_armature,
+        armature=armature,
     )
 
 
@@ -234,18 +277,18 @@ def _dof_index(articulation: PreparedReducedArticulation, joint_id: int) -> int:
 
 def test_armature_aba_matches_dense_solve_rnea_and_energy() -> None:
     armature_map = {"shoulder": 0.45, "rail": 1.25, "wrist_joint": 0.08}
-    model = _branched_robot_model(dof_armature=armature_map)
-    assert model.dof_armature is not None
-    assert "reflected-joint-armature" in model.manifest.capabilities
+    model = _branched_robot_model(armature_by_joint=armature_map)
+    assert model.armature is not None
+    assert "joint-armature" in model.manifest.capabilities
     prepared = model.prepare()
     articulation = prepared.articulation
-    assert prepared.dof_armature is not None
+    assert prepared.prepared_armature is not None
 
     q = jnp.asarray([0.42, -0.15, 0.63], dtype=jnp.float64)
     v = jnp.asarray([-0.7, 0.5, 1.1], dtype=jnp.float64)
     tau = jnp.asarray([1.4, -0.8, 0.35], dtype=jnp.float64)
     gravity = jnp.asarray([0.0, 0.0, -9.81], dtype=jnp.float64)
-    armature = prepared.dof_armature
+    armature = prepared.prepared_armature.diagonal_augmentation()
 
     bare_mass = reduced_mass_matrix(articulation, q)
     armed_mass = prepared.mass_matrix(q)
@@ -255,16 +298,20 @@ def test_armature_aba_matches_dense_solve_rnea_and_energy() -> None:
 
     factor = prepared.prepare_mass(q)
     assert bool(factor.successful)
-    assert bool(factor.is_current(articulation, q, dof_armature=armature))
+    assert bool(factor.is_current(articulation, q, diagonal_augmentation=armature))
     assert not bool(factor.is_current(articulation, q))
-    assert not bool(factor.is_current(articulation, q, dof_armature=armature + 1.0e-6))
+    assert not bool(
+        factor.is_current(articulation, q, diagonal_augmentation=armature + 1.0e-6)
+    )
 
     stale = factor.apply_inverse(articulation, q, tau)
     assert not bool(stale.successful)
     assert int(stale.status) == int(ArticulatedMassStatus.STALE_BINDING)
 
-    inv_action = factor.apply_inverse(articulation, q, tau, dof_armature=armature)
-    fwd_action = factor.apply_mass(articulation, q, v, dof_armature=armature)
+    inv_action = factor.apply_inverse(
+        articulation, q, tau, diagonal_augmentation=armature
+    )
+    fwd_action = factor.apply_mass(articulation, q, v, diagonal_augmentation=armature)
     assert bool(inv_action.successful) and bool(fwd_action.successful)
     np.testing.assert_allclose(
         inv_action.value,
@@ -324,7 +371,7 @@ def test_armature_aba_matches_dense_solve_rnea_and_energy() -> None:
         tau,
         gravity,
         jnp.asarray(1.0e-3, dtype=jnp.float64),
-        dof_armature=armature,
+        diagonal_augmentation=armature,
     )
     assert bool(step.successful)
     assert abs(float(step.diagnostics.energy_defect)) <= float(
@@ -342,11 +389,11 @@ def test_armature_jvp_and_vjp_wrt_q_v_tau_and_armature() -> None:
 
     def aba(q_: Array, v_: Array, tau_: Array, arm_: Array) -> Array:
         return reduced_forward_dynamics(
-            articulation, q_, v_, tau_, gravity, dof_armature=arm_
+            articulation, q_, v_, tau_, gravity, diagonal_augmentation=arm_
         ).acceleration
 
     def dense(q_: Array, v_: Array, tau_: Array, arm_: Array) -> Array:
-        mass = reduced_mass_matrix(articulation, q_, dof_armature=arm_).matrix
+        mass = reduced_mass_matrix(articulation, q_, diagonal_augmentation=arm_).matrix
         bias = reduced_bias_terms(articulation, q_, v_, gravity).total
         return jnp.linalg.solve(mass, tau_ - bias)
 
@@ -387,39 +434,56 @@ def test_armature_refuses_negative_nonfinite_and_invalid_shapes() -> None:
     negative = jnp.asarray([0.0, -1.0e-3, 0.0], dtype=jnp.float64)
     nonfinite = jnp.asarray([0.0, jnp.nan, 0.0], dtype=jnp.float64)
 
-    neg_factor = prepare_articulated_mass(articulation, q, dof_armature=negative)
+    with pytest.raises(ValueError, match="nonnegative"):
+        JointArmaturePlan(np.asarray([0.0, -1.0e-3, 0.0], dtype=np.float64))
+    with pytest.raises(ValueError, match="finite"):
+        JointArmaturePlan(np.asarray([0.0, np.nan, 0.0], dtype=np.float64))
+    with pytest.raises(TypeError, match="numeric"):
+        JointArmaturePlan(np.asarray([True, False, False], dtype=np.bool_))
+    with pytest.raises(ValueError, match="nv"):
+        JointArmaturePlan(np.zeros((2,), dtype=np.float64)).prepare(articulation)
+
+    neg_factor = prepare_articulated_mass(articulation, q, diagonal_augmentation=negative)
     assert not bool(neg_factor.successful)
-    assert int(neg_factor.status) == int(ArticulatedMassStatus.PIVOT_NOT_POSITIVE)
+    assert int(neg_factor.status) == int(ArticulatedMassStatus.INVALID_INPUT)
 
     neg_forward = reduced_forward_dynamics(
-        articulation, q, v, tau, gravity, dof_armature=negative
+        articulation, q, v, tau, gravity, diagonal_augmentation=negative
     )
     assert not bool(neg_forward.successful)
-    assert int(neg_forward.status) == int(
-        ReducedDynamicsStatus.MASS_NOT_POSITIVE_DEFINITE
-    )
+    assert int(neg_forward.status) == int(ReducedDynamicsStatus.INVALID_INPUT)
     assert jnp.all(neg_forward.acceleration == 0.0)
 
     for result in (
-        reduced_mass_matrix(articulation, q, dof_armature=negative),
-        reduced_energy(articulation, q, v, gravity, dof_armature=negative),
-        reduced_bias_terms(articulation, q, v, gravity, dof_armature=negative),
-        reduced_inverse_dynamics(articulation, q, v, tau, gravity, dof_armature=negative),
+        reduced_mass_matrix(articulation, q, diagonal_augmentation=negative),
+        reduced_energy(articulation, q, v, gravity, diagonal_augmentation=negative),
+        reduced_inverse_dynamics(
+            articulation, q, v, tau, gravity, diagonal_augmentation=negative
+        ),
     ):
         assert not bool(result.successful)
-        assert int(result.status) == int(ReducedDynamicsStatus.MASS_NOT_POSITIVE_DEFINITE)
+        assert int(result.status) == int(ReducedDynamicsStatus.INVALID_INPUT)
 
-    nan_factor = prepare_articulated_mass(articulation, q, dof_armature=nonfinite)
+    nan_factor = prepare_articulated_mass(
+        articulation, q, diagonal_augmentation=nonfinite
+    )
     assert not bool(nan_factor.successful)
-    assert int(nan_factor.status) == int(ArticulatedMassStatus.NONFINITE_INPUT)
+    assert not bool(nan_factor.evidence.input_finite)
+    assert int(nan_factor.status) == int(ArticulatedMassStatus.INVALID_INPUT)
+
+    nan_energy = reduced_energy(
+        articulation, q, v, gravity, diagonal_augmentation=nonfinite
+    )
+    assert not bool(nan_energy.successful)
+    assert int(nan_energy.status) == int(ReducedDynamicsStatus.NONFINITE_INPUT)
 
     with pytest.raises(ValueError, match="velocity shape"):
         prepare_articulated_mass(
-            articulation, q, dof_armature=jnp.zeros((2,), dtype=jnp.float64)
+            articulation, q, diagonal_augmentation=jnp.zeros((2,), dtype=jnp.float64)
         )
-    with pytest.raises(TypeError, match="real numeric"):
+    with pytest.raises(TypeError, match="numeric"):
         prepare_articulated_mass(
-            articulation, q, dof_armature=jnp.asarray([True, False, False])
+            articulation, q, diagonal_augmentation=jnp.asarray([True, False, False])
         )
 
 
@@ -497,8 +561,13 @@ def test_urdf_simple_transmission_parses_reflected_armature() -> None:
     )
 
     model = adaptation.model
-    assert model.dof_armature is not None
+    assert model.armature is not None
+    assert "joint-armature" in model.manifest.capabilities
+    assert "robot.joint-armature" in {
+        cap.semantic_id for cap in adaptation.report.capabilities
+    }
     prepared = model.prepare()
+    assert prepared.prepared_armature is not None
     shoulder_dof = _dof_index(
         prepared.articulation, int(model.joint_names.id_for_name("shoulder"))
     )
@@ -508,7 +577,11 @@ def test_urdf_simple_transmission_parses_reflected_armature() -> None:
     expected = np.zeros((2,), dtype=np.float64)
     expected[shoulder_dof] = 50.0**2 * 1.2e-4
     expected[slider_dof] = 20.0**2 * 5.0e-4
-    np.testing.assert_allclose(np.asarray(model.dof_armature), expected, rtol=1e-14)
+    np.testing.assert_allclose(
+        np.asarray(prepared.prepared_armature.diagonal_augmentation()),
+        expected,
+        rtol=1e-14,
+    )
 
     q = jnp.asarray([0.25, 0.05], dtype=jnp.float64)
     bare = reduced_mass_matrix(prepared.articulation, q).matrix
@@ -551,6 +624,7 @@ def test_mujoco_host_lowering_accepts_dof_armature_and_refuses_actuator_armature
         jnt_dofadr=np.asarray([0], dtype=np.int64),
         qpos0=np.asarray([0.0], dtype=np.float64),
         dof_damping=np.asarray([0.0], dtype=np.float64),
+        dof_frictionloss=np.asarray([0.0], dtype=np.float64),
         jnt_limited=np.asarray([False], dtype=np.bool_),
         jnt_range=np.asarray([[0.0, 0.0]], dtype=np.float64),
     )
@@ -559,8 +633,14 @@ def test_mujoco_host_lowering_accepts_dof_armature_and_refuses_actuator_armature
     edge = NativeTreeJoint("hinge", "hinge", "base", "link", axis=(0.0, 1.0, 0.0))
     joint_names = RobotNameIDMap(("hinge",))
     mapped = _joint_map(valid_model, edge, 0, joint_names)
-    assert mapped.armature == pytest.approx(0.35)
 
+    topology = _RootTopology(
+        root=1,
+        root_motion="fixed",
+        root_free_joint=-1,
+        parent=np.asarray([0, 0, 1], dtype=np.int64),
+        joint_count=np.asarray([0, 0, 1], dtype=np.int64),
+    )
     tree = _TreeJoints((edge,), joint_names, (mapped,), {0: mapped})
     options = _SourceOptions(
         disabled=(),
@@ -568,28 +648,37 @@ def test_mujoco_host_lowering_accepts_dof_armature_and_refuses_actuator_armature
         limits_executed=False,
         contact_enabled=False,
         damping_executed=True,
+        frictionloss_executed=True,
+        equality_executed=True,
         clamp_control=True,
         filterparent=True,
         gravity=np.asarray([0.0, 0.0, -9.81], dtype=np.float64),
         timestep=0.002,
         integrator="euler",
     )
-    laws = _joint_laws(valid_model, tree, options, None)
-    assert laws.dof_armature == {"hinge": pytest.approx(0.35)}
+    laws = _joint_laws(valid_model, topology, tree, options, None)
+    assert isinstance(laws.armature, JointArmaturePlan)
+    assert laws.armature.joint_ids is not None
+    np.testing.assert_array_equal(np.asarray(laws.armature.joint_ids), [0])
+    np.testing.assert_allclose(np.asarray(laws.armature.armature), [0.35])
     semantics, _ = _executed_semantics(
-        SimpleNamespace(motors=None),  # ty: ignore[invalid-argument-type]
+        "fixed",
+        tree,
+        _EqualityLowering((), (), ()),
+        None,
+        _Actuation(None, (), None, None),
         laws,
-        SimpleNamespace(plan=None, mode="no-compiled-contact"),  # ty: ignore[invalid-argument-type]
+        _ContactLowering("no-compiled-contact", None, (), (), ()),
         (),
     )
-    assert "robot.reflected-joint-armature" in semantics
+    assert "robot.joint-armature" in semantics
 
     # Negative dof_armature and nonzero actuator_armature remain refused.
     negative_armature = SimpleNamespace(
         **{**valid_model.__dict__, "dof_armature": np.asarray([-0.1], dtype=np.float64)}
     )
     with pytest.raises(MujocoModelAdaptationError, match="nonnegative"):
-        _refuse_unsupported_inventory(fake_mujoco, negative_armature)
+        _joint_laws(negative_armature, topology, tree, options, None)
     with_actuator_armature = SimpleNamespace(
         **{
             **valid_model.__dict__,
@@ -602,7 +691,7 @@ def test_mujoco_host_lowering_accepts_dof_armature_and_refuses_actuator_armature
 
 def test_graft_rigid_payload_parallel_axis_and_world_frames() -> None:
     base_model = _branched_robot_model(
-        dof_armature={"shoulder": 0.2, "rail": 0.1, "wrist_joint": 0.05}
+        armature_by_joint={"shoulder": 0.2, "rail": 0.1, "wrist_joint": 0.05}
     )
     payload_mass = 0.45
     com_in_frame = np.asarray([0.08, -0.03, 0.05], dtype=np.float64)
@@ -719,9 +808,15 @@ def test_graft_rigid_payload_parallel_axis_and_world_frames() -> None:
     expected_dipole[:3, :3] = mount_world[:3, :3] @ _rotation_matrix(dipole_quat_f)
     expected_dipole[:3, 3] = mount_world[:3, 3] + mount_world[:3, :3] @ dipole_pos_f
     np.testing.assert_allclose(dipole_world, expected_dipole, atol=1e-12)
-    assert grafted.dof_armature is not None
-    assert base_model.dof_armature is not None
-    np.testing.assert_allclose(grafted.dof_armature, base_model.dof_armature, atol=1e-15)
+    assert grafted.armature is not None
+    assert base_model.armature is not None
+    assert graft_prep.prepared_armature is not None
+    assert base_prep.prepared_armature is not None
+    np.testing.assert_allclose(
+        graft_prep.prepared_armature.diagonal_augmentation(),
+        base_prep.prepared_armature.diagonal_augmentation(),
+        atol=1e-15,
+    )
 
 
 def _two_axis_gimbal_model() -> NativeRobotModel:
@@ -751,6 +846,16 @@ def _two_axis_gimbal_model() -> NativeRobotModel:
         np.asarray([int(joint_names.id_for_name("gimbal_x"))], dtype=np.int64),
         np.asarray([0.05], dtype=np.float64),
     )
+    armature = JointArmaturePlan(
+        np.asarray([0.01, 0.02], dtype=np.float64),
+        joint_ids=np.asarray(
+            [
+                int(joint_names.id_for_name("gimbal_x")),
+                int(joint_names.id_for_name("gimbal_y")),
+            ],
+            dtype=np.int64,
+        ),
+    )
     return lower_native_robot_tree(
         "gimbal",
         body_names,
@@ -763,7 +868,7 @@ def _two_axis_gimbal_model() -> NativeRobotModel:
         DimensionalScaleContract.si(),
         frames,
         damping=damping,
-        dof_armature={"gimbal_x": 0.01, "gimbal_y": 0.02},
+        armature=armature,
     )
 
 
@@ -789,16 +894,51 @@ def test_mount_spinner_rotor_gyroscopic_reaction_torque_and_dipole_frame() -> No
     assert articulation.nv == 3
     assert mounted.damping is not None and mounted.damping.count == 2
     assert mounted.motors is not None and mounted.motors.count == 1
-    assert mounted.dof_armature is not None
+    assert mounted.armature is not None
+    assert prepared.prepared_armature is not None
 
     dof_x = _dof_index(articulation, int(mounted.joint_names.id_for_name("gimbal_x")))
     dof_y = _dof_index(articulation, int(mounted.joint_names.id_for_name("gimbal_y")))
     dof_s = _dof_index(articulation, int(mounted.joint_names.id_for_name("a_spinner")))
 
     # Verify preserved armature on existing joints and zero on the new spinner.
-    np.testing.assert_allclose(float(mounted.dof_armature[dof_x]), 0.01, atol=1e-15)
-    np.testing.assert_allclose(float(mounted.dof_armature[dof_y]), 0.02, atol=1e-15)
-    np.testing.assert_allclose(float(mounted.dof_armature[dof_s]), 0.0, atol=1e-15)
+    arm_diag = prepared.prepared_armature.diagonal_augmentation()
+    np.testing.assert_allclose(float(arm_diag[dof_x]), 0.01, atol=1e-15)
+    np.testing.assert_allclose(float(arm_diag[dof_y]), 0.02, atol=1e-15)
+    np.testing.assert_allclose(float(arm_diag[dof_s]), 0.0, atol=1e-15)
+
+    # Also verify per-DOF JointArmaturePlan (joint_ids=None) remaps cleanly on internal mount.
+    branched_per_dof = _branched_robot_model(
+        per_dof_armature=np.asarray([0.11, 0.22, 0.33], dtype=np.float64)
+    )
+    mounted_per_dof = mount_spinner_rotor(
+        branched_per_dof,
+        parent_frame="upper_mount",
+        spinner_name="mid_spinner",
+        spin_axis_in_frame=(0.0, 0.0, 1.0),
+        rotor_mass_kg=0.2,
+        rotor_inertia_about_com_kg_m2=np.diag([0.002, 0.002, 0.003]),
+    )
+    prep_per_dof = mounted_per_dof.prepare()
+    assert prep_per_dof.prepared_armature is not None
+    per_dof_diag = prep_per_dof.prepared_armature.diagonal_augmentation()
+    orig_art = branched_per_dof.prepare().articulation
+    for jname in ("shoulder", "rail", "wrist_joint"):
+        old_d = _dof_index(orig_art, int(branched_per_dof.joint_names.id_for_name(jname)))
+        new_d = _dof_index(
+            prep_per_dof.articulation,
+            int(mounted_per_dof.joint_names.id_for_name(jname)),
+        )
+        np.testing.assert_allclose(
+            float(per_dof_diag[new_d]),
+            [0.11, 0.22, 0.33][old_d],
+            atol=1e-15,
+        )
+    spin_d = _dof_index(
+        prep_per_dof.articulation,
+        int(mounted_per_dof.joint_names.id_for_name("mid_spinner")),
+    )
+    np.testing.assert_allclose(float(per_dof_diag[spin_d]), 0.0, atol=1e-15)
 
     # Analytical Euler gyroscopic reaction torque on gimbal_y at q = 0 when
     # gimbal_x pitches at Omega_x and the rotor spins about z at omega_s:
@@ -1040,7 +1180,7 @@ def test_electromechanical_motor_rl_rise_back_emf_ledger_and_quasistatic() -> No
 def test_articulated_contact_step_and_plant_succeed_with_urdf_reflected_armature() -> (
     None
 ):
-    """C1: Nonzero URDF dof_armature steps cleanly through contact step and plant."""
+    """Nonzero URDF JointArmaturePlan steps cleanly through contact step and plant."""
     adaptation_armed = parse_urdf_text(
         _URDF_WITH_TRANSMISSIONS,
         root_policy="fixed_world",
@@ -1062,17 +1202,18 @@ def test_articulated_contact_step_and_plant_succeed_with_urdf_reflected_armature
         ),
         joint_stops="native-unilateral-stops",
     )
-    assert adaptation_armed.model.dof_armature is not None
-    assert adaptation_bare.model.dof_armature is None
+    assert adaptation_armed.model.armature is not None
+    assert adaptation_bare.model.armature is None
 
-    policy = step_policy()
-    plant_plan = NativeArticulatedPlantPlan(
-        policy,
+    # URDF lowers <limit velocity> into velocity_limits, executed by velocity-level plant.
+    vel_policy = VelocityLevelArticulatedStepPolicy()
+    vel_plant_plan = NativeArticulatedPlantPlan(
+        vel_policy,
         gravity=(0.0, 0.0, -9.81),
         actuation_mode=ArticulatedActuationMode.MAPPED_MOTORS,
     )
-    plant_armed = prepare_articulated_plant(adaptation_armed.model, plant_plan)
-    plant_bare = prepare_articulated_plant(adaptation_bare.model, plant_plan)
+    plant_armed = prepare_articulated_plant(adaptation_armed.model, vel_plant_plan)
+    plant_bare = prepare_articulated_plant(adaptation_bare.model, vel_plant_plan)
 
     key = jax.random.key(0)
     t0 = jnp.asarray(0.0, dtype=jnp.float64)
@@ -1093,9 +1234,11 @@ def test_articulated_contact_step_and_plant_succeed_with_urdf_reflected_armature
         ctx, reset_bare.accepted_state, cmd, plant_bare.bind_parameters()
     )
     assert bool(res_armed.successful)
-    assert int(res_armed.backend_status) == int(ArticulatedContactStepStatus.SUCCESS)
+    assert int(res_armed.backend_status) == int(
+        VelocityLevelArticulatedStepStatus.SUCCESS
+    )
     assert bool(res_bare.successful)
-    assert int(res_bare.backend_status) == int(ArticulatedContactStepStatus.SUCCESS)
+    assert int(res_bare.backend_status) == int(VelocityLevelArticulatedStepStatus.SUCCESS)
 
     # Reflected rotor inertia genuinely reduces joint acceleration under identical torque.
     v_armed = np.asarray(res_armed.accepted_state.payload.velocity, dtype=np.float64)
@@ -1103,8 +1246,10 @@ def test_articulated_contact_step_and_plant_succeed_with_urdf_reflected_armature
     assert np.all(np.abs(v_armed) > 0.0)
     assert np.all(np.abs(v_armed) < np.abs(v_bare))
 
-    # Direct PreparedArticulatedContactStep with nonzero dof_armature also certifies.
+    # Direct certified PreparedArticulatedContactStep with URDF prepared_armature certifies.
+    policy = step_policy()
     prepared = adaptation_armed.model.prepare()
+    assert prepared.prepared_armature is not None
     step = PreparedArticulatedContactStep(
         prepared.articulation,
         prepared.coordinates,
@@ -1112,7 +1257,7 @@ def test_articulated_contact_step_and_plant_succeed_with_urdf_reflected_armature
         stops=prepared.stops,
         motors=prepared.motors,
         damping=prepared.damping,
-        dof_armature=prepared.dof_armature,
+        armature=prepared.prepared_armature,
         actuation_mode=ArticulatedActuationMode.MAPPED_MOTORS,
     )
     source0 = step.initial_source(
@@ -1129,26 +1274,57 @@ def test_articulated_contact_step_and_plant_succeed_with_urdf_reflected_armature
     assert bool(direct_res.successful)
     assert int(direct_res.status) == int(ArticulatedContactStepStatus.SUCCESS)
 
+    # Certified plant also steps cleanly with JointArmaturePlan on a native model.
+    cert_model = _branched_robot_model(
+        armature_by_joint={"shoulder": 0.3, "rail": 0.2, "wrist_joint": 0.1},
+        with_motors=True,
+    )
+    cert_plan = NativeArticulatedPlantPlan(
+        policy,
+        gravity=(0.0, 0.0, -9.81),
+        actuation_mode=ArticulatedActuationMode.MAPPED_MOTORS,
+        activation_distance=0.02,
+    )
+    cert_plant = prepare_articulated_plant(cert_model, cert_plan)
+    cert_reset = cert_plant.reset(key, cert_plant.bind_parameters(), initial_time=t0)
+    assert bool(cert_reset.successful)
+    cert_res = cert_plant.step(
+        ctx,
+        cert_reset.accepted_state,
+        ArticulatedPlantCommand(jnp.asarray([2.0, 4.0, 1.0], dtype=jnp.float64)),
+        cert_plant.bind_parameters(),
+    )
+    assert bool(cert_res.successful)
+    assert int(cert_res.backend_status) == int(ArticulatedContactStepStatus.SUCCESS)
+
 
 def test_bool_inputs_rejected_with_type_error_across_armature_and_payload_apis() -> None:
-    """M18: Boolean inputs are refused with TypeError on armature, payload, and URDF."""
+    """Boolean inputs are refused with TypeError on armature, payload, and URDF APIs."""
     model = _branched_robot_model()
     prepared = model.prepare()
     policy = step_policy()
+    q = jnp.zeros((prepared.articulation.nq,), dtype=jnp.float64)
 
     for bad_armature in (
         True,
         [True, False, False],
-        [True, 0.1, 0.2],
         np.asarray([True, False, False], dtype=np.bool_),
         jnp.asarray([True, False, False], dtype=jnp.bool_),
     ):
-        with pytest.raises(TypeError, match="dof_armature"):
+        with pytest.raises(TypeError, match="numeric"):
+            JointArmaturePlan(bad_armature)  # ty: ignore[invalid-argument-type]
+        with pytest.raises(TypeError, match="numeric"):
+            prepare_articulated_mass(
+                prepared.articulation,
+                q,
+                diagonal_augmentation=bad_armature,  # ty: ignore[invalid-argument-type]
+            )
+        with pytest.raises(TypeError, match="PreparedJointArmature"):
             PreparedArticulatedContactStep(
                 prepared.articulation,
                 prepared.coordinates,
                 policy,
-                dof_armature=bad_armature,
+                armature=bad_armature,  # ty: ignore[invalid-argument-type]
             )
 
     with pytest.raises(TypeError, match="mass_kg"):

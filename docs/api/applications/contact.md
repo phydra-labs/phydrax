@@ -61,28 +61,39 @@ fallback. Actions, recertification and revision matching use operator actions
 only. Restitution and compliance remain available to the fixed-route APIs.
 
 `ContactBlockLayout` is a fixed-width block layout prepared on the host. Each
-block declares a `ContactBlockLaw` (`COULOMB` or `NORMAL_ONLY`), a typed
+block declares a `ContactBlockLaw` (`COULOMB`, `NORMAL_ONLY`, `BILATERAL`,
+`BOX`, `COULOMB_TORSIONAL`, or `COULOMB_SPATIAL`), a typed
 `ContactBlockIdentity` (`CONTACT_ROUTE` or `JOINT_STOP`; keys of different
 owners never compare), an active-component mask and a physical unit family.
 `ContactBlockLayout.mixed(contacts, stop_unit_families, family_count=...)`
 places Coulomb contact blocks before normal-only stop blocks with width three.
 A normal-only stop is not a Coulomb block with zero friction: padded components
-satisfy `p_component = 0` and `project_contact_blocks` zeroes them.
+satisfy `p_component = 0` and `project_contact_blocks` zeroes them. Optional
+tensile `adhesion` shifts unilateral cones to `p_n + a_max >= 0`, and
+`kelvin_voigt_contact_compliance` constructs gap-gated implicit Kelvin--Voigt
+compliance (`c_eff = 0` for open gaps). `AnyContactConeSolverPlan` is the closed
+union of supported cone solver plans (`ContactConeSolverPlan`,
+`SAPContactSolverPlan`, `SemismoothContactSolverPlan`,
+`PrimalDualContactSolverPlan`, and `MatrixFreePGSContactSolverPlan`).
 
-`ContactCertificatePolicy` declares per-family reference velocities and
-impulse, law-velocity and slip-speed tolerances plus complementarity-work and
-tangential-work tolerances; all are positive and dimensional. The physical
-velocity is `W p + v_free`; the law velocity adds compliance and the normal
-bias. `certify_contact_cone_impulse` evaluates impulse sign, law-normal
-feasibility, energy-form complementarity `|p_n g/h|`, the Coulomb cone,
-sticking/sliding laws, padding, tangential work, numeric validity and material
-completeness against current actions. The iteration tolerance of a solver plan
-is an iteration control, not a physical certificate.
+`ContactCertificatePolicy` declares per-family reference velocities, optional
+`characteristic_length` (for uniform Joule scaling on `COULOMB_TORSIONAL` and
+`COULOMB_SPATIAL` blocks), and impulse, law-velocity and slip-speed tolerances
+plus complementarity-work and tangential-work tolerances; all are positive and
+dimensional. The physical velocity is `W p + v_free`; the law velocity adds
+compliance and the normal bias. `certify_contact_cone_impulse` evaluates impulse
+sign, law-normal feasibility, energy-form complementarity `|p'_n w_n|`, the
+Coulomb/elliptic cone, sticking/sliding laws, padding, tangential work, numeric
+validity and material completeness against current actions. The iteration
+tolerance of a solver plan is an iteration control, not a physical certificate.
 `classify_contact_cone_branches` labels each valid block `SEPARATING`,
 `STICKING`, `SLIDING`, `NORMAL_ACTIVE` (a normal-only block such as a joint stop
-in contact) or `FRICTIONLESS_BOUNDARY` (a touching Coulomb block with zero
-friction coefficients) with dimensionless margins in tolerance units; boundary
-and apex cases have zero margin and invalid blocks are `UNCLASSIFIED`.
+in contact), `FRICTIONLESS_BOUNDARY` (a touching Coulomb block with zero
+friction coefficients), `BILATERAL_ACTIVE`, or box branches (`BOX_INTERIOR`,
+`BOX_LOWER`, `BOX_UPPER`, `BOX_MIXED` when a multi-component box block pins
+distinct components on both bounds simultaneously) with dimensionless margins in
+tolerance units; boundary and apex cases have zero margin and invalid blocks are
+`UNCLASSIFIED`.
 
 `ContactConeResult.impulse` is the accepted impulse and is exactly zero when
 convergence, the step budget or any certificate fails; `candidate_impulse`,
@@ -99,6 +110,14 @@ invalidate a stale result.
 ---
 
 ::: phydrax.applications.contact.ContactConeSolverPlan
+
+---
+
+::: phydrax.applications.contact.AnyContactConeSolverPlan
+
+---
+
+::: phydrax.applications.contact.kelvin_voigt_contact_compliance
 
 ---
 
@@ -329,11 +348,67 @@ route keys and branch decisions are discrete.
 
 ---
 
+::: phydrax.applications.contact.SAPRestartMode
+
+---
+
 ::: phydrax.applications.contact.SemismoothContactSolverPlan
 
 ---
 
 ::: phydrax.applications.contact.PrimalDualContactSolverPlan
+
+---
+
+::: phydrax.applications.contact.PGSLocalSolverKind
+
+---
+
+::: phydrax.applications.contact.PGSSweepOrder
+
+---
+
+::: phydrax.applications.contact.MatrixFreePGSContactSolverPlan
+
+---
+
+::: phydrax.applications.contact.ContactColoringPlan
+
+---
+
+::: phydrax.applications.contact.AbstractFactoredContactResponse
+
+---
+
+::: phydrax.applications.contact.MassWhitenedContactResponse
+
+---
+
+::: phydrax.applications.contact.solve_contact_pgs
+
+---
+
+::: phydrax.applications.contact.pgs_whitened_sweep
+
+---
+
+::: phydrax.applications.contact.solve_coulomb_2d_disk_subproblem
+
+---
+
+::: phydrax.applications.contact.solve_coulomb_3d_block_subproblem
+
+---
+
+::: phydrax.applications.contact.solve_elliptic_cone_block_subproblem
+
+---
+
+::: phydrax.applications.contact.solve_bilateral_block_subproblem
+
+---
+
+::: phydrax.applications.contact.solve_box_block_subproblem
 
 ---
 
@@ -382,14 +457,23 @@ closure-law `ContactRouteState` and from monolithic lagged-friction history.
 (no contact-by-contact matching): deterministic birth, death, resurrection and
 retention, reset of material-changed routes, and tangential warm starts
 transported through the world impulse into the new tangent frame
-(`ContactFrameTransport.NORMAL_PARALLEL`, or `MATERIAL_FRAME` for a common
-material carrier; an exactly reversed normal resets that route). Active
-overflow, duplicate keys, stale geometry revisions and frame residuals make the
-`ContactManifoldTransition` unsuccessful. `commit()` returns the candidate and
-`rollback()` the previous state without testing `successful`; the caller
-commits only after the complete requested step succeeds.
-`record_contact_response` stores accepted impulses, branches and integrated slip
-for keys already in history.
+(`ContactFrameTransport.NORMAL_PARALLEL`, `MATERIAL_FRAME` for a common
+material carrier, or `SE3_ANCHORED` using body-local material anchors and
+`se3_midpoint_relative_displacement`; an exactly reversed normal resets that
+route). When `anchor_stiffness` is declared on `ContactManifoldPolicy`,
+`ContactManifoldTransition.anchor_elastic_energy` records the active anchored
+elastic energy. Active overflow, duplicate keys, stale geometry revisions and
+frame residuals make the `ContactManifoldTransition` unsuccessful. `commit()`
+returns the candidate and `rollback()` the previous state without testing
+`successful`; the caller commits only after the complete requested step
+succeeds. `record_contact_response` stores accepted impulses, branches and
+integrated slip for keys already in history.
+
+`ContactFrictionPatchPolicy` and `build_coplanar_friction_patches` cluster
+coplanar contacts per body pair on device into fixed-capacity patches with at
+most two axial-extreme tangential anchors (or one centroid anchor with
+`torsional_radius` on isotropic/point patches) while keeping normal contact
+rows unaltered and reporting `patch_margin` for sensitivity admission.
 
 The rod lifecycle uses the same state: the former `RodContactManifoldState` is
 removed. `empty_rod_contact_manifold`, `rod_contact_manifold_observation` and
@@ -424,16 +508,41 @@ the rod transition exposes the generic transition as `.manifold`.
 
 ---
 
+::: phydrax.applications.contact.se3_midpoint_relative_displacement
+
+---
+
+::: phydrax.applications.contact.ContactFrictionPatchPolicy
+
+---
+
+::: phydrax.applications.contact.ContactFrictionPatchResult
+
+---
+
+::: phydrax.applications.contact.build_coplanar_friction_patches
+
+---
+
 ::: phydrax.applications.contact.rod_contact_manifold_observation
 
 ## Native articulated contact step
 
 `PreparedArticulatedContactStep(articulation, coordinates, policy, ...)` owns the
-coupled contact/limit step of one prepared fixed-base reduced articulation.
-Its admitted profile is exactly:
+certified coupled contact/limit step of one prepared reduced articulation.
+Its admitted profile is:
 
-- three-dimensional fixed-base trees of fixed, hinge and prismatic joints
-  (`nq == nv`), with lifted coordinates from `PreparedLiftedJointCoordinates`;
+- three-dimensional fixed-base or floating-base (`root_motion="free"`) trees and
+  multi-root forests of fixed, hinge, prismatic, `BALL`, and `D6` joints
+  (supporting `nq != nv`), with lifted coordinates from
+  `PreparedLiftedJointCoordinates`;
+- optional `PreparedJointArmature`, closed-loop `PreparedRigidJointGraph` +
+  `MimicJointCouplingPlan` via bilateral Schur pre-elimination
+  (`BilateralSchurPolicy`), and fill-free sparse Cholesky mass
+  (`use_sparse_mass=True`); supplying `drives`, `joint_friction`, or
+  `velocity_limits` to `PreparedArticulatedContactStep` fails closed at
+  preparation (use `VelocityLevelArticulatedStepPolicy` /
+  `PreparedVelocityArticulatedStep` to execute those box/unilateral joint laws);
 - body-attached positive-radius spheres and capsules and static planes
   (`ArticulatedCollisionGeometry`) with an explicit table of unordered material
   pairs and isotropic static/dynamic Coulomb coefficients, `0 <= dynamic <= static`;
@@ -630,6 +739,49 @@ unchanged.
 ---
 
 ::: phydrax.applications.contact.ArticulatedContactStepVJP
+
+## Opt-in velocity-level articulated contact step
+
+`PreparedVelocityArticulatedStep(articulation, coordinates, policy, ...)` is an
+explicitly opt-in, fixed-iteration, single-pass velocity-level articulated
+contact step distinct from the certified position-level
+`PreparedArticulatedContactStep`. It prepares `M̃_0 = M(q_0) + diag(d)` once
+per step (using fill-free sparse Cholesky `L, L⁻¹` when
+`use_sparse_mass=True`, or block ABA) with optional bilateral Schur
+pre-elimination `M_c⁻¹` for closed loops and mimic couplings, advances the
+free velocity with configurable `gyroscopic_mode` (`"explicit"`, `"cayley"`, or
+`"symplectic"`), runs one broad-phase contact epoch with optional
+`speculative_margin`, restitution velocity threshold gating, speed-aware joint
+limits, and optional `ContactFrictionPatchPolicy`, resolves velocities with
+matrix-free block PGS (routing pure contact scenes through `pgs_whitened_sweep`
+when `use_mosaic_pgs=True` with `"split-2d-disk"`, non-colored sweep ordering,
+and equal static/dynamic friction, and otherwise using the general matrix-free
+PGS solver), and resolves residual penetration via a separate
+split-impulse position pass so position pushout adds zero artificial bounce
+energy to `v_1`. It does not perform full-path CCD or dyadic time subdivision;
+`VelocityStepEvidence` reports honest post-step penetration, complementarity
+work, momentum residual energy, energy defect, `positive_contact_work`,
+split-impulse correction norm, bilateral residuals, patch margins, and
+`peak_watermarks`, and any failure (`VelocityLevelArticulatedStepStatus`) rolls
+back atomically to `source`.
+
+::: phydrax.applications.contact.VelocityLevelArticulatedStepPolicy
+
+---
+
+::: phydrax.applications.contact.VelocityLevelArticulatedStepStatus
+
+---
+
+::: phydrax.applications.contact.VelocityStepEvidence
+
+---
+
+::: phydrax.applications.contact.VelocityArticulatedStepResult
+
+---
+
+::: phydrax.applications.contact.PreparedVelocityArticulatedStep
 
 ## Shared residual participants and affine bodies
 

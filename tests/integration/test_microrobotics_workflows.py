@@ -65,6 +65,7 @@ from phydrax.discretization.contact import (
     VesselConfinementGeometry,
 )
 from phydrax.discretization.particle import (
+    JointArmaturePlan,
     RigidBodyKinematics,
     RigidImplicitResistanceStepPlan,
     ScalarJointDampingPlan,
@@ -175,6 +176,19 @@ def _make_gantry_wrist_robot_with_spinner() -> NativeRobotModel:
         np.asarray([int(joint_names.id_for_name("yaw"))], dtype=np.int64),
         np.asarray([0.02], dtype=np.float64),
     )
+    armature = JointArmaturePlan(
+        np.asarray([0.01, 0.05, 0.05, 0.05, 0.01], dtype=np.float64),
+        joint_ids=np.asarray(
+            [
+                int(joint_names.id_for_name("pitch")),
+                int(joint_names.id_for_name("tx")),
+                int(joint_names.id_for_name("ty")),
+                int(joint_names.id_for_name("tz")),
+                int(joint_names.id_for_name("yaw")),
+            ],
+            dtype=np.int64,
+        ),
+    )
     arm = lower_native_robot_tree(
         "magnetic-gantry-arm",
         body_names,
@@ -187,7 +201,7 @@ def _make_gantry_wrist_robot_with_spinner() -> NativeRobotModel:
         DimensionalScaleContract.si(),
         frames,
         damping=damping,
-        dof_armature={"tx": 0.05, "ty": 0.05, "tz": 0.05, "yaw": 0.01, "pitch": 0.01},
+        armature=armature,
     )
     return mount_spinner_rotor(
         arm,

@@ -810,9 +810,9 @@ class HOFNO(AbstractOperatorModel):
                 raise ValueError(
                     "HOFNO requires source_key when OperatorBatch has multiple sources."
                 )
-            source = next(iter(batch.inputs.values()))
+            source = batch.function_input(next(iter(batch.inputs)))
         else:
-            source = batch.input(self.source_key)
+            source = batch.function_input(self.source_key)
         query = batch.require_single_query()
         if not query.axes:
             raise ValueError("HOFNO requires tensor-product query axes.")

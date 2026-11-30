@@ -26,8 +26,7 @@ Closed compatibility profile (everything else is refused, never ignored):
   symmetric or absent force range. Native ``gear = gain * gear`` and
   ``effort_limit = |gear| * forcerange`` reproduce MuJoCo's order
   ``clip(ctrl) -> gain -> clip(force) -> gear``.
-* executed viscous joint damping ``dof_damping`` unless the damper is disabled,
-  and nonnegative diagonal joint armature ``dof_armature``.
+* executed viscous joint damping ``dof_damping`` unless the damper is disabled.
 * body-origin and site frames retained exactly in the COM body frames.
 * joint position/velocity, frame pose/velocity and clock sensors as evidence.
 
@@ -45,7 +44,7 @@ import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Any, Literal
+from typing import Any, assert_never, Literal
 
 import equinox as eqx
 import numpy as np
@@ -58,13 +57,19 @@ from ..._trainable import NonTrainableState
 from ...backends._availability import import_backend_module, probe_backend
 from ...backends._types import BackendAvailability, BackendCapabilities
 from ...discretization.contact._articulated_geometry import ArticulatedPrimitiveKind
+from ...discretization.particle._articulated_kinematics import ArticulationRootMotion
 from ...discretization.particle._reduced_articulation import (
     PreparedReducedArticulation,
 )
 from ...discretization.particle._rigid_joint_laws import (
+    ImplicitJointDrivePlan,
+    JointArmaturePlan,
+    JointDriveMode,
+    JointFrictionPlan,
     ScalarJointDampingPlan,
     ScalarJointMotorPlan,
 )
+from ...discretization.particle._rigid_joints import MimicJointCouplingPlan
 from ...discretization.particle._rigid_unilateral import ReducedJointStopPlan
 from ...interchange._report import (
     _AdapterLossCategory,
@@ -82,6 +87,7 @@ from ...typing import parse
 from ._native_model import (
     AbstractRobotSourceEvidence,
     lower_native_robot_tree,
+    NativeRobotModel,
     NativeTreeJoint,
     RobotAdaptation,
     RobotCollisionGeometryPlan,
@@ -91,7 +97,7 @@ from ._native_model import (
 )
 
 
-type MujocoJointKind = Literal["fixed", "hinge", "prismatic"]
+type MujocoJointKind = Literal["fixed", "hinge", "prismatic", "ball", "free"]
 type MujocoSensorStage = Literal["position", "velocity", "clock"]
 type MujocoGeomRole = Literal["primitive", "plane", "excluded-contact", "non-colliding"]
 type MujocoContactMode = Literal[
@@ -103,6 +109,10 @@ type _FloatVectorLike = ArrayLike | Sequence[float]
 _SOURCE_FORMAT = "MuJoCo compiled mjModel"
 _TARGET_FORMAT = "phydrax-native-robot-model"
 _IDENTITY_QUATERNION = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+_DEFAULT_EQ_SOLREF = np.asarray([0.02, 1.0], dtype=np.float64)
+_DEFAULT_EQ_SOLIMP = np.asarray([0.9, 0.95, 0.001, 0.5, 2.0], dtype=np.float64)
+_EQUALITY_POSE_TOLERANCE = 1.0e-7
+_WORLD_PLANE_OWNER = -1
 
 MUJOCO_HOST_CAPABILITIES = BackendCapabilities(
     backend="mujoco-host",
@@ -119,14 +129,20 @@ _CAPABILITY_SEMANTICS = (
     "robot.connected-oriented-tree",
     "robot.inertial-rigid-links",
     "robot.fixed-hinge-prismatic-kinematics",
+    "robot.ball-kinematics",
     "robot.reference-kinematics",
     "robot.si-dimensional-contract",
     "robot.stable-int64-name-maps",
     "robot.source-index-maps",
     "robot.fixed-world-root",
+    "robot.floating-root",
     "robot.actuation-mapping",
+    "robot.implicit-drives",
     "robot.executed-joint-damping",
-    "robot.reflected-joint-armature",
+    "robot.joint-armature",
+    "robot.joint-friction",
+    "robot.closed-loop-bilateral",
+    "robot.mimic-coupling",
     "robot.unilateral-joint-stops",
     "robot.collision-geometry",
     "robot.sensor-selection",
@@ -333,7 +349,6 @@ class MujocoJointMap(StrictModule, NonTrainableState):
     range: tuple[float, float] = eqx.field(static=True)
     anchor: tuple[float, float, float] = eqx.field(static=True)
     axis: tuple[float, float, float] = eqx.field(static=True)
-    armature: float = eqx.field(static=True)
 
     def __init__(
         self,
@@ -352,12 +367,7 @@ class MujocoJointMap(StrictModule, NonTrainableState):
         anchor: _FloatVectorLike,
         axis: _FloatVectorLike,
         /,
-        *,
-        armature: float = 0.0,
     ) -> None:
-        armature_ = float(armature)
-        if not np.isfinite(armature_) or armature_ < 0.0:
-            raise ValueError("armature must be finite and nonnegative.")
         self.name = str(name)
         self.mujoco_joint_id = int(mujoco_joint_id)
         self.native_joint_id = int(native_joint_id)
@@ -372,7 +382,6 @@ class MujocoJointMap(StrictModule, NonTrainableState):
         self.range = _pair(range_, "range")
         self.anchor = _vector3(anchor, "anchor")
         self.axis = _vector3(axis, "axis")
-        self.armature = armature_
 
 
 class MujocoActuatorMap(StrictModule, NonTrainableState):
@@ -600,12 +609,15 @@ class MujocoModelEvidence(AbstractRobotSourceEvidence):
 
         if not isinstance(articulation, PreparedReducedArticulation):
             raise TypeError("articulation must be a PreparedReducedArticulation.")
+        dof_joints = np.asarray(articulation.dof_joint_indices, dtype=np.int64)
+        if np.any(dof_joints < 0):
+            raise ValueError(
+                "Scalar coordinate_map does not apply to articulations with free-root DOFs."
+            )
         by_id = {joint.native_joint_id: joint for joint in self.joints}
-        ordered_ids = np.asarray(articulation.joint_ids)[
-            np.asarray(articulation.dof_joint_indices)
-        ]
+        ordered_ids = np.asarray(articulation.joint_ids)[dof_joints]
         selected = [by_id[int(identifier)] for identifier in ordered_ids]
-        if any(joint.kind == "fixed" for joint in selected):
+        if any(joint.kind not in ("hinge", "prismatic") for joint in selected):
             raise ValueError("The articulation does not match this source evidence.")
         return (
             np.asarray([joint.qpos_address for joint in selected], dtype=np.int64),
@@ -652,29 +664,89 @@ def _quaternion4(
     return float(array[0]), float(array[1]), float(array[2]), float(array[3])
 
 
-def _record(item: StrictModule, /) -> dict[str, object]:
+type _EvidenceRecord = (
+    MujocoBodyMap | MujocoJointMap | MujocoActuatorMap | MujocoGeomMap | MujocoSensorMap
+)
+
+
+def _float_payload(value: float | tuple[float, ...], /) -> np.ndarray:
+    return np.asarray(value, dtype=np.float64)
+
+
+def _record(item: _EvidenceRecord, /) -> dict[str, object]:
     """Canonical evidence payload; floats are content-addressed float64 arrays.
 
     Unbounded ranges and limits (``±inf``) therefore keep their exact IEEE
     identity, as in the native plans, instead of non-JSON float literals.
     """
 
-    payload: dict[str, object] = {}
-    for name in type(item).__dataclass_fields__:
-        if name.startswith("_"):
-            continue
-        value = getattr(item, name)
-        if isinstance(value, float) or (
-            isinstance(value, tuple)
-            and value
-            and all(isinstance(entry, float) for entry in value)
-        ):
-            payload[name] = np.asarray(value, dtype=np.float64)
-        elif isinstance(value, tuple):
-            payload[name] = list(value)
-        else:
-            payload[name] = value
-    return payload
+    match item:
+        case MujocoBodyMap():
+            return {
+                "name": item.name,
+                "mujoco_body_id": item.mujoco_body_id,
+                "native_body_id": item.native_body_id,
+                "mass": _float_payload(item.mass),
+                "principal_inertia": _float_payload(item.principal_inertia),
+                "com_in_body": _float_payload(item.com_in_body),
+                "inertial_quaternion": _float_payload(item.inertial_quaternion),
+                "reference_com_position": _float_payload(item.reference_com_position),
+                "reference_com_orientation": _float_payload(
+                    item.reference_com_orientation
+                ),
+            }
+        case MujocoJointMap():
+            return {
+                "name": item.name,
+                "mujoco_joint_id": item.mujoco_joint_id,
+                "native_joint_id": item.native_joint_id,
+                "kind": item.kind,
+                "parent_body": item.parent_body,
+                "child_body": item.child_body,
+                "qpos_address": item.qpos_address,
+                "dof_address": item.dof_address,
+                "qpos0": _float_payload(item.qpos0),
+                "damping": _float_payload(item.damping),
+                "limited": item.limited,
+                "range": _float_payload(item.range),
+                "anchor": _float_payload(item.anchor),
+                "axis": _float_payload(item.axis),
+            }
+        case MujocoActuatorMap():
+            return {
+                "name": item.name,
+                "mujoco_actuator_id": item.mujoco_actuator_id,
+                "native_actuator_id": item.native_actuator_id,
+                "joint": item.joint,
+                "gain": _float_payload(item.gain),
+                "source_gear": _float_payload(item.source_gear),
+                "native_gear": _float_payload(item.native_gear),
+                "command_range": _float_payload(item.command_range),
+                "force_range": _float_payload(item.force_range),
+                "native_effort_limit": _float_payload(item.native_effort_limit),
+            }
+        case MujocoGeomMap():
+            return {
+                "name": item.name,
+                "mujoco_geom_id": item.mujoco_geom_id,
+                "mujoco_type": item.mujoco_type,
+                "body": item.body,
+                "role": item.role,
+                "native_name": item.native_name,
+            }
+        case MujocoSensorMap():
+            return {
+                "name": item.name,
+                "mujoco_sensor_id": item.mujoco_sensor_id,
+                "quantity": item.quantity,
+                "target": item.target,
+                "units": item.units,
+                "stage": item.stage,
+                "address": item.address,
+                "dimension": item.dimension,
+            }
+        case unknown:
+            assert_never(unknown)
 
 
 def _frame_name(kind: str, source_name: str, /) -> str:
@@ -782,7 +854,6 @@ def _refuse_unsupported_inventory(mujoco: ModuleType, model: Any, /) -> None:
     counts = (
         ("nflex", "flexible bodies"),
         ("ntendon", "tendons"),
-        ("neq", "equality constraints"),
         ("nmocap", "mocap bodies"),
         ("nplugin", "plugins"),
         ("npluginstate", "plugin state"),
@@ -828,9 +899,6 @@ def _refuse_unsupported_inventory(mujoco: ModuleType, model: Any, /) -> None:
                 raise _refuse(f"Compiled {label} are outside the native profile.")
         elif _nonzero(getattr(model, field)):
             raise _refuse(f"Compiled {label} are outside the native profile.")
-    armature = np.asarray(model.dof_armature, dtype=np.float64)
-    if not np.all(np.isfinite(armature)) or np.any(armature < 0.0):
-        raise _refuse("Compiled joint armature must be finite and nonnegative.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -959,6 +1027,8 @@ class _SourceOptions:
     limits_executed: bool
     contact_enabled: bool
     damping_executed: bool
+    frictionloss_executed: bool
+    equality_executed: bool
     clamp_control: bool
     filterparent: bool
     gravity: np.ndarray
@@ -979,12 +1049,6 @@ def _source_options(mujoco: ModuleType, model: Any, /) -> _SourceOptions:
         if is_disabled("GRAVITY")
         else np.asarray(option.gravity, dtype=np.float64)
     )
-    if (
-        constraints
-        and not is_disabled("FRICTIONLOSS")
-        and _nonzero(model.dof_frictionloss)
-    ):
-        raise _refuse("Dry joint friction loss is outside the native profile.")
     if int(model.nu) and is_disabled("ACTUATION"):
         raise _refuse("Disabled actuation with declared actuators is not mapped.")
     return _SourceOptions(
@@ -993,6 +1057,8 @@ def _source_options(mujoco: ModuleType, model: Any, /) -> _SourceOptions:
         constraints and not is_disabled("LIMIT"),
         constraints and not is_disabled("CONTACT"),
         not is_disabled("DAMPER"),
+        constraints and not is_disabled("FRICTIONLOSS"),
+        constraints and not is_disabled("EQUALITY"),
         not is_disabled("CLAMPCTRL"),
         not is_disabled("FILTERPARENT"),
         gravity,
@@ -1053,13 +1119,14 @@ def _source_names(mujoco: ModuleType, model: Any, /) -> _SourceNames:
 
 @dataclass(frozen=True, slots=True)
 class _BodyFrames:
-    """Physical fixed base, qpos0 body frames and COM-centered native bodies.
+    """Physical fixed or floating base, qpos0 body frames and COM-centered native bodies.
 
     Per-compiled-body arrays are indexed by MuJoCo body ID (row 0 is the
     world); native arrays are in ``names`` ID order.
     """
 
     root: int
+    root_motion: ArticulationRootMotion
     parent: np.ndarray
     joint_count: np.ndarray
     position: np.ndarray
@@ -1092,22 +1159,52 @@ class _BodyFrames:
         )
 
 
-def _fixed_base(
+@dataclass(frozen=True, slots=True)
+class _RootTopology:
+    """Validated root body, root motion mode, and parent/joint-count arrays."""
+
+    root: int
+    root_motion: ArticulationRootMotion
+    root_free_joint: int
+    parent: np.ndarray
+    joint_count: np.ndarray
+
+
+def _root_topology(
     mujoco: ModuleType, model: Any, names: _SourceNames, /
-) -> tuple[int, np.ndarray, np.ndarray]:
-    """Refuse any topology outside one physical fixed base of scalar joints."""
+) -> _RootTopology:
+    """Validate one physical root (fixed or free) and admitted body joints."""
 
     parent = np.asarray(model.body_parentid, dtype=np.int64)
     world_children = [body for body in range(1, int(model.nbody)) if parent[body] == 0]
     if len(world_children) != 1:
-        raise _refuse(
-            "Exactly one compiled body must attach to the world as the fixed base."
-        )
+        raise _refuse("Exactly one compiled body must attach to the world as the base.")
     root = world_children[0]
     joint_count = np.asarray(model.body_jntnum, dtype=np.int64)
-    if int(joint_count[root]) != 0:
+    joint_type = np.asarray(model.jnt_type, dtype=np.int64)
+    free_type = int(mujoco.mjtJoint.mjJNT_FREE)
+    ball_type = int(mujoco.mjtJoint.mjJNT_BALL)
+    admitted_child = (
+        int(mujoco.mjtJoint.mjJNT_HINGE),
+        int(mujoco.mjtJoint.mjJNT_SLIDE),
+        ball_type,
+    )
+    root_jntnum = int(joint_count[root])
+    if root_jntnum == 0:
+        root_motion: ArticulationRootMotion = "fixed"
+        root_free_joint = -1
+    elif root_jntnum == 1:
+        root_joint = int(model.body_jntadr[root])
+        if int(joint_type[root_joint]) != free_type:
+            raise _refuse(
+                "The world child must be welded (no joint) or attached by a free joint."
+            )
+        root_motion = "free"
+        root_free_joint = root_joint
+    else:
         raise _refuse(
-            "The world child must be welded (no joint); floating bases are refused."
+            f"Root body {names.bodies[root]!r} has multiple joints; only zero joints "
+            "or one free joint is admitted on the root."
         )
     masses = np.asarray(model.body_mass, dtype=np.float64)
     for body in range(1, int(model.nbody)):
@@ -1119,26 +1216,29 @@ def _fixed_base(
         if int(joint_count[body]) > 1:
             raise _refuse(
                 f"Body {names.bodies[body]!r} has multiple joints; only one "
-                "scalar joint per body is admitted."
+                "joint per body is admitted."
             )
-    scalar = (int(mujoco.mjtJoint.mjJNT_HINGE), int(mujoco.mjtJoint.mjJNT_SLIDE))
-    joint_type = np.asarray(model.jnt_type, dtype=np.int64)
     for joint in range(int(model.njnt)):
-        if int(joint_type[joint]) not in scalar:
-            raise _refuse(f"Joint {names.joints[joint]!r} is not a hinge or slide joint.")
-    return root, parent, joint_count
+        if joint == root_free_joint:
+            continue
+        if int(joint_type[joint]) not in admitted_child:
+            raise _refuse(
+                f"Joint {names.joints[joint]!r} is not a hinge, slide, or ball joint."
+            )
+    return _RootTopology(root, root_motion, root_free_joint, parent, joint_count)
 
 
 def _body_frames(
     model: Any,
     names: _SourceNames,
-    root: int,
-    parent: np.ndarray,
-    joint_count: np.ndarray,
+    topology: _RootTopology,
     /,
 ) -> _BodyFrames:
     """Compose qpos0 frames and lower compiled inertials without shifting them."""
 
+    root = topology.root
+    parent = topology.parent
+    joint_count = topology.joint_count
     count = int(model.nbody)
     position = np.zeros((count, 3), dtype=np.float64)
     orientation = np.tile(_IDENTITY_QUATERNION, (count, 1))
@@ -1196,6 +1296,7 @@ def _body_frames(
         )
     return _BodyFrames(
         root,
+        topology.root_motion,
         parent,
         joint_count,
         position,
@@ -1222,6 +1323,199 @@ class _TreeJoints:
     by_source: dict[int, MujocoJointMap]
 
 
+@dataclass(frozen=True, slots=True)
+class _DriveEntry:
+    """Validated affine position/velocity actuator entry lowered to a PD drive."""
+
+    label: str
+    native_joint_id: int
+    gain: float
+    gear: float
+    biasprm: np.ndarray
+    forcelimited: bool
+    forcerange: np.ndarray
+    ctrl_clamped: bool = False
+    qpos0: float = 0.0
+
+
+def _lower_armature_plan(
+    joint_armatures: Sequence[tuple[int, float]], /
+) -> JointArmaturePlan | None:
+    """Build a canonical per-joint `JointArmaturePlan` from nonzero entries."""
+
+    entries = sorted(
+        (
+            (int(joint_id), float(value))
+            for joint_id, value in joint_armatures
+            if value != 0.0
+        ),
+        key=lambda item: item[0],
+    )
+    if not entries:
+        return None
+    if any(value < 0.0 or not np.isfinite(value) for _, value in entries):
+        raise _refuse("Joint armature must be finite and nonnegative.")
+    return JointArmaturePlan(
+        np.asarray([value for _, value in entries], dtype=np.float64),
+        joint_ids=np.asarray([joint_id for joint_id, _ in entries], dtype=np.int64),
+    )
+
+
+def _lower_friction_plan(
+    joint_frictions: Sequence[tuple[int, float]], /
+) -> JointFrictionPlan | None:
+    """Build a canonical `JointFrictionPlan` from nonzero scalar friction entries."""
+
+    entries = sorted(
+        (
+            (int(joint_id), float(value))
+            for joint_id, value in joint_frictions
+            if value != 0.0
+        ),
+        key=lambda item: item[0],
+    )
+    if not entries:
+        return None
+    if any(value < 0.0 or not np.isfinite(value) for _, value in entries):
+        raise _refuse("Joint friction loss must be finite and nonnegative.")
+    return JointFrictionPlan(
+        np.asarray([joint_id for joint_id, _ in entries], dtype=np.int64),
+        np.asarray([value for _, value in entries], dtype=np.float64),
+    )
+
+
+def _check_mimic_acyclic(entries: Sequence[tuple[int, int, float, float]], /) -> None:
+    leader_of = {follower: leader for follower, leader, _, _ in entries}
+    state: dict[int, int] = {}
+    for start in leader_of:
+        if state.get(start, 0) != 0:
+            continue
+        node = start
+        visited: list[int] = []
+        while node in leader_of and state.get(node, 0) == 0:
+            state[node] = 1
+            visited.append(node)
+            node = leader_of[node]
+        if state.get(node, 0) == 1:
+            raise _refuse("Mimic joint coupling graph must be acyclic.")
+        for item in visited:
+            state[item] = 2
+
+
+def _lower_mimic_equality_plan(
+    rows: Sequence[tuple[int, int, ArrayLike]], /
+) -> MimicJointCouplingPlan | None:
+    """Lower linear 1:1 ``mjEQ_JOINT`` polynomial equalities to a mimic plan."""
+
+    if not rows:
+        return None
+    parsed: list[tuple[int, int, float, float]] = []
+    seen_followers: set[int] = set()
+    for follower, leader, polycoef in rows:
+        follower_id = int(follower)
+        leader_id = int(leader)
+        if leader_id < 0 or follower_id == leader_id:
+            raise _refuse(
+                "Joint equality constraints must couple two distinct scalar joints."
+            )
+        if follower_id in seen_followers:
+            raise _refuse(
+                f"Joint {follower_id} is driven by multiple mimic equality constraints."
+            )
+        seen_followers.add(follower_id)
+        coef = np.asarray(polycoef, dtype=np.float64)
+        if coef.shape != (5,) or not np.all(np.isfinite(coef)):
+            raise _refuse("Joint equality polycoef must contain five finite values.")
+        if _nonzero(coef[2:]):
+            raise _refuse(
+                "Higher-order polynomial joint equality constraints (polycoef[2:] != 0) "
+                "are outside the native linear mimic profile."
+            )
+        parsed.append((follower_id, leader_id, float(coef[1]), float(coef[0])))
+    parsed.sort(key=lambda item: item[0])
+    _check_mimic_acyclic(parsed)
+    return MimicJointCouplingPlan(
+        np.asarray([item[0] for item in parsed], dtype=np.int64),
+        np.asarray([item[1] for item in parsed], dtype=np.int64),
+        np.asarray([item[2] for item in parsed], dtype=np.float64),
+        np.asarray([item[3] for item in parsed], dtype=np.float64),
+    )
+
+
+def _validate_drive_entry(
+    entry: _DriveEntry, seen_joints: set[int], /
+) -> tuple[float, float, float, float, bool]:
+    if entry.ctrl_clamped:
+        raise _refuse(
+            f"Actuator {entry.label!r} has control-range clamping, which "
+            "effort-limited implicit drives do not own."
+        )
+    bias = np.asarray(entry.biasprm, dtype=np.float64)
+    if bias.size < 3 or bias[0] != 0.0 or _nonzero(bias[3:]):
+        raise _refuse(f"Actuator {entry.label!r} has an unsupported affine bias term.")
+    b1 = float(bias[1])
+    b2 = float(bias[2])
+    if b1 > 0.0 or b2 > 0.0 or (b1 == 0.0 and b2 == 0.0):
+        raise _refuse(f"Actuator {entry.label!r} must have nonpositive PD bias terms.")
+    if b1 < 0.0 and entry.qpos0 != 0.0:
+        raise _refuse(
+            f"Position drive actuator {entry.label!r} targets a joint with "
+            f"nonzero qpos0={entry.qpos0}, which shifts the zero-control "
+            "equilibrium away from the lifted reference coordinate."
+        )
+    expected_gain = -b1 if b1 < 0.0 else -b2
+    if not np.isclose(entry.gain, expected_gain, rtol=1.0e-12, atol=1.0e-12):
+        raise _refuse(
+            f"Actuator {entry.label!r} gain does not match a position/velocity drive bias."
+        )
+    if entry.native_joint_id in seen_joints:
+        raise _refuse(
+            f"Multiple implicit drive actuators target the same joint for {entry.label!r}."
+        )
+    seen_joints.add(entry.native_joint_id)
+    gear_sq = entry.gear * entry.gear
+    if entry.forcelimited:
+        force_range = np.asarray(entry.forcerange, dtype=np.float64)
+        scaled = (
+            entry.gear * float(force_range[0]),
+            entry.gear * float(force_range[1]),
+        )
+        return -b1 * gear_sq, -b2 * gear_sq, min(scaled), max(scaled), True
+    return -b1 * gear_sq, -b2 * gear_sq, -np.inf, np.inf, False
+
+
+def _lower_drive_plan(entries: Sequence[_DriveEntry], /) -> ImplicitJointDrivePlan | None:
+    """Lower validated position/velocity affine actuators to `ImplicitJointDrivePlan`."""
+
+    if not entries:
+        return None
+    ordered = sorted(entries, key=lambda item: item.native_joint_id)
+    seen_joints: set[int] = set()
+    joint_ids: list[int] = []
+    stiffness: list[float] = []
+    damping: list[float] = []
+    effort_lower: list[float] = []
+    effort_upper: list[float] = []
+    bounded = False
+    for entry in ordered:
+        k, c, low, high, is_bounded = _validate_drive_entry(entry, seen_joints)
+        joint_ids.append(entry.native_joint_id)
+        stiffness.append(k)
+        damping.append(c)
+        effort_lower.append(low)
+        effort_upper.append(high)
+        bounded = bounded or is_bounded
+    mode: JointDriveMode = "box-constrained" if bounded else "implicit-diagonal"
+    return ImplicitJointDrivePlan(
+        np.asarray(joint_ids, dtype=np.int64),
+        np.asarray(stiffness, dtype=np.float64),
+        np.asarray(damping, dtype=np.float64),
+        np.asarray(effort_lower, dtype=np.float64),
+        np.asarray(effort_upper, dtype=np.float64),
+        mode=mode,
+    )
+
+
 def _tree_edge(
     mujoco: ModuleType,
     model: Any,
@@ -1237,11 +1531,26 @@ def _tree_edge(
     if int(frames.joint_count[body]) == 0:
         return NativeTreeJoint(f"weld/{child}", "fixed", parent, child), -1
     source = int(model.body_jntadr[body])
-    hinge = int(model.jnt_type[source]) == int(mujoco.mjtJoint.mjJNT_HINGE)
+    joint_type = int(model.jnt_type[source])
     rotation = _rotation(frames.orientation[body])
     anchor = frames.position[body] + rotation @ np.asarray(
         model.jnt_pos[source], dtype=np.float64
     )
+    if joint_type == int(mujoco.mjtJoint.mjJNT_BALL):
+        qpos_address = int(model.jnt_qposadr[source])
+        q0 = np.asarray(model.qpos0[qpos_address : qpos_address + 4], dtype=np.float64)
+        if not (
+            np.allclose(q0, _IDENTITY_QUATERNION, atol=1.0e-9)
+            or np.allclose(q0, -_IDENTITY_QUATERNION, atol=1.0e-9)
+        ):
+            raise _refuse(
+                f"Ball joint {names.joints[source]!r} has non-identity qpos0 orientation."
+            )
+        return (
+            NativeTreeJoint(names.joints[source], "ball", parent, child, anchor=anchor),
+            source,
+        )
+    hinge = joint_type == int(mujoco.mjtJoint.mjJNT_HINGE)
     axis = rotation @ np.asarray(model.jnt_axis[source], dtype=np.float64)
     edge = NativeTreeJoint(
         names.joints[source],
@@ -1277,16 +1586,34 @@ def _joint_map(
         )
     qpos_address = int(model.jnt_qposadr[source])
     dof_address = int(model.jnt_dofadr[source])
-    armature = float(model.dof_armature[dof_address])
-    if not np.isfinite(armature) or armature < 0.0:
-        raise _refuse(
-            f"Joint {edge.name!r} has non-finite or negative compiled armature."
+    if edge.kind == "ball":
+        return MujocoJointMap(
+            edge.name,
+            source,
+            native,
+            "ball",
+            edge.parent,
+            edge.child,
+            qpos_address,
+            dof_address,
+            0.0,
+            0.0,
+            bool(model.jnt_limited[source]),
+            np.asarray(model.jnt_range[source], dtype=np.float64),
+            edge.anchor,
+            edge.axis,
         )
+    kind: MujocoJointKind
+    match edge.kind:
+        case "fixed" | "hinge" | "prismatic":
+            kind = edge.kind
+        case _:
+            raise _refuse(f"Unsupported native tree edge kind {edge.kind!r}.")
     return MujocoJointMap(
         edge.name,
         source,
         native,
-        edge.kind,
+        kind,
         edge.parent,
         edge.child,
         qpos_address,
@@ -1297,12 +1624,236 @@ def _joint_map(
         np.asarray(model.jnt_range[source], dtype=np.float64),
         edge.anchor,
         edge.axis,
-        armature=armature,
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _EqualityLowering:
+    """Closed-loop edges, raw mimic rows, and dropped-equality losses."""
+
+    loop_edges: tuple[NativeTreeJoint, ...]
+    mimic_source_rows: tuple[tuple[int, int, np.ndarray], ...]
+    losses: tuple[AdapterLoss, ...]
+
+
+def _equality_body_pair(
+    mujoco: ModuleType, model: Any, index: int, label: str, /
+) -> tuple[int, int]:
+    if hasattr(model, "eq_objtype"):
+        body_obj = int(mujoco.mjtObj.mjOBJ_BODY)
+        if int(model.eq_objtype[index]) != body_obj:
+            raise _refuse(
+                f"Equality constraint {label!r} must reference bodies, not sites."
+            )
+    body1 = int(model.eq_obj1id[index])
+    body2 = int(model.eq_obj2id[index])
+    if body1 <= 0 or body2 <= 0 or body1 == body2:
+        raise _refuse(
+            f"Equality constraint {label!r} must join two distinct non-world bodies."
+        )
+    return body1, body2
+
+
+def _equality_active_flags(model: Any, count: int, /) -> np.ndarray:
+    if hasattr(model, "eq_active0"):
+        raw = model.eq_active0
+    elif hasattr(model, "eq_active"):
+        raw = model.eq_active
+    else:
+        raise _refuse(
+            "Compiled model with equality constraints exposes neither "
+            "eq_active0 nor eq_active."
+        )
+    flags = np.asarray(raw, dtype=np.bool_)
+    if flags.shape != (count,):
+        raise _refuse(f"Compiled equality active-flag array must have shape ({count},).")
+    return flags
+
+
+def _check_equality_regularization(
+    model: Any, index: int, label: str, options: _SourceOptions, /
+) -> None:
+    if "override" in options.enabled:
+        solref = np.asarray(model.opt.o_solref, dtype=np.float64)
+        solimp = np.asarray(model.opt.o_solimp, dtype=np.float64)
+    else:
+        solref = np.asarray(model.eq_solref[index], dtype=np.float64)
+        solimp = np.asarray(model.eq_solimp[index], dtype=np.float64)
+    if (
+        solref.shape != (2,)
+        or solimp.shape != (5,)
+        or not np.all(np.isfinite(solref))
+        or not np.all(np.isfinite(solimp))
+    ):
+        raise _refuse(
+            f"Equality constraint {label!r} has invalid solref/solimp parameters."
+        )
+    if not (
+        np.allclose(solref, _DEFAULT_EQ_SOLREF, rtol=0.0, atol=1.0e-12)
+        and np.allclose(solimp, _DEFAULT_EQ_SOLIMP, rtol=0.0, atol=1.0e-12)
+    ):
+        raise _refuse(
+            f"Equality constraint {label!r} uses custom soft regularization "
+            f"(solref={solref.tolist()}, solimp={solimp.tolist()}), which "
+            "cannot be silently lowered to a hard native bilateral constraint."
+        )
+
+
+def _lower_connect_equality(
+    mujoco: ModuleType,
+    model: Any,
+    index: int,
+    label: str,
+    data: np.ndarray,
+    names: _SourceNames,
+    frames: _BodyFrames,
+    /,
+) -> NativeTreeJoint:
+    body1, body2 = _equality_body_pair(mujoco, model, index, label)
+    if data.size < 6 or not np.all(np.isfinite(data[:6])):
+        raise _refuse(
+            f"Connect equality {label!r} requires six finite local anchor coordinates."
+        )
+    anchor1 = frames.position[body1] + _rotation(frames.orientation[body1]) @ data[:3]
+    anchor2 = frames.position[body2] + _rotation(frames.orientation[body2]) @ data[3:6]
+    if not np.allclose(anchor1, anchor2, rtol=1.0e-9, atol=_EQUALITY_POSE_TOLERANCE):
+        raise _refuse(
+            f"Connect equality {label!r} anchors do not coincide at qpos0; "
+            "native ball loops require zero initial anchor residual."
+        )
+    return NativeTreeJoint(
+        f"eq/{label}",
+        "ball",
+        names.bodies[body1],
+        names.bodies[body2],
+        anchor=anchor1,
+    )
+
+
+def _lower_weld_equality(
+    mujoco: ModuleType,
+    model: Any,
+    index: int,
+    label: str,
+    data: np.ndarray,
+    names: _SourceNames,
+    frames: _BodyFrames,
+    /,
+) -> NativeTreeJoint:
+    body1, body2 = _equality_body_pair(mujoco, model, index, label)
+    if data.size < 11 or not np.all(np.isfinite(data[:11])):
+        raise _refuse(
+            f"Weld equality {label!r} requires eleven finite eq_data parameters."
+        )
+    torquescale = float(data[10])
+    if not np.isclose(torquescale, 1.0, rtol=0.0, atol=1.0e-9):
+        raise _refuse(
+            f"Weld equality {label!r} torquescale={torquescale} != 1.0 is "
+            "outside the native fixed-loop profile."
+        )
+    anchor2 = frames.position[body2] + _rotation(frames.orientation[body2]) @ data[:3]
+    anchor1 = frames.position[body1] + _rotation(frames.orientation[body1]) @ data[3:6]
+    if not np.allclose(anchor1, anchor2, rtol=1.0e-9, atol=_EQUALITY_POSE_TOLERANCE):
+        raise _refuse(
+            f"Weld equality {label!r} target anchor offset does not match the "
+            "qpos0 relative body pose."
+        )
+    relquat = data[6:10]
+    relquat_norm = float(np.linalg.norm(relquat))
+    if not np.isclose(relquat_norm, 1.0, rtol=0.0, atol=1.0e-6):
+        raise _refuse(f"Weld equality {label!r} has a non-unit relpose quaternion.")
+    relquat_unit = relquat / relquat_norm
+    expected_relquat = _unit_quaternion(
+        _quaternion_multiply(
+            _quaternion_conjugate(frames.orientation[body1]),
+            frames.orientation[body2],
+        )
+    )
+    if not (
+        np.allclose(
+            relquat_unit, expected_relquat, rtol=0.0, atol=_EQUALITY_POSE_TOLERANCE
+        )
+        or np.allclose(
+            relquat_unit, -expected_relquat, rtol=0.0, atol=_EQUALITY_POSE_TOLERANCE
+        )
+    ):
+        raise _refuse(
+            f"Weld equality {label!r} relpose orientation does not match the "
+            "qpos0 relative body pose."
+        )
+    return NativeTreeJoint(
+        f"eq/{label}",
+        "fixed",
+        names.bodies[body1],
+        names.bodies[body2],
+    )
+
+
+def _equalities(
+    mujoco: ModuleType,
+    model: Any,
+    names: _SourceNames,
+    frames: _BodyFrames,
+    options: _SourceOptions,
+    /,
+) -> _EqualityLowering:
+    count = int(getattr(model, "neq", 0))
+    if not count:
+        return _EqualityLowering((), (), ())
+    eq_names, _ = _object_names(mujoco, model, mujoco.mjtObj.mjOBJ_EQUALITY, count, "eq")
+    eq_enum = mujoco.mjtEq
+    connect_type = int(eq_enum.mjEQ_CONNECT)
+    weld_type = int(eq_enum.mjEQ_WELD)
+    joint_type = int(eq_enum.mjEQ_JOINT)
+    loop_edges: list[NativeTreeJoint] = []
+    mimic_rows: list[tuple[int, int, np.ndarray]] = []
+    losses: list[AdapterLoss] = []
+    active_flags = _equality_active_flags(model, count)
+    for index in range(count):
+        label = eq_names[index]
+        if not options.equality_executed or not bool(active_flags[index]):
+            losses.append(
+                _loss(
+                    f"/equalities/{index}",
+                    "dropped",
+                    "the compiled equality constraint is disabled in source options and not lowered",
+                    changes_interpretation=False,
+                    affected=(
+                        _CAPABILITIES["robot.closed-loop-bilateral"].capability_id,
+                    ),
+                )
+            )
+            continue
+        _check_equality_regularization(model, index, label, options)
+        kind = int(model.eq_type[index])
+        data = np.asarray(model.eq_data[index], dtype=np.float64)
+        if kind == connect_type:
+            loop_edges.append(
+                _lower_connect_equality(mujoco, model, index, label, data, names, frames)
+            )
+        elif kind == weld_type:
+            loop_edges.append(
+                _lower_weld_equality(mujoco, model, index, label, data, names, frames)
+            )
+        elif kind == joint_type:
+            obj1 = int(model.eq_obj1id[index])
+            obj2 = int(model.eq_obj2id[index])
+            mimic_rows.append((obj1, obj2, data[:5].copy()))
+        else:
+            raise _refuse(
+                f"Equality constraint {label!r} of type "
+                f"{_enum_name(eq_enum, kind, 'mjEQ_')!r} is outside the native profile."
+            )
+    return _EqualityLowering(tuple(loop_edges), tuple(mimic_rows), tuple(losses))
+
+
 def _tree_joints(
-    mujoco: ModuleType, model: Any, names: _SourceNames, frames: _BodyFrames, /
+    mujoco: ModuleType,
+    model: Any,
+    names: _SourceNames,
+    frames: _BodyFrames,
+    loop_edges: Sequence[NativeTreeJoint],
+    /,
 ) -> _TreeJoints:
     edges: list[NativeTreeJoint] = []
     sources: list[int] = []
@@ -1312,10 +1863,12 @@ def _tree_joints(
         edge, source = _tree_edge(mujoco, model, names, frames, body)
         edges.append(edge)
         sources.append(source)
-    edge_names = [edge.name for edge in edges]
-    if len(set(edge_names)) != len(edge_names):
-        raise _refuse("Synthesized fixed-edge names collide with compiled joint names.")
-    joint_names = RobotNameIDMap(tuple(sorted(edge_names)))
+    all_names = [edge.name for edge in edges] + [edge.name for edge in loop_edges]
+    if len(set(all_names)) != len(all_names):
+        raise _refuse(
+            "Synthesized fixed/loop edge names collide with compiled joint names."
+        )
+    joint_names = RobotNameIDMap(tuple(sorted(all_names)))
     maps = tuple(
         _joint_map(model, edge, source, joint_names)
         for edge, source in zip(edges, sources, strict=True)
@@ -1328,43 +1881,131 @@ def _tree_joints(
     )
 
 
+def _resolve_mimics(
+    tree: _TreeJoints,
+    mimic_source_rows: Sequence[tuple[int, int, np.ndarray]],
+    /,
+) -> MimicJointCouplingPlan | None:
+    resolved: list[tuple[int, int, np.ndarray]] = []
+    for obj1, obj2, polycoef in mimic_source_rows:
+        first = tree.by_source.get(obj1)
+        second = tree.by_source.get(obj2)
+        if (
+            first is None
+            or second is None
+            or first.kind not in ("hinge", "prismatic")
+            or second.kind not in ("hinge", "prismatic")
+        ):
+            raise _refuse(
+                "Joint equality constraints must reference two mapped hinge or slide joints."
+            )
+        resolved.append((first.native_joint_id, second.native_joint_id, polycoef))
+    return _lower_mimic_equality_plan(resolved)
+
+
 @dataclass(frozen=True, slots=True)
 class _JointLaws:
-    """Executed damping, diagonal armature, and declared treatment of limits."""
+    """Executed damping, armature, friction, and declared treatment of limits."""
 
     damping: ScalarJointDampingPlan | None
     stops: ReducedJointStopPlan | None
-    dof_armature: dict[str, float] | None
+    armature: JointArmaturePlan | None
+    joint_friction: JointFrictionPlan | None
     limit_mode: MujocoJointLimitMode
     losses: tuple[AdapterLoss, ...]
     waivers: tuple[AdapterWaiver, ...]
 
 
-def _joint_laws(
+def _check_free_root_laws(
     model: Any,
+    root_free_joint: int,
+    options: _SourceOptions,
+    armature_values: np.ndarray,
+    damping_values: np.ndarray,
+    friction_values: np.ndarray,
+    /,
+) -> None:
+    if root_free_joint < 0:
+        return
+    dof = int(model.jnt_dofadr[root_free_joint])
+    if _nonzero(armature_values[dof : dof + 6]):
+        raise _refuse("Free-root joint armature is outside the native profile.")
+    if options.damping_executed and _nonzero(damping_values[dof : dof + 6]):
+        raise _refuse("Free-root joint damping is outside the native profile.")
+    if options.frictionloss_executed and _nonzero(friction_values[dof : dof + 6]):
+        raise _refuse("Free-root dry friction loss is outside the native profile.")
+
+
+def _check_ball_joint_laws(
     tree: _TreeJoints,
+    options: _SourceOptions,
+    armature_values: np.ndarray,
+    damping_values: np.ndarray,
+    friction_values: np.ndarray,
+    /,
+) -> list[tuple[int, float]]:
+    ball_armatures: list[tuple[int, float]] = []
+    for joint in tree.maps:
+        if joint.kind != "ball":
+            continue
+        dof = joint.dof_address
+        if options.limits_executed and joint.limited:
+            raise _refuse(f"Ball joint {joint.name!r} limits have no native scalar stop.")
+        if options.damping_executed and _nonzero(damping_values[dof : dof + 3]):
+            raise _refuse(
+                f"Ball joint {joint.name!r} damping has no native scalar damping law."
+            )
+        if options.frictionloss_executed and _nonzero(friction_values[dof : dof + 3]):
+            raise _refuse(
+                f"Ball joint {joint.name!r} dry friction loss has no native scalar friction law."
+            )
+        slice_arm = armature_values[dof : dof + 3]
+        if not np.allclose(slice_arm, slice_arm[0], rtol=0.0, atol=1.0e-15):
+            raise _refuse(
+                f"Ball joint {joint.name!r} requires uniform armature across its three DOFs."
+            )
+        ball_armatures.append((joint.native_joint_id, float(slice_arm[0])))
+    return ball_armatures
+
+
+def _check_multi_dof_joint_laws(
+    model: Any,
+    topology: _RootTopology,
+    tree: _TreeJoints,
+    options: _SourceOptions,
+    /,
+) -> list[tuple[int, float]]:
+    armature_values = np.asarray(model.dof_armature, dtype=np.float64)
+    damping_values = np.asarray(model.dof_damping, dtype=np.float64)
+    friction_values = np.asarray(model.dof_frictionloss, dtype=np.float64)
+    _check_free_root_laws(
+        model,
+        topology.root_free_joint,
+        options,
+        armature_values,
+        damping_values,
+        friction_values,
+    )
+    return _check_ball_joint_laws(
+        tree, options, armature_values, damping_values, friction_values
+    )
+
+
+def _lower_joint_stops(
+    model: Any,
+    scalar: Sequence[MujocoJointMap],
     options: _SourceOptions,
     joint_stops: MujocoJointStopTransformation | None,
     /,
-) -> _JointLaws:
-    scalar = [joint for joint in tree.maps if joint.kind != "fixed"]
-    damped = [joint for joint in scalar if joint.damping != 0.0]
-    damping = (
-        ScalarJointDampingPlan(
-            np.asarray([joint.native_joint_id for joint in damped], dtype=np.int64),
-            np.asarray([joint.damping for joint in damped], dtype=np.float64),
-        )
-        if damped and options.damping_executed
-        else None
-    )
-    dof_armature = (
-        {joint.name: joint.armature for joint in scalar}
-        if any(joint.armature > 0.0 for joint in scalar)
-        else None
-    )
+) -> tuple[
+    ReducedJointStopPlan | None,
+    MujocoJointLimitMode,
+    tuple[AdapterLoss, ...],
+    tuple[AdapterWaiver, ...],
+]:
     limited = [joint for joint in scalar if joint.limited]
     if not limited:
-        return _JointLaws(damping, None, dof_armature, "none", (), ())
+        return None, "none", (), ()
     if not options.limits_executed:
         losses = tuple(
             _loss(
@@ -1377,7 +2018,7 @@ def _joint_laws(
             )
             for joint in limited
         )
-        return _JointLaws(damping, None, dof_armature, "disabled-in-source", losses, ())
+        return None, "disabled-in-source", losses, ()
     if joint_stops is None:
         raise _refuse(
             "Executed MuJoCo joint limits are regularized constraints; pass an "
@@ -1400,34 +2041,76 @@ def _joint_laws(
         changes_interpretation=True,
         affected=(_LIMIT_LAW_CAPABILITY_ID,),
     )
-    waiver = AdapterWaiver(loss, joint_stops.rationale)
+    return (
+        stops,
+        "native-hard-stops",
+        (loss,),
+        (AdapterWaiver(loss, joint_stops.rationale),),
+    )
+
+
+def _joint_laws(
+    model: Any,
+    topology: _RootTopology,
+    tree: _TreeJoints,
+    options: _SourceOptions,
+    joint_stops: MujocoJointStopTransformation | None,
+    /,
+) -> _JointLaws:
+    ball_armatures = _check_multi_dof_joint_laws(model, topology, tree, options)
+    scalar = [joint for joint in tree.maps if joint.kind in ("hinge", "prismatic")]
+    damped = [joint for joint in scalar if joint.damping != 0.0]
+    damping = (
+        ScalarJointDampingPlan(
+            np.asarray([joint.native_joint_id for joint in damped], dtype=np.int64),
+            np.asarray([joint.damping for joint in damped], dtype=np.float64),
+        )
+        if damped and options.damping_executed
+        else None
+    )
+    armature_values = np.asarray(model.dof_armature, dtype=np.float64)
+    scalar_armatures = [
+        (joint.native_joint_id, float(armature_values[joint.dof_address]))
+        for joint in scalar
+    ]
+    armature = _lower_armature_plan([*scalar_armatures, *ball_armatures])
+    friction_values = np.asarray(model.dof_frictionloss, dtype=np.float64)
+    joint_friction = (
+        _lower_friction_plan(
+            [
+                (joint.native_joint_id, float(friction_values[joint.dof_address]))
+                for joint in scalar
+            ]
+        )
+        if options.frictionloss_executed
+        else None
+    )
+    stops, limit_mode, losses, waivers = _lower_joint_stops(
+        model, scalar, options, joint_stops
+    )
     return _JointLaws(
-        damping, stops, dof_armature, "native-hard-stops", (loss,), (waiver,)
+        damping, stops, armature, joint_friction, limit_mode, losses, waivers
     )
 
 
 @dataclass(frozen=True, slots=True)
 class _Actuation:
-    """Stateless joint motors in native actuator-ID order."""
+    """Stateless joint motors and implicit PD drives in canonical ID order."""
 
     names: RobotNameIDMap | None
     rows: tuple[MujocoActuatorMap, ...]
     motors: ScalarJointMotorPlan | None
+    drives: ImplicitJointDrivePlan | None
 
 
-def _actuator_row(
+def _validate_actuator_common(
     mujoco: ModuleType,
     model: Any,
     actuator: int,
     label: str,
-    native_id: int,
     tree: _TreeJoints,
-    clamp_control: bool,
     /,
-) -> MujocoActuatorMap:
-    """Refuse a stateful/biased actuator or lower one stateless joint motor."""
-
-    affine_bias = int(mujoco.mjtBias.mjBIAS_AFFINE)
+) -> tuple[MujocoJointMap, float, float]:
     if int(model.actuator_trntype[actuator]) != int(mujoco.mjtTrn.mjTRN_JOINT):
         raise _refuse(f"Actuator {label!r} does not use a joint transmission.")
     if int(model.actuator_dyntype[actuator]) != int(mujoco.mjtDyn.mjDYN_NONE):
@@ -1437,21 +2120,31 @@ def _actuator_row(
         mujoco.mjtGain.mjGAIN_FIXED
     ) or _nonzero(gain_parameters[1:]):
         raise _refuse(f"Actuator {label!r} has a state-dependent gain.")
-    bias_type = int(model.actuator_biastype[actuator])
-    if bias_type not in (int(mujoco.mjtBias.mjBIAS_NONE), affine_bias) or (
-        bias_type == affine_bias and _nonzero(model.actuator_biasprm[actuator])
-    ):
-        raise _refuse(f"Actuator {label!r} has a nonzero bias (servo) law.")
     gear_vector = np.asarray(model.actuator_gear[actuator], dtype=np.float64)
     if _nonzero(gear_vector[1:]):
         raise _refuse(f"Actuator {label!r} has a non-scalar joint gear.")
     source_joint = int(model.actuator_trnid[actuator, 0])
-    if source_joint not in tree.by_source:
-        raise _refuse(f"Actuator {label!r} drives an unmapped joint.")
+    joint = tree.by_source.get(source_joint)
+    if joint is None or joint.kind not in ("hinge", "prismatic"):
+        raise _refuse(f"Actuator {label!r} drives an unmapped or non-scalar joint.")
     gain = float(gain_parameters[0])
     gear = float(gear_vector[0])
     if gain == 0.0 or gear == 0.0:
         raise _refuse(f"Actuator {label!r} has a zero gain or gear.")
+    return joint, gain, gear
+
+
+def _motor_row(
+    model: Any,
+    actuator: int,
+    label: str,
+    native_id: int,
+    joint: MujocoJointMap,
+    gain: float,
+    gear: float,
+    clamp_control: bool,
+    /,
+) -> MujocoActuatorMap:
     unbounded = np.asarray([-np.inf, np.inf], dtype=np.float64)
     ctrl_range = (
         np.asarray(model.actuator_ctrlrange[actuator], dtype=np.float64)
@@ -1472,7 +2165,7 @@ def _actuator_row(
         label,
         actuator,
         native_id,
-        tree.by_source[source_joint].name,
+        joint.name,
         gain,
         gear,
         gain * gear,
@@ -1482,29 +2175,30 @@ def _actuator_row(
     )
 
 
-def _actuation(
-    mujoco: ModuleType,
+def _build_motor_actuation(
     model: Any,
-    names: _SourceNames,
+    motor_specs: Sequence[tuple[int, str, MujocoJointMap, float, float]],
     tree: _TreeJoints,
-    options: _SourceOptions,
+    clamp_control: bool,
+    drives: ImplicitJointDrivePlan | None,
     /,
 ) -> _Actuation:
-    if not int(model.nu):
-        return _Actuation(None, (), None)
-    actuator_names = RobotNameIDMap(tuple(sorted(names.actuators)))
+    if not motor_specs:
+        return _Actuation(None, (), None, drives)
+    actuator_names = RobotNameIDMap(tuple(sorted(spec[1] for spec in motor_specs)))
     rows = sorted(
         (
-            _actuator_row(
-                mujoco,
+            _motor_row(
                 model,
                 actuator,
-                names.actuators[actuator],
-                int(actuator_names.id_for_name(names.actuators[actuator])),
-                tree,
-                options.clamp_control,
+                label,
+                int(actuator_names.id_for_name(label)),
+                joint,
+                gain,
+                gear,
+                clamp_control,
             )
-            for actuator in range(int(model.nu))
+            for actuator, label, joint, gain, gear in motor_specs
         ),
         key=lambda row: row.native_actuator_id,
     )
@@ -1523,7 +2217,55 @@ def _actuation(
             [row.command_range[1] for row in rows], dtype=np.float64
         ),
     )
-    return _Actuation(actuator_names, tuple(rows), motors)
+    return _Actuation(actuator_names, tuple(rows), motors, drives)
+
+
+def _actuation(
+    mujoco: ModuleType,
+    model: Any,
+    names: _SourceNames,
+    tree: _TreeJoints,
+    options: _SourceOptions,
+    /,
+) -> _Actuation:
+    if not int(model.nu):
+        return _Actuation(None, (), None, None)
+    none_bias = int(mujoco.mjtBias.mjBIAS_NONE)
+    affine_bias = int(mujoco.mjtBias.mjBIAS_AFFINE)
+    motor_specs: list[tuple[int, str, MujocoJointMap, float, float]] = []
+    drive_entries: list[_DriveEntry] = []
+    for actuator in range(int(model.nu)):
+        label = names.actuators[actuator]
+        joint, gain, gear = _validate_actuator_common(
+            mujoco, model, actuator, label, tree
+        )
+        bias_type = int(model.actuator_biastype[actuator])
+        bias_prm = np.asarray(model.actuator_biasprm[actuator], dtype=np.float64)
+        if bias_type == none_bias or (
+            bias_type == affine_bias and not _nonzero(bias_prm)
+        ):
+            motor_specs.append((actuator, label, joint, gain, gear))
+        elif bias_type == affine_bias:
+            drive_entries.append(
+                _DriveEntry(
+                    label,
+                    joint.native_joint_id,
+                    gain,
+                    gear,
+                    bias_prm,
+                    bool(model.actuator_forcelimited[actuator]),
+                    np.asarray(model.actuator_forcerange[actuator], dtype=np.float64),
+                    ctrl_clamped=(
+                        options.clamp_control
+                        and bool(model.actuator_ctrllimited[actuator])
+                    ),
+                    qpos0=joint.qpos0,
+                )
+            )
+        else:
+            raise _refuse(f"Actuator {label!r} uses an unsupported bias law.")
+    drives = _lower_drive_plan(drive_entries)
+    return _build_motor_actuation(model, motor_specs, tree, options.clamp_control, drives)
 
 
 def _frame_plan(
@@ -1692,7 +2434,7 @@ def _lower_geoms(
             normal = normal / np.linalg.norm(normal)
             planes.append((name, normal, float(normal @ world_position), material))
             roles[geom] = ("plane", name)
-            owner[geom] = frames.native_id[frames.root]
+            owner[geom] = _WORLD_PLANE_OWNER
             continue
         if body == 0:
             raise _refuse(
@@ -1725,24 +2467,65 @@ def _lower_geoms(
     return primitives, planes, owner
 
 
+def _check_plane_body_filtering(
+    admission: _GeomPairAdmission,
+    plane_geoms: Sequence[int],
+    by_body: Mapping[int, Sequence[int]],
+    fixed_root_id: int | None,
+    /,
+) -> None:
+    """Verify world-plane collision admission matches native static-plane rules."""
+
+    for body in sorted(by_body):
+        admitted = False
+        refused = False
+        for plane in plane_geoms:
+            for geom in by_body[body]:
+                if admission.admitted(plane, geom):
+                    admitted = True
+                else:
+                    refused = True
+                if admitted and refused:
+                    raise _refuse(
+                        f"MuJoCo geom-level pair filtering between body {body} and "
+                        "world planes is not representable by native body-pair exclusions."
+                    )
+        if body == fixed_root_id:
+            if admitted:
+                raise _refuse(
+                    f"MuJoCo admits collision between fixed root body {body} and "
+                    "world planes, which native static-plane contact cannot represent."
+                )
+        elif not admitted:
+            raise _refuse(
+                f"MuJoCo excludes mobile body {body} from world planes, which "
+                "native static-plane contact cannot represent via body-pair exclusions."
+            )
+
+
 def _excluded_body_pairs(
     admission: _GeomPairAdmission,
-    geom_types: Sequence[str],
     owner: Mapping[int, int],
     /,
+    *,
+    fixed_root_id: int | None = None,
 ) -> list[tuple[int, int]]:
     """Native body pairs MuJoCo never admits; mixed admission is refused.
 
-    Native candidates are every geometry pair between distinct native bodies
-    (planes belong to the root) except excluded body pairs, so MuJoCo's
-    admission must be all-or-none per native body pair. Each predicate is
-    evaluated once on the fly, within the budget already checked over all
-    compiled geoms; only excluded body pairs are kept.
+    World-static planes use the dedicated ``_WORLD_PLANE_OWNER`` sentinel
+    rather than the root body, so floating-base roots remain distinct from
+    static planes. Native candidates are every geometry pair between distinct
+    native bodies (except excluded body pairs) plus every mobile primitive
+    against every static plane, so MuJoCo's admission must be all-or-none per
+    native body pair and consistent with static-plane rules.
     """
 
     by_body: dict[int, list[int]] = {}
     for geom, body in owner.items():
         by_body.setdefault(body, []).append(geom)
+    plane_geoms = by_body.pop(_WORLD_PLANE_OWNER, [])
+    if plane_geoms:
+        _check_plane_body_filtering(admission, plane_geoms, by_body, fixed_root_id)
     excluded: list[tuple[int, int]] = []
     bodies = sorted(by_body)
     for index, left in enumerate(bodies):
@@ -1751,8 +2534,6 @@ def _excluded_body_pairs(
             refused = False
             for first in by_body[left]:
                 for second in by_body[right]:
-                    if geom_types[first] == geom_types[second] == "plane":
-                        continue
                     if admission.admitted(first, second):
                         admitted = True
                     else:
@@ -1784,7 +2565,10 @@ def _native_collision_plan(
     primitives, planes, owner = _lower_geoms(
         model, policy, colliding, names, geom_types, frames, roles
     )
-    excluded = _excluded_body_pairs(admission, geom_types, owner)
+    fixed_root_id = (
+        frames.native_id[frames.root] if frames.root_motion == "fixed" else None
+    )
+    excluded = _excluded_body_pairs(admission, owner, fixed_root_id=fixed_root_id)
     primitives.sort(key=lambda item: item[0])
     planes.sort(key=lambda item: item[0])
     return RobotCollisionGeometryPlan(
@@ -1898,6 +2682,7 @@ def _adapter_report(
     source_id: str,
     target_id: str,
     version: str,
+    root_motion: ArticulationRootMotion,
     contact_mode: MujocoContactMode,
     semantics: Sequence[str],
     source_laws: Sequence[str],
@@ -1938,7 +2723,7 @@ def _adapter_report(
         target_profile=AdapterFormatProfile(
             _TARGET_FORMAT,
             qualifiers={
-                "base": "fixed",
+                "base": "fixed" if root_motion == "fixed" else "floating",
                 "body-frame": "center-of-mass",
                 "coordinates": "lifted q = qpos - qpos0",
                 "contact-law": contact_mode,
@@ -1951,15 +2736,19 @@ def _adapter_report(
             "compiled jnt_pos/jnt_axis -> world zero-configuration anchor and axis",
             "qpos - qpos0 -> native lifted coordinate; qvel -> native velocity",
             "gain*gear, |gear|*forcerange, ctrlrange -> native motor transmission",
+            "affine position/velocity servo bias -> native implicit PD joint drives",
+            "connect/weld equalities -> native closed-loop ball/fixed constraints",
+            "linear joint equalities -> native affine mimic couplings",
             "body origins and sites -> frames in native COM body coordinates",
         ),
         preserved_fields=(
             "body, joint, actuator, geom, site and sensor names and source indices",
             "compiled masses, COM positions, inertial frames and principal inertias",
-            "hinge/slide kinematics and qpos0 reference offsets",
+            "hinge, slide, ball, and free-root kinematics and qpos0 reference offsets",
             "stateless joint-motor gain, gear, control and force clamps",
-            "executed viscous joint damping",
-            "diagonal joint armature (dof_armature)",
+            "implicit position/velocity PD joint drives",
+            "executed viscous joint damping, joint armature, and dry friction loss",
+            "closed-loop connect/weld equalities and linear joint mimic couplings",
             "site and body-origin frames",
         ),
         assumptions=(
@@ -1967,6 +2756,9 @@ def _adapter_report(
             "the compiled model is the single authority; no XML is parsed",
             "timestep, integrator and gravity are retained as source evidence "
             "and are runtime choices of any native execution",
+            "default-regularization MuJoCo equality constraints lower as hard "
+            "native bilateral constraints; custom soft solref/solimp equalities "
+            "are refused",
         ),
         losses=losses,
         requirements=requirements,
@@ -1976,6 +2768,10 @@ def _adapter_report(
 
 
 def _executed_semantics(
+    root_motion: ArticulationRootMotion,
+    tree: _TreeJoints,
+    equalities: _EqualityLowering,
+    mimics: MimicJointCouplingPlan | None,
     actuation: _Actuation,
     laws: _JointLaws,
     contact: _ContactLowering,
@@ -1984,6 +2780,13 @@ def _executed_semantics(
 ) -> tuple[list[str], list[str]]:
     """Required executed native semantics and replaced optional source laws."""
 
+    match root_motion:
+        case "fixed":
+            root_semantic = "robot.fixed-world-root"
+        case "free":
+            root_semantic = "robot.floating-root"
+        case unknown:
+            assert_never(unknown)
     semantics = [
         "robot.connected-oriented-tree",
         "robot.inertial-rigid-links",
@@ -1992,12 +2795,17 @@ def _executed_semantics(
         "robot.si-dimensional-contract",
         "robot.stable-int64-name-maps",
         "robot.source-index-maps",
-        "robot.fixed-world-root",
+        root_semantic,
     ]
     optional_entries = (
+        (any(joint.kind == "ball" for joint in tree.maps), "robot.ball-kinematics"),
+        (bool(equalities.loop_edges), "robot.closed-loop-bilateral"),
+        (mimics is not None, "robot.mimic-coupling"),
         (actuation.motors is not None, "robot.actuation-mapping"),
+        (actuation.drives is not None, "robot.implicit-drives"),
         (laws.damping is not None, "robot.executed-joint-damping"),
-        (laws.dof_armature is not None, "robot.reflected-joint-armature"),
+        (laws.armature is not None, "robot.joint-armature"),
+        (laws.joint_friction is not None, "robot.joint-friction"),
         (laws.stops is not None, "robot.unilateral-joint-stops"),
         (contact.plan is not None, "robot.collision-geometry"),
         (bool(sensors), "robot.sensor-selection"),
@@ -2046,6 +2854,160 @@ def _validated_mujoco(
     return mujoco, version
 
 
+@dataclass(frozen=True, slots=True)
+class _LoweredCompiledModel:
+    """Host-lowered native model and source-adaptation intermediates."""
+
+    native: NativeRobotModel
+    options: _SourceOptions
+    names: _SourceNames
+    topology: _RootTopology
+    frames: _BodyFrames
+    equalities: _EqualityLowering
+    tree: _TreeJoints
+    mimics: MimicJointCouplingPlan | None
+    laws: _JointLaws
+    actuation: _Actuation
+    frame_records: tuple[tuple[str, str, int], ...]
+    lowering: _ContactLowering
+    sensors: tuple[MujocoSensorMap, ...]
+
+
+def _lower_compiled_model(
+    mujoco: ModuleType,
+    model: Any,
+    contact: MujocoContactPolicy | None,
+    joint_stops: MujocoJointStopTransformation | None,
+    maximum_geom_pair_checks: int,
+    /,
+) -> _LoweredCompiledModel:
+    _refuse_unsupported_inventory(mujoco, model)
+    options = _source_options(mujoco, model)
+    names = _source_names(mujoco, model)
+    topology = _root_topology(mujoco, model, names)
+    frames = _body_frames(model, names, topology)
+    equalities = _equalities(mujoco, model, names, frames, options)
+    tree = _tree_joints(mujoco, model, names, frames, equalities.loop_edges)
+    mimics = _resolve_mimics(tree, equalities.mimic_source_rows)
+    laws = _joint_laws(model, topology, tree, options, joint_stops)
+    actuation = _actuation(mujoco, model, names, tree, options)
+    frame_plan, frame_records = _frame_plan(model, names, frames)
+    lowering = _contact_lowering(
+        mujoco, model, names, frames, options, contact, maximum_geom_pair_checks
+    )
+    sensors = _sensor_maps(mujoco, model, names, tree)
+    native = lower_native_robot_tree(
+        "mujoco",
+        frames.names,
+        frames.masses,
+        frames.inertia,
+        frames.reference_position,
+        frames.reference_orientation,
+        names.bodies[topology.root],
+        tree.edges,
+        DimensionalScaleContract.si(),
+        frame_plan,
+        root_motion=topology.root_motion,
+        loop_joints=equalities.loop_edges,
+        actuator_names=actuation.names,
+        motors=actuation.motors,
+        damping=laws.damping,
+        stops=laws.stops,
+        collision=lowering.plan,
+        mimics=mimics,
+        armature=laws.armature,
+        drives=actuation.drives,
+        joint_friction=laws.joint_friction,
+    )
+    return _LoweredCompiledModel(
+        native,
+        options,
+        names,
+        topology,
+        frames,
+        equalities,
+        tree,
+        mimics,
+        laws,
+        actuation,
+        frame_records,
+        lowering,
+        sensors,
+    )
+
+
+def _build_adaptation_envelope(
+    mujoco: ModuleType,
+    model: Any,
+    version: str,
+    lowered: _LoweredCompiledModel,
+    waivers: Sequence[AdapterWaiver],
+    /,
+) -> RobotAdaptation[MujocoModelEvidence]:
+    digest = _model_digest(mujoco, model)
+    source_id = f"mujoco-mjb-sha256:{digest}"
+    losses = (
+        lowered.names.losses
+        + lowered.equalities.losses
+        + lowered.laws.losses
+        + lowered.lowering.losses
+    )
+    applied_waivers = tuple(waivers) + lowered.laws.waivers + lowered.lowering.waivers
+    evidence = MujocoModelEvidence(
+        version,
+        digest,
+        lowered.names.bodies[lowered.topology.root],
+        lowered.options.timestep,
+        lowered.options.integrator,
+        lowered.options.gravity,
+        lowered.options.disabled,
+        lowered.options.enabled,
+        lowered.lowering.mode,
+        lowered.laws.limit_mode,
+        lowered.options.damping_executed,
+        lowered.options.clamp_control,
+        lowered.frames.maps,
+        sorted(lowered.tree.maps, key=lambda item: item.native_joint_id),
+        lowered.actuation.rows,
+        lowered.lowering.geoms,
+        lowered.sensors,
+        lowered.frame_records,
+        tuple(loss.path for loss in losses),
+        source_id,
+        lowered.native.model_id,
+    )
+    semantics, source_laws = _executed_semantics(
+        lowered.topology.root_motion,
+        lowered.tree,
+        lowered.equalities,
+        lowered.mimics,
+        lowered.actuation,
+        lowered.laws,
+        lowered.lowering,
+        lowered.sensors,
+    )
+    report = _adapter_report(
+        source_id,
+        lowered.native.model_id,
+        version,
+        lowered.topology.root_motion,
+        lowered.lowering.mode,
+        semantics,
+        source_laws,
+        losses,
+        applied_waivers,
+    )
+    if not report.negotiation.valid or not report.valid:
+        raise MujocoModelAdaptationError(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            "The compiled model has an unwaived interpretation-changing loss or a "
+            "stale waiver.",
+            report=report,
+            evidence=evidence,
+        )
+    return RobotAdaptation(lowered.native, report, evidence)
+
+
 def adapt_mujoco_model(
     model: Any,
     /,
@@ -2074,84 +3036,10 @@ def adapt_mujoco_model(
     mujoco, version = _validated_mujoco(
         model, contact, joint_stops, maximum_geom_pair_checks
     )
-    _refuse_unsupported_inventory(mujoco, model)
-    options = _source_options(mujoco, model)
-    names = _source_names(mujoco, model)
-    root, parent, joint_count = _fixed_base(mujoco, model, names)
-    frames = _body_frames(model, names, root, parent, joint_count)
-    tree = _tree_joints(mujoco, model, names, frames)
-    laws = _joint_laws(model, tree, options, joint_stops)
-    actuation = _actuation(mujoco, model, names, tree, options)
-    frame_plan, frame_records = _frame_plan(model, names, frames)
-    lowering = _contact_lowering(
-        mujoco, model, names, frames, options, contact, maximum_geom_pair_checks
+    lowered = _lower_compiled_model(
+        mujoco, model, contact, joint_stops, maximum_geom_pair_checks
     )
-    sensors = _sensor_maps(mujoco, model, names, tree)
-    native = lower_native_robot_tree(
-        "mujoco",
-        frames.names,
-        frames.masses,
-        frames.inertia,
-        frames.reference_position,
-        frames.reference_orientation,
-        names.bodies[root],
-        tree.edges,
-        DimensionalScaleContract.si(),
-        frame_plan,
-        actuator_names=actuation.names,
-        motors=actuation.motors,
-        damping=laws.damping,
-        stops=laws.stops,
-        collision=lowering.plan,
-        dof_armature=laws.dof_armature,
-    )
-    digest = _model_digest(mujoco, model)
-    source_id = f"mujoco-mjb-sha256:{digest}"
-    losses = names.losses + laws.losses + lowering.losses
-    applied_waivers = tuple(waivers) + laws.waivers + lowering.waivers
-    evidence = MujocoModelEvidence(
-        version,
-        digest,
-        names.bodies[root],
-        options.timestep,
-        options.integrator,
-        options.gravity,
-        options.disabled,
-        options.enabled,
-        lowering.mode,
-        laws.limit_mode,
-        options.damping_executed,
-        options.clamp_control,
-        frames.maps,
-        sorted(tree.maps, key=lambda item: item.native_joint_id),
-        actuation.rows,
-        lowering.geoms,
-        sensors,
-        frame_records,
-        tuple(loss.path for loss in losses),
-        source_id,
-        native.model_id,
-    )
-    semantics, source_laws = _executed_semantics(actuation, laws, lowering, sensors)
-    report = _adapter_report(
-        source_id,
-        native.model_id,
-        version,
-        lowering.mode,
-        semantics,
-        source_laws,
-        losses,
-        applied_waivers,
-    )
-    if not report.negotiation.valid or not report.valid:
-        raise MujocoModelAdaptationError(
-            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
-            "The compiled model has an unwaived interpretation-changing loss or a "
-            "stale waiver.",
-            report=report,
-            evidence=evidence,
-        )
-    return RobotAdaptation(native, report, evidence)
+    return _build_adaptation_envelope(mujoco, model, version, lowered, waivers)
 
 
 __all__ = [

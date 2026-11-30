@@ -941,3 +941,331 @@ def test_bordered_assembly_refuses_leakage_outside_policy(
 
     with pytest.raises(jax.errors.JaxRuntimeError):
         jax.block_until_ready(action(jnp.ones((4,))))
+
+
+def test_two_sided_scaled_sparse_assembly_preserves_pattern_and_refreshes() -> None:
+    space = la.ArraySpace((3,), dtype=jnp.float64)
+    relation = phx.sparse.EdgeRelation(
+        jnp.asarray([0, 2, 1, 0, 2], dtype=jnp.int32),
+        jnp.asarray([0, 0, 1, 2, 2], dtype=jnp.int32),
+        source_size=3,
+        target_size=3,
+    )
+    spd = la.OperatorProperties(
+        self_adjoint=True,
+        positive_definite=True,
+        evidence={
+            "self_adjoint": "construction",
+            "positive_definite": "construction",
+        },
+    )
+    inner = phx.sparse.SparseCoordinateOperator(
+        relation,
+        jnp.asarray([4.0, 0.5, 3.0, 0.5, 5.0]),
+        source=space,
+        target=space,
+        properties=spd,
+    )
+    left = jnp.asarray([2.0, 0.5, 1.5])
+    right = jnp.asarray([0.25, 3.0, 2.0])
+    general = la.TwoSidedScaledLinearOperator(inner, left, right)
+    congruent = la.TwoSidedScaledLinearOperator(inner, left, congruence=True)
+
+    inner_plan = la.plan_sparse_assembly(inner)
+    general_plan = la.plan_sparse_assembly(general)
+    congruent_plan = la.plan_sparse_assembly(congruent)
+    dense_policy = la.MaterializationPolicy(max_entries=9, max_bytes=72)
+
+    assert not general_plan.uses_materialization
+    assert not congruent_plan.uses_materialization
+    assert general_plan.nnz == inner_plan.nnz
+    assert jnp.array_equal(general_plan.row_indices, inner_plan.row_indices)
+    assert jnp.array_equal(general_plan.column_indices, inner_plan.column_indices)
+    assert jnp.array_equal(congruent_plan.row_indices, inner_plan.row_indices)
+    assert jnp.array_equal(congruent_plan.column_indices, inner_plan.column_indices)
+
+    prepared_general = la.prepare_sparse_assembly(general_plan, general)
+    prepared_congruent = la.prepare_sparse_assembly(congruent_plan, congruent)
+    inner_dense = la.materialize(inner, dense_policy)
+    assert jnp.allclose(
+        la.materialize(prepared_general.operator, dense_policy),
+        left[:, None] * inner_dense * right[None, :],
+    )
+    assert jnp.allclose(
+        la.materialize(prepared_congruent.operator, dense_policy),
+        left[:, None] * inner_dense * left[None, :],
+    )
+    assert not prepared_general.operator.properties.certifies("self_adjoint")
+    assert prepared_congruent.operator.properties.certifies("self_adjoint")
+    assert prepared_congruent.operator.properties.certifies("positive_definite")
+
+    new_inner = phx.sparse.SparseCoordinateOperator(
+        relation,
+        jnp.asarray([6.0, -0.25, 4.0, -0.25, 7.0]),
+        source=space,
+        target=space,
+        properties=spd,
+    )
+    new_left = jnp.asarray([0.5, 2.5, 1.25])
+    new_right = jnp.asarray([1.5, 0.75, 0.5])
+    updated = la.TwoSidedScaledLinearOperator(new_inner, new_left, new_right)
+
+    refreshed = jax.jit(la.refresh_sparse_assembly)(prepared_general, updated)
+    old_storage = prepared_general.operator.sparse_storage()
+    new_storage = refreshed.operator.sparse_storage()
+    assert int(refreshed.numeric_version) == 1
+    assert refreshed.plan.plan_id == prepared_general.plan.plan_id
+    assert jnp.array_equal(old_storage.indptr, new_storage.indptr)
+    assert jnp.array_equal(old_storage.indices, new_storage.indices)
+    assert jnp.allclose(
+        la.materialize(refreshed.operator, dense_policy),
+        new_left[:, None] * la.materialize(new_inner, dense_policy) * new_right[None, :],
+    )
+
+    changed_relation = phx.sparse.EdgeRelation(
+        jnp.asarray([0, 1, 1, 0, 2], dtype=jnp.int32),
+        jnp.asarray([0, 0, 1, 2, 2], dtype=jnp.int32),
+        source_size=3,
+        target_size=3,
+    )
+    changed_inner = phx.sparse.SparseCoordinateOperator(
+        changed_relation,
+        jnp.asarray([6.0, -0.25, 4.0, -0.25, 7.0]),
+        source=space,
+        target=space,
+    )
+    with pytest.raises(ValueError, match="unchanged relation routes"):
+        la.refresh_sparse_assembly(
+            prepared_general,
+            la.TwoSidedScaledLinearOperator(changed_inner, new_left, new_right),
+        )
+
+    prolongation = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            jnp.asarray([0, 1, 1], dtype=jnp.int32),
+            jnp.asarray([0, 1, 2], dtype=jnp.int32),
+            source_size=2,
+            target_size=3,
+        ),
+        jnp.asarray([1.0, 1.0, 0.5]),
+        source=la.ArraySpace((2,), dtype=jnp.float64),
+        target=space,
+    )
+    composed = la.transpose(prolongation) @ congruent @ prolongation
+    composed_plan = la.plan_sparse_assembly(composed)
+    assert not composed_plan.uses_materialization
+    assert jnp.allclose(
+        la.materialize(
+            la.prepare_sparse_assembly(composed_plan, composed).operator,
+            la.MaterializationPolicy(max_entries=4, max_bytes=32),
+        ),
+        la.materialize(composed, la.MaterializationPolicy(max_entries=9, max_bytes=72)),
+    )
+
+    opaque = la.FunctionLinearOperator(
+        lambda value: inner.mv(value), source=space, target=space
+    )
+    with pytest.raises(la.LinearCapabilityError, match="materialization policy"):
+        la.plan_sparse_assembly(la.TwoSidedScaledLinearOperator(opaque, left, right))
+
+
+def test_constraint_sparse_reduction_non_euclidean_nan_prolongation_and_reduced_plan() -> (
+    None
+):
+    import numpy as np
+
+    spd_diag = la.OperatorProperties(
+        diagonal=True,
+        self_adjoint=True,
+        positive_definite=True,
+        evidence={
+            "diagonal": "construction",
+            "self_adjoint": "construction",
+            "positive_definite": "construction",
+        },
+    )
+    spd = la.OperatorProperties(
+        self_adjoint=True,
+        positive_definite=True,
+        evidence={
+            "self_adjoint": "construction",
+            "positive_definite": "construction",
+        },
+    )
+
+    # 1. Non-Euclidean DiagonalPairing strips inner-product self-adjointness and
+    # definiteness for both coordinate selection (preserving only diagonal) and
+    # Galerkin MPC (returning uncertified properties).
+    weighted_full = la.ArraySpace(
+        (3,),
+        dtype=jnp.float64,
+        pairing=la.DiagonalPairing(jnp.asarray([1.0, 2.0, 5.0])),
+    )
+    weighted_reduced = la.ArraySpace(
+        (2,),
+        dtype=jnp.float64,
+        pairing=la.DiagonalPairing(jnp.asarray([3.0, 1.0])),
+    )
+    diag_edge = phx.sparse.EdgeRelation(
+        np.asarray([0, 1, 2], dtype=np.int32),
+        np.asarray([0, 1, 2], dtype=np.int32),
+        source_size=3,
+        target_size=3,
+    )
+    diag_op = phx.sparse.SparseCoordinateOperator(
+        diag_edge,
+        jnp.asarray([4.0, 5.0, 6.0]),
+        source=weighted_full,
+        target=weighted_full,
+        properties=spd_diag,
+    )
+    sel_p = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            np.asarray([0, 1], dtype=np.int32),
+            np.asarray([0, 2], dtype=np.int32),
+            source_size=2,
+            target_size=3,
+        ),
+        jnp.ones((2,), dtype=jnp.float64),
+        source=weighted_reduced,
+        target=weighted_full,
+    )
+    sel_map = la.ConstraintMap(weighted_full, weighted_reduced, sel_p)
+    sel_prepared = sel_map.prepare_sparse_reduction(diag_op)
+    sel_refreshed = sel_map.refresh_sparse_reduction(sel_prepared, diag_op)
+    for reduced_op in (sel_prepared.operator, sel_refreshed.operator):
+        assert reduced_op.properties.diagonal
+        assert reduced_op.properties.certifies("diagonal")
+        assert not reduced_op.properties.self_adjoint
+        assert not reduced_op.properties.positive_semidefinite
+        assert not reduced_op.properties.positive_definite
+
+    mpc_p = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            np.asarray([0, 1, 0, 1], dtype=np.int32),
+            np.asarray([0, 1, 2, 2], dtype=np.int32),
+            source_size=2,
+            target_size=3,
+        ),
+        jnp.asarray([1.0, 1.0, 0.5, 0.5]),
+        source=weighted_reduced,
+        target=weighted_full,
+    )
+    mpc_map = la.ConstraintMap(weighted_full, weighted_reduced, mpc_p)
+    mpc_prepared = mpc_map.prepare_sparse_reduction(diag_op)
+    mpc_refreshed = mpc_map.refresh_sparse_reduction(mpc_prepared, diag_op)
+    for reduced_op in (mpc_prepared.operator, mpc_refreshed.operator):
+        assert not reduced_op.properties.diagonal
+        assert not reduced_op.properties.self_adjoint
+        assert not reduced_op.properties.positive_semidefinite
+        assert not reduced_op.properties.positive_definite
+
+    # 2. NaN or Inf prolongation entry must never certify positive_definite=True.
+    euclid_full = la.ArraySpace((3,), dtype=jnp.float64)
+    euclid_reduced = la.ArraySpace((2,), dtype=jnp.float64)
+    euclid_op = phx.sparse.SparseCoordinateOperator(
+        diag_edge,
+        jnp.asarray([4.0, 5.0, 6.0]),
+        source=euclid_full,
+        target=euclid_full,
+        properties=spd,
+    )
+    for bad_value in (float("nan"), float("inf")):
+        bad_p = phx.sparse.SparseCoordinateOperator(
+            phx.sparse.EdgeRelation(
+                np.asarray([0, 1, 0], dtype=np.int32),
+                np.asarray([0, 1, 2], dtype=np.int32),
+                source_size=2,
+                target_size=3,
+            ),
+            jnp.asarray([1.0, 1.0, bad_value]),
+            source=euclid_reduced,
+            target=euclid_full,
+        )
+        bad_map = la.ConstraintMap(euclid_full, euclid_reduced, bad_p)
+        bad_prepared = bad_map.prepare_sparse_reduction(euclid_op)
+        assert not bad_prepared.operator.properties.positive_definite
+        assert not bad_prepared.operator.properties.certifies("positive_definite")
+
+    # 3. Coordinate selection and Galerkin MPC both return reduced-space plans
+    # (including non-ascending coordinate selection and DualSpace targets).
+    perm_p = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(
+            np.asarray([0, 1], dtype=np.int32),
+            np.asarray([2, 0], dtype=np.int32),
+            source_size=2,
+            target_size=3,
+        ),
+        jnp.ones((2,), dtype=jnp.float64),
+        source=euclid_reduced,
+        target=euclid_full,
+    )
+    perm_map = la.ConstraintMap(euclid_full, euclid_reduced, perm_p)
+    full_edge = phx.sparse.EdgeRelation(
+        np.asarray([0, 1, 2, 0, 1, 0, 2], dtype=np.int32),
+        np.asarray([0, 0, 0, 1, 1, 2, 2], dtype=np.int32),
+        source_size=3,
+        target_size=3,
+    )
+    full_values = jnp.asarray([4.0, -1.0, 0.25, -1.0, 5.0, 0.25, 6.0])
+    dense_policy = la.MaterializationPolicy(max_entries=9, max_bytes=72)
+    for dual in (False, True):
+        op_target = la.DualSpace(euclid_full) if dual else euclid_full
+        red_target = la.DualSpace(euclid_reduced) if dual else euclid_reduced
+        op = phx.sparse.SparseCoordinateOperator(
+            full_edge,
+            full_values,
+            source=euclid_full,
+            target=op_target,
+            properties=la.OperatorProperties() if dual else spd,
+        )
+        sel_plan = perm_map.plan_sparse_reduction(op)
+        assert sel_plan.source.compatible(euclid_reduced)
+        assert sel_plan.target.compatible(red_target)
+        assert sel_plan.shape == (2, 2)
+        assert sel_plan.nnz == 4 < 7
+        prepared = perm_map.prepare_sparse_reduction(op, plan=sel_plan)
+        assert prepared.plan.plan_id == sel_plan.plan_id
+        p_dense = np.asarray([[0.0, 1.0], [0.0, 0.0], [1.0, 0.0]])
+        op_dense = np.asarray(la.materialize(op, dense_policy))
+        np.testing.assert_allclose(
+            np.asarray(la.materialize(prepared.operator, dense_policy)),
+            p_dense.T @ op_dense @ p_dense,
+            atol=1e-13,
+        )
+        # Full-space plan is rejected when passed to prepare_sparse_reduction.
+        wrong_plan = la.plan_sparse_assembly(op)
+        with pytest.raises(ValueError, match="reduced operator spaces"):
+            perm_map.prepare_sparse_reduction(op, plan=wrong_plan)
+
+
+@pytest.mark.strict_jax
+def test_linear_solve_float32_accepts_float64_control_tolerances() -> None:
+    matrix = jnp.asarray([[4.0, -1.0], [-1.0, 3.0]], dtype=jnp.float32)
+    operator = la.DenseLinearOperator(
+        matrix,
+        properties=la.OperatorProperties(
+            self_adjoint=True,
+            positive_definite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_definite": "construction",
+            },
+        ),
+    )
+    rhs = jnp.asarray([1.0, 2.0], dtype=jnp.float32)
+    prepared = la.prepare(
+        la.LinearSystem(operator),
+        la.LinearSolvePolicy(
+            la.PCG(),
+            tolerance=la.TolerancePolicy(relative=1e-5, absolute=0.0, max_steps=20),
+        ),
+    )
+    control = la.LinearSolveControl(
+        relative_tolerance=jnp.asarray(1e-5, dtype=jnp.float64),
+        absolute_tolerance=jnp.asarray(0.0, dtype=jnp.float64),
+    )
+    result = la.solve(prepared, rhs, control=control)
+    assert bool(result.successful)
+    assert result.value.dtype == jnp.float32
+    assert jnp.allclose(result.value, jnp.linalg.solve(matrix, rhs), atol=1e-5)

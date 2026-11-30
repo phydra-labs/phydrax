@@ -8,6 +8,12 @@ from ...._model import (
     OperatorArchitectureCodec,
     register_operator_architecture_codec,
 )
+from .attention._canto import (
+    CANTO,
+    NURBSPatchTokenizer,
+    PatchMeasureMode,
+    PatchTokenizerMode,
+)
 from .attention._codano import CoDABlock, CoDANO, CoDAOperatorState
 from .attention._dpot import DPOT, dpot_corrupt_history
 from .attention._gaot import GAOT
@@ -161,6 +167,7 @@ from .spectral._wavelet import (
 _PORTABLE_ARCHITECTURES = (
     ("ABUPT", ABUPT),
     ("AxialFactorizedFNO", AxialFactorizedFNO),
+    ("CANTO", CANTO),
     ("periodic-fourier-cno", CNO),
     ("CochainNeuralOperator", CochainNeuralOperator),
     ("ChemicalConditionalAffineOperator", ChemicalConditionalAffineOperator),
@@ -326,8 +333,12 @@ __all__ = [
     "SphericalWaveletScattering",
     "Transolver",
     "ABUPT",
+    "CANTO",
     "LatentTokenBlock",
     "LatentTokenProcessor",
+    "NURBSPatchTokenizer",
+    "PatchMeasureMode",
+    "PatchTokenizerMode",
     "UPT",
     "MultiwaveletOperator",
     "WaveletDecodePolicy",

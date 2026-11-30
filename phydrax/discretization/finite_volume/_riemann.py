@@ -368,13 +368,250 @@ class HLLFluxPlan(AbstractArbitraryNormalALENumericalFluxPlan, NonTrainableState
         return NumericalFluxResult(flux, jnp.maximum(jnp.abs(lower), jnp.abs(upper)))
 
 
+def _hllc_safe_denominator(value: Array, /) -> Array:
+    epsilon = jnp.asarray(jnp.finfo(value.dtype).eps, dtype=value.dtype) ** 2
+    return jnp.where(jnp.abs(value) > epsilon, value, jnp.ones_like(value))
+
+
+def _hllc_state_components(
+    system: Any,
+    state: Array,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array | None]:
+    from ...equations._gas_dynamics import (
+        HomogeneousMixtureCompressibleNavierStokesSystem,
+        HomogeneousMixtureEulerSystem,
+    )
+    from ...equations._hyperbolic_systems import (
+        CompressibleNavierStokesSystem,
+        EulerSystem,
+    )
+    from ...equations._spalart_allmaras import SpalartAllmarasCompressibleSystem
+
+    if isinstance(system, (EulerSystem, CompressibleNavierStokesSystem)):
+        species_densities = state[..., :1]
+        total_density = state[..., 0]
+        floor = jnp.asarray(system.density_floor, dtype=total_density.dtype)
+        safe_density = jnp.maximum(total_density, floor)
+        velocity = state[..., 1 : 1 + system.dimension] / safe_density[..., None]
+        pressure = system.pressure(state)
+        total_energy = state[..., 1 + system.dimension]
+        return (
+            species_densities,
+            total_density,
+            velocity,
+            pressure,
+            total_energy,
+            None,
+        )
+    if isinstance(
+        system,
+        (
+            HomogeneousMixtureEulerSystem,
+            HomogeneousMixtureCompressibleNavierStokesSystem,
+            SpalartAllmarasCompressibleSystem,
+        ),
+    ):
+        species_count = system.species_count
+        species_densities = state[..., :species_count]
+        total_density = system.density(state)
+        floor = jnp.asarray(system.density_floor, dtype=total_density.dtype)
+        safe_density = jnp.maximum(total_density, floor)
+        velocity = state[..., system.momentum_slice] / safe_density[..., None]
+        pressure = system.pressure(state)
+        if (
+            isinstance(system, HomogeneousMixtureCompressibleNavierStokesSystem)
+            and system.transports_sgs_kinetic_energy
+        ):
+            pressure = (
+                pressure + (2.0 / 3.0) * state[..., system.sgs_kinetic_energy_index]
+            )
+        total_energy = state[..., system.energy_index]
+        trailing_scalars = (
+            state[..., system.energy_index + 1 :]
+            if system.component_count > system.energy_index + 1
+            else None
+        )
+        return (
+            species_densities,
+            total_density,
+            velocity,
+            pressure,
+            total_energy,
+            trailing_scalars,
+        )
+    raise TypeError("HLLC requires an Euler-compatible or compressible gas layout.")
+
+
+def _hllc_star_state(
+    species_densities: Array,
+    total_density: Array,
+    velocity: Array,
+    pressure: Array,
+    total_energy: Array,
+    trailing_scalars: Array | None,
+    signal: Array,
+    normal_velocity: Array,
+    contact: Array,
+    /,
+    *,
+    axis: int | None = None,
+    normal: Array | None = None,
+) -> Array:
+    s_minus_u = signal - normal_velocity
+    safe_density = _hllc_safe_denominator(total_density)
+    safe_s_minus_c = _hllc_safe_denominator(signal - contact)
+    safe_rho_s_minus_u = _hllc_safe_denominator(total_density * s_minus_u)
+    ratio = s_minus_u / safe_s_minus_c
+    star_species = species_densities * ratio[..., None]
+    star_density = total_density * ratio
+    if axis is not None:
+        star_velocity = velocity.at[..., axis].set(contact)
+    elif normal is not None:
+        star_velocity = velocity + (contact - normal_velocity)[..., None] * normal
+    else:
+        raise ValueError("HLLC star state requires either axis or normal.")
+    specific_energy = total_energy / safe_density
+    star_energy = star_density * (
+        specific_energy
+        + (contact - normal_velocity) * (contact + pressure / safe_rho_s_minus_u)
+    )
+    parts: list[Array] = [
+        star_species,
+        star_density[..., None] * star_velocity,
+        star_energy[..., None],
+    ]
+    if trailing_scalars is not None:
+        parts.append(trailing_scalars * ratio[..., None])
+    return jnp.concatenate(tuple(parts), axis=-1)
+
+
+def _hllc_select_flux(
+    lower: Array,
+    contact: Array,
+    upper: Array,
+    left_flux: Array,
+    left_star_flux: Array,
+    right_star_flux: Array,
+    right_flux: Array,
+    /,
+) -> NumericalFluxResult:
+    flux = jnp.where(
+        (lower >= 0.0)[..., None],
+        left_flux,
+        jnp.where(
+            (contact >= 0.0)[..., None],
+            left_star_flux,
+            jnp.where((upper > 0.0)[..., None], right_star_flux, right_flux),
+        ),
+    )
+    speed = jnp.maximum(jnp.abs(lower), jnp.abs(upper))
+    return NumericalFluxResult(flux, speed)
+
+
 class HLLCFluxPlan(AbstractArbitraryNormalALENumericalFluxPlan, NonTrainableState):
-    """Contact-resolving HLLC flux for Euler-compatible state layouts."""
+    """Contact-resolving HLLC flux for compressible gas state layouts."""
 
     def __init__(self) -> None:
         self.differentiability = BranchDifferentiationPolicy.BRANCHWISE
         self.flux_id = canonical_fingerprint(
             {"kind": "hllc-euler-flux", "normal_ale_contract": _NORMAL_ALE_CONTRACT}
+        )
+
+    def _compute_flux(
+        self,
+        system: Any,
+        left: Array,
+        right: Array,
+        lower: Array,
+        upper: Array,
+        left_flux: Array,
+        right_flux: Array,
+        /,
+        *,
+        axis: int | None = None,
+        normal: Array | None = None,
+        grid_velocity: Array | None = None,
+    ) -> NumericalFluxResult:
+        (
+            species_left,
+            density_left,
+            velocity_left,
+            pressure_left,
+            energy_left,
+            trailing_left,
+        ) = _hllc_state_components(system, left)
+        (
+            species_right,
+            density_right,
+            velocity_right,
+            pressure_right,
+            energy_right,
+            trailing_right,
+        ) = _hllc_state_components(system, right)
+        if axis is not None:
+            normal_left = velocity_left[..., axis]
+            normal_right = velocity_right[..., axis]
+        elif normal is not None:
+            normal_left = jnp.sum(velocity_left * normal, axis=-1)
+            normal_right = jnp.sum(velocity_right * normal, axis=-1)
+        else:
+            raise ValueError("HLLC requires either axis or normal.")
+        denominator = density_left * (lower - normal_left) - density_right * (
+            upper - normal_right
+        )
+        contact = (
+            pressure_right
+            - pressure_left
+            + density_left * normal_left * (lower - normal_left)
+            - density_right * normal_right * (upper - normal_right)
+        ) / _hllc_safe_denominator(denominator)
+        left_star = _hllc_star_state(
+            species_left,
+            density_left,
+            velocity_left,
+            pressure_left,
+            energy_left,
+            trailing_left,
+            lower,
+            normal_left,
+            contact,
+            axis=axis,
+            normal=normal,
+        )
+        right_star = _hllc_star_state(
+            species_right,
+            density_right,
+            velocity_right,
+            pressure_right,
+            energy_right,
+            trailing_right,
+            upper,
+            normal_right,
+            contact,
+            axis=axis,
+            normal=normal,
+        )
+        if grid_velocity is not None:
+            relative_lower = lower - grid_velocity
+            relative_upper = upper - grid_velocity
+            relative_contact = contact - grid_velocity
+            left_flux = left_flux - grid_velocity[..., None] * left
+            right_flux = right_flux - grid_velocity[..., None] * right
+        else:
+            relative_lower = lower
+            relative_upper = upper
+            relative_contact = contact
+        left_star_flux = left_flux + relative_lower[..., None] * (left_star - left)
+        right_star_flux = right_flux + relative_upper[..., None] * (right_star - right)
+        return _hllc_select_flux(
+            relative_lower,
+            relative_contact,
+            relative_upper,
+            left_flux,
+            left_star_flux,
+            right_star_flux,
+            right_flux,
         )
 
     def face_flux(
@@ -386,78 +623,21 @@ class HLLCFluxPlan(AbstractArbitraryNormalALENumericalFluxPlan, NonTrainableStat
         args: Any = None,
         /,
     ) -> NumericalFluxResult:
-        axis_ = int(axis)
-        if system.component_count != system.dimension + 2:
-            raise TypeError("HLLC requires an Euler-compatible state layout.")
         left_ = jnp.asarray(left)
         right_ = jnp.asarray(right)
-        primitive_left = system.conserved_to_primitive(left_)
-        primitive_right = system.conserved_to_primitive(right_)
-        density_left = primitive_left[..., 0]
-        density_right = primitive_right[..., 0]
-        velocity_left = primitive_left[..., 1:-1]
-        velocity_right = primitive_right[..., 1:-1]
-        pressure_left = primitive_left[..., -1]
-        pressure_right = primitive_right[..., -1]
-        normal_left = velocity_left[..., axis_]
-        normal_right = velocity_right[..., axis_]
-        lower, upper = system.signal_bounds(left_, right_, axis_, args)
-        denominator = density_left * (lower - normal_left) - density_right * (
-            upper - normal_right
-        )
-        contact = (
-            pressure_right
-            - pressure_left
-            + density_left * normal_left * (lower - normal_left)
-            - density_right * normal_right * (upper - normal_right)
-        ) / jnp.where(denominator == 0.0, 1.0, denominator)
-
-        def star_state(
-            state: Array,
-            density: Array,
-            velocity: Array,
-            pressure: Array,
-            signal: Array,
-            normal_velocity: Array,
-        ) -> Array:
-            star_density = density * (signal - normal_velocity) / (signal - contact)
-            star_velocity = velocity.at[..., axis_].set(contact)
-            specific_energy = state[..., -1] / density
-            star_energy = star_density * (
-                specific_energy
-                + (contact - normal_velocity)
-                * (contact + pressure / (density * (signal - normal_velocity)))
-            )
-            return jnp.concatenate(
-                (
-                    star_density[..., None],
-                    star_density[..., None] * star_velocity,
-                    star_energy[..., None],
-                ),
-                axis=-1,
-            )
-
-        left_star = star_state(
-            left_, density_left, velocity_left, pressure_left, lower, normal_left
-        )
-        right_star = star_state(
-            right_, density_right, velocity_right, pressure_right, upper, normal_right
-        )
-        left_flux = system.physical_flux(left_, axis_, args)
-        right_flux = system.physical_flux(right_, axis_, args)
-        left_star_flux = left_flux + lower[..., None] * (left_star - left_)
-        right_star_flux = right_flux + upper[..., None] * (right_star - right_)
-        flux = jnp.where(
-            (lower >= 0.0)[..., None],
+        lower, upper = system.signal_bounds(left_, right_, axis, args)
+        left_flux = system.physical_flux(left_, axis, args)
+        right_flux = system.physical_flux(right_, axis, args)
+        return self._compute_flux(
+            system,
+            left_,
+            right_,
+            lower,
+            upper,
             left_flux,
-            jnp.where(
-                (contact >= 0.0)[..., None],
-                left_star_flux,
-                jnp.where((upper > 0.0)[..., None], right_star_flux, right_flux),
-            ),
+            right_flux,
+            axis=axis,
         )
-        speed = jnp.maximum(jnp.abs(lower), jnp.abs(upper))
-        return NumericalFluxResult(flux, speed)
 
     def normal_face_flux(
         self,
@@ -468,91 +648,22 @@ class HLLCFluxPlan(AbstractArbitraryNormalALENumericalFluxPlan, NonTrainableStat
         args: Any = None,
         /,
     ) -> NumericalFluxResult:
-        if system.component_count != system.dimension + 2:
-            raise TypeError("HLLC requires an Euler-compatible state layout.")
         left_ = jnp.asarray(left)
         right_ = jnp.asarray(right)
         normal_ = jnp.asarray(normal)
-        primitive_left = system.conserved_to_primitive(left_)
-        primitive_right = system.conserved_to_primitive(right_)
-        density_left = primitive_left[..., 0]
-        density_right = primitive_right[..., 0]
-        velocity_left = primitive_left[..., 1:-1]
-        velocity_right = primitive_right[..., 1:-1]
-        pressure_left = primitive_left[..., -1]
-        pressure_right = primitive_right[..., -1]
-        normal_left = jnp.sum(velocity_left * normal_, axis=-1)
-        normal_right = jnp.sum(velocity_right * normal_, axis=-1)
         lower, upper = system.normal_signal_bounds(left_, right_, normal_, args)
-        denominator = density_left * (lower - normal_left) - density_right * (
-            upper - normal_right
-        )
-        contact = (
-            pressure_right
-            - pressure_left
-            + density_left * normal_left * (lower - normal_left)
-            - density_right * normal_right * (upper - normal_right)
-        ) / jnp.where(denominator == 0.0, 1.0, denominator)
-
-        def star_state(
-            state: Array,
-            density: Array,
-            velocity: Array,
-            pressure: Array,
-            signal: Array,
-            normal_velocity: Array,
-        ) -> Array:
-            star_density = density * (signal - normal_velocity) / (signal - contact)
-            star_velocity = velocity + (contact - normal_velocity)[..., None] * normal_
-            specific_energy = state[..., -1] / density
-            star_energy = star_density * (
-                specific_energy
-                + (contact - normal_velocity)
-                * (contact + pressure / (density * (signal - normal_velocity)))
-            )
-            return jnp.concatenate(
-                (
-                    star_density[..., None],
-                    star_density[..., None] * star_velocity,
-                    star_energy[..., None],
-                ),
-                axis=-1,
-            )
-
-        left_star = star_state(
-            left_,
-            density_left,
-            velocity_left,
-            pressure_left,
-            lower,
-            normal_left,
-        )
-        right_star = star_state(
-            right_,
-            density_right,
-            velocity_right,
-            pressure_right,
-            upper,
-            normal_right,
-        )
         left_flux = system.physical_normal_flux(left_, normal_, args)
         right_flux = system.physical_normal_flux(right_, normal_, args)
-        left_star_flux = left_flux + lower[..., None] * (left_star - left_)
-        right_star_flux = right_flux + upper[..., None] * (right_star - right_)
-        flux = jnp.where(
-            (lower >= 0.0)[..., None],
+        return self._compute_flux(
+            system,
+            left_,
+            right_,
+            lower,
+            upper,
             left_flux,
-            jnp.where(
-                (contact >= 0.0)[..., None],
-                left_star_flux,
-                jnp.where(
-                    (upper > 0.0)[..., None],
-                    right_star_flux,
-                    right_flux,
-                ),
-            ),
+            right_flux,
+            normal=normal_,
         )
-        return NumericalFluxResult(flux, jnp.maximum(jnp.abs(lower), jnp.abs(upper)))
 
     def normal_ale_face_flux(
         self,
@@ -564,101 +675,23 @@ class HLLCFluxPlan(AbstractArbitraryNormalALENumericalFluxPlan, NonTrainableStat
         args: Any = None,
         /,
     ) -> NumericalFluxResult:
-        if system.component_count != system.dimension + 2:
-            raise TypeError("HLLC requires an Euler-compatible state layout.")
         left_, right_, normal_, grid_velocity = _normal_ale_inputs(
             left, right, normal, grid_normal_velocity
         )
-        primitive_left = system.conserved_to_primitive(left_)
-        primitive_right = system.conserved_to_primitive(right_)
-        density_left = primitive_left[..., 0]
-        density_right = primitive_right[..., 0]
-        velocity_left = primitive_left[..., 1:-1]
-        velocity_right = primitive_right[..., 1:-1]
-        pressure_left = primitive_left[..., -1]
-        pressure_right = primitive_right[..., -1]
-        normal_left = jnp.sum(velocity_left * normal_, axis=-1)
-        normal_right = jnp.sum(velocity_right * normal_, axis=-1)
         lower, upper = system.normal_signal_bounds(left_, right_, normal_, args)
-        denominator = density_left * (lower - normal_left) - density_right * (
-            upper - normal_right
-        )
-        contact = (
-            pressure_right
-            - pressure_left
-            + density_left * normal_left * (lower - normal_left)
-            - density_right * normal_right * (upper - normal_right)
-        ) / jnp.where(denominator == 0.0, 1.0, denominator)
-
-        def star_state(
-            state: Array,
-            density: Array,
-            velocity: Array,
-            pressure: Array,
-            signal: Array,
-            normal_velocity: Array,
-        ) -> Array:
-            star_density = density * (signal - normal_velocity) / (signal - contact)
-            star_velocity = velocity + (contact - normal_velocity)[..., None] * normal_
-            specific_energy = state[..., -1] / density
-            star_energy = star_density * (
-                specific_energy
-                + (contact - normal_velocity)
-                * (contact + pressure / (density * (signal - normal_velocity)))
-            )
-            return jnp.concatenate(
-                (
-                    star_density[..., None],
-                    star_density[..., None] * star_velocity,
-                    star_energy[..., None],
-                ),
-                axis=-1,
-            )
-
-        left_star = star_state(
+        left_flux = system.physical_normal_flux(left_, normal_, args)
+        right_flux = system.physical_normal_flux(right_, normal_, args)
+        return self._compute_flux(
+            system,
             left_,
-            density_left,
-            velocity_left,
-            pressure_left,
-            lower,
-            normal_left,
-        )
-        right_star = star_state(
             right_,
-            density_right,
-            velocity_right,
-            pressure_right,
+            lower,
             upper,
-            normal_right,
-        )
-        relative_lower = lower - grid_velocity
-        relative_upper = upper - grid_velocity
-        relative_contact = contact - grid_velocity
-        left_flux = (
-            system.physical_normal_flux(left_, normal_, args)
-            - grid_velocity[..., None] * left_
-        )
-        right_flux = (
-            system.physical_normal_flux(right_, normal_, args)
-            - grid_velocity[..., None] * right_
-        )
-        left_star_flux = left_flux + relative_lower[..., None] * (left_star - left_)
-        right_star_flux = right_flux + relative_upper[..., None] * (right_star - right_)
-        flux = jnp.where(
-            (relative_lower >= 0.0)[..., None],
             left_flux,
-            jnp.where(
-                (relative_contact >= 0.0)[..., None],
-                left_star_flux,
-                jnp.where(
-                    (relative_upper > 0.0)[..., None],
-                    right_star_flux,
-                    right_flux,
-                ),
-            ),
+            right_flux,
+            normal=normal_,
+            grid_velocity=grid_velocity,
         )
-        speed = jnp.maximum(jnp.abs(relative_lower), jnp.abs(relative_upper))
-        return NumericalFluxResult(flux, speed)
 
 
 class HLLDFluxPlan(AbstractNumericalFluxPlan, NonTrainableState):
@@ -1028,7 +1061,7 @@ class HLLDFluxPlan(AbstractNumericalFluxPlan, NonTrainableState):
         )
 
 
-class RoeFluxPlan(AbstractNumericalFluxPlan, NonTrainableState):
+class RoeFluxPlan(AbstractArbitraryNormalNumericalFluxPlan, NonTrainableState):
     """Roe characteristic flux with a quadratic entropy fix."""
 
     entropy_fix: float = eqx.field(static=True)
@@ -1040,6 +1073,74 @@ class RoeFluxPlan(AbstractNumericalFluxPlan, NonTrainableState):
         self.entropy_fix = fix
         self.differentiability = BranchDifferentiationPolicy.BRANCHWISE
         self.flux_id = canonical_fingerprint({"kind": "roe-flux", "entropy_fix": fix})
+
+    def _characteristic_flux(
+        self,
+        system: Any,
+        left: Array,
+        right: Array,
+        left_matrix: Array,
+        right_matrix: Array,
+        eigenvalues: Array,
+        left_flux: Array,
+        right_flux: Array,
+        /,
+    ) -> NumericalFluxResult:
+        from ...equations._gas_dynamics import (
+            HomogeneousMixtureCompressibleNavierStokesSystem,
+            HomogeneousMixtureEulerSystem,
+        )
+        from ...equations._hyperbolic_systems import (
+            CompressibleNavierStokesSystem,
+            EulerSystem,
+        )
+        from ...equations._spalart_allmaras import SpalartAllmarasCompressibleSystem
+
+        absolute = jnp.abs(eigenvalues)
+        max_speed = jnp.max(absolute, axis=-1, keepdims=True)
+        is_compressible_gas = isinstance(
+            system,
+            (
+                EulerSystem,
+                CompressibleNavierStokesSystem,
+                HomogeneousMixtureEulerSystem,
+                HomogeneousMixtureCompressibleNavierStokesSystem,
+                SpalartAllmarasCompressibleSystem,
+            ),
+        )
+        if is_compressible_gas:
+            eps = jnp.asarray(jnp.finfo(eigenvalues.dtype).eps, dtype=eigenvalues.dtype)
+            delta = jnp.asarray(self.entropy_fix, dtype=eigenvalues.dtype) * max_speed
+            positive_delta = delta > eps
+            safe_delta = jnp.where(positive_delta, delta, jnp.ones_like(delta))
+            smoothed = jnp.where(
+                positive_delta & (absolute < delta),
+                0.5 * (absolute**2 / safe_delta + delta),
+                absolute,
+            )
+            min_eig = jnp.min(eigenvalues, axis=-1, keepdims=True)
+            max_eig = jnp.max(eigenvalues, axis=-1, keepdims=True)
+            tol = jnp.asarray(1e-12, dtype=eigenvalues.dtype) * jnp.maximum(
+                max_speed, jnp.ones_like(max_speed)
+            )
+            acoustic = (eigenvalues <= min_eig + tol) | (eigenvalues >= max_eig - tol)
+            fixed = jnp.where(acoustic, smoothed, absolute)
+        else:
+            delta = jnp.asarray(self.entropy_fix, dtype=eigenvalues.dtype) * jnp.maximum(
+                max_speed, jnp.ones_like(max_speed)
+            )
+            fixed = jnp.where(
+                absolute < delta,
+                0.5 * (absolute**2 / delta + delta),
+                absolute,
+            )
+        jump = right - left
+        characteristic = ein.contract("...ij,...j->...i", left_matrix, jump)
+        dissipation = ein.contract(
+            "...ij,...j->...i", right_matrix, fixed * characteristic
+        )
+        flux = 0.5 * (left_flux + right_flux - dissipation)
+        return NumericalFluxResult(flux, jnp.max(absolute, axis=-1))
 
     def face_flux(
         self,
@@ -1053,28 +1154,50 @@ class RoeFluxPlan(AbstractNumericalFluxPlan, NonTrainableState):
         left_ = jnp.asarray(left)
         right_ = jnp.asarray(right)
         left_matrix, right_matrix, eigenvalues = system.eigensystem(
-            left_, right_, int(axis), args
+            left_, right_, axis, args
         )
-        absolute = jnp.abs(eigenvalues)
-        delta = self.entropy_fix * jnp.maximum(
-            jnp.max(absolute, axis=-1, keepdims=True), 1.0
+        return self._characteristic_flux(
+            system,
+            left_,
+            right_,
+            left_matrix,
+            right_matrix,
+            eigenvalues,
+            system.physical_flux(left_, axis, args),
+            system.physical_flux(right_, axis, args),
         )
-        fixed = jnp.where(
-            absolute < delta,
-            0.5 * (absolute**2 / delta + delta),
-            absolute,
+
+    def normal_face_flux(
+        self,
+        system: Any,
+        left: Array,
+        right: Array,
+        normal: Array,
+        args: Any = None,
+        /,
+    ) -> NumericalFluxResult:
+        from ...equations._hyperbolic_systems import AbstractNormalCharacteristicSystem
+
+        if not isinstance(system, AbstractNormalCharacteristicSystem):
+            raise TypeError(
+                "Roe normal_face_flux requires an AbstractNormalCharacteristicSystem."
+            )
+        left_ = jnp.asarray(left)
+        right_ = jnp.asarray(right)
+        normal_ = jnp.asarray(normal)
+        left_matrix, right_matrix, eigenvalues = system.normal_eigensystem(
+            left_, right_, normal_, args
         )
-        jump = right_ - left_
-        characteristic = ein.contract("...ij,...j->...i", left_matrix, jump)
-        dissipation = ein.contract(
-            "...ij,...j->...i", right_matrix, fixed * characteristic
+        return self._characteristic_flux(
+            system,
+            left_,
+            right_,
+            left_matrix,
+            right_matrix,
+            eigenvalues,
+            system.physical_normal_flux(left_, normal_, args),
+            system.physical_normal_flux(right_, normal_, args),
         )
-        flux = 0.5 * (
-            system.physical_flux(left_, int(axis), args)
-            + system.physical_flux(right_, int(axis), args)
-            - dissipation
-        )
-        return NumericalFluxResult(flux, jnp.max(absolute, axis=-1))
 
 
 def _logarithmic_mean(left: Array, right: Array, /) -> Array:

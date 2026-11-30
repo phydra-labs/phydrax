@@ -112,6 +112,10 @@ _DEFERRED_EXPORTS = {
     "BoundaryLayerMesh": "._boundary_layer",
     "BoundaryLayerPolicy": "._boundary_layer",
     "prepare_boundary_layers": "._boundary_layer",
+    "AbstractStretchingPlan": "._stretching",
+    "GeometricStretchingPlan": "._stretching",
+    "TanhStretchingPlan": "._stretching",
+    "VinokurStretchingPlan": "._stretching",
     "tessellate_brep_model": "._brep_tessellation",
     "canonicalize_cell_mesh": "._canonical",
     "certify_cell_mesh": "._canonical",
@@ -746,6 +750,12 @@ if TYPE_CHECKING:
         SizeResolutionReport,
         UniformSizeControl,
     )
+    from ._stretching import (
+        AbstractStretchingPlan,
+        GeometricStretchingPlan,
+        TanhStretchingPlan,
+        VinokurStretchingPlan,
+    )
     from ._structured import TransfiniteBlock
     from ._surface_association_transfer import SurfaceAssociationTransfer
     from ._surface_construction import (
@@ -788,6 +798,10 @@ __all__ = [
     "PlcAssociationTransfer",
     "TransfiniteBlock",
     "TransfiniteCurveControl",
+    "AbstractStretchingPlan",
+    "GeometricStretchingPlan",
+    "TanhStretchingPlan",
+    "VinokurStretchingPlan",
     "OversetCellStatus",
     "OversetConnectivity",
     "OversetConnectivityError",

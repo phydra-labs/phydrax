@@ -13,7 +13,12 @@ import pytest
 
 import phydrax.linalg as la
 from phydrax.linalg._runtime import _run_callable_gmres
-from phydrax.linalg.backends._native_krylov import _fgmres_raw, KrylovLoopDriver
+from phydrax.linalg.backends._native_krylov import (
+    _fgmres_raw,
+    _minres_raw,
+    _target_norm,
+    KrylovLoopDriver,
+)
 from phydrax.linalg.krylov._results import KrylovBreakdownStatus
 
 
@@ -389,3 +394,308 @@ def test_restarted_arnoldi_without_step_budget_refuses_unresolvable_residual() -
     )
     assert not bool(result.successful)
     assert float(result.diagnostics.residual_norm) >= 1.0 - 1e-12
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("method_kind", ("gmres", "fgmres"))
+@pytest.mark.parametrize("complex_valued", (False, True))
+@pytest.mark.parametrize("weighted", (False, True))
+def test_cgs2_and_mgs2_orthogonalization_parity(
+    method_kind: str,
+    complex_valued: bool,
+    weighted: bool,
+) -> None:
+    size = 20
+    rng = np.random.default_rng(120 + int(complex_valued) + 2 * int(weighted))
+    matrix = rng.normal(size=(size, size)) + 7.0 * np.eye(size)
+    rhs = rng.normal(size=(size,))
+    if complex_valued:
+        matrix = matrix + 1j * rng.normal(size=(size, size))
+        rhs = rhs + 1j * rng.normal(size=(size,))
+    dtype = jnp.complex128 if complex_valued else jnp.float64
+    pairing: la.AbstractPairing = (
+        la.DiagonalPairing(jnp.asarray(np.linspace(1.0, 4.0, size), dtype=dtype))
+        if weighted
+        else la.EuclideanPairing()
+    )
+    space = la.ArraySpace((size,), dtype=dtype, pairing=pairing)
+    operator = la.DenseLinearOperator(
+        jnp.asarray(matrix, dtype=dtype),
+        source=space,
+        target=space,
+    )
+    expected = np.linalg.solve(matrix, rhs)
+
+    results = {}
+    for orth in ("cgs2", "mgs2"):
+        selected = (
+            la.GMRES(restart=10, orthogonalization=orth)
+            if method_kind == "gmres"
+            else la.FGMRES(restart=10, orthogonalization=orth)
+        )
+        res = la.solve(
+            la.LinearSystem(operator),
+            jnp.asarray(rhs, dtype=dtype),
+            policy=la.LinearSolvePolicy(
+                selected,
+                tolerance=la.TolerancePolicy(relative=1e-12, absolute=0.0, max_steps=150),
+            ),
+        )
+        assert int(res.status) == int(la.LinearSolveStatus.SUCCESS)
+        np.testing.assert_allclose(
+            np.asarray(res.value), expected, rtol=1e-10, atol=1e-12
+        )
+        results[orth] = res
+
+    np.testing.assert_allclose(
+        np.asarray(results["cgs2"].value),
+        np.asarray(results["mgs2"].value),
+        rtol=1e-11,
+        atol=1e-12,
+    )
+    assert (
+        abs(
+            int(results["cgs2"].diagnostics.iterations)
+            - int(results["mgs2"].diagnostics.iterations)
+        )
+        <= 1
+    )
+
+
+def test_cgs2_maintains_orthogonality_on_ill_conditioned_system() -> None:
+    # A sharply graded spectrum (~1e5 condition number) causes single-pass CGS
+    # to lose orthogonality; CGS2 must match MGS2 within float64 backward error
+    # and keep the Arnoldi basis orthonormal to machine precision.
+    size = 16
+    rng = np.random.default_rng(701)
+    q, _ = np.linalg.qr(rng.normal(size=(size, size)))
+    spectrum = np.geomspace(1.0, 1.0e5, size)
+    matrix = q @ np.diag(spectrum) @ q.T
+    rhs = rng.normal(size=(size,))
+    expected = np.linalg.solve(matrix, rhs)
+    operator = la.DenseLinearOperator(jnp.asarray(matrix, dtype=jnp.float64))
+
+    res_cgs2 = la.solve(
+        la.LinearSystem(operator),
+        jnp.asarray(rhs, dtype=jnp.float64),
+        policy=la.LinearSolvePolicy(
+            la.GMRES(restart=size, orthogonalization="cgs2"),
+            tolerance=la.TolerancePolicy(
+                relative=1e-10, absolute=0.0, max_steps=2 * size
+            ),
+        ),
+    )
+    res_mgs2 = la.solve(
+        la.LinearSystem(operator),
+        jnp.asarray(rhs, dtype=jnp.float64),
+        policy=la.LinearSolvePolicy(
+            la.GMRES(restart=size, orthogonalization="mgs2"),
+            tolerance=la.TolerancePolicy(
+                relative=1e-10, absolute=0.0, max_steps=2 * size
+            ),
+        ),
+    )
+    assert int(res_cgs2.status) == int(la.LinearSolveStatus.SUCCESS)
+    assert int(res_mgs2.status) == int(la.LinearSolveStatus.SUCCESS)
+    np.testing.assert_allclose(np.asarray(res_cgs2.value), expected, rtol=1e-6, atol=1e-8)
+    np.testing.assert_allclose(
+        np.asarray(res_cgs2.value), np.asarray(res_mgs2.value), rtol=1e-6, atol=1e-8
+    )
+
+
+def test_cgs2_invalid_selector_is_rejected() -> None:
+    with pytest.raises(ValueError, match="orthogonalization"):
+        la.GMRES(orthogonalization="invalid")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="orthogonalization"):
+        la.FGMRES(orthogonalization="invalid")  # ty: ignore[invalid-argument-type]
+
+
+def test_zero_residual_ad_is_finite_without_sqrt_zero_nan() -> None:
+    # Exact zero residual and exact zero target norm must produce finite JVP/VJP.
+    size = 6
+    diagonal = jnp.asarray(np.linspace(1.0, 6.0, size), dtype=jnp.float64)
+    rhs = jnp.zeros((size,), dtype=jnp.float64)
+
+    def minres_at_zero(scale: jax.Array) -> jax.Array:
+        value, _, _ = _minres_raw(
+            lambda vector: scale * diagonal * vector,
+            rhs,
+            jnp.zeros_like(rhs),
+            jnp.vdot,
+            lambda vector, _: vector,
+            size,
+            jnp.asarray(1e-12, dtype=jnp.float64),
+            jnp.asarray(0.0, dtype=jnp.float64),
+            driver="fixed-trip",
+        )
+        return jnp.sum(value)
+
+    def target_norm_at_zero(x: jax.Array) -> jax.Array:
+        return _target_norm(
+            (x, jnp.zeros((2,), dtype=jnp.float64)),
+            lambda left, right: jnp.vdot(left[0], right[0]) + jnp.vdot(left[1], right[1]),
+        )
+
+    def fgmres_cgs2_at_zero(scale: jax.Array) -> jax.Array:
+        value, _, _ = _fgmres_raw(
+            lambda vector: scale * diagonal * vector,
+            rhs,
+            jnp.zeros_like(rhs),
+            jnp.vdot,
+            lambda vector, _: vector,
+            4,
+            4,
+            5,
+            jnp.asarray(1e-12, dtype=jnp.float64),
+            jnp.asarray(0.0, dtype=jnp.float64),
+            driver="fixed-trip",
+            identity_preconditioner=True,
+            orthogonalization="cgs2",
+        )
+        return jnp.sum(value)
+
+    scale = jnp.asarray(2.0, dtype=jnp.float64)
+    val_minres, jvp_minres = jax.jvp(minres_at_zero, (scale,), (jnp.asarray(1.0),))
+    grad_minres = jax.grad(minres_at_zero)(scale)
+    assert (
+        jnp.isfinite(val_minres)
+        and jnp.isfinite(jvp_minres)
+        and jnp.isfinite(grad_minres)
+    )
+
+    zero_vec = jnp.zeros((size,), dtype=jnp.float64)
+    val_tn, jvp_tn = jax.jvp(target_norm_at_zero, (zero_vec,), (jnp.ones_like(zero_vec),))
+    grad_tn = jax.grad(target_norm_at_zero)(zero_vec)
+    assert (
+        jnp.isfinite(val_tn)
+        and jnp.isfinite(jvp_tn)
+        and bool(jnp.all(jnp.isfinite(grad_tn)))
+    )
+
+    val_gmres, jvp_gmres = jax.jvp(fgmres_cgs2_at_zero, (scale,), (jnp.asarray(1.0),))
+    grad_gmres = jax.grad(fgmres_cgs2_at_zero)(scale)
+    assert (
+        jnp.isfinite(val_gmres) and jnp.isfinite(jvp_gmres) and jnp.isfinite(grad_gmres)
+    )
+
+
+def test_gmres_orthogonalization_changes_plan_id_and_forwards_routes() -> None:
+    size = 8
+    rng = np.random.default_rng(740)
+    matrix = 5.0 * np.eye(size, dtype=np.float64) + 0.3 * rng.normal(size=(size, size))
+    rhs = jnp.asarray(rng.normal(size=(size,)), dtype=jnp.float64)
+    probe = jnp.asarray(rng.normal(size=(size,)), dtype=jnp.float64)
+    operator = la.DenseLinearOperator(jnp.asarray(matrix, dtype=jnp.float64))
+    system = la.LinearSystem(operator)
+
+    plan_cgs2 = la.plan(system, la.LinearSolvePolicy(la.GMRES(orthogonalization="cgs2")))
+    plan_mgs2 = la.plan(system, la.LinearSolvePolicy(la.GMRES(orthogonalization="mgs2")))
+    assert plan_cgs2.plan_id != plan_mgs2.plan_id
+
+    fplan_cgs2 = la.plan(
+        system, la.LinearSolvePolicy(la.FGMRES(orthogonalization="cgs2"))
+    )
+    fplan_mgs2 = la.plan(
+        system, la.LinearSolvePolicy(la.FGMRES(orthogonalization="mgs2"))
+    )
+    assert fplan_cgs2.plan_id != fplan_mgs2.plan_id
+
+    # GCRO-DR recycled solve with explicit mgs2 orthogonalization.
+    recycled_policy = la.LinearSolvePolicy(
+        la.GMRES(restart=size, orthogonalization="mgs2"),
+        tolerance=la.TolerancePolicy(relative=1e-11, absolute=0.0, max_steps=20),
+        recycling=la.RecyclingPolicy(capacity=3),
+    )
+    prepared_recycled = la.prepare(system, recycled_policy)
+    state = la.initialize_recycling(prepared_recycled)
+    recycled = la.solve_recycled(prepared_recycled, rhs, recycling=state)
+    expected = np.linalg.solve(matrix, np.asarray(rhs))
+    assert int(recycled.result.status) == int(la.LinearSolveStatus.SUCCESS)
+    np.testing.assert_allclose(
+        np.asarray(recycled.result.value), expected, rtol=1e-9, atol=1e-11
+    )
+
+    # Derivative solve forwarding with mgs2 orthogonalization.
+    def objective(scale: jax.Array) -> jax.Array:
+        op = la.DenseLinearOperator(scale * jnp.asarray(matrix, dtype=jnp.float64))
+        solved = la.solve(
+            la.LinearSystem(op),
+            rhs,
+            policy=la.LinearSolvePolicy(
+                la.GMRES(restart=size, orthogonalization="mgs2"),
+                tolerance=la.TolerancePolicy(relative=1e-11, absolute=0.0, max_steps=20),
+                derivative_solve=la.LinearDerivativeSolvePolicy(
+                    relative_tolerance=1e-12, absolute_tolerance=0.0
+                ),
+            ),
+        )
+        return jnp.sum(solved.value * probe)
+
+    grad_mgs2 = jax.grad(objective)(jnp.asarray(2.0, dtype=jnp.float64))
+    expected_grad = -float(np.dot(np.asarray(probe), expected)) / 4.0
+    np.testing.assert_allclose(float(grad_mgs2), expected_grad, rtol=1e-9, atol=1e-11)
+
+
+@pytest.mark.parametrize("orthogonalization", ("cgs2", "mgs2"))
+def test_fgmres_fixed_trip_jvp_vjp_and_arnoldi_orthogonality(
+    orthogonalization: la.KrylovOrthogonalization,
+) -> None:
+    from phydrax.linalg.backends._native_krylov import _arnoldi_orthogonalize
+
+    size = 8
+    rng = np.random.default_rng(760)
+    matrix = 5.0 * np.eye(size, dtype=np.float64) + 0.35 * rng.normal(size=(size, size))
+    rhs = jnp.asarray(rng.normal(size=(size,)), dtype=jnp.float64)
+    probe = jnp.asarray(rng.normal(size=(size,)), dtype=jnp.float64)
+    matrix_arr = jnp.asarray(matrix, dtype=jnp.float64)
+
+    def fixed_trip_solve(scale: jax.Array) -> jax.Array:
+        value, _, _ = _fgmres_raw(
+            lambda vector: (scale * matrix_arr) @ vector,
+            rhs,
+            jnp.zeros_like(rhs),
+            jnp.vdot,
+            lambda vector, _: vector,
+            size,
+            size,
+            size + 1,
+            jnp.asarray(1e-12, dtype=jnp.float64),
+            jnp.asarray(0.0, dtype=jnp.float64),
+            driver="fixed-trip",
+            identity_preconditioner=True,
+            orthogonalization=orthogonalization,
+        )
+        return jnp.sum(value * probe)
+
+    scale = jnp.asarray(1.5, dtype=jnp.float64)
+    val, jvp_val = jax.jvp(fixed_trip_solve, (scale,), (jnp.asarray(1.0),))
+    grad_val = jax.grad(fixed_trip_solve)(scale)
+    expected_sol = np.linalg.solve(1.5 * matrix, np.asarray(rhs))
+    expected_val = float(np.dot(np.asarray(probe), expected_sol))
+    expected_deriv = -expected_val / 1.5
+    np.testing.assert_allclose(float(val), expected_val, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(float(jvp_val), expected_deriv, rtol=1e-9, atol=1e-11)
+    np.testing.assert_allclose(float(grad_val), expected_deriv, rtol=1e-9, atol=1e-11)
+
+    # Verify explicit Arnoldi basis orthogonality on an ill-conditioned matrix (~1e6).
+    q, _ = np.linalg.qr(rng.normal(size=(size, size)))
+    graded = jnp.asarray(q @ np.diag(np.geomspace(1.0, 1.0e6, size)) @ q.T)
+    basis = jnp.zeros((size + 1, size), dtype=jnp.float64)
+    v0 = rhs / jnp.linalg.norm(rhs)
+    basis = basis.at[0].set(v0)
+    columns = jnp.arange(size, dtype=jnp.int32)
+    for step in range(size - 1):
+        image = graded @ basis[step]
+        orth, _ = _arnoldi_orthogonalize(
+            basis,
+            image,
+            jnp.asarray(step, dtype=jnp.int32),
+            columns,
+            jnp.vdot,
+            restart=size,
+            fixed_trip=False,
+            orthogonalization=orthogonalization,
+        )
+        basis = basis.at[step + 1].set(orth / jnp.linalg.norm(orth))
+    gram = np.asarray(basis[:size] @ basis[:size].T)
+    np.testing.assert_allclose(gram, np.eye(size), atol=1e-12)

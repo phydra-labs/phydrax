@@ -1,5 +1,5 @@
 {
-  "catalog_id": "8da40dbd453642091d20dae7ff585391df1b304df1885065f762c261784a4ef6",
+  "catalog_id": "6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8",
   "declarations": [
     {
       "capability": "accelerator.csr-1d",
@@ -51565,6 +51565,28 @@
         "docs/api/nn/architectures.md"
       ],
       "domain_maturity": "experimental",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "operator-learning-research"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "no-scenario-specific-release-profile"
+      ],
+      "owner": "phydrax.nn.operator",
+      "profiles": [],
+      "public_symbols": []
+    },
+    {
+      "capability": "nn.operator.canto",
+      "declaration_id": "90b5aa32fa56eeee29d4e5da2f856302768452c463f4b20e9620a6bdaa0ce037",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/api/nn/architectures.md"
+      ],
+      "domain_maturity": "research",
       "evidence": [],
       "examples": [],
       "intended_uses": [

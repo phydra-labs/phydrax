@@ -27,7 +27,13 @@ from ...._precision import (
 )
 from ...._trainable import combine_parameters, partition_parameters
 from ....typing import parse
-from ..data import FunctionSamples, OperatorBatch, OperatorTargetBatch
+from ..data import (
+    FunctionSamples,
+    NURBSPatchSamples,
+    OperatorBatch,
+    OperatorInputSamples,
+    OperatorTargetBatch,
+)
 
 
 DTypeName: TypeAlias = RealPrecisionDType
@@ -231,7 +237,7 @@ class OperatorDTypePolicy:
             self.cast_compute_parameters(parameters), model_state, fixed
         )
 
-    def _samples(self, samples: FunctionSamples, /) -> FunctionSamples:
+    def _function_samples(self, samples: FunctionSamples, /) -> FunctionSamples:
         dtype = _dtype(self.compute_dtype)
         values = None if samples.values is None else _cast_inexact(samples.values, dtype)
         return FunctionSamples(
@@ -244,13 +250,37 @@ class OperatorDTypePolicy:
             dtype=samples.geometry_dtype,
         )
 
+    def _samples(self, samples: OperatorInputSamples, /) -> OperatorInputSamples:
+        if isinstance(samples, NURBSPatchSamples):
+            if samples.patch_features is None:
+                return samples
+            dtype = _dtype(self.compute_dtype)
+            return NURBSPatchSamples(
+                control_points=samples.control_points,
+                control_weights=samples.control_weights,
+                control_param_coords=samples.control_param_coords,
+                control_mask=samples.control_mask,
+                knot_vectors=samples.knot_vectors,
+                knot_masks=samples.knot_masks,
+                degrees=samples.degrees,
+                patch_mask=samples.patch_mask,
+                patch_measure=samples.patch_measure,
+                patch_centroids=samples.patch_centroids,
+                patch_features=_cast_inexact(samples.patch_features, dtype),
+                support_id=samples.support_id,
+                measure_id=samples.measure_id,
+                dtype=samples.geometry_dtype,
+            )
+        return self._function_samples(samples)
+
     def cast_batch(self, batch: OperatorBatch, /) -> OperatorBatch:
         return OperatorBatch(
             inputs={
                 name: self._samples(samples) for name, samples in batch.inputs.items()
             },
             queries={
-                name: self._samples(samples) for name, samples in batch.queries.items()
+                name: self._function_samples(samples)
+                for name, samples in batch.queries.items()
             },
             case_axes=batch.case_axes,
             case_shape=batch.case_shape,

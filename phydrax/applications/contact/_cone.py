@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from enum import IntEnum
-from typing import Protocol
+from typing import assert_never, final, Protocol, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -45,11 +45,33 @@ from ...typing import checked, ConvertibleToArray
 from ._materials import ContactMaterialPairTable
 
 
+if TYPE_CHECKING:
+    from ._cone_advanced import (
+        PrimalDualContactSolverPlan,
+        SAPContactSolverPlan,
+        SemismoothContactSolverPlan,
+    )
+    from ._cone_pgs import MatrixFreePGSContactSolverPlan
+
+
+type AnyContactConeSolverPlan = (
+    ContactConeSolverPlan
+    | SAPContactSolverPlan
+    | SemismoothContactSolverPlan
+    | PrimalDualContactSolverPlan
+    | MatrixFreePGSContactSolverPlan
+)
+
+
 class ContactBlockLaw(IntEnum):
-    """Unilateral law carried by one fixed-width impulse block."""
+    """Constraint law carried by one fixed-width impulse block."""
 
     COULOMB = 0
     NORMAL_ONLY = 1
+    BILATERAL = 2
+    BOX = 3
+    COULOMB_TORSIONAL = 4
+    COULOMB_SPATIAL = 5
 
 
 class ContactBlockIdentity(IntEnum):
@@ -57,16 +79,23 @@ class ContactBlockIdentity(IntEnum):
 
     CONTACT_ROUTE = 0
     JOINT_STOP = 1
+    BILATERAL_CONSTRAINT = 2
+    JOINT_DRIVE = 3
+    JOINT_FRICTION = 4
+    JOINT_VELOCITY_LIMIT = 5
+    MIMIC_COUPLING = 6
 
 
 class ContactConeBranch(IntEnum):
     """Fixed-branch classification of a certified block.
 
     ``NORMAL_ACTIVE`` is a normal-only block (for example a joint stop) in
-    contact.  ``FRICTIONLESS_BOUNDARY`` is a Coulomb block with zero friction
-    coefficients in contact: its tangential impulse is zero, but a friction
-    coefficient increase changes it one-sidedly, so friction-parameter
-    derivatives are refused there.
+    contact.  ``FRICTIONLESS_BOUNDARY`` is a frictional cone block with zero
+    friction coefficients in contact: its tangential impulse is zero, but a
+    friction coefficient increase changes it one-sidedly, so
+    friction-parameter derivatives are refused there.  ``BILATERAL_ACTIVE`` is
+    a bilateral equality block.  ``BOX_INTERIOR``, ``BOX_LOWER``, ``BOX_UPPER``
+    and ``BOX_MIXED`` classify bounded box constraints.
     """
 
     UNCLASSIFIED = 0
@@ -75,6 +104,11 @@ class ContactConeBranch(IntEnum):
     SLIDING = 3
     NORMAL_ACTIVE = 4
     FRICTIONLESS_BOUNDARY = 5
+    BILATERAL_ACTIVE = 6
+    BOX_INTERIOR = 7
+    BOX_LOWER = 8
+    BOX_UPPER = 9
+    BOX_MIXED = 10
 
 
 def _concrete(value: ConvertibleToArray, /) -> np.ndarray | None:
@@ -84,17 +118,30 @@ def _concrete(value: ConvertibleToArray, /) -> np.ndarray | None:
         return None
 
 
+def _length_scale_matrix(length: Array, width: int, /) -> Array:
+    """Component length scales: 1 for translational cols < 3, L_ref for cols >= 3."""
+
+    angular = jnp.arange(width)[None, :] >= 3
+    return jnp.where(
+        angular,
+        length[:, None],
+        jnp.ones((length.shape[0], width), dtype=length.dtype),
+    )
+
+
+@final
 class ContactCertificatePolicy(StrictModule, NonTrainableState):
     """Dimensionally separate physical certificate of a cone program.
 
     Each unit family (for example translational contact in m/s and N s, hinge
     stops in rad/s and N m s) has a timestep-independent ``reference_velocity``
-    defining the congruent scaling ``S W S``, an impulse tolerance in the
-    family's impulse units, and law-velocity and slip-speed tolerances in its
-    velocity units.  Complementarity and tangential work tolerances are
-    energies shared by all families.  All tolerance values are dynamic leaves
-    bound into every numeric revision; family names are static semantics.
-    Iteration tolerances in solver plans remain convergence controls only.
+    and ``characteristic_length`` defining the congruent scaling ``S W S``, an
+    impulse tolerance in the family's impulse units, and law-velocity and
+    slip-speed tolerances in its velocity units.  Complementarity and
+    tangential work tolerances are energies shared by all families.  All
+    tolerance values are dynamic leaves bound into every numeric revision;
+    family names are static semantics.  Iteration tolerances in solver plans
+    remain convergence controls only.
     """
 
     reference_velocity: Array
@@ -103,6 +150,7 @@ class ContactCertificatePolicy(StrictModule, NonTrainableState):
     slip_speed_tolerance: Array
     complementarity_work_tolerance: Array
     friction_work_tolerance: Array
+    characteristic_length: Array
     family_names: tuple[str, ...] = eqx.field(static=True)
     policy_id: str = eqx.field(static=True)
 
@@ -117,6 +165,7 @@ class ContactCertificatePolicy(StrictModule, NonTrainableState):
         slip_speed_tolerance: ConvertibleToArray,
         complementarity_work_tolerance: ConvertibleToArray,
         friction_work_tolerance: ConvertibleToArray,
+        characteristic_length: ConvertibleToArray = 1.0,
     ) -> None:
         names = tuple(str(name) for name in family_names)
         if not names or any(not name for name in names):
@@ -150,6 +199,7 @@ class ContactCertificatePolicy(StrictModule, NonTrainableState):
             family(slip_speed_tolerance, "slip_speed_tolerance"),
             energy(complementarity_work_tolerance, "complementarity_work_tolerance"),
             energy(friction_work_tolerance, "friction_work_tolerance"),
+            family(characteristic_length, "characteristic_length"),
         )
         for value in values:
             concrete = _concrete(value)
@@ -166,6 +216,7 @@ class ContactCertificatePolicy(StrictModule, NonTrainableState):
             self.slip_speed_tolerance,
             self.complementarity_work_tolerance,
             self.friction_work_tolerance,
+            self.characteristic_length,
         ) = values
         self.family_names = names
         self.policy_id = canonical_fingerprint(
@@ -186,12 +237,112 @@ class ContactCertificatePolicy(StrictModule, NonTrainableState):
             self.slip_speed_tolerance.astype(dtype),
         )
 
+    def component_scales(self, program: ContactConeProgram, /) -> Array:
+        """Per-component congruent scale ``S`` making scaled impulses Joules."""
 
+        dtype = program.free_velocity.dtype
+        family = program.layout.unit_family
+        reference = self.reference_velocity.astype(dtype)[family]
+        length = self.characteristic_length.astype(dtype)[family]
+        return _length_scale_matrix(length, program.local_dimension) / reference[:, None]
+
+    def component_impulse_tolerances(self, program: ContactConeProgram, /) -> Array:
+        """Per-component impulse tolerances (``eps_p`` for < 3, ``L_ref * eps_p`` for >= 3)."""
+
+        dtype = program.free_velocity.dtype
+        family = program.layout.unit_family
+        impulse = self.impulse_tolerance.astype(dtype)[family]
+        length = self.characteristic_length.astype(dtype)[family]
+        return _length_scale_matrix(length, program.local_dimension) * impulse[:, None]
+
+    def component_velocity_tolerances(self, program: ContactConeProgram, /) -> Array:
+        """Per-component velocity tolerances (``law_tol`` col 0, ``slip_tol`` 1..2, ``slip_tol/L`` 3:)."""
+
+        dtype = program.free_velocity.dtype
+        family = program.layout.unit_family
+        law = self.law_velocity_tolerance.astype(dtype)[family]
+        slip = self.slip_speed_tolerance.astype(dtype)[family]
+        length = self.characteristic_length.astype(dtype)[family]
+        width = program.local_dimension
+        if width == 1:
+            return law[:, None]
+        length_scales = _length_scale_matrix(length, width)
+        rest = slip[:, None] / length_scales[:, 1:]
+        return jnp.concatenate((law[:, None], rest), axis=-1)
+
+
+def _validate_fixed_prefix_law(
+    selected: np.ndarray,
+    mask: np.ndarray,
+    width: int,
+    required: int,
+    label: str,
+    /,
+) -> None:
+    """Validate fixed-prefix component masks for torsional and spatial Coulomb laws."""
+
+    if not np.any(selected):
+        return
+    if width < required:
+        raise ValueError(f"{label} blocks require width >= {required}.")
+    if np.any(~mask[selected, :required]):
+        raise ValueError(f"{label} blocks must activate components 0..{required - 1}.")
+    if width > required and np.any(mask[selected, required:]):
+        raise ValueError(f"{label} blocks must pad components beyond {required - 1}.")
+
+
+def _validate_block_layout_masks(
+    law: np.ndarray,
+    identity: np.ndarray,
+    mask: np.ndarray,
+    width: int,
+    /,
+) -> None:
+    """Validate component activation masks for every declared block law."""
+
+    coulomb = law == int(ContactBlockLaw.COULOMB)
+    normal_only = law == int(ContactBlockLaw.NORMAL_ONLY)
+    bilateral_or_box = (law == int(ContactBlockLaw.BILATERAL)) | (
+        law == int(ContactBlockLaw.BOX)
+    )
+    coulomb_cols = min(3, width)
+    if np.any(~mask[coulomb, :coulomb_cols]):
+        raise ValueError("Coulomb blocks must activate every tangent component.")
+    if width > 3 and np.any(mask[coulomb, 3:]):
+        raise ValueError("Coulomb blocks must pad angular components beyond width 3.")
+    if np.any(~mask[normal_only, 0]):
+        raise ValueError("Every unilateral block must activate its normal component.")
+    if np.any(mask[normal_only, 1:]):
+        raise ValueError("Normal-only blocks must pad tangent components.")
+    if np.any(~np.any(mask[bilateral_or_box], axis=1)):
+        raise ValueError("Bilateral and box blocks must activate at least one component.")
+    _validate_fixed_prefix_law(
+        law == int(ContactBlockLaw.COULOMB_TORSIONAL),
+        mask,
+        width,
+        4,
+        "Coulomb torsional",
+    )
+    _validate_fixed_prefix_law(
+        law == int(ContactBlockLaw.COULOMB_SPATIAL),
+        mask,
+        width,
+        6,
+        "Coulomb spatial",
+    )
+    if np.any((identity == int(ContactBlockIdentity.JOINT_STOP)) & (~normal_only)):
+        raise ValueError("Joint-stop blocks are normal-only.")
+
+
+@final
 class ContactBlockLayout(StrictModule, NonTrainableState):
     """Fixed-width mixed block layout prepared on the host.
 
-    Component zero is the normal component of every block.  Coulomb blocks
-    activate all tangent components; normal-only blocks pad them with the
+    Component zero is the normal component of unilateral blocks.  Coulomb
+    blocks activate translational tangent components; torsional and spatial
+    Coulomb blocks additionally activate spin and rolling torque components;
+    normal-only blocks pad components beyond zero; bilateral and box blocks
+    activate any nonempty subset of components.  Padded components carry the
     explicit equation ``p_component = 0``.
     """
 
@@ -233,28 +384,22 @@ class ContactBlockLayout(StrictModule, NonTrainableState):
             raise ValueError("Unknown contact block law.")
         if not set(np.unique(identity_).tolist()) <= known_identities:
             raise ValueError("Unknown contact block identity.")
-        if count and not np.all(mask[:, 0]):
-            raise ValueError("Every block must activate its normal component.")
-        coulomb = law_ == int(ContactBlockLaw.COULOMB)
-        if np.any(~mask[coulomb]):
-            raise ValueError("Coulomb blocks must activate every tangent component.")
-        if np.any(mask[~coulomb, 1:]):
-            raise ValueError("Normal-only blocks must pad tangent components.")
-        if np.any((identity_ == int(ContactBlockIdentity.JOINT_STOP)) & coulomb):
-            raise ValueError("Joint-stop blocks are normal-only.")
+        if count:
+            _validate_block_layout_masks(law_, identity_, mask, width)
         self.law = jnp.asarray(law_)
         self.identity = jnp.asarray(identity_)
         self.component_mask = jnp.asarray(mask)
         self.unit_family = jnp.asarray(family)
-        self.width = int(width)
+        self.width = width
         self.family_count = families
         self.layout_id = canonical_fingerprint(
             {
                 "kind": "contact-block-layout",
-                "width": int(width),
+                "width": width,
                 "family_count": families,
                 "law": law_.tolist(),
                 "identity": identity_.tolist(),
+                "component_mask": mask.tolist(),
                 "unit_family": family.tolist(),
             }
         )
@@ -275,9 +420,61 @@ class ContactBlockLayout(StrictModule, NonTrainableState):
         width_ = int(width)
         if blocks < 0 or width_ < 1:
             raise ValueError("Coulomb layout needs nonnegative count and width.")
+        mask = np.zeros((blocks, width_), dtype=np.bool_)
+        mask[:, : min(3, width_)] = True
         return cls(
             np.full((blocks,), int(ContactBlockLaw.COULOMB), dtype=np.int8),
             np.full((blocks,), int(ContactBlockIdentity.CONTACT_ROUTE), dtype=np.int8),
+            mask,
+            np.full((blocks,), int(unit_family), dtype=np.int32),
+            family_count=family_count,
+        )
+
+    @classmethod
+    def bilateral(
+        cls,
+        count: int,
+        width: int,
+        /,
+        *,
+        unit_family: int = 0,
+        family_count: int = 1,
+        identity: ContactBlockIdentity = ContactBlockIdentity.BILATERAL_CONSTRAINT,
+    ) -> ContactBlockLayout:
+        """Homogeneous bilateral equality-constraint layout of one unit family."""
+
+        blocks = int(count)
+        width_ = int(width)
+        if blocks < 0 or width_ < 1:
+            raise ValueError("Bilateral layout needs nonnegative count and width.")
+        return cls(
+            np.full((blocks,), int(ContactBlockLaw.BILATERAL), dtype=np.int8),
+            np.full((blocks,), int(identity), dtype=np.int8),
+            np.ones((blocks, width_), dtype=np.bool_),
+            np.full((blocks,), int(unit_family), dtype=np.int32),
+            family_count=family_count,
+        )
+
+    @classmethod
+    def box(
+        cls,
+        count: int,
+        width: int,
+        /,
+        *,
+        unit_family: int = 0,
+        family_count: int = 1,
+        identity: ContactBlockIdentity = ContactBlockIdentity.JOINT_DRIVE,
+    ) -> ContactBlockLayout:
+        """Homogeneous box-constrained impulse layout of one unit family."""
+
+        blocks = int(count)
+        width_ = int(width)
+        if blocks < 0 or width_ < 1:
+            raise ValueError("Box layout needs nonnegative count and width.")
+        return cls(
+            np.full((blocks,), int(ContactBlockLaw.BOX), dtype=np.int8),
+            np.full((blocks,), int(identity), dtype=np.int8),
             np.ones((blocks, width_), dtype=np.bool_),
             np.full((blocks,), int(unit_family), dtype=np.int32),
             family_count=family_count,
@@ -301,9 +498,9 @@ class ContactBlockLayout(StrictModule, NonTrainableState):
         width_ = int(width)
         if contacts < 0 or width_ < 1:
             raise ValueError("Mixed layout needs nonnegative contacts and width.")
-        stop_count = int(stops.size)
+        stop_count = stops.size
         mask = np.zeros((contacts + stop_count, width_), dtype=np.bool_)
-        mask[:contacts] = True
+        mask[:contacts, : min(3, width_)] = True
         mask[:, 0] = True
         return cls(
             np.concatenate(
@@ -340,7 +537,7 @@ class ContactBlockLayout(StrictModule, NonTrainableState):
 
     @property
     def block_count(self) -> int:
-        return int(self.law.shape[0])
+        return self.law.shape[0]
 
 
 def contact_cone_space(count: int, width: int, dtype: DTypeLike, /) -> ArraySpace:
@@ -437,8 +634,9 @@ def _per_component(
     return array
 
 
+@final
 class ContactConeProgram(StrictModule, NonTrainableState):
-    """Fixed-route Signorini--Coulomb program over a native response operator.
+    """Fixed-route operator-valued contact/constraint program.
 
     ``free_velocity`` is the physical contact velocity ``G v_free``.  The law
     velocity is ``W p + C p + free_velocity + normal_bias e_n``; the physical
@@ -462,6 +660,11 @@ class ContactConeProgram(StrictModule, NonTrainableState):
     response_binding: PyTree[Array]
     layout: ContactBlockLayout
     certificate: ContactCertificatePolicy
+    adhesion: Array
+    box_lower: Array
+    box_upper: Array
+    torsional_friction: Array
+    rolling_friction: Array
     program_id: str = eqx.field(static=True)
 
     def __init__(
@@ -482,6 +685,11 @@ class ContactConeProgram(StrictModule, NonTrainableState):
         restitution: ConvertibleToArray = 0.0,
         mechanical_available: ConvertibleToArray = True,
         response_binding: PyTree[Array] = (),
+        adhesion: ConvertibleToArray = 0.0,
+        box_lower: ConvertibleToArray = -np.inf,
+        box_upper: ConvertibleToArray = np.inf,
+        torsional_friction: ConvertibleToArray = 0.0,
+        rolling_friction: ConvertibleToArray = 0.0,
     ) -> None:
         if not isinstance(response, AbstractLinearOperator):
             raise TypeError("response must be AbstractLinearOperator.")
@@ -542,6 +750,15 @@ class ContactConeProgram(StrictModule, NonTrainableState):
         self.response_binding = response_binding
         self.layout = layout
         self.certificate = certificate
+        self.adhesion = _per_block(adhesion, count, free.dtype, "adhesion")
+        self.box_lower = _per_component(box_lower, count, width, free.dtype, "box_lower")
+        self.box_upper = _per_component(box_upper, count, width, free.dtype, "box_upper")
+        self.torsional_friction = _per_block(
+            torsional_friction, count, free.dtype, "torsional_friction"
+        )
+        self.rolling_friction = _per_block(
+            rolling_friction, count, free.dtype, "rolling_friction"
+        )
         self.program_id = identifier
 
     @property
@@ -647,6 +864,7 @@ class ContactConeSolverPlan(StrictModule, NonTrainableState):
         )
 
 
+@final
 class ContactConeNumericRevision(StrictModule):
     """Exact operator, binding, law, certificate and solver numerics of a result.
 
@@ -671,6 +889,11 @@ class ContactConeNumericRevision(StrictModule):
     component_mask: Array
     unit_family: Array
     solver_parameters: Array
+    adhesion: Array
+    box_lower: Array
+    box_upper: Array
+    torsional_friction: Array
+    rolling_friction: Array
     program_id: str = eqx.field(static=True)
     solver_id: str = eqx.field(static=True)
     layout_id: str = eqx.field(static=True)
@@ -834,21 +1057,256 @@ def project_signorini_coulomb_product(
     return jnp.concatenate((normal[..., None], projected_tangent), axis=-1)
 
 
+def kelvin_voigt_contact_compliance(
+    gap: ConvertibleToArray,
+    stiffness: ConvertibleToArray,
+    damping: ConvertibleToArray,
+    step_size: ConvertibleToArray,
+    /,
+    *,
+    active_mask: ConvertibleToArray | None = None,
+) -> tuple[Array, Array]:
+    """Gap-gated implicit Kelvin-Voigt contact compliance and normal bias.
+
+    Open gaps (``gap > 0``) suppress dashpot damping so contacts never generate
+    spurious suction forces.  Returns ``(normal_compliance, normal_bias)``
+    matching ``ContactConeProgram`` law semantics.
+    """
+
+    raw_gap = jnp.asarray(gap)
+    raw_stiffness = jnp.asarray(stiffness)
+    raw_damping = jnp.asarray(damping)
+    raw_step = jnp.asarray(step_size)
+    dtype = jnp.result_type(raw_gap, raw_stiffness, raw_damping, raw_step)
+    if not jnp.issubdtype(dtype, jnp.floating):
+        dtype = jnp.float64
+    g, k, c, h = jnp.broadcast_arrays(
+        raw_gap.astype(dtype),
+        raw_stiffness.astype(dtype),
+        raw_damping.astype(dtype),
+        raw_step.astype(dtype),
+    )
+    active = (
+        jnp.ones(g.shape, dtype=jnp.bool_)
+        if active_mask is None
+        else jnp.broadcast_to(jnp.asarray(active_mask, dtype=jnp.bool_), g.shape)
+    )
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    nan = jnp.asarray(jnp.nan, dtype=dtype)
+    penetrating = g <= zero
+    rigid = jnp.isposinf(k)
+    c_eff = jnp.where(penetrating, c, zero)
+    c_inf = jnp.isposinf(c_eff)
+    valid_kc = (k >= zero) & (c >= zero) & (~(rigid & c_inf))
+    finite_kc = valid_kc & (~rigid) & (~c_inf)
+    safe_k = jnp.where(finite_kc, k, zero)
+    safe_c = jnp.where(finite_kc, c_eff, zero)
+    inner = h * safe_k + safe_c
+    denom = h * inner
+    has_step = (h > zero) & active
+    safe_h = jnp.where(has_step, h, one)
+    has_compliance = finite_kc & (denom > zero) & has_step
+    safe_denom = jnp.where(has_compliance, denom, one)
+    safe_inner = jnp.where(has_compliance, inner, one)
+    comp_valid = jnp.where(has_compliance, one / safe_denom, zero)
+    bias_valid = jnp.where(
+        has_step,
+        jnp.where(
+            rigid,
+            g / safe_h,
+            jnp.where(
+                c_inf,
+                zero,
+                jnp.where(
+                    penetrating & has_compliance,
+                    (safe_k / safe_inner) * g,
+                    g / safe_h,
+                ),
+            ),
+        ),
+        zero,
+    )
+    compliance = jnp.where(active, jnp.where(valid_kc, comp_valid, nan), zero)
+    bias = jnp.where(active, jnp.where(valid_kc, bias_valid, nan), zero)
+    return compliance, bias
+
+
+def _project_ellipsoid_vectors(
+    vectors: Array,
+    semi_axes: Array,
+    active_mask: Array,
+    /,
+    *,
+    newton_iterations: int = 12,
+) -> Array:
+    """Euclidean projection onto ``sum_k (z_k / a_k)^2 <= 1`` with smooth AD.
+
+    Components with ``a_k <= 0`` or inactive mask entries are clamped to zero.
+    The exterior multiplier solves the globally concave, strictly increasing
+    secular map ``S(t)^(-1/2) - 1 = 0`` via safeguarded Newton-bisection.
+    """
+
+    dtype = vectors.dtype
+    a = jnp.where(active_mask, jnp.maximum(semi_axes, 0.0), 0.0)
+    a_max = jnp.max(a, axis=-1)
+    has_pos = a_max > 0.0
+    safe_a_max = jnp.where(has_pos, a_max, 1.0)
+    scaled_a = a / safe_a_max[..., None]
+    alpha = scaled_a * scaled_a
+    pos = active_mask & (a > 0.0) & (alpha > 0.0)
+    safe_a = jnp.where(pos, a, 1.0)
+    q = jnp.where(pos, vectors / safe_a, 0.0)
+    q_sq = q * q
+    s = jnp.sum(q_sq, axis=-1)
+    exterior = has_pos & (s > 1.0)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    t_lo0 = jnp.maximum(
+        zero,
+        jnp.max(jnp.where(pos, alpha * (jnp.abs(q) - 1.0), 0.0), axis=-1),
+    )
+    t_hi0 = jnp.where(exterior, jnp.sqrt(jnp.where(exterior, s, 4.0)) - 1.0, 1.0)
+    t_hi0 = jnp.maximum(t_hi0, t_lo0)
+
+    def step(_: Array, state: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
+        t, lo, hi = state
+        denom = jnp.where(pos, alpha + t[..., None], 1.0)
+        ratio = jnp.where(pos, alpha / denom, 0.0)
+        term = q_sq * (ratio * ratio)
+        s_val = jnp.sum(term, axis=-1)
+        sp_val = -2.0 * jnp.sum(jnp.where(pos, term / denom, 0.0), axis=-1)
+        lo_next = jnp.where(s_val > 1.0, jnp.maximum(lo, t), lo)
+        hi_next = jnp.where(s_val < 1.0, jnp.minimum(hi, t), hi)
+        safe_s = jnp.where(exterior & (s_val > 0.0), s_val, 1.0)
+        safe_sp = jnp.where(exterior & (sp_val < 0.0), sp_val, -1.0)
+        newton = t + 2.0 * safe_s * (1.0 - jnp.sqrt(safe_s)) / safe_sp
+        mid = 0.5 * (lo_next + hi_next)
+        inside = (newton >= lo_next) & (newton <= hi_next) & jnp.isfinite(newton)
+        t_next = jnp.where(exterior, jnp.where(inside, newton, mid), t)
+        return t_next, lo_next, hi_next
+
+    t_star, _, _ = jax.lax.fori_loop(0, newton_iterations, step, (t_lo0, t_lo0, t_hi0))
+    denom = jnp.where(pos, alpha + t_star[..., None], 1.0)
+    z_ext = jnp.where(pos, (alpha / denom) * vectors, 0.0)
+    return jnp.where(exterior[..., None], z_ext, jnp.where(pos, vectors, 0.0))
+
+
+def _elliptic_friction_diagonal(
+    width: int,
+    law: Array,
+    friction_t: Array,
+    torsional_friction: Array,
+    rolling_friction: Array,
+    /,
+) -> Array:
+    """Assemble ``(blocks, width - 1)`` friction coefficients for columns ``1:``."""
+
+    count = law.shape[0]
+    dtype = friction_t.dtype
+    is_spatial = law == int(ContactBlockLaw.COULOMB_SPATIAL)
+    is_torsional = law == int(ContactBlockLaw.COULOMB_TORSIONAL)
+    is_coulomb = law == int(ContactBlockLaw.COULOMB)
+    zero_col = jnp.zeros((count,), dtype=dtype)
+    cols: list[Array] = []
+    for col in range(1, width):
+        if col <= 2:
+            cols.append(
+                jnp.where(is_coulomb | is_torsional | is_spatial, friction_t, 0.0)
+            )
+        elif col == 3:
+            cols.append(jnp.where(is_torsional | is_spatial, torsional_friction, 0.0))
+        elif col <= 5:
+            cols.append(jnp.where(is_spatial, rolling_friction, 0.0))
+        else:
+            cols.append(zero_col)
+    if not cols:
+        return jnp.empty((count, 0), dtype=dtype)
+    return jnp.stack(cols, axis=-1)
+
+
 def project_contact_blocks(
     impulse: ConvertibleToArray,
     friction: ConvertibleToArray,
     layout: ContactBlockLayout,
     valid: ConvertibleToArray,
     /,
+    *,
+    adhesion: ConvertibleToArray | None = None,
+    box_lower: ConvertibleToArray | None = None,
+    box_upper: ConvertibleToArray | None = None,
+    torsional_friction: ConvertibleToArray | None = None,
+    rolling_friction: ConvertibleToArray | None = None,
+    characteristic_length: ConvertibleToArray | None = None,
 ) -> Array:
     """Project every block on its declared law; padded/invalid components vanish."""
 
     value = jnp.asarray(impulse)
-    coulomb = layout.law == int(ContactBlockLaw.COULOMB)
-    coefficient = jnp.where(coulomb, jnp.asarray(friction, dtype=value.dtype), 0.0)
+    dtype = value.dtype
+    count, width = value.shape
+    law = layout.law
     mask = layout.component_mask & jnp.asarray(valid, dtype=jnp.bool_)[:, None]
     masked = jnp.where(mask, value, 0.0)
-    return jnp.where(mask, project_signorini_coulomb_product(masked, coefficient), 0.0)
+    mu_t = _per_block(friction, count, dtype, "friction")
+    adh = (
+        jnp.zeros((count,), dtype=dtype)
+        if adhesion is None
+        else _per_block(adhesion, count, dtype, "adhesion")
+    )
+    is_coulomb = law == int(ContactBlockLaw.COULOMB)
+    is_bilateral = law == int(ContactBlockLaw.BILATERAL)
+    is_box = law == int(ContactBlockLaw.BOX)
+    shifted = masked.at[:, 0].add(adh)
+    sc_proj = (
+        project_signorini_coulomb_product(shifted, jnp.where(is_coulomb, mu_t, 0.0))
+        .at[:, 0]
+        .add(-adh)
+    )
+    lo = (
+        jnp.full((count, width), -jnp.inf, dtype=dtype)
+        if box_lower is None
+        else _per_component(box_lower, count, width, dtype, "box_lower")
+    )
+    hi = (
+        jnp.full((count, width), jnp.inf, dtype=dtype)
+        if box_upper is None
+        else _per_component(box_upper, count, width, dtype, "box_upper")
+    )
+    box_proj = jnp.clip(masked, lo, hi)
+    projected = jnp.where(
+        is_bilateral[:, None],
+        masked,
+        jnp.where(is_box[:, None], box_proj, sc_proj),
+    )
+    if width >= 4:
+        is_elliptic = (law == int(ContactBlockLaw.COULOMB_TORSIONAL)) | (
+            law == int(ContactBlockLaw.COULOMB_SPATIAL)
+        )
+        length = (
+            jnp.ones((count,), dtype=dtype)
+            if characteristic_length is None
+            else _per_block(characteristic_length, count, dtype, "characteristic_length")
+        )
+        mu_s = (
+            jnp.zeros((count,), dtype=dtype)
+            if torsional_friction is None
+            else _per_block(torsional_friction, count, dtype, "torsional_friction")
+        )
+        mu_r = (
+            jnp.zeros((count,), dtype=dtype)
+            if rolling_friction is None
+            else _per_block(rolling_friction, count, dtype, "rolling_friction")
+        )
+        c_f = _length_scale_matrix(length, width)[:, 1:]
+        d_f = _elliptic_friction_diagonal(width, law, mu_t, mu_s, mu_r) / c_f
+        p_n_shifted = jnp.maximum(masked[:, 0] + adh, 0.0)
+        z_f = _project_ellipsoid_vectors(
+            masked[:, 1:] / c_f, d_f * p_n_shifted[:, None], mask[:, 1:]
+        )
+        elliptic_proj = jnp.concatenate(
+            ((p_n_shifted - adh)[:, None], z_f * c_f), axis=-1
+        )
+        projected = jnp.where(is_elliptic[:, None], elliptic_proj, projected)
+    return jnp.where(mask, projected, 0.0)
 
 
 def _family_values(program: ContactConeProgram, /) -> tuple[Array, Array, Array, Array]:
@@ -865,19 +1323,257 @@ def block_scale(program: ContactConeProgram, /) -> Array:
     return 1.0 / _family_values(program)[0]
 
 
+def component_scales(program: ContactConeProgram, /) -> Array:
+    """Per-component congruent scale ``S`` making scaled impulses Joules."""
+
+    return program.certificate.component_scales(program)
+
+
+def component_impulse_tolerances(program: ContactConeProgram, /) -> Array:
+    """Per-component impulse tolerances accounting for characteristic length."""
+
+    return program.certificate.component_impulse_tolerances(program)
+
+
+def component_velocity_tolerances(program: ContactConeProgram, /) -> Array:
+    """Per-component velocity tolerances accounting for characteristic length."""
+
+    return program.certificate.component_velocity_tolerances(program)
+
+
 def _numeric_inputs_valid(program: ContactConeProgram, /) -> Array:
+    box_active = (
+        (program.layout.law == int(ContactBlockLaw.BOX))[:, None]
+        & program.layout.component_mask
+        & program.valid[:, None]
+    )
+    box_valid = ~box_active | (
+        ~jnp.isnan(program.box_lower)
+        & ~jnp.isnan(program.box_upper)
+        & ~jnp.isposinf(program.box_lower)
+        & ~jnp.isneginf(program.box_upper)
+        & (program.box_lower <= program.box_upper)
+    )
     return (
         jnp.all(program.compliance >= 0.0)
         & jnp.all(program.static_friction >= 0.0)
         & jnp.all(program.dynamic_friction >= 0.0)
         & jnp.all(program.dynamic_friction <= program.static_friction)
         & jnp.all((program.restitution >= 0.0) & (program.restitution <= 1.0))
+        & jnp.all(program.adhesion >= 0.0)
+        & jnp.all(program.torsional_friction >= 0.0)
+        & jnp.all(program.rolling_friction >= 0.0)
+        & jnp.all(box_valid)
         & jnp.all(jnp.isfinite(program.free_velocity))
         & jnp.all(jnp.isfinite(program.normal_bias))
         & jnp.all(jnp.isfinite(program.compliance))
         & jnp.all(jnp.isfinite(program.static_friction))
         & jnp.all(jnp.isfinite(program.dynamic_friction))
         & jnp.all(jnp.isfinite(program.restitution))
+        & jnp.all(jnp.isfinite(program.adhesion))
+        & jnp.all(jnp.isfinite(program.torsional_friction))
+        & jnp.all(jnp.isfinite(program.rolling_friction))
+    )
+
+
+def _certify_box_blocks(
+    program: ContactConeProgram,
+    impulse: Array,
+    law: Array,
+    mask: Array,
+    length_scale: Array,
+    vel_tol_comp: Array,
+    law_tolerance: Array,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Compute impulse, velocity and complementarity-work defects for box blocks."""
+
+    finite_lower = jnp.isfinite(program.box_lower)
+    finite_upper = jnp.isfinite(program.box_upper)
+    safe_lower = jnp.where(finite_lower, program.box_lower, 0.0)
+    safe_upper = jnp.where(finite_upper, program.box_upper, 0.0)
+    lower_violation = jnp.where(finite_lower, jnp.maximum(safe_lower - impulse, 0.0), 0.0)
+    upper_violation = jnp.where(finite_upper, jnp.maximum(impulse - safe_upper, 0.0), 0.0)
+    impulse_defect = jnp.max(
+        jnp.where(
+            mask, jnp.maximum(lower_violation, upper_violation) / length_scale, 0.0
+        ),
+        axis=-1,
+        initial=0.0,
+    )
+    vel_violation = jnp.maximum(
+        jnp.where(~finite_upper, jnp.maximum(-law, 0.0), 0.0),
+        jnp.where(~finite_lower, jnp.maximum(law, 0.0), 0.0),
+    )
+    vel_defect = (
+        jnp.max(
+            jnp.where(mask, vel_violation / vel_tol_comp, 0.0),
+            axis=-1,
+            initial=0.0,
+        )
+        * law_tolerance
+    )
+    lower_slack = jnp.where(finite_lower, jnp.maximum(impulse - safe_lower, 0.0), 0.0)
+    upper_slack = jnp.where(finite_upper, jnp.maximum(safe_upper - impulse, 0.0), 0.0)
+    comp_work = jnp.sum(
+        jnp.where(
+            mask,
+            lower_slack * jnp.maximum(law, 0.0) + upper_slack * jnp.maximum(-law, 0.0),
+            0.0,
+        ),
+        axis=-1,
+    )
+    return impulse_defect, vel_defect, comp_work
+
+
+def _certify_elliptic_friction(
+    program: ContactConeProgram,
+    tangent_impulse: Array,
+    tangent_law: Array,
+    tangent_mask: Array,
+    positive_normal: Array,
+    length_scale: Array,
+    slip_tolerance: Array,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Compute cone, slip, and sliding impulse defects for elliptic friction blocks."""
+
+    width = program.local_dimension
+    law_code = program.layout.law
+    c_f = length_scale[:, 1:]
+    mu_s_vec = _elliptic_friction_diagonal(
+        width,
+        law_code,
+        program.static_friction,
+        program.torsional_friction,
+        program.rolling_friction,
+    )
+    mu_d_vec = _elliptic_friction_diagonal(
+        width,
+        law_code,
+        program.dynamic_friction,
+        program.torsional_friction,
+        program.rolling_friction,
+    )
+    p_scaled = tangent_impulse / c_f
+    p_proj = _project_ellipsoid_vectors(
+        p_scaled, (mu_s_vec / c_f) * positive_normal[:, None], tangent_mask
+    )
+    elliptic_cone = jnp.sqrt(jnp.sum((p_scaled - p_proj) ** 2, axis=-1))
+    active_fric = tangent_mask & ((mu_s_vec > 0.0) | (mu_d_vec > 0.0))
+    slip_mask = jnp.where(
+        jnp.any(active_fric, axis=-1)[:, None], active_fric, tangent_mask
+    )
+    elliptic_slip = jnp.sqrt(
+        jnp.sum(jnp.where(slip_mask, (tangent_law * c_f) ** 2, 0.0), axis=-1)
+    )
+    active_dyn = tangent_mask & (mu_d_vec > 0.0)
+    dyn_slip = jnp.sqrt(
+        jnp.sum(jnp.where(active_dyn, (tangent_law * c_f) ** 2, 0.0), axis=-1)
+    )
+    dw = mu_d_vec * tangent_law
+    dw_norm = jnp.sqrt(jnp.sum(jnp.where(tangent_mask, dw**2, 0.0), axis=-1))
+    has_dyn_slip = (dyn_slip > slip_tolerance) & (dw_norm > 0.0)
+    safe_dw = jnp.where(has_dyn_slip, dw_norm, 1.0)
+    p_proj_d = _project_ellipsoid_vectors(
+        p_scaled, (mu_d_vec / c_f) * positive_normal[:, None], tangent_mask
+    )
+    elliptic_slide_imp = jnp.where(
+        has_dyn_slip[:, None],
+        (-positive_normal / safe_dw)[:, None] * (mu_d_vec**2) * tangent_law,
+        p_proj_d * c_f,
+    )
+    elliptic_slide = jnp.sqrt(
+        jnp.sum(
+            jnp.where(
+                tangent_mask,
+                ((tangent_impulse - elliptic_slide_imp) / c_f) ** 2,
+                0.0,
+            ),
+            axis=-1,
+        )
+    )
+    return elliptic_cone, elliptic_slip, elliptic_slide
+
+
+def _certify_friction_blocks(
+    program: ContactConeProgram,
+    impulse: Array,
+    law: Array,
+    post: Array,
+    mask: Array,
+    positive_normal: Array,
+    length_scale: Array,
+    impulse_tolerance: Array,
+    slip_tolerance: Array,
+    /,
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Compute cone, slip, sliding, law-satisfaction and tangential work metrics."""
+
+    dtype = program.free_velocity.dtype
+    count = program.contact_count
+    width = program.local_dimension
+    valid = program.valid
+    law_code = program.layout.law
+    is_coulomb = (law_code == int(ContactBlockLaw.COULOMB)) & valid
+    is_elliptic = (
+        (law_code == int(ContactBlockLaw.COULOMB_TORSIONAL))
+        | (law_code == int(ContactBlockLaw.COULOMB_SPATIAL))
+    ) & valid
+    is_frictional = is_coulomb | is_elliptic
+    if width == 1:
+        zeros = jnp.zeros((count,), dtype=dtype)
+        return (
+            zeros,
+            zeros,
+            zeros,
+            jnp.ones((count,), dtype=jnp.bool_),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+    tangent_mask = mask[:, 1:]
+    tangent_impulse = jnp.where(tangent_mask, impulse[:, 1:], 0.0)
+    tangent_law = jnp.where(tangent_mask, law[:, 1:], 0.0)
+    tangent_post = jnp.where(tangent_mask, post[:, 1:], 0.0)
+    coulomb_norm = jnp.sqrt(jnp.sum(tangent_impulse**2, axis=-1))
+    coulomb_cone = jnp.maximum(
+        coulomb_norm - program.static_friction * positive_normal, 0.0
+    )
+    coulomb_slip = jnp.sqrt(jnp.sum(tangent_law**2, axis=-1))
+    safe_slip = jnp.maximum(coulomb_slip, jnp.finfo(dtype).tiny)
+    coulomb_slide_imp = (-program.dynamic_friction * positive_normal / safe_slip)[
+        :, None
+    ] * tangent_law
+    coulomb_slide = jnp.sqrt(jnp.sum((tangent_impulse - coulomb_slide_imp) ** 2, axis=-1))
+    cone_defect = jnp.where(is_coulomb, coulomb_cone, 0.0)
+    slip = coulomb_slip
+    sliding_defect = jnp.where(is_coulomb, coulomb_slide, 0.0)
+    if width >= 4:
+        elliptic_cone, elliptic_slip, elliptic_slide = _certify_elliptic_friction(
+            program,
+            tangent_impulse,
+            tangent_law,
+            tangent_mask,
+            positive_normal,
+            length_scale,
+            slip_tolerance,
+        )
+        cone_defect = jnp.where(is_elliptic, elliptic_cone, cone_defect)
+        slip = jnp.where(is_elliptic, elliptic_slip, slip)
+        sliding_defect = jnp.where(is_elliptic, elliptic_slide, sliding_defect)
+    sticking = (slip <= slip_tolerance) & (cone_defect <= impulse_tolerance)
+    sliding = (slip > slip_tolerance) & (sliding_defect <= impulse_tolerance)
+    friction_law_satisfied = (~is_frictional) | sticking | sliding
+    physical_tangential_work = jnp.sum(
+        jnp.where(
+            is_frictional[:, None] & tangent_mask, tangent_impulse * tangent_post, 0.0
+        )
+    )
+    return (
+        cone_defect,
+        slip,
+        sliding_defect,
+        friction_law_satisfied,
+        physical_tangential_work,
     )
 
 
@@ -887,45 +1583,75 @@ def _certify(
     dtype = program.free_velocity.dtype
     valid = program.valid
     mask = program.layout.component_mask & valid[:, None]
-    coulomb = (program.layout.law == int(ContactBlockLaw.COULOMB)) & valid
+    law_code = program.layout.law
+    is_bilateral = (law_code == int(ContactBlockLaw.BILATERAL)) & valid
+    is_box = (law_code == int(ContactBlockLaw.BOX)) & valid
+    is_unilateral = valid & (~is_bilateral) & (~is_box)
     _, impulse_tolerance, law_tolerance, slip_tolerance = _family_values(program)
+    length = program.certificate.characteristic_length.astype(dtype)[
+        program.layout.unit_family
+    ]
+    length_scale = _length_scale_matrix(length, program.local_dimension)
+    vel_tol_comp = component_velocity_tolerances(program)
     post = response_impulse + program.free_velocity
     law = post + program.compliance * impulse
     law = law.at[:, 0].add(program.normal_bias)
-    normal_impulse = jnp.where(valid, impulse[:, 0], 0.0)
-    normal_law = jnp.where(valid, law[:, 0], 0.0)
-    tangent_mask = mask[:, 1:]
-    tangent_impulse = jnp.where(tangent_mask, impulse[:, 1:], 0.0)
-    tangent_law = jnp.where(tangent_mask, law[:, 1:], 0.0)
-    tangent_post = jnp.where(tangent_mask, post[:, 1:], 0.0)
-    tangent_impulse_norm = jnp.sqrt(jnp.sum(tangent_impulse**2, axis=-1))
-    slip = jnp.sqrt(jnp.sum(tangent_law**2, axis=-1))
-    positive_normal = jnp.maximum(normal_impulse, 0.0)
-    normal_impulse_defect = jnp.maximum(-normal_impulse, 0.0)
-    law_normal_defect = jnp.maximum(-normal_law, 0.0)
-    complementarity_work = jnp.abs(normal_impulse * normal_law)
-    cone_defect = jnp.where(
-        coulomb,
-        jnp.maximum(
-            tangent_impulse_norm - program.static_friction * positive_normal, 0.0
+    normal_impulse = jnp.where(is_unilateral, impulse[:, 0], 0.0)
+    adhesion = jnp.where(is_unilateral, program.adhesion, 0.0)
+    shifted_normal = normal_impulse + adhesion
+    normal_law = jnp.where(is_unilateral, law[:, 0], 0.0)
+    positive_normal = jnp.maximum(shifted_normal, 0.0)
+    box_imp_defect, box_vel_defect, box_comp_work = _certify_box_blocks(
+        program, impulse, law, mask, length_scale, vel_tol_comp, law_tolerance
+    )
+    bilateral_vel_defect = (
+        jnp.max(
+            jnp.where(mask, jnp.abs(law) / vel_tol_comp, 0.0),
+            axis=-1,
+            initial=0.0,
+        )
+        * law_tolerance
+    )
+    normal_impulse_defect = jnp.where(
+        is_unilateral,
+        jnp.maximum(-shifted_normal, 0.0),
+        jnp.where(is_box, box_imp_defect, 0.0),
+    )
+    law_normal_defect = jnp.where(
+        is_unilateral,
+        jnp.maximum(-normal_law, 0.0),
+        jnp.where(
+            is_bilateral,
+            bilateral_vel_defect,
+            jnp.where(is_box, box_vel_defect, 0.0),
         ),
-        0.0,
     )
-    safe_slip = jnp.maximum(slip, jnp.finfo(dtype).tiny)
-    sliding_impulse = (-program.dynamic_friction * positive_normal / safe_slip)[
-        :, None
-    ] * tangent_law
-    sliding_impulse_defect = jnp.where(
-        coulomb,
-        jnp.sqrt(jnp.sum((tangent_impulse - sliding_impulse) ** 2, axis=-1)),
-        0.0,
+    complementarity_work = jnp.where(
+        is_unilateral,
+        jnp.abs(shifted_normal * normal_law),
+        jnp.where(is_box, box_comp_work, 0.0),
     )
-    sticking = (slip <= slip_tolerance) & (cone_defect <= impulse_tolerance)
-    sliding = (slip > slip_tolerance) & (sliding_impulse_defect <= impulse_tolerance)
-    friction_law_satisfied = (~coulomb) | sticking | sliding
-    padding_defect = jnp.max(jnp.where(mask, 0.0, jnp.abs(impulse)), axis=-1, initial=0.0)
-    physical_tangential_work = jnp.sum(
-        jnp.where(coulomb[:, None], tangent_impulse * tangent_post, 0.0)
+    (
+        cone_defect,
+        slip,
+        sliding_impulse_defect,
+        friction_law_satisfied,
+        physical_tangential_work,
+    ) = _certify_friction_blocks(
+        program,
+        impulse,
+        law,
+        post,
+        mask,
+        positive_normal,
+        length_scale,
+        impulse_tolerance,
+        slip_tolerance,
+    )
+    padding_defect = jnp.max(
+        jnp.where(mask, 0.0, jnp.abs(impulse) / length_scale),
+        axis=-1,
+        initial=0.0,
     )
     finite = (
         jnp.all(jnp.isfinite(impulse))
@@ -999,6 +1725,138 @@ def certify_contact_cone_impulse(
     return _certify(program, value, program.response_action(value))
 
 
+def _classify_box_branches(
+    program: ContactConeProgram,
+    value: Array,
+    law_velocity: Array,
+    mask: Array,
+    imp_tol_comp: Array,
+    vel_tol_comp: Array,
+    /,
+) -> tuple[Array, Array]:
+    """Classify BOX blocks into BOX_INTERIOR, BOX_LOWER, BOX_UPPER, BOX_MIXED, or UNCLASSIFIED."""
+
+    finite_lower = jnp.isfinite(program.box_lower)
+    finite_upper = jnp.isfinite(program.box_upper)
+    safe_lower = jnp.where(finite_lower, program.box_lower, 0.0)
+    safe_upper = jnp.where(finite_upper, program.box_upper, 0.0)
+    at_lower = mask & finite_lower & ((value - safe_lower) <= imp_tol_comp)
+    at_upper = mask & finite_upper & ((safe_upper - value) <= imp_tol_comp)
+    lower_strict = at_lower & (~at_upper) & (law_velocity > vel_tol_comp)
+    upper_strict = at_upper & (~at_lower) & (-law_velocity > vel_tol_comp)
+    interior_comp = (~mask) | ((~at_lower) & (~at_upper))
+    ambiguous_comp = mask & (~interior_comp) & (~lower_strict) & (~upper_strict)
+    no_ambiguous = ~jnp.any(ambiguous_comp, axis=-1)
+    any_lower = jnp.any(lower_strict, axis=-1)
+    any_upper = jnp.any(upper_strict, axis=-1)
+    is_interior = no_ambiguous & (~any_lower) & (~any_upper)
+    is_lower = no_ambiguous & any_lower & (~any_upper)
+    is_upper = no_ambiguous & any_upper & (~any_lower)
+    is_mixed = no_ambiguous & any_lower & any_upper
+    lower_dist = jnp.where(
+        mask & finite_lower & interior_comp,
+        (value - safe_lower) / imp_tol_comp - 1.0,
+        jnp.inf,
+    )
+    upper_dist = jnp.where(
+        mask & finite_upper & interior_comp,
+        (safe_upper - value) / imp_tol_comp - 1.0,
+        jnp.inf,
+    )
+    interior_margin = jnp.minimum(
+        jnp.min(lower_dist, axis=-1, initial=jnp.inf),
+        jnp.min(upper_dist, axis=-1, initial=jnp.inf),
+    )
+    lower_vel_margin = jnp.min(
+        jnp.where(lower_strict, law_velocity / vel_tol_comp - 1.0, jnp.inf),
+        axis=-1,
+        initial=jnp.inf,
+    )
+    upper_vel_margin = jnp.min(
+        jnp.where(upper_strict, -law_velocity / vel_tol_comp - 1.0, jnp.inf),
+        axis=-1,
+        initial=jnp.inf,
+    )
+    mixed_margin = jnp.minimum(
+        interior_margin, jnp.minimum(lower_vel_margin, upper_vel_margin)
+    )
+    branch = jnp.where(
+        is_interior,
+        int(ContactConeBranch.BOX_INTERIOR),
+        jnp.where(
+            is_lower,
+            int(ContactConeBranch.BOX_LOWER),
+            jnp.where(
+                is_upper,
+                int(ContactConeBranch.BOX_UPPER),
+                jnp.where(
+                    is_mixed,
+                    int(ContactConeBranch.BOX_MIXED),
+                    int(ContactConeBranch.UNCLASSIFIED),
+                ),
+            ),
+        ),
+    )
+    margin = jnp.where(
+        is_interior,
+        interior_margin,
+        jnp.where(
+            is_lower,
+            jnp.minimum(interior_margin, lower_vel_margin),
+            jnp.where(
+                is_upper,
+                jnp.minimum(interior_margin, upper_vel_margin),
+                jnp.where(is_mixed, mixed_margin, 0.0),
+            ),
+        ),
+    )
+    return branch, margin
+
+
+def _elliptic_static_slack(
+    program: ContactConeProgram,
+    value: Array,
+    shifted_normal: Array,
+    mask: Array,
+    length_scale: Array,
+    /,
+) -> Array:
+    """Conservative Euclidean slack inside the static friction cone in N s."""
+
+    dtype = value.dtype
+    width = program.local_dimension
+    if width == 1:
+        return jnp.zeros((program.contact_count,), dtype=dtype)
+    tangent_mask = mask[:, 1:]
+    tangent = jnp.where(tangent_mask, value[:, 1:], 0.0)
+    tangent_norm = jnp.sqrt(jnp.sum(tangent**2, axis=-1))
+    coulomb_slack = program.static_friction * shifted_normal - tangent_norm
+    if width < 4:
+        return coulomb_slack
+    law_code = program.layout.law
+    is_elliptic = (law_code == int(ContactBlockLaw.COULOMB_TORSIONAL)) | (
+        law_code == int(ContactBlockLaw.COULOMB_SPATIAL)
+    )
+    c_f = length_scale[:, 1:]
+    mu_s_vec = _elliptic_friction_diagonal(
+        width,
+        law_code,
+        program.static_friction,
+        program.torsional_friction,
+        program.rolling_friction,
+    )
+    d_scaled = mu_s_vec / c_f
+    pos = tangent_mask & (d_scaled > 0.0)
+    safe_d = jnp.where(pos, d_scaled, 1.0)
+    elliptic_norm = jnp.sqrt(
+        jnp.sum(jnp.where(pos, (tangent / (c_f * safe_d)) ** 2, 0.0), axis=-1)
+    )
+    d_min = jnp.min(jnp.where(pos, d_scaled, jnp.inf), axis=-1, initial=jnp.inf)
+    d_min = jnp.where(jnp.isfinite(d_min), d_min, 0.0)
+    elliptic_slack = d_min * (shifted_normal - elliptic_norm)
+    return jnp.where(is_elliptic, elliptic_slack, coulomb_slack)
+
+
 def classify_contact_cone_branches(
     program: ContactConeProgram,
     impulse: ConvertibleToArray,
@@ -1009,29 +1867,46 @@ def classify_contact_cone_branches(
 
     A margin is the distance of the deciding quantity beyond its tolerance
     band, divided by the corresponding family tolerance.  Normal-only blocks
-    in contact are ``NORMAL_ACTIVE``.  Coulomb blocks with zero static and
-    dynamic coefficients in contact are ``FRICTIONLESS_BOUNDARY``: their
-    primal is the normal-only law, but they lie on the friction-parameter
-    boundary.  Apex, stick/slip-boundary and invalid cases are
-    ``UNCLASSIFIED`` with margin zero.
+    in contact are ``NORMAL_ACTIVE``.  Frictional cone blocks with zero static
+    and dynamic coefficients in contact are ``FRICTIONLESS_BOUNDARY``.
+    Bilateral blocks are ``BILATERAL_ACTIVE`` with infinite margin.  Box
+    blocks are ``BOX_INTERIOR``, ``BOX_LOWER``, ``BOX_UPPER``, or
+    ``BOX_MIXED``.  Apex,
+    boundary-corner and invalid cases are ``UNCLASSIFIED`` with margin zero.
     """
 
-    value = jnp.asarray(impulse, dtype=program.free_velocity.dtype)
+    dtype = program.free_velocity.dtype
+    value = jnp.asarray(impulse, dtype=dtype)
     valid = program.valid
-    coulomb = program.layout.law == int(ContactBlockLaw.COULOMB)
+    law_code = program.layout.law
+    mask = program.layout.component_mask & valid[:, None]
+    is_coulomb = law_code == int(ContactBlockLaw.COULOMB)
+    is_normal_only = law_code == int(ContactBlockLaw.NORMAL_ONLY)
+    is_bilateral = law_code == int(ContactBlockLaw.BILATERAL)
+    is_box = law_code == int(ContactBlockLaw.BOX)
+    is_torsional = law_code == int(ContactBlockLaw.COULOMB_TORSIONAL)
+    is_spatial = law_code == int(ContactBlockLaw.COULOMB_SPATIAL)
+    is_frictional_law = is_coulomb | is_torsional | is_spatial
     impulse_tolerance = certificate.impulse_tolerance
     law_tolerance = certificate.law_velocity_tolerance
     slip_tolerance = certificate.slip_speed_tolerance
-    normal = value[:, 0]
+    length = program.certificate.characteristic_length.astype(dtype)[
+        program.layout.unit_family
+    ]
+    length_scale = _length_scale_matrix(length, program.local_dimension)
+    shifted_normal = value[:, 0] + program.adhesion
     law_normal = certificate.law_velocity[:, 0]
-    tangent = jnp.where(program.layout.component_mask[:, 1:], value[:, 1:], 0.0)
-    tangent_norm = jnp.sqrt(jnp.sum(tangent**2, axis=-1))
     slip = certificate.law_slip_speed
-    contacting = normal > impulse_tolerance
+    contacting = shifted_normal > impulse_tolerance
     separating = (~contacting) & (law_normal > law_tolerance)
-    static_slack = program.static_friction * normal - tangent_norm
-    frictional = coulomb & (
-        (program.static_friction > 0.0) | (program.dynamic_friction > 0.0)
+    static_slack = _elliptic_static_slack(
+        program, value, shifted_normal, mask, length_scale
+    )
+    has_tangential_mu = (program.static_friction > 0.0) | (program.dynamic_friction > 0.0)
+    has_torsional_mu = (is_torsional | is_spatial) & (program.torsional_friction > 0.0)
+    has_rolling_mu = is_spatial & (program.rolling_friction > 0.0)
+    frictional = is_frictional_law & (
+        has_tangential_mu | has_torsional_mu | has_rolling_mu
     )
     sticking = (
         contacting
@@ -1040,9 +1915,9 @@ def classify_contact_cone_branches(
         & (static_slack > impulse_tolerance)
     )
     sliding = contacting & frictional & (slip > slip_tolerance)
-    normal_active = contacting & ~coulomb
-    frictionless = contacting & coulomb & ~frictional
-    branch = jnp.where(
+    normal_active = contacting & is_normal_only
+    frictionless = contacting & is_frictional_law & (~frictional)
+    unilateral_branch = jnp.where(
         separating,
         int(ContactConeBranch.SEPARATING),
         jnp.where(
@@ -1063,11 +1938,8 @@ def classify_contact_cone_branches(
             ),
         ),
     )
-    branch = jnp.where(valid, branch, int(ContactConeBranch.UNCLASSIFIED)).astype(
-        jnp.int8
-    )
-    contact_margin = normal / impulse_tolerance - 1.0
-    margin = jnp.where(
+    contact_margin = shifted_normal / impulse_tolerance - 1.0
+    unilateral_margin = jnp.where(
         separating,
         law_normal / law_tolerance - 1.0,
         jnp.where(
@@ -1080,6 +1952,27 @@ def classify_contact_cone_branches(
             ),
         ),
     )
+    box_branch, box_margin = _classify_box_branches(
+        program,
+        value,
+        certificate.law_velocity,
+        mask,
+        component_impulse_tolerances(program),
+        component_velocity_tolerances(program),
+    )
+    branch = jnp.where(
+        is_bilateral,
+        int(ContactConeBranch.BILATERAL_ACTIVE),
+        jnp.where(is_box, box_branch, unilateral_branch),
+    )
+    margin = jnp.where(
+        is_bilateral,
+        jnp.inf,
+        jnp.where(is_box, box_margin, unilateral_margin),
+    )
+    branch = jnp.where(valid, branch, int(ContactConeBranch.UNCLASSIFIED)).astype(
+        jnp.int8
+    )
     margin = jnp.where(valid, margin, jnp.inf)
     return branch, margin
 
@@ -1087,11 +1980,11 @@ def classify_contact_cone_branches(
 def _scaled_action(
     program: ContactConeProgram, scale: Array, /
 ) -> Callable[[Array], Array]:
+    scale_2d = scale[:, None] if scale.ndim == 1 else scale
+
     def action(value: Array) -> Array:
-        impulse = scale[:, None] * value
-        return scale[:, None] * (
-            program.response.mv(impulse) + program.compliance * impulse
-        )
+        impulse = scale_2d * value
+        return scale_2d * (program.response.mv(impulse) + program.compliance * impulse)
 
     return action
 
@@ -1272,6 +2165,11 @@ def _bound_numerics(program: ContactConeProgram, /) -> tuple[PyTree[Array], ...]
         program.layout.identity,
         program.layout.component_mask,
         program.layout.unit_family,
+        program.adhesion,
+        program.box_lower,
+        program.box_upper,
+        program.torsional_friction,
+        program.rolling_friction,
     )
 
 
@@ -1298,6 +2196,11 @@ def contact_cone_numeric_revision(
         component_mask=program.layout.component_mask,
         unit_family=program.layout.unit_family,
         solver_parameters=_solver_parameters(program, solver),
+        adhesion=program.adhesion,
+        box_lower=program.box_lower,
+        box_upper=program.box_upper,
+        torsional_friction=program.torsional_friction,
+        rolling_friction=program.rolling_friction,
         program_id=program.program_id,
         solver_id=solver.plan_id,
         layout_id=program.layout.layout_id,
@@ -1338,6 +2241,11 @@ def contact_cone_numeric_revision_matches(
         revision.block_identity,
         revision.component_mask,
         revision.unit_family,
+        revision.adhesion,
+        revision.box_lower,
+        revision.box_upper,
+        revision.torsional_friction,
+        revision.rolling_friction,
     )
     equal = eqx.tree_equal(_bound_numerics(program), recorded)
     if equal is False:
@@ -1356,16 +2264,7 @@ def contact_cone_result_is_certified(
 
     current = contact_cone_numeric_revision_matches(program, result)
     certificate = certify_contact_cone_impulse(program, result.impulse)
-    velocity_tolerance = jnp.concatenate(
-        (
-            certificate.law_velocity_tolerance[:, None],
-            jnp.broadcast_to(
-                certificate.slip_speed_tolerance[:, None],
-                (program.contact_count, program.tangent_dimension),
-            ),
-        ),
-        axis=-1,
-    )
+    velocity_tolerance = component_velocity_tolerances(program)
     post_consistent = jnp.all(
         jnp.abs(certificate.post_velocity - result.post_relative_velocity)
         <= velocity_tolerance
@@ -1457,9 +2356,8 @@ def contact_iteration_tolerance(
     physical certificate is unaffected by this floor.
     """
 
-    active = jnp.where(
-        program.valid[:, None], scale[:, None] * program.law_free_velocity, 0.0
-    )
+    scale_2d = scale[:, None] if scale.ndim == 1 else scale
+    active = jnp.where(program.valid[:, None], scale_2d * program.law_free_velocity, 0.0)
     magnitude = jnp.maximum(1.0, jnp.sqrt(jnp.sum(active * active)))
     resolution = 16.0 * jnp.finfo(program.free_velocity.dtype).eps * magnitude
     return jnp.maximum(
@@ -1468,25 +2366,12 @@ def contact_iteration_tolerance(
     )
 
 
-def solve_contact_cone(
+def _solve_contact_cone_projected_gradient(
     program: ContactConeProgram,
+    solver: ContactConeSolverPlan,
+    initial_impulse: ConvertibleToArray | None,
     /,
-    *,
-    solver: ContactConeSolverPlan | None = None,
-    initial_impulse: ConvertibleToArray | None = None,
 ) -> ContactConeResult:
-    """Solve the declared compliant Signorini--Coulomb law with operator actions.
-
-    A static-friction stage determines sticking blocks; the selected-friction
-    stage solves the declared static/dynamic law.  Iteration is performed in
-    the congruently scaled variables ``S W S``; every certificate is physical.
-    """
-
-    if not isinstance(program, ContactConeProgram):
-        raise TypeError("program must be ContactConeProgram.")
-    solver_ = ContactConeSolverPlan() if solver is None else solver
-    if not isinstance(solver_, ContactConeSolverPlan):
-        raise TypeError("solver must be ContactConeSolverPlan or None.")
     shape = program.free_velocity.shape
     dtype = program.free_velocity.dtype
     initial = (
@@ -1496,15 +2381,33 @@ def solve_contact_cone(
     )
     if initial.shape != shape:
         raise ValueError("initial_impulse has invalid shape.")
-    scale = block_scale(program)
+    scale = component_scales(program)
+    length = program.certificate.characteristic_length.astype(dtype)[
+        program.layout.unit_family
+    ]
     action = _scaled_action(program, scale)
-    bias = scale[:, None] * program.law_free_velocity
-    tolerance = contact_iteration_tolerance(program, solver_, scale)
-    scaled_initial = initial / scale[:, None]
+    bias = scale * program.law_free_velocity
+    tolerance = contact_iteration_tolerance(program, solver, scale)
+    scaled_initial = initial / scale
+    scaled_adhesion = program.adhesion / scale[:, 0]
+    scaled_box_lower = program.box_lower / scale
+    scaled_box_upper = program.box_upper / scale
+    scaled_torsional = program.torsional_friction / length
+    scaled_rolling = program.rolling_friction / length
 
     def projector(friction: Array) -> Callable[[Array], Array]:
         def project(value: Array) -> Array:
-            return project_contact_blocks(value, friction, program.layout, program.valid)
+            return project_contact_blocks(
+                value,
+                friction,
+                program.layout,
+                program.valid,
+                adhesion=scaled_adhesion,
+                box_lower=scaled_box_lower,
+                box_upper=scaled_box_upper,
+                torsional_friction=scaled_torsional,
+                rolling_friction=scaled_rolling,
+            )
 
         return project
 
@@ -1513,12 +2416,12 @@ def solve_contact_cone(
         bias,
         scaled_initial,
         projector(program.static_friction),
-        solver_.maximum_iterations,
-        solver_.relaxation,
-        solver_.maximum_step_reductions,
+        solver.maximum_iterations,
+        solver.relaxation,
+        solver.maximum_step_reductions,
         tolerance,
     )
-    static_candidate = scale[:, None] * static_scaled
+    static_candidate = scale * static_scaled
     static_certificate = certify_contact_cone_impulse(program, static_candidate)
     sticking = (
         static_certificate.law_slip_speed <= static_certificate.slip_speed_tolerance
@@ -1533,7 +2436,7 @@ def solve_contact_cone(
         # continues within its budget until the declared physical certificate
         # holds; certificates that further iterations cannot change (inputs,
         # materials, finiteness) end the iteration and are reported as refusals.
-        impulse = scale[:, None] * value
+        impulse = scale * value
         certificate = _certify(program, impulse, program.response_action(impulse))
         unrecoverable = ~(
             certificate.numeric_inputs_valid
@@ -1555,16 +2458,16 @@ def solve_contact_cone(
         bias,
         static_scaled,
         projector(selected_friction),
-        solver_.maximum_iterations,
-        solver_.relaxation,
-        jnp.maximum(solver_.maximum_step_reductions - static_reductions, 0),
+        solver.maximum_iterations,
+        solver.relaxation,
+        jnp.maximum(solver.maximum_step_reductions - static_reductions, 0),
         tolerance,
         certified,
     )
     return build_contact_cone_result(
         program,
-        solver_,
-        scale[:, None] * candidate_scaled,
+        solver,
+        scale * candidate_scaled,
         converged=converged,
         iterations=static_iterations + iterations,
         fixed_point_residual=residual,
@@ -1573,6 +2476,70 @@ def solve_contact_cone(
         step_reductions=static_reductions + reductions,
         step_budget_exhausted=exhausted,
     )
+
+
+def solve_contact_cone(
+    program: ContactConeProgram,
+    /,
+    *,
+    solver: AnyContactConeSolverPlan | None = None,
+    initial_impulse: ConvertibleToArray | None = None,
+) -> ContactConeResult:
+    """Solve the declared compliant contact/constraint law with operator actions.
+
+    Dispatches across projected gradient, SAP, semismooth Newton, primal-dual
+    log-barrier, and matrix-free block-PGS solver plans.  Iteration is
+    performed in congruently scaled variables ``S W S``; every certificate is
+    physical.
+    """
+
+    if not isinstance(program, ContactConeProgram):
+        raise TypeError("program must be ContactConeProgram.")
+    from ._cone_advanced import (
+        PrimalDualContactSolverPlan,
+        SAPContactSolverPlan,
+        SemismoothContactSolverPlan,
+        solve_contact_primal_dual,
+        solve_contact_sap,
+        solve_contact_semismooth,
+    )
+    from ._cone_pgs import MatrixFreePGSContactSolverPlan, solve_contact_pgs
+
+    solver_: AnyContactConeSolverPlan = (
+        ContactConeSolverPlan() if solver is None else solver
+    )
+    if not isinstance(
+        solver_,
+        (
+            ContactConeSolverPlan,
+            SAPContactSolverPlan,
+            SemismoothContactSolverPlan,
+            PrimalDualContactSolverPlan,
+            MatrixFreePGSContactSolverPlan,
+        ),
+    ):
+        raise TypeError("solver must be a supported contact cone solver plan or None.")
+    match solver_:
+        case ContactConeSolverPlan():
+            return _solve_contact_cone_projected_gradient(
+                program, solver_, initial_impulse
+            )
+        case SAPContactSolverPlan():
+            return solve_contact_sap(
+                program, solver=solver_, initial_impulse=initial_impulse
+            )
+        case SemismoothContactSolverPlan():
+            return solve_contact_semismooth(
+                program, solver=solver_, initial_impulse=initial_impulse
+            )
+        case PrimalDualContactSolverPlan():
+            return solve_contact_primal_dual(program, solver=solver_)
+        case MatrixFreePGSContactSolverPlan():
+            return solve_contact_pgs(
+                program, solver=solver_, initial_impulse=initial_impulse
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 def build_contact_cone_program(
@@ -1659,6 +2626,7 @@ def build_contact_cone_program(
 
 
 __all__ = [
+    "AnyContactConeSolverPlan",
     "ContactBlockIdentity",
     "ContactBlockLaw",
     "ContactBlockLayout",
@@ -1675,12 +2643,16 @@ __all__ = [
     "build_contact_cone_result",
     "certify_contact_cone_impulse",
     "classify_contact_cone_branches",
+    "component_impulse_tolerances",
+    "component_scales",
+    "component_velocity_tolerances",
     "contact_cone_numeric_revision",
     "contact_cone_numeric_revision_matches",
     "contact_cone_result_is_certified",
     "contact_cone_space",
     "contact_iteration_tolerance",
     "dense_contact_response",
+    "kelvin_voigt_contact_compliance",
     "local_block_contact_response",
     "project_contact_blocks",
     "project_signorini_coulomb_product",

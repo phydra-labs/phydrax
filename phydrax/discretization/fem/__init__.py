@@ -65,7 +65,11 @@ from ._distributed import (
     PartitionedFiniteElementDofMap,
 )
 from ._embedded import (
+    bucket_embedded_quadrature,
+    bucket_embedded_surface_quadrature,
     EmbeddedQuadrature,
+    EmbeddedQuadratureBucket,
+    EmbeddedSurfaceQuadrature,
     FiniteElementEnrichment,
     MultiscaleFiniteElementBasis,
 )
@@ -344,6 +348,28 @@ from ._topology_transfer import (
     refresh_l2_projection_target,
     vertex_interpolation_transfer,
 )
+from ._unfitted import (
+    CutCellStatus,
+    CutFiniteElementPlan,
+    DiffuseDomainPlan,
+    DiffuseProfileKind,
+    DiffuseQuadratureFields,
+    evaluate_diffuse_fields,
+    evaluate_diffuse_fields_at_points,
+    LevelSetSignConvention,
+    prepare_cut_finite_element_plan,
+    prune_phantom_hp_slaves,
+    trim_inactive_cells,
+    TrimmedMeshPlan,
+    UnfittedFormulationKind,
+)
+from ._unfitted_diagnostics import (
+    audit_unfitted_resolution,
+    certify_support_rigid_modes,
+    SupportRigidModeEvidence,
+    UnfittedResolutionEvidence,
+    UnfittedResolutionStatus,
+)
 
 
 __all__ = [
@@ -377,6 +403,28 @@ __all__ = [
     "ElementLocalSBPData",
     "ElementLocalSBPReport",
     "EmbeddedQuadrature",
+    "EmbeddedQuadratureBucket",
+    "EmbeddedSurfaceQuadrature",
+    "bucket_embedded_quadrature",
+    "bucket_embedded_surface_quadrature",
+    "CutCellStatus",
+    "CutFiniteElementPlan",
+    "DiffuseDomainPlan",
+    "DiffuseProfileKind",
+    "DiffuseQuadratureFields",
+    "LevelSetSignConvention",
+    "SupportRigidModeEvidence",
+    "TrimmedMeshPlan",
+    "UnfittedFormulationKind",
+    "UnfittedResolutionEvidence",
+    "UnfittedResolutionStatus",
+    "audit_unfitted_resolution",
+    "certify_support_rigid_modes",
+    "evaluate_diffuse_fields",
+    "evaluate_diffuse_fields_at_points",
+    "prepare_cut_finite_element_plan",
+    "prune_phantom_hp_slaves",
+    "trim_inactive_cells",
     "FastDiagonalizationEligibility",
     "FiniteElementBoundaryPatch",
     "FiniteElementBoundaryProvider",

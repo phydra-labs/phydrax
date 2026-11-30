@@ -673,3 +673,399 @@ def test_amgx_same_plan_isolated_across_selected_devices(
             amg.release_amgx(item)
     assert not partitions()
     record_property("cuda_native_devices", json.dumps([device.id for device in devices]))
+
+
+def test_amgx_noise_guard_policy_validation_and_fingerprint_preservation() -> None:
+    from phydrax._fingerprint import canonical_fingerprint
+
+    assert phx.backends.AmgXNoiseGuardMode is amg.AmgXNoiseGuardMode
+
+    default = amg.AmgXPolicy()
+    assert default.block_size == 1
+    assert default.noise_guard == "none"
+    assert default.component_noise_floor == 1e-12
+    assert default.quantize_tolerance_decade is False
+    assert default.policy_id == canonical_fingerprint(
+        {
+            "kind": "amgx-policy",
+            "config": default.config,
+            "hierarchy_cache_capacity": 2,
+        }
+    )
+
+    assert amg.AmgXPolicy(block_size=3).policy_id != default.policy_id
+    assert amg.AmgXPolicy(noise_guard="component-relative").policy_id != default.policy_id
+    assert (
+        amg.AmgXPolicy(noise_guard="block-zero-noise").policy_id
+        != amg.AmgXPolicy(noise_guard="component-relative").policy_id
+    )
+    assert amg.AmgXPolicy(component_noise_floor=1e-10).policy_id != default.policy_id
+    assert amg.AmgXPolicy(quantize_tolerance_decade=True).policy_id != default.policy_id
+
+    with pytest.raises(ValueError, match="noise_guard"):
+        amg.AmgXPolicy(noise_guard="invalid")  # ty: ignore[invalid-argument-type]
+    with pytest.raises(ValueError, match="block_size"):
+        amg.AmgXPolicy(block_size=0)
+    with pytest.raises(TypeError, match="block_size"):
+        amg.AmgXPolicy(block_size=True)
+    with pytest.raises(ValueError, match="component_noise_floor"):
+        amg.AmgXPolicy(component_noise_floor=-1e-12)
+    with pytest.raises(ValueError, match="component_noise_floor"):
+        amg.AmgXPolicy(component_noise_floor=float("nan"))
+    with pytest.raises(TypeError, match="component_noise_floor"):
+        amg.AmgXPolicy(component_noise_floor=True)
+    with pytest.raises(TypeError, match="quantize_tolerance_decade"):
+        amg.AmgXPolicy(quantize_tolerance_decade="yes")  # ty: ignore[invalid-argument-type]
+
+    matrix = jnp.asarray([[4.0, -1.0, 0.0], [-1.0, 4.0, -1.0], [0.0, -1.0, 3.0]])
+    problem = _problem(matrix)
+    with pytest.raises(ValueError, match="block_size"):
+        amg.plan_amgx(problem, amg.AmgXPolicy(block_size=2))
+
+
+def test_amgx_decade_tolerance_quantization_shares_plan_cache_key() -> None:
+    matrix = jnp.asarray([[4.0, -1.0, 0.0], [-1.0, 4.0, -1.0], [0.0, -1.0, 3.0]])
+    problem = _problem(matrix)
+
+    def make_policy(tol: float, *, quantize: bool) -> amg.AmgXPolicy:
+        return amg.AmgXPolicy(
+            {
+                "config_version": 2,
+                "solver": {
+                    "solver": "FGMRES",
+                    "max_iters": 50,
+                    "tolerance": tol,
+                    "norm": "L2",
+                },
+            },
+            quantize_tolerance_decade=quantize,
+        )
+
+    plan_a = amg.plan_amgx(problem, make_policy(2.5e-8, quantize=True))
+    plan_b = amg.plan_amgx(problem, make_policy(7.9e-8, quantize=True))
+    plan_next_decade = amg.plan_amgx(problem, make_policy(1.5e-7, quantize=True))
+    plan_unquantized_a = amg.plan_amgx(problem, make_policy(2.5e-8, quantize=False))
+    plan_unquantized_b = amg.plan_amgx(problem, make_policy(7.9e-8, quantize=False))
+
+    assert plan_a.plan_id == plan_b.plan_id
+    assert plan_a.plan_id != plan_next_decade.plan_id
+    assert plan_unquantized_a.plan_id != plan_unquantized_b.plan_id
+
+    attrs_a = amg._amgx_attributes(plan_a, 0)
+    attrs_b = amg._amgx_attributes(plan_b, 0)
+    attrs_next = amg._amgx_attributes(plan_next_decade, 0)
+    assert attrs_a["config"] == attrs_b["config"]
+    assert json.loads(attrs_a["config"])["solver"]["tolerance"] == pytest.approx(1e-8)
+    assert json.loads(attrs_next["config"])["solver"]["tolerance"] == pytest.approx(1e-7)
+
+
+def test_amgx_component_noise_guard_helper_cpu() -> None:
+    # 4 nodes x 3 components = 12 DOFs, 2 RHS columns.
+    # Col 0: only component 2 loaded (O(1)), components 0 & 1 have 1e-15 noise.
+    # Col 1: components 0 & 2 loaded, component 1 has 1e-16 noise.
+    rhs = np.zeros((12, 2), dtype=np.float64)
+    rhs[0::3, 0] = 1e-15
+    rhs[1::3, 0] = -2e-15
+    rhs[2::3, 0] = 1.5
+    rhs[0::3, 1] = 2.0
+    rhs[1::3, 1] = 1e-16
+    rhs[2::3, 1] = -3.0
+    rhs_jax = jnp.asarray(rhs)
+
+    none_rhs, none_active = amg._apply_amgx_component_noise_guard(
+        rhs_jax,
+        block_size=3,
+        noise_guard="none",
+        component_noise_floor=1e-12,
+    )
+    assert jnp.array_equal(none_rhs, rhs_jax)
+    assert bool(jnp.all(none_active))
+
+    rel_rhs, rel_active = amg._apply_amgx_component_noise_guard(
+        rhs_jax,
+        block_size=3,
+        noise_guard="component-relative",
+        component_noise_floor=1e-12,
+    )
+    assert jnp.array_equal(rel_rhs, rhs_jax)
+    np.testing.assert_array_equal(
+        np.asarray(rel_active),
+        np.asarray([[False, True], [False, False], [True, True]]),
+    )
+
+    zeroed_rhs, zeroed_active = jax.jit(
+        lambda value: amg._apply_amgx_component_noise_guard(
+            value,
+            block_size=3,
+            noise_guard="block-zero-noise",
+            component_noise_floor=1e-12,
+        )
+    )(rhs_jax)
+    np.testing.assert_array_equal(
+        np.asarray(zeroed_active),
+        np.asarray([[False, True], [False, False], [True, True]]),
+    )
+    np.testing.assert_array_equal(np.asarray(zeroed_rhs[0::3, 0]), np.zeros(4))
+    np.testing.assert_array_equal(np.asarray(zeroed_rhs[1::3, 0]), np.zeros(4))
+    np.testing.assert_array_equal(np.asarray(zeroed_rhs[2::3, 0]), rhs[2::3, 0])
+    np.testing.assert_array_equal(np.asarray(zeroed_rhs[0::3, 1]), rhs[0::3, 1])
+    np.testing.assert_array_equal(np.asarray(zeroed_rhs[1::3, 1]), np.zeros(4))
+    np.testing.assert_array_equal(np.asarray(zeroed_rhs[2::3, 1]), rhs[2::3, 1])
+
+    with pytest.raises(ValueError, match="block_size"):
+        amg._apply_amgx_component_noise_guard(
+            rhs_jax[:10],
+            block_size=3,
+            noise_guard="block-zero-noise",
+            component_noise_floor=1e-12,
+        )
+
+
+def test_amgx_convergence_classification_helper_cpu() -> None:
+    # 2 nodes x 3 components = 6 DOFs, single RHS with noise-only comp 0 and active comps 1, 2.
+    rhs = jnp.asarray([[1e-15], [1.0], [100.0], [1e-15], [1.0], [100.0]])
+    solution = jnp.ones((6, 1), dtype=jnp.float64)
+    _, active = amg._apply_amgx_component_noise_guard(
+        rhs,
+        block_size=3,
+        noise_guard="component-relative",
+        component_noise_floor=1e-12,
+    )
+
+    # 1. Clean convergence.
+    tiny_res = jnp.full((6, 1), 1e-11, dtype=jnp.float64)
+    status, reasons = amg._classify_amgx_convergence(
+        rhs,
+        tiny_res,
+        solution,
+        jnp.asarray([0], dtype=jnp.int32),
+        jnp.asarray([12], dtype=jnp.int32),
+        (),
+        tolerance=1e-8,
+        max_iters=100,
+        block_size=3,
+        noise_guard="none",
+    )
+    assert int(status) == int(amg.AMGSolveStatus.SUCCESS)
+    assert reasons == (None,)
+
+    # 2. Noise-guard rescues verified solution despite native stall on noise-only component.
+    # Comp 0 has ||r_0||/||b_0|| = 1e4 (noise!), but global and active comps 1, 2 are <= 1e-8.
+    noisy_comp_res = jnp.asarray([[1e-11], [1e-10], [1e-9], [1e-11], [1e-10], [1e-9]])
+    status_recovered, reasons_recovered = amg._classify_amgx_convergence(
+        rhs,
+        noisy_comp_res,
+        solution,
+        jnp.asarray([3], dtype=jnp.int32),
+        jnp.asarray([18], dtype=jnp.int32),
+        (),
+        tolerance=1e-8,
+        max_iters=100,
+        block_size=3,
+        noise_guard="component-relative",
+        active_components=active,
+    )
+    assert int(status_recovered) == int(amg.AMGSolveStatus.SUCCESS)
+    assert reasons_recovered == ("verified-under-noise-guard",)
+
+    # 3. Active component fails ratio even though global residual passes (< 1e-8).
+    bad_active_res = jnp.asarray([[0.0], [5e-7], [1e-10], [0.0], [5e-7], [1e-10]])
+    status_comp_fail, reasons_comp_fail = amg._classify_amgx_convergence(
+        rhs,
+        bad_active_res,
+        solution,
+        jnp.asarray([0], dtype=jnp.int32),
+        jnp.asarray([20], dtype=jnp.int32),
+        (),
+        tolerance=1e-8,
+        max_iters=100,
+        block_size=3,
+        noise_guard="component-relative",
+        active_components=active,
+    )
+    assert int(status_comp_fail) == int(amg.AMGSolveStatus.PROVIDER_FAILURE)
+    assert reasons_comp_fail == ("component-residual-above-tolerance",)
+
+    # 4. Iteration-cap exhaustion vs stall before iteration cap.
+    large_res = jnp.full((6, 1), 1.0, dtype=jnp.float64)
+    status_cap, reasons_cap = amg._classify_amgx_convergence(
+        rhs,
+        large_res,
+        solution,
+        jnp.asarray([3], dtype=jnp.int32),
+        jnp.asarray([100], dtype=jnp.int32),
+        (),
+        tolerance=1e-8,
+        max_iters=100,
+        block_size=3,
+        noise_guard="component-relative",
+        active_components=active,
+    )
+    assert int(status_cap) == int(amg.AMGSolveStatus.PROVIDER_FAILURE)
+    assert reasons_cap == ("iteration-cap-exhausted",)
+
+    status_stall, reasons_stall = amg._classify_amgx_convergence(
+        rhs,
+        large_res,
+        solution,
+        jnp.asarray([3], dtype=jnp.int32),
+        jnp.asarray([14], dtype=jnp.int32),
+        (),
+        tolerance=1e-8,
+        max_iters=100,
+        block_size=3,
+        noise_guard="component-relative",
+        active_components=active,
+    )
+    assert int(status_stall) == int(amg.AMGSolveStatus.PROVIDER_FAILURE)
+    assert reasons_stall == ("stalled-before-iteration-cap",)
+
+    # 5. Nonfinite solution.
+    status_nan, reasons_nan = amg._classify_amgx_convergence(
+        rhs,
+        tiny_res,
+        solution.at[0, 0].set(jnp.nan),
+        jnp.asarray([0], dtype=jnp.int32),
+        jnp.asarray([5], dtype=jnp.int32),
+        (),
+        tolerance=1e-8,
+        max_iters=100,
+        block_size=3,
+        noise_guard="component-relative",
+        active_components=active,
+    )
+    assert int(status_nan) == int(amg.AMGSolveStatus.NONFINITE)
+    assert reasons_nan == ("nonfinite-output",)
+
+    # 6. JIT tracing preserves exact status without host sync (provider_reasons == ()).
+    def traced_classify(res: jax.Array) -> tuple[jax.Array, tuple[str | None, ...]]:
+        return amg._classify_amgx_convergence(
+            rhs,
+            res,
+            solution,
+            jnp.asarray([3], dtype=jnp.int32),
+            jnp.asarray([18], dtype=jnp.int32),
+            (),
+            tolerance=1e-8,
+            max_iters=100,
+            block_size=3,
+            noise_guard="component-relative",
+            active_components=active,
+        )
+
+    jitted_status, jitted_reasons = jax.jit(traced_classify)(noisy_comp_res)
+    assert int(jitted_status) == int(status_recovered)
+    assert jitted_reasons == ()
+
+    # 7. tolerance=None MUST respect native_status != 0 under noise-guard modes.
+    for guard in ("component-relative", "block-zero-noise"):
+        status_div, _ = amg._classify_amgx_convergence(
+            rhs,
+            tiny_res,
+            solution,
+            jnp.asarray([2], dtype=jnp.int32),
+            jnp.asarray([10], dtype=jnp.int32),
+            (),
+            tolerance=None,
+            max_iters=100,
+            block_size=3,
+            noise_guard=guard,
+            active_components=active,
+        )
+        assert int(status_div) == int(amg.AMGSolveStatus.PROVIDER_FAILURE)
+        status_ok, _ = amg._classify_amgx_convergence(
+            rhs,
+            tiny_res,
+            solution,
+            jnp.asarray([0], dtype=jnp.int32),
+            jnp.asarray([10], dtype=jnp.int32),
+            (),
+            tolerance=None,
+            max_iters=100,
+            block_size=3,
+            noise_guard=guard,
+            active_components=active,
+        )
+        assert int(status_ok) == int(amg.AMGSolveStatus.SUCCESS)
+
+
+def test_amgx_quantize_tolerance_decade_boundaries_and_subnormals() -> None:
+    below_decade = 9.99999999999e-9
+    q_below = amg._quantize_tolerance_decade(below_decade)
+    assert q_below <= below_decade
+    assert q_below == pytest.approx(1e-9)
+
+    below_one = 0.999999999999
+    q_one = amg._quantize_tolerance_decade(below_one)
+    assert q_one <= below_one
+    assert q_one == pytest.approx(0.1)
+
+    ulp_below_one = float(np.nextafter(1.0, 0.0))
+    assert amg._quantize_tolerance_decade(ulp_below_one) <= ulp_below_one
+    assert amg._quantize_tolerance_decade(1e-8) == pytest.approx(1e-8)
+
+    q_subnormal = amg._quantize_tolerance_decade(5e-324)
+    assert q_subnormal > 0.0
+    assert np.isfinite(q_subnormal)
+    assert amg._quantize_tolerance_decade(1e308) <= 1e308
+
+
+@pytest.mark.cuda_native
+def test_amgx_native_component_noise_guard_and_decade_quantization(
+    native_amgx: None,
+) -> None:
+    size = 66  # 22 nodes x 3 components
+    matrix = (
+        2.0 * jnp.eye(size, dtype=jnp.float64)
+        - jnp.eye(size, k=1, dtype=jnp.float64)
+        - jnp.eye(size, k=-1, dtype=jnp.float64)
+    )
+    rows, columns = np.nonzero(np.asarray(matrix))
+    space = la.ArraySpace((size,), dtype=jnp.float64)
+    operator = phx.sparse.SparseCoordinateOperator(
+        phx.sparse.EdgeRelation(columns, rows, source_size=size, target_size=size),
+        matrix[rows, columns],
+        source=space,
+        target=space,
+        operator_id="amgx-native-noise-guard",
+    )
+    problem = la.LinearSystem(operator)
+    rhs = np.zeros((size,), dtype=np.float64)
+    rhs[0::3] = 1e-15
+    rhs[1::3] = -1e-15
+    rhs[2::3] = 1.0
+    rhs_jax = jnp.asarray(rhs)
+    policy = amg.AmgXPolicy(
+        {
+            "config_version": 2,
+            "solver": {
+                "solver": "FGMRES",
+                "preconditioner": {
+                    "solver": "AMG",
+                    "algorithm": "AGGREGATION",
+                    "selector": "SIZE_2",
+                    "max_iters": 1,
+                },
+                "max_iters": 100,
+                "tolerance": 3.0e-8,
+                "norm": "L2",
+                "monitor_residual": 1,
+                "convergence": "RELATIVE_INI_CORE",
+            },
+        },
+        block_size=3,
+        noise_guard="block-zero-noise",
+        quantize_tolerance_decade=True,
+    )
+    plan = amg.plan_amgx(problem, policy)
+    prepared = amg.prepare_amgx(problem, plan)
+    try:
+        eager = amg.solve_amgx(prepared, rhs_jax)
+        compiled = eqx.filter_jit(amg.solve_amgx)(prepared, rhs_jax)
+        reference = np.linalg.solve(np.asarray(matrix), rhs)
+        np.testing.assert_allclose(eager.value, reference, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(compiled.value, eager.value, rtol=1e-12, atol=1e-12)
+        assert bool(eager.success)
+        assert bool(compiled.success)
+    finally:
+        amg.release_amgx(prepared)

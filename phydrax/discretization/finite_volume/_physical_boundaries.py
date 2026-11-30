@@ -9,6 +9,7 @@ from collections.abc import Callable
 from typing import Any
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
@@ -634,6 +635,137 @@ class CharacteristicInflowBoundary(AbstractConservationBoundary):
         return _static_ale_exterior_state(self, system, interior, context, axis)
 
 
+def _refine_isentropic_helmholtz_target(
+    thermo_plan: Any,
+    initial_temperature: Array,
+    initial_molar_density: Array,
+    mole_fraction: Array,
+    target_pressure: Array,
+    target_entropy: Array,
+    /,
+) -> tuple[Array, Array]:
+    dtype = initial_temperature.dtype
+    finfo = jnp.finfo(dtype)
+    margin = jnp.asarray(1.0 + 1e-9, dtype=dtype)
+    upper_margin = jnp.asarray(1.0 - 1e-9, dtype=dtype)
+    t_lo = (
+        jnp.asarray(thermo_plan.thermodynamics.minimum_temperature, dtype=dtype) * margin
+    )
+    t_hi = (
+        jnp.asarray(thermo_plan.thermodynamics.maximum_temperature, dtype=dtype)
+        * upper_margin
+    )
+    c_lo = jnp.asarray(thermo_plan.minimum_molar_density, dtype=dtype) * margin
+    c_hi = jnp.asarray(thermo_plan.maximum_molar_density, dtype=dtype) * upper_margin
+    t_start = jnp.clip(initial_temperature, t_lo, t_hi)
+    c_start = jnp.clip(initial_molar_density, c_lo, c_hi)
+    det_eps = jnp.asarray(finfo.tiny, dtype=dtype) * jnp.asarray(1e6, dtype=dtype)
+    tiny = jnp.asarray(finfo.tiny, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    half = jnp.asarray(0.5, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+
+    def _step(_: Array, carry: tuple[Array, Array]) -> tuple[Array, Array]:
+        temperature, molar_density = carry
+        state = thermo_plan.evaluate(temperature, molar_density, mole_fraction)
+        dp = state.pressure - target_pressure
+        ds = state.molar_entropy - target_entropy
+        p_t = state.pressure_temperature_derivative
+        p_c = state.pressure_molar_density_derivative
+        s_t = state.molar_heat_capacity_volume / temperature
+        s_c = -p_t / (molar_density * molar_density)
+        det = p_t * s_c - p_c * s_t
+        valid = jnp.abs(det) > det_eps
+        safe_det = jnp.where(valid, det, one)
+        dt = jnp.where(valid, -(s_c * dp - p_c * ds) / safe_det, zero)
+        dc = jnp.where(valid, -(-s_t * dp + p_t * ds) / safe_det, zero)
+        step_t = half * temperature / jnp.maximum(jnp.abs(dt), tiny)
+        step_c = half * molar_density / jnp.maximum(jnp.abs(dc), tiny)
+        alpha = jnp.minimum(one, jnp.minimum(step_t, step_c))
+        return (
+            jnp.clip(temperature + alpha * dt, t_lo, t_hi),
+            jnp.clip(molar_density + alpha * dc, c_lo, c_hi),
+        )
+
+    return jax.lax.fori_loop(0, 10, _step, (t_start, c_start))
+
+
+def _outflow_pressure_target_state(
+    system: Any,
+    interior: Array,
+    primitive: Array,
+    pressure: ArrayLike,
+    /,
+) -> Array:
+    from ...equations._chemical_thermodynamics import (
+        PolynomialSpeciesThermodynamicsPlan,
+    )
+    from ...equations._gas_dynamics import (
+        HomogeneousMixtureCompressibleNavierStokesSystem,
+        HomogeneousMixtureEulerSystem,
+    )
+    from ...equations._homogeneous_thermodynamics import ZeroResidualHelmholtzTerm
+    from ...equations._spalart_allmaras import SpalartAllmarasCompressibleSystem
+
+    target_pressure = jnp.broadcast_to(
+        jnp.asarray(pressure, dtype=primitive.dtype),
+        primitive.shape[:-1],
+    )
+    if isinstance(
+        system,
+        (
+            HomogeneousMixtureEulerSystem,
+            HomogeneousMixtureCompressibleNavierStokesSystem,
+            SpalartAllmarasCompressibleSystem,
+        ),
+    ):
+        target_pressure = eqx.error_if(
+            target_pressure,
+            jnp.any(~jnp.isfinite(target_pressure) | (target_pressure <= 0.0)),
+            "Characteristic outflow target pressure must be finite and positive.",
+        )
+        thermo = system.recover_thermodynamics(interior).state
+        gamma = thermo.molar_heat_capacity_pressure / thermo.molar_heat_capacity_volume
+        pressure_ratio = target_pressure / thermo.pressure
+        density_scale = pressure_ratio ** (1.0 / gamma)
+        target_temperature = thermo.temperature * pressure_ratio ** (
+            (gamma - 1.0) / gamma
+        )
+        thermo_plan = system.thermodynamics
+        is_constant_cv_ideal = (
+            isinstance(thermo_plan.residual, ZeroResidualHelmholtzTerm)
+            and isinstance(
+                thermo_plan.ideal.thermodynamics,
+                PolynomialSpeciesThermodynamicsPlan,
+            )
+            and thermo_plan.ideal.thermodynamics.heat_capacity_volume_coefficients.shape[
+                1
+            ]
+            == 1
+        )
+        if not is_constant_cv_ideal:
+            target_temperature, target_molar_density = (
+                _refine_isentropic_helmholtz_target(
+                    thermo_plan,
+                    target_temperature,
+                    thermo.molar_density * density_scale,
+                    thermo.mole_fraction,
+                    target_pressure,
+                    thermo.molar_entropy,
+                )
+            )
+            density_scale = target_molar_density / thermo.molar_density
+        target_primitive = primitive.at[..., : system.species_count].set(
+            primitive[..., : system.species_count] * density_scale[..., None]
+        )
+        target_primitive = target_primitive.at[..., system.energy_index].set(
+            target_temperature
+        )
+        return system.primitive_to_conserved(target_primitive)
+    target_primitive = primitive.at[..., -1].set(target_pressure)
+    return system.primitive_to_conserved(target_primitive)
+
+
 class CharacteristicOutflowBoundary(AbstractConservationBoundary):
     """Pressure-controlled linearized characteristic outflow."""
 
@@ -667,10 +799,7 @@ class CharacteristicOutflowBoundary(AbstractConservationBoundary):
         pressure = self.pressure_target(
             time, primitive, coordinates, outward_normal, args
         )
-        target_primitive = primitive.at[..., -1].set(
-            jnp.broadcast_to(jnp.asarray(pressure), primitive.shape[:-1])
-        )
-        target = system.primitive_to_conserved(target_primitive)
+        target = _outflow_pressure_target_state(system, interior, primitive, pressure)
         left_matrix, right_matrix, speeds = system.normal_eigensystem(
             interior, target, outward_normal, args
         )

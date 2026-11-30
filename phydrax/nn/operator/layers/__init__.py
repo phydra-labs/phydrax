@@ -41,12 +41,15 @@ from ._o3_tensor_product import (
     O3TensorProductPath,
     O3TensorProductPlan,
 )
+from ._pooling import AdaLNZero, AnchoredFieldDecoder, PerceiverPool
 from ._regional_processor import RegionalGraphProcessor
 from ._spectral import BasisSpectralConvND, BasisTransformPlan, ModalTransformKind
 from ._transformer import OperatorTransformerProcessor
 
 
 __all__ = [
+    "AdaLNZero",
+    "AnchoredFieldDecoder",
     "audit_clifford_equivariance",
     "AxialOperatorAttention",
     "BasisSpectralConvND",
@@ -64,6 +67,7 @@ __all__ = [
     "CodomainAttention",
     "OperatorAttention",
     "OperatorTransformerProcessor",
+    "PerceiverPool",
     "SliceAttention",
     "ModalTransformKind",
     "GeometryMomentEmbedding",

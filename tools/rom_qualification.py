@@ -253,7 +253,7 @@ def burgers_projection_qualification() -> dict[str, object]:
         target_steps=2,
         seed=31,
     )
-    source = jnp.asarray(scenario.train_batch.input("state").values)
+    source = jnp.asarray(scenario.train_batch.function_input("state").values)
     target = jnp.asarray(scenario.train_target)
     training = jnp.concatenate((source[:6], target[:6]), axis=0)
     fit = phx.ml.decomposition.POD(

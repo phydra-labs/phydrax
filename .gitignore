@@ -182,6 +182,13 @@ benchmarks/*
 # Microrobotics Stokes MRS and spline-table scaling benchmark driver.
 !benchmarks/microrobotics/
 !benchmarks/microrobotics/bench_mrs_scaling.py
+# Unfitted mechanics, multigrid, and shape-topology scaling benchmark driver.
+!benchmarks/unfitted_mechanics_solver_scaling.py
+# Block-tridiagonal line solvers and steady compressible RANS adjoint drivers.
+!benchmarks/block_tridiagonal_lines.py
+!benchmarks/transonic_airfoil_steady_adjoint.py
+# CAD-native transformer operator scaling benchmark driver.
+!benchmarks/canto_operator_scaling.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

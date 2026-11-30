@@ -315,10 +315,10 @@ def _dependency_on_periodic_fourier_axes(
 
 def _operator_source(batch: OperatorBatch, source_key: str | None, /) -> FunctionSamples:
     if source_key is not None:
-        return batch.input(source_key)
+        return batch.function_input(source_key)
     if len(batch.inputs) != 1:
         raise ValueError("source_key is required for multiple operator inputs.")
-    return next(iter(batch.inputs.values()))
+    return batch.function_input(next(iter(batch.inputs)))
 
 
 class AntiAliasedConvND(_AbstractMeasureNormalizedConvND):

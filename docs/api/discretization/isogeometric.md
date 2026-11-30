@@ -209,3 +209,67 @@ APIs do not automatically expand a qualified scalar S1/R1 release tuple.
 ::: phydrax.discretization.iga.SplineDeRhamComplex
 
 ::: phydrax.discretization.iga.AssembledSplineDeRhamComplex
+
+## Multi-patch IGA complex from untrimmed B-Rep atlases
+
+`iga_complex_from_untrimmed_atlas(atlas, *, rank_tolerance=1.0e-10)` bridges an
+`UntrimmedBRepAtlas` produced by `phydrax.geometry.brep.untrim_brep_model` from a
+trimmed or untrimmed `BRepModel` into a multi-patch isogeometric analysis
+complex (`UntrimmedIGAComplex`).
+
+For every patch in the atlas, the bridge constructs a `TensorSplineBasisSpec`
+and `NURBSGeometryState`, assembles all patches into a `PatchAtlas` and
+`CellComplex` whose `InterfaceId` seams preserve the atlas's topological
+`adjacencies` (including periodic self-interfaces), exposes an untrimmed
+`BoundaryAtlas` and second-geometry `AtlasManifold`, and builds a strong C0
+`ConstraintMap` (`c0_constraint`) backed by a sparse `SparseCoordinateOperator`.
+Because `UntrimmedBRepAtlas` deduplicates shared edge and vertex control points
+strictly by exact topological identity into `homogeneous_pool`, prolonging a
+reduced vector of length `num_reduced_dofs == atlas.num_pool_points` through
+`c0_constraint.homogeneous_correction` enforces identical control-net traces
+across every adjacent patch interface (accounting for `orientation_sign`), with
+the matching Euclidean adjoint supplied by `c0_constraint.reduce_vector`.
+
+```python
+import jax.numpy as jnp
+import phydrax as phx
+from phydrax.discretization.iga import iga_complex_from_untrimmed_atlas
+from phydrax.geometry.brep import (
+    PlanarProfile,
+    ProfileLoop,
+    ProfilePlane,
+    brep_extrusion,
+    untrim_brep_model,
+)
+
+si = phx.SpatialCoordinateContract.si()
+xy = ProfilePlane((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+outer = ProfileLoop.polygon(((0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)))
+hole = ProfileLoop.polygon(((1.0, 1.0), (1.0, 3.0), (3.0, 3.0), (3.0, 1.0)))
+plate = brep_extrusion(
+    PlanarProfile(xy, outer, (hole,)),
+    (0.0, 0.0, 1.0),
+    coordinate_contract=si,
+)
+
+atlas = untrim_brep_model(plate)
+iga_complex = iga_complex_from_untrimmed_atlas(atlas)
+
+# Evaluate manifold differential geometry across all patches at chart centers.
+charts = jnp.arange(iga_complex.num_patches, dtype=jnp.int32)
+refs = jnp.full((iga_complex.num_patches, 2), 0.5, dtype=jnp.float64)
+manifold_geom = iga_complex.manifold.evaluate(charts, refs)
+
+# Prolong shared C0 DOFs onto stacked per-patch control nets.
+reduced_dofs = jnp.ones((iga_complex.num_reduced_dofs,), dtype=jnp.float64)
+full_dofs = iga_complex.c0_constraint.homogeneous_correction(reduced_dofs)
+```
+
+This multi-patch complex bridge does not expand the single-patch scalar S1
+`IsogeometricPlan` qualification tuple above.
+
+::: phydrax.discretization.iga.UntrimmedIGAComplex
+
+---
+
+::: phydrax.discretization.iga.iga_complex_from_untrimmed_atlas

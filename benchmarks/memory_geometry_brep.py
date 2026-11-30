@@ -1,10 +1,13 @@
-"""G2 BRep compiler evidence for nearest cutover and retained winding candidates.
+"""G2 BRep compiler evidence for nearest cutover, winding, and NURBS quadrature scaling.
 
 Run baseline before editing consumers, then candidate with the same box capacities.
 Prepared topology and required outputs are recorded separately from compiler scratch.
 The dynamic candidate includes refitting, not only an already-refitted query.
 Nearest scan scratch follows Q*(k+log2(F)); dynamic refit is a separate prepared
 topology phase, with combined compiler bytes still subject to the fraction gate.
+The ``nurbs_quadrature`` route separately measures host ``untrim_brep_model``,
+``prepare_nurbs_patch_split``, and ``prepare_nurbs_quadrature`` preparation alongside
+compiled ``NURBSQuadraturePlan.evaluate`` execution across patch capacities.
 """
 
 from __future__ import annotations
@@ -14,7 +17,15 @@ import json
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, get_args, Literal, Protocol, runtime_checkable, TypeAlias
+from typing import (
+    Any,
+    assert_never,
+    get_args,
+    Literal,
+    Protocol,
+    runtime_checkable,
+    TypeAlias,
+)
 
 import equinox as eqx
 import jax
@@ -22,6 +33,21 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
+from phydrax import SpatialCoordinateContract
+from phydrax.geometry.brep import (
+    brep_extrusion,
+    BRepModel,
+    BSplineSurfacePatch,
+    NURBSQuadraturePlan,
+    NURBSQuadratureState,
+    PlanarProfile,
+    prepare_nurbs_patch_split,
+    prepare_nurbs_quadrature,
+    PreparedNURBSPatchSplit,
+    ProfileLoop,
+    ProfilePlane,
+    untrim_brep_model,
+)
 from phydrax.geometry.simplicial import TriangleBVH, TriangleMesh
 from phydrax.geometry.simplicial._mesh import _closest_points_on_triangles
 from phydrax.typing import parse
@@ -39,6 +65,7 @@ from ._runtime import (
     capture_environment,
     compiler_evidence,
     logical_array_bytes,
+    measure_host,
     measure_lower_and_compile,
     measure_repeated,
 )
@@ -47,7 +74,9 @@ from ._runtime import (
 EVIDENCE_FIELDS = ("environment", "identity", "route", "cases", "gates")
 
 
-GeometryBRepBenchmarkRoute: TypeAlias = Literal["baseline", "candidate"]
+GeometryBRepBenchmarkRoute: TypeAlias = Literal[
+    "baseline", "candidate", "nurbs_quadrature"
+]
 
 
 def box_mesh(count: int) -> TriangleMesh:
@@ -152,6 +181,36 @@ def candidate_dynamic_winding(tree: TriangleBVH, vertices: Array, points: Array)
     return candidate_winding(tree.refit(vertices), points)
 
 
+def trimmed_plate_brep() -> BRepModel:
+    """Watertight extruded plate with a central square hole (16 untrimmed patches)."""
+    xy = ProfilePlane((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+    outer = ProfileLoop.polygon(((0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)))
+    hole = ProfileLoop.polygon(((1.0, 1.0), (1.0, 3.0), (3.0, 3.0), (3.0, 1.0)))
+    return brep_extrusion(
+        PlanarProfile(xy, outer, (hole,)),
+        (0.0, 0.0, 1.0),
+        coordinate_contract=SpatialCoordinateContract.si(),
+    )
+
+
+def candidate_nurbs_split_quadrature(
+    split: PreparedNURBSPatchSplit,
+    plan: NURBSQuadraturePlan,
+    patches: tuple[BSplineSurfacePatch, ...],
+) -> NURBSQuadratureState:
+    """Evaluate per-span NURBS surface quadrature through exact Boehm splitting."""
+    return plan.evaluate(split.apply_patches(patches), compute_curvatures=False)
+
+
+def candidate_nurbs_split_quadrature_curvatures(
+    split: PreparedNURBSPatchSplit,
+    plan: NURBSQuadraturePlan,
+    patches: tuple[BSplineSurfacePatch, ...],
+) -> NURBSQuadratureState:
+    """Evaluate per-span NURBS quadrature with native 2x2 shape-operator curvatures."""
+    return plan.evaluate(split.apply_patches(patches), compute_curvatures=True)
+
+
 class _Compiled(Protocol):
     compiled: jax.stages.Compiled
 
@@ -168,7 +227,11 @@ class _Entry(Protocol):
 
 
 def _measure(
-    function: Callable[..., Any], arguments: tuple[Any, ...], repeats: int
+    function: Callable[..., Any],
+    arguments: tuple[Any, ...],
+    repeats: int,
+    *,
+    source: str = "jax-compiled-brep-query",
 ) -> dict[str, Any]:
     entry = eqx.filter_jit(function)
     if not isinstance(entry, _Entry):
@@ -182,7 +245,7 @@ def _measure(
     evidence = compiler_evidence(
         executable.compiled.cost_analysis(),
         executable.compiled.memory_analysis(),
-        source="jax-compiled-brep-query",
+        source=source,
         unavailable_reason="Compiler did not supply all cost or memory estimates.",
     )
     return {
@@ -193,6 +256,191 @@ def _measure(
         "output_bytes": logical_array_bytes(result),
         "argument_payload_bytes": logical_array_bytes(arguments),
     }
+
+
+def _measure_host_phase[T](operation: Callable[[], T]) -> tuple[T, dict[str, Any]]:
+    """Measure host preparation duration, traced allocation peak, and retained bytes."""
+    value, elapsed_seconds = measure_host(operation)
+    _, host_peak_bytes = host_allocation_peak(operation)
+    return value, {
+        "preparation_seconds": elapsed_seconds,
+        "host_preparation_peak_bytes": host_peak_bytes,
+        "retained_bytes": logical_array_bytes(value),
+    }
+
+
+def _safe_scaling_exponent(capacities: list[int], values: list[int]) -> float | None:
+    if len(capacities) < 2 or any(value <= 0 for value in values):
+        return None
+    return fitted_scaling_exponent(capacities, values)
+
+
+def _nurbs_quadrature_gates(cases: list[dict[str, Any]]) -> dict[str, Any]:
+    quadrature_points = [int(case["quadrature_points"]) for case in cases]
+    plan_retained = [
+        int(case["quadrature_preparation"]["retained_bytes"]) for case in cases
+    ]
+    result: dict[str, Any] = {
+        "quadrature_preparation": {
+            "retained_bytes": plan_retained,
+            "retained_scaling_exponent": _safe_scaling_exponent(
+                quadrature_points, plan_retained
+            ),
+            "phase": "host-nurbs-quadrature-preparation",
+        }
+    }
+    for name, phase in (
+        ("evaluate", "nurbs-quadrature-evaluate"),
+        ("evaluate_curvatures", "nurbs-quadrature-evaluate-curvatures"),
+    ):
+        temp_raw = [case[name]["compiler"]["temporary_bytes"] for case in cases]
+        temp_ints = [
+            value
+            for value in temp_raw
+            if isinstance(value, int) and not isinstance(value, bool)
+        ]
+        temp_bytes = temp_ints if len(temp_ints) == len(temp_raw) else []
+        out_bytes = [int(case[name]["output_bytes"]) for case in cases]
+        ratios = (
+            [
+                later / max(earlier, 1)
+                for earlier, later in zip(temp_bytes, temp_bytes[1:])
+            ]
+            if temp_bytes
+            else []
+        )
+        result[name] = {
+            "temporary_bytes": temp_bytes,
+            "temporary_doubling_ratios": ratios,
+            "temporary_scaling_exponent": _safe_scaling_exponent(
+                quadrature_points, temp_bytes
+            ),
+            "output_bytes": out_bytes,
+            "output_scaling_exponent": _safe_scaling_exponent(
+                quadrature_points, out_bytes
+            ),
+            "smallest_warm_seconds": cases[0][name]["warm"]["median_seconds"],
+            "largest_warm_seconds": cases[-1][name]["warm"]["median_seconds"],
+            "phase": phase,
+            "timing_acceptance": "deferred-serialized-wave",
+        }
+    return result
+
+
+def _run_box_cases(
+    *,
+    boxes: list[int],
+    num_points: int,
+    repeats: int,
+    candidate: bool,
+) -> list[dict[str, Any]]:
+    if len(boxes) < 4 or any(b != 2 * a for a, b in zip(boxes, boxes[1:])):
+        raise ValueError("Box capacities must double and contain at least four cases.")
+    cases: list[dict[str, Any]] = []
+    for count in boxes:
+        mesh = box_mesh(count)
+        points = jnp.asarray(
+            np.random.default_rng(72).uniform(-0.25, 1.25, (num_points, 3)),
+            dtype=jnp.float64,
+        )
+        case: dict[str, Any] = {
+            "boxes": count,
+            "faces": mesh.faces.shape[0],
+            "vertices": mesh.vertices.shape[0],
+            "points": num_points,
+        }
+        if not candidate:
+            case["nearest"] = _measure(
+                dense_nearest, (mesh.vertices, mesh.faces, points), repeats
+            )
+            case["winding"] = _measure(
+                dense_winding, (mesh.vertices, mesh.faces, points), repeats
+            )
+            case["logical_pair_workspace_bytes"] = (
+                num_points * mesh.faces.shape[0] * 3 * 8
+            )
+        else:
+            tree, peak = host_allocation_peak(lambda: TriangleBVH(mesh))
+            case["prepared_topology_bytes"] = logical_array_bytes(tree)
+            case["host_preparation_peak_bytes"] = peak
+            case["nearest"] = _measure(candidate_nearest, (tree, points), repeats)
+            case["nearest_dynamic"] = _measure(
+                candidate_dynamic_nearest, (tree, mesh.vertices, points), repeats
+            )
+            case["winding"] = _measure(candidate_winding, (tree, points), repeats)
+            case["winding_dynamic"] = _measure(
+                candidate_dynamic_winding, (tree, mesh.vertices, points), repeats
+            )
+        cases.append(case)
+        jax.clear_caches()
+    return cases
+
+
+def _run_nurbs_quadrature_cases(
+    patch_capacities: list[int],
+    quadrature_order: int,
+    repeats: int,
+) -> list[dict[str, Any]]:
+    if len(patch_capacities) < 2 or any(
+        later <= earlier for earlier, later in zip(patch_capacities, patch_capacities[1:])
+    ):
+        raise ValueError(
+            "Patch capacities must be strictly increasing and contain at least two cases."
+        )
+    if quadrature_order < 1:
+        raise ValueError("quadrature_order must be at least one.")
+    model = trimmed_plate_brep()
+    cases: list[dict[str, Any]] = []
+    for capacity in patch_capacities:
+        atlas, untrim_phase = _measure_host_phase(lambda: untrim_brep_model(model))
+        if capacity < atlas.num_patches:
+            raise ValueError(
+                f"Patch capacity {capacity} must be at least the base atlas patch count "
+                f"({atlas.num_patches})."
+            )
+        split, split_phase = _measure_host_phase(
+            lambda: prepare_nurbs_patch_split(
+                atlas, strategy="area_balanced", target_patches=capacity
+            )
+        )
+        plan, quad_phase = _measure_host_phase(
+            lambda: prepare_nurbs_quadrature(
+                split, rule="gauss_legendre", order=quadrature_order
+            )
+        )
+        untrim_phase.update(
+            {
+                "base_patches": atlas.num_patches,
+                "pool_points": atlas.num_pool_points,
+                "accepted": atlas.evidence.accepted,
+                "watertight": atlas.evidence.watertight,
+            }
+        )
+        split_phase["children"] = split.num_children
+        quad_phase["points"] = plan.num_points
+        case: dict[str, Any] = {
+            "patches": split.num_children,
+            "quadrature_order": quadrature_order,
+            "quadrature_points": plan.num_points,
+            "untrim": untrim_phase,
+            "split_preparation": split_phase,
+            "quadrature_preparation": quad_phase,
+            "evaluate": _measure(
+                candidate_nurbs_split_quadrature,
+                (split, plan, atlas.patches),
+                repeats,
+                source="jax-compiled-nurbs-quadrature",
+            ),
+            "evaluate_curvatures": _measure(
+                candidate_nurbs_split_quadrature_curvatures,
+                (split, plan, atlas.patches),
+                repeats,
+                source="jax-compiled-nurbs-quadrature",
+            ),
+        }
+        cases.append(case)
+        jax.clear_caches()
+    return cases
 
 
 def _logarithmic_scan_fit(
@@ -285,6 +533,10 @@ def main() -> None:
     )
     parser.add_argument("--boxes", type=int, nargs="+", default=[16, 32, 64, 128])
     parser.add_argument("--points", type=int, default=32)
+    parser.add_argument(
+        "--patch-capacities", type=int, nargs="+", default=[16, 32, 64, 128]
+    )
+    parser.add_argument("--quadrature-order", type=int, default=4)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--output", type=Path)
     parser.add_argument(
@@ -293,67 +545,66 @@ def main() -> None:
         default=Path(__file__).with_name("memory_geometry_brep_baseline.json"),
     )
     args = parser.parse_args()
-    args.route = parse(args.route, GeometryBRepBenchmarkRoute, "route")
-    if len(args.boxes) < 4 or any(b != 2 * a for a, b in zip(args.boxes, args.boxes[1:])):
-        raise ValueError("Box capacities must double and contain at least four cases.")
-    destination = args.output or Path(__file__).with_name(
-        "memory_geometry_brep_baseline.json"
-        if args.route == "baseline"
-        else "memory_geometry_brep.json"
-    )
-    cases = []
-    for count in args.boxes:
-        mesh = box_mesh(count)
-        points = jnp.asarray(
-            np.random.default_rng(72).uniform(-0.25, 1.25, (args.points, 3)),
-            dtype=jnp.float64,
-        )
-        case: dict[str, Any] = {
-            "boxes": count,
-            "faces": mesh.faces.shape[0],
-            "vertices": mesh.vertices.shape[0],
-            "points": args.points,
-        }
-        if args.route == "baseline":
-            case["nearest"] = _measure(
-                dense_nearest, (mesh.vertices, mesh.faces, points), args.repeats
+    route = parse(args.route, GeometryBRepBenchmarkRoute, "route")
+    match route:
+        case "baseline":
+            destination = args.output or Path(__file__).with_name(
+                "memory_geometry_brep_baseline.json"
             )
-            case["winding"] = _measure(
-                dense_winding, (mesh.vertices, mesh.faces, points), args.repeats
+            cases = _run_box_cases(
+                boxes=args.boxes,
+                num_points=args.points,
+                repeats=args.repeats,
+                candidate=False,
             )
-            case["logical_pair_workspace_bytes"] = (
-                args.points * mesh.faces.shape[0] * 3 * 8
+            configuration: dict[str, Any] = {
+                "boxes": args.boxes,
+                "points": args.points,
+                "repeats": args.repeats,
+            }
+            gates: dict[str, Any] = {}
+        case "candidate":
+            destination = args.output or Path(__file__).with_name(
+                "memory_geometry_brep.json"
             )
-        else:
-            tree, peak = host_allocation_peak(lambda: TriangleBVH(mesh))
-            case["prepared_topology_bytes"] = logical_array_bytes(tree)
-            case["host_preparation_peak_bytes"] = peak
-            case["nearest"] = _measure(candidate_nearest, (tree, points), args.repeats)
-            case["nearest_dynamic"] = _measure(
-                candidate_dynamic_nearest, (tree, mesh.vertices, points), args.repeats
+            cases = _run_box_cases(
+                boxes=args.boxes,
+                num_points=args.points,
+                repeats=args.repeats,
+                candidate=True,
             )
-            case["winding"] = _measure(candidate_winding, (tree, points), args.repeats)
-            case["winding_dynamic"] = _measure(
-                candidate_dynamic_winding, (tree, mesh.vertices, points), args.repeats
+            configuration = {
+                "boxes": args.boxes,
+                "points": args.points,
+                "repeats": args.repeats,
+            }
+            gates = _gates(json.loads(args.baseline.read_text()), cases)
+        case "nurbs_quadrature":
+            destination = args.output or Path(__file__).with_name(
+                "memory_geometry_brep_nurbs_quadrature.json"
             )
-        cases.append(case)
-        jax.clear_caches()
+            cases = _run_nurbs_quadrature_cases(
+                args.patch_capacities, args.quadrature_order, args.repeats
+            )
+            configuration = {
+                "patch_capacities": args.patch_capacities,
+                "quadrature_order": args.quadrature_order,
+                "repeats": args.repeats,
+            }
+            gates = _nurbs_quadrature_gates(cases)
+        case _:
+            assert_never(route)
+
     record = {
         "identity": capture_benchmark_identity(
             Path(__file__).parents[1], Path(__file__), EVIDENCE_FIELDS
         ).to_dict(),
         "environment": capture_environment().to_dict(),
-        "route": args.route,
-        "configuration": {
-            "boxes": args.boxes,
-            "points": args.points,
-            "repeats": args.repeats,
-        },
+        "route": route,
+        "configuration": configuration,
         "cases": cases,
         "process_peak_rss_bytes": process_peak_rss_bytes(),
-        "gates": {}
-        if args.route == "baseline"
-        else _gates(json.loads(args.baseline.read_text()), cases),
+        "gates": gates,
     }
     write_json_atomic(destination, record)
     print(

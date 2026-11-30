@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
-from typing import Any, TYPE_CHECKING
+from typing import Any, assert_never, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
@@ -17,8 +18,9 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...linalg._dense_inverse import dense_inverse
-from ...typing import checked
-from ._halo import PreparedFiniteVolumeHaloPlan
+from ...linalg._small_batched import SmallLinearSolvePlan, solve_small_linear
+from ...typing import checked, parse
+from ._halo import _is_no_slip_wall_boundary, PreparedFiniteVolumeHaloPlan
 from ._mapped import MappedFiniteVolumeDiscretization
 from ._physical_boundaries import PrescribedHeatFluxWallBoundary
 from ._rarefied_wall import MaxwellSmoluchowskiContinuumWallPlan
@@ -27,6 +29,345 @@ from ._structured import FiniteVolumeDiscretization
 
 if TYPE_CHECKING:
     from ._unstructured import UnstructuredFiniteVolumeDiscretization
+
+
+ViscousGradientScheme: TypeAlias = Literal["cell-averaged", "diamond", "thin-layer"]
+
+_WALL_DISTANCE_FLOOR = 1.0e-12
+
+
+def _unit_face_normal(
+    discretization: FiniteVolumeDiscretization | MappedFiniteVolumeDiscretization,
+    axis: int,
+    /,
+) -> Array:
+    area_vector = discretization.face_area_vectors[axis]
+    measure = discretization.face_measures[axis]
+    if (
+        isinstance(discretization, MappedFiniteVolumeDiscretization)
+        and discretization.allow_degenerate_faces
+    ):
+        nonzero = measure > 0.0
+        safe_measure = jnp.where(nonzero, measure, jnp.ones_like(measure))
+        return jnp.where(
+            nonzero[..., None],
+            area_vector / safe_measure[..., None],
+            jnp.zeros_like(area_vector),
+        )
+    return area_vector / measure[..., None]
+
+
+def _validate_mapped_periodic_seams(
+    discretization: MappedFiniteVolumeDiscretization, /
+) -> None:
+    periodic_axes = tuple(
+        axis
+        for axis, structured_axis in enumerate(discretization.grid.structured_axes)
+        if structured_axis.periodic
+    )
+    seam_axes = frozenset(seam.axis for seam in discretization.periodic_seams)
+    missing = tuple(axis for axis in periodic_axes if axis not in seam_axes)
+    if missing:
+        raise ValueError(
+            f"Mapped periodic viscous flux requires prepared isometry evidence for axes {missing!r}."
+        )
+
+
+def _interpolate_face_args(
+    args: Any,
+    axis: int,
+    periodic: bool,
+    pair: Any,
+    /,
+) -> Any:
+    from ...equations._spalart_allmaras import SpalartAllmarasArguments
+
+    if not isinstance(args, SpalartAllmarasArguments):
+        return args
+    distance = args.wall_distance
+    floor = jnp.asarray(_WALL_DISTANCE_FLOOR, dtype=distance.dtype)
+    if distance.ndim == 0:
+        return SpalartAllmarasArguments(jnp.maximum(distance, floor), args.transport_args)
+    moved = jnp.moveaxis(distance, axis, 0)
+    if periodic:
+        faces = 0.5 * (moved + jnp.roll(moved, 1, axis=0))
+    else:
+        interior = 0.5 * (moved[:-1] + moved[1:])
+        lower_is_wall = pair is not None and _is_no_slip_wall_boundary(pair.lower)
+        upper_is_wall = pair is not None and _is_no_slip_wall_boundary(pair.upper)
+        lower_face = (
+            jnp.full_like(moved[:1], floor)
+            if lower_is_wall
+            else jnp.maximum(moved[:1], floor)
+        )
+        upper_face = (
+            jnp.full_like(moved[-1:], floor)
+            if upper_is_wall
+            else jnp.maximum(moved[-1:], floor)
+        )
+        faces = jnp.concatenate((lower_face, interior, upper_face), axis=0)
+    return SpalartAllmarasArguments(
+        jnp.moveaxis(jnp.maximum(faces, floor), 0, axis),
+        args.transport_args,
+    )
+
+
+def _face_scoped_system(
+    system: Any,
+    axis: int,
+    periodic: bool,
+    /,
+    *,
+    include_periodic_endpoint: bool = False,
+) -> Any:
+    from ...equations._gas_dynamics import (
+        HomogeneousMixtureCompressibleNavierStokesSystem,
+    )
+
+    if not isinstance(system, HomogeneousMixtureCompressibleNavierStokesSystem):
+        return system
+    favre = system.favre_les
+    if favre is None:
+        return system
+    widths = favre.filter_scale.directional_widths
+    if widths.shape == (3,):
+        return system
+    if periodic and include_periodic_endpoint:
+        moved = jnp.moveaxis(widths, axis, 0)
+        seam = 0.5 * (moved[-1:] + moved[:1])
+        interior = 0.5 * (moved[:-1] + moved[1:])
+        face_widths = jnp.moveaxis(
+            jnp.concatenate((seam, interior, seam), axis=0), 0, axis
+        )
+    else:
+        face_widths = _cell_to_faces(widths, axis, periodic)
+    updated_scale = eqx.tree_at(
+        lambda item: item.directional_widths, favre.filter_scale, face_widths
+    )
+    updated_favre = eqx.tree_at(lambda item: item.filter_scale, favre, updated_scale)
+    return eqx.tree_at(lambda item: item.favre_les, system, updated_favre)
+
+
+def _solve_mapped_least_squares_gradient(
+    matrix: Array, right_hand_side: Array, dimension: int, /
+) -> Array:
+    regularization = jnp.finfo(matrix.dtype).eps * jnp.eye(dimension, dtype=matrix.dtype)
+    solved = solve_small_linear(
+        SmallLinearSolvePlan(dimension),
+        matrix + regularization,
+        jnp.swapaxes(right_hand_side, -1, -2),
+    )
+    grad_t = jnp.where(solved.successful[..., None, None], solved.value, 0.0)
+    return jnp.swapaxes(grad_t, -1, -2)
+
+
+def _average_eight(array: Array, /) -> Array:
+    return 0.125 * (
+        array[:-1, :-1, :-1]
+        + array[1:, :-1, :-1]
+        + array[:-1, 1:, :-1]
+        + array[1:, 1:, :-1]
+        + array[:-1, :-1, 1:]
+        + array[1:, :-1, 1:]
+        + array[:-1, 1:, 1:]
+        + array[1:, 1:, 1:]
+    )
+
+
+def _diamond_face_gradients_from_full_halo(
+    u_full: Array,
+    x_full: Array,
+    face_counts: tuple[int, ...],
+    /,
+) -> tuple[tuple[Array, ...], tuple[Array, ...]]:
+    dimension = len(face_counts)
+    if dimension == 1:
+        n0 = face_counts[0]
+        u_l = u_full[:n0]
+        u_r = u_full[1 : n0 + 1]
+        dx = x_full[1 : n0 + 1, 0] - x_full[:n0, 0]
+        eps = jnp.asarray(jnp.finfo(u_full.dtype).eps, dtype=u_full.dtype) ** 2
+        valid = jnp.abs(dx) > eps
+        safe_dx = jnp.where(valid, dx, jnp.ones_like(dx))
+        grad = jnp.where(
+            valid[..., None, None],
+            ((u_r - u_l) / safe_dx[..., None])[..., None],
+            jnp.zeros(u_l.shape + (1,), dtype=u_full.dtype),
+        )
+        return (0.5 * (u_l + u_r),), (grad,)
+    if dimension == 2:
+        u_node = 0.25 * (
+            u_full[:-1, :-1] + u_full[1:, :-1] + u_full[:-1, 1:] + u_full[1:, 1:]
+        )
+        x_node = 0.25 * (
+            x_full[:-1, :-1] + x_full[1:, :-1] + x_full[:-1, 1:] + x_full[1:, 1:]
+        )
+        solver = SmallLinearSolvePlan(2)
+        n0, n1 = face_counts
+        u_l0, u_r0 = u_full[:n0, 1:-1], u_full[1 : n0 + 1, 1:-1]
+        x_l0, x_r0 = x_full[:n0, 1:-1], x_full[1 : n0 + 1, 1:-1]
+        mat0 = jnp.stack((x_r0 - x_l0, x_node[:n0, 1:] - x_node[:n0, :-1]), axis=-2)
+        rhs0 = jnp.stack((u_r0 - u_l0, u_node[:n0, 1:] - u_node[:n0, :-1]), axis=-2)
+        sol0 = solve_small_linear(solver, mat0, rhs0)
+        grad0 = jnp.swapaxes(
+            jnp.where(sol0.successful[..., None, None], sol0.value, 0.0), -1, -2
+        )
+        u_l1, u_r1 = u_full[1:-1, :n1], u_full[1:-1, 1 : n1 + 1]
+        x_l1, x_r1 = x_full[1:-1, :n1], x_full[1:-1, 1 : n1 + 1]
+        mat1 = jnp.stack((x_r1 - x_l1, x_node[1:, :n1] - x_node[:-1, :n1]), axis=-2)
+        rhs1 = jnp.stack((u_r1 - u_l1, u_node[1:, :n1] - u_node[:-1, :n1]), axis=-2)
+        sol1 = solve_small_linear(solver, mat1, rhs1)
+        grad1 = jnp.swapaxes(
+            jnp.where(sol1.successful[..., None, None], sol1.value, 0.0), -1, -2
+        )
+        return (0.5 * (u_l0 + u_r0), 0.5 * (u_l1 + u_r1)), (grad0, grad1)
+    if dimension != 3:
+        raise ValueError("Diamond viscous gradients support 1D, 2D, or 3D grids.")
+    u_node = _average_eight(u_full)
+    x_node = _average_eight(x_full)
+    solver = SmallLinearSolvePlan(3)
+    face_states: list[Array] = []
+    face_gradients: list[Array] = []
+    for axis in range(3):
+        nf = face_counts[axis]
+        tangential = tuple(index for index in range(3) if index != axis)
+        slice_l = [slice(1, -1), slice(1, -1), slice(1, -1)]
+        slice_r = [slice(1, -1), slice(1, -1), slice(1, -1)]
+        slice_l[axis] = slice(0, nf)
+        slice_r[axis] = slice(1, nf + 1)
+        u_l = u_full[tuple(slice_l)]
+        u_r = u_full[tuple(slice_r)]
+        x_l = x_full[tuple(slice_l)]
+        x_r = x_full[tuple(slice_r)]
+
+        def _vertex(b0: int, b1: int) -> tuple[Array, Array]:
+            idx = [slice(None), slice(None), slice(None)]
+            idx[axis] = slice(0, nf)
+            idx[tangential[0]] = slice(0, -1) if b0 == 0 else slice(1, None)
+            idx[tangential[1]] = slice(0, -1) if b1 == 0 else slice(1, None)
+            key = tuple(idx)
+            return u_node[key], x_node[key]
+
+        u00, x00 = _vertex(0, 0)
+        u10, x10 = _vertex(1, 0)
+        u01, x01 = _vertex(0, 1)
+        u11, x11 = _vertex(1, 1)
+        matrix = jnp.stack((x_r - x_l, x11 - x00, x10 - x01), axis=-2)
+        rhs = jnp.stack((u_r - u_l, u11 - u00, u10 - u01), axis=-2)
+        solved = solve_small_linear(solver, matrix, rhs)
+        grad = jnp.swapaxes(
+            jnp.where(solved.successful[..., None, None], solved.value, 0.0), -1, -2
+        )
+        face_states.append(0.5 * (u_l + u_r))
+        face_gradients.append(grad)
+    return tuple(face_states), tuple(face_gradients)
+
+
+def _cell_gradient_from_diamond_faces(
+    face_gradients: tuple[Array, ...],
+    face_measures: tuple[Array, ...],
+    periodic_flags: tuple[bool, ...],
+    /,
+) -> Array:
+    dimension = len(face_gradients)
+    dtype = face_gradients[0].dtype
+    cell_shape = tuple(
+        face_gradients[axis].shape[axis]
+        if periodic_flags[axis]
+        else face_gradients[axis].shape[axis] - 1
+        for axis in range(dimension)
+    )
+    component_count = face_gradients[0].shape[-2]
+    grad_sum = jnp.zeros(cell_shape + (component_count, dimension), dtype=dtype)
+    weight_sum = jnp.zeros(cell_shape, dtype=dtype)
+    for axis, (grad, measure, periodic) in enumerate(
+        zip(face_gradients, face_measures, periodic_flags, strict=True)
+    ):
+        active = (measure > 0.0).astype(dtype)
+        if periodic:
+            lower_g = grad
+            upper_g = jnp.roll(grad, -1, axis=axis)
+            lower_w = active
+            upper_w = jnp.roll(active, -1, axis=axis)
+        else:
+            lower_idx = [slice(None)] * grad.ndim
+            upper_idx = [slice(None)] * grad.ndim
+            lower_idx[axis] = slice(0, cell_shape[axis])
+            upper_idx[axis] = slice(1, cell_shape[axis] + 1)
+            lower_g = grad[tuple(lower_idx)]
+            upper_g = grad[tuple(upper_idx)]
+            lower_w = active[tuple(lower_idx[:-2])]
+            upper_w = active[tuple(upper_idx[:-2])]
+        grad_sum = (
+            grad_sum
+            + lower_w[..., None, None] * lower_g
+            + upper_w[..., None, None] * upper_g
+        )
+        weight_sum = weight_sum + lower_w + upper_w
+    return grad_sum / jnp.maximum(weight_sum, 1.0)[..., None, None]
+
+
+def _thin_layer_face_data(
+    u_l: Array,
+    u_r: Array,
+    x_l: Array,
+    x_r: Array,
+    unit_normal: Array,
+    /,
+) -> tuple[Array, Array, Array]:
+    ds = ein.contract("...d,...d->...", x_r - x_l, unit_normal)
+    eps = jnp.asarray(jnp.finfo(u_l.dtype).eps, dtype=u_l.dtype) ** 2
+    valid = jnp.abs(ds) > eps
+    safe_ds = jnp.where(valid, ds, jnp.ones_like(ds))
+    normal_deriv = jnp.where(
+        valid[..., None],
+        (u_r - u_l) / safe_ds[..., None],
+        jnp.zeros_like(u_l),
+    )
+    grad_f = normal_deriv[..., :, None] * unit_normal[..., None, :]
+    return 0.5 * (u_l + u_r), grad_f, normal_deriv
+
+
+def _cell_gradient_from_thin_layer_faces(
+    normal_derivs: tuple[Array, ...],
+    face_normals: tuple[Array, ...],
+    face_measures: tuple[Array, ...],
+    periodic_flags: tuple[bool, ...],
+    /,
+) -> Array:
+    dimension = len(normal_derivs)
+    dtype = normal_derivs[0].dtype
+    cell_shape = tuple(
+        normal_derivs[axis].shape[axis]
+        if periodic_flags[axis]
+        else normal_derivs[axis].shape[axis] - 1
+        for axis in range(dimension)
+    )
+    component_count = normal_derivs[0].shape[-1]
+    matrix = jnp.zeros(cell_shape + (dimension, dimension), dtype=dtype)
+    rhs = jnp.zeros(cell_shape + (dimension, component_count), dtype=dtype)
+    for axis, (deriv, normal, measure, periodic) in enumerate(
+        zip(normal_derivs, face_normals, face_measures, periodic_flags, strict=True)
+    ):
+        active = (measure > 0.0).astype(dtype)
+        outer_n = normal[..., :, None] * normal[..., None, :]
+        weighted_n = active[..., None, None] * outer_n
+        weighted_rhs = active[..., None, None] * (
+            normal[..., :, None] * deriv[..., None, :]
+        )
+        if periodic:
+            matrix = matrix + weighted_n + jnp.roll(weighted_n, -1, axis=axis)
+            rhs = rhs + weighted_rhs + jnp.roll(weighted_rhs, -1, axis=axis)
+        else:
+            low = [slice(None)] * weighted_n.ndim
+            high = [slice(None)] * weighted_n.ndim
+            low[axis] = slice(0, cell_shape[axis])
+            high[axis] = slice(1, cell_shape[axis] + 1)
+            matrix = matrix + weighted_n[tuple(low)] + weighted_n[tuple(high)]
+            rhs = rhs + weighted_rhs[tuple(low)] + weighted_rhs[tuple(high)]
+    solved = solve_small_linear(SmallLinearSolvePlan(dimension), matrix, rhs)
+    grad_t = jnp.where(solved.successful[..., None, None], solved.value, 0.0)
+    return jnp.swapaxes(grad_t, -1, -2)
 
 
 def _cell_to_faces(values: Array, axis: int, periodic: bool, /) -> Array:
@@ -118,14 +459,7 @@ def _mapped_conserved_gradient(
             right_hand_side = (
                 right_hand_side + difference[..., :, None] * displacement[..., None, :]
             )
-    regularization = jnp.finfo(state.dtype).eps * jnp.eye(dimension, dtype=state.dtype)
-    inverse = dense_inverse(matrix + regularization, positive_definite=True)
-    gradient = ein.contract(
-        "...ij,...jc->...ic",
-        inverse,
-        jnp.swapaxes(right_hand_side, -1, -2),
-    )
-    return jnp.swapaxes(gradient, -1, -2)
+    return _solve_mapped_least_squares_gradient(matrix, right_hand_side, dimension)
 
 
 class FiniteVolumeDiffusionEvaluation(StrictModule):
@@ -148,10 +482,21 @@ class ViscousStabilityReport(StrictModule):
 class ViscousFluxPlan(StrictModule, NonTrainableState):
     """Conservative projection of an equation-owned diffusive tensor."""
 
+    gradient_scheme: ViscousGradientScheme = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
-    def __init__(self) -> None:
-        self.plan_id = canonical_fingerprint({"kind": "equation-owned-viscous-flux"})
+    def __init__(
+        self,
+        gradient_scheme: ViscousGradientScheme = "cell-averaged",
+    ) -> None:
+        scheme = parse(gradient_scheme, ViscousGradientScheme, "gradient_scheme")
+        self.gradient_scheme = scheme
+        self.plan_id = canonical_fingerprint(
+            {
+                "kind": "equation-owned-viscous-flux",
+                "gradient_scheme": scheme,
+            }
+        )
 
     @staticmethod
     def _check_system(system: Any, /) -> None:
@@ -159,6 +504,54 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
 
         if not isinstance(system, AbstractEntropyDiffusionSystem):
             raise TypeError("ViscousFluxPlan requires an AbstractEntropyDiffusionSystem.")
+
+    def _thin_layer_axes(
+        self,
+        system: Any,
+        time: Array,
+        value: Array,
+        discretization: FiniteVolumeDiscretization | MappedFiniteVolumeDiscretization,
+        halo: PreparedFiniteVolumeHaloPlan,
+        args: Any,
+        /,
+    ) -> tuple[
+        tuple[Array, ...], tuple[Array, ...], tuple[Array, ...], tuple[Array, ...]
+    ]:
+        face_states: list[Array] = []
+        face_gradients: list[Array] = []
+        normal_derivs: list[Array] = []
+        face_normals: list[Array] = []
+        mapped = isinstance(discretization, MappedFiniteVolumeDiscretization)
+        dimension = system.dimension
+        for axis in range(dimension):
+            ghosted = halo.materialize_axis(system, time, value, axis, args, depth=1)
+            nf = discretization.face_layouts[axis].shape[axis]
+            u_moved = jnp.moveaxis(ghosted.values, axis, 0)
+            x_moved = jnp.moveaxis(ghosted.physical_centers, axis, 0)
+            u_l = jnp.moveaxis(u_moved[:nf], 0, axis)
+            u_r = jnp.moveaxis(u_moved[1 : nf + 1], 0, axis)
+            x_l = jnp.moveaxis(x_moved[:nf], 0, axis)
+            x_r = jnp.moveaxis(x_moved[1 : nf + 1], 0, axis)
+            if mapped:
+                unit_normal = _unit_face_normal(discretization, axis)
+            else:
+                unit_normal = jnp.broadcast_to(
+                    jax.nn.one_hot(axis, dimension, dtype=value.dtype),
+                    discretization.face_layouts[axis].shape + (dimension,),
+                )
+            u_f, grad_f, normal_deriv = _thin_layer_face_data(
+                u_l, u_r, x_l, x_r, unit_normal
+            )
+            face_states.append(u_f)
+            face_gradients.append(grad_f)
+            normal_derivs.append(normal_deriv)
+            face_normals.append(unit_normal)
+        return (
+            tuple(face_states),
+            tuple(face_gradients),
+            tuple(normal_derivs),
+            tuple(face_normals),
+        )
 
     def conserved_gradient(
         self,
@@ -175,25 +568,44 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
         if value.shape != discretization.cell_shape + (system.component_count,):
             raise ValueError("Viscous state does not match the prepared FV shape.")
         if isinstance(discretization, MappedFiniteVolumeDiscretization):
-            periodic_axes = tuple(
-                axis
-                for axis, structured_axis in enumerate(
-                    discretization.grid.structured_axes
-                )
-                if structured_axis.periodic
-            )
-            seam_axes = frozenset(seam.axis for seam in discretization.periodic_seams)
-            missing = tuple(axis for axis in periodic_axes if axis not in seam_axes)
-            if missing:
-                raise ValueError(
-                    f"Mapped periodic viscous flux requires prepared isometry evidence for axes {missing!r}."
-                )
-            return _mapped_conserved_gradient(
-                system, time, value, discretization, halo, args
-            )
-        return _structured_conserved_gradient(
-            system, time, value, discretization, halo, args
+            _validate_mapped_periodic_seams(discretization)
+        periodic_flags = tuple(
+            structured_axis.periodic
+            for structured_axis in discretization.grid.structured_axes
         )
+        match self.gradient_scheme:
+            case "cell-averaged":
+                if isinstance(discretization, MappedFiniteVolumeDiscretization):
+                    return _mapped_conserved_gradient(
+                        system, time, value, discretization, halo, args
+                    )
+                return _structured_conserved_gradient(
+                    system, time, value, discretization, halo, args
+                )
+            case "diamond":
+                full = halo.materialize_full(system, time, value, args, depth=1)
+                face_counts = tuple(
+                    layout.shape[axis]
+                    for axis, layout in enumerate(discretization.face_layouts)
+                )
+                _, face_gradients = _diamond_face_gradients_from_full_halo(
+                    full.values, full.physical_centers, face_counts
+                )
+                return _cell_gradient_from_diamond_faces(
+                    face_gradients, discretization.face_measures, periodic_flags
+                )
+            case "thin-layer":
+                _, _, normal_derivs, face_normals = self._thin_layer_axes(
+                    system, time, value, discretization, halo, args
+                )
+                return _cell_gradient_from_thin_layer_faces(
+                    normal_derivs,
+                    face_normals,
+                    discretization.face_measures,
+                    periodic_flags,
+                )
+            case invalid:
+                assert_never(invalid)
 
     def _apply_physical_wall_flux(
         self,
@@ -252,6 +664,62 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
                 output[axis] = output[axis].at[tuple(index)].set(replacement)
         return tuple(output), successful
 
+    def _evaluate_face_gradient_scheme(
+        self,
+        system: Any,
+        time: Array,
+        value: Array,
+        discretization: FiniteVolumeDiscretization | MappedFiniteVolumeDiscretization,
+        halo: PreparedFiniteVolumeHaloPlan,
+        face_states: tuple[Array, ...],
+        face_gradients: tuple[Array, ...],
+        cell_gradient: Array,
+        args: Any,
+        /,
+    ) -> FiniteVolumeDiffusionEvaluation:
+        mapped = isinstance(discretization, MappedFiniteVolumeDiscretization)
+        output: list[Array] = []
+        face_finite = jnp.asarray(True)
+        face_successful = jnp.asarray(True)
+        for axis in range(system.dimension):
+            periodic = discretization.grid.structured_axes[axis].periodic
+            pair = halo.plan.boundaries.pairs[axis]
+            face_args = _interpolate_face_args(args, axis, periodic, pair)
+            face_system = _face_scoped_system(system, axis, periodic)
+            face_eval = face_system.diffusion_evaluation(
+                face_states[axis], face_gradients[axis], face_args
+            )
+            face_finite = face_finite & face_eval.finite
+            face_successful = face_successful & face_eval.successful
+            if mapped:
+                normal = _unit_face_normal(discretization, axis)
+                output.append(ein.contract("...cd,...d->...c", face_eval.flux, normal))
+            else:
+                output.append(face_eval.flux[..., axis])
+        cell_equation = system.diffusion_evaluation(value, cell_gradient, args)
+        fluxes, wall_successful = self._apply_physical_wall_flux(
+            system,
+            time,
+            value,
+            cell_gradient,
+            discretization,
+            halo,
+            tuple(output),
+            args,
+        )
+        finite = (
+            cell_equation.finite
+            & face_finite
+            & jnp.all(jnp.stack(tuple(jnp.all(jnp.isfinite(flux)) for flux in fluxes)))
+        )
+        return FiniteVolumeDiffusionEvaluation(
+            fluxes,
+            cell_equation.source,
+            cell_equation.source_step,
+            finite,
+            cell_equation.successful & face_successful & wall_successful & finite,
+        )
+
     def evaluate(
         self,
         system: Any,
@@ -262,44 +730,104 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
         args: Any = None,
         /,
     ) -> FiniteVolumeDiffusionEvaluation:
+        self._check_system(system)
         value = jnp.asarray(state)
-        gradient = self.conserved_gradient(
-            system, time, value, discretization, halo, args
-        )
-        equation = system.diffusion_evaluation(value, gradient, args)
-        output = []
+        if value.shape != discretization.cell_shape + (system.component_count,):
+            raise ValueError("Viscous state does not match the prepared FV shape.")
         mapped = isinstance(discretization, MappedFiniteVolumeDiscretization)
-        for axis in range(system.dimension):
-            periodic = discretization.grid.structured_axes[axis].periodic
-            tensor = _cell_to_faces(equation.flux, axis, periodic)
-            if mapped:
-                normal = (
-                    discretization.face_area_vectors[axis]
-                    / discretization.face_measures[axis][..., None]
+        if mapped:
+            _validate_mapped_periodic_seams(discretization)
+        periodic_flags = tuple(
+            structured_axis.periodic
+            for structured_axis in discretization.grid.structured_axes
+        )
+        match self.gradient_scheme:
+            case "cell-averaged":
+                gradient = (
+                    _mapped_conserved_gradient(
+                        system, time, value, discretization, halo, args
+                    )
+                    if mapped
+                    else _structured_conserved_gradient(
+                        system, time, value, discretization, halo, args
+                    )
                 )
-                output.append(ein.contract("...cd,...d->...c", tensor, normal))
-            else:
-                output.append(tensor[..., axis])
-        fluxes, wall_successful = self._apply_physical_wall_flux(
-            system,
-            time,
-            value,
-            gradient,
-            discretization,
-            halo,
-            tuple(output),
-            args,
-        )
-        finite = equation.finite & jnp.all(
-            jnp.stack(tuple(jnp.all(jnp.isfinite(flux)) for flux in fluxes))
-        )
-        return FiniteVolumeDiffusionEvaluation(
-            fluxes,
-            equation.source,
-            equation.source_step,
-            finite,
-            equation.successful & wall_successful & finite,
-        )
+                equation = system.diffusion_evaluation(value, gradient, args)
+                output: list[Array] = []
+                for axis in range(system.dimension):
+                    periodic = periodic_flags[axis]
+                    tensor = _cell_to_faces(equation.flux, axis, periodic)
+                    if mapped:
+                        normal = _unit_face_normal(discretization, axis)
+                        output.append(ein.contract("...cd,...d->...c", tensor, normal))
+                    else:
+                        output.append(tensor[..., axis])
+                fluxes, wall_successful = self._apply_physical_wall_flux(
+                    system,
+                    time,
+                    value,
+                    gradient,
+                    discretization,
+                    halo,
+                    tuple(output),
+                    args,
+                )
+                finite = equation.finite & jnp.all(
+                    jnp.stack(tuple(jnp.all(jnp.isfinite(flux)) for flux in fluxes))
+                )
+                return FiniteVolumeDiffusionEvaluation(
+                    fluxes,
+                    equation.source,
+                    equation.source_step,
+                    finite,
+                    equation.successful & wall_successful & finite,
+                )
+            case "diamond":
+                full = halo.materialize_full(system, time, value, args, depth=1)
+                face_counts = tuple(
+                    layout.shape[axis]
+                    for axis, layout in enumerate(discretization.face_layouts)
+                )
+                face_states, face_gradients = _diamond_face_gradients_from_full_halo(
+                    full.values, full.physical_centers, face_counts
+                )
+                cell_gradient = _cell_gradient_from_diamond_faces(
+                    face_gradients, discretization.face_measures, periodic_flags
+                )
+                return self._evaluate_face_gradient_scheme(
+                    system,
+                    time,
+                    value,
+                    discretization,
+                    halo,
+                    face_states,
+                    face_gradients,
+                    cell_gradient,
+                    args,
+                )
+            case "thin-layer":
+                face_states, face_gradients, normal_derivs, face_normals = (
+                    self._thin_layer_axes(system, time, value, discretization, halo, args)
+                )
+                cell_gradient = _cell_gradient_from_thin_layer_faces(
+                    normal_derivs,
+                    face_normals,
+                    discretization.face_measures,
+                    periodic_flags,
+                )
+                return self._evaluate_face_gradient_scheme(
+                    system,
+                    time,
+                    value,
+                    discretization,
+                    halo,
+                    face_states,
+                    face_gradients,
+                    cell_gradient,
+                    args,
+                )
+            case invalid:
+                assert_never(invalid)
 
     def face_fluxes(
         self,
@@ -321,7 +849,7 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
     ) -> Array:
         measure = discretization.face_measures[axis]
         periodic = discretization.grid.structured_axes[axis].periodic
-        if periodic:
+        if periodic and not isinstance(discretization, MappedFiniteVolumeDiscretization):
             widths = discretization.grid.structured_axes[axis].interval_widths
             distance = 0.5 * (widths + jnp.roll(widths, 1))
             shape = [1] * measure.ndim
@@ -329,9 +857,28 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
             return jnp.broadcast_to(distance.reshape(tuple(shape)), measure.shape)
         centers = jnp.moveaxis(discretization.cell_centers, axis, 0)
         face_centers = jnp.moveaxis(discretization.face_centers[axis], axis, 0)
-        normals = jnp.moveaxis(
-            discretization.face_area_vectors[axis] / measure[..., None], axis, 0
-        )
+        normals = jnp.moveaxis(_unit_face_normal(discretization, axis), axis, 0)
+        if periodic and isinstance(discretization, MappedFiniteVolumeDiscretization):
+            matching = tuple(
+                seam for seam in discretization.periodic_seams if seam.axis == axis
+            )
+            if matching:
+                prev_center = matching[0].image(centers[-1], inverse=True)
+                seam_distance = jnp.abs(
+                    jnp.sum((centers[0] - prev_center) * normals[0], axis=-1)
+                )
+            else:
+                seam_distance = 2.0 * jnp.abs(
+                    jnp.sum((centers[0] - face_centers[0]) * normals[0], axis=-1)
+                )
+            interior_distance = jnp.abs(
+                jnp.sum((centers[1:] - centers[:-1]) * normals[1:], axis=-1)
+            )
+            return jnp.moveaxis(
+                jnp.concatenate((seam_distance[None, ...], interior_distance), axis=0),
+                0,
+                axis,
+            )
         lower_distance = 2.0 * jnp.abs(
             jnp.sum((centers[0] - face_centers[0]) * normals[0], axis=-1)
         )
@@ -370,6 +917,11 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
         from ._unstructured import UnstructuredFiniteVolumeDiscretization
 
         self._check_system(system)
+        if self.gradient_scheme != "cell-averaged":
+            raise ValueError(
+                "Unstructured viscous gradients support only gradient_scheme="
+                f"'cell-averaged'; got {self.gradient_scheme!r}."
+            )
         if not isinstance(discretization, UnstructuredFiniteVolumeDiscretization):
             raise TypeError(
                 "Unstructured viscous gradients require prepared unstructured FV."
@@ -433,6 +985,11 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
 
         from ._unstructured import UnstructuredFiniteVolumeDiscretization
 
+        if self.gradient_scheme != "cell-averaged":
+            raise ValueError(
+                "Unstructured viscous evaluation supports only gradient_scheme="
+                f"'cell-averaged'; got {self.gradient_scheme!r}."
+            )
         if not isinstance(discretization, UnstructuredFiniteVolumeDiscretization):
             raise TypeError(
                 "Unstructured viscous evaluation requires prepared unstructured FV."
@@ -537,6 +1094,11 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
         from ._unstructured import UnstructuredFiniteVolumeDiscretization
 
         self._check_system(system)
+        if self.gradient_scheme != "cell-averaged":
+            raise ValueError(
+                "Unstructured viscous stability supports only gradient_scheme="
+                f"'cell-averaged'; got {self.gradient_scheme!r}."
+            )
         if not isinstance(discretization, UnstructuredFiniteVolumeDiscretization):
             raise TypeError(
                 "Unstructured viscous stability requires prepared unstructured FV."
@@ -623,17 +1185,35 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
         diffusivity = jnp.asarray(system.maximum_diffusivity(value, args))
         diffusivity = jnp.broadcast_to(diffusivity, discretization.cell_shape)
         cell_rate = jnp.zeros(discretization.cell_shape, dtype=value.dtype)
+        allow_degenerate = (
+            isinstance(discretization, MappedFiniteVolumeDiscretization)
+            and discretization.allow_degenerate_faces
+        )
         for axis in range(system.dimension):
             periodic = discretization.grid.structured_axes[axis].periodic
             face_diffusivity = _cell_to_faces(diffusivity, axis, periodic)
             measure = discretization.face_measures[axis]
             distance = self._face_distances(discretization, axis)
-            distance = eqx.error_if(
-                distance,
-                jnp.any(~jnp.isfinite(distance) | (distance <= 0.0)),
-                "Viscous stability requires finite positive face distance.",
-            )
-            weight = 2.0 * measure * face_diffusivity / distance
+            if allow_degenerate:
+                active = measure > 0.0
+                distance = eqx.error_if(
+                    distance,
+                    jnp.any(active & (~jnp.isfinite(distance) | (distance <= 0.0))),
+                    "Viscous stability requires finite positive face distance.",
+                )
+                safe_distance = jnp.where(active, distance, jnp.ones_like(distance))
+                weight = jnp.where(
+                    active,
+                    2.0 * measure * face_diffusivity / safe_distance,
+                    jnp.zeros_like(measure),
+                )
+            else:
+                distance = eqx.error_if(
+                    distance,
+                    jnp.any(~jnp.isfinite(distance) | (distance <= 0.0)),
+                    "Viscous stability requires finite positive face distance.",
+                )
+                weight = 2.0 * measure * face_diffusivity / distance
             if periodic:
                 contribution = weight + jnp.roll(weight, -1, axis=axis)
             else:
@@ -728,5 +1308,6 @@ class ViscousFluxPlan(StrictModule, NonTrainableState):
 __all__ = [
     "FiniteVolumeDiffusionEvaluation",
     "ViscousFluxPlan",
+    "ViscousGradientScheme",
     "ViscousStabilityReport",
 ]

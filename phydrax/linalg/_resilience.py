@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import math
 from enum import IntEnum
-from typing import Any, Literal, TypeAlias
+from typing import Any, assert_never, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -19,6 +19,7 @@ from jaxtyping import PyTree
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from ..typing import parse
+from ._assembly import assemble_diagonal
 from ._binding import LinearSolveTemplate
 from ._certificates import KernelCertificate
 from ._materialization import MaterializationPolicy, materialize
@@ -34,12 +35,19 @@ from ._runtime import (
     prepare_template,
     solve,
 )
-from ._spaces import _coordinate_dtype, AbstractVectorSpace, RHSLayout
+from ._spaces import (
+    _coordinate_dtype,
+    _has_diagonal_pairing,
+    AbstractVectorSpace,
+    RHSLayout,
+)
 from ._structured_operators import TwoSidedScaledLinearOperator
 from ._subspaces import LinearSubspace, NullspacePolicy
 
 
-EquilibrationMode: TypeAlias = Literal["none", "ruiz", "symmetric-ruiz", "explicit"]
+EquilibrationMode: TypeAlias = Literal[
+    "none", "ruiz", "symmetric-ruiz", "symmetric-jacobi", "explicit"
+]
 _RefinementState: TypeAlias = tuple[
     Array, Array, Array, Array, Array, Array, Array, Array, Array, Array, Array
 ]
@@ -452,6 +460,7 @@ def plan_resilient_solve(
     if not isinstance(policy_, ResilientSolvePolicy):
         raise TypeError("policy must be a ResilientSolvePolicy or None.")
     _validate_explicit_scales(problem, policy_.equilibration)
+    _validate_symmetric_jacobi(problem, policy_.equilibration)
     n = problem.operator.source.size
     dtype = _coordinate_dtype(problem.operator.source)
     materializes = _requires_materialization(policy_.equilibration)
@@ -779,6 +788,47 @@ def _prepare_with_plan(
     )
 
 
+def _symmetric_jacobi_transform(
+    problem: LinearSystem,
+    policy: EquilibrationPolicy,
+    /,
+) -> tuple[DiagonalSystemTransform, Array | None]:
+    dtype = _coordinate_dtype(problem.operator.source)
+    real_dtype = np.empty((), dtype=dtype).real.dtype
+    diagonal = assemble_diagonal(problem.operator)
+    magnitude = jnp.abs(diagonal).astype(real_dtype)
+    positive = magnitude > 0
+    safe_magnitude = jnp.where(positive, magnitude, jnp.ones_like(magnitude))
+    raw = jnp.where(positive, jax.lax.rsqrt(safe_magnitude), jnp.ones_like(magnitude))
+    scale = jnp.clip(
+        raw,
+        jnp.asarray(policy.minimum_scale, dtype=real_dtype),
+        jnp.asarray(policy.maximum_scale, dtype=real_dtype),
+    ).astype(dtype)
+    matrix = (
+        materialize(problem.operator, policy.materialization)
+        if policy.diagnose_condition
+        else None
+    )
+    if matrix is None:
+        nan = jnp.asarray(jnp.nan, dtype=real_dtype)
+        row_spread = column_spread = nan
+    else:
+        scaled = scale[:, None] * matrix * scale[None, :]
+        row_spread, column_spread = _matrix_spreads(scaled)
+    transform = DiagonalSystemTransform(
+        left_scale=scale,
+        right_scale=scale,
+        converged=jnp.asarray(True),
+        steps=jnp.asarray(1, dtype=jnp.int32),
+        row_spread=row_spread,
+        column_spread=column_spread,
+        mode=policy.mode,
+        transform_id=_transform_id(problem, policy),
+    )
+    return transform, matrix
+
+
 def _build_transform(
     problem: LinearSystem,
     policy: EquilibrationPolicy,
@@ -789,73 +839,79 @@ def _build_transform(
     real_dtype = np.empty((), dtype=dtype).real.dtype
     one = jnp.ones((n,), dtype=dtype)
     nan = jnp.asarray(jnp.nan, dtype=real_dtype)
-    if policy.mode == "none":
-        transform = DiagonalSystemTransform(
-            left_scale=one,
-            right_scale=one,
-            converged=jnp.asarray(True),
-            steps=jnp.asarray(0, dtype=jnp.int32),
-            row_spread=jnp.asarray(1.0, dtype=real_dtype),
-            column_spread=jnp.asarray(1.0, dtype=real_dtype),
-            mode=policy.mode,
-            transform_id=_transform_id(problem, policy),
-        )
-        matrix = (
-            materialize(problem.operator, policy.materialization)
-            if policy.diagnose_condition
-            else None
-        )
-        return transform, matrix
-    if policy.mode == "explicit":
-        left = jnp.asarray(policy.left_scale, dtype=dtype)
-        right = jnp.asarray(policy.right_scale, dtype=dtype)
-        coefficients = jnp.concatenate((left, right))
-        coefficients = eqx.error_if(
-            coefficients,
-            jnp.any(~jnp.isfinite(coefficients))
-            | jnp.any(jnp.real(coefficients) <= 0)
-            | jnp.any(jnp.imag(coefficients) != 0),
-            "Explicit equilibration scales must be finite and positive real values.",
-        )
-        matrix = (
-            materialize(problem.operator, policy.materialization)
-            if policy.diagnose_condition
-            else None
-        )
-        if matrix is None:
-            row_spread = column_spread = nan
-        else:
-            scaled = left[:, None] * matrix * right[None, :]
-            row_spread, column_spread = _matrix_spreads(scaled)
-        return (
-            DiagonalSystemTransform(
-                left_scale=coefficients[:n],
-                right_scale=coefficients[n:],
+    match policy.mode:
+        case "none":
+            transform = DiagonalSystemTransform(
+                left_scale=one,
+                right_scale=one,
                 converged=jnp.asarray(True),
                 steps=jnp.asarray(0, dtype=jnp.int32),
-                row_spread=row_spread,
-                column_spread=column_spread,
+                row_spread=jnp.asarray(1.0, dtype=real_dtype),
+                column_spread=jnp.asarray(1.0, dtype=real_dtype),
                 mode=policy.mode,
                 transform_id=_transform_id(problem, policy),
-            ),
-            matrix,
-        )
-    matrix = materialize(problem.operator, policy.materialization)
-    left, right, scaled, converged, steps = _ruiz_equilibrate(matrix, policy)
-    row_spread, column_spread = _matrix_spreads(scaled)
-    return (
-        DiagonalSystemTransform(
-            left_scale=left,
-            right_scale=right,
-            converged=converged,
-            steps=steps,
-            row_spread=row_spread,
-            column_spread=column_spread,
-            mode=policy.mode,
-            transform_id=_transform_id(problem, policy),
-        ),
-        matrix,
-    )
+            )
+            matrix = (
+                materialize(problem.operator, policy.materialization)
+                if policy.diagnose_condition
+                else None
+            )
+            return transform, matrix
+        case "explicit":
+            left = jnp.asarray(policy.left_scale, dtype=dtype)
+            right = jnp.asarray(policy.right_scale, dtype=dtype)
+            coefficients = jnp.concatenate((left, right))
+            coefficients = eqx.error_if(
+                coefficients,
+                jnp.any(~jnp.isfinite(coefficients))
+                | jnp.any(jnp.real(coefficients) <= 0)
+                | jnp.any(jnp.imag(coefficients) != 0),
+                "Explicit equilibration scales must be finite and positive real values.",
+            )
+            matrix = (
+                materialize(problem.operator, policy.materialization)
+                if policy.diagnose_condition
+                else None
+            )
+            if matrix is None:
+                row_spread = column_spread = nan
+            else:
+                scaled = left[:, None] * matrix * right[None, :]
+                row_spread, column_spread = _matrix_spreads(scaled)
+            return (
+                DiagonalSystemTransform(
+                    left_scale=coefficients[:n],
+                    right_scale=coefficients[n:],
+                    converged=jnp.asarray(True),
+                    steps=jnp.asarray(0, dtype=jnp.int32),
+                    row_spread=row_spread,
+                    column_spread=column_spread,
+                    mode=policy.mode,
+                    transform_id=_transform_id(problem, policy),
+                ),
+                matrix,
+            )
+        case "symmetric-jacobi":
+            return _symmetric_jacobi_transform(problem, policy)
+        case "ruiz" | "symmetric-ruiz":
+            matrix = materialize(problem.operator, policy.materialization)
+            left, right, scaled, converged, steps = _ruiz_equilibrate(matrix, policy)
+            row_spread, column_spread = _matrix_spreads(scaled)
+            return (
+                DiagonalSystemTransform(
+                    left_scale=left,
+                    right_scale=right,
+                    converged=converged,
+                    steps=steps,
+                    row_spread=row_spread,
+                    column_spread=column_spread,
+                    mode=policy.mode,
+                    transform_id=_transform_id(problem, policy),
+                ),
+                matrix,
+            )
+        case _:
+            assert_never(policy.mode)
 
 
 def _ruiz_equilibrate(
@@ -947,7 +1003,13 @@ def _transformed_problem(
     transform: DiagonalSystemTransform,
     /,
 ) -> LinearSystem:
-    congruence = transform.mode in ("none", "symmetric-ruiz")
+    match transform.mode:
+        case "none" | "symmetric-ruiz" | "symmetric-jacobi":
+            congruence = True
+        case "ruiz" | "explicit":
+            congruence = False
+        case _:
+            assert_never(transform.mode)
     operator = TwoSidedScaledLinearOperator(
         problem.operator,
         transform.left_scale,
@@ -1077,7 +1139,42 @@ def _matrix_spreads(matrix: Array, /) -> tuple[Array, Array]:
 
 
 def _requires_materialization(policy: EquilibrationPolicy, /) -> bool:
-    return policy.mode in ("ruiz", "symmetric-ruiz") or policy.diagnose_condition
+    if policy.diagnose_condition:
+        return True
+    match policy.mode:
+        case "ruiz" | "symmetric-ruiz":
+            return True
+        case "none" | "symmetric-jacobi" | "explicit":
+            return False
+        case _:
+            assert_never(policy.mode)
+
+
+def _validate_symmetric_jacobi(
+    problem: LinearSystem,
+    policy: EquilibrationPolicy,
+    /,
+) -> None:
+    if policy.mode != "symmetric-jacobi":
+        return
+    operator = problem.operator
+    if not operator.capabilities.diagonal_assembly:
+        raise ValueError(
+            "Symmetric-Jacobi equilibration requires exact diagonal assembly capability."
+        )
+    dtype = _coordinate_dtype(operator.source)
+    if _coordinate_dtype(operator.target) != dtype or np.issubdtype(
+        dtype, np.complexfloating
+    ):
+        raise ValueError(
+            "Symmetric-Jacobi equilibration requires real coordinate dtypes."
+        )
+    if not operator.source.compatible(operator.target) or not _has_diagonal_pairing(
+        operator.source
+    ):
+        raise ValueError(
+            "Symmetric-Jacobi equilibration requires a square diagonal-pairing endomorphism."
+        )
 
 
 def _validate_problem(problem: LinearSystem, /) -> None:

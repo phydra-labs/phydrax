@@ -38,10 +38,17 @@ from phydrax.discretization.particle._rigid_joint_coordinates import (
     LiftedJointCoordinateState,
 )
 from phydrax.discretization.particle._rigid_joint_laws import (
+    ImplicitJointDrivePlan,
+    JointArmaturePlan,
+    JointFrictionPlan,
     ScalarJointDampingPlan,
     ScalarJointMotorPlan,
 )
-from phydrax.discretization.particle._rigid_unilateral import ReducedJointStopPlan
+from phydrax.discretization.particle._rigid_joints import MimicJointCouplingPlan
+from phydrax.discretization.particle._rigid_unilateral import (
+    JointVelocityLimitPlan,
+    ReducedJointStopPlan,
+)
 from phydrax.interchange._report import AdapterStatus
 
 
@@ -637,3 +644,324 @@ def test_fixed_descendants_own_no_scalar_law_or_stop_rows() -> None:
             root_policy="fixed_world",
             motors=(URDFJointMotor("weld-drive", "weld"),),
         )
+
+
+def test_floating_base_and_multi_root_forest_models() -> None:
+    floating = lower_native_robot_tree(
+        "floating-arm",
+        _BODIES,
+        np.asarray([10.0, 2.0, 1.0]),
+        np.stack((np.eye(3), 0.2 * np.eye(3), np.diag([0.01, 0.1, 0.1]))),
+        np.asarray([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.5, 0.0, 1.0]]),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0]), (3, 1)),
+        "base",
+        (
+            NativeTreeJoint(
+                "slide", "prismatic", "base", "carriage", axis=(1.0, 0.0, 0.0)
+            ),
+            NativeTreeJoint(
+                "elbow",
+                "hinge",
+                "carriage",
+                "link",
+                anchor=(1.0, 0.0, 1.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+        ),
+        DimensionalScaleContract.si(),
+        _frames(),
+        root_motion="free",
+    )
+    assert floating.manifest.capabilities == ("floating-base-reduced-tree",)
+    assert floating.manifest.root_count == 1
+    assert not bool(np.any(np.asarray(floating.bodies.fixed_mask)))
+    prepared_floating = floating.prepare()
+    assert prepared_floating.articulation.nq == 9
+    assert prepared_floating.articulation.nv == 8
+    fk_ref = prepared_floating.articulation.forward_kinematics(
+        prepared_floating.articulation.reference_configuration()
+    )
+    assert jnp.allclose(fk_ref.bodies.position, prepared_floating.reference.position)
+
+    # Multi-root forest: fixed arm (base -> link) + free object (box).
+    forest_bodies = RobotNameIDMap(("base", "box", "link"))
+    base_id = int(forest_bodies.id_for_name("base"))
+    box_id = int(forest_bodies.id_for_name("box"))
+    link_id = int(forest_bodies.id_for_name("link"))
+    forest_frames = RobotFramePlan(
+        RobotNameIDMap(("box-origin", "tool")),
+        np.asarray([box_id, link_id], dtype=np.int64),
+        np.zeros((2, 3), dtype=np.float64),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0]), (2, 1)),
+    )
+    forest = lower_native_robot_tree(
+        "forest",
+        forest_bodies,
+        np.asarray([5.0, 1.0, 2.0]),
+        np.broadcast_to(np.eye(3), (3, 3, 3)),
+        np.asarray([[0.0, 0.0, 0.0], [2.0, 0.0, 0.5], [1.0, 0.0, 0.0]]),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0]), (3, 1)),
+        "base",
+        (
+            NativeTreeJoint(
+                "shoulder",
+                "hinge",
+                "base",
+                "link",
+                anchor=(0.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+        ),
+        DimensionalScaleContract.si(),
+        forest_frames,
+        root_body_names=("base", "box"),
+        root_motions=("fixed", "free"),
+    )
+    assert forest.manifest.root_count == 2
+    assert set(forest.manifest.capabilities) == {
+        "fixed-base-reduced-tree",
+        "floating-base-reduced-tree",
+        "reduced-forest",
+    }
+    fixed_mask = np.asarray(forest.bodies.fixed_mask)
+    assert bool(fixed_mask[base_id]) and not bool(fixed_mask[box_id])
+    prepared_forest = forest.prepare()
+    assert prepared_forest.articulation.nq == 8
+    assert prepared_forest.articulation.nv == 7
+    fk_forest = prepared_forest.articulation.forward_kinematics(
+        prepared_forest.articulation.reference_configuration()
+    )
+    assert jnp.allclose(fk_forest.bodies.position, prepared_forest.reference.position)
+
+
+def test_ball_d6_loops_mimics_armature_drives_friction_and_velocity_limits() -> None:
+    bodies = RobotNameIDMap(("arm1", "arm2", "ball_link", "base", "d6_link"))
+    arm1_id = int(bodies.id_for_name("arm1"))
+    frames = RobotFramePlan(
+        RobotNameIDMap(("tip",)),
+        np.asarray([arm1_id], dtype=np.int64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.asarray([[1.0, 0.0, 0.0, 0.0]]),
+    )
+    joint_names = RobotNameIDMap(
+        ("ball_j", "d6_j", "hinge_follower", "hinge_leader", "loop_weld")
+    )
+    leader_id = int(joint_names.id_for_name("hinge_leader"))
+    follower_id = int(joint_names.id_for_name("hinge_follower"))
+    ball_id = int(joint_names.id_for_name("ball_j"))
+    loop_id = int(joint_names.id_for_name("loop_weld"))
+
+    model = lower_native_robot_tree(
+        "full-featured",
+        bodies,
+        np.asarray([1.5, 1.2, 0.8, 10.0, 0.6]),
+        np.broadcast_to(0.1 * np.eye(3), (5, 3, 3)),
+        np.asarray(
+            [
+                [1.0, 0.0, 0.0],
+                [2.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        ),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0]), (5, 1)),
+        "base",
+        (
+            NativeTreeJoint(
+                "hinge_leader",
+                "hinge",
+                "base",
+                "arm1",
+                anchor=(0.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+            NativeTreeJoint(
+                "hinge_follower",
+                "hinge",
+                "arm1",
+                "arm2",
+                anchor=(1.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+            NativeTreeJoint(
+                "ball_j", "ball", "base", "ball_link", anchor=(0.0, 0.5, 0.0)
+            ),
+            NativeTreeJoint(
+                "d6_j",
+                "d6",
+                "base",
+                "d6_link",
+                anchor=(0.0, 0.0, 0.5),
+                translation_mask=(True, True, False),
+                rotation_mode="axial-1",
+                reference_frame=np.eye(3, dtype=np.float64),
+            ),
+        ),
+        DimensionalScaleContract.si(),
+        frames,
+        loop_joints=(NativeTreeJoint("loop_weld", "fixed", "arm2", "ball_link"),),
+        mimics=MimicJointCouplingPlan(
+            np.asarray([follower_id], dtype=np.int64),
+            np.asarray([leader_id], dtype=np.int64),
+            np.asarray([2.0], dtype=np.float64),
+            np.asarray([0.1], dtype=np.float64),
+        ),
+        armature=JointArmaturePlan(
+            np.asarray([0.05, 0.02], dtype=np.float64),
+            joint_ids=np.asarray([leader_id, ball_id], dtype=np.int64),
+        ),
+        drives=ImplicitJointDrivePlan(
+            np.asarray([leader_id], dtype=np.int64),
+            np.asarray([50.0], dtype=np.float64),
+            np.asarray([5.0], dtype=np.float64),
+        ),
+        joint_friction=JointFrictionPlan(
+            np.asarray([leader_id, follower_id], dtype=np.int64),
+            np.asarray([0.3, 0.4], dtype=np.float64),
+        ),
+        velocity_limits=JointVelocityLimitPlan(
+            np.asarray([leader_id], dtype=np.int64),
+            np.asarray([-3.0], dtype=np.float64),
+            np.asarray([3.0], dtype=np.float64),
+        ),
+    )
+    manifest = model.manifest
+    assert manifest.hinge_count == 2
+    assert manifest.ball_count == 1
+    assert manifest.d6_count == 1
+    assert manifest.loop_joint_count == 1
+    assert manifest.mimic_count == 1
+    assert manifest.armature_count == 2
+    assert manifest.drive_count == 1
+    assert manifest.friction_joint_count == 2
+    assert manifest.velocity_limit_count == 1
+    expected_caps = {
+        "fixed-base-reduced-tree",
+        "ball-joint",
+        "d6-joint",
+        "closed-loop-bilateral",
+        "mimic-coupling",
+        "joint-armature",
+        "implicit-drives",
+        "joint-friction",
+        "velocity-limits",
+    }
+    assert expected_caps <= set(manifest.capabilities)
+
+    prepared = model.prepare()
+    # 2 hinges (2,2) + 1 ball (4,3) + 1 planar d6 (3,3) -> nq=9, nv=8
+    assert prepared.articulation.nq == 9
+    assert prepared.articulation.nv == 8
+    assert prepared.loop_joint_ids == (loop_id,)
+    assert prepared.prepared_loop_joints is not None
+    assert prepared.mimics is not None
+    assert prepared.prepared_armature is not None
+    assert prepared.prepared_drives is not None
+    assert prepared.prepared_joint_friction is not None
+    assert prepared.prepared_velocity_limits is not None
+
+    arm_diag = prepared.prepared_armature.diagonal_augmentation()
+    assert arm_diag.shape == (8,)
+    assert float(jnp.sum(arm_diag)) == pytest.approx(0.05 + 3.0 * 0.02)
+
+    q_zero = prepared.articulation.zero_configuration()
+    v_zero = jnp.zeros((8,), dtype=jnp.float64)
+    drive_diag, drive_tau = prepared.prepared_drives.implicit_terms(
+        q_zero, v_zero, jnp.asarray([0.5]), jnp.asarray([0.0]), 0.01
+    )
+    assert drive_diag.shape == (8,) and drive_tau.shape == (8,)
+    assert float(jnp.max(drive_tau)) == pytest.approx(25.0)
+
+    lo_imp, hi_imp = prepared.prepared_joint_friction.impulse_bounds(0.1)
+    np.testing.assert_allclose(lo_imp, [-0.03, -0.04])
+    np.testing.assert_allclose(hi_imp, [0.03, 0.04])
+
+    v_gaps = prepared.prepared_velocity_limits.velocity_gaps(v_zero)
+    np.testing.assert_allclose(v_gaps, [3.0, 3.0])
+
+
+def test_closed_loop_four_bar_linkage_prepares_with_redundant_rows() -> None:
+    # Tree-only models keep allow_redundant_constraints=False.
+    assert not _direct_model().joints.allow_redundant_constraints
+
+    # Planar 4-bar linkage: 1 fixed base + 3 mobile links (18 mobile rigid-body
+    # coordinates) constrained by 3 tree hinges + 1 loop hinge = 20 rows > 18.
+    bodies = RobotNameIDMap(("base", "coupler", "crank", "rocker"))
+    coupler_id = int(bodies.id_for_name("coupler"))
+    frames = RobotFramePlan(
+        RobotNameIDMap(("coupler-mid",)),
+        np.asarray([coupler_id], dtype=np.int64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.asarray([[1.0, 0.0, 0.0, 0.0]]),
+    )
+    model = lower_native_robot_tree(
+        "four-bar",
+        bodies,
+        np.asarray([10.0, 1.0, 1.0, 1.0]),
+        np.broadcast_to(0.1 * np.eye(3), (4, 3, 3)),
+        np.asarray(
+            [
+                [0.0, 0.0, 0.0],  # base
+                [0.5, 1.0, 0.0],  # coupler
+                [0.0, 0.5, 0.0],  # crank
+                [1.0, 0.5, 0.0],  # rocker
+            ]
+        ),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0]), (4, 1)),
+        "base",
+        (
+            NativeTreeJoint(
+                "j_crank",
+                "hinge",
+                "base",
+                "crank",
+                anchor=(0.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+            NativeTreeJoint(
+                "j_coupler",
+                "hinge",
+                "crank",
+                "coupler",
+                anchor=(0.0, 1.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+            NativeTreeJoint(
+                "j_rocker",
+                "hinge",
+                "base",
+                "rocker",
+                anchor=(1.0, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+        ),
+        DimensionalScaleContract.si(),
+        frames,
+        loop_joints=(
+            NativeTreeJoint(
+                "j_loop",
+                "hinge",
+                "coupler",
+                "rocker",
+                anchor=(1.0, 1.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+        ),
+    )
+    assert model.joints.allow_redundant_constraints
+    assert model.loop_joints is not None
+    assert model.loop_joints.allow_redundant_constraints
+    assert model.joints.constraint_count == 20
+
+    prepared = model.prepare()
+    assert prepared.articulation.nq == 3
+    assert prepared.articulation.nv == 3
+    assert prepared.prepared_loop_joints is not None
+    zero = prepared.articulation.forward_kinematics(
+        prepared.articulation.zero_configuration()
+    )
+    assert zero.finite
+    residuals = prepared.prepared_loop_joints.residuals(zero.bodies)
+    np.testing.assert_allclose(np.asarray(residuals.hinge_anchor), 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(np.asarray(residuals.hinge_axis), 0.0, atol=1.0e-12)

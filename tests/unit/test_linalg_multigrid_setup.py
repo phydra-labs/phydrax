@@ -8,7 +8,9 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+import scipy.sparse as sp
 
 import phydrax as phx
 
@@ -736,3 +738,406 @@ def test_numeric_hierarchy_refresh_runs_inside_jit(
     assert not jnp.allclose(eager, action.apply(residual))
     # Frozen transfers make the cycle homogeneous of degree -1 in the operator.
     assert jnp.allclose(2.0 * scaled, action.apply(residual), rtol=0.0, atol=1e-12)
+
+
+def test_nodal_block_sa_policy_validation_and_fingerprint_preservation() -> None:
+    default_policy = la.SmoothedAggregationPolicy()
+    explicit_scalar = la.SmoothedAggregationPolicy(block_size=1)
+    vector_policy = la.SmoothedAggregationPolicy(block_size=3)
+
+    assert default_policy.block_size == 1
+    assert explicit_scalar.block_size == 1
+    assert vector_policy.block_size == 3
+
+    default_builder = la.SmoothedAggregationHierarchyBuilder(
+        default_policy,
+        la.JacobiPreconditionerBuilder(),
+        la.DenseInversePreconditionerBuilder(),
+    )
+    explicit_builder = la.SmoothedAggregationHierarchyBuilder(
+        explicit_scalar,
+        la.JacobiPreconditionerBuilder(),
+        la.DenseInversePreconditionerBuilder(),
+    )
+    vector_builder = la.SmoothedAggregationHierarchyBuilder(
+        vector_policy,
+        la.JacobiPreconditionerBuilder(),
+        la.DenseInversePreconditionerBuilder(),
+    )
+    assert default_builder.builder_id == explicit_builder.builder_id
+    assert vector_builder.builder_id != default_builder.builder_id
+
+    for bad_value in (0, -3):
+        with pytest.raises(ValueError, match="positive"):
+            la.SmoothedAggregationPolicy(block_size=bad_value)
+    for bad_type in (True, 2.5):
+        with pytest.raises(TypeError, match="integer"):
+            la.SmoothedAggregationPolicy(block_size=bad_type)  # ty: ignore[invalid-argument-type]
+
+    non_divisible = _sparse_map(
+        _poisson_matrix(10), properties=_positive_definite_properties()
+    )
+    bad_builder = la.SmoothedAggregationHierarchyBuilder(
+        la.SmoothedAggregationPolicy(block_size=3, minimum_coarse_size=2),
+        la.JacobiPreconditionerBuilder(),
+        la.DenseInversePreconditionerBuilder(),
+    )
+    planned = bad_builder.plan_setup(non_divisible, materialization=_SMALL_DENSE)
+    assert not planned.cost.accepted
+    assert "divisible by block_size" in planned.cost.reason
+    with pytest.raises(la.LinearCapabilityError, match="divisible by block_size"):
+        bad_builder.prepare_hierarchy(non_divisible, materialization=_SMALL_DENSE)
+
+
+def test_nodal_block_sa_amalgamation_groups_nodal_dofs_and_coarsens_multilevel() -> None:
+    from phydrax.linalg._multigrid_setup import (
+        _amalgamate_block_strength_graph,
+        _level_block_offsets,
+        _lift_supernode_aggregates,
+    )
+
+    # Independent block Frobenius reference check on variable-size blocks [2, 3, 2].
+    offsets = np.asarray([0, 2, 5, 7], dtype=np.int64)
+    rng = np.random.default_rng(11)
+    dense = rng.normal(size=(7, 7))
+    dense = dense + dense.T + 12.0 * np.eye(7)
+    dense[:2, 5:] = 0.0
+    dense[5:, :2] = 0.0
+    dense[2:5, 5:] *= 2.0
+    dense[5:, 2:5] *= 2.0
+    threshold = 0.1
+    graph = _amalgamate_block_strength_graph(sp.csr_matrix(dense), offsets, threshold)
+    assert graph.shape == (3, 3)
+    block_norms = np.zeros((3, 3), dtype=np.float64)
+    for i in range(3):
+        for j in range(3):
+            sub = dense[offsets[i] : offsets[i + 1], offsets[j] : offsets[j + 1]]
+            block_norms[i, j] = float(np.linalg.norm(sub, ord="fro"))
+    expected = np.zeros((3, 3), dtype=np.float64)
+    for i in range(3):
+        for j in range(3):
+            if i == j:
+                continue
+            scale = np.sqrt(block_norms[i, i] * block_norms[j, j])
+            if block_norms[i, j] >= threshold * scale and block_norms[i, j] > 0.0:
+                expected[i, j] = block_norms[i, j] / scale
+    expected = np.maximum(expected, expected.T)
+    np.testing.assert_allclose(graph.toarray(), expected, rtol=1e-12, atol=1e-13)
+
+    lifted = _lift_supernode_aggregates(np.asarray([0, 1, -1], dtype=np.int64), offsets)
+    np.testing.assert_array_equal(
+        lifted, np.asarray([0, 0, 1, 1, 1, -1, -1], dtype=np.int64)
+    )
+    assert _level_block_offsets(12, 0, 1, None) is None
+    np.testing.assert_array_equal(
+        _level_block_offsets(9, 0, 3, None), np.asarray([0, 3, 6, 9], dtype=np.int64)
+    )
+    np.testing.assert_array_equal(
+        _level_block_offsets(11, 1, 3, (6, 0, 5)),
+        np.asarray([0, 6, 11], dtype=np.int64),
+    )
+
+    # 3D coupled nodal-block system: 4x4x4 = 64 nodes, block_size=3 -> 192 DOFs.
+    side = 4
+    scalar_3d = np.asarray(_grid_laplacian(3, side), dtype=np.float64)
+    coupling = np.asarray(
+        [[2.0, 0.35, 0.2], [0.35, 2.0, 0.3], [0.2, 0.3, 2.0]], dtype=np.float64
+    )
+    coupled = np.kron(scalar_3d, coupling) + 0.1 * np.eye(3 * side**3)
+    operator = _sparse_map(
+        jnp.asarray(coupled, dtype=jnp.float64),
+        properties=_positive_definite_properties(),
+    )
+    # Six rigid-body modes (3 translations + 3 linearized rotations) on the 4x4x4 grid.
+    coords = np.stack(
+        np.meshgrid(
+            np.linspace(0.0, 1.0, side),
+            np.linspace(0.0, 1.0, side),
+            np.linspace(0.0, 1.0, side),
+            indexing="ij",
+        ),
+        axis=-1,
+    ).reshape((-1, 3))
+    n_nodes = coords.shape[0]
+    basis = np.zeros((3 * n_nodes, 6), dtype=np.float64)
+    for comp in range(3):
+        basis[comp::3, comp] = 1.0
+    x, y, z = coords[:, 0], coords[:, 1], coords[:, 2]
+    basis[0::3, 3], basis[1::3, 3] = -y, x
+    basis[1::3, 4], basis[2::3, 4] = -z, y
+    basis[0::3, 5], basis[2::3, 5] = z, -x
+    near_nullspace = la.LinearSubspace(operator.source, jnp.asarray(basis))
+
+    builder = la.SmoothedAggregationHierarchyBuilder(
+        la.SmoothedAggregationPolicy(
+            strength_threshold=0.08,
+            max_levels=5,
+            minimum_coarse_size=18,
+            block_size=3,
+        ),
+        la.JacobiPreconditionerBuilder(relaxation=2.0 / 3.0),
+        la.DenseInversePreconditionerBuilder(),
+        near_nullspaces=(near_nullspace,),
+        refresh_mode="reuse-aggregates",
+        properties=la.PreconditionerProperties(
+            linear=True,
+            stationary=True,
+            self_adjoint=True,
+            positive_definite=True,
+            evidence={
+                "linear": "construction",
+                "stationary": "construction",
+                "self_adjoint": "construction",
+                "positive_definite": "construction",
+            },
+        ),
+    )
+    hierarchy = builder.prepare_hierarchy(operator, materialization=_SMALL_DENSE)
+    dims = hierarchy.diagnostics.level_dimensions
+    assert len(dims) >= 3
+    assert all(fine > coarse for fine, coarse in zip(dims, dims[1:]))
+
+    # Every physical node's 3 DOFs on level 0 MUST share the exact same aggregate.
+    level0_agg = np.asarray(hierarchy.diagnostics.aggregate_assignments[0]).reshape(
+        (n_nodes, 3)
+    )
+    assert np.all(level0_agg[:, 0] == level0_agg[:, 1])
+    assert np.all(level0_agg[:, 0] == level0_agg[:, 2])
+
+    # Coarser level 1 supernodes respect level 0 candidate ranks.
+    level0_ranks = hierarchy.diagnostics.aggregate_candidate_ranks[0]
+    level1_agg = np.asarray(hierarchy.diagnostics.aggregate_assignments[1])
+    cursor = 0
+    for rank in level0_ranks:
+        if rank > 0:
+            group = level1_agg[cursor : cursor + rank]
+            assert np.all(group == group[0])
+            cursor += rank
+    assert cursor == dims[1]
+
+    # reuse-aggregates preserves level assignments on numeric refresh.
+    action = la.MultigridPreconditioner(hierarchy)
+    updated_op = _sparse_map(
+        jnp.asarray(coupled + 0.05 * np.eye(3 * n_nodes), dtype=jnp.float64),
+        properties=_positive_definite_properties(),
+    )
+    refreshed = builder.refresh(action, updated_op, materialization=_SMALL_DENSE)
+    assert isinstance(refreshed, la.MultigridPreconditioner)
+    assert refreshed.hierarchy.diagnostics.aggregate_assignments == (
+        hierarchy.diagnostics.aggregate_assignments
+    )
+    assert any(
+        "aggregates-reused" in decision
+        for decision in refreshed.hierarchy.diagnostics.reuse_decisions
+    )
+
+    # PCG with nodal-block SA-AMG solves the 3D vector system cleanly.
+    rhs = jnp.sin(jnp.arange(3 * n_nodes, dtype=jnp.float64))
+    solved = la.solve(
+        la.LinearSystem(operator),
+        rhs,
+        policy=la.LinearSolvePolicy(
+            la.PCG(),
+            preconditioning=la.PreconditioningPolicy(action),
+            tolerance=la.TolerancePolicy(relative=1e-9, absolute=0.0, max_steps=60),
+            differentiation=la.DifferentiationPolicy("none"),
+        ),
+    )
+    assert bool(solved.successful)
+    assert float(solved.diagnostics.relative_residual) < 1e-9
+
+
+def test_smoothed_aggregation_accepts_two_sided_scaled_sparse_without_materialization() -> (
+    None
+):
+    side = 8
+    size = side * side
+    dense_lap = _grid_laplacian(2, side)
+    sparse_op = _sparse_map(dense_lap, properties=_positive_definite_properties())
+    scale = jnp.linspace(0.5, 4.0, size, dtype=jnp.float64)
+    scaled_op = la.TwoSidedScaledLinearOperator(sparse_op, scale, congruence=True)
+    # Tight materialization budget smaller than fine size**2 = 4096.
+    coarse_only_mat = la.MaterializationPolicy(max_entries=1024, max_bytes=100_000)
+    builder = _jacobi_smoothed_aggregation(
+        minimum_coarse_size=12,
+        refresh_mode="reuse-symbolic-sparse-products",
+    )
+    planned = builder.plan_setup(scaled_op, materialization=coarse_only_mat)
+    assert planned.cost.accepted
+    hierarchy = builder.prepare_hierarchy(scaled_op, materialization=coarse_only_mat)
+    assert all(
+        mode == "planned-sparse-assembly"
+        for mode in hierarchy.diagnostics.coarse_construction_modes
+    )
+    assert hierarchy.diagnostics.operator_complexity is not None
+    assert hierarchy.diagnostics.operator_complexity < 1.6
+
+    # Compare against explicit sparse D A D.
+    assembled_scaled = la.assemble_sparse(scaled_op)
+    ref_hierarchy = builder.prepare_hierarchy(
+        assembled_scaled, materialization=coarse_only_mat
+    )
+    assert hierarchy.diagnostics.level_dimensions == (
+        ref_hierarchy.diagnostics.level_dimensions
+    )
+    assert hierarchy.diagnostics.aggregate_assignments == (
+        ref_hierarchy.diagnostics.aggregate_assignments
+    )
+
+    # Symbolic sparse refresh under jax.jit works through TwoSidedScaledLinearOperator.
+    action = builder.prepare(scaled_op, materialization=coarse_only_mat)
+    rhs = jnp.cos(jnp.arange(size, dtype=jnp.float64))
+
+    def refresh_and_apply(new_scale: jax.Array) -> jax.Array:
+        updated = la.TwoSidedScaledLinearOperator(sparse_op, new_scale, congruence=True)
+        return builder.refresh(action, updated, materialization=coarse_only_mat).apply(
+            rhs
+        )
+
+    new_scale = 1.5 * scale
+    eager_val = refresh_and_apply(new_scale)
+    jitted_val = jax.jit(refresh_and_apply)(new_scale)
+    assert jnp.allclose(jitted_val, eager_val, rtol=0.0, atol=1e-13)
+
+    # End-to-end symmetric-jacobi resilient PCG + SA-AMG without dense materialization.
+    ill_scale = jnp.geomspace(1.0e-3, 1.0e3, size, dtype=jnp.float64)
+    ill_op = la.assemble_sparse(
+        la.TwoSidedScaledLinearOperator(sparse_op, ill_scale, congruence=True)
+    )
+    resilient_policy = la.ResilientSolvePolicy(
+        la.LinearSolvePolicy(
+            la.PCG(),
+            preconditioning=la.PreconditioningPolicy(
+                _jacobi_smoothed_aggregation(minimum_coarse_size=12)
+            ),
+            tolerance=la.TolerancePolicy(relative=1e-10, absolute=0.0, max_steps=100),
+            differentiation=la.DifferentiationPolicy("none"),
+            materialization=coarse_only_mat,
+            failure=la.FailurePolicy("status"),
+        ),
+        equilibration=la.EquilibrationPolicy(
+            "symmetric-jacobi",
+            materialization=la.MaterializationPolicy(max_entries=1, max_bytes=8),
+        ),
+        refinement=la.RefinementPolicy(
+            max_steps=2,
+            tolerance=la.TolerancePolicy(relative=1e-9, absolute=1e-12),
+        ),
+        failure=la.FailurePolicy("status"),
+    )
+    resilient_plan = la.plan_resilient_solve(la.LinearSystem(ill_op), resilient_policy)
+    assert resilient_plan.cost.materialization_bytes == 0
+    resilient_result = la.solve_resilient(la.LinearSystem(ill_op), rhs, resilient_plan)
+    assert bool(resilient_result.successful)
+    assert float(resilient_result.diagnostics.relative_residual) < 1e-9
+
+    # TwoSidedScaledLinearOperator wrapping opaque matrix-free operator is rejected.
+    opaque = la.FunctionLinearOperator(
+        lambda value: sparse_op.mv(value),
+        source=sparse_op.source,
+        target=sparse_op.target,
+        properties=_positive_definite_properties(),
+    )
+    rejected = builder.plan_setup(
+        la.TwoSidedScaledLinearOperator(opaque, scale, congruence=True),
+        materialization=coarse_only_mat,
+    )
+    assert not rejected.cost.accepted
+
+
+def test_smoothed_aggregation_scaled_sparse_budget_refusal_and_structured_rejection() -> (
+    None
+):
+    side = 6
+    size = side * side
+    sparse_op = _sparse_map(
+        _grid_laplacian(2, side), properties=_positive_definite_properties()
+    )
+    scale = jnp.linspace(0.5, 2.0, size, dtype=jnp.float64)
+    scaled_op = la.TwoSidedScaledLinearOperator(sparse_op, scale, congruence=True)
+    tight_assembly = la.SparseAssemblyPolicy(max_nnz=5)
+    builder = la.SmoothedAggregationHierarchyBuilder(
+        la.SmoothedAggregationPolicy(minimum_coarse_size=8),
+        la.JacobiPreconditionerBuilder(relaxation=2.0 / 3.0),
+        la.DenseInversePreconditionerBuilder(),
+        assembly=tight_assembly,
+    )
+    planned = builder.plan_setup(scaled_op, materialization=_SMALL_DENSE)
+    assert not planned.cost.accepted
+    assert "5" in planned.cost.reason
+    with pytest.raises(la.LinearCapabilityError, match="limit 5"):
+        builder.prepare_hierarchy(scaled_op, materialization=_SMALL_DENSE)
+
+    # Wrapped non-CSR structured operators (e.g., TridiagonalLinearOperator) are
+    # rejected cleanly rather than falsely admitted and crashing later.
+    tridiag = la.TridiagonalLinearOperator(
+        -jnp.ones((size - 1,), dtype=jnp.float64),
+        2.0 * jnp.ones((size,), dtype=jnp.float64),
+        -jnp.ones((size - 1,), dtype=jnp.float64),
+    )
+    scaled_tridiag = la.TwoSidedScaledLinearOperator(tridiag, scale, congruence=True)
+    default_builder = _jacobi_smoothed_aggregation(minimum_coarse_size=8)
+    rejected_tridiag = default_builder.plan_setup(
+        scaled_tridiag, materialization=_SMALL_DENSE
+    )
+    assert not rejected_tridiag.cost.accepted
+    with pytest.raises(la.LinearCapabilityError, match="explicit dense or canonical"):
+        default_builder.prepare_hierarchy(scaled_tridiag, materialization=_SMALL_DENSE)
+
+
+def test_galerkin_two_sided_scaled_bounded_dense_fallback() -> None:
+    size = 8
+    sparse_op = _sparse_map(
+        _grid_laplacian(1, size), properties=_positive_definite_properties()
+    )
+    left = jnp.linspace(0.5, 2.0, size, dtype=jnp.float64)
+    right = jnp.linspace(1.5, 0.75, size, dtype=jnp.float64)
+    scaled_op = la.TwoSidedScaledLinearOperator(sparse_op, left, right)
+    coarse_space = la.ArraySpace((4,), dtype=jnp.float64)
+    p_mat = jnp.zeros((size, 4), dtype=jnp.float64)
+    for col in range(4):
+        p_mat = p_mat.at[2 * col : 2 * col + 2, col].set(1.0)
+    prolongation = la.DenseLinearOperator(
+        p_mat, source=coarse_space, target=sparse_op.source
+    )
+    restriction = la.DenseLinearOperator(
+        p_mat.T, source=sparse_op.target, target=coarse_space
+    )
+    builder = la.GalerkinHierarchyBuilder(
+        ((restriction, prolongation),),
+        (la.JacobiPreconditionerBuilder(relaxation=0.5),),
+        la.DenseInversePreconditionerBuilder(),
+    )
+    budget = la.MaterializationPolicy(max_entries=1024, max_bytes=32_768)
+    hierarchy = builder.prepare_hierarchy(scaled_op, materialization=budget)
+    assert hierarchy.diagnostics.coarse_construction_modes == ("bounded-dense-product",)
+    coarse_op = hierarchy.levels[1].operator
+    assert isinstance(coarse_op, la.DenseLinearOperator)
+    inner_dense = np.asarray(la.materialize(sparse_op, budget))
+    expected = (
+        np.asarray(p_mat.T)
+        @ (np.asarray(left)[:, None] * inner_dense * np.asarray(right)[None, :])
+        @ np.asarray(p_mat)
+    )
+    np.testing.assert_allclose(np.asarray(coarse_op.matrix), expected, atol=1e-13)
+
+
+def test_block_strength_graph_scale_invariance_extreme_magnitudes() -> None:
+    from phydrax.linalg._multigrid_setup import _amalgamate_block_strength_graph
+
+    side = 3
+    lap = np.asarray(_grid_laplacian(2, side), dtype=np.float64)
+    coupled = np.kron(lap, np.asarray([[2.0, 0.3], [0.3, 1.5]], dtype=np.float64))
+    base = sp.csr_matrix(coupled)
+    offsets = np.arange(0, coupled.shape[0] + 1, 2, dtype=np.int64)
+    ref_graph = _amalgamate_block_strength_graph(base, offsets, 0.08)
+    assert ref_graph.nnz > 0
+    for factor in (1.0e160, 1.0e-170):
+        scaled_graph = _amalgamate_block_strength_graph(base * factor, offsets, 0.08)
+        assert scaled_graph.nnz == ref_graph.nnz
+        np.testing.assert_array_equal(scaled_graph.indptr, ref_graph.indptr)
+        np.testing.assert_array_equal(scaled_graph.indices, ref_graph.indices)
+        assert np.all(np.isfinite(scaled_graph.data))
+        np.testing.assert_allclose(
+            scaled_graph.data, ref_graph.data, rtol=1e-12, atol=1e-12
+        )

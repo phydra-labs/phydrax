@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any, TypeAlias
+from typing import Any, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
 import jax
@@ -18,7 +18,7 @@ from jaxtyping import PyTree
 
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..linalg import LinearSolvePolicy
+from ..linalg import AbstractLinearOperator, LinearSolvePolicy
 from ._iterative._types import Bounds
 from ._pde_constrained import (
     AbstractStateSolver,
@@ -31,6 +31,10 @@ from ._state_design_linearization import (
     prepare_state_design_linearization,
     state_design_response_vjp,
 )
+
+
+if TYPE_CHECKING:
+    from ._pullback_metric import PullbackMetricPolicy, PullbackNaturalGradientResult
 
 
 _Schema: TypeAlias = tuple[
@@ -173,6 +177,32 @@ class StateDesignParameterization(StrictModule, NonTrainableState):
             physical_vjp,
             linearization.state_result,
             physical_vjp.accepted,
+        )
+
+    def natural_gradient(
+        self,
+        latent: PyTree[Array],
+        physical_gradient: PyTree[Array],
+        /,
+        *,
+        policy: PullbackMetricPolicy | None = None,
+        physical_metric: AbstractLinearOperator
+        | Callable[[PyTree[Array]], PyTree[Array]]
+        | None = None,
+        weight_mask: PyTree[ArrayLike] | None = None,
+        initial_step: PyTree[Array] | None = None,
+    ) -> PullbackNaturalGradientResult:
+        """Compute the pullback-metric natural gradient for this parameterization."""
+        from ._pullback_metric import pullback_natural_gradient
+
+        return pullback_natural_gradient(
+            self,
+            latent,
+            physical_gradient,
+            policy=policy,
+            physical_metric=physical_metric,
+            weight_mask=weight_mask,
+            initial_step=initial_step,
         )
 
 

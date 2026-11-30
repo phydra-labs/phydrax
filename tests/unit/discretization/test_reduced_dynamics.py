@@ -9,6 +9,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from phydrax.discretization.particle._articulated_mass import (
     ArticulatedMassPolicy,
@@ -17,6 +18,7 @@ from phydrax.discretization.particle._articulated_mass import (
 )
 from phydrax.discretization.particle._core import ParticleSetPlan
 from phydrax.discretization.particle._reduced_articulation import (
+    PreparedReducedArticulation,
     ReducedArticulationPlan,
     ReducedArticulationState,
 )
@@ -25,6 +27,7 @@ from phydrax.discretization.particle._reduced_dynamics import (
     reduced_energy,
     reduced_forward_dynamics,
     reduced_inverse_dynamics,
+    reduced_joint_reaction_wrenches,
     reduced_mass_matrix,
     reduced_semi_implicit_velocity_euler_step,
     ReducedDynamicsStatus,
@@ -36,6 +39,8 @@ from phydrax.discretization.particle._rigid_body import (
     RigidBodySetPlan,
 )
 from phydrax.discretization.particle._rigid_joints import (
+    BallJointSetPlan,
+    D6JointSetPlan,
     FixedJointSetPlan,
     HingeJointSetPlan,
     PrismaticJointSetPlan,
@@ -715,3 +720,466 @@ def test_zero_dof_inverse_bias_and_forward_dynamics_are_exact() -> None:
     assert terms.total.shape == (0,)
     assert forward.acceleration.shape == (0,)
     assert inverse.decomposition_residual == 0.0
+
+
+def _single_floating_body() -> PreparedReducedArticulation:
+    body_ids = jnp.asarray([42], dtype=jnp.int64)
+    particles = ParticleSetPlan(
+        body_ids, jnp.asarray([2.5], dtype=jnp.float64), ambient_dimension=3
+    ).prepare()
+    inertia = jnp.diag(jnp.asarray([1.0, 2.0, 3.0], dtype=jnp.float64))[None]
+    bodies = RigidBodySetPlan(
+        jnp.zeros((1,), dtype=jnp.int32),
+        inertia,
+        fixed_mask=jnp.asarray([False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray([[0.2, -0.3, 1.5]], dtype=jnp.float64),
+        jnp.zeros((1, 3), dtype=jnp.float64),
+        jnp.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float64),
+        jnp.zeros((1, 3), dtype=jnp.float64),
+    )
+    graph = RigidJointGraphPlan().prepare(bodies, reference)
+    return ReducedArticulationPlan(
+        42,
+        jnp.zeros((0,), dtype=jnp.int64),
+        jnp.zeros((0,), dtype=jnp.int64),
+        jnp.zeros((0,), dtype=jnp.int64),
+        root_motion="free",
+    ).prepare(graph, reference)
+
+
+def _floating_two_branch_tree() -> PreparedReducedArticulation:
+    body_ids = jnp.asarray([1, 2, 3, 4], dtype=jnp.int64)
+    particles = ParticleSetPlan(
+        body_ids,
+        jnp.asarray([2.0, 1.1, 0.8, 1.3], dtype=jnp.float64),
+        ambient_dimension=3,
+    ).prepare()
+    inertias = jnp.asarray(
+        [
+            [[0.3, 0.02, 0.0], [0.02, 0.4, 0.01], [0.0, 0.01, 0.5]],
+            [[0.12, -0.01, 0.0], [-0.01, 0.15, 0.0], [0.0, 0.0, 0.09]],
+            [[0.06, 0.0, 0.0], [0.0, 0.08, 0.005], [0.0, 0.005, 0.07]],
+            [[0.1, 0.01, 0.0], [0.01, 0.09, 0.0], [0.0, 0.0, 0.14]],
+        ],
+        dtype=jnp.float64,
+    )
+    bodies = RigidBodySetPlan(
+        jnp.zeros((4,), dtype=jnp.int32),
+        inertias,
+        fixed_mask=jnp.asarray([False, False, False, False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray(
+            [[0.0, 0.0, 1.0], [0.5, 0.1, 1.0], [1.0, 0.3, 1.1], [-0.4, -0.3, 0.9]],
+            dtype=jnp.float64,
+        ),
+        jnp.zeros((4, 3), dtype=jnp.float64),
+        jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=jnp.float64), (4, 4)),
+        jnp.zeros((4, 3), dtype=jnp.float64),
+    )
+    graph = RigidJointGraphPlan(
+        ball=BallJointSetPlan(
+            jnp.asarray([21], dtype=jnp.int64),
+            jnp.asarray([1], dtype=jnp.int64),
+            jnp.asarray([2], dtype=jnp.int64),
+            jnp.asarray([[0.25, 0.05, 1.0]], dtype=jnp.float64),
+        ),
+        hinge=HingeJointSetPlan(
+            jnp.asarray([22], dtype=jnp.int64),
+            jnp.asarray([2], dtype=jnp.int64),
+            jnp.asarray([3], dtype=jnp.int64),
+            jnp.asarray([[0.75, 0.2, 1.05]], dtype=jnp.float64),
+            jnp.asarray([[0.0, 1.0, 0.0]], dtype=jnp.float64),
+        ),
+        d6=D6JointSetPlan(
+            jnp.asarray([23], dtype=jnp.int64),
+            jnp.asarray([1], dtype=jnp.int64),
+            jnp.asarray([4], dtype=jnp.int64),
+            jnp.asarray([[-0.2, -0.15, 0.95]], dtype=jnp.float64),
+            translation_mask=(True, False, False),
+            rotation_mode="axial-1",
+        ),
+    ).prepare(bodies, reference)
+    return ReducedArticulationPlan(
+        1,
+        jnp.asarray([21, 22, 23], dtype=jnp.int64),
+        jnp.asarray([1, 2, 1], dtype=jnp.int64),
+        jnp.asarray([2, 3, 4], dtype=jnp.int64),
+        root_motion="free",
+    ).prepare(graph, reference)
+
+
+def _multi_root_forest() -> PreparedReducedArticulation:
+    body_ids = jnp.asarray([1, 2, 10, 11], dtype=jnp.int64)
+    particles = ParticleSetPlan(
+        body_ids,
+        jnp.asarray([1.0, 1.5, 2.0, 0.9], dtype=jnp.float64),
+        ambient_dimension=3,
+    ).prepare()
+    inertias = jnp.broadcast_to(
+        jnp.diag(jnp.asarray([0.1, 0.2, 0.3], dtype=jnp.float64)), (4, 3, 3)
+    )
+    bodies = RigidBodySetPlan(
+        jnp.zeros((4,), dtype=jnp.int32),
+        inertias,
+        fixed_mask=jnp.asarray([True, False, False, False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray(
+            [[0.0, 0.0, 0.0], [0.6, 0.0, 0.0], [2.0, 0.0, 0.5], [2.5, 0.2, 0.5]],
+            dtype=jnp.float64,
+        ),
+        jnp.zeros((4, 3), dtype=jnp.float64),
+        jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=jnp.float64), (4, 4)),
+        jnp.zeros((4, 3), dtype=jnp.float64),
+    )
+    graph = RigidJointGraphPlan(
+        hinge=HingeJointSetPlan(
+            jnp.asarray([51, 52], dtype=jnp.int64),
+            jnp.asarray([1, 10], dtype=jnp.int64),
+            jnp.asarray([2, 11], dtype=jnp.int64),
+            jnp.asarray([[0.3, 0.0, 0.0], [2.25, 0.1, 0.5]], dtype=jnp.float64),
+            jnp.asarray([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0]], dtype=jnp.float64),
+        )
+    ).prepare(bodies, reference)
+    return ReducedArticulationPlan(
+        1,
+        jnp.asarray([51, 52], dtype=jnp.int64),
+        jnp.asarray([1, 10], dtype=jnp.int64),
+        jnp.asarray([2, 11], dtype=jnp.int64),
+        root_body_ids=(1, 10),
+        root_motions=("fixed", "free"),
+    ).prepare(graph, reference)
+
+
+@pytest.mark.strict_jax
+def test_floating_single_body_energy_dynamics_and_cayley_gyro_conservation() -> None:
+    articulation = _single_floating_body()
+    q = jnp.asarray(
+        [0.2, -0.3, 1.5, 0.9, 0.2, -0.3, 0.2449489742783178], dtype=jnp.float64
+    )
+    q = q.at[3:7].set(q[3:7] / jnp.linalg.norm(q[3:7]))
+    v = jnp.asarray([0.4, -0.6, 0.2, 0.5, 2.2, 0.3], dtype=jnp.float64)
+    gravity = jnp.asarray([0.0, 0.0, -9.81], dtype=jnp.float64)
+
+    energy = reduced_energy(articulation, q, v, gravity)
+    kin = articulation.forward_kinematics(q, v).bodies
+    rot = quaternion_rotation_matrix(kin.orientation[0])
+    I_world = rot @ articulation.graph.bodies.mass_properties.inertia_com[0] @ rot.T
+    expected_T = 0.5 * 2.5 * jnp.sum(v[:3] ** 2) + 0.5 * jnp.dot(v[3:], I_world @ v[3:])
+    expected_V = -2.5 * jnp.dot(q[:3], gravity)
+    assert energy.successful
+    assert jnp.allclose(energy.kinetic, expected_T, rtol=1.0e-13, atol=1.0e-13)
+    assert jnp.allclose(energy.potential, expected_V, rtol=1.0e-13, atol=1.0e-13)
+
+    # Exact free-body spatial forward dynamics!
+    fwd = reduced_forward_dynamics(
+        articulation, q, v, jnp.zeros((6,), dtype=jnp.float64), gravity
+    )
+    assert fwd.successful
+    expected_alpha = -jnp.linalg.solve(I_world, jnp.cross(v[3:], I_world @ v[3:]))
+    assert jnp.allclose(fwd.acceleration[:3], gravity, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(fwd.acceleration[3:], expected_alpha, rtol=1.0e-12, atol=1.0e-12)
+
+    # Cayley gyroscopic mode fingerprinted in plan_id and conserves torque-free energy!
+    pol_exp = ReducedSemiImplicitVelocityEulerStepPolicy(gyroscopic_mode="explicit")
+    pol_cay = ReducedSemiImplicitVelocityEulerStepPolicy(
+        maximum_step_size=0.1,
+        absolute_energy_tolerance=1.0e-10,
+        relative_energy_tolerance=1.0e-10,
+        gyroscopic_mode="cayley",
+    )
+    pol_sym = ReducedSemiImplicitVelocityEulerStepPolicy(gyroscopic_mode="symplectic")
+    assert pol_exp.plan_id != pol_cay.plan_id != pol_sym.plan_id
+
+    zero_g = jnp.zeros((3,), dtype=jnp.float64)
+    state = ReducedArticulationState(q, v)
+    e0 = reduced_energy(articulation, q, v, zero_g).kinetic
+    dt = jnp.asarray(0.05, dtype=jnp.float64)
+    step_cay = reduced_semi_implicit_velocity_euler_step(
+        articulation,
+        state,
+        jnp.zeros((6,), dtype=jnp.float64),
+        zero_g,
+        dt,
+        policy=pol_cay,
+    )
+    assert step_cay.successful
+    e1_cay = reduced_energy(
+        articulation,
+        step_cay.accepted_state.configuration,
+        step_cay.accepted_state.velocity,
+        zero_g,
+    ).kinetic
+    assert jnp.abs(e1_cay - e0) < 1.0e-12
+
+    step_exp = reduced_semi_implicit_velocity_euler_step(
+        articulation,
+        state,
+        jnp.zeros((6,), dtype=jnp.float64),
+        zero_g,
+        dt,
+        policy=ReducedSemiImplicitVelocityEulerStepPolicy(
+            maximum_step_size=0.1,
+            absolute_energy_tolerance=10.0,
+            relative_energy_tolerance=10.0,
+            gyroscopic_mode="explicit",
+        ),
+    )
+    e1_exp = reduced_energy(
+        articulation,
+        step_exp.candidate_state.configuration,
+        step_exp.candidate_state.velocity,
+        zero_g,
+    ).kinetic
+    assert jnp.abs(e1_cay - e0) < 1.0e-6 * jnp.abs(e1_exp - e0)
+
+
+@pytest.mark.strict_jax
+def test_floating_two_branch_tree_conserves_linear_and_angular_momentum() -> None:
+    articulation = _floating_two_branch_tree()
+    q0 = articulation.reference_configuration()
+    v = jnp.linspace(-0.4, 0.5, articulation.nv, dtype=jnp.float64)
+    q = articulation.integrate_configuration(
+        q0, 0.3 * v, jnp.asarray(1.0, dtype=jnp.float64)
+    )
+    zero_g = jnp.zeros((3,), dtype=jnp.float64)
+    zero_tau = jnp.zeros((articulation.nv,), dtype=jnp.float64)
+
+    fwd = reduced_forward_dynamics(articulation, q, v, zero_tau, zero_g)
+    assert fwd.successful
+    assert fwd.relative_inverse_forward_residual < 1.0e-12
+
+    def total_momenta(point: jax.Array, rate: jax.Array) -> tuple[jax.Array, jax.Array]:
+        kin = articulation.forward_kinematics(point, rate)
+        rot = kin.body_transforms[:, :3, :3]
+        masses = articulation.graph.bodies.mass_properties.masses
+        inertias = (
+            rot
+            @ articulation.graph.bodies.mass_properties.inertia_com
+            @ jnp.swapaxes(rot, -1, -2)
+        )
+        pos = kin.bodies.position
+        lin = kin.bodies.velocity
+        ang = kin.bodies.angular_velocity
+        P = jnp.sum(masses[:, None] * lin, axis=0)
+        L = jnp.sum(
+            jnp.cross(pos, masses[:, None] * lin)
+            + jnp.einsum("bij,bj->bi", inertias, ang),
+            axis=0,
+        )
+        return P, L
+
+    q_dot = articulation.configuration_velocity_map(q, v)
+    _, (dP_dt, dL_dt) = jax.jvp(total_momenta, (q, v), (q_dot, fwd.acceleration))
+    assert jnp.max(jnp.abs(dP_dt)) < 1.0e-12
+    assert jnp.max(jnp.abs(dL_dt)) < 1.0e-12
+
+
+@pytest.mark.strict_jax
+def test_multi_root_forest_block_diagonal_mass_and_stiff_pd_forward_dynamics() -> None:
+    forest = _multi_root_forest()
+    q0 = forest.reference_configuration()
+    v = jnp.linspace(-0.2, 0.35, forest.nv, dtype=jnp.float64)
+    q = forest.integrate_configuration(q0, v, jnp.asarray(0.4, dtype=jnp.float64))
+    mass = reduced_mass_matrix(forest, q)
+    assert mass.successful
+    # Free root occupies DOFs 0..5, edge 51 (fixed root tree) is DOF 6, edge 52 (free root tree) is DOF 7!
+    # Tree 1 (DOF 6) is completely decoupled from Tree 2 (DOFs 0..5 and 7)!
+    assert jnp.allclose(mass.matrix[6, :6], 0.0, atol=1.0e-14)
+    assert jnp.allclose(mass.matrix[:6, 6], 0.0, atol=1.0e-14)
+    assert jnp.allclose(mass.matrix[6, 7], 0.0, atol=1.0e-14)
+    assert jnp.allclose(mass.matrix[7, 6], 0.0, atol=1.0e-14)
+
+    # Stiff diagonal augmentation (k_e = 1e6, h = 1e-2) in forward/inverse dynamics.
+    diag = jnp.asarray([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 100.0, 100.0], dtype=jnp.float64)
+    effort = jnp.linspace(0.5, -0.8, forest.nv, dtype=jnp.float64)
+    gravity = jnp.asarray([0.0, -9.81, 0.0], dtype=jnp.float64)
+    fwd = reduced_forward_dynamics(
+        forest, q, v, effort, gravity, diagonal_augmentation=diag
+    )
+    inv = reduced_inverse_dynamics(
+        forest, q, v, fwd.acceleration, gravity, diagonal_augmentation=diag
+    )
+    assert fwd.successful and inv.successful
+    assert fwd.relative_inverse_forward_residual < 1.0e-11
+    assert jnp.allclose(inv.generalized_effort, effort, rtol=1.0e-11, atol=1.0e-11)
+
+
+@pytest.mark.strict_jax
+def test_reduced_joint_reaction_wrenches_exact_static_balance_and_projection() -> None:
+    articulation = _branched_articulation()
+    q = _BRANCHED_Q
+    zero_v = jnp.zeros((articulation.nv,), dtype=jnp.float64)
+    zero_a = jnp.zeros((articulation.nv,), dtype=jnp.float64)
+    gravity = jnp.asarray([0.2, -9.81, 0.5], dtype=jnp.float64)
+
+    wrenches = reduced_joint_reaction_wrenches(articulation, q, zero_v, zero_a, gravity)
+    assert wrenches.shape == (articulation.edge_count, 6)
+
+    # Edge 0 connects fixed root 100 to body 101, supporting the ENTIRE moving subtree {101, 102, 103, 104}!
+    kin = articulation.forward_kinematics(q)
+    masses = articulation.graph.bodies.mass_properties.masses
+    positions = kin.bodies.position
+    subtree = jnp.asarray([1, 2, 3, 4], dtype=jnp.int32)
+    expected_force = -jnp.sum(masses[subtree]) * gravity
+    child0 = int(articulation.child_indices[0])
+    expected_torque = -jnp.sum(
+        jnp.cross(
+            positions[subtree] - positions[child0][None, :],
+            masses[subtree, None] * gravity[None, :],
+        ),
+        axis=0,
+    )
+    assert jnp.allclose(wrenches[0, :3], expected_force, rtol=1.0e-12, atol=1.0e-12)
+    assert jnp.allclose(wrenches[0, 3:], expected_torque, rtol=1.0e-12, atol=1.0e-12)
+
+    # Dynamic moving tree with external loads: S_e^T w_e == reduced_inverse_dynamics.candidate_effort!
+    load = _branched_load()
+    dyn_wrenches = reduced_joint_reaction_wrenches(
+        articulation, q, _BRANCHED_V, _BRANCHED_A, _BRANCHED_GRAVITY, external_load=load
+    )
+    inv = reduced_inverse_dynamics(
+        articulation, q, _BRANCHED_V, _BRANCHED_A, _BRANCHED_GRAVITY, external_load=load
+    )
+    subspaces, _ = articulation.joint_subspaces_world(q)
+    projected = jnp.einsum("ei,ei->e", subspaces[:, :, 0], dyn_wrenches)
+    assert jnp.allclose(
+        projected[articulation.dof_joint_indices],
+        inv.candidate_effort,
+        rtol=1.0e-12,
+        atol=1.0e-12,
+    )
+
+
+@pytest.mark.strict_jax
+def test_euler_step_diagonal_augmentation_energy_order_and_gyro_consistency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Constant effort with nonzero diagonal augmentation has O(dt^2) energy defect.
+    articulation = _branched_articulation()
+    q0 = _BRANCHED_Q
+    v0 = _BRANCHED_V
+    effort = jnp.asarray([0.6, -0.4, 0.5], dtype=jnp.float64)
+    gravity = jnp.asarray([0.0, -9.81, 0.0], dtype=jnp.float64)
+    diag = jnp.asarray([0.5, 0.8, 0.3], dtype=jnp.float64)
+    state = ReducedArticulationState(q0, v0)
+    policy = ReducedSemiImplicitVelocityEulerStepPolicy(
+        maximum_step_size=0.1,
+        absolute_energy_tolerance=1.0e-3,
+        relative_energy_tolerance=1.0e-3,
+    )
+    step_coarse = reduced_semi_implicit_velocity_euler_step(
+        articulation,
+        state,
+        effort,
+        gravity,
+        jnp.asarray(2.0e-3, dtype=jnp.float64),
+        diagonal_augmentation=diag,
+        policy=policy,
+    )
+    step_fine = reduced_semi_implicit_velocity_euler_step(
+        articulation,
+        state,
+        effort,
+        gravity,
+        jnp.asarray(1.0e-3, dtype=jnp.float64),
+        diagonal_augmentation=diag,
+        policy=policy,
+    )
+    assert bool(step_coarse.successful) and bool(step_fine.successful)
+    ratio = float(jnp.abs(step_coarse.diagnostics.energy_defect)) / float(
+        jnp.abs(step_fine.diagnostics.energy_defect)
+    )
+    assert ratio > 3.5
+
+    # 2. Free body with anisotropic angular diagonal_augmentation: Cayley and symplectic
+    # match ABA's (I_w + diag) a + omega x (I_w omega) = tau and conserve augmented energy.
+    free_art = _single_floating_body()
+    q_free = jnp.asarray(
+        [0.1, -0.2, 1.0, 0.9, 0.2, -0.3, 0.2449489742783178], dtype=jnp.float64
+    )
+    q_free = q_free.at[3:7].set(q_free[3:7] / jnp.linalg.norm(q_free[3:7]))
+    v_free = jnp.asarray([0.2, -0.1, 0.3, 1.0, 2.0, 3.0], dtype=jnp.float64)
+    diag_aniso = jnp.asarray([0.0, 0.0, 0.0, 5.0, 1.0, 2.0], dtype=jnp.float64)
+    zero_g = jnp.zeros((3,), dtype=jnp.float64)
+    zero_tau = jnp.zeros((6,), dtype=jnp.float64)
+    tau_ext = jnp.asarray([0.5, -0.3, 0.2, 0.7, -1.1, 0.4], dtype=jnp.float64)
+    dt_small = jnp.asarray(1.0e-4, dtype=jnp.float64)
+    free_state = ReducedArticulationState(q_free, v_free)
+
+    for torque in (zero_tau, tau_ext):
+        aba = reduced_forward_dynamics(
+            free_art, q_free, v_free, torque, zero_g, diagonal_augmentation=diag_aniso
+        )
+        assert bool(aba.successful)
+        for mode in ("cayley", "symplectic"):
+            step_res = reduced_semi_implicit_velocity_euler_step(
+                free_art,
+                free_state,
+                torque,
+                zero_g,
+                dt_small,
+                diagonal_augmentation=diag_aniso,
+                policy=ReducedSemiImplicitVelocityEulerStepPolicy(
+                    maximum_step_size=0.1,
+                    absolute_energy_tolerance=1.0e-5,
+                    relative_energy_tolerance=1.0e-5,
+                    gyroscopic_mode=mode,
+                ),
+            )
+            assert bool(step_res.successful)
+            ang_accel_fd = (step_res.accepted_state.velocity[3:] - v_free[3:]) / dt_small
+            assert jnp.allclose(
+                ang_accel_fd, aba.acceleration[3:], rtol=5.0e-3, atol=5.0e-3
+            )
+
+    # Torque-free augmented kinetic energy is conserved to ~1e-12 even at dt = 0.05.
+    dt_large = jnp.asarray(0.05, dtype=jnp.float64)
+    for mode in ("cayley", "symplectic"):
+        step_big = reduced_semi_implicit_velocity_euler_step(
+            free_art,
+            free_state,
+            zero_tau,
+            zero_g,
+            dt_large,
+            diagonal_augmentation=diag_aniso,
+            policy=ReducedSemiImplicitVelocityEulerStepPolicy(
+                maximum_step_size=0.1,
+                absolute_energy_tolerance=1.0e-10,
+                relative_energy_tolerance=1.0e-10,
+                gyroscopic_mode=mode,
+            ),
+        )
+        assert bool(step_big.successful)
+        assert float(jnp.abs(step_big.diagnostics.energy_defect)) < 1.0e-12
+
+    # 3. Failed (singular) gyro linear solve reports LINEAR_SOLVE_FAILED (not NONFINITE_OUTPUT)
+    # while keeping diagnostics.finite True and rolling back atomically.
+    import phydrax.discretization.particle._reduced_dynamics as rd_mod
+
+    orig_solve = rd_mod.solve_small_linear
+
+    def failing_solve(plan: Any, matrix: Any, rhs: Any) -> Any:
+        res = orig_solve(plan, matrix, rhs)
+        return eqx.tree_at(
+            lambda r: r.successful, res, jnp.asarray(False, dtype=jnp.bool_)
+        )
+
+    monkeypatch.setattr(rd_mod, "solve_small_linear", failing_solve)
+    failed_step = reduced_semi_implicit_velocity_euler_step(
+        free_art,
+        free_state,
+        zero_tau,
+        zero_g,
+        dt_small,
+        diagonal_augmentation=diag_aniso,
+        policy=ReducedSemiImplicitVelocityEulerStepPolicy(gyroscopic_mode="cayley"),
+    )
+    assert not bool(failed_step.successful)
+    assert bool(failed_step.diagnostics.finite)
+    assert int(failed_step.status) == int(ReducedDynamicsStatus.LINEAR_SOLVE_FAILED)
+    assert jnp.array_equal(failed_step.accepted_state.configuration, q_free)
+    assert jnp.array_equal(failed_step.accepted_state.velocity, v_free)

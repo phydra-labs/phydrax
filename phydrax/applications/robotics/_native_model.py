@@ -8,9 +8,10 @@
 execution, whether it was constructed directly or produced by a source adapter.
 It composes the existing native owners rather than redefining their physics:
 particle masses, COM-centered rigid-body inertias, the rigid-joint graph, the
-fixed-base reduced articulation and its zero-configuration reference, plus the
-stateless joint motor, viscous damping, unilateral stop, and collision
-declarations owned by their substrates.
+reduced articulation (fixed-base, floating-base, or multi-root forest) and its
+zero-configuration reference, plus the stateless joint motor, implicit drive,
+viscous damping, armature, dry friction, mimic, closed-loop, unilateral stop,
+velocity-limit, and collision declarations owned by their substrates.
 
 Body, joint, frame, actuator, and collision-primitive identities are explicit
 sorted-name maps; numerical arrays are ordered by those identities, never by
@@ -18,16 +19,17 @@ source position. A direct model carries no adapter report. A source adapter
 returns `RobotAdaptation`, which pairs the same model type with its genuine
 `AdapterReport` and source evidence.
 
-The articulation root must be an active fixed body with its own declared
-positive mass properties. A massless world anchor is refused rather than given
-an invented mass: the reduced owners represent the root as a physical body.
+Each articulation root must be an active physical body (fixed or free) with its
+own declared positive mass properties. A massless world anchor is refused
+rather than given an invented mass: the reduced owners represent each root as a
+physical body.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
-from typing import assert_never, Generic, Literal, TypeVar
+from collections.abc import Sequence
+from typing import assert_never, Generic, Literal, NamedTuple, Protocol, TypeVar
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -43,6 +45,7 @@ from ...discretization.contact._articulated_geometry import (
     ArticulatedCollisionGeometry,
     ArticulatedPrimitiveKind,
 )
+from ...discretization.particle._articulated_kinematics import ArticulationRootMotion
 from ...discretization.particle._articulated_mass import (
     ArticulatedMassPolicy,
     prepare_articulated_mass,
@@ -76,19 +79,31 @@ from ...discretization.particle._rigid_joint_coordinates import (
     PreparedLiftedJointCoordinates,
 )
 from ...discretization.particle._rigid_joint_laws import (
+    ImplicitJointDrivePlan,
+    JointArmaturePlan,
+    JointFrictionPlan,
+    PreparedImplicitJointDrives,
+    PreparedJointArmature,
+    PreparedJointFriction,
     PreparedScalarJointDamping,
     PreparedScalarJointMotors,
     ScalarJointDampingPlan,
     ScalarJointMotorPlan,
 )
 from ...discretization.particle._rigid_joints import (
+    BallJointSetPlan,
+    D6JointSetPlan,
+    D6RotationMode,
     FixedJointSetPlan,
     HingeJointSetPlan,
+    MimicJointCouplingPlan,
     PreparedRigidJointGraph,
     PrismaticJointSetPlan,
     RigidJointGraphPlan,
 )
 from ...discretization.particle._rigid_unilateral import (
+    JointVelocityLimitPlan,
+    PreparedJointVelocityLimits,
     PreparedReducedJointStops,
     ReducedJointStopPlan,
 )
@@ -567,6 +582,15 @@ class NativeRobotModelManifest(StrictModule, NonTrainableState):
     stopped_joint_count: int = eqx.field(static=True)
     primitive_count: int = eqx.field(static=True)
     plane_count: int = eqx.field(static=True)
+    root_count: int = eqx.field(static=True)
+    ball_count: int = eqx.field(static=True)
+    d6_count: int = eqx.field(static=True)
+    loop_joint_count: int = eqx.field(static=True)
+    mimic_count: int = eqx.field(static=True)
+    armature_count: int = eqx.field(static=True)
+    drive_count: int = eqx.field(static=True)
+    friction_joint_count: int = eqx.field(static=True)
+    velocity_limit_count: int = eqx.field(static=True)
     capabilities: tuple[str, ...] = eqx.field(static=True)
     components: tuple[tuple[str, str], ...] = eqx.field(static=True)
     model_id: str = eqx.field(static=True)
@@ -577,10 +601,33 @@ class NativeRobotModelManifest(StrictModule, NonTrainableState):
         capabilities: Sequence[str],
         components: Sequence[tuple[str, str]],
         /,
+        *,
+        root_count: int = 1,
+        ball_count: int = 0,
+        d6_count: int = 0,
+        loop_joint_count: int = 0,
+        mimic_count: int = 0,
+        armature_count: int = 0,
+        drive_count: int = 0,
+        friction_joint_count: int = 0,
+        velocity_limit_count: int = 0,
     ) -> None:
         values = tuple(int(value) for value in counts)
         if len(values) != 11 or any(value < 0 for value in values):
             raise ValueError("Native robot manifests require eleven nonnegative counts.")
+        extended = (
+            int(root_count),
+            int(ball_count),
+            int(d6_count),
+            int(loop_joint_count),
+            int(mimic_count),
+            int(armature_count),
+            int(drive_count),
+            int(friction_joint_count),
+            int(velocity_limit_count),
+        )
+        if extended[0] < 1 or any(value < 0 for value in extended[1:]):
+            raise ValueError("Extended native robot manifest counts are invalid.")
         capabilities_ = tuple(sorted(str(item) for item in capabilities))
         components_ = tuple(
             sorted((str(name), str(identity)) for name, identity in components)
@@ -598,31 +645,67 @@ class NativeRobotModelManifest(StrictModule, NonTrainableState):
             self.primitive_count,
             self.plane_count,
         ) = values
+        (
+            self.root_count,
+            self.ball_count,
+            self.d6_count,
+            self.loop_joint_count,
+            self.mimic_count,
+            self.armature_count,
+            self.drive_count,
+            self.friction_joint_count,
+            self.velocity_limit_count,
+        ) = extended
         self.capabilities = capabilities_
         self.components = components_
         self.model_id = canonical_fingerprint(
             {
                 "kind": "native-robot-model",
                 "counts": list(values),
+                "extended_counts": list(extended),
                 "capabilities": list(capabilities_),
                 "components": [list(item) for item in components_],
             }
         )
 
 
-def _graph_joint_ids(
-    joints: RigidJointGraphPlan, /
-) -> tuple[set[int], set[int], set[int]]:
-    if joints.ball is not None or joints.distance is not None:
-        raise ValueError(
-            "The native robot profile admits only fixed, hinge, and prismatic joints."
+class _GraphJointSets(NamedTuple):
+    fixed: set[int]
+    hinge: set[int]
+    prismatic: set[int]
+    ball: set[int]
+    d6: set[int]
+    distance: set[int]
+
+    @property
+    def all_ids(self) -> set[int]:
+        return (
+            self.fixed | self.hinge | self.prismatic | self.ball | self.d6 | self.distance
         )
-    groups = (joints.fixed, joints.hinge, joints.prismatic)
-    fixed, hinge, prismatic = (
+
+    @property
+    def scalar_ids(self) -> set[int]:
+        return self.hinge | self.prismatic
+
+    @property
+    def nonfixed_ids(self) -> set[int]:
+        return self.hinge | self.prismatic | self.ball | self.d6
+
+
+def _graph_joint_sets(joints: RigidJointGraphPlan, /) -> _GraphJointSets:
+    groups = (
+        joints.fixed,
+        joints.hinge,
+        joints.prismatic,
+        joints.ball,
+        joints.d6,
+        joints.distance,
+    )
+    sets = tuple(
         set() if group is None else {int(item) for item in np.asarray(group.joint_ids)}
         for group in groups
     )
-    return fixed, hinge, prismatic
+    return _GraphJointSets(*sets)
 
 
 def _require_scalar_joints(name: str, joint_ids: Array, scalar: set[int], /) -> None:
@@ -634,6 +717,15 @@ def _require_scalar_joints(name: str, joint_ids: Array, scalar: set[int], /) -> 
         )
 
 
+def _require_nonfixed_joints(name: str, joint_ids: Array, nonfixed: set[int], /) -> None:
+    requested = {int(item) for item in np.asarray(joint_ids)}
+    if not requested <= nonfixed:
+        raise ValueError(
+            f"{name} must reference non-fixed tree joints: "
+            f"{sorted(requested - nonfixed)!r}."
+        )
+
+
 def _require_bodies(name: str, body_ids: Array, bodies: set[int], /) -> None:
     requested = {int(item) for item in np.asarray(body_ids).reshape((-1,))}
     if not requested <= bodies:
@@ -642,66 +734,303 @@ def _require_bodies(name: str, body_ids: Array, bodies: set[int], /) -> None:
         )
 
 
-def _canonical_moving_joint_ids(
-    articulation: ReducedArticulationPlan, scalar_joint_ids: set[int], /
-) -> tuple[int, ...]:
-    """Return moving joint IDs in `PreparedReducedArticulation` BFS DOF order."""
-
-    root = articulation.root_body_id
-    parent_ids = [
-        int(value) for value in np.asarray(articulation.parent_body_ids, dtype=np.int64)
-    ]
-    child_ids = [
-        int(value) for value in np.asarray(articulation.child_body_ids, dtype=np.int64)
-    ]
-    joint_ids = [
-        int(value) for value in np.asarray(articulation.joint_ids, dtype=np.int64)
-    ]
-    remaining = list(range(len(joint_ids)))
-    reached = {root}
-    ordered_moving: list[int] = []
-    while remaining:
-        ready = [
-            edge
-            for edge in remaining
-            if parent_ids[edge] in reached and child_ids[edge] not in reached
-        ]
-        if not ready:
-            break
-        for edge in ready:
-            reached.add(child_ids[edge])
-            if joint_ids[edge] in scalar_joint_ids:
-                ordered_moving.append(joint_ids[edge])
-            remaining.remove(edge)
-    return tuple(ordered_moving)
+def _validate_model_bodies(
+    particles: ParticleSetPlan,
+    bodies: RigidBodySetPlan,
+    reference: RigidBodyKinematics,
+    body_names: RobotNameIDMap,
+    /,
+) -> set[int]:
+    body_ids = np.asarray(particles.particle_ids, dtype=np.int64)
+    if body_ids.tolist() != list(body_names.ids):
+        raise ValueError("Particle IDs must equal the body-name IDs in order.")
+    count = body_names.count
+    if (
+        np.asarray(bodies.material_ids).shape != (count,)
+        or reference.position.shape != (count, 3)
+        or reference.velocity.shape != (count, 3)
+        or reference.orientation.shape != (count, 4)
+        or reference.angular_velocity.shape != (count, 3)
+    ):
+        raise ValueError("Body plans and reference kinematics must share capacity.")
+    if particles.ambient_dimension != 3:
+        raise ValueError("Native robot models are three-dimensional.")
+    return set(body_names.ids)
 
 
-def _validated_dof_armature(
-    value: ArrayLike | None, dof_count: int, /
-) -> np.ndarray | None:
-    if value is None:
-        return None
-    raw = np.asarray(value)
-    if raw.dtype == np.bool_ or np.issubdtype(raw.dtype, np.complexfloating):
-        raise TypeError("dof_armature must be a real numeric array.")
-    armature = raw.astype(np.float64, copy=False)
-    if armature.shape != (dof_count,):
-        raise ValueError(f"dof_armature must have shape ({dof_count},).")
-    if not np.all(np.isfinite(armature)) or np.any(armature < 0.0):
-        raise ValueError("dof_armature must be finite and nonnegative.")
-    return armature
+def _validate_model_roots(
+    particles: ParticleSetPlan,
+    bodies: RigidBodySetPlan,
+    articulation: ReducedArticulationPlan,
+    body_names: RobotNameIDMap,
+    body_set: set[int],
+    /,
+) -> None:
+    fixed_mask = np.asarray(bodies.fixed_mask, dtype=np.bool_)
+    masses = np.asarray(particles.masses, dtype=np.float64)
+    active_mask = np.asarray(particles.active_mask, dtype=np.bool_)
+    for root_id, motion in zip(
+        articulation.root_body_ids, articulation.root_motions, strict=True
+    ):
+        if root_id not in body_set:
+            raise ValueError("The articulation root is not a declared body.")
+        root_index = body_names.ids.index(root_id)
+        if not bool(active_mask[root_index]) or not float(masses[root_index]) > 0.0:
+            raise ValueError(
+                "A massless world anchor is not a supported native root; declare "
+                "a physical base link with its own mass properties."
+            )
+        match motion:
+            case "fixed":
+                if not bool(fixed_mask[root_index]):
+                    raise ValueError("A fixed articulation root must be a fixed body.")
+            case "free":
+                if bool(fixed_mask[root_index]):
+                    raise ValueError("A free articulation root must not be a fixed body.")
+            case unknown:
+                assert_never(unknown)
+
+
+def _validate_model_joints(
+    joints: RigidJointGraphPlan,
+    articulation: ReducedArticulationPlan,
+    joint_names: RobotNameIDMap,
+    loop_joints: RigidJointGraphPlan | None,
+    /,
+) -> tuple[_GraphJointSets, set[int], set[int]]:
+    graph_sets = _graph_joint_sets(joints)
+    graph_joints = graph_sets.all_ids
+    if sorted(graph_joints) != list(joint_names.ids):
+        raise ValueError("Joint-graph IDs must equal the joint-name IDs.")
+    tree_ids = {int(item) for item in np.asarray(articulation.joint_ids)}
+    loop_ids = set(articulation.loop_joint_ids)
+    if tree_ids | loop_ids != graph_joints:
+        raise ValueError(
+            "The articulation tree edges and loop_joint_ids must cover every joint-graph edge."
+        )
+    if tree_ids & graph_sets.distance:
+        raise ValueError("Distance joints are admitted only as closed-loop edges.")
+    if loop_joints is not None:
+        declared_loops = _graph_joint_sets(loop_joints).all_ids
+        if declared_loops != loop_ids:
+            raise ValueError("loop_joints IDs must match articulation.loop_joint_ids.")
+    return graph_sets, tree_ids, loop_ids
+
+
+def _validate_optional_plans(
+    *,
+    actuators: RobotNameIDMap,
+    motors: ScalarJointMotorPlan | None,
+    damping: ScalarJointDampingPlan | None,
+    stops: ReducedJointStopPlan | None,
+    frames: RobotFramePlan,
+    collision: RobotCollisionGeometryPlan | None,
+    mimics: MimicJointCouplingPlan | None,
+    armature: JointArmaturePlan | None,
+    drives: ImplicitJointDrivePlan | None,
+    joint_friction: JointFrictionPlan | None,
+    velocity_limits: JointVelocityLimitPlan | None,
+    scalar_tree: set[int],
+    nonfixed_tree: set[int],
+    body_set: set[int],
+) -> None:
+    if (motors is None) != (actuators.count == 0):
+        raise ValueError("motors and non-empty actuator_names must be supplied together.")
+    if motors is not None:
+        if motors.count != actuators.count:
+            raise ValueError("motors must have one row per actuator name.")
+        _require_scalar_joints("motors", motors.joint_ids, scalar_tree)
+    if damping is not None:
+        _require_scalar_joints("damping", damping.joint_ids, scalar_tree)
+    if stops is not None:
+        _require_scalar_joints("stops", stops.joint_ids, scalar_tree)
+    if mimics is not None:
+        _require_scalar_joints("mimics followers", mimics.follower_joint_ids, scalar_tree)
+        _require_scalar_joints("mimics leaders", mimics.leader_joint_ids, scalar_tree)
+    if armature is not None and armature.joint_ids is not None:
+        _require_nonfixed_joints("armature", armature.joint_ids, nonfixed_tree)
+    if drives is not None:
+        _require_scalar_joints("drives", drives.joint_ids, scalar_tree)
+    if joint_friction is not None:
+        _require_scalar_joints("joint_friction", joint_friction.joint_ids, scalar_tree)
+    if velocity_limits is not None:
+        _require_scalar_joints("velocity_limits", velocity_limits.joint_ids, scalar_tree)
+    _require_bodies("frames", frames.body_ids, body_set)
+    if collision is not None:
+        _require_bodies("collision primitives", collision.body_ids, body_set)
+        _require_bodies(
+            "excluded collision body pairs", collision.excluded_body_pairs, body_set
+        )
+
+
+def _root_capabilities(articulation: ReducedArticulationPlan, /) -> list[str]:
+    motions = articulation.root_motions
+    if len(articulation.root_body_ids) == 1:
+        match motions[0]:
+            case "fixed":
+                return ["fixed-base-reduced-tree"]
+            case "free":
+                return ["floating-base-reduced-tree"]
+            case unknown:
+                assert_never(unknown)
+    capabilities = ["reduced-forest"]
+    if "fixed" in motions:
+        capabilities.append("fixed-base-reduced-tree")
+    if "free" in motions:
+        capabilities.append("floating-base-reduced-tree")
+    return capabilities
+
+
+class _IdentifiedPlan(Protocol):
+    @property
+    def plan_id(self) -> str: ...
+
+
+class _CountedPlan(Protocol):
+    @property
+    def count(self) -> int: ...
+
+
+def _optional_count(plan: _CountedPlan | None, /) -> int:
+    return 0 if plan is None else plan.count
+
+
+def _reference_kinematics_id(reference: RigidBodyKinematics, /) -> str:
+    return canonical_fingerprint(
+        {
+            "kind": "robot-reference-kinematics",
+            "values": array_tree_fingerprint(
+                {
+                    "position": np.asarray(reference.position),
+                    "velocity": np.asarray(reference.velocity),
+                    "orientation": np.asarray(reference.orientation),
+                    "angular_velocity": np.asarray(reference.angular_velocity),
+                }
+            ),
+        }
+    )
+
+
+def _append_optional_manifest_entries(
+    components: list[tuple[str, str]],
+    capabilities: list[str],
+    optional_plans: Sequence[tuple[str, _IdentifiedPlan | None, str]],
+    collision: RobotCollisionGeometryPlan | None,
+    /,
+) -> None:
+    for name, plan, capability in optional_plans:
+        if plan is not None:
+            components.append((name, plan.plan_id))
+            if capability not in capabilities:
+                capabilities.append(capability)
+    if collision is not None:
+        components.append(("collision", collision.plan_id))
+        capabilities.append(collision.contact_law)
+        if collision.count:
+            capabilities.append("body-attached-sphere-capsule-collision")
+        if collision.plane_count:
+            capabilities.append("static-plane-collision")
+
+
+def _build_model_manifest(
+    *,
+    particles: ParticleSetPlan,
+    bodies: RigidBodySetPlan,
+    joints: RigidJointGraphPlan,
+    articulation: ReducedArticulationPlan,
+    reference: RigidBodyKinematics,
+    dimensions: DimensionalScaleContract,
+    body_names: RobotNameIDMap,
+    joint_names: RobotNameIDMap,
+    frames: RobotFramePlan,
+    actuators: RobotNameIDMap,
+    graph_sets: _GraphJointSets,
+    tree_ids: set[int],
+    loop_ids: set[int],
+    motors: ScalarJointMotorPlan | None,
+    damping: ScalarJointDampingPlan | None,
+    stops: ReducedJointStopPlan | None,
+    collision: RobotCollisionGeometryPlan | None,
+    loop_joints: RigidJointGraphPlan | None,
+    mimics: MimicJointCouplingPlan | None,
+    armature: JointArmaturePlan | None,
+    drives: ImplicitJointDrivePlan | None,
+    joint_friction: JointFrictionPlan | None,
+    velocity_limits: JointVelocityLimitPlan | None,
+) -> NativeRobotModelManifest:
+    components: list[tuple[str, str]] = [
+        ("particles", particles.plan_id),
+        ("bodies", bodies.plan_id),
+        ("joints", joints.plan_id),
+        ("articulation", articulation.plan_id),
+        ("reference", _reference_kinematics_id(reference)),
+        ("dimensions", dimensions.scale_id),
+        ("body_names", body_names.mapping_id),
+        ("joint_names", joint_names.mapping_id),
+        ("frames", frames.plan_id),
+        ("actuator_names", actuators.mapping_id),
+    ]
+    capabilities = _root_capabilities(articulation)
+    tree_hinge = graph_sets.hinge & tree_ids
+    tree_prismatic = graph_sets.prismatic & tree_ids
+    tree_fixed = graph_sets.fixed & tree_ids
+    tree_ball = graph_sets.ball & tree_ids
+    tree_d6 = graph_sets.d6 & tree_ids
+    if tree_ball:
+        capabilities.append("ball-joint")
+    if tree_d6:
+        capabilities.append("d6-joint")
+    if loop_ids:
+        capabilities.append("closed-loop-bilateral")
+    optional_plans: tuple[tuple[str, _IdentifiedPlan | None, str], ...] = (
+        ("motors", motors, "stateless-scalar-joint-motors"),
+        ("damping", damping, "executed-viscous-joint-damping"),
+        ("stops", stops, "unilateral-joint-stops"),
+        ("loop_joints", loop_joints, "closed-loop-bilateral"),
+        ("mimics", mimics, "mimic-coupling"),
+        ("armature", armature, "joint-armature"),
+        ("drives", drives, "implicit-drives"),
+        ("joint_friction", joint_friction, "joint-friction"),
+        ("velocity_limits", velocity_limits, "velocity-limits"),
+    )
+    _append_optional_manifest_entries(components, capabilities, optional_plans, collision)
+    plane_count = 0 if collision is None else collision.plane_count
+    return NativeRobotModelManifest(
+        (
+            body_names.count,
+            joint_names.count,
+            len(tree_hinge),
+            len(tree_prismatic),
+            len(tree_fixed),
+            frames.count,
+            actuators.count,
+            _optional_count(damping),
+            _optional_count(stops),
+            _optional_count(collision),
+            plane_count,
+        ),
+        capabilities,
+        components,
+        root_count=len(articulation.root_body_ids),
+        ball_count=len(tree_ball),
+        d6_count=len(tree_d6),
+        loop_joint_count=len(loop_ids),
+        mimic_count=_optional_count(mimics),
+        armature_count=_optional_count(armature),
+        drive_count=_optional_count(drives),
+        friction_joint_count=_optional_count(joint_friction),
+        velocity_limit_count=_optional_count(velocity_limits),
+    )
 
 
 class NativeRobotModel(StrictModule, NonTrainableState):
-    """The executable native fixed-base robot model.
+    """The executable native articulated robot model.
 
     ``reference`` is the zero-configuration COM-centered pose used to prepare
     both the joint graph and the articulation. Body IDs equal the IDs of
     ``body_names`` and joint IDs those of ``joint_names``. ``motors`` rows are
-    in ``actuator_names`` ID order. ``dof_armature`` holds optional nonnegative
-    diagonal reflected joint inertia in prepared articulation DOF order.
-    Optional components are ``None`` when the model does not execute them;
-    nothing is inferred from source limits.
+    in ``actuator_names`` ID order. Optional components are ``None`` when the
+    model does not execute them; nothing is inferred from source limits.
     """
 
     particles: ParticleSetPlan
@@ -719,7 +1048,12 @@ class NativeRobotModel(StrictModule, NonTrainableState):
     stops: ReducedJointStopPlan | None
     collision: RobotCollisionGeometryPlan | None
     manifest: NativeRobotModelManifest
-    dof_armature: Array | None
+    loop_joints: RigidJointGraphPlan | None
+    mimics: MimicJointCouplingPlan | None
+    armature: JointArmaturePlan | None
+    drives: ImplicitJointDrivePlan | None
+    joint_friction: JointFrictionPlan | None
+    velocity_limits: JointVelocityLimitPlan | None
 
     @checked
     def __init__(
@@ -740,129 +1074,59 @@ class NativeRobotModel(StrictModule, NonTrainableState):
         damping: ScalarJointDampingPlan | None = None,
         stops: ReducedJointStopPlan | None = None,
         collision: RobotCollisionGeometryPlan | None = None,
-        dof_armature: ArrayLike | None = None,
+        loop_joints: RigidJointGraphPlan | None = None,
+        mimics: MimicJointCouplingPlan | None = None,
+        armature: JointArmaturePlan | None = None,
+        drives: ImplicitJointDrivePlan | None = None,
+        joint_friction: JointFrictionPlan | None = None,
+        velocity_limits: JointVelocityLimitPlan | None = None,
     ) -> None:
         actuators = RobotNameIDMap(()) if actuator_names is None else actuator_names
-        body_ids = np.asarray(particles.particle_ids, dtype=np.int64)
-        if body_ids.tolist() != list(body_names.ids):
-            raise ValueError("Particle IDs must equal the body-name IDs in order.")
-        body_set = set(body_names.ids)
-        count = body_names.count
-        if (
-            np.asarray(bodies.material_ids).shape != (count,)
-            or reference.position.shape != (count, 3)
-            or reference.velocity.shape != (count, 3)
-            or reference.orientation.shape != (count, 4)
-            or reference.angular_velocity.shape != (count, 3)
-        ):
-            raise ValueError("Body plans and reference kinematics must share capacity.")
-        if particles.ambient_dimension != 3:
-            raise ValueError("Native robot models are three-dimensional.")
-        root = articulation.root_body_id
-        if root not in body_set:
-            raise ValueError("The articulation root is not a declared body.")
-        root_index = body_names.ids.index(root)
-        if not bool(np.asarray(bodies.fixed_mask)[root_index]):
-            raise ValueError("The articulation root must be a fixed body.")
-        if not float(np.asarray(particles.masses)[root_index]) > 0.0:
-            raise ValueError(
-                "A massless world anchor is not a supported native root; declare "
-                "a physical fixed base link with its own mass properties."
-            )
-        fixed, hinge, prismatic = _graph_joint_ids(joints)
-        graph_joints = fixed | hinge | prismatic
-        if sorted(graph_joints) != list(joint_names.ids):
-            raise ValueError("Joint-graph IDs must equal the joint-name IDs.")
-        if {int(item) for item in np.asarray(articulation.joint_ids)} != graph_joints:
-            raise ValueError("The articulation must select every joint-graph edge.")
-        scalar = hinge | prismatic
-        armature = _validated_dof_armature(dof_armature, len(scalar))
-        if (motors is None) != (actuators.count == 0):
-            raise ValueError(
-                "motors and non-empty actuator_names must be supplied together."
-            )
-        if motors is not None:
-            if motors.count != actuators.count:
-                raise ValueError("motors must have one row per actuator name.")
-            _require_scalar_joints("motors", motors.joint_ids, scalar)
-        if damping is not None:
-            _require_scalar_joints("damping", damping.joint_ids, scalar)
-        if stops is not None:
-            _require_scalar_joints("stops", stops.joint_ids, scalar)
-        _require_bodies("frames", frames.body_ids, body_set)
-        if collision is not None:
-            _require_bodies("collision primitives", collision.body_ids, body_set)
-            _require_bodies(
-                "excluded collision body pairs", collision.excluded_body_pairs, body_set
-            )
-        # One string identity covering the array signature and content digest.
-        reference_id = canonical_fingerprint(
-            {
-                "kind": "robot-reference-kinematics",
-                "values": array_tree_fingerprint(
-                    {
-                        "position": np.asarray(reference.position),
-                        "velocity": np.asarray(reference.velocity),
-                        "orientation": np.asarray(reference.orientation),
-                        "angular_velocity": np.asarray(reference.angular_velocity),
-                    }
-                ),
-            }
+        body_set = _validate_model_bodies(particles, bodies, reference, body_names)
+        _validate_model_roots(particles, bodies, articulation, body_names, body_set)
+        graph_sets, tree_ids, loop_ids = _validate_model_joints(
+            joints, articulation, joint_names, loop_joints
         )
-        components = [
-            ("particles", particles.plan_id),
-            ("bodies", bodies.plan_id),
-            ("joints", joints.plan_id),
-            ("articulation", articulation.plan_id),
-            ("reference", reference_id),
-            ("dimensions", dimensions.scale_id),
-            ("body_names", body_names.mapping_id),
-            ("joint_names", joint_names.mapping_id),
-            ("frames", frames.plan_id),
-            ("actuator_names", actuators.mapping_id),
-        ]
-        capabilities = ["fixed-base-reduced-tree"]
-        if motors is not None:
-            components.append(("motors", motors.plan_id))
-            capabilities.append("stateless-scalar-joint-motors")
-        if damping is not None:
-            components.append(("damping", damping.plan_id))
-            capabilities.append("executed-viscous-joint-damping")
-        if stops is not None:
-            components.append(("stops", stops.plan_id))
-            capabilities.append("unilateral-joint-stops")
-        if collision is not None:
-            components.append(("collision", collision.plan_id))
-            capabilities.append(collision.contact_law)
-            if collision.count:
-                capabilities.append("body-attached-sphere-capsule-collision")
-            if collision.plane_count:
-                capabilities.append("static-plane-collision")
-        if armature is not None and bool(np.any(armature > 0.0)):
-            armature_id = canonical_fingerprint(
-                {
-                    "kind": "robot-dof-armature",
-                    "values": array_tree_fingerprint(armature),
-                }
-            )
-            components.append(("dof_armature", armature_id))
-            capabilities.append("reflected-joint-armature")
-        manifest = NativeRobotModelManifest(
-            (
-                count,
-                joint_names.count,
-                len(hinge),
-                len(prismatic),
-                len(fixed),
-                frames.count,
-                actuators.count,
-                0 if damping is None else damping.count,
-                0 if stops is None else stops.count,
-                0 if collision is None else collision.count,
-                0 if collision is None else collision.plane_count,
-            ),
-            capabilities,
-            components,
+        _validate_optional_plans(
+            actuators=actuators,
+            motors=motors,
+            damping=damping,
+            stops=stops,
+            frames=frames,
+            collision=collision,
+            mimics=mimics,
+            armature=armature,
+            drives=drives,
+            joint_friction=joint_friction,
+            velocity_limits=velocity_limits,
+            scalar_tree=graph_sets.scalar_ids & tree_ids,
+            nonfixed_tree=graph_sets.nonfixed_ids & tree_ids,
+            body_set=body_set,
+        )
+        manifest = _build_model_manifest(
+            particles=particles,
+            bodies=bodies,
+            joints=joints,
+            articulation=articulation,
+            reference=reference,
+            dimensions=dimensions,
+            body_names=body_names,
+            joint_names=joint_names,
+            frames=frames,
+            actuators=actuators,
+            graph_sets=graph_sets,
+            tree_ids=tree_ids,
+            loop_ids=loop_ids,
+            motors=motors,
+            damping=damping,
+            stops=stops,
+            collision=collision,
+            loop_joints=loop_joints,
+            mimics=mimics,
+            armature=armature,
+            drives=drives,
+            joint_friction=joint_friction,
+            velocity_limits=velocity_limits,
         )
         self.particles = particles
         self.bodies = bodies
@@ -879,7 +1143,12 @@ class NativeRobotModel(StrictModule, NonTrainableState):
         self.stops = stops
         self.collision = collision
         self.manifest = manifest
-        self.dof_armature = None if armature is None else jnp.asarray(armature)
+        self.loop_joints = loop_joints
+        self.mimics = mimics
+        self.armature = armature
+        self.drives = drives
+        self.joint_friction = joint_friction
+        self.velocity_limits = velocity_limits
 
     @property
     def model_id(self) -> str:
@@ -903,8 +1172,14 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
     damping: PreparedScalarJointDamping | None
     stops: PreparedReducedJointStops | None
     collision: ArticulatedCollisionGeometry | None
-    dof_armature: Array | None
     prepared_id: str = eqx.field(static=True)
+    prepared_loop_joints: PreparedRigidJointGraph | None
+    mimics: MimicJointCouplingPlan | None
+    prepared_armature: PreparedJointArmature | None
+    prepared_drives: PreparedImplicitJointDrives | None
+    prepared_joint_friction: PreparedJointFriction | None
+    prepared_velocity_limits: PreparedJointVelocityLimits | None
+    loop_joint_ids: tuple[int, ...] = eqx.field(static=True)
 
     @checked
     def __init__(self, model: NativeRobotModel, /, *, maximum_turns: int = 1024) -> None:
@@ -927,6 +1202,27 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
         collision = (
             None if model.collision is None else model.collision.prepare(articulation)
         )
+        prepared_loop_joints = (
+            None
+            if model.loop_joints is None
+            else model.loop_joints.prepare(bodies, reference)
+        )
+        prepared_armature = (
+            None if model.armature is None else model.armature.prepare(articulation)
+        )
+        prepared_drives = (
+            None if model.drives is None else model.drives.prepare(articulation)
+        )
+        prepared_joint_friction = (
+            None
+            if model.joint_friction is None
+            else model.joint_friction.prepare(articulation)
+        )
+        prepared_velocity_limits = (
+            None
+            if model.velocity_limits is None
+            else model.velocity_limits.prepare(articulation)
+        )
         self.model = model
         self.particles = particles
         self.bodies = bodies
@@ -938,15 +1234,52 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
         self.damping = damping
         self.stops = stops
         self.collision = collision
-        self.dof_armature = model.dof_armature
+        self.prepared_loop_joints = prepared_loop_joints
+        self.mimics = model.mimics
+        self.prepared_armature = prepared_armature
+        self.prepared_drives = prepared_drives
+        self.prepared_joint_friction = prepared_joint_friction
+        self.prepared_velocity_limits = prepared_velocity_limits
+        self.loop_joint_ids = articulation.loop_joint_ids
         self.prepared_id = canonical_fingerprint(
             {
                 "kind": "prepared-native-robot-model",
                 "model": model.model_id,
                 "articulation": articulation.prepared_id,
                 "coordinates": coordinates.prepared_id,
+                "loop_joints": (
+                    None
+                    if prepared_loop_joints is None
+                    else prepared_loop_joints.prepared_id
+                ),
+                "armature": (
+                    None if prepared_armature is None else prepared_armature.prepared_id
+                ),
+                "drives": (
+                    None if prepared_drives is None else prepared_drives.prepared_id
+                ),
+                "joint_friction": (
+                    None
+                    if prepared_joint_friction is None
+                    else prepared_joint_friction.prepared_id
+                ),
+                "velocity_limits": (
+                    None
+                    if prepared_velocity_limits is None
+                    else prepared_velocity_limits.prepared_id
+                ),
             }
         )
+
+    def _armature_diagonal(self, dtype: np.dtype, /) -> Array | None:
+        if self.prepared_armature is None:
+            return None
+        target = (
+            dtype
+            if np.issubdtype(dtype, np.floating)
+            else self.prepared_armature.default_dtype
+        )
+        return self.prepared_armature.diagonal_augmentation(target)
 
     def prepare_mass(
         self,
@@ -960,15 +1293,21 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
         return prepare_articulated_mass(
             self.articulation,
             configuration,
+            diagonal_augmentation=self._armature_diagonal(
+                np.dtype(self.articulation.reference_position.dtype)
+            ),
             policy=policy,
-            dof_armature=self.dof_armature,
         )
 
     def mass_matrix(self, configuration: ArrayLike, /) -> ReducedMassMatrixResult:
-        """Materialize ``M(q) + diag(dof_armature)`` with SPD evidence."""
+        """Materialize ``M(q) + diag(armature)`` with SPD evidence."""
 
         return reduced_mass_matrix(
-            self.articulation, configuration, dof_armature=self.dof_armature
+            self.articulation,
+            configuration,
+            diagonal_augmentation=self._armature_diagonal(
+                np.dtype(self.articulation.reference_position.dtype)
+            ),
         )
 
     def energy(
@@ -985,7 +1324,9 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
             configuration,
             velocity,
             gravity,
-            dof_armature=self.dof_armature,
+            diagonal_augmentation=self._armature_diagonal(
+                np.dtype(self.articulation.reference_position.dtype)
+            ),
         )
 
     def bias_terms(
@@ -1002,7 +1343,6 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
             configuration,
             velocity,
             gravity,
-            dof_armature=self.dof_armature,
         )
 
     def inverse_dynamics(
@@ -1025,8 +1365,10 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
             acceleration,
             gravity,
             external_load=external_load,
+            diagonal_augmentation=self._armature_diagonal(
+                np.dtype(self.articulation.reference_position.dtype)
+            ),
             power_tolerance=power_tolerance,
-            dof_armature=self.dof_armature,
         )
 
     def forward_dynamics(
@@ -1050,21 +1392,92 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
             generalized_effort,
             gravity,
             external_load=external_load,
+            diagonal_augmentation=self._armature_diagonal(
+                np.dtype(self.articulation.reference_position.dtype)
+            ),
             residual_tolerance=residual_tolerance,
             mass_policy=mass_policy,
-            dof_armature=self.dof_armature,
         )
 
 
-type NativeTreeJointKind = Literal["fixed", "hinge", "prismatic"]
+type NativeTreeJointKind = Literal["fixed", "hinge", "prismatic", "ball", "d6"]
+type _RotationMatrix3 = tuple[
+    tuple[float, float, float],
+    tuple[float, float, float],
+    tuple[float, float, float],
+]
+
+
+def _validate_rotation_frame(value: ArrayLike, /) -> _RotationMatrix3:
+    matrix = np.asarray(value, dtype=np.float64)
+    if matrix.shape != (3, 3) or not np.all(np.isfinite(matrix)):
+        raise ValueError("reference_frame must be a finite (3, 3) rotation matrix.")
+    if not np.allclose(matrix.T @ matrix, np.eye(3, dtype=np.float64), atol=1.0e-6):
+        raise ValueError("reference_frame must be orthogonal.")
+    if abs(float(np.linalg.det(matrix)) - 1.0) > 1.0e-6:
+        raise ValueError("reference_frame must be a proper SO(3) rotation.")
+    return (
+        (float(matrix[0, 0]), float(matrix[0, 1]), float(matrix[0, 2])),
+        (float(matrix[1, 0]), float(matrix[1, 1]), float(matrix[1, 2])),
+        (float(matrix[2, 0]), float(matrix[2, 1]), float(matrix[2, 2])),
+    )
+
+
+def _validate_translation_mask(
+    translation_mask: tuple[bool, bool, bool], /
+) -> tuple[bool, bool, bool]:
+    if (
+        not isinstance(translation_mask, tuple)
+        or len(translation_mask) != 3
+        or not all(isinstance(flag, bool | np.bool_) for flag in translation_mask)
+    ):
+        raise TypeError("translation_mask must be a 3-tuple of booleans.")
+    return (
+        bool(translation_mask[0]),
+        bool(translation_mask[1]),
+        bool(translation_mask[2]),
+    )
+
+
+def _validate_tree_joint_geometry(
+    kind: NativeTreeJointKind,
+    axis: np.ndarray,
+    translation_mask: tuple[bool, bool, bool],
+    rotation_mode: D6RotationMode,
+    reference_frame: _RotationMatrix3 | None,
+    /,
+) -> None:
+    has_d6_options = (
+        translation_mask != (False, False, False)
+        or rotation_mode != "none"
+        or reference_frame is not None
+    )
+    match kind:
+        case "fixed" | "ball":
+            if has_d6_options:
+                raise ValueError(
+                    "translation_mask, rotation_mode, and reference_frame apply only to d6 joints."
+                )
+        case "hinge" | "prismatic":
+            if abs(float(np.linalg.norm(axis)) - 1.0) > _UNIT_TOLERANCE:
+                raise ValueError("Hinge and prismatic joint axes must be unit vectors.")
+            if has_d6_options:
+                raise ValueError(
+                    "translation_mask, rotation_mode, and reference_frame apply only to d6 joints."
+                )
+        case "d6":
+            pass
+        case unknown:
+            assert_never(unknown)
 
 
 class NativeTreeJoint(StrictModule, NonTrainableState):
-    """One oriented tree edge at the zero configuration, in world coordinates.
+    """One oriented tree or loop edge at the zero configuration, in world coordinates.
 
     ``anchor`` is the joint point and ``axis`` the unit hinge/slide axis of
-    the zero configuration; both are ignored for fixed joints, whose child is
-    welded at its reference pose.
+    the zero configuration. For ``d6`` joints, ``translation_mask``,
+    ``rotation_mode``, and ``reference_frame`` select the local free DOFs and
+    proper SO(3) joint frame in world reference coordinates.
     """
 
     name: str = eqx.field(static=True)
@@ -1073,6 +1486,9 @@ class NativeTreeJoint(StrictModule, NonTrainableState):
     child: str = eqx.field(static=True)
     anchor: tuple[float, float, float] = eqx.field(static=True)
     axis: tuple[float, float, float] = eqx.field(static=True)
+    translation_mask: tuple[bool, bool, bool] = eqx.field(static=True)
+    rotation_mode: D6RotationMode = eqx.field(static=True)
+    reference_frame: _RotationMatrix3 | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -1084,12 +1500,19 @@ class NativeTreeJoint(StrictModule, NonTrainableState):
         *,
         anchor: Sequence[float] = (0.0, 0.0, 0.0),
         axis: Sequence[float] = (1.0, 0.0, 0.0),
+        translation_mask: tuple[bool, bool, bool] = (False, False, False),
+        rotation_mode: D6RotationMode = "none",
+        reference_frame: ArrayLike | None = None,
     ) -> None:
         kind_ = parse(kind, NativeTreeJointKind, "kind")
+        mode_ = parse(rotation_mode, D6RotationMode, "rotation_mode")
+        mask_ = _validate_translation_mask(translation_mask)
         anchor_ = _host_points(np.asarray(anchor)[None, :], 1, 3, "anchor")[0]
         axis_ = _host_points(np.asarray(axis)[None, :], 1, 3, "axis")[0]
-        if kind_ != "fixed" and abs(float(np.linalg.norm(axis_)) - 1.0) > _UNIT_TOLERANCE:
-            raise ValueError("Hinge and prismatic joint axes must be unit vectors.")
+        frame_: _RotationMatrix3 | None = (
+            None if reference_frame is None else _validate_rotation_frame(reference_frame)
+        )
+        _validate_tree_joint_geometry(kind_, axis_, mask_, mode_, frame_)
         if not str(name) or not str(parent) or not str(child) or parent == child:
             raise ValueError("Tree joints need a name and two distinct body names.")
         self.name = str(name)
@@ -1098,6 +1521,9 @@ class NativeTreeJoint(StrictModule, NonTrainableState):
         self.child = str(child)
         self.anchor = (float(anchor_[0]), float(anchor_[1]), float(anchor_[2]))
         self.axis = (float(axis_[0]), float(axis_[1]), float(axis_[2]))
+        self.translation_mask = mask_
+        self.rotation_mode = mode_
+        self.reference_frame = frame_
 
 
 def _joint_set_arrays(
@@ -1116,35 +1542,226 @@ def _joint_set_arrays(
     )
 
 
-def _resolved_tree_armature(
-    dof_armature: ArrayLike | Mapping[str, float] | None,
-    articulation: ReducedArticulationPlan,
+def _d6_joint_plan(
+    joints: Sequence[NativeTreeJoint],
     joint_names: RobotNameIDMap,
-    moving_joint_names: set[str],
-    scalar_ids: set[int],
+    body_names: RobotNameIDMap,
     /,
-) -> np.ndarray | ArrayLike | None:
-    if dof_armature is None or not isinstance(dof_armature, Mapping):
-        return dof_armature
-    unknown = sorted(set(str(key) for key in dof_armature) - moving_joint_names)
-    if unknown:
+) -> D6JointSetPlan | None:
+    if not joints:
+        return None
+    ordered = sorted(joints, key=lambda joint: joint.name)
+    mask = ordered[0].translation_mask
+    mode = ordered[0].rotation_mode
+    if any(
+        joint.translation_mask != mask or joint.rotation_mode != mode
+        for joint in ordered[1:]
+    ):
         raise ValueError(
-            f"dof_armature must reference hinge or prismatic joints: {unknown!r}."
+            "All d6 joints in one native robot model must share translation_mask and rotation_mode."
         )
-    by_name: dict[str, float] = {}
-    for key, value in dof_armature.items():
-        amount = float(value)
-        if not math.isfinite(amount) or amount < 0.0:
-            raise ValueError(f"dof_armature for {key!r} must be finite and nonnegative.")
-        by_name[str(key)] = amount
-    ordered_ids = _canonical_moving_joint_ids(articulation, scalar_ids)
-    return np.asarray(
+    arrays = _joint_set_arrays(ordered, joint_names, body_names)
+    frames = np.stack(
         [
-            by_name.get(joint_names.name_for_id(identifier), 0.0)
-            for identifier in ordered_ids
+            np.eye(3, dtype=np.float64)
+            if joint.reference_frame is None
+            else np.asarray(joint.reference_frame, dtype=np.float64)
+            for joint in ordered
         ],
-        dtype=np.float64,
+        axis=0,
     )
+    return D6JointSetPlan(
+        arrays[0],
+        arrays[1],
+        arrays[2],
+        arrays[3],
+        reference_frames=frames,
+        translation_mask=mask,
+        rotation_mode=mode,
+    )
+
+
+def _build_joint_graph(
+    joints: Sequence[NativeTreeJoint],
+    joint_names: RobotNameIDMap,
+    body_names: RobotNameIDMap,
+    /,
+    *,
+    allow_redundant_constraints: bool = False,
+) -> RigidJointGraphPlan:
+    fixed: list[NativeTreeJoint] = []
+    ball: list[NativeTreeJoint] = []
+    hinge: list[NativeTreeJoint] = []
+    prismatic: list[NativeTreeJoint] = []
+    d6: list[NativeTreeJoint] = []
+    for joint in joints:
+        match joint.kind:
+            case "fixed":
+                fixed.append(joint)
+            case "ball":
+                ball.append(joint)
+            case "hinge":
+                hinge.append(joint)
+            case "prismatic":
+                prismatic.append(joint)
+            case "d6":
+                d6.append(joint)
+            case unknown:
+                assert_never(unknown)
+    fixed_arrays = _joint_set_arrays(fixed, joint_names, body_names)
+    ball_arrays = _joint_set_arrays(ball, joint_names, body_names)
+    hinge_arrays = _joint_set_arrays(hinge, joint_names, body_names)
+    prismatic_arrays = _joint_set_arrays(prismatic, joint_names, body_names)
+    return RigidJointGraphPlan(
+        fixed=None if not fixed else FixedJointSetPlan(*fixed_arrays[:3]),
+        ball=None if not ball else BallJointSetPlan(*ball_arrays[:4]),
+        hinge=None if not hinge else HingeJointSetPlan(*hinge_arrays),
+        prismatic=None if not prismatic else PrismaticJointSetPlan(*prismatic_arrays),
+        d6=_d6_joint_plan(d6, joint_names, body_names),
+        allow_redundant_constraints=allow_redundant_constraints,
+    )
+
+
+def _resolve_tree_roots(
+    root_body: str,
+    root_motion: ArticulationRootMotion,
+    root_body_names: Sequence[str] | None,
+    root_motions: Sequence[ArticulationRootMotion] | None,
+    known_bodies: frozenset[str],
+    /,
+) -> tuple[tuple[str, ...], tuple[ArticulationRootMotion, ...]]:
+    single_motion = parse(root_motion, ArticulationRootMotion, "root_motion")
+    if root_body_names is None:
+        names = (str(root_body),)
+    else:
+        names = tuple(str(name) for name in root_body_names)
+        if not names or len(set(names)) != len(names):
+            raise ValueError("root_body_names must be nonempty and unique.")
+        if names[0] != str(root_body):
+            raise ValueError("root_body_names[0] must equal root_body.")
+    if any(name not in known_bodies for name in names):
+        raise ValueError("Root bodies must reference declared bodies.")
+    if root_motions is None:
+        motions: tuple[ArticulationRootMotion, ...] = (single_motion,) * len(names)
+    else:
+        if isinstance(root_motions, (str, bytes)):
+            raise TypeError("root_motions must be a sequence of ArticulationRootMotion.")
+        motions = tuple(
+            parse(motion, ArticulationRootMotion, "root_motions")
+            for motion in root_motions
+        )
+        if len(motions) != len(names):
+            raise ValueError("root_motions must match root_body_names length.")
+        if single_motion != "fixed" and motions[0] != single_motion:
+            raise ValueError("root_motion conflicts with root_motions[0].")
+    return names, motions
+
+
+class _ValidatedTreeInputs(NamedTuple):
+    joints: tuple[NativeTreeJoint, ...]
+    loop_joints: tuple[NativeTreeJoint, ...]
+    mass: np.ndarray
+    inertia: np.ndarray
+    position: np.ndarray
+    orientation: np.ndarray
+    resolved_roots: tuple[str, ...]
+    resolved_motions: tuple[ArticulationRootMotion, ...]
+    joint_names: RobotNameIDMap
+
+
+def _validate_tree_lowering_inputs(
+    body_names: RobotNameIDMap,
+    masses: ArrayLike,
+    inertia_body: ArrayLike,
+    reference_position: ArrayLike,
+    reference_orientation: ArrayLike,
+    root_body: str,
+    root_motion: ArticulationRootMotion,
+    root_body_names: Sequence[str] | None,
+    root_motions: Sequence[ArticulationRootMotion] | None,
+    joints: Sequence[NativeTreeJoint],
+    loop_joints: Sequence[NativeTreeJoint],
+    /,
+) -> _ValidatedTreeInputs:
+    if not isinstance(body_names, RobotNameIDMap):
+        raise TypeError("body_names must be a RobotNameIDMap.")
+    joints_ = tuple(joints)
+    loop_joints_ = tuple(loop_joints)
+    all_joints = (*joints_, *loop_joints_)
+    if not all(isinstance(joint, NativeTreeJoint) for joint in all_joints):
+        raise TypeError("joints and loop_joints must contain NativeTreeJoint values.")
+    count = body_names.count
+    mass = _host_vector(masses, count, "masses")
+    inertia = np.asarray(inertia_body, dtype=np.float64)
+    if inertia.shape != (count, 3, 3) or not np.all(np.isfinite(inertia)):
+        raise ValueError(f"inertia_body must be finite with shape ({count}, 3, 3).")
+    position = _host_points(reference_position, count, 3, "reference_position")
+    orientation = _host_points(reference_orientation, count, 4, "reference_orientation")
+    if np.any(np.abs(np.linalg.norm(orientation, axis=-1) - 1.0) > _UNIT_TOLERANCE):
+        raise ValueError("Reference orientations must be unit quaternions.")
+    known = frozenset(body_names.names)
+    resolved_roots, resolved_motions = _resolve_tree_roots(
+        root_body, root_motion, root_body_names, root_motions, known
+    )
+    if any(joint.parent not in known or joint.child not in known for joint in all_joints):
+        raise ValueError("Tree and loop joints must reference declared bodies.")
+    joint_names = RobotNameIDMap(tuple(sorted(joint.name for joint in all_joints)))
+    return _ValidatedTreeInputs(
+        joints_,
+        loop_joints_,
+        mass,
+        inertia,
+        position,
+        orientation,
+        resolved_roots,
+        resolved_motions,
+        joint_names,
+    )
+
+
+def _lower_body_plans(
+    name: str,
+    body_names: RobotNameIDMap,
+    validated: _ValidatedTreeInputs,
+    /,
+) -> tuple[ParticleSetPlan, RigidBodySetPlan, RigidBodyKinematics, tuple[int, ...]]:
+    count = body_names.count
+    body_ids = np.asarray(body_names.ids, dtype=np.int64)
+    fixed_root_ids = {
+        int(body_names.id_for_name(root_name))
+        for root_name, motion in zip(
+            validated.resolved_roots, validated.resolved_motions, strict=True
+        )
+        if motion == "fixed"
+    }
+    fixed_mask = np.asarray(
+        [int(body_id) in fixed_root_ids for body_id in body_ids], dtype=np.bool_
+    )
+    particles = ParticleSetPlan(
+        body_ids,
+        validated.mass,
+        ambient_dimension=3,
+        name=f"{name}-links",
+        domain_labels=("rigid_body", "robot_link"),
+        coordinate_dtype="float64",
+    )
+    bodies = RigidBodySetPlan(
+        np.zeros((count,), dtype=np.int64),
+        validated.inertia,
+        fixed_mask=fixed_mask,
+        name=f"{name}-rigid-bodies",
+    )
+    position_array = jnp.asarray(validated.position)
+    reference = RigidBodyKinematics(
+        position_array,
+        jnp.zeros((count, 3), dtype=position_array.dtype),
+        jnp.asarray(validated.orientation),
+        jnp.zeros((count, 3), dtype=position_array.dtype),
+    )
+    root_ids = tuple(
+        int(body_names.id_for_name(root_name)) for root_name in validated.resolved_roots
+    )
+    return particles, bodies, reference, root_ids
 
 
 def lower_native_robot_tree(
@@ -1160,95 +1777,87 @@ def lower_native_robot_tree(
     frames: RobotFramePlan,
     /,
     *,
+    root_motion: ArticulationRootMotion = "fixed",
+    root_body_names: Sequence[str] | None = None,
+    root_motions: Sequence[ArticulationRootMotion] | None = None,
+    loop_joints: Sequence[NativeTreeJoint] = (),
     actuator_names: RobotNameIDMap | None = None,
     motors: ScalarJointMotorPlan | None = None,
     damping: ScalarJointDampingPlan | None = None,
     stops: ReducedJointStopPlan | None = None,
     collision: RobotCollisionGeometryPlan | None = None,
-    dof_armature: ArrayLike | Mapping[str, float] | None = None,
+    mimics: MimicJointCouplingPlan | None = None,
+    armature: JointArmaturePlan | None = None,
+    drives: ImplicitJointDrivePlan | None = None,
+    joint_friction: JointFrictionPlan | None = None,
+    velocity_limits: JointVelocityLimitPlan | None = None,
 ) -> NativeRobotModel:
-    """Lower a fixed-base tree of COM-centered bodies into a native model.
+    """Lower a rooted tree or multi-root forest of COM-centered bodies into a native model.
 
     This is the one shared host lowering for source adapters. Arrays are in
     ``body_names`` ID order: masses, COM inertia tensors in body axes, and the
     zero-configuration COM positions and scalar-first body orientations.
     ``joints`` are in the source traversal order used for the articulation;
-    joint IDs are the ranks of the sorted joint names. Only ``root_body`` is
-    fixed. Body and joint IDs used by the optional components must be the
-    ``body_names``/sorted-joint-name IDs. ``dof_armature`` may be an array in
-    prepared DOF order or a mapping from moving joint name to nonnegative
-    diagonal armature.
+    joint IDs are the ranks of the sorted joint names across tree and loop
+    edges. Fixed roots receive ``fixed_mask=True``; free roots receive
+    ``fixed_mask=False`` and 6-DOF SE(3) root coordinates.
     """
 
-    if not isinstance(body_names, RobotNameIDMap):
-        raise TypeError("body_names must be a RobotNameIDMap.")
-    joints_ = tuple(joints)
-    if not all(isinstance(joint, NativeTreeJoint) for joint in joints_):
-        raise TypeError("joints must contain NativeTreeJoint values.")
-    count = body_names.count
-    mass = _host_vector(masses, count, "masses")
-    inertia = np.asarray(inertia_body, dtype=np.float64)
-    if inertia.shape != (count, 3, 3) or not np.all(np.isfinite(inertia)):
-        raise ValueError(f"inertia_body must be finite with shape ({count}, 3, 3).")
-    position = _host_points(reference_position, count, 3, "reference_position")
-    orientation = _host_points(reference_orientation, count, 4, "reference_orientation")
-    if np.any(np.abs(np.linalg.norm(orientation, axis=-1) - 1.0) > _UNIT_TOLERANCE):
-        raise ValueError("Reference orientations must be unit quaternions.")
-    joint_names = RobotNameIDMap(tuple(sorted(joint.name for joint in joints_)))
-    known = frozenset(body_names.names)
-    if root_body not in known or any(
-        joint.parent not in known or joint.child not in known for joint in joints_
-    ):
-        raise ValueError("Tree joints and the root must reference declared bodies.")
-    body_ids = np.asarray(body_names.ids, dtype=np.int64)
-    particles = ParticleSetPlan(
-        body_ids,
-        mass,
-        ambient_dimension=3,
-        name=f"{name}-links",
-        domain_labels=("rigid_body", "robot_link"),
-        coordinate_dtype="float64",
+    validated = _validate_tree_lowering_inputs(
+        body_names,
+        masses,
+        inertia_body,
+        reference_position,
+        reference_orientation,
+        root_body,
+        root_motion,
+        root_body_names,
+        root_motions,
+        joints,
+        loop_joints,
     )
-    bodies = RigidBodySetPlan(
-        np.zeros((count,), dtype=np.int64),
-        inertia,
-        fixed_mask=body_ids == int(body_names.id_for_name(root_body)),
-        name=f"{name}-rigid-bodies",
+    particles, bodies, reference, root_ids = _lower_body_plans(
+        name, body_names, validated
     )
-    reference = RigidBodyKinematics(
-        jnp.asarray(position),
-        jnp.zeros((count, 3), dtype=jnp.asarray(position).dtype),
-        jnp.asarray(orientation),
-        jnp.zeros((count, 3), dtype=jnp.asarray(position).dtype),
+    all_joints = (*validated.joints, *validated.loop_joints)
+    graph = _build_joint_graph(
+        all_joints,
+        validated.joint_names,
+        body_names,
+        allow_redundant_constraints=bool(validated.loop_joints),
     )
-    groups: dict[NativeTreeJointKind, list[NativeTreeJoint]] = {
-        "fixed": [],
-        "hinge": [],
-        "prismatic": [],
-    }
-    for joint in joints_:
-        groups[joint.kind].append(joint)
-    fixed = groups["fixed"]
-    hinge = groups["hinge"]
-    prismatic = groups["prismatic"]
-    fixed_arrays = _joint_set_arrays(fixed, joint_names, body_names)
-    hinge_arrays = _joint_set_arrays(hinge, joint_names, body_names)
-    prismatic_arrays = _joint_set_arrays(prismatic, joint_names, body_names)
-    graph = RigidJointGraphPlan(
-        fixed=None if not fixed else FixedJointSetPlan(*fixed_arrays[:3]),
-        hinge=None if not hinge else HingeJointSetPlan(*hinge_arrays),
-        prismatic=None if not prismatic else PrismaticJointSetPlan(*prismatic_arrays),
+    loop_graph = (
+        None
+        if not validated.loop_joints
+        else _build_joint_graph(
+            validated.loop_joints,
+            validated.joint_names,
+            body_names,
+            allow_redundant_constraints=True,
+        )
+    )
+    loop_ids = tuple(
+        int(validated.joint_names.id_for_name(joint.name))
+        for joint in sorted(validated.loop_joints, key=lambda item: item.name)
     )
     articulation = ReducedArticulationPlan(
-        int(body_names.id_for_name(root_body)),
-        np.asarray([joint_names.id_for_name(joint.name) for joint in joints_], np.int64),
-        np.asarray([body_names.id_for_name(joint.parent) for joint in joints_], np.int64),
-        np.asarray([body_names.id_for_name(joint.child) for joint in joints_], np.int64),
-    )
-    moving_names = {joint.name for joint in hinge + prismatic}
-    scalar_ids = {int(joint_names.id_for_name(item)) for item in moving_names}
-    resolved_armature = _resolved_tree_armature(
-        dof_armature, articulation, joint_names, moving_names, scalar_ids
+        root_ids[0],
+        np.asarray(
+            [validated.joint_names.id_for_name(joint.name) for joint in validated.joints],
+            np.int64,
+        ),
+        np.asarray(
+            [body_names.id_for_name(joint.parent) for joint in validated.joints],
+            np.int64,
+        ),
+        np.asarray(
+            [body_names.id_for_name(joint.child) for joint in validated.joints],
+            np.int64,
+        ),
+        root_motion=validated.resolved_motions[0],
+        root_body_ids=None if len(root_ids) == 1 else root_ids,
+        root_motions=None if len(root_ids) == 1 else validated.resolved_motions,
+        loop_joint_ids=loop_ids,
     )
     return NativeRobotModel(
         particles,
@@ -1258,14 +1867,19 @@ def lower_native_robot_tree(
         reference,
         dimensions,
         body_names,
-        joint_names,
+        validated.joint_names,
         frames,
         actuator_names=actuator_names,
         motors=motors,
         damping=damping,
         stops=stops,
         collision=collision,
-        dof_armature=resolved_armature,
+        loop_joints=loop_graph,
+        mimics=mimics,
+        armature=armature,
+        drives=drives,
+        joint_friction=joint_friction,
+        velocity_limits=velocity_limits,
     )
 
 
@@ -1352,56 +1966,389 @@ def _validated_extra_frames(
     return tuple(parsed)
 
 
-def _extract_tree_joints(model: NativeRobotModel, /) -> tuple[NativeTreeJoint, ...]:
-    """Reconstruct `NativeTreeJoint` edges in the model's articulation order."""
+class _JointSpec(NamedTuple):
+    kind: NativeTreeJointKind
+    left_body_id: int
+    right_body_id: int
+    anchor: np.ndarray
+    axis: np.ndarray
+    translation_mask: tuple[bool, bool, bool]
+    rotation_mode: D6RotationMode
+    reference_frame: np.ndarray | None
 
-    by_id: dict[int, tuple[NativeTreeJointKind, np.ndarray, np.ndarray]] = {}
+
+def _tree_joint_from_spec(
+    name: str,
+    parent: str,
+    child: str,
+    spec: _JointSpec,
+    /,
+) -> NativeTreeJoint:
+    anchor = (float(spec.anchor[0]), float(spec.anchor[1]), float(spec.anchor[2]))
+    axis = (float(spec.axis[0]), float(spec.axis[1]), float(spec.axis[2]))
+    if spec.kind == "d6":
+        return NativeTreeJoint(
+            name,
+            "d6",
+            parent,
+            child,
+            anchor=anchor,
+            translation_mask=spec.translation_mask,
+            rotation_mode=spec.rotation_mode,
+            reference_frame=spec.reference_frame,
+        )
+    return NativeTreeJoint(name, spec.kind, parent, child, anchor=anchor, axis=axis)
+
+
+def _joint_specs_by_id(model: NativeRobotModel, /) -> dict[int, _JointSpec]:
+    if model.joints.distance is not None:
+        raise ValueError(
+            "Models containing distance loop joints cannot be re-lowered through "
+            "graft_rigid_payload or mount_spinner_rotor."
+        )
+    by_id: dict[int, _JointSpec] = {}
     zero = np.zeros((3,), dtype=np.float64)
     unit_x = np.asarray((1.0, 0.0, 0.0), dtype=np.float64)
+    default_mask: tuple[bool, bool, bool] = (False, False, False)
     if model.joints.fixed is not None:
-        for identifier in np.asarray(model.joints.fixed.joint_ids, dtype=np.int64):
-            by_id[int(identifier)] = ("fixed", zero, unit_x)
-    for kind, group in (
+        ids = np.asarray(model.joints.fixed.joint_ids, dtype=np.int64)
+        lefts = np.asarray(model.joints.fixed.left_body_ids, dtype=np.int64)
+        rights = np.asarray(model.joints.fixed.right_body_ids, dtype=np.int64)
+        for row, identifier in enumerate(ids):
+            by_id[int(identifier)] = _JointSpec(
+                "fixed",
+                int(lefts[row]),
+                int(rights[row]),
+                zero,
+                unit_x,
+                default_mask,
+                "none",
+                None,
+            )
+    scalar_groups: tuple[
+        tuple[NativeTreeJointKind, HingeJointSetPlan | PrismaticJointSetPlan | None], ...
+    ] = (
         ("hinge", model.joints.hinge),
         ("prismatic", model.joints.prismatic),
-    ):
+    )
+    for kind, group in scalar_groups:
         if group is None:
             continue
         ids = np.asarray(group.joint_ids, dtype=np.int64)
+        lefts = np.asarray(group.left_body_ids, dtype=np.int64)
+        rights = np.asarray(group.right_body_ids, dtype=np.int64)
         anchors = np.asarray(group.reference_anchors, dtype=np.float64)
         axes = np.asarray(group.reference_axes, dtype=np.float64)
         for row, identifier in enumerate(ids):
-            by_id[int(identifier)] = (kind, anchors[row], axes[row])
-    edges: list[NativeTreeJoint] = []
+            by_id[int(identifier)] = _JointSpec(
+                kind,
+                int(lefts[row]),
+                int(rights[row]),
+                anchors[row],
+                axes[row],
+                default_mask,
+                "none",
+                None,
+            )
+    if model.joints.ball is not None:
+        ids = np.asarray(model.joints.ball.joint_ids, dtype=np.int64)
+        lefts = np.asarray(model.joints.ball.left_body_ids, dtype=np.int64)
+        rights = np.asarray(model.joints.ball.right_body_ids, dtype=np.int64)
+        anchors = np.asarray(model.joints.ball.reference_anchors, dtype=np.float64)
+        for row, identifier in enumerate(ids):
+            by_id[int(identifier)] = _JointSpec(
+                "ball",
+                int(lefts[row]),
+                int(rights[row]),
+                anchors[row],
+                unit_x,
+                default_mask,
+                "none",
+                None,
+            )
+    if model.joints.d6 is not None:
+        d6 = model.joints.d6
+        ids = np.asarray(d6.joint_ids, dtype=np.int64)
+        lefts = np.asarray(d6.left_body_ids, dtype=np.int64)
+        rights = np.asarray(d6.right_body_ids, dtype=np.int64)
+        anchors = np.asarray(d6.reference_anchors, dtype=np.float64)
+        frames = np.asarray(d6.reference_frames, dtype=np.float64)
+        for row, identifier in enumerate(ids):
+            by_id[int(identifier)] = _JointSpec(
+                "d6",
+                int(lefts[row]),
+                int(rights[row]),
+                anchors[row],
+                unit_x,
+                d6.translation_mask,
+                d6.rotation_mode,
+                frames[row],
+            )
+    return by_id
+
+
+def _extract_native_joints(
+    model: NativeRobotModel, /
+) -> tuple[tuple[NativeTreeJoint, ...], tuple[NativeTreeJoint, ...]]:
+    """Reconstruct tree and closed-loop `NativeTreeJoint` edges from a model."""
+
+    by_id = _joint_specs_by_id(model)
+    tree_edges: list[NativeTreeJoint] = []
     joint_ids = np.asarray(model.articulation.joint_ids, dtype=np.int64)
     parents = np.asarray(model.articulation.parent_body_ids, dtype=np.int64)
     children = np.asarray(model.articulation.child_body_ids, dtype=np.int64)
     for edge in range(joint_ids.size):
         identifier = int(joint_ids[edge])
-        kind, anchor, axis = by_id[identifier]
-        edges.append(
-            NativeTreeJoint(
+        spec = by_id[identifier]
+        tree_edges.append(
+            _tree_joint_from_spec(
                 model.joint_names.name_for_id(identifier),
-                kind,
                 model.body_names.name_for_id(int(parents[edge])),
                 model.body_names.name_for_id(int(children[edge])),
-                anchor=(float(anchor[0]), float(anchor[1]), float(anchor[2])),
-                axis=(float(axis[0]), float(axis[1]), float(axis[2])),
+                spec,
             )
         )
-    return tuple(edges)
+    loop_edges: list[NativeTreeJoint] = []
+    for identifier in model.articulation.loop_joint_ids:
+        spec = by_id[int(identifier)]
+        loop_edges.append(
+            _tree_joint_from_spec(
+                model.joint_names.name_for_id(int(identifier)),
+                model.body_names.name_for_id(spec.left_body_id),
+                model.body_names.name_for_id(spec.right_body_id),
+                spec,
+            )
+        )
+    return tuple(tree_edges), tuple(loop_edges)
 
 
-def _armature_by_joint_name(model: NativeRobotModel, /) -> dict[str, float] | None:
-    if model.dof_armature is None:
+def _joint_velocity_width(joint: NativeTreeJoint, /) -> int:
+    match joint.kind:
+        case "fixed":
+            return 0
+        case "hinge" | "prismatic":
+            return 1
+        case "ball":
+            return 3
+        case "d6":
+            rot_width: int
+            match joint.rotation_mode:
+                case "none":
+                    rot_width = 0
+                case "axial-1":
+                    rot_width = 1
+                case "euler-2":
+                    rot_width = 2
+                case "spherical":
+                    rot_width = 3
+                case unknown_mode:
+                    assert_never(unknown_mode)
+            return sum(joint.translation_mask) + rot_width
+        case unknown_kind:
+            assert_never(unknown_kind)
+
+
+def _bfs_joint_velocity_slices(
+    root_names: Sequence[str],
+    root_motions: Sequence[ArticulationRootMotion],
+    tree_joints: Sequence[NativeTreeJoint],
+    /,
+) -> tuple[int, dict[str, slice], tuple[str, ...]]:
+    """Return ``(root_nv, {joint_name: v_slice}, ordered_joint_names)`` in BFS order."""
+
+    root_nv = sum(6 for motion in root_motions if motion == "free")
+    remaining = list(range(len(tree_joints)))
+    reached = set(root_names)
+    ordered_names: list[str] = []
+    slices: dict[str, slice] = {}
+    cursor = root_nv
+    while remaining:
+        ready = [
+            edge
+            for edge in remaining
+            if tree_joints[edge].parent in reached
+            and tree_joints[edge].child not in reached
+        ]
+        if not ready:
+            raise ValueError(
+                "Articulation tree edges contain a cycle or disconnected component."
+            )
+        for edge in ready:
+            joint = tree_joints[edge]
+            reached.add(joint.child)
+            width = _joint_velocity_width(joint)
+            slices[joint.name] = slice(cursor, cursor + width)
+            ordered_names.append(joint.name)
+            cursor += width
+            remaining.remove(edge)
+    return root_nv, slices, tuple(ordered_names)
+
+
+def _remap_armature(
+    armature: JointArmaturePlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    root_names: Sequence[str],
+    root_motions: Sequence[ArticulationRootMotion],
+    old_tree_joints: Sequence[NativeTreeJoint],
+    new_tree_joints: Sequence[NativeTreeJoint],
+    /,
+) -> JointArmaturePlan | None:
+    if armature is None:
         return None
-    _, hinge, prismatic = _graph_joint_ids(model.joints)
-    ordered_ids = _canonical_moving_joint_ids(model.articulation, hinge | prismatic)
-    values = np.asarray(model.dof_armature, dtype=np.float64)
-    return {
-        model.joint_names.name_for_id(identifier): float(values[index])
-        for index, identifier in enumerate(ordered_ids)
-    }
+    if armature.joint_ids is not None:
+        old_ids = np.asarray(armature.joint_ids, dtype=np.int64)
+        values = np.asarray(armature.armature, dtype=np.float64)
+        entries = sorted(
+            (
+                int(new_joints.id_for_name(old_joints.name_for_id(int(identifier)))),
+                float(value),
+            )
+            for identifier, value in zip(old_ids, values, strict=True)
+        )
+        return JointArmaturePlan(
+            np.asarray([item[1] for item in entries], dtype=np.float64),
+            joint_ids=np.asarray([item[0] for item in entries], dtype=np.int64),
+        )
+    old_values = np.asarray(armature.armature, dtype=np.float64)
+    root_nv, old_slices, _ = _bfs_joint_velocity_slices(
+        root_names, root_motions, old_tree_joints
+    )
+    old_nv = root_nv + sum(sl.stop - sl.start for sl in old_slices.values())
+    if old_values.shape != (old_nv,):
+        raise ValueError(
+            f"Per-DOF armature length {old_values.shape[0]} does not match "
+            f"articulation nv={old_nv}."
+        )
+    _, new_slices, new_order = _bfs_joint_velocity_slices(
+        root_names, root_motions, new_tree_joints
+    )
+    new_nv = root_nv + sum(sl.stop - sl.start for sl in new_slices.values())
+    remapped = np.zeros((new_nv,), dtype=np.float64)
+    if root_nv:
+        remapped[:root_nv] = old_values[:root_nv]
+    for joint_name in new_order:
+        if joint_name in old_slices:
+            remapped[new_slices[joint_name]] = old_values[old_slices[joint_name]]
+    return JointArmaturePlan(remapped)
+
+
+def _remap_mimics(
+    mimics: MimicJointCouplingPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> MimicJointCouplingPlan | None:
+    if mimics is None:
+        return None
+    followers = np.asarray(mimics.follower_joint_ids, dtype=np.int64)
+    leaders = np.asarray(mimics.leader_joint_ids, dtype=np.int64)
+    multipliers = np.asarray(mimics.multiplier, dtype=np.float64)
+    offsets = np.asarray(mimics.offset, dtype=np.float64)
+    entries = sorted(
+        (
+            int(new_joints.id_for_name(old_joints.name_for_id(int(follower)))),
+            int(new_joints.id_for_name(old_joints.name_for_id(int(leader)))),
+            float(mult),
+            float(off),
+        )
+        for follower, leader, mult, off in zip(
+            followers, leaders, multipliers, offsets, strict=True
+        )
+    )
+    return MimicJointCouplingPlan(
+        np.asarray([item[0] for item in entries], dtype=np.int64),
+        np.asarray([item[1] for item in entries], dtype=np.int64),
+        np.asarray([item[2] for item in entries], dtype=np.float64),
+        np.asarray([item[3] for item in entries], dtype=np.float64),
+    )
+
+
+def _remap_drives(
+    drives: ImplicitJointDrivePlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> ImplicitJointDrivePlan | None:
+    if drives is None:
+        return None
+    old_ids = np.asarray(drives.joint_ids, dtype=np.int64)
+    stiffness = np.asarray(drives.stiffness, dtype=np.float64)
+    damping = np.asarray(drives.damping, dtype=np.float64)
+    lower = np.asarray(drives.effort_lower, dtype=np.float64)
+    upper = np.asarray(drives.effort_upper, dtype=np.float64)
+    entries = sorted(
+        (
+            int(new_joints.id_for_name(old_joints.name_for_id(int(identifier)))),
+            float(k),
+            float(c),
+            float(low),
+            float(high),
+        )
+        for identifier, k, c, low, high in zip(
+            old_ids, stiffness, damping, lower, upper, strict=True
+        )
+    )
+    return ImplicitJointDrivePlan(
+        np.asarray([item[0] for item in entries], dtype=np.int64),
+        np.asarray([item[1] for item in entries], dtype=np.float64),
+        np.asarray([item[2] for item in entries], dtype=np.float64),
+        np.asarray([item[3] for item in entries], dtype=np.float64),
+        np.asarray([item[4] for item in entries], dtype=np.float64),
+        mode=drives.mode,
+    )
+
+
+def _remap_joint_friction(
+    joint_friction: JointFrictionPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> JointFrictionPlan | None:
+    if joint_friction is None:
+        return None
+    old_ids = np.asarray(joint_friction.joint_ids, dtype=np.int64)
+    dry = np.asarray(joint_friction.dry_friction, dtype=np.float64)
+    load = np.asarray(joint_friction.load_coefficient, dtype=np.float64)
+    entries = sorted(
+        (
+            int(new_joints.id_for_name(old_joints.name_for_id(int(identifier)))),
+            float(d_val),
+            float(l_val),
+        )
+        for identifier, d_val, l_val in zip(old_ids, dry, load, strict=True)
+    )
+    return JointFrictionPlan(
+        np.asarray([item[0] for item in entries], dtype=np.int64),
+        np.asarray([item[1] for item in entries], dtype=np.float64),
+        np.asarray([item[2] for item in entries], dtype=np.float64),
+    )
+
+
+def _remap_velocity_limits(
+    velocity_limits: JointVelocityLimitPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> JointVelocityLimitPlan | None:
+    if velocity_limits is None:
+        return None
+    old_ids = np.asarray(velocity_limits.joint_ids, dtype=np.int64)
+    lower = np.asarray(velocity_limits.lower_velocity, dtype=np.float64)
+    upper = np.asarray(velocity_limits.upper_velocity, dtype=np.float64)
+    entries = sorted(
+        (
+            int(new_joints.id_for_name(old_joints.name_for_id(int(identifier)))),
+            float(low),
+            float(high),
+        )
+        for identifier, low, high in zip(old_ids, lower, upper, strict=True)
+    )
+    return JointVelocityLimitPlan(
+        np.asarray([item[0] for item in entries], dtype=np.int64),
+        np.asarray([item[1] for item in entries], dtype=np.float64),
+        np.asarray([item[2] for item in entries], dtype=np.float64),
+    )
 
 
 def _model_base_name(model: NativeRobotModel, /) -> str:
@@ -1503,6 +2450,7 @@ def _remap_damping(
     return ScalarJointDampingPlan(
         np.asarray([item[0] for item in entries], dtype=np.int64),
         np.asarray([item[1] for item in entries], dtype=np.float64),
+        implicit=False if damping is None else damping.implicit,
     )
 
 
@@ -1695,7 +2643,11 @@ def graft_rigid_payload(
                 _quaternion_multiply_host(q_bf, extra_quat),
             )
         )
-    root_body = model.body_names.name_for_id(model.articulation.root_body_id)
+    tree_joints, loop_joints = _extract_native_joints(model)
+    root_names = tuple(
+        model.body_names.name_for_id(rid) for rid in model.articulation.root_body_ids
+    )
+    root_motions = model.articulation.root_motions
     return lower_native_robot_tree(
         f"{_model_base_name(model)}+{payload}",
         model.body_names,
@@ -1703,10 +2655,14 @@ def graft_rigid_payload(
         inertias,
         positions,
         orientations,
-        root_body,
-        _extract_tree_joints(model),
+        root_names[0],
+        tree_joints,
         model.dimensions,
         _frame_plan_from_entries(frame_entries),
+        root_motion=root_motions[0],
+        root_body_names=None if len(root_names) == 1 else root_names,
+        root_motions=None if len(root_names) == 1 else root_motions,
+        loop_joints=loop_joints,
         actuator_names=None if model.motors is None else model.actuator_names,
         motors=model.motors,
         damping=model.damping,
@@ -1718,7 +2674,11 @@ def graft_rigid_payload(
             shifted_body=body_name,
             com_shift=delta_c,
         ),
-        dof_armature=_armature_by_joint_name(model),
+        mimics=model.mimics,
+        armature=model.armature,
+        drives=model.drives,
+        joint_friction=model.joint_friction,
+        velocity_limits=model.velocity_limits,
     )
 
 
@@ -1944,8 +2904,11 @@ def mount_spinner_rotor(
         anchor=(float(p_wf[0]), float(p_wf[1]), float(p_wf[2])),
         axis=(float(world_axis[0]), float(world_axis[1]), float(world_axis[2])),
     )
-    tree_joints = _extract_tree_joints(model) + (spinner_joint,)
-    new_joint_names = RobotNameIDMap(tuple(sorted(joint.name for joint in tree_joints)))
+    old_tree_joints, loop_joints = _extract_native_joints(model)
+    tree_joints = old_tree_joints + (spinner_joint,)
+    new_joint_names = RobotNameIDMap(
+        tuple(sorted(joint.name for joint in (*tree_joints, *loop_joints)))
+    )
     new_frames = _remap_frames_with_spinner(
         model, new_body_names, name, extras, com_offset
     )
@@ -1961,8 +2924,10 @@ def mount_spinner_rotor(
         new_joint_names,
         extra=extra_motor,
     )
-    armature_map = _armature_by_joint_name(model)
-    root_body = model.body_names.name_for_id(model.articulation.root_body_id)
+    root_names = tuple(
+        model.body_names.name_for_id(rid) for rid in model.articulation.root_body_ids
+    )
+    root_motions = model.articulation.root_motions
     return lower_native_robot_tree(
         f"{_model_base_name(model)}+{name}",
         new_body_names,
@@ -1970,10 +2935,14 @@ def mount_spinner_rotor(
         inertias,
         positions,
         orientations,
-        root_body,
+        root_names[0],
         tree_joints,
         model.dimensions,
         new_frames,
+        root_motion=root_motions[0],
+        root_body_names=None if len(root_names) == 1 else root_names,
+        root_motions=None if len(root_names) == 1 else root_motions,
+        loop_joints=loop_joints,
         actuator_names=new_actuator_names,
         motors=new_motors,
         damping=_remap_damping(
@@ -1984,7 +2953,23 @@ def mount_spinner_rotor(
         ),
         stops=_remap_stops(model.stops, model.joint_names, new_joint_names),
         collision=_remap_collision(model.collision, model.body_names, new_body_names),
-        dof_armature=armature_map,
+        mimics=_remap_mimics(model.mimics, model.joint_names, new_joint_names),
+        armature=_remap_armature(
+            model.armature,
+            model.joint_names,
+            new_joint_names,
+            root_names,
+            root_motions,
+            old_tree_joints,
+            tree_joints,
+        ),
+        drives=_remap_drives(model.drives, model.joint_names, new_joint_names),
+        joint_friction=_remap_joint_friction(
+            model.joint_friction, model.joint_names, new_joint_names
+        ),
+        velocity_limits=_remap_velocity_limits(
+            model.velocity_limits, model.joint_names, new_joint_names
+        ),
     )
 
 

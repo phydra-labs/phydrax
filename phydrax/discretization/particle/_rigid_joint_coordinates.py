@@ -42,6 +42,7 @@ from ._rigid_body import (
     _principal_angle,
     _quaternion_conjugate,
     _quaternion_multiply,
+    _quaternion_retract,
     _rigid_body_relative_rotation,
     _rigid_body_rotation_matrix,
     RigidBodyKinematics,
@@ -262,17 +263,17 @@ def prepare_rigid_joint_coordinates(
     return PreparedRigidJointCoordinates(graph)
 
 
-def reduced_scalar_joint_dofs(
+def reduced_scalar_joint_coordinate_dofs(
     articulation: PreparedReducedArticulation,
     joint_ids: ArrayLike,
     owner: str,
     /,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Resolve scientific joint IDs to reduced velocity DOFs and hinge flags.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Resolve scientific joint IDs to configuration DOFs, velocity DOFs, and hinge flags.
 
     The mapping is by joint ID through the articulation's topological edge
-    order, never by input position. Fixed edges have no scalar coordinate and
-    are refused, as are IDs absent from the articulation.
+    order, never by input position. Fixed and multi-DOF edges have no scalar
+    coordinate and are refused, as are IDs absent from the articulation.
     """
 
     requested = np.asarray(joint_ids)
@@ -285,7 +286,8 @@ def reduced_scalar_joint_dofs(
             np.asarray(articulation.joint_ids, dtype=np.int64)
         )
     }
-    dofs = np.empty(requested.shape, dtype=np.int32)
+    q_dofs = np.empty(requested.shape, dtype=np.int32)
+    v_dofs = np.empty(requested.shape, dtype=np.int32)
     hinge = np.empty(requested.shape, dtype=np.bool_)
     for row, identifier in enumerate(requested.astype(np.int64)):
         edge = edges.get(int(identifier))
@@ -293,15 +295,49 @@ def reduced_scalar_joint_dofs(
             raise ValueError(
                 f"{owner} joint ID {int(identifier)} is not an articulation edge."
             )
+        config = articulation.joint_configuration_slices[edge]
         velocity = articulation.joint_velocity_slices[edge]
-        if velocity.stop - velocity.start != 1:
+        q_width = config.stop - config.start
+        v_width = velocity.stop - velocity.start
+        if q_width == 0 and v_width == 0:
             raise ValueError(
                 f"{owner} joint ID {int(identifier)} is a fixed edge without a "
                 "scalar coordinate."
             )
-        dofs[row] = velocity.start
-        hinge[row] = velocity.start in hinges
-    return dofs, hinge
+        if q_width != 1 or v_width != 1:
+            raise ValueError(
+                f"{owner} joint ID {int(identifier)} is a multi-DOF edge without a "
+                "scalar coordinate."
+            )
+        q_dofs[row] = config.start
+        v_dofs[row] = velocity.start
+        hinge[row] = config.start in hinges
+    return q_dofs, v_dofs, hinge
+
+
+def reduced_scalar_joint_dofs(
+    articulation: PreparedReducedArticulation,
+    joint_ids: ArrayLike,
+    owner: str,
+    /,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Resolve scientific joint IDs to reduced velocity DOFs and hinge flags.
+
+    The mapping is by joint ID through the articulation's topological edge
+    order, never by input position. Fixed and multi-DOF edges have no scalar
+    coordinate and are refused, as are IDs absent from the articulation.
+    """
+
+    _, v_dofs, hinge = reduced_scalar_joint_coordinate_dofs(
+        articulation, joint_ids, owner
+    )
+    return v_dofs, hinge
+
+
+def _detect_quaternion_slices(
+    articulation: PreparedReducedArticulation, /
+) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+    return articulation.quaternion_q_slices, articulation.quaternion_v_slices
 
 
 class LiftedJointCoordinateState(StrictModule):
@@ -336,11 +372,13 @@ class LiftedJointCoordinateUpdate(StrictModule):
 
 
 class PreparedLiftedJointCoordinates(StrictModule, NonTrainableState):
-    """Winding owner for one prepared fixed-base scalar-joint articulation.
+    """Winding owner for one prepared reduced articulation.
 
-    Forward kinematics keep evaluating principal hinge angles; this owner
-    carries the integer turn counts that define lifted coordinates for joint
-    stops, servo errors, and the continuous trajectory ``q(s) = q0 + s h v``.
+    Supports fixed-base, floating-base, multi-root forest, and multi-DOF
+    articulations. Forward kinematics keep evaluating principal hinge angles
+    while quaternion slices retract on SO(3); this owner carries the integer
+    turn counts that define lifted scalar coordinates for joint stops, servo
+    errors, and the continuous trajectory ``q(s) = q0 + s h v``.
     The counter range is explicit: a candidate whose winding magnitude would
     exceed ``maximum_turns`` is refused, never wrapped. ``lift_resolution`` is
     the floating spacing of the largest admitted lifted hinge magnitude in the
@@ -354,6 +392,9 @@ class PreparedLiftedJointCoordinates(StrictModule, NonTrainableState):
     lift_resolution: float = eqx.field(static=True)
     articulation_id: str = eqx.field(static=True)
     prepared_id: str = eqx.field(static=True)
+    nv: int = eqx.field(static=True)
+    quaternion_q_slices: tuple[tuple[int, int], ...] = eqx.field(static=True)
+    quaternion_v_slices: tuple[tuple[int, int], ...] = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -370,24 +411,33 @@ class PreparedLiftedJointCoordinates(StrictModule, NonTrainableState):
             raise ValueError(
                 f"maximum_turns must lie in [1, {_MAXIMUM_SUPPORTED_TURNS}]."
             )
+        quat_q, quat_v = _detect_quaternion_slices(articulation)
         hinge_indices = articulation.hinge_dof_indices
+        for start, stop in quat_q:
+            if any(start <= index < stop for index in hinge_indices):
+                raise ValueError("Hinge DOF index cannot overlap a quaternion slice.")
         mask = np.zeros((articulation.nq,), dtype=np.bool_)
         mask[list(hinge_indices)] = True
         dtype = np.dtype(articulation.reference_position.dtype)
-        resolution = float(
-            np.spacing(np.asarray(_TWO_PI * turns + math.pi, dtype=dtype))
-        )
+        resolution = float(np.spacing(np.asarray(_TWO_PI * turns + math.pi, dtype=dtype)))
         self.hinge_mask = jnp.asarray(mask)
         self.nq = articulation.nq
         self.hinge_dof_indices = hinge_indices
         self.maximum_turns = turns
         self.lift_resolution = resolution
         self.articulation_id = articulation.prepared_id
+        self.nv = articulation.nv
+        self.quaternion_q_slices = quat_q
+        self.quaternion_v_slices = quat_v
         self.prepared_id = canonical_fingerprint(
             {
                 "kind": "prepared-lifted-joint-coordinates",
                 "articulation": articulation.prepared_id,
+                "nq": articulation.nq,
+                "nv": articulation.nv,
                 "hinge_dof_indices": list(hinge_indices),
+                "quaternion_q_slices": [list(pair) for pair in quat_q],
+                "quaternion_v_slices": [list(pair) for pair in quat_v],
                 "maximum_turns": turns,
             }
         )
@@ -397,6 +447,48 @@ class PreparedLiftedJointCoordinates(StrictModule, NonTrainableState):
         if array.shape != (self.nq,) or not jnp.issubdtype(array.dtype, jnp.floating):
             raise ValueError(f"{name} must be a floating vector of shape {(self.nq,)}.")
         return array
+
+    def _velocity(self, value: ArrayLike, name: str, /) -> Array:
+        array = jnp.asarray(value)
+        if array.shape != (self.nv,) or not jnp.issubdtype(array.dtype, jnp.floating):
+            raise ValueError(f"{name} must be a floating vector of shape {(self.nv,)}.")
+        return array
+
+    def _advance_with_quaternions(
+        self,
+        source: Array,
+        rate: Array,
+        step: Array,
+        /,
+    ) -> tuple[Array, Array]:
+        raw_parts: list[Array] = []
+        endpoint_parts: list[Array] = []
+        q_cursor = 0
+        v_cursor = 0
+        for (q_start, q_stop), (v_start, v_stop) in zip(
+            self.quaternion_q_slices, self.quaternion_v_slices
+        ):
+            if q_start > q_cursor:
+                linear_raw = source[q_cursor:q_start] + step * rate[v_cursor:v_start]
+                raw_parts.append(linear_raw)
+                endpoint_parts.append(linear_raw)
+            quat_next = _quaternion_retract(
+                source[q_start:q_stop], step * rate[v_start:v_stop]
+            )
+            raw_parts.append(quat_next)
+            endpoint_parts.append(quat_next)
+            q_cursor = q_stop
+            v_cursor = v_stop
+        if q_cursor < self.nq:
+            tail_raw = source[q_cursor : self.nq] + step * rate[v_cursor : self.nv]
+            raw_parts.append(tail_raw)
+            endpoint_parts.append(tail_raw)
+        raw = jnp.concatenate(raw_parts, axis=0)
+        endpoint = jnp.concatenate(endpoint_parts, axis=0)
+        if self.hinge_dof_indices:
+            indices = jnp.asarray(self.hinge_dof_indices, dtype=jnp.int32)
+            endpoint = endpoint.at[indices].set(_principal_angle(endpoint[indices]))
+        return raw, endpoint
 
     def _state(self, state: LiftedJointCoordinateState, /) -> Array:
         if not isinstance(state, LiftedJointCoordinateState):
@@ -458,15 +550,20 @@ class PreparedLiftedJointCoordinates(StrictModule, NonTrainableState):
         """
 
         source = self._configuration(configuration, "configuration")
-        rate = self._configuration(velocity, "velocity")
+        rate = self._velocity(velocity, "velocity")
         if rate.dtype != source.dtype:
             raise TypeError("velocity must share the configuration dtype.")
         step = jnp.asarray(step_size, dtype=source.dtype)
         if step.shape != ():
             raise ValueError("step_size must be scalar.")
         previous = self._state(state)
-        raw = source + step * rate
-        endpoint = _configuration_increment(source, rate, step, self.hinge_dof_indices)
+        if self.nq == self.nv and not self.quaternion_q_slices:
+            raw = source + step * rate
+            endpoint = _configuration_increment(
+                source, rate, step, self.hinge_dof_indices
+            )
+        else:
+            raw, endpoint = self._advance_with_quaternions(source, rate, step)
         removed = jnp.where(self.hinge_mask, jnp.round((raw - endpoint) / _TWO_PI), 0.0)
         bound = self.maximum_turns
         increment = jnp.clip(removed, -(bound + 1), bound + 1).astype(jnp.int32)
@@ -514,4 +611,6 @@ __all__ = [
     "RigidJointCoordinateUpdate",
     "RigidJointCoordinates",
     "prepare_rigid_joint_coordinates",
+    "reduced_scalar_joint_coordinate_dofs",
+    "reduced_scalar_joint_dofs",
 ]

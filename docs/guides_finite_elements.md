@@ -245,9 +245,9 @@ another lift (`FiniteElementExecutionContext(runtime, lift=...)`) and
 `solve_many` reuses the factor for all of them. Solve status, residuals, and
 iterations are in the result diagnostics; factor status and minimum pivot are
 on the prepared preconditioner; `estimate_condition_number(system.operator)`
-gives conditioning bounds. Forms without structural sparse actions,
-matrix-free realization, and constraints that are not coordinate selections
-refuse this route.
+gives conditioning bounds. Forms without structurally sparse actions,
+matrix-free realization, and constraints without a structurally sparse
+prolongation refuse this route.
 
 Structural sparse actions are constant scalar `DiffusionAction` and
 `MassAction`, `TensorDiffusionAction`, and `linear_elasticity_form`. The
@@ -294,6 +294,50 @@ constrained stiffness/mass operators.
 realization, dense/partial/sum-factorized/collocated local kernels, and
 fast/deterministic/compensated residual accumulation. Sparse execution uses the
 existing `SparseAssemblyPlan` prepare/refresh lifecycle.
+
+## Nonlinear CSR tangent assembly and general sparse constraints
+
+General nonlinear and coupled finite-element forms assemble exact sparse CSR
+Jacobians $K(u) = \partial R / \partial u$ directly from per-element and
+per-facet local Jacobians without forming dense global matrices.
+`CompiledFiniteElementProblem.assemble_tangent(state, args)` and
+`assemble_finite_element_tangent(problem, state, args)` handle linear cell
+actions (`DiffusionAction`, `TensorDiffusionAction`, `MassAction`,
+`CellBilinearAction`), nonlinear `CellResidualAction`, `CellEnergyAction`,
+`LocalFunctionalAction` (on cell domains), `ExteriorNitscheAction`, and
+`GhostPenaltyFacetAction`, including embedded quadrature rules and multi-field
+coupled forms.
+
+Inside Newton loops on fixed mesh and constraint topology, separate symbolic
+planning from numeric updates:
+
+- `plan_finite_element_tangent(problem, state, args, policy=...)` computes the
+  symbolic `SparseAssemblyPlan` (and `PreparedConstraintReduction` when
+  constrained) once and returns a `PreparedFiniteElementTangent` holding the
+  assembled sparse operator.
+- `refresh_finite_element_tangent(prepared, problem, state, args)` recomputes
+  local element/facet Jacobians and refreshes only the numeric CSR entries in
+  $O(\mathrm{nnz})$ without symbolic re-planning.
+- `problem.to_scipy_csr(args, state=state)` exports the assembled reduced
+  sparse tangent directly as a CSR array for external sparse tooling.
+
+Both strong Dirichlet coordinate selections and general structurally sparse
+multipoint constraints $u = P z + g$ (such as hanging-node hp trace constraints,
+periodic couplings, and linear MPCs) reduce sparsely to $P^T K(u) P$ through
+`ConstraintMap.prepare_sparse_reduction` and `refresh_sparse_reduction`.
+Coordinate selections take an $O(\mathrm{nnz})$ renumbering fast path, while
+general structurally sparse prolongations form $P^T K(u) P$ through exact
+symbolic sparse Galerkin products without densifying $K$ or $P$.
+
+```python
+prepared = phx.equations.plan_finite_element_tangent(problem, u0, context)
+for _ in range(max_newton_steps):
+    res = problem.residual(u, context)
+    prepared = phx.equations.refresh_finite_element_tangent(
+        prepared, problem, u, context
+    )
+    # Solve prepared.operator @ du = -res through phx.linalg.
+```
 
 ## Materials, compatible methods, and hierarchy
 
@@ -342,6 +386,149 @@ verified constant nullspace for pure Neumann problems. Plus is the owner side;
 the stored normal points outward from plus; both normal derivatives use that
 same normal. Current executable SIPG support is scalar DG on one homogeneous
 triangle or quadrilateral block.
+
+## Unfitted CutFEM and diffuse-domain Nitsche
+
+Phydrax separates sharp cut-cell finite elements from regularized diffuse-domain
+methods as two explicit `UnfittedFormulationKind` routes (`"sharp_cut"` and
+`"diffuse_domain"`) with non-negotiable `SharpMeasureFidelity` provenance:
+
+| Route | Owner | Measure fidelity | Stabilization & differentiation |
+| --- | --- | --- | --- |
+| Sharp CutFEM (`"sharp_cut"`) | `prepare_cut_finite_element_plan` -> `CutFiniteElementPlan` | `SharpMeasureFidelity.EXACT` for nodal P1/Q1 level sets; `CERTIFIED_BOUNDED_ERROR` for callables with `enclosure_bound`; `UNQUALIFIED` for unenclosed callables | `GhostPenaltyFacetAction` on `plan.ghost_facet_domain`; host-side clipping (fixed cut topology epoch) |
+| Diffuse domain (`"diffuse_domain"`) | `DiffuseDomainPlan` + `evaluate_diffuse_fields` | Always `SharpMeasureFidelity.UNQUALIFIED` (sharper fidelity claims are refused at construction) | Pure-JAX smooth Heaviside/Dirac + renormalized normals, differentiable in the nodal SDF |
+
+### Sharp CutFEM with ghost-penalty stabilization
+
+`prepare_cut_finite_element_plan(discretization, level_set, sign_convention=..., quadrature_order=..., subdivision=...)`
+clips 2D/3D linear P1/Q1 cells (`triangle`, `quadrilateral`, `tetrahedron`,
+`hexahedron`) onto the active region (`"negative_inside"` or `"positive_inside"`)
+via exact piecewise-linear Kuhn/Freudenthal simplex clipping. It returns:
+
+- `cell_status` (`CutCellStatus.EXTERIOR`, `CUT`, `INTERIOR`), `active_cells`,
+  `cut_cells`, and `volume_fractions`;
+- static-capacity-bucketed `volume_quadrature` (`EmbeddedQuadrature`) and
+  `surface_quadrature` (`EmbeddedSurfaceQuadrature`, carrying physical weights,
+  unit outward normals, validity masks, and `SharpMeasureFidelity`) packed
+  deterministically via `EmbeddedQuadratureBucket`;
+- `ghost_facet_domain`, the interior-facet `IntegrationDomain` selecting every
+  facet adjacent to at least one cut cell.
+
+Pass `plan.volume_quadrature` in a bulk action's `rules` map, impose weak
+embedded-interface conditions with `ExteriorNitscheAction(..., surface_quadrature=plan.surface_quadrature)`,
+and stabilize small cut-cell slivers with
+`GhostPenaltyFacetAction(field_name, penalty, plan.ghost_facet_domain, action_id=...)`,
+which penalizes interior-facet normal-gradient jumps
+$\int_F \gamma h_F [\![\partial_n u]\!] [\![\partial_n v]\!]\,ds$ (`order=1`)
+with an exact symmetric positive semidefinite sparse tangent. Exterior
+background cells can be removed cleanly with `trim_inactive_cells`
+(`TrimmedMeshPlan`), and inactive exterior DOFs in adaptive tensor-hp trace
+plans can be removed with `prune_phantom_hp_slaves` (failing closed if any
+surviving slave still depends on an inactive master).
+
+### Diffuse-domain Nitsche and unified `ExteriorNitscheAction`
+
+`DiffuseDomainPlan(bandwidth, minimum_density=..., normal_epsilon=..., sign_convention=..., profile="tanh" | "cosine")`
+evaluates regularized Heaviside/Dirac indicators and renormalized unit outward
+normals (`DiffuseQuadratureFields`) in pure JAX without clipping cells.
+Because a finite-bandwidth smeared indicator does not integrate a sharp
+submanifold measure, `DiffuseDomainPlan` enforces
+`SharpMeasureFidelity.UNQUALIFIED`.
+
+`ExteriorNitscheAction` applies consistent weak Dirichlet, sliding, or
+oblique-roller boundary conditions to scalar or rank-1 vector H1 fields across
+three mutually exclusive `NitscheGeometryMode` routes:
+
+1. `"exterior_facet"` — body-fitted exterior facets on 2D/3D meshes;
+2. `"embedded_surface"` — sharp CutFEM interfaces via `surface_quadrature`;
+3. `"diffuse_domain"` — regularized level-set bands via `diffuse_plan` and
+   nodal `diffuse_sdf`.
+
+`variant` selects `"symmetric"` ($\theta = 1$), `"incomplete"` ($\theta = 0$),
+or `"nonsymmetric"` ($\theta = -1$); `symmetry_tangent` selects `"exact"` or
+`"stop_gradient"`; `projector` accepts `normal_projector("full" | "normal" | "tangential")`
+or a tensor `VariationalCoefficient`; and `support_weight` masks partial
+boundary patches. Built-in flux evaluators `diffusion_nitsche_flux` and
+`linear_elasticity_nitsche_flux` follow the `(..., coord, comp)` gradient
+convention of `CellResidualAction`.
+
+```python
+cut_plan = phx.discretization.prepare_cut_finite_element_plan(
+    discretization,
+    nodal_sdf,
+    sign_convention="negative_inside",
+    quadrature_order=2,
+)
+assert cut_plan.fidelity is phx.geometry.SharpMeasureFidelity.EXACT
+
+nitsche_sharp = phx.equations.ExteriorNitscheAction(
+    "u",
+    target_displacement,
+    phx.equations.linear_elasticity_nitsche_flux(lam, mu),
+    penalty,
+    flux_id="hooke-traction",
+    projector=phx.equations.normal_projector("full"),
+    variant="symmetric",
+    surface_quadrature=cut_plan.surface_quadrature,
+    action_id="cut-dirichlet",
+)
+ghost = phx.equations.GhostPenaltyFacetAction(
+    "u",
+    0.05 * mu,
+    cut_plan.ghost_facet_domain,
+    action_id="cut-ghost",
+)
+
+# Diffuse-domain alternative (pure-JAX differentiable in nodal_sdf, UNQUALIFIED fidelity):
+diffuse_plan = phx.discretization.DiffuseDomainPlan(2.0 * h, minimum_density=1e-6)
+nitsche_diffuse = phx.equations.ExteriorNitscheAction(
+    "u",
+    target_displacement,
+    phx.equations.linear_elasticity_nitsche_flux(lam, mu),
+    penalty,
+    flux_id="hooke-traction",
+    diffuse_plan=diffuse_plan,
+    diffuse_sdf=nodal_sdf,
+    action_id="diffuse-dirichlet",
+)
+```
+
+## Volumetric locking mitigation and spatial moduli
+
+Standard low-order Q1 quadrilateral and hexahedral displacement elements suffer
+severe volumetric locking in bending as the bulk-to-shear ratio $\kappa / \mu$
+grows ($\nu \to 0.5$). `FiniteElementVolumetricStabilizationPlan` mitigates
+locking without introducing an auxiliary pressure field via
+`FiniteElementVolumetricStabilizationKind`:
+
+- `"b_bar"` (small-strain elasticity, Hughes 1980): replaces only the local
+  volumetric dilatation $\operatorname{tr}(\varepsilon_q)$ with its
+  cell-volume-weighted average
+  $\overline{\operatorname{tr}(\varepsilon)} = (\sum_q w_q \operatorname{tr}(\varepsilon_q)) / \sum_q w_q$
+  while keeping the local deviatoric strain $\operatorname{dev}(\varepsilon_q)$
+  unchanged. Constant-strain patch tests pass identically, and local element
+  stiffness matrices remain symmetric positive semidefinite. `"b_bar"` is
+  refused for finite-strain Neo-Hookean hyperelasticity.
+- `"f_bar"` (finite-strain hyperelasticity, de Souza Neto et al. 1996): rescales
+  admissible deformation gradients $F_q$ in $d \in \{2, 3\}$ by
+  $\bar{F}_q = (\bar{J}_q / J_q)^{1/d} F_q$, where
+  $J_0 = (\sum_q w_q J_q) / \sum_q w_q$ and
+  $\bar{J}_q = \beta J_0 + (1 - \beta) J_q$ with `f_bar_blend`
+  $\beta \in [0, 1]$ (preserving exact plane strain $\bar{F}_{33} = 1$ in 2D
+  and $\det(\bar{F}_q) = \bar{J}_q$). Admissibility is fail-closed: any
+  quadrature point with $J_q \le 0$, $J_0 \le 0$, $\bar{J}_q \le 0$, or
+  nonfinite entries maps to `NaN` rather than repairing an inverted cell.
+  `FBarHyperelasticKernel` executes `"coupled_log"` and `"decoupled_isochoric"`
+  Neo-Hookean residuals with full exact CSR tangent assembly.
+- `"none"`: standard local kinematics.
+
+`SpatialNeoHookeanModuli(shear_modulus, second_modulus, second_kind="lame_lambda" | "bulk_modulus")`
+binds spatially varying moduli as scalar `VariationalCoefficient` objects
+(`"point"`, `"cell"`, or `"quadrature"` locations; `FBarHyperelasticKernel`
+requires `"point"`-located coefficients) so heterogeneous, functionally graded,
+or density-modulated hyperelastic solids evaluate $\mu(x)$, $\lambda(x)$, and
+$\kappa(x) = \lambda(x) + \frac{2}{3}\mu(x)$ directly inside the compiled
+residual and CSR tangent.
 
 ## Local adaptation and applications
 
@@ -658,6 +845,15 @@ symmetric part `S` of `K`, is deflated on the constants, which carry no flux).
 For P1 it equals `|F| w.S^-1 w / |K|` with `w = K^T n` (`|F| n.K n / |K|` for
 symmetric `K`). These are the flux and stability publications a Nitsche
 transmission law consumes.
+
+At the lower level, `phydrax.discretization.certify_trace_inverse` supports
+general $K$-dimensional energy kernels: `moments=None` (or `(F, 0, L)`) for
+strictly SPD energies ($K = 0$), `(F, L)` for scalar diffusion constants
+($K = 1$), and `(F, K, L)` for vector problems such as 2D ($K = 3$) or 3D
+($K = 6$) linear elasticity using `phydrax.discretization.rigid_body_moment_rows`.
+Every premise is certified fail-closed: sliver rank deficiencies
+($k_{\mathrm{obs}} > K$), missing kernel modes ($k_{\mathrm{obs}} < K$),
+blind moments, and nonzero kernel fluxes raise `ValueError`.
 
 ```python
 pointwise = compiled.prepare_pointwise_flux(trace)

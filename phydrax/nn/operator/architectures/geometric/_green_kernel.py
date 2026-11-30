@@ -252,8 +252,8 @@ class GreenKernelOperator(AbstractOperatorModel):
         *,
         key: EvalKey = None,
     ) -> Array:
-        forcing = batch.input(self.forcing_key)
-        boundary = batch.input(self.boundary_key)
+        forcing = batch.function_input(self.forcing_key)
+        boundary = batch.function_input(self.boundary_key)
         forcing_coordinates = _coordinates(forcing, batch.case_shape, "Interior forcing")
         boundary_coordinates = _coordinates(boundary, batch.case_shape, "Boundary data")
         query_coordinates = _coordinates(

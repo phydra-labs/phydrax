@@ -215,7 +215,7 @@ def test_robot_urdf_scenario_2() -> None:
         with pytest.raises(URDFImportError) as caught:
             parse_urdf_text(unsafe, root_policy="fixed_world")
         assert caught.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
-    for joint_type in ("floating", "planar"):
+    for joint_type in ("screw", "unknown"):
         text = f"""
     <robot name="unsupported">
       {_link("base")}
@@ -421,3 +421,301 @@ def test_stale_urdf_loss_path_waiver_rejects() -> None:
             waived_loss_paths=("/robot/links/base/missing",),
         )
     assert caught.value.status == AdapterStatus.INCONSISTENT_SOURCE
+
+
+def test_urdf_floating_root_policy_lowers_free_base() -> None:
+    adaptation = parse_urdf_text(_TWO_LINK, root_policy="floating")
+    model = adaptation.model
+
+    assert adaptation.report.status == AdapterStatus.LOSSLESS
+    assert adaptation.report.valid
+    assert adaptation.evidence.root_policy == "floating"
+    assert not bool(np.any(np.asarray(model.bodies.fixed_mask)))
+    assert "floating-base-reduced-tree" in model.manifest.capabilities
+    semantics = {cap.semantic_id for cap in adaptation.report.capabilities}
+    assert "robot.floating-root" in semantics
+    assert "robot.velocity-limits" in semantics
+    assert model.velocity_limits is not None
+    np.testing.assert_allclose(np.asarray(model.velocity_limits.lower_velocity), [-3.0])
+    np.testing.assert_allclose(np.asarray(model.velocity_limits.upper_velocity), [3.0])
+
+    prepared = model.prepare()
+    assert prepared.articulation.nq == 8
+    assert prepared.articulation.nv == 7
+    zero = prepared.articulation.zero_configuration()
+    fk_zero = prepared.articulation.forward_kinematics(zero)
+    assert fk_zero.finite
+    assert jnp.allclose(fk_zero.bodies.position, prepared.reference.position)
+    assert jnp.allclose(fk_zero.bodies.orientation, prepared.reference.orientation)
+
+    q_moved = prepared.articulation.integrate_configuration(
+        zero,
+        jnp.asarray([0.5, -0.25, 0.75, 0.0, 0.0, 0.0, 0.2], dtype=jnp.float64),
+        1.0,
+    )
+    fk_moved = prepared.articulation.forward_kinematics(q_moved)
+    assert fk_moved.finite
+    base_id = int(model.body_names.id_for_name("base"))
+    np.testing.assert_allclose(
+        np.asarray(fk_moved.bodies.position[base_id]),
+        [0.5, -0.25, 0.75],
+        atol=1.0e-12,
+    )
+
+
+def test_urdf_planar_and_floating_joints_lower_to_d6() -> None:
+    planar_urdf = f"""
+    <robot name="planar_bot">
+      {_link("base", body_mass=4.0)}
+      {_link("carriage", body_mass=1.5)}
+      <joint name="plane_slide" type="planar">
+        <parent link="base"/>
+        <child link="carriage"/>
+        <origin xyz="0 0 0.5" rpy="0 0 0"/>
+        <axis xyz="0 2 0"/>
+      </joint>
+    </robot>
+    """
+    planar = parse_urdf_text(planar_urdf, root_policy="fixed_world")
+    assert planar.report.status == AdapterStatus.LOSSLESS
+    assert planar.report.valid
+    assert planar.model.joints.d6 is not None
+    assert planar.model.joints.d6.translation_mask == (True, True, False)
+    assert planar.model.joints.d6.rotation_mode == "axial-1"
+    np.testing.assert_allclose(
+        np.asarray(planar.model.joints.d6.reference_frames[0, :, 2]),
+        [0.0, 1.0, 0.0],
+        atol=1.0e-14,
+    )
+    assert "d6-joint" in planar.model.manifest.capabilities
+    assert "robot.d6-kinematics" in {
+        cap.semantic_id for cap in planar.report.capabilities
+    }
+
+    prepared_planar = planar.model.prepare()
+    assert prepared_planar.articulation.nq == 3
+    assert prepared_planar.articulation.nv == 3
+    q_planar = jnp.asarray([0.2, -0.3, 0.4], dtype=jnp.float64)
+    fk_planar = prepared_planar.articulation.forward_kinematics(q_planar)
+    assert fk_planar.finite
+    carriage_id = int(planar.model.body_names.id_for_name("carriage"))
+    # Local z aligns with world +y, so in-plane translations keep world y == 0.
+    assert abs(float(fk_planar.bodies.position[carriage_id, 1])) < 1.0e-13
+    np.testing.assert_allclose(
+        np.linalg.norm(
+            np.asarray(fk_planar.bodies.position[carriage_id]) - [0.0, 0.0, 0.5]
+        ),
+        np.hypot(0.2, -0.3),
+        atol=1.0e-13,
+    )
+
+    floating_urdf = f"""
+    <robot name="floating_joint_bot">
+      {_link("base", body_mass=4.0)}
+      {_link("payload", body_mass=1.2)}
+      <joint name="free_link" type="floating">
+        <parent link="base"/>
+        <child link="payload"/>
+        <origin xyz="0.3 0.2 0.1" rpy="0 0 0"/>
+      </joint>
+    </robot>
+    """
+    floating = parse_urdf_text(floating_urdf, root_policy="fixed_world")
+    assert floating.report.status == AdapterStatus.LOSSLESS
+    assert floating.model.joints.d6 is not None
+    assert floating.model.joints.d6.translation_mask == (True, True, True)
+    assert floating.model.joints.d6.rotation_mode == "spherical"
+    prepared_floating = floating.model.prepare()
+    assert prepared_floating.articulation.nq == 7
+    assert prepared_floating.articulation.nv == 6
+    fk_floating = prepared_floating.articulation.forward_kinematics(
+        prepared_floating.articulation.zero_configuration()
+    )
+    assert fk_floating.finite
+    assert jnp.allclose(fk_floating.bodies.position, prepared_floating.reference.position)
+
+
+def test_urdf_mimic_friction_velocity_limits_and_honest_losses() -> None:
+    xml = f"""
+    <robot name="coupled_gripper">
+      {_link("base", body_mass=4.0)}
+      {_link("finger_left", body_mass=0.8)}
+      {_link("finger_right", body_mass=0.8)}
+      <joint name="j_lead" type="revolute">
+        <parent link="base"/>
+        <child link="finger_left"/>
+        <origin xyz="0 0.1 0" rpy="0 0 0"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-1.5" upper="1.5" effort="12" velocity="2.5"/>
+        <dynamics damping="0.2" friction="0.4"/>
+      </joint>
+      <joint name="j_follow" type="revolute">
+        <parent link="base"/>
+        <child link="finger_right"/>
+        <origin xyz="0 -0.1 0" rpy="0 0 0"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-3.0" upper="3.0" effort="12" velocity="5.0"/>
+        <dynamics damping="0.1" friction="0.3"/>
+        <mimic joint="j_lead" multiplier="-2.0" offset="0.15"/>
+      </joint>
+    </robot>
+    """
+    adaptation = parse_urdf_text(xml, root_policy="fixed_world")
+    model = adaptation.model
+    assert adaptation.report.status == AdapterStatus.LOSSLESS
+    assert adaptation.report.losses == ()
+
+    lead_id = int(model.joint_names.id_for_name("j_lead"))
+    follow_id = int(model.joint_names.id_for_name("j_follow"))
+    assert model.mimics is not None
+    np.testing.assert_array_equal(
+        np.asarray(model.mimics.follower_joint_ids), [follow_id]
+    )
+    np.testing.assert_array_equal(np.asarray(model.mimics.leader_joint_ids), [lead_id])
+    np.testing.assert_allclose(np.asarray(model.mimics.multiplier), [-2.0])
+    np.testing.assert_allclose(np.asarray(model.mimics.offset), [0.15])
+
+    assert model.joint_friction is not None
+    np.testing.assert_array_equal(
+        np.asarray(model.joint_friction.joint_ids), [follow_id, lead_id]
+    )
+    np.testing.assert_allclose(np.asarray(model.joint_friction.dry_friction), [0.3, 0.4])
+
+    assert model.velocity_limits is not None
+    np.testing.assert_array_equal(
+        np.asarray(model.velocity_limits.joint_ids), [follow_id, lead_id]
+    )
+    np.testing.assert_allclose(
+        np.asarray(model.velocity_limits.lower_velocity), [-5.0, -2.5]
+    )
+    np.testing.assert_allclose(
+        np.asarray(model.velocity_limits.upper_velocity), [5.0, 2.5]
+    )
+
+    evidence_by_name = {item.name: item for item in adaptation.evidence.joints}
+    assert evidence_by_name["j_lead"].friction == pytest.approx(0.4)
+    assert evidence_by_name["j_lead"].mimic_joint is None
+    assert evidence_by_name["j_follow"].friction == pytest.approx(0.3)
+    assert evidence_by_name["j_follow"].mimic_joint == "j_lead"
+    assert evidence_by_name["j_follow"].mimic_multiplier == pytest.approx(-2.0)
+    assert evidence_by_name["j_follow"].mimic_offset == pytest.approx(0.15)
+
+    assert "mimic-coupling" in model.manifest.capabilities
+    assert "joint-friction" in model.manifest.capabilities
+    assert "velocity-limits" in model.manifest.capabilities
+    semantics = {cap.semantic_id for cap in adaptation.report.capabilities}
+    assert {
+        "robot.mimic-coupling",
+        "robot.joint-friction",
+        "robot.velocity-limits",
+    } <= semantics
+
+    prepared = model.prepare()
+    assert prepared.mimics is not None
+    assert prepared.prepared_joint_friction is not None
+    assert prepared.prepared_velocity_limits is not None
+
+    # Unsupported elements still produce honest required losses.
+    with_safety = xml.replace(
+        '<dynamics damping="0.2" friction="0.4"/>',
+        '<dynamics damping="0.2" friction="0.4"/>'
+        '<safety_controller soft_lower_limit="-1" soft_upper_limit="1" k_position="1" k_velocity="1"/>',
+    )
+    with pytest.raises(URDFImportError) as safety_error:
+        parse_urdf_text(with_safety, root_policy="fixed_world")
+    assert safety_error.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
+    assert safety_error.value.report is not None
+    assert any(
+        "safety_controller" in loss.path for loss in safety_error.value.report.losses
+    )
+
+    with_mesh = xml.replace(
+        '<link name="base">',
+        '<link name="base"><collision><geometry><mesh filename="base.stl"/></geometry></collision>',
+    )
+    with pytest.raises(URDFImportError) as mesh_error:
+        parse_urdf_text(with_mesh, root_policy="fixed_world")
+    assert mesh_error.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
+
+
+def test_urdf_link_and_joint_xml_permutation_determinism() -> None:
+    link_base = _link("base", body_mass=4.0)
+    link_left = _link("left", body_mass=0.9)
+    link_right = _link("right", body_mass=0.7)
+    joint_a = """
+      <joint name="alpha" type="revolute">
+        <parent link="base"/>
+        <child link="left"/>
+        <origin xyz="0 0.2 0" rpy="0 0 0"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-1" upper="1" effort="10" velocity="3.5"/>
+        <dynamics damping="0.15" friction="0.25"/>
+      </joint>
+    """
+    joint_b = """
+      <joint name="beta" type="revolute">
+        <parent link="base"/>
+        <child link="right"/>
+        <origin xyz="0 -0.2 0" rpy="0 0 0"/>
+        <axis xyz="0 0 1"/>
+        <limit lower="-2" upper="2" effort="10" velocity="4.5"/>
+        <dynamics damping="0.05" friction="0.35"/>
+        <mimic joint="alpha" multiplier="1.5" offset="-0.1"/>
+      </joint>
+    """
+    xml_first = (
+        f'<robot name="perm">{link_base}{link_left}{link_right}{joint_a}{joint_b}</robot>'
+    )
+    xml_second = (
+        f'<robot name="perm">{joint_b}{link_right}{link_base}{joint_a}{link_left}</robot>'
+    )
+
+    first = parse_urdf_text(xml_first, root_policy="floating")
+    second = parse_urdf_text(xml_second, root_policy="floating")
+
+    assert first.model.model_id == second.model.model_id
+    assert first.model.body_names.name_to_id == second.model.body_names.name_to_id
+    assert first.model.joint_names.name_to_id == second.model.joint_names.name_to_id
+    assert first.model.mimics is not None and second.model.mimics is not None
+    assert first.model.mimics.plan_id == second.model.mimics.plan_id
+    assert (
+        first.model.joint_friction is not None and second.model.joint_friction is not None
+    )
+    assert first.model.joint_friction.plan_id == second.model.joint_friction.plan_id
+    assert (
+        first.model.velocity_limits is not None
+        and second.model.velocity_limits is not None
+    )
+    assert first.model.velocity_limits.plan_id == second.model.velocity_limits.plan_id
+
+
+def test_urdf_mixed_floating_and_planar_joints_raises_structured_import_error() -> None:
+    mixed_urdf = f"""
+    <robot name="mixed_d6">
+      {_link("base", body_mass=4.0)}
+      {_link("carriage", body_mass=1.5)}
+      {_link("payload", body_mass=1.0)}
+      <joint name="plane_slide" type="planar">
+        <parent link="base"/>
+        <child link="carriage"/>
+        <origin xyz="0 0 0.5" rpy="0 0 0"/>
+        <axis xyz="0 0 1"/>
+      </joint>
+      <joint name="free_payload" type="floating">
+        <parent link="base"/>
+        <child link="payload"/>
+        <origin xyz="0.5 0 0.5" rpy="0 0 0"/>
+      </joint>
+    </robot>
+    """
+    with pytest.raises(URDFImportError, match="D6-lowered joint kinds") as caught:
+        parse_urdf_text(mixed_urdf, root_policy="fixed_world")
+    assert caught.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
+
+    # Two planar joints share one D6 signature and still lower cleanly.
+    dual_planar_urdf = mixed_urdf.replace('type="floating"', 'type="planar"')
+    dual = parse_urdf_text(dual_planar_urdf, root_policy="fixed_world")
+    assert dual.report.status == AdapterStatus.LOSSLESS
+    prepared = dual.model.prepare()
+    assert prepared.articulation.nq == 6
+    assert prepared.articulation.nv == 6

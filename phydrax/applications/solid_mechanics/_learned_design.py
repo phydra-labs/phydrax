@@ -95,9 +95,10 @@ def prepare_learned_topology_design(
 ) -> LearnedTopologyDesign:
     """Compose raw density decoding with the existing filter, projection and FE.
 
-    Fixed cells are exact both before and after ``PreparedDensityTransform``.
-    Existing volume constraints, physical bounds, load cases, branch gates and
-    FE authority are retained; no new reanalysis protocol is introduced.
+    Works with any prepared density filter (conic or Helmholtz). Fixed regions
+    are exact both before and after ``PreparedDensityTransform``. Existing
+    volume constraints, physical bounds, load cases, branch gates and FE
+    authority are retained; no new reanalysis protocol is introduced.
     """
     if not isinstance(problem, TopologyMechanicsProblem):
         raise TypeError("problem must be TopologyMechanicsProblem.")

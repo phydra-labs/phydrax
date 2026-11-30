@@ -11,14 +11,27 @@ import jax.numpy as jnp
 import pytest
 
 import phydrax as phx
+from phydrax.discretization.particle._articulated_mass import prepare_articulated_mass
+from phydrax.discretization.particle._reduced_articulation import (
+    ReducedArticulationPlan,
+)
+from phydrax.discretization.particle._reduced_dynamics import (
+    reduced_forward_dynamics,
+    reduced_joint_reaction_wrenches,
+    reduced_mass_matrix,
+)
 from phydrax.discretization.particle._rigid_joint_laws import (
     accept_rigid_joint_hinge_coordinate,
     CompliantRigidJointLawPlan,
     DissipativeRigidJointLawPlan,
     evaluate_rigid_joint_law_compatibility,
+    ImplicitJointDrivePlan,
+    JointArmaturePlan,
+    JointFrictionPlan,
     RigidJointCoordinate,
     RigidJointEffortMotorPlan,
     RigidJointPDServoPlan,
+    ScalarJointDampingPlan,
 )
 
 
@@ -290,9 +303,7 @@ def test_rigid_joint_laws_scenario_2() -> None:
     ).prepare(graph)
     state = servo.initialize_state(reference)
     kinematics = _moved(reference, body=3, angular_velocity=0.5)
-    evaluation = servo.evaluate(
-        kinematics, jnp.asarray([1.0]), jnp.asarray([0.0]), state
-    )
+    evaluation = servo.evaluate(kinematics, jnp.asarray([1.0]), jnp.asarray([0.0]), state)
 
     assert jnp.allclose(evaluation.effort, jnp.asarray([[2.0]]))
     assert evaluation.saturated[0, 0]
@@ -432,3 +443,205 @@ def test_prismatic_axial_servo_tracks_runtime_targets() -> None:
     assert jnp.allclose(first.effort, jnp.asarray([[10.0 * 0.4 - 2.0 * 0.3]]))
     assert jnp.allclose(second.effort, jnp.asarray([[10.0 * -0.6]]))
     assert first.evidence.valid and second.evidence.valid
+
+
+@pytest.mark.strict_jax
+def test_joint_friction_bounds_with_reaction_wrenches_and_implicit_diagonal_laws() -> (
+    None
+):
+    body_ids = jnp.asarray([10, 11, 12], dtype=jnp.int64)
+    particles = phx.discretization.ParticleSetPlan(
+        body_ids, jnp.asarray([1.0, 2.0, 1.5], dtype=jnp.float64), ambient_dimension=3
+    ).prepare()
+    inertias = jnp.stack(
+        (
+            jnp.eye(3, dtype=jnp.float64),
+            jnp.diag(jnp.asarray([0.1, 0.2, 0.3], dtype=jnp.float64)),
+            jnp.diag(jnp.asarray([0.08, 0.12, 0.15], dtype=jnp.float64)),
+        )
+    )
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((3,), dtype=jnp.int32),
+        inertias,
+        fixed_mask=jnp.asarray([True, False, False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=jnp.float64
+        ),
+        jnp.zeros((3, 3), dtype=jnp.float64),
+        jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=jnp.float64), (3, 4)),
+        jnp.zeros((3, 3), dtype=jnp.float64),
+    )
+    graph = phx.discretization.RigidJointGraphPlan(
+        hinge=phx.discretization.HingeJointSetPlan(
+            jnp.asarray([100, 101], dtype=jnp.int64),
+            jnp.asarray([10, 11], dtype=jnp.int64),
+            jnp.asarray([11, 12], dtype=jnp.int64),
+            jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
+            jnp.asarray([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=jnp.float64),
+        )
+    ).prepare(bodies, reference)
+    articulation = ReducedArticulationPlan(
+        10,
+        jnp.asarray([100, 101], dtype=jnp.int64),
+        jnp.asarray([10, 11], dtype=jnp.int64),
+        jnp.asarray([11, 12], dtype=jnp.int64),
+    ).prepare(graph, reference)
+
+    q = jnp.asarray([0.0, 0.0], dtype=jnp.float64)
+    v = jnp.asarray([0.2, -0.3], dtype=jnp.float64)
+    zero = jnp.zeros((2,), dtype=jnp.float64)
+    gravity = jnp.asarray([0.0, -9.81, 0.0], dtype=jnp.float64)
+    dt = jnp.asarray(0.01, dtype=jnp.float64)
+
+    # Static reaction wrenches drive load-dependent joint friction impulse bounds.
+    wrenches = reduced_joint_reaction_wrenches(articulation, q, zero, zero, gravity)
+    friction = JointFrictionPlan(
+        jnp.asarray([100, 101], dtype=jnp.int64),
+        jnp.asarray([0.25, 0.15], dtype=jnp.float64),
+        load_coefficient=jnp.asarray([0.1, 0.2], dtype=jnp.float64),
+    ).prepare(articulation)
+    lo, hi = friction.impulse_bounds(dt, wrenches)
+    expected_tau0 = 0.25 + 0.1 * (
+        jnp.linalg.norm(wrenches[0, :3]) + jnp.linalg.norm(wrenches[0, 3:])
+    )
+    expected_tau1 = 0.15 + 0.2 * (
+        jnp.linalg.norm(wrenches[1, :3]) + jnp.linalg.norm(wrenches[1, 3:])
+    )
+    assert jnp.allclose(
+        hi, dt * jnp.asarray([expected_tau0, expected_tau1]), rtol=1.0e-12
+    )
+    assert jnp.allclose(lo, -hi, rtol=1.0e-13)
+
+    # Compose armature + implicit damping + stiff implicit PD into ABA diagonal augmentation!
+    armature = JointArmaturePlan(
+        jnp.asarray([0.05, 0.03], dtype=jnp.float64),
+        joint_ids=jnp.asarray([100, 101], dtype=jnp.int64),
+    ).prepare(articulation)
+    damping = ScalarJointDampingPlan(
+        jnp.asarray([100, 101], dtype=jnp.int64),
+        jnp.asarray([2.0, 1.5], dtype=jnp.float64),
+        implicit=True,
+    ).prepare(articulation)
+    drives = ImplicitJointDrivePlan(
+        jnp.asarray([100, 101], dtype=jnp.int64),
+        stiffness=jnp.asarray([1.0e6, 5.0e5], dtype=jnp.float64),
+        damping=jnp.asarray([20.0, 10.0], dtype=jnp.float64),
+        mode="implicit-diagonal",
+    ).prepare(articulation)
+
+    drive_diag, drive_effort = drives.implicit_terms(
+        q,
+        v,
+        jnp.asarray([0.1, -0.05], dtype=jnp.float64),
+        jnp.zeros((2,), dtype=jnp.float64),
+        dt,
+    )
+    total_diag = (
+        armature.diagonal_augmentation(jnp.float64)
+        + damping.diagonal_augmentation(dt)
+        + drive_diag
+    )
+    mass = prepare_articulated_mass(articulation, q, diagonal_augmentation=total_diag)
+    fwd = reduced_forward_dynamics(
+        articulation, q, v, drive_effort, gravity, diagonal_augmentation=total_diag
+    )
+    dense_m = reduced_mass_matrix(
+        articulation, q, diagonal_augmentation=total_diag
+    ).matrix
+    assert mass.successful and fwd.successful
+    assert fwd.relative_inverse_forward_residual < 1.0e-11
+    inv_probe = mass.apply_inverse(
+        articulation, q, drive_effort, diagonal_augmentation=total_diag
+    )
+    assert inv_probe.successful
+    assert jnp.allclose(
+        inv_probe.value,
+        jnp.linalg.solve(dense_m, drive_effort),
+        rtol=1.0e-12,
+        atol=1.0e-12,
+    )
+
+
+@pytest.mark.strict_jax
+def test_box_constraint_rows_pure_target_bias_matches_implicit_pd_law() -> None:
+    body_ids = jnp.asarray([10, 11, 12], dtype=jnp.int64)
+    particles = phx.discretization.ParticleSetPlan(
+        body_ids, jnp.asarray([1.0, 2.0, 1.5], dtype=jnp.float64), ambient_dimension=3
+    ).prepare()
+    inertias = jnp.stack(
+        (
+            jnp.eye(3, dtype=jnp.float64),
+            jnp.diag(jnp.asarray([0.1, 0.2, 0.3], dtype=jnp.float64)),
+            jnp.diag(jnp.asarray([0.08, 0.12, 0.15], dtype=jnp.float64)),
+        )
+    )
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((3,), dtype=jnp.int32),
+        inertias,
+        fixed_mask=jnp.asarray([True, False, False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray(
+            [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]], dtype=jnp.float64
+        ),
+        jnp.zeros((3, 3), dtype=jnp.float64),
+        jnp.broadcast_to(jnp.asarray([1.0, 0.0, 0.0, 0.0], dtype=jnp.float64), (3, 4)),
+        jnp.zeros((3, 3), dtype=jnp.float64),
+    )
+    graph = phx.discretization.RigidJointGraphPlan(
+        hinge=phx.discretization.HingeJointSetPlan(
+            jnp.asarray([100, 101], dtype=jnp.int64),
+            jnp.asarray([10, 11], dtype=jnp.int64),
+            jnp.asarray([11, 12], dtype=jnp.int64),
+            jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
+            jnp.asarray([[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]], dtype=jnp.float64),
+        )
+    ).prepare(bodies, reference)
+    articulation = ReducedArticulationPlan(
+        10,
+        jnp.asarray([100, 101], dtype=jnp.int64),
+        jnp.asarray([10, 11], dtype=jnp.int64),
+        jnp.asarray([11, 12], dtype=jnp.int64),
+    ).prepare(graph, reference)
+
+    ke = jnp.asarray([150.0, 80.0], dtype=jnp.float64)
+    kd = jnp.asarray([12.0, 5.0], dtype=jnp.float64)
+    drives = ImplicitJointDrivePlan(
+        jnp.asarray([100, 101], dtype=jnp.int64),
+        stiffness=ke,
+        damping=kd,
+        mode="box-constrained",
+    ).prepare(articulation)
+
+    q0 = jnp.asarray([0.25, -0.4], dtype=jnp.float64)
+    v0_a = jnp.asarray([1.5, -2.0], dtype=jnp.float64)
+    v0_b = jnp.asarray([-3.2, 4.7], dtype=jnp.float64)
+    q_tgt = jnp.asarray([0.6, 0.1], dtype=jnp.float64)
+    v_tgt = jnp.asarray([-0.3, 0.8], dtype=jnp.float64)
+    h = jnp.asarray(0.02, dtype=jnp.float64)
+
+    rows_a = drives.box_constraint_rows(q0, v0_a, q_tgt, v_tgt, h)
+    rows_b = drives.box_constraint_rows(q0, v0_b, q_tgt, v_tgt, h)
+    # Pure target bias must NOT bake in v0!
+    expected_bias = -(ke * (q_tgt - q0) + kd * v_tgt) / (kd + h * ke)
+    expected_compliance = 1.0 / (h * (kd + h * ke))
+    assert jnp.allclose(rows_a.free_bias, expected_bias, rtol=1.0e-13, atol=1.0e-13)
+    assert jnp.allclose(rows_b.free_bias, expected_bias, rtol=1.0e-13, atol=1.0e-13)
+    assert jnp.allclose(
+        rows_a.compliance, expected_compliance, rtol=1.0e-13, atol=1.0e-13
+    )
+
+    # Algebraic equivalence: solving (M^{-1} + diag(c)) p = -(v_free + free_bias) with
+    # v_1 = v_free + M^{-1} p satisfies p == h * (ke*(q_tgt - q0 - h*v_1) + kd*(v_tgt - v_1))!
+    M = reduced_mass_matrix(articulation, q0).matrix
+    M_inv = jnp.linalg.inv(M)
+    v_free = jnp.asarray([1.1, -0.9], dtype=jnp.float64)
+    p = jnp.linalg.solve(
+        M_inv + jnp.diag(rows_a.compliance), -(v_free + rows_a.free_bias)
+    )
+    v1 = v_free + M_inv @ p
+    expected_p = h * (ke * (q_tgt - q0 - h * v1) + kd * (v_tgt - v1))
+    assert jnp.allclose(v1 + rows_a.compliance * p + rows_a.free_bias, 0.0, atol=1.0e-13)
+    assert jnp.allclose(p, expected_p, rtol=1.0e-12, atol=1.0e-12)

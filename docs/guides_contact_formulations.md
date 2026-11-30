@@ -71,38 +71,55 @@ block responses are explicit operators (`dense_contact_response`,
 matrix-free composition `G M⁻¹ G*`. No dense Delassus matrix is formed on the
 ordinary path.
 
-A fixed-width `ContactBlockLayout` mixes Coulomb contact blocks with normal-only
-blocks (for example coupled joint stops) in one solve. Padded components of a
-normal-only block carry the explicit equation `p = 0`, and block keys keep
-typed ownership (`ContactBlockIdentity`). The free velocity is the physical
-contact velocity; restitution targets and position-level gap rates enter only
-the separate normal law bias, so the result reports the physical post-impulse
-velocity `W p + v` separately from the law velocity `W p + C p + v + b e_n`.
+A fixed-width `ContactBlockLayout` mixes `COULOMB`, `NORMAL_ONLY`, `BILATERAL`, `BOX`, `COULOMB_TORSIONAL` (`CONDIM4`), and `COULOMB_SPATIAL` (`CONDIM6`) blocks (for example contacts, joint stops, bilateral loops, effort-limited drives, dry joint friction, and joint velocity limits) in one solve. Padded components carry the explicit equation `p = 0`, and block keys keep typed ownership (`ContactBlockIdentity`). Optional tensile `adhesion` shifts the unilateral Signorini cone to `p_n + a_max >= 0` with friction radius proportional to `p_n + a_max`. `kelvin_voigt_contact_compliance` constructs gap-gated implicit Kelvin--Voigt compliance (`c_eff = 0` across open gaps, preventing phantom dashpot suction). The free velocity is the physical contact velocity; restitution targets and position-level gap rates enter only the separate normal law bias, so the result reports the physical post-impulse velocity `W p + v` separately from the law velocity `W p + C p + v + b e_n`.
 
-`ContactCertificatePolicy` declares unit families with a timestep-independent
-reference velocity (used for the congruent scaling `S W S`), impulse,
-law-velocity and slip-speed tolerances, plus complementarity-work and
-tangential-work energy tolerances. Every certificate is evaluated in physical
-units: impulse sign and Coulomb cone in impulse units, Signorini feasibility in
-law-velocity units, `|p_n w_n|` and `p_t · v_t` in energy units, and the
-sticking/sliding law with its separate slip-speed tolerance. Solver
-tolerances are iteration controls only; their single-precision floor is
-sixteen units in the last place of the scaled law-velocity magnitude, and the
-selected-friction stage continues iterating within its budget until the
-physical certificate holds.
+`ContactCertificatePolicy` declares unit families with a timestep-independent reference velocity, optional `characteristic_length` (resolving translational/rotational unit heterogeneity in `CONDIM4`/`CONDIM6` so all scaled components carry uniform Joule energy units via `component_scales`), impulse, law-velocity and slip-speed tolerances, plus complementarity-work and tangential-work energy tolerances. Every certificate is evaluated in physical units: impulse sign and Coulomb/elliptic cone in impulse units, Signorini feasibility in law-velocity units, `|p'_n w_n|` and `p_t · v_t` in energy units, and the sticking/sliding law with per-component velocity tolerances. Solver tolerances are iteration controls only; their single-precision floor is sixteen units in the last place of the scaled law-velocity magnitude, and the selected-friction stage continues iterating within its budget until the physical certificate holds.
 
-`solve_contact_cone` iterates projected gradients whose step is accepted only
-when the quadratic descent inequality holds on the actual iterate (bounded
-backtracking); no power-iteration spectral estimate is used. Exhausting the
-step budget is a failure. `ContactConeNumericRevision` snapshots the response
-operator's array leaves, the response owner's binding (for example a prepared
-articulated mass), the law data, layout, certificate tolerances and solver
-controls; any change invalidates a stored result, and failed solves apply zero
-impulse while retaining the candidate for diagnosis.
+`solve_contact_cone` dispatches across `AnyContactConeSolverPlan`:
 
-`assemble_contact_impulses` maps local impulses to participant surface impulses.
-`RollingSpinningResistancePlan` adds bounded rolling and spinning impulses with
-an explicit dissipation certificate.
+- `ContactConeSolverPlan`: projected gradients with bounded backtracking descent;
+- `SAPContactSolverPlan`: accelerated Nesterov solver with optional `"gradient-adaptive"` or `"cosine-damped"` momentum restart;
+- `SemismoothContactSolverPlan` and `PrimalDualContactSolverPlan`: second-order semismooth Newton and interior-point solvers;
+- `MatrixFreePGSContactSolverPlan` (`solve_contact_pgs`): matrix-free block Projected Gauss-Seidel supporting exact 2×2 eigenbasis anisotropic disk (`solve_coulomb_2d_disk_subproblem`), 3×3 coupled Coulomb-Newton (`solve_coulomb_3d_block_subproblem`), 4D/6D elliptic (`solve_elliptic_cone_block_subproblem`), bilateral, and box local subproblem solvers across `"gauss-seidel"`, `"symmetric-gauss-seidel"`, and body-disjoint `"colored"` (`ContactColoringPlan`) sweeps over `AbstractFactoredContactResponse` operators (including `O(depth)` mass-whitened articulated responses and single-kernel Mosaic GPU lowering via `pgs_whitened_sweep`).
+
+Every solver passes through the exact same physical certification gate and `ContactConeNumericRevision` (which binds response leaves, owner bindings, law parameters including `adhesion`, `box_lower`/`box_upper`, `torsional_friction`, `rolling_friction`, layout, certificate tolerances, and solver controls).
+
+`assemble_contact_impulses` maps translational local impulses to participant surface impulses (explicitly refusing width-4/width-6 impulses that carry spin/roll torques). `RollingSpinningResistancePlan` adds explicit post-hoc rolling and spinning impulses with a dissipation certificate.
+
+## Contact manifold transport and coplanar friction patches
+
+`ContactManifoldPolicy` tracks persistent contact routes across steps with explicit `ContactFrameTransport`:
+
+- `NORMAL_PARALLEL`: minimal rotation carrying the previous normal onto the new normal (an exactly reversed normal resets that route);
+- `MATERIAL_FRAME`: carrier rotation `F_new F_oldᵀ` when both frames share a body-fixed material basis;
+- `SE3_ANCHORED`: body-local material anchors transported rigidly through each body's SE(3) pose with warm-start transport through the symmetric SO(3) geodesic midpoint carrier frame.
+
+`se3_midpoint_relative_displacement` computes exact branch-safe spatial SE(3)-logarithm relative screw displacement at the contact point via the closed-form SO(3) logarithm and inverse left Jacobian `V(ω)⁻¹`, with zero drift under pure rigid motion and co-rotating grasps and smooth behavior through zero and near-π rotations. When `anchor_stiffness` (N/m) is declared on `ContactManifoldPolicy`, `ContactManifoldTransition.anchor_elastic_energy` reports the stored elastic anchor energy for mechanical energy-ledger accounting.
+
+`ContactFrictionPatchPolicy` and `build_coplanar_friction_patches` cluster coplanar contacts per canonical body pair and aligned unit normal on device into fixed-capacity friction patches without host synchronization. Internal 2-D tangent covariance and analytic eigendecomposition run in `float64` for narrow-patch stability:
+
+- elongated patches emit two tangential friction anchors at the principal axial extremes with lever-rule normal weights and support-edge averaging, preserving total normal load and the 3-D center of pressure while resisting patch torsion through the lever arm;
+- isotropic or point patches emit one centroid anchor together with an optional `torsional_radius` budget (`enable_torsional_budget=True`);
+- every individual normal contact row remains unaltered, `patch_margin` reports the minimum clustering/span margin for fixed-branch sensitivity admission, and capacity overflow fails closed (`overflow=True`, `successful=False`).
+
+## Capacity watermarks
+
+`ContactCapacityWatermarks` accompanies every host, compiled, and LBVH contact search epoch (`requested_per_kind`, `overflow_per_kind`, `utilization_per_kind`, `peak_traversal_visits`, `any_overflow`, `traversal_exhausted`, plus `maximum_utilization` and `traversal_utilization`). Capacity overflow remains strictly fail-closed (`valid = False` across the epoch); watermarks expose headroom telemetry for sizing static budgets without relaxing overflow refusal.
+
+## Certified position-level vs. opt-in velocity-level articulated stepping
+
+Phydrax exposes two distinct articulated contact step formulations so callers never conflate certified position-level guarantees with fixed-iteration velocity-level throughput:
+
+| Property | Certified position-level (`PreparedArticulatedContactStep`) | Opt-in velocity-level (`PreparedVelocityArticulatedStep`) |
+| --- | --- | --- |
+| Policy | `ArticulatedContactStepPolicy` | `VelocityLevelArticulatedStepPolicy` |
+| Contact law | Inelastic position-level hard contact (`g(q_1)/h >= 0`), zero restitution and compliance | Velocity-level PGS with optional `speculative_margin`, velocity-threshold-gated `restitution`, `contact_compliance`, and `ContactFrictionPatchPolicy` |
+| Penetration handling | Full coupled nonlinear endpoint root + `certify_admissible_path` CCD + dyadic time subdivision | Single-pass fixed-iteration velocity solve + separate split-impulse position pushout (`position_iterations`, `baumgarte_beta`) |
+| Energy & bounce | Certified `ArticulatedContactEnergyLedger` and physical cone certificates | Split-impulse pushout advances `q_1` without injecting artificial bounce energy into `v_1`; `VelocityStepEvidence` reports penetration, complementarity work, momentum residual energy, energy defect, and `peak_watermarks` |
+| Mass & PGS kernels | ABA or fill-free sparse Cholesky (`use_sparse_mass`), optional bilateral Schur pre-elimination | Fill-free sparse Cholesky `L, L⁻¹` (`use_sparse_mass=True`) + optional bilateral Schur + world-batched Mosaic GPU whitened-PGS primitive `pgs_whitened_sweep` (`use_mosaic_pgs=True`) |
+| Failure semantics | Atomic full-interval commit or rollback to source | Atomic single-step commit or rollback to source (`VelocityLevelArticulatedStepStatus`) |
+
+`PreparedVelocityArticulatedStep` never claims full-path non-penetration certificates or dyadic subdivision; its fixed-iteration single-pass schedule and `pgs_whitened_sweep` primitive are explicitly opt-in for high-throughput, differentiable multi-world rollouts, while `PreparedArticulatedContactStep` remains the certified position-level authority.
 
 ## Mortar and Nitsche
 

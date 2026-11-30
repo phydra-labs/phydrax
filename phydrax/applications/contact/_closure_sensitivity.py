@@ -8,6 +8,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.typing import DTypeLike
 from jaxtyping import PyTree
 
 import phydrax.linalg as la
@@ -22,11 +23,16 @@ from ...discretization.contact._kinematics import ContactKinematicsEpoch
 from ...typing import ConvertibleToArray
 from ._closure import ContactClosurePlan, evaluate_contact_closure
 from ._cone import (
+    _elliptic_friction_diagonal,
     block_scale,
     certify_contact_cone_impulse,
     classify_contact_cone_branches,
+    component_impulse_tolerances,
+    component_scales,
+    component_velocity_tolerances,
     contact_cone_numeric_revision_matches,
     contact_cone_result_is_certified,
+    ContactBlockLaw,
     ContactConeBranch,
     ContactConeNumericRevision,
     ContactConeProgram,
@@ -198,6 +204,23 @@ def contact_closure_gap_vjp(
     return ContactClosureGapVJP(cotangent, evidence)
 
 
+def _optional_parameter_array(
+    argument: ConvertibleToArray | None,
+    like: Array,
+    dtype: DTypeLike,
+    name: str,
+    /,
+) -> Array:
+    """Validate one optional parameter array against ``like``."""
+
+    if argument is None:
+        return jnp.zeros_like(like)
+    array = jnp.asarray(argument, dtype=dtype)
+    if array.shape != like.shape:
+        raise ValueError(f"{name} has invalid shape.")
+    return array
+
+
 def _parameter_arrays(
     program: ContactConeProgram,
     response_action: ConvertibleToArray | None,
@@ -206,29 +229,45 @@ def _parameter_arrays(
     compliance: ConvertibleToArray | None,
     static_friction: ConvertibleToArray | None,
     dynamic_friction: ConvertibleToArray | None,
+    adhesion: ConvertibleToArray | None = None,
+    box_lower: ConvertibleToArray | None = None,
+    box_upper: ConvertibleToArray | None = None,
+    torsional_friction: ConvertibleToArray | None = None,
+    rolling_friction: ConvertibleToArray | None = None,
     /,
-) -> tuple[Array, Array, Array, Array, Array, Array]:
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array, Array, Array]:
     """Validate structured parameter/action arrays against one cone program."""
 
     if not isinstance(program, ContactConeProgram):
         raise TypeError("program must be ContactConeProgram.")
     dtype = program.free_velocity.dtype
-
-    def value(argument: ConvertibleToArray | None, like: Array, name: str) -> Array:
-        if argument is None:
-            return jnp.zeros_like(like)
-        array = jnp.asarray(argument, dtype=dtype)
-        if array.shape != like.shape:
-            raise ValueError(f"{name} has invalid shape.")
-        return array
-
     return (
-        value(response_action, program.free_velocity, "response_action"),
-        value(free_velocity, program.free_velocity, "free_velocity"),
-        value(normal_bias, program.normal_bias, "normal_bias"),
-        value(compliance, program.compliance, "compliance"),
-        value(static_friction, program.static_friction, "static_friction"),
-        value(dynamic_friction, program.dynamic_friction, "dynamic_friction"),
+        _optional_parameter_array(
+            response_action, program.free_velocity, dtype, "response_action"
+        ),
+        _optional_parameter_array(
+            free_velocity, program.free_velocity, dtype, "free_velocity"
+        ),
+        _optional_parameter_array(normal_bias, program.normal_bias, dtype, "normal_bias"),
+        _optional_parameter_array(compliance, program.compliance, dtype, "compliance"),
+        _optional_parameter_array(
+            static_friction, program.static_friction, dtype, "static_friction"
+        ),
+        _optional_parameter_array(
+            dynamic_friction, program.dynamic_friction, dtype, "dynamic_friction"
+        ),
+        _optional_parameter_array(adhesion, program.adhesion, dtype, "adhesion"),
+        _optional_parameter_array(box_lower, program.box_lower, dtype, "box_lower"),
+        _optional_parameter_array(box_upper, program.box_upper, dtype, "box_upper"),
+        _optional_parameter_array(
+            torsional_friction,
+            program.torsional_friction,
+            dtype,
+            "torsional_friction",
+        ),
+        _optional_parameter_array(
+            rolling_friction, program.rolling_friction, dtype, "rolling_friction"
+        ),
     )
 
 
@@ -246,6 +285,11 @@ class ContactConeTangent(StrictModule):
     compliance: Array
     static_friction: Array
     dynamic_friction: Array
+    adhesion: Array
+    box_lower: Array
+    box_upper: Array
+    torsional_friction: Array
+    rolling_friction: Array
 
     def __init__(
         self,
@@ -258,6 +302,11 @@ class ContactConeTangent(StrictModule):
         compliance: ConvertibleToArray | None = None,
         static_friction: ConvertibleToArray | None = None,
         dynamic_friction: ConvertibleToArray | None = None,
+        adhesion: ConvertibleToArray | None = None,
+        box_lower: ConvertibleToArray | None = None,
+        box_upper: ConvertibleToArray | None = None,
+        torsional_friction: ConvertibleToArray | None = None,
+        rolling_friction: ConvertibleToArray | None = None,
     ) -> None:
         (
             self.response_action,
@@ -266,6 +315,11 @@ class ContactConeTangent(StrictModule):
             self.compliance,
             self.static_friction,
             self.dynamic_friction,
+            self.adhesion,
+            self.box_lower,
+            self.box_upper,
+            self.torsional_friction,
+            self.rolling_friction,
         ) = _parameter_arrays(
             program,
             response_action,
@@ -274,6 +328,11 @@ class ContactConeTangent(StrictModule):
             compliance,
             static_friction,
             dynamic_friction,
+            adhesion,
+            box_lower,
+            box_upper,
+            torsional_friction,
+            rolling_friction,
         )
 
 
@@ -283,7 +342,9 @@ class ContactConeCotangent(StrictModule):
     The ``response_action`` cotangent ``m`` represents ``dW -> m · (dW p*)``.
     Static friction does not enter fixed-branch equations; its cotangent is
     exactly zero on every admitted branch.  When ``friction_computed`` is
-    ``False`` the friction cotangents were not requested and are ``None``.
+    ``False`` the friction cotangents (``static_friction``,
+    ``dynamic_friction``, ``torsional_friction``, and ``rolling_friction``)
+    were not requested and are ``None``.
     """
 
     response_action: Array
@@ -293,6 +354,11 @@ class ContactConeCotangent(StrictModule):
     static_friction: Array | None
     dynamic_friction: Array | None
     friction_computed: bool = eqx.field(static=True)
+    adhesion: Array
+    box_lower: Array
+    box_upper: Array
+    torsional_friction: Array | None
+    rolling_friction: Array | None
 
     def __init__(
         self,
@@ -306,9 +372,19 @@ class ContactConeCotangent(StrictModule):
         static_friction: ConvertibleToArray | None = None,
         dynamic_friction: ConvertibleToArray | None = None,
         friction_computed: bool = True,
+        adhesion: ConvertibleToArray | None = None,
+        box_lower: ConvertibleToArray | None = None,
+        box_upper: ConvertibleToArray | None = None,
+        torsional_friction: ConvertibleToArray | None = None,
+        rolling_friction: ConvertibleToArray | None = None,
     ) -> None:
         computed = bool(friction_computed)
-        if not computed and (static_friction is not None or dynamic_friction is not None):
+        if not computed and (
+            static_friction is not None
+            or dynamic_friction is not None
+            or torsional_friction is not None
+            or rolling_friction is not None
+        ):
             raise ValueError("Uncomputed friction cotangents must be None.")
         (
             self.response_action,
@@ -317,6 +393,11 @@ class ContactConeCotangent(StrictModule):
             self.compliance,
             static,
             dynamic,
+            self.adhesion,
+            self.box_lower,
+            self.box_upper,
+            torsional,
+            rolling,
         ) = _parameter_arrays(
             program,
             response_action,
@@ -325,9 +406,16 @@ class ContactConeCotangent(StrictModule):
             compliance,
             static_friction,
             dynamic_friction,
+            adhesion,
+            box_lower,
+            box_upper,
+            torsional_friction,
+            rolling_friction,
         )
         self.static_friction = static if computed else None
         self.dynamic_friction = dynamic if computed else None
+        self.torsional_friction = torsional if computed else None
+        self.rolling_friction = rolling if computed else None
         self.friction_computed = computed
 
 
@@ -360,9 +448,11 @@ class ContactConeFixedBranch(StrictModule):
     """Fixed contact branch of one certified cone solution.
 
     Pure classification without linearization: per-block branch labels and
-    margins, the congruent block scale, the active component mask, the
-    contacting/sticking/sliding/frictionless-boundary block masks and the
-    current certification of the solve.
+    margins, the congruent block and component scales, the active component
+    mask, the contacting/sticking/sliding/frictionless-boundary/bilateral/box
+    block masks, per-component box bound masks, active elliptic friction masks,
+    block laws, characteristic lengths, and the current certification of the
+    solve.
     """
 
     branch: Array
@@ -376,6 +466,61 @@ class ContactConeFixedBranch(StrictModule):
     frictionless_boundary: Array
     certified: Array
     program_id: str = eqx.field(static=True)
+    component_scale: Array
+    characteristic_length: Array
+    law: Array
+    bilateral: Array
+    box: Array
+    box_lower_active: Array
+    box_upper_active: Array
+    elliptic_friction_active: Array
+
+
+def _box_active_bounds(
+    program: ContactConeProgram,
+    impulse: Array,
+    law_velocity: Array,
+    mask: Array,
+    /,
+) -> tuple[Array, Array]:
+    """Per-component strict lower and upper active bound masks for BOX blocks."""
+
+    is_box = (program.layout.law == int(ContactBlockLaw.BOX)) & program.valid
+    imp_tol = component_impulse_tolerances(program)
+    vel_tol = component_velocity_tolerances(program)
+    finite_lower = jnp.isfinite(program.box_lower)
+    finite_upper = jnp.isfinite(program.box_upper)
+    safe_lower = jnp.where(finite_lower, program.box_lower, 0.0)
+    safe_upper = jnp.where(finite_upper, program.box_upper, 0.0)
+    at_lower = mask & finite_lower & ((impulse - safe_lower) <= imp_tol)
+    at_upper = mask & finite_upper & ((safe_upper - impulse) <= imp_tol)
+    lower_active = is_box[:, None] & at_lower & (~at_upper) & (law_velocity > vel_tol)
+    upper_active = is_box[:, None] & at_upper & (~at_lower) & (-law_velocity > vel_tol)
+    return lower_active, upper_active
+
+
+def _elliptic_active_friction_mask(program: ContactConeProgram, mask: Array, /) -> Array:
+    """Per-component active frictional axes across columns ``1:``."""
+
+    width = program.local_dimension
+    if width <= 1:
+        return jnp.empty((program.contact_count, 0), dtype=jnp.bool_)
+    law_code = program.layout.law
+    mu_static = _elliptic_friction_diagonal(
+        width,
+        law_code,
+        program.static_friction,
+        program.torsional_friction,
+        program.rolling_friction,
+    )
+    mu_dynamic = _elliptic_friction_diagonal(
+        width,
+        law_code,
+        program.dynamic_friction,
+        program.torsional_friction,
+        program.rolling_friction,
+    )
+    return mask[:, 1:] & ((mu_static > 0.0) | (mu_dynamic > 0.0))
 
 
 def fix_contact_cone_branch(
@@ -389,15 +534,30 @@ def fix_contact_cone_branch(
         raise TypeError("result must be ContactConeResult.")
     certificate = certify_contact_cone_impulse(program, result.impulse)
     branch, margins = classify_contact_cone_branches(program, result.impulse, certificate)
+    mask = program.layout.component_mask & program.valid[:, None]
     sliding = branch == int(ContactConeBranch.SLIDING)
     sticking = branch == int(ContactConeBranch.STICKING)
     frictionless = branch == int(ContactConeBranch.FRICTIONLESS_BOUNDARY)
+    bilateral = branch == int(ContactConeBranch.BILATERAL_ACTIVE)
+    box = (
+        (branch == int(ContactConeBranch.BOX_INTERIOR))
+        | (branch == int(ContactConeBranch.BOX_LOWER))
+        | (branch == int(ContactConeBranch.BOX_UPPER))
+        | (branch == int(ContactConeBranch.BOX_MIXED))
+    )
+    box_lower_active, box_upper_active = _box_active_bounds(
+        program, result.impulse, certificate.law_velocity, mask
+    )
+    dtype = program.free_velocity.dtype
+    length = program.certificate.characteristic_length.astype(dtype)[
+        program.layout.unit_family
+    ]
     return ContactConeFixedBranch(
         branch,
         margins,
         jnp.min(margins, initial=jnp.inf),
         block_scale(program),
-        program.layout.component_mask & program.valid[:, None],
+        mask,
         sliding
         | sticking
         | (branch == int(ContactConeBranch.NORMAL_ACTIVE))
@@ -407,7 +567,90 @@ def fix_contact_cone_branch(
         frictionless,
         contact_cone_result_is_certified(program, result),
         program.program_id,
+        component_scales(program),
+        length,
+        program.layout.law,
+        bilateral,
+        box,
+        box_lower_active,
+        box_upper_active,
+        _elliptic_active_friction_mask(program, mask),
     )
+
+
+def _unilateral_fixed_branch_residual(
+    fixed: ContactConeFixedBranch,
+    scaled_impulse: Array,
+    scaled_law_velocity: Array,
+    friction: Array,
+    scaled_adhesion: Array,
+    scaled_torsional: Array,
+    scaled_rolling: Array,
+    /,
+) -> Array:
+    """Fixed-branch residual for unilateral (Coulomb, normal-only, elliptic) blocks."""
+
+    mask = fixed.mask
+    width = scaled_impulse.shape[-1]
+    is_coulomb = fixed.law == int(ContactBlockLaw.COULOMB)
+    is_elliptic = (fixed.law == int(ContactBlockLaw.COULOMB_TORSIONAL)) | (
+        fixed.law == int(ContactBlockLaw.COULOMB_SPATIAL)
+    )
+    normal_residual = jnp.where(
+        fixed.contacting,
+        scaled_law_velocity[:, 0],
+        scaled_impulse[:, 0] + scaled_adhesion,
+    )
+    if width == 1:
+        return normal_residual[:, None]
+    argument = scaled_impulse - scaled_law_velocity
+    shifted_arg_normal = argument[:, 0] + scaled_adhesion
+    tangent = jnp.where(mask[:, 1:], argument[:, 1:], 0.0)
+    tangent_sq = jnp.sum(tangent * tangent, axis=-1)
+    has_tangent = is_coulomb & fixed.sliding & (tangent_sq > 0.0)
+    safe_tangent_norm = jnp.where(
+        has_tangent, jnp.sqrt(jnp.where(has_tangent, tangent_sq, 1.0)), 1.0
+    )
+    coulomb_boundary = (
+        jnp.where(has_tangent, friction * shifted_arg_normal / safe_tangent_norm, 0.0)[
+            :, None
+        ]
+        * tangent
+    )
+    sliding_residual = scaled_impulse[:, 1:] - coulomb_boundary
+    if width >= 4:
+        shifted_normal = scaled_impulse[:, 0] + scaled_adhesion
+        d_mu = _elliptic_friction_diagonal(
+            width,
+            fixed.law,
+            friction,
+            scaled_torsional,
+            scaled_rolling,
+        )
+        dw = jnp.where(mask[:, 1:], d_mu * scaled_law_velocity[:, 1:], 0.0)
+        dw_sq = jnp.sum(dw * dw, axis=-1)
+        has_dw = is_elliptic & fixed.sliding & (dw_sq > 0.0)
+        safe_dw_norm = jnp.where(has_dw, jnp.sqrt(jnp.where(has_dw, dw_sq, 1.0)), 1.0)
+        elliptic_sliding = (
+            scaled_impulse[:, 1:]
+            + jnp.where(has_dw, shifted_normal / safe_dw_norm, 0.0)[:, None]
+            * (d_mu * d_mu)
+            * scaled_law_velocity[:, 1:]
+        )
+        sliding_residual = jnp.where(
+            is_elliptic[:, None], elliptic_sliding, sliding_residual
+        )
+    sticking_residual = jnp.where(
+        is_elliptic[:, None] & (~fixed.elliptic_friction_active),
+        scaled_impulse[:, 1:],
+        scaled_law_velocity[:, 1:],
+    )
+    tangent_residual = jnp.where(
+        fixed.sticking[:, None],
+        sticking_residual,
+        jnp.where(fixed.sliding[:, None], sliding_residual, scaled_impulse[:, 1:]),
+    )
+    return jnp.concatenate((normal_residual[:, None], tangent_residual), axis=-1)
 
 
 def contact_cone_fixed_branch_residual(
@@ -416,40 +659,100 @@ def contact_cone_fixed_branch_residual(
     scaled_law_velocity: Array,
     friction: Array,
     /,
+    *,
+    adhesion: ConvertibleToArray | None = None,
+    box_lower: ConvertibleToArray | None = None,
+    box_upper: ConvertibleToArray | None = None,
+    torsional_friction: ConvertibleToArray | None = None,
+    rolling_friction: ConvertibleToArray | None = None,
 ) -> Array:
     """Fixed-branch block law residual in scaled impulse/law-velocity variables.
 
-    Contacting blocks impose a zero normal law velocity, sticking blocks a zero
-    tangential law velocity, sliding blocks the dynamic Coulomb boundary map
-    ``p_t = μ a_n a_t / |a_t|`` with ``a = p - w``; every other component (and
-    every padded or invalid component) imposes ``p = 0``.  The law velocity is
-    supplied by the caller, so the same branch law serves the cone response and
-    endpoint laws such as ``g(q1)/h``.
+    Contacting unilateral blocks impose a zero normal law velocity, separating
+    unilateral blocks impose ``p_n + a = 0``, sticking blocks impose zero
+    active frictional law velocity, Coulomb sliding blocks impose the dynamic
+    Coulomb boundary map ``p_t = μ (a_n + a) a_t / |a_t|`` with ``a = p - w``,
+    and elliptic torsional/spatial sliding blocks impose the maximum-dissipation
+    normal-cone law ``p_f + ((p_n + a) / ||D_μ w_f||) D_μ^2 w_f = 0``.
+    Bilateral blocks impose zero law velocity on all active components; box
+    blocks impose ``p - l = 0`` on lower-pinned components, ``p - u = 0`` on
+    upper-pinned components, and zero law velocity on interior components.
+    Every padded or invalid component imposes ``p = 0``.
     """
 
     if not isinstance(fixed, ContactConeFixedBranch):
         raise TypeError("fixed must be ContactConeFixedBranch.")
-    tiny = jnp.finfo(scaled_impulse.dtype).tiny
-    mask = fixed.mask
-    argument = scaled_impulse - scaled_law_velocity
-    normal = argument[:, 0]
-    tangent = jnp.where(mask[:, 1:], argument[:, 1:], 0.0)
-    tangent_norm = jnp.sqrt(jnp.maximum(jnp.sum(tangent**2, axis=-1), tiny))
-    boundary = (friction * normal / tangent_norm)[:, None] * tangent
-    normal_residual = jnp.where(
-        fixed.contacting, scaled_law_velocity[:, 0], scaled_impulse[:, 0]
+    dtype = scaled_impulse.dtype
+    count = scaled_impulse.shape[0]
+    block_zeros = jnp.zeros((count,), dtype=dtype)
+    comp_scale = fixed.component_scale.astype(dtype)
+    length = fixed.characteristic_length.astype(dtype)
+    scaled_adhesion = (
+        block_zeros
+        if adhesion is None
+        else _optional_parameter_array(adhesion, block_zeros, dtype, "adhesion")
+        / comp_scale[:, 0]
     )
-    tangent_residual = jnp.where(
-        fixed.sticking[:, None],
-        scaled_law_velocity[:, 1:],
+    scaled_box_lower = (
+        jnp.zeros_like(scaled_impulse)
+        if box_lower is None
+        else jnp.where(
+            fixed.box_lower_active,
+            _optional_parameter_array(box_lower, scaled_impulse, dtype, "box_lower"),
+            0.0,
+        )
+        / comp_scale
+    )
+    scaled_box_upper = (
+        jnp.zeros_like(scaled_impulse)
+        if box_upper is None
+        else jnp.where(
+            fixed.box_upper_active,
+            _optional_parameter_array(box_upper, scaled_impulse, dtype, "box_upper"),
+            0.0,
+        )
+        / comp_scale
+    )
+    scaled_torsional = (
+        block_zeros
+        if torsional_friction is None
+        else _optional_parameter_array(
+            torsional_friction, block_zeros, dtype, "torsional_friction"
+        )
+        / length
+    )
+    scaled_rolling = (
+        block_zeros
+        if rolling_friction is None
+        else _optional_parameter_array(
+            rolling_friction, block_zeros, dtype, "rolling_friction"
+        )
+        / length
+    )
+    unilateral_value = _unilateral_fixed_branch_residual(
+        fixed,
+        scaled_impulse,
+        scaled_law_velocity,
+        friction,
+        scaled_adhesion,
+        scaled_torsional,
+        scaled_rolling,
+    )
+    box_value = jnp.where(
+        fixed.box_lower_active,
+        scaled_impulse - scaled_box_lower,
         jnp.where(
-            fixed.sliding[:, None],
-            scaled_impulse[:, 1:] - boundary,
-            scaled_impulse[:, 1:],
+            fixed.box_upper_active,
+            scaled_impulse - scaled_box_upper,
+            scaled_law_velocity,
         ),
     )
-    value = jnp.concatenate((normal_residual[:, None], tangent_residual), axis=-1)
-    return jnp.where(mask, value, scaled_impulse)
+    value = jnp.where(
+        fixed.bilateral[:, None],
+        scaled_law_velocity,
+        jnp.where(fixed.box[:, None], box_value, unilateral_value),
+    )
+    return jnp.where(fixed.mask, value, scaled_impulse)
 
 
 class PreparedContactConeSensitivity(StrictModule):
@@ -506,29 +809,71 @@ def prepare_contact_cone_sensitivity(
     if regularity is not None and not isinstance(regularity, SVDSolvePolicy):
         raise TypeError("regularity must be SVDSolvePolicy or None.")
     fixed = fix_contact_cone_branch(program, result)
-    scale = fixed.scale
+    comp_scale = fixed.component_scale
     dtype = program.free_velocity.dtype
 
-    def residual(point: tuple[Array, Array, Array]) -> Array:
-        scaled_impulse, law_free, friction = point
-        impulse = scale[:, None] * scaled_impulse
-        law = scale[:, None] * (
+    type _Point = tuple[Array, Array, Array, Array, Array, Array, Array, Array]
+
+    def residual(point: _Point) -> Array:
+        (
+            scaled_impulse,
+            law_free,
+            friction,
+            adhesion,
+            box_lower,
+            box_upper,
+            torsional_friction,
+            rolling_friction,
+        ) = point
+        impulse = comp_scale * scaled_impulse
+        law = comp_scale * (
             program.response.mv(impulse) + program.compliance * impulse + law_free
         )
-        return contact_cone_fixed_branch_residual(fixed, scaled_impulse, law, friction)
+        return contact_cone_fixed_branch_residual(
+            fixed,
+            scaled_impulse,
+            law,
+            friction,
+            adhesion=adhesion,
+            box_lower=box_lower,
+            box_upper=box_upper,
+            torsional_friction=torsional_friction,
+            rolling_friction=rolling_friction,
+        )
 
-    point = (
-        result.impulse / scale[:, None],
+    point: _Point = (
+        result.impulse / comp_scale,
         program.law_free_velocity,
         program.dynamic_friction,
+        program.adhesion,
+        program.box_lower,
+        program.box_upper,
+        program.torsional_friction,
+        program.rolling_friction,
     )
     linearization = la.prepare_linearization(residual, point)
     space = program.contact_space
     zero_law = jnp.zeros_like(program.law_free_velocity)
     zero_friction = jnp.zeros_like(program.dynamic_friction)
+    zero_adhesion = jnp.zeros_like(program.adhesion)
+    zero_box_lower = jnp.zeros_like(program.box_lower)
+    zero_box_upper = jnp.zeros_like(program.box_upper)
+    zero_torsional = jnp.zeros_like(program.torsional_friction)
+    zero_rolling = jnp.zeros_like(program.rolling_friction)
 
     def jacobian_action(direction: Array) -> Array:
-        return linearization.jvp((direction, zero_law, zero_friction))
+        return linearization.jvp(
+            (
+                direction,
+                zero_law,
+                zero_friction,
+                zero_adhesion,
+                zero_box_lower,
+                zero_box_upper,
+                zero_torsional,
+                zero_rolling,
+            )
+        )
 
     def jacobian_transpose(direction: Array) -> Array:
         return linearization.vjp(direction)[0]
@@ -631,12 +976,38 @@ def _qualified(
     )
 
 
+def _friction_boundary_masks(
+    program: ContactConeProgram, fixed: ContactConeFixedBranch, /
+) -> tuple[Array, Array, Array]:
+    """Per-block tangential, torsional, and rolling zero-friction boundaries."""
+
+    law = fixed.law
+    is_coulomb = law == int(ContactBlockLaw.COULOMB)
+    is_torsional = law == int(ContactBlockLaw.COULOMB_TORSIONAL)
+    is_spatial = law == int(ContactBlockLaw.COULOMB_SPATIAL)
+    active_contact = program.valid & fixed.contacting
+    tangential = (
+        active_contact
+        & (is_coulomb | is_torsional | is_spatial)
+        & (program.dynamic_friction == 0.0)
+        & ((program.static_friction == 0.0) | fixed.sliding)
+    )
+    torsional = (
+        active_contact & (is_torsional | is_spatial) & (program.torsional_friction == 0.0)
+    )
+    rolling = active_contact & is_spatial & (program.rolling_friction == 0.0)
+    return tangential, torsional, rolling
+
+
 def _friction_boundary(
     program: ContactConeProgram, fixed: ContactConeFixedBranch, /
 ) -> Array:
-    """Valid frictionless Coulomb blocks in contact (friction-parameter boundary)."""
+    """Valid contacting frictional blocks on any zero-friction parameter boundary."""
 
-    return program.valid & fixed.frictionless_boundary
+    tangential, torsional, rolling = _friction_boundary_masks(program, fixed)
+    return (
+        (program.valid & fixed.frictionless_boundary) | tangential | torsional | rolling
+    )
 
 
 def _derivative_evidence(
@@ -773,9 +1144,17 @@ def contact_cone_solution_jvp(
     qualified = _qualified(
         program, fixed.fixed_branch, margin_factor, geometry_admissible
     )
+    tan_boundary, tors_boundary, roll_boundary = _friction_boundary_masks(
+        program, fixed.fixed_branch
+    )
+    full_boundary = program.valid & fixed.fixed_branch.frictionless_boundary
     friction_refused = jnp.any(
-        _friction_boundary(program, fixed.fixed_branch)
-        & ((tangent.dynamic_friction != 0.0) | (tangent.static_friction != 0.0))
+        (
+            (full_boundary | tan_boundary)
+            & ((tangent.dynamic_friction != 0.0) | (tangent.static_friction != 0.0))
+        )
+        | ((full_boundary | tors_boundary) & (tangent.torsional_friction != 0.0))
+        | ((full_boundary | roll_boundary) & (tangent.rolling_friction != 0.0))
     )
     law_tangent = (
         (
@@ -790,13 +1169,22 @@ def contact_cone_solution_jvp(
 
     def run(_: None) -> tuple[Array, Array]:
         parameter = fixed.linearization.jvp(
-            (jnp.zeros_like(result.impulse), law_tangent, tangent.dynamic_friction)
+            (
+                jnp.zeros_like(result.impulse),
+                law_tangent,
+                tangent.dynamic_friction,
+                tangent.adhesion,
+                tangent.box_lower,
+                tangent.box_upper,
+                tangent.torsional_friction,
+                tangent.rolling_friction,
+            )
         )
         solution = la.solve(
             la.LinearSystem(fixed.jacobian), -parameter, policy=fixed.policy
         )
         return (
-            fixed.fixed_branch.scale[:, None] * solution.value,
+            fixed.fixed_branch.component_scale * solution.value,
             jnp.asarray(solution.successful),
         )
 
@@ -864,27 +1252,71 @@ def contact_cone_solution_vjp(
         raise ValueError("impulse_cotangent must have the impulse shape.")
     admitted = _admitted(fixed, qualified, friction_refused)
 
-    def run(_: None) -> tuple[Array, Array, Array]:
+    type _VJPValues = tuple[Array, Array, Array, Array, Array, Array, Array, Array]
+
+    def run(_: None) -> _VJPValues:
         adjoint = la.solve(
             la.LinearSystem(la.transpose(fixed.jacobian)),
-            fixed.fixed_branch.scale[:, None] * cotangent,
+            fixed.fixed_branch.component_scale * cotangent,
             policy=fixed.policy,
         )
-        _, law_bar, friction_bar = fixed.linearization.vjp(-adjoint.value)
-        return law_bar, friction_bar, jnp.asarray(adjoint.successful)
+        (
+            _,
+            law_bar,
+            friction_bar,
+            adhesion_bar,
+            box_lower_bar,
+            box_upper_bar,
+            torsional_bar,
+            rolling_bar,
+        ) = fixed.linearization.vjp(-adjoint.value)
+        return (
+            law_bar,
+            friction_bar,
+            adhesion_bar,
+            box_lower_bar,
+            box_upper_bar,
+            torsional_bar,
+            rolling_bar,
+            jnp.asarray(adjoint.successful),
+        )
 
-    def skip(_: None) -> tuple[Array, Array, Array]:
+    def skip(_: None) -> _VJPValues:
         return (
             jnp.zeros_like(program.law_free_velocity),
             jnp.zeros_like(program.dynamic_friction),
+            jnp.zeros_like(program.adhesion),
+            jnp.zeros_like(program.box_lower),
+            jnp.zeros_like(program.box_upper),
+            jnp.zeros_like(program.torsional_friction),
+            jnp.zeros_like(program.rolling_friction),
             jnp.asarray(False),
         )
 
-    law_cotangent, friction_value, linear_successful = jax.lax.cond(
-        admitted, run, skip, None
-    )
-    finite = jnp.all(jnp.isfinite(law_cotangent)) & (
-        jnp.all(jnp.isfinite(friction_value)) if friction_cotangent else jnp.asarray(True)
+    (
+        law_cotangent,
+        friction_value,
+        adhesion_value,
+        box_lower_value,
+        box_upper_value,
+        torsional_value,
+        rolling_value,
+        linear_successful,
+    ) = jax.lax.cond(admitted, run, skip, None)
+    finite = (
+        jnp.all(jnp.isfinite(law_cotangent))
+        & jnp.all(jnp.isfinite(adhesion_value))
+        & jnp.all(jnp.isfinite(box_lower_value))
+        & jnp.all(jnp.isfinite(box_upper_value))
+        & (
+            (
+                jnp.all(jnp.isfinite(friction_value))
+                & jnp.all(jnp.isfinite(torsional_value))
+                & jnp.all(jnp.isfinite(rolling_value))
+            )
+            if friction_cotangent
+            else jnp.asarray(True)
+        )
     )
     evidence = _derivative_evidence(
         program,
@@ -908,6 +1340,15 @@ def contact_cone_solution_vjp(
                 jnp.where(accepted, friction_value, 0.0) if friction_cotangent else None
             ),
             friction_computed=friction_cotangent,
+            adhesion=jnp.where(accepted, adhesion_value, 0.0),
+            box_lower=jnp.where(accepted, box_lower_value, 0.0),
+            box_upper=jnp.where(accepted, box_upper_value, 0.0),
+            torsional_friction=(
+                jnp.where(accepted, torsional_value, 0.0) if friction_cotangent else None
+            ),
+            rolling_friction=(
+                jnp.where(accepted, rolling_value, 0.0) if friction_cotangent else None
+            ),
         ),
         fixed.fixed_branch.cone_margin,
         evidence,

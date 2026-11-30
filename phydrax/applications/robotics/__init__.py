@@ -32,9 +32,13 @@ from ._articulated_plant import (
     ArticulatedPlantState,
     ArticulatedPlantStatus,
     ArticulatedPlantStepEvidence,
+    ArticulatedPlantStepPolicy,
+    ArticulatedPlantStepResult,
     NativeArticulatedPlantPlan,
+    pool_execution_signature,
     prepare_articulated_plant,
     PreparedArticulatedPlant,
+    PreparedPlantContactStep,
 )
 from ._backend import (
     ObservationFreshness,
@@ -73,6 +77,14 @@ from ._fixed_body_route import (
     FixedBodyRoutePlan,
     FixedBodyRoutePullbackEvidence,
     PreparedFixedBodyRoute,
+)
+from ._heterogeneous_workset import (
+    articulated_workset_signature,
+    HeterogeneousArticulatedWorksetPlan,
+    HeterogeneousWorksetMember,
+    HeterogeneousWorksetResetResult,
+    HeterogeneousWorksetStepResult,
+    PreparedHeterogeneousArticulatedWorkset,
 )
 from ._hybrid_soft import (
     AbstractHybridPlantPort,
@@ -177,6 +189,15 @@ from ._opensim_cylinder_wrap import (
     OpenSimCylinderWrapState,
     OpenSimCylinderWrapStatus,
     PreparedOpenSimCylinderRouteWrap,
+)
+from ._rollout_diagnostics import (
+    analyze_rollout_health,
+    diagnose_initial_model_health,
+    diagnose_timestep_scaling,
+    InitialModelHealthReport,
+    RolloutHealthPolicy,
+    RolloutHealthReport,
+    TimestepScalingReport,
 )
 from ._soft_fem import (
     FEM_ATOMIC_REPLAY_CAPABILITY_ID,
@@ -565,4 +586,21 @@ __all__ = [
     "prepare_soft_observation_plan",
     "route_attachment_wrench",
     "transform_attachment_frame",
+    "ArticulatedPlantStepPolicy",
+    "ArticulatedPlantStepResult",
+    "HeterogeneousArticulatedWorksetPlan",
+    "HeterogeneousWorksetMember",
+    "HeterogeneousWorksetResetResult",
+    "HeterogeneousWorksetStepResult",
+    "InitialModelHealthReport",
+    "PreparedHeterogeneousArticulatedWorkset",
+    "PreparedPlantContactStep",
+    "RolloutHealthPolicy",
+    "RolloutHealthReport",
+    "TimestepScalingReport",
+    "analyze_rollout_health",
+    "articulated_workset_signature",
+    "diagnose_initial_model_health",
+    "diagnose_timestep_scaling",
+    "pool_execution_signature",
 ]

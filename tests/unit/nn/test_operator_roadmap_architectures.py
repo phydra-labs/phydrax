@@ -421,7 +421,7 @@ def test_operator_roadmap_architectures_scenario_3() -> None:
     gradient = jax.grad(lambda field: jnp.mean(model(_dpot_batch(field)) ** 2))(history)
     corruption_key = jr.key(11)
     corrupted_batch = model.corrupt_batch(batch, noise_scale=0.1, key=corruption_key)
-    corrupted = corrupted_batch.input("history").values
+    corrupted = corrupted_batch.function_input("history").values
     source_mask = batch.input("history").mask_array(case_shape=batch.case_shape)
     expected = phx.nn.operator.architectures.dpot_corrupt_history(
         history,

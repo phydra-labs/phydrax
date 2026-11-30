@@ -361,7 +361,9 @@ def test_finite_volume_runtime_scenario_2() -> None:
 
     assert bool(runtime.advance(initial).accepted)
     with pytest.raises(ValueError, match="arbitrary-normal numerical flux"):
-        _runtime(cells=18, mapped=True, interface_solver=phx.discretization.RoeFluxPlan())
+        _runtime(
+            cells=18, mapped=True, interface_solver=phx.discretization.HLLDFluxPlan()
+        )
     vertices = np.asarray(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)))
     system = phx.equations.EulerSystem(2)
     discretization = phx.discretization.UnstructuredFiniteVolumePlan(

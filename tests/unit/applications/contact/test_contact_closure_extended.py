@@ -11,7 +11,10 @@ import numpy as np
 import pytest
 
 import phydrax as phx
-from phydrax.applications.contact._closure_sensitivity import ContactConeTangent
+from phydrax.applications.contact._closure_sensitivity import (
+    ContactConeCotangent,
+    ContactConeTangent,
+)
 from phydrax.applications.contact._cone import (
     contact_cone_numeric_revision_matches,
     contact_cone_result_is_certified,
@@ -19,9 +22,17 @@ from phydrax.applications.contact._cone import (
     ContactBlockLayout,
     ContactCertificatePolicy,
     ContactConeProgram,
+    ContactConeSolverPlan,
     dense_contact_response,
     local_block_contact_response,
+    solve_contact_cone,
 )
+from phydrax.applications.contact._cone_advanced import (
+    PrimalDualContactSolverPlan,
+    SAPContactSolverPlan,
+    SemismoothContactSolverPlan,
+)
+from phydrax.applications.contact._cone_pgs import MatrixFreePGSContactSolverPlan
 from phydrax.linalg.svd import DenseSVD, SVDSolvePolicy
 
 
@@ -631,3 +642,38 @@ def test_route_remap_multimap_first_source_and_duplicate_flags(empty_new: bool) 
     assert not bool(result.successful)
     assert result.commit() is result.candidate
     assert result.rollback() is previous
+
+
+@pytest.mark.strict_jax
+def test_unified_cone_dispatch_all_solvers_and_cotangent_contract() -> None:
+    program = _single_program(
+        jnp.asarray(((-1.0, 0.2),)), "unified-dispatch-closure", tolerance=1.0e-5
+    )
+    solvers = (
+        ContactConeSolverPlan(maximum_iterations=2000, absolute_tolerance=1.0e-10),
+        SAPContactSolverPlan(
+            maximum_iterations=1000, tolerance=1.0e-10, restart="gradient-adaptive"
+        ),
+        SemismoothContactSolverPlan(tolerance=1.0e-10),
+        PrimalDualContactSolverPlan(outer_iterations=8, tolerance=1.0e-6),
+        MatrixFreePGSContactSolverPlan(maximum_iterations=200, tolerance=1.0e-10),
+    )
+    results = [solve_contact_cone(program, solver=plan) for plan in solvers]
+    for res in results:
+        assert bool(res.evidence.successful)
+        assert bool(contact_cone_numeric_revision_matches(program, res))
+        assert bool(contact_cone_result_is_certified(program, res))
+        np.testing.assert_allclose(res.impulse, ((1.0, -0.2),), atol=1.0e-4)
+
+    with pytest.raises(ValueError, match="Uncomputed friction cotangents must be None"):
+        ContactConeCotangent(
+            program,
+            torsional_friction=jnp.zeros((1,), dtype=jnp.float64),
+            friction_computed=False,
+        )
+    with pytest.raises(ValueError, match="Uncomputed friction cotangents must be None"):
+        ContactConeCotangent(
+            program,
+            rolling_friction=jnp.zeros((1,), dtype=jnp.float64),
+            friction_computed=False,
+        )

@@ -626,3 +626,284 @@ def test_zero_net_rotation_of_moving_hinges_keeps_curved_enclosure() -> None:
     assert float(jnp.max(samples[:, 0, 1])) > 0.9
     _assert_enclosed(trajectory, 0.0, 1.0)
     _assert_enclosed(trajectory, 0.25, 0.5)
+
+
+def _floating_body_articulation() -> PreparedReducedArticulation:
+    body_ids = jnp.asarray([10], dtype=jnp.int64)
+    particles = phx.discretization.ParticleSetPlan(
+        body_ids, jnp.asarray([2.0]), ambient_dimension=3
+    ).prepare()
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((1,), dtype=jnp.int32),
+        jnp.broadcast_to(jnp.eye(3), (1, 3, 3)),
+        fixed_mask=jnp.asarray([False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray([[0.0, 0.0, 1.0]], dtype=jnp.float64),
+        jnp.zeros((1, 3)),
+        jnp.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float64),
+        jnp.zeros((1, 3)),
+    )
+    graph = phx.discretization.RigidJointGraphPlan().prepare(bodies, reference)
+    return phx.discretization.ReducedArticulationPlan(
+        10,
+        jnp.zeros((0,), dtype=jnp.int64),
+        jnp.zeros((0,), dtype=jnp.int64),
+        jnp.zeros((0,), dtype=jnp.int64),
+        root_motion="free",
+    ).prepare(graph, reference)
+
+
+def _ball_pendulum_articulation() -> PreparedReducedArticulation:
+    body_ids = jnp.asarray([10, 11], dtype=jnp.int64)
+    particles = phx.discretization.ParticleSetPlan(
+        body_ids, jnp.asarray([1.0, 1.5]), ambient_dimension=3
+    ).prepare()
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((2,), dtype=jnp.int32),
+        jnp.broadcast_to(jnp.eye(3), (2, 3, 3)),
+        fixed_mask=jnp.asarray([True, False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
+        jnp.zeros((2, 3)),
+        jnp.asarray([[1.0, 0.0, 0.0, 0.0]] * 2, dtype=jnp.float64),
+        jnp.zeros((2, 3)),
+    )
+    graph = phx.discretization.RigidJointGraphPlan(
+        ball=phx.discretization.BallJointSetPlan(
+            jnp.asarray([20]),
+            body_ids[:1],
+            body_ids[1:],
+            jnp.asarray([[0.0, 0.0, 0.0]]),
+        )
+    ).prepare(bodies, reference)
+    return phx.discretization.ReducedArticulationPlan(
+        10, jnp.asarray([20]), jnp.asarray([10]), jnp.asarray([11])
+    ).prepare(graph, reference)
+
+
+def _assert_integrated_enclosed(
+    articulation: PreparedReducedArticulation,
+    geometry: ArticulatedCollisionGeometry,
+    trajectory: ArticulatedContactTrajectory,
+    q0: jax.Array,
+    velocity: jax.Array,
+    step_size: float,
+    lower: float,
+    upper: float,
+    *,
+    sample_count: int = 50,
+) -> None:
+    enclosure = trajectory.enclosure(lower, upper)
+    midpoint = trajectory.midpoint_bound(lower, upper)
+    assert bool(enclosure.successful)
+    assert bool(midpoint.successful)
+    times = jnp.linspace(lower, upper, sample_count)
+    sampled_positions = jax.vmap(
+        lambda s: geometry.vertex_positions(
+            articulation,
+            articulation.integrate_configuration(q0, velocity, s * step_size),
+        )
+    )(times)
+    assert bool(jnp.all(sampled_positions >= enclosure.lower[None]))
+    assert bool(jnp.all(sampled_positions <= enclosure.upper[None]))
+    distances = jnp.linalg.norm(sampled_positions - midpoint.positions[None], axis=-1)
+    assert bool(jnp.all(distances <= midpoint.displacement[None]))
+
+
+def test_floating_base_capsule_enclosure_and_midpoint_bound() -> None:
+    articulation = _floating_body_articulation()
+    assert articulation.nq == 7 and articulation.nv == 6
+    geometry = ArticulatedCollisionGeometry(
+        articulation,
+        primitive_ids=(1, 2),
+        primitive_body_ids=(10, 10),
+        primitive_kinds=(
+            ArticulatedPrimitiveKind.CAPSULE,
+            ArticulatedPrimitiveKind.SPHERE,
+        ),
+        local_first=((-0.4, 0.1, 0.0), (0.0, -0.3, 0.2)),
+        local_second=((0.4, 0.1, 0.0), (0.0, -0.3, 0.2)),
+        radii=(0.1, 0.05),
+        plane_ids=(7,),
+        plane_normals=((0.0, 0.0, 1.0),),
+        plane_offsets=(-1.0,),
+    )
+    assert not bool(jnp.any(geometry.surface_plan.feature_policy.static_mask))
+    q0 = articulation.integrate_configuration(
+        articulation.reference_configuration(),
+        jnp.asarray([0.2, -0.1, 0.3, 0.3, -0.4, 0.2], dtype=jnp.float64),
+        1.0,
+    )
+    velocity = jnp.asarray([1.2, -0.7, 0.4, 2.5, -3.1, 4.0], dtype=jnp.float64)
+    step = 0.75
+    trajectory = ArticulatedContactTrajectory(
+        geometry, ArticulatedLiftedPath(articulation, q0, velocity, step)
+    )
+    _assert_integrated_enclosed(
+        articulation, geometry, trajectory, q0, velocity, step, 0.0, 1.0
+    )
+    widths = []
+    for width in (0.5, 0.05, 0.005):
+        _assert_integrated_enclosed(
+            articulation, geometry, trajectory, q0, velocity, step, 0.2, 0.2 + width
+        )
+        enclosure = trajectory.enclosure(0.2, 0.2 + width)
+        widths.append(float(jnp.max(enclosure.upper - enclosure.lower)))
+    assert widths[0] > widths[1] > widths[2]
+
+    # Participant adapter trajectory_bounds uses configuration_difference for nq != nv.
+    participant = ArticulatedPrimitiveContactParticipant(articulation, geometry)
+    q1 = articulation.integrate_configuration(
+        q0, jnp.asarray([0.3, -0.2, 0.1, 0.2, 0.4, -0.3], dtype=jnp.float64), 1.0
+    )
+    bounds = participant.trajectory_bounds(q0, q1)
+    assert bool(bounds.successful)
+    p0 = participant.positions(q0)
+    p1 = participant.positions(q1)
+    assert bool(jnp.all(p0 >= bounds.lower)) and bool(jnp.all(p0 <= bounds.upper))
+    assert bool(jnp.all(p1 >= bounds.lower)) and bool(jnp.all(p1 <= bounds.upper))
+
+
+def test_ball_joint_pendulum_enclosure_and_midpoint_bound() -> None:
+    articulation = _ball_pendulum_articulation()
+    assert articulation.nq == 4 and articulation.nv == 3
+    geometry = ArticulatedCollisionGeometry(
+        articulation,
+        primitive_ids=(1,),
+        primitive_body_ids=(11,),
+        primitive_kinds=(ArticulatedPrimitiveKind.CAPSULE,),
+        local_first=((-0.3, 0.0, 0.0),),
+        local_second=((0.6, 0.2, -0.1),),
+        radii=(0.08,),
+    )
+    q0 = articulation.integrate_configuration(
+        articulation.zero_configuration(),
+        jnp.asarray([0.3, -0.2, 0.4], dtype=jnp.float64),
+        1.0,
+    )
+    velocity = jnp.asarray([1.8, -2.4, 3.2], dtype=jnp.float64)
+    step = 0.8
+    trajectory = ArticulatedContactTrajectory(
+        geometry, ArticulatedLiftedPath(articulation, q0, velocity, step)
+    )
+    _assert_integrated_enclosed(
+        articulation, geometry, trajectory, q0, velocity, step, 0.0, 1.0
+    )
+    widths = []
+    for width in (0.5, 0.05, 0.005):
+        _assert_integrated_enclosed(
+            articulation, geometry, trajectory, q0, velocity, step, 0.25, 0.25 + width
+        )
+        enclosure = trajectory.enclosure(0.25, 0.25 + width)
+        widths.append(float(jnp.max(enclosure.upper - enclosure.lower)))
+    assert widths[0] > widths[1] > widths[2]
+
+
+def _floating_hinge_articulation() -> PreparedReducedArticulation:
+    body_ids = jnp.asarray([10, 11], dtype=jnp.int64)
+    particles = phx.discretization.ParticleSetPlan(
+        body_ids, jnp.asarray([2.0, 1.0]), ambient_dimension=3
+    ).prepare()
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((2,), dtype=jnp.int32),
+        jnp.broadcast_to(jnp.eye(3), (2, 3, 3)),
+        fixed_mask=jnp.asarray([False, False]),
+    ).prepare(particles)
+    reference = bodies.kinematics(
+        jnp.asarray([[0.0, 0.0, 1.0], [1.0, 0.0, 1.0]], dtype=jnp.float64),
+        jnp.zeros((2, 3)),
+        jnp.asarray([[1.0, 0.0, 0.0, 0.0]] * 2, dtype=jnp.float64),
+        jnp.zeros((2, 3)),
+    )
+    graph = phx.discretization.RigidJointGraphPlan(
+        hinge=phx.discretization.HingeJointSetPlan(
+            jnp.asarray([20]),
+            body_ids[:1],
+            body_ids[1:],
+            jnp.asarray([[0.0, 0.0, 1.0]]),
+            jnp.asarray([[0.0, 0.0, 1.0]]),
+        )
+    ).prepare(bodies, reference)
+    return phx.discretization.ReducedArticulationPlan(
+        10,
+        jnp.asarray([20]),
+        jnp.asarray([10]),
+        jnp.asarray([11]),
+        root_motion="free",
+    ).prepare(graph, reference)
+
+
+def test_lifted_path_and_trajectory_bounds_do_not_wrap_hinges_and_plane_body_id_disjoint() -> (
+    None
+):
+    # 1. ArticulatedLiftedPath on FREE root + hinge preserves lifted hinge angle > pi.
+    free_hinge = _floating_hinge_articulation()
+    assert free_hinge.nq == 8 and free_hinge.nv == 7
+    q0 = free_hinge.reference_configuration()
+    vel = jnp.asarray([0.2, -0.1, 0.0, 0.1, -0.2, 0.3, 4.0], dtype=jnp.float64)
+    path = ArticulatedLiftedPath(free_hinge, q0, vel, 1.0)
+    q_end = path.configuration(1.0)
+    assert jnp.allclose(q_end[7], 4.0, atol=1.0e-13)
+    assert jnp.allclose(jnp.linalg.norm(q_end[3:7]), 1.0, atol=1.0e-13)
+
+    # 2. trajectory_bounds lifted hinge sweep 0 -> 4.0 encloses the true forward arc [0, 4.0]
+    # (passing through +pi/2 where y = +1 and +pi where x = -1), NOT the wrapped backward arc!
+    hinge_art = _hinge_articulation()
+    hinge_geom = ArticulatedCollisionGeometry(
+        hinge_art,
+        primitive_ids=(1,),
+        primitive_body_ids=(11,),
+        primitive_kinds=(ArticulatedPrimitiveKind.SPHERE,),
+        local_first=((0.0, 0.0, 0.0),),
+        local_second=((0.0, 0.0, 0.0),),
+        radii=(0.1,),
+        plane_ids=(7,),
+        plane_normals=((0.0, 0.0, 1.0),),
+        plane_offsets=(-1.0,),
+    )
+    # Fixed-base plane stays tagged with fixed root body ID 10.
+    assert int(hinge_geom.planes[0].feature_policy.body_ids[0]) == 10
+
+    hinge_participant = ArticulatedPrimitiveContactParticipant(hinge_art, hinge_geom)
+    bounds = hinge_participant.trajectory_bounds(
+        jnp.asarray([0.0], dtype=jnp.float64),
+        jnp.asarray([4.0], dtype=jnp.float64),
+    )
+    assert bool(bounds.successful)
+    for theta in (0.0, 0.5 * pi, pi, 4.0):
+        pos = hinge_participant.positions(jnp.asarray([theta], dtype=jnp.float64))
+        assert bool(jnp.all(pos >= bounds.lower))
+        assert bool(jnp.all(pos <= bounds.upper))
+
+    # Also verify trajectory_bounds on FREE root + hinge with lifted hinge 0 -> 4.0!
+    free_geom = ArticulatedCollisionGeometry(
+        free_hinge,
+        primitive_ids=(1, 2),
+        primitive_body_ids=(10, 11),
+        primitive_kinds=(
+            ArticulatedPrimitiveKind.SPHERE,
+            ArticulatedPrimitiveKind.SPHERE,
+        ),
+        local_first=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        local_second=((0.0, 0.0, 0.0), (0.0, 0.0, 0.0)),
+        radii=(0.1, 0.1),
+        plane_ids=(7,),
+        plane_normals=((0.0, 0.0, 1.0),),
+        plane_offsets=(0.0,),
+    )
+    # 3. Floating-base static plane body ID is static and disjoint from ALL mobile body IDs!
+    plane_body_id = int(free_geom.planes[0].feature_policy.body_ids[0])
+    assert bool(free_geom.planes[0].feature_policy.static_mask[0])
+    assert plane_body_id not in {10, 11}
+    assert plane_body_id >= 0
+
+    free_participant = ArticulatedPrimitiveContactParticipant(free_hinge, free_geom)
+    q1 = q0.at[7].set(4.0)
+    free_bounds = free_participant.trajectory_bounds(q0, q1)
+    assert bool(free_bounds.successful)
+    for theta in (0.0, 0.5 * pi, pi, 4.0):
+        pos = free_participant.positions(q0.at[7].set(theta))
+        assert bool(jnp.all(pos >= free_bounds.lower))
+        assert bool(jnp.all(pos <= free_bounds.upper))

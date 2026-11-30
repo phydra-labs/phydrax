@@ -230,7 +230,7 @@ def _materialize_operator_case(
         if field_spec.name in normalizers:
             values = normalizers[field_spec.name].normalize(values)
         inputs[field_spec.source_name] = function_samples_with_values(
-            inputs[field_spec.source_name], values
+            template.function_input(field_spec.source_name), values
         )
     batch = OperatorBatch(
         inputs=inputs,
@@ -519,8 +519,12 @@ class TrainedClosureOperatorPredictor(StrictModule, NonTrainableState):
         source_field = self.trained.task.field_by_name[self.source_name]
         assert source_field.source_name is not None
         value = jnp.asarray(normalized)
-        physical_source = self.prepared.physical_batch.input(source_field.source_name)
-        execution_source = self.prepared.execution_batch.input(source_field.source_name)
+        physical_source = self.prepared.physical_batch.function_input(
+            source_field.source_name
+        )
+        execution_source = self.prepared.execution_batch.function_input(
+            source_field.source_name
+        )
         if physical_source.values is None or execution_source.values is None:
             raise ValueError("Closure predictor templates require source values.")
         if value.shape != physical_source.values.shape:

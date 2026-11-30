@@ -368,7 +368,7 @@ class ColumnFluxBinding:
             "resolution_m",
             "forcing",
         ):
-            source = batch.input(name)
+            source = batch.function_input(name)
             # Task validation above rejects required sources without sampled values.
             values = cast(Array, source.values)
             if (
@@ -387,7 +387,7 @@ class ColumnFluxBinding:
             ("interval_seconds", self.interval_seconds),
             ("resolution_m", self.resolution_m),
         ):
-            if not np.all(np.asarray(batch.input(name).values) == value):
+            if not np.all(np.asarray(batch.function_input(name).values) == value):
                 raise ValueError(
                     "Runtime interval/resolution conditioning differs from the binding."
                 )

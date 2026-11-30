@@ -4224,12 +4224,49 @@ def _assemble_local_operator(
     for cell_dofs, values in zip(dof_map.cell_dofs, local_values, strict=True):
         block_index = len(source_parts)
         transform = dof_map.cell_transforms[block_index]
-        indices = jnp.asarray(cell_dofs, dtype=jnp.int32)
-        width = indices.shape[1]
-        components = jnp.arange(component_count, dtype=jnp.int32)
-        flat = indices[..., None] * component_count + components
+        with jax.ensure_compile_time_eval():
+            indices = jnp.asarray(cell_dofs, dtype=jnp.int32)
+            width = indices.shape[1]
+            components = jnp.arange(component_count, dtype=jnp.int32).reshape(
+                (1, 1, component_count)
+            )
+            flat = (
+                indices[..., None] * jnp.asarray(component_count, dtype=jnp.int32)
+                + components
+            )
+            if coupled_components:
+                coupled_shape = (
+                    indices.shape[0],
+                    width,
+                    component_count,
+                    width,
+                    component_count,
+                )
+                source_parts.append(
+                    jnp.broadcast_to(flat[:, None, None, :, :], coupled_shape).reshape(
+                        (-1,)
+                    )
+                )
+                target_parts.append(
+                    jnp.broadcast_to(flat[:, :, :, None, None], coupled_shape).reshape(
+                        (-1,)
+                    )
+                )
+            else:
+                source_parts.append(
+                    jnp.broadcast_to(
+                        flat[:, None, :, :],
+                        (indices.shape[0], width, width, component_count),
+                    ).reshape((-1,))
+                )
+                target_parts.append(
+                    jnp.broadcast_to(
+                        flat[:, :, None, :],
+                        (indices.shape[0], width, width, component_count),
+                    ).reshape((-1,))
+                )
         if coupled_components:
-            shape = (
+            coupled_shape = (
                 indices.shape[0],
                 width,
                 component_count,
@@ -4238,14 +4275,8 @@ def _assemble_local_operator(
             )
             blocks = jax.lax.map(
                 lambda item: ein.contract("ai,acbd,bj->icjd", item[0], item[1], item[0]),
-                (transform, jnp.reshape(values, shape)),
+                (transform, jnp.reshape(values, coupled_shape)),
                 batch_size=256,
-            )
-            source_parts.append(
-                jnp.broadcast_to(flat[:, None, None, :, :], shape).reshape((-1,))
-            )
-            target_parts.append(
-                jnp.broadcast_to(flat[:, :, :, None, None], shape).reshape((-1,))
             )
             coefficient_parts.append(blocks.reshape((-1,)))
             continue
@@ -4254,29 +4285,22 @@ def _assemble_local_operator(
             (transform, values),
             batch_size=256,
         )
-        source_parts.append(
-            jnp.broadcast_to(
-                flat[:, None, :, :],
-                (indices.shape[0], width, width, component_count),
-            ).reshape((-1,))
-        )
-        target_parts.append(
-            jnp.broadcast_to(
-                flat[:, :, None, :],
-                (indices.shape[0], width, width, component_count),
-            ).reshape((-1,))
-        )
         coefficient_parts.append(
             jnp.broadcast_to(
                 jnp.asarray(values)[..., None],
                 values.shape + (component_count,),
             ).reshape((-1,))
         )
+    with jax.ensure_compile_time_eval():
+        source_indices = jnp.concatenate(source_parts)
+        target_indices = jnp.concatenate(target_parts)
+        valid = jnp.ones(source_indices.shape, dtype=jnp.bool_)
     relation = EdgeRelation(
-        jnp.concatenate(source_parts),
-        jnp.concatenate(target_parts),
+        source_indices,
+        target_indices,
         source_size=dof_map.global_dof_count * component_count,
         target_size=dof_map.global_dof_count * component_count,
+        valid=valid,
     )
     properties_ = (
         OperatorProperties(

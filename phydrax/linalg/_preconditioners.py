@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import abc
 from collections.abc import Sequence
-from typing import Any, ClassVar, Protocol, runtime_checkable
+from typing import Any, ClassVar, final, Protocol, runtime_checkable, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -38,9 +38,16 @@ from ._spaces import (
     _coordinate_dtype,
     _coordinate_pairing_weights,
     _has_diagonal_pairing,
+    _has_euclidean_pairing,
     AbstractVectorSpace,
     ArraySpace,
 )
+
+
+if TYPE_CHECKING:
+    from ._policies import LinearSolvePolicy
+    from ._prepared import PreparedLinearSolve
+    from ._results import LinearSolveResult
 
 
 def _inexact(value: ArrayLike, /) -> Array:
@@ -169,20 +176,72 @@ class _AdjointApplicablePreconditioner(Protocol):
     ) -> PyTree[Array]: ...
 
 
+def _supports_adjoint_action(action: AbstractPreconditioner, /) -> bool:
+    """Whether ``action`` explicitly supplies an adjoint (unwrapping precision casts)."""
+    if isinstance(action, PrecisionCastPreconditioner):
+        return _supports_adjoint_action(action.inner)
+    return isinstance(action, _AdjointApplicablePreconditioner)
+
+
+def _apply_adjoint_action(
+    action: AbstractPreconditioner,
+    residual: PyTree[Any],
+    /,
+    *,
+    iteration: ArrayLike | None = None,
+) -> PyTree[Array]:
+    """Apply the adjoint of ``action``, preserving precision-cast lowering."""
+    if isinstance(action, PrecisionCastPreconditioner):
+        validated = action.space.validate(residual)
+        lowered = jax.tree.map(
+            lambda leaf: leaf.astype(action.compute_dtype),
+            validated,
+        )
+        solved = _apply_adjoint_action(action.inner, lowered, iteration=iteration)
+        restored = jax.tree.map(
+            lambda leaf: leaf.astype(_coordinate_dtype(action.space)),
+            solved,
+        )
+        return action.space.validate(restored)
+    if isinstance(action, _AdjointApplicablePreconditioner):
+        return action.apply_adjoint(residual, iteration=iteration)
+    raise TypeError("Adjoint preconditioner application requires an adjoint action.")
+
+
 class _TransposePreconditioner(AbstractPreconditioner):
-    """Algebraic transpose of an action that explicitly supplies its adjoint."""
+    """Algebraic coordinate transpose of an adjoint-capable or self-adjoint action."""
 
     inner: AbstractPreconditioner
 
     def __init__(self, inner: AbstractPreconditioner, /) -> None:
-        if not isinstance(inner, _AdjointApplicablePreconditioner):
-            raise TypeError("A transposed preconditioner requires an adjoint action.")
+        if not (
+            _supports_adjoint_action(inner) or inner.properties.certifies("self_adjoint")
+        ):
+            raise TypeError(
+                "A transposed preconditioner requires an adjoint or self-adjoint action."
+            )
         self.inner = inner
         self.space = inner.space
-        self.properties = inner.properties
+        if _has_euclidean_pairing(inner.space):
+            self.properties = inner.properties
+        elif inner.properties.linear and inner.properties.stationary:
+            self.properties = _fixed_linear_properties(
+                self_adjoint=False,
+                positive_definite=False,
+                evidence="transformed",
+            )
+        else:
+            self.properties = PreconditionerProperties(
+                linear=inner.properties.linear,
+                stationary=inner.properties.stationary,
+            )
         self.preconditioner_id = canonical_fingerprint(
             {"kind": "transpose-preconditioner", "inner": inner.preconditioner_id}
         )
+
+    @property
+    def preparation_failed(self) -> Array:
+        return self.inner.preparation_failed
 
     def apply(
         self,
@@ -192,12 +251,82 @@ class _TransposePreconditioner(AbstractPreconditioner):
         iteration: ArrayLike | None = None,
     ) -> PyTree[Array]:
         inner = self.inner
-        if not isinstance(inner, _AdjointApplicablePreconditioner):
-            raise TypeError("A transposed preconditioner requires an adjoint action.")
-        # JAX cotangents use the algebraic transpose, including complex arrays.
+        # JAX cotangents use the algebraic coordinate transpose:
+        # M^* = G^-1 M_c^H G => M_c^T r = conj(G M^* G^-1 conj(r)).
         conjugated = jax.tree.map(jnp.conj, residual)
-        image = inner.apply_adjoint(conjugated, iteration=iteration)
-        return jax.tree.map(jnp.conj, image)
+        euclidean = _has_euclidean_pairing(self.space)
+        argument = conjugated if euclidean else self.space.inverse_riesz(conjugated)
+        if _supports_adjoint_action(inner):
+            image = _apply_adjoint_action(inner, argument, iteration=iteration)
+        elif inner.properties.certifies("self_adjoint"):
+            image = inner.apply(argument, iteration=iteration)
+        else:
+            raise TypeError(
+                "A transposed preconditioner requires an adjoint or self-adjoint action."
+            )
+        weighted = image if euclidean else self.space.riesz(image)
+        return jax.tree.map(jnp.conj, weighted)
+
+    def cost_for(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PreconditionerCostEstimate:
+        if isinstance(self.inner, _CostedPreconditioner):
+            return self.inner.cost_for(setup_operator, materialization=materialization)
+        return _prepared_action_cost(self, setup_operator)
+
+
+@final
+class _AdjointPreconditioner(AbstractPreconditioner):
+    """Hermitian adjoint of an action that explicitly supplies its adjoint."""
+
+    inner: AbstractPreconditioner
+
+    def __init__(self, inner: AbstractPreconditioner, /) -> None:
+        if not _supports_adjoint_action(inner):
+            raise TypeError("An adjoint preconditioner requires an adjoint action.")
+        self.inner = inner
+        self.space = inner.space
+        self.properties = inner.properties
+        self.preconditioner_id = canonical_fingerprint(
+            {"kind": "adjoint-preconditioner", "inner": inner.preconditioner_id}
+        )
+
+    @property
+    def preparation_failed(self) -> Array:
+        return self.inner.preparation_failed
+
+    def apply(
+        self,
+        residual: PyTree[Any],
+        /,
+        *,
+        iteration: ArrayLike | None = None,
+    ) -> PyTree[Array]:
+        return _apply_adjoint_action(self.inner, residual, iteration=iteration)
+
+    def apply_adjoint(
+        self,
+        residual: PyTree[Any],
+        /,
+        *,
+        iteration: ArrayLike | None = None,
+    ) -> PyTree[Array]:
+        return self.inner.apply(residual, iteration=iteration)
+
+    def cost_for(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PreconditionerCostEstimate:
+        if isinstance(self.inner, _CostedPreconditioner):
+            return self.inner.cost_for(setup_operator, materialization=materialization)
+        return _prepared_action_cost(self, setup_operator)
 
 
 @runtime_checkable
@@ -850,6 +979,252 @@ class OperatorPreconditioner(AbstractPreconditioner, NonTrainableState):
         return _prepared_action_cost(self, setup_operator)
 
 
+def _structured_prepared_failed(prepared: Any, /) -> Array:
+    from ._tree import _TreeFactorization
+    from .backends._jax_structured import (
+        _BandedLUState,
+        _BorderedState,
+        _KroneckerSumState,
+        _LUState,
+        _TransformDiagonalState,
+        _TridiagonalState,
+        _WoodburyState,
+    )
+
+    if isinstance(
+        prepared,
+        (_LUState, _BandedLUState, _TransformDiagonalState, _TreeFactorization),
+    ):
+        return jnp.any(prepared.singular)
+    if isinstance(prepared, _TridiagonalState):
+        return jnp.any(prepared.singular_pivots)
+    if isinstance(prepared, _KroneckerSumState):
+        return jnp.any(prepared.preparation_failed) | jnp.any(prepared.singular_entries)
+    if isinstance(prepared, _BorderedState):
+        return jnp.any(prepared.failed_blocks) | jnp.any(prepared.schur.singular)
+    if isinstance(prepared, LocalBlockFactorization):
+        return jnp.any(prepared.failed_blocks)
+    if isinstance(prepared, _WoodburyState):
+        failed = jnp.any(prepared.singular_diagonal)
+        if prepared.core is not None:
+            failed = failed | jnp.any(prepared.core.singular)
+        if prepared.dense is not None:
+            failed = failed | jnp.any(prepared.dense.singular)
+        return failed
+    if isinstance(prepared, tuple):
+        failed = jnp.asarray(False, dtype=jnp.bool_)
+        for item in prepared:
+            failed = failed | _structured_prepared_failed(item)
+        return failed
+    return jnp.asarray(False, dtype=jnp.bool_)
+
+
+def _backend_preparation_failed(state: Any, /) -> Array:
+    from .backends._cudss import CudssFactorState
+    from .backends._jax_dense import (
+        DenseCholeskyState,
+        DenseLUState,
+        DenseMixedPrecisionLUState,
+    )
+    from .backends._jax_structured import StructuredState
+
+    if isinstance(state, (DenseLUState, DenseMixedPrecisionLUState)):
+        return jnp.any(state.singular)
+    if isinstance(state, DenseCholeskyState):
+        return jnp.any(state.invalid)
+    if isinstance(state, StructuredState):
+        return _structured_prepared_failed(state.prepared)
+    if isinstance(state, CudssFactorState):
+        return jnp.any(
+            state.zero_inertia > jnp.asarray(0, dtype=state.zero_inertia.dtype)
+        )
+    return jnp.asarray(False, dtype=jnp.bool_)
+
+
+@final
+class LinearSolvePreconditioner(AbstractPreconditioner):
+    """Approximate inverse backed by one prepared native linear solve."""
+
+    operator: AbstractLinearOperator
+    policy: LinearSolvePolicy
+    prepared: PreparedLinearSolve
+
+    def __init__(
+        self,
+        operator: AbstractLinearOperator,
+        policy: LinearSolvePolicy | None = None,
+        /,
+        *,
+        preconditioner_id: str | None = None,
+    ) -> None:
+        from ._policies import LinearSolvePolicy
+        from ._problems import LinearSystem
+        from ._runtime import prepare
+        from .backends._jax_dense import DenseMixedPrecisionLUState
+
+        if not isinstance(operator, AbstractLinearOperator):
+            raise TypeError("operator must be an AbstractLinearOperator.")
+        if not operator.source.compatible(operator.target) or operator.batch_shape:
+            raise ValueError(
+                "LinearSolvePreconditioner requires an unbatched endomorphism."
+            )
+        policy_ = LinearSolvePolicy() if policy is None else policy
+        if not isinstance(policy_, LinearSolvePolicy):
+            raise TypeError("policy must be a LinearSolvePolicy or None.")
+        prepared = prepare(LinearSystem(operator), policy_)
+        match prepared.plan.backend:
+            case (
+                "jax-dense"
+                | "jax-structured"
+                | "jax-sparse"
+                | "host-sparse"
+                | "cudss"
+                | "cudss-mgmn"
+            ):
+                direct = not (
+                    isinstance(prepared.state, DenseMixedPrecisionLUState)
+                    and prepared.state.maximum_refinement_steps > 0
+                )
+            case _:
+                direct = False
+        positive = direct and operator.properties.certifies("positive_definite")
+        self_adjoint = positive or (
+            direct and operator.properties.certifies("self_adjoint")
+        )
+        if direct:
+            properties = _fixed_linear_properties(
+                self_adjoint=self_adjoint,
+                positive_definite=positive,
+                evidence="transformed",
+            )
+        else:
+            properties = PreconditionerProperties(
+                linear=False,
+                stationary=False,
+            )
+        self.operator = operator
+        self.policy = policy_
+        self.prepared = prepared
+        self.space = operator.source
+        self.properties = properties
+        self.preconditioner_id = _identifier(
+            preconditioner_id,
+            "linear-solve",
+            operator.source,
+            extra={
+                "operator": operator.operator_id,
+                "inner_plan": prepared.plan.plan_id,
+            },
+        )
+
+    @property
+    def preparation_failed(self) -> Array:
+        failed = _backend_preparation_failed(self.prepared.state)
+        state = self.prepared.preconditioning_state
+        if state is not None:
+            failed = failed | state.action.preparation_failed
+        return failed
+
+    def _mask_failed_result(self, result: LinearSolveResult, /) -> PyTree[Array]:
+        from ._results import LinearSolveStatus
+
+        status = jnp.asarray(result.status, dtype=jnp.int32)
+        fatal_status = (
+            (status == jnp.asarray(int(LinearSolveStatus.BREAKDOWN), dtype=jnp.int32))
+            | (status == jnp.asarray(int(LinearSolveStatus.SINGULAR), dtype=jnp.int32))
+            | (
+                status
+                == jnp.asarray(int(LinearSolveStatus.NONFINITE_INPUT), dtype=jnp.int32)
+            )
+            | (
+                status
+                == jnp.asarray(int(LinearSolveStatus.NONFINITE_OUTPUT), dtype=jnp.int32)
+            )
+            | (
+                status
+                == jnp.asarray(
+                    int(LinearSolveStatus.CAPABILITY_REJECTED), dtype=jnp.int32
+                )
+            )
+            | (
+                status
+                == jnp.asarray(
+                    int(LinearSolveStatus.INCOMPATIBLE_STRUCTURE), dtype=jnp.int32
+                )
+            )
+            | (
+                status
+                == jnp.asarray(int(LinearSolveStatus.ADJOINT_FAILED), dtype=jnp.int32)
+            )
+        )
+        failed = self.preparation_failed | jnp.any(fatal_status)
+        return jax.tree.map(
+            lambda leaf: jnp.where(
+                failed,
+                jnp.full((), jnp.nan, dtype=leaf.dtype),
+                leaf,
+            ),
+            result.value,
+        )
+
+    def apply(
+        self,
+        residual: PyTree[Any],
+        /,
+        *,
+        iteration: ArrayLike | None = None,
+    ) -> PyTree[Array]:
+        from ._runtime import solve
+
+        del iteration
+        return self._mask_failed_result(solve(self.prepared, residual))
+
+    def apply_adjoint(
+        self,
+        residual: PyTree[Any],
+        /,
+        *,
+        iteration: ArrayLike | None = None,
+    ) -> PyTree[Array]:
+        """Apply the adjoint linear solve reusing prepared factors and preconditioners."""
+        from ._runtime import solve_adjoint
+
+        del iteration
+        return self._mask_failed_result(solve_adjoint(self.prepared, residual))
+
+    def cost_for(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PreconditionerCostEstimate:
+        del materialization
+        if not setup_operator.source.compatible(self.space):
+            raise ValueError("Preconditioner space must match the setup operator space.")
+        storage_bytes = _array_tree_storage_bytes(self.prepared)
+        if self.prepared.plan.candidates:
+            candidate = self.prepared.plan.candidates[-1]
+            apply_workspace = (
+                candidate.solve_workspace_bytes_per_rhs
+                + candidate.operator_apply_workspace_bytes_per_rhs
+                + candidate.krylov_basis_bytes_per_rhs
+                + candidate.preconditioner_apply_workspace_bytes_per_rhs
+            )
+        else:
+            itemsize = _coordinate_dtype(self.space).itemsize
+            apply_workspace = 2 * self.space.size * itemsize
+        return PreconditionerCostEstimate(
+            component=self.preconditioner_id,
+            storage_bytes=storage_bytes,
+            preparation_workspace_bytes=0,
+            apply_workspace_bytes_per_rhs=apply_workspace,
+            setup_matvec_count=0,
+            accepted=True,
+            reason="nested linear-solve preconditioner storage and inner solve workspace",
+        )
+
+
 def _identifier(
     value: str | None,
     kind: str,
@@ -874,6 +1249,8 @@ __all__ = [
     "DiagonalPreconditioner",
     "IdentityPreconditioner",
     "IncompleteFactorizationPreconditioner",
+    "LinearSolvePreconditioner",
+    "LocalBlockPreconditioner",
     "LowRankWoodburyPreconditioner",
     "OperatorPreconditioner",
 ]

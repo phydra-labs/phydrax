@@ -57,6 +57,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from enum import IntEnum
 from functools import partial
+from numbers import Integral
 from typing import TYPE_CHECKING
 
 import jax
@@ -121,22 +122,16 @@ def _factor_world(
     moving: Array,
     parents: Array,
     children: Array,
-    edge_armature: Array | None = None,
     /,
-    *,
-    has_armature: bool | None = None,
+    diagonal_augmentation: Array | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Reverse articulated-inertia recurrence of one world.
 
     The inertia carry keeps the spatial-inertia dtype and the edge results
     the transform (configuration) dtype; each step computes in the promoted
     type of its operands and rounds into its carry, as the original loop did.
-    When ``edge_armature`` is active, each edge's diagonal joint armature adds
-    directly to its scalar pivot ``D_e = S_eᵀ U_e + a_e`` and pivot scale
-    ``|S_e|ᵀ|I^A||S_e| + |a_e|``.
     """
 
-    use_armature = (edge_armature is not None) if has_armature is None else has_armature
     edge_count = transforms.shape[0]
     dtype = transforms.dtype
     initial = (
@@ -159,11 +154,14 @@ def _factor_world(
         column = child_inertia @ subspace
         pivot = subspace @ column
         scale = jnp.abs(subspace) @ jnp.abs(child_inertia) @ jnp.abs(subspace)
-        if use_armature and edge_armature is not None:
-            armature = edge_armature[edge]
-            pivot_dtype = jnp.result_type(pivot, armature)
-            pivot = pivot.astype(pivot_dtype) + armature.astype(pivot_dtype)
-            scale = scale.astype(pivot_dtype) + jnp.abs(armature).astype(pivot_dtype)
+        if diagonal_augmentation is not None:
+            aug = jnp.where(
+                moving[edge],
+                diagonal_augmentation[edge],
+                jnp.asarray(0.0, dtype=diagonal_augmentation.dtype),
+            )
+            pivot = pivot + aug
+            scale = scale + jnp.abs(aug)
         invertible = moving[edge] & jnp.isfinite(pivot) & (pivot != 0.0)
         inverse = jnp.where(invertible, 1.0 / jnp.where(invertible, pivot, 1.0), 0.0)
         reduced = child_inertia - inverse * jnp.outer(column, column)
@@ -326,16 +324,15 @@ def _solve_roles(*, has_bias: bool, has_convective: bool) -> tuple[_Role, ...]:
     )
 
 
-def _factor_roles(*, has_armature: bool) -> tuple[_Role, ...]:
-    world, index, placeholder = _Role.WORLD, _Role.INDEX, _Role.PLACEHOLDER
+def _factor_roles(*, has_diagonal: bool) -> tuple[_Role, ...]:
     return (
-        world,
-        world,
-        world,
-        world,
-        index,
-        index,
-        world if has_armature else placeholder,
+        _Role.WORLD,
+        _Role.WORLD,
+        _Role.WORLD,
+        _Role.WORLD,
+        _Role.INDEX,
+        _Role.INDEX,
+        _Role.WORLD if has_diagonal else _Role.PLACEHOLDER,
     )
 
 
@@ -403,6 +400,29 @@ def _map_worlds(
     return tuple(jax.vmap(world_function, in_axes=in_axes)(*arguments))
 
 
+def _factor_world_with_diagonal(
+    spatial_inertia: Array,
+    transforms: Array,
+    subspaces: Array,
+    moving: Array,
+    parents: Array,
+    children: Array,
+    diagonal_augmentation: Array,
+    /,
+    *,
+    has_diagonal: bool,
+) -> tuple[Array, Array, Array, Array, Array]:
+    return _factor_world(
+        spatial_inertia,
+        transforms,
+        subspaces,
+        moving,
+        parents,
+        children,
+        diagonal_augmentation if has_diagonal else None,
+    )
+
+
 def _factor_reference(
     spatial_inertia: Array,
     transforms: Array,
@@ -410,15 +430,15 @@ def _factor_reference(
     moving: Array,
     parents: Array,
     children: Array,
-    edge_armature: Array,
+    diagonal_augmentation: Array,
     *,
-    has_armature: bool,
+    has_diagonal: bool,
 ) -> tuple[Array, ...]:
     """Canonical meaning of the factor primitive over its world axis."""
 
     return _map_worlds(
-        partial(_factor_world, has_armature=has_armature),
-        _factor_roles(has_armature=has_armature),
+        partial(_factor_world_with_diagonal, has_diagonal=has_diagonal),
+        _factor_roles(has_diagonal=has_diagonal),
         (
             spatial_inertia,
             transforms,
@@ -426,7 +446,7 @@ def _factor_reference(
             moving,
             parents,
             children,
-            edge_armature,
+            diagonal_augmentation,
         ),
     )
 
@@ -560,9 +580,9 @@ def _factor_abstract(
     moving: ShapedArray,
     parents: ShapedArray,
     children: ShapedArray,
-    edge_armature: ShapedArray,
+    diagonal_augmentation: ShapedArray,
     *,
-    has_armature: bool,
+    has_diagonal: bool,
 ) -> tuple[ShapedArray, ...]:
     operands = (
         spatial_inertia,
@@ -571,15 +591,14 @@ def _factor_abstract(
         moving,
         parents,
         children,
-        edge_armature,
+        diagonal_augmentation,
     )
-    roles = _factor_roles(has_armature=has_armature)
     _require_real(spatial_inertia, "spatial inertia")
     if spatial_inertia.ndim != 4 or spatial_inertia.shape[2:] != (6, 6):
         raise ValueError("Articulated sweep spatial inertia must be (world, body, 6, 6).")
     if transforms.ndim != 4:
         raise ValueError("Articulated sweep transforms must be (world, edge, 6, 6).")
-    worlds = _abstract_worlds(operands, roles)
+    worlds = _abstract_worlds(operands, _factor_roles(has_diagonal=has_diagonal))
     bodies = spatial_inertia.shape[1]
     edges = transforms.shape[1]
     _require(spatial_inertia, worlds, (bodies, 6, 6), "spatial inertia")
@@ -595,11 +614,11 @@ def _factor_abstract(
             "Articulated sweep moving mask must be a (1 or world, edge) bool array."
         )
     _require_indices(parents, children, worlds, edges)
-    if has_armature:
-        _require(edge_armature, worlds, (edges,), "edge armature")
+    if has_diagonal:
+        _require(diagonal_augmentation, worlds, (edges,), "diagonal augmentation")
     else:
-        _require_placeholder(edge_armature, "edge armature")
-    return _reference_avals(_factor_reference, operands, has_armature=has_armature)
+        _require_placeholder(diagonal_augmentation, "diagonal augmentation")
+    return _reference_avals(_factor_reference, operands, has_diagonal=has_diagonal)
 
 
 def _solve_abstract(
@@ -976,9 +995,9 @@ def _factor_native(
     moving: Array,
     parents: Array,
     children: Array,
-    edge_armature: Array,
+    diagonal_augmentation: Array,
     *,
-    has_armature: bool,
+    has_diagonal: bool,
 ) -> tuple[Array, ...]:
     operands = (
         spatial_inertia,
@@ -987,15 +1006,20 @@ def _factor_native(
         moving,
         parents,
         children,
-        edge_armature,
+        diagonal_augmentation,
     )
-    roles = _factor_roles(has_armature=has_armature)
+    roles = _factor_roles(has_diagonal=has_diagonal)
     worlds = _world_count([operand.shape for operand in operands], roles)
     bodies = spatial_inertia.shape[1]
     edges = transforms.shape[1]
     dtype = np.dtype(spatial_inertia.dtype)
+    floating = (
+        (spatial_inertia, transforms, subspaces, diagonal_augmentation)
+        if has_diagonal
+        else (spatial_inertia, transforms, subspaces)
+    )
     if not _admitted(
-        floating=(spatial_inertia, transforms, subspaces, edge_armature),
+        floating=floating,
         indices=(parents, children),
         worlds=worlds,
         bodies=bodies,
@@ -1004,18 +1028,11 @@ def _factor_native(
         columns=1,
         buffers=(worlds * bodies * 36, worlds * edges * 36),
     ):
-        return _factor_reference(*operands, has_armature=has_armature)
+        return _factor_reference(*operands, has_diagonal=has_diagonal)
     spans = _spans_worlds(operands, roles, worlds)
     parents_shared = parents.ndim == 1
     children_shared = children.ndim == 1
-    kernel_operands = (
-        spatial_inertia,
-        transforms,
-        subspaces,
-        moving,
-        parents,
-        children,
-    ) + ((edge_armature,) if has_armature else ())
+    kernel_operands = operands if has_diagonal else operands[:6]
 
     def body(emit: _Emitter, world: ir.Value, refs: tuple[ir.Value, ...]) -> None:
         at = _world_reader(emit, world, spans)
@@ -1026,7 +1043,7 @@ def _factor_native(
         moving_ref = next(iterator)
         parent_ref = next(iterator)
         child_ref = next(iterator)
-        armature_ref = next(iterator) if has_armature else None
+        diag_ref = next(iterator) if has_diagonal else None
         articulated_ref = next(iterator)
         projected_ref = next(iterator)
         pivot_ref = next(iterator)
@@ -1062,12 +1079,13 @@ def _factor_native(
                 for index in range(6)
             ]
             scale = emit.dot(weighted, absolute)
-            if armature_ref is not None:
-                armature = emit.load(armature_ref, at(6), edge)
-                pivot = emit.add(pivot, armature)
-                scale = emit.add(scale, emit.abs(armature))
+            is_moving = emit.load(moving_ref, at(3), edge)
+            if diag_ref is not None:
+                aug = emit.select(is_moving, emit.load(diag_ref, at(6), edge), emit.zero)
+                pivot = emit.add(pivot, aug)
+                scale = emit.add(scale, emit.abs(aug))
             invertible = emit.both(
-                emit.both(emit.load(moving_ref, at(3), edge), emit.finite(pivot)),
+                emit.both(is_moving, emit.finite(pivot)),
                 emit.nonzero(pivot),
             )
             inverse = emit.select(
@@ -1142,11 +1160,11 @@ def _factor_native(
         dtype=dtype,
         index_dtype=np.dtype(parents.dtype),
         lanes=worlds,
-        flops=worlds * edges * (1100 + 2 * int(has_armature)),
+        flops=worlds * edges * 1100,
         bytes_accessed=worlds
         * (
             itemsize
-            * (2 * 36 * bodies + edges * (36 + 6 + 36 * 3 + 9 + int(has_armature)))
+            * (2 * 36 * bodies + edges * (36 + 6 + 36 * 3 + 9 + int(has_diagonal)))
             + edges * 17
         ),
     )
@@ -1574,15 +1592,15 @@ def _factor_jvp(
     primals: tuple[Array, ...],
     tangents: tuple[Tangent, ...],
     *,
-    has_armature: bool,
+    has_diagonal: bool,
 ) -> tuple[tuple[Array, ...], tuple[Tangent, ...]]:
     return _reference_jvp(
         _factor_p,
         _factor_reference,
-        _factor_roles(has_armature=has_armature),
+        _factor_roles(has_diagonal=has_diagonal),
         primals,
         tangents,
-        has_armature=has_armature,
+        has_diagonal=has_diagonal,
     )
 
 
@@ -1776,15 +1794,15 @@ def _factor_batch(
     operands: tuple[Array, ...],
     axes: tuple[int | None, ...],
     *,
-    has_armature: bool,
+    has_diagonal: bool,
 ) -> tuple[tuple[Array, ...], tuple[int | None, ...]]:
     return _world_batch(
         _factor_p,
         _factor_reference,
-        _factor_roles(has_armature=has_armature),
+        _factor_roles(has_diagonal=has_diagonal),
         operands,
         axes,
-        has_armature=has_armature,
+        has_diagonal=has_diagonal,
     )
 
 
@@ -1857,22 +1875,20 @@ def factor_articulated_inertia(
     children: ArrayLike,
     /,
     *,
-    edge_armature: ArrayLike | None = None,
+    diagonal_augmentation: ArrayLike | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Factor one tree's spatial inertias by the reverse articulated recurrence.
 
     Shapes: ``spatial_inertia`` ``(C, 6, 6)``, ``transforms`` ``(E, 6, 6)``,
     ``subspaces`` ``(E, 6)``, boolean ``moving`` ``(E,)``, integer
-    ``parents``/``children`` ``(E,)``, and optional floating ``edge_armature``
-    ``(E,)``. Returns final articulated inertias ``(C, 6, 6)``, projected
-    columns ``(E, 6)``, pivots, pivot scales and reciprocal pivots ``(E,)``.
-    When supplied, ``edge_armature[e]`` adds directly to the scalar pivot
-    ``D_e = S_eᵀ U_e + a_e`` and pivot scale ``|S_e|ᵀ|I^A||S_e| + |a_e|``.
-    A pivot is inverted only on a moving edge when finite and nonzero;
-    otherwise its reciprocal is zero and the complete child inertia is
-    transmitted. Floating operands may differ in dtype: the inertia carries the
-    spatial-inertia dtype, edge results the transform dtype, and every step
-    computes in the promoted type of its operands.
+    ``parents``/``children`` ``(E,)``, and optional ``diagonal_augmentation``
+    ``(E,)`` added to moving edge pivots. Returns final articulated inertias
+    ``(C, 6, 6)``, projected columns ``(E, 6)``, pivots, pivot scales and
+    reciprocal pivots ``(E,)``. A pivot is inverted only on a moving edge when
+    finite and nonzero; otherwise its reciprocal is zero and the complete child
+    inertia is transmitted. Floating operands may differ in dtype: the inertia
+    carries the spatial-inertia dtype, edge results the transform dtype, and
+    every step computes in the promoted type of its operands.
     """
 
     spatial = _array(spatial_inertia, "spatial_inertia")
@@ -1882,13 +1898,13 @@ def factor_articulated_inertia(
     if mask.dtype != jnp.bool_:
         raise TypeError("moving must be a boolean edge mask.")
     parent, child = _topology(parents, children)
-    has_armature = edge_armature is not None
-    armature = jnp.zeros((), dtype=spatial.dtype)
-    if edge_armature is not None:
-        armature_value = _array(edge_armature, "edge_armature")
-        if armature_value.ndim != 1:
-            raise ValueError("edge_armature must be a one-dimensional edge array.")
-        armature = armature_value[None]
+    has_diagonal = diagonal_augmentation is not None
+    placeholder = jnp.zeros((), dtype=transform.dtype)
+    diag = (
+        placeholder
+        if diagonal_augmentation is None
+        else _array(diagonal_augmentation, "diagonal_augmentation")[None]
+    )
     articulated, projected, pivots, scales, reciprocal = _factor_p.bind(
         spatial[None],
         transform[None],
@@ -1896,8 +1912,8 @@ def factor_articulated_inertia(
         mask[None],
         parent,
         child,
-        armature,
-        has_armature=has_armature,
+        diag,
+        has_diagonal=has_diagonal,
     )
     return articulated[0], projected[0], pivots[0], scales[0], reciprocal[0]
 
@@ -1993,8 +2009,677 @@ def reduce_articulated_forces(
     return effort[0]
 
 
+# ---------------------------------------------------------------------------
+# Block-DOF articulated sweeps (multi-DOF edges and floating/multi-root trees).
+# ---------------------------------------------------------------------------
+
+
+def _validate_free_roots(
+    free_root_indices: Sequence[int], bodies: int, /
+) -> tuple[int, ...]:
+    if isinstance(free_root_indices, (str, bytes)):
+        raise TypeError("free_root_indices must be a sequence of integer body indices.")
+    resolved: list[int] = []
+    for value in free_root_indices:
+        if isinstance(value, bool) or not isinstance(value, Integral):
+            raise TypeError("free_root_indices entries must be integers.")
+        index = int(value)
+        if not (0 <= index < bodies):
+            raise ValueError(
+                f"free_root_indices entry {index} is outside body capacity {bodies}."
+            )
+        resolved.append(index)
+    if len(set(resolved)) != len(resolved):
+        raise ValueError("free_root_indices must be unique.")
+    return tuple(resolved)
+
+
+def _validate_block_geometry(
+    transforms: Array,
+    subspaces: Array,
+    dof_widths: ArrayLike,
+    parents: ArrayLike,
+    children: ArrayLike,
+    /,
+) -> tuple[Array, Array, Array, int, int]:
+    if transforms.ndim != 3 or transforms.shape[1:] != (6, 6):
+        raise ValueError("transforms must have shape (edge, 6, 6).")
+    edges = transforms.shape[0]
+    if subspaces.ndim != 3 or subspaces.shape[:2] != (edges, 6):
+        raise ValueError(f"subspaces must have shape ({edges}, 6, max_d).")
+    max_d = subspaces.shape[2]
+    if not (1 <= max_d <= 6):
+        raise ValueError("Block subspace width max_d must lie in [1, 6].")
+    widths = jnp.asarray(dof_widths)
+    if not jnp.issubdtype(widths.dtype, jnp.integer):
+        raise TypeError("dof_widths must be an integer edge array.")
+    if widths.shape != (edges,):
+        raise ValueError(f"dof_widths must have shape ({edges},).")
+    parent, child = _topology(parents, children)
+    if parent.shape != (edges,):
+        raise ValueError(f"parents and children must have shape ({edges},).")
+    return widths, parent, child, edges, max_d
+
+
+def _cholesky_small(matrix: Array, /) -> tuple[Array, Array]:
+    """Unrolled lower-triangular Cholesky for tiny symmetric blocks (dim <= 6).
+
+    Returns ``(safe_lower, positive)``. When any Schur-complement pivot is
+    non-positive or nonfinite, ``positive`` is false and ``safe_lower`` falls
+    back to the identity so downstream solves and gradients remain finite.
+    """
+
+    dim = matrix.shape[0]
+    dtype = matrix.dtype
+    sym = 0.5 * (matrix + matrix.T)
+    zero = jnp.zeros((), dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    rows: list[list[Array]] = [[zero for _ in range(dim)] for _ in range(dim)]
+    positive = jnp.all(jnp.isfinite(sym))
+    for j in range(dim):
+        diag_val = sym[j, j]
+        for k in range(j):
+            diag_val = diag_val - rows[j][k] * rows[j][k]
+        step_ok = jnp.isfinite(diag_val) & (diag_val > 0.0)
+        positive = positive & step_ok
+        l_jj = jnp.sqrt(jnp.where(step_ok, diag_val, one))
+        rows[j][j] = l_jj
+        for i in range(j + 1, dim):
+            off_val = sym[i, j]
+            for k in range(j):
+                off_val = off_val - rows[i][k] * rows[j][k]
+            rows[i][j] = off_val / l_jj
+    lower = jnp.stack([jnp.stack(row) for row in rows])
+    return jnp.where(positive, lower, jnp.eye(dim, dtype=dtype)), positive
+
+
+def _solve_lower_small(lower: Array, rhs: Array, /) -> Array:
+    """Solve ``L y = rhs`` for tiny lower-triangular ``L`` ``(d, d)`` and ``rhs`` ``(d, K)``."""
+
+    dim = lower.shape[0]
+    solved: list[Array] = []
+    for i in range(dim):
+        acc = rhs[i]
+        for k in range(i):
+            acc = acc - lower[i, k] * solved[k]
+        solved.append(acc / lower[i, i])
+    return jnp.stack(solved, axis=0)
+
+
+def _solve_upper_t_small(lower: Array, rhs: Array, /) -> Array:
+    """Solve ``Lᵀ x = rhs`` for tiny lower-triangular ``L`` ``(d, d)`` and ``rhs`` ``(d, K)``."""
+
+    dim = lower.shape[0]
+    solved_rev: list[Array] = []
+    for i in range(dim - 1, -1, -1):
+        acc = rhs[i]
+        for offset, prev in enumerate(solved_rev):
+            k = dim - 1 - offset
+            acc = acc - lower[k, i] * prev
+        solved_rev.append(acc / lower[i, i])
+    solved_rev.reverse()
+    return jnp.stack(solved_rev, axis=0)
+
+
+def _cholesky_solve_small(lower: Array, rhs: Array, /) -> Array:
+    """Solve ``(L Lᵀ) x = rhs`` for tiny Cholesky factor ``L`` ``(d, d)``."""
+
+    return _solve_upper_t_small(lower, _solve_lower_small(lower, rhs))
+
+
+def _factor_block_edge(
+    child_inertia: Array,
+    transform: Array,
+    subspace: Array,
+    width: Array,
+    aug_edge: Array,
+    max_d: int,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    """Factor one edge's ``max_d x max_d`` block and return the parent inertia update."""
+
+    active = jnp.arange(max_d, dtype=width.dtype) < width
+    sub = jnp.where(active[None, :], subspace, jnp.asarray(0.0, dtype=subspace.dtype))
+    diag_e = jnp.where(active, aug_edge, jnp.asarray(0.0, dtype=aug_edge.dtype))
+    projected = child_inertia @ sub
+    raw_pivot = sub.T @ projected + jnp.diag(diag_e)
+    active_2d = active[:, None] & active[None, :]
+    pivot_d = jnp.where(active_2d, raw_pivot, jnp.eye(max_d, dtype=raw_pivot.dtype))
+    scale = jnp.sum(
+        jnp.abs(sub) * (jnp.abs(child_inertia) @ jnp.abs(sub)), axis=0
+    ) + jnp.abs(diag_e)
+    chol_l, chol_ok = _cholesky_small(pivot_d)
+    positive = chol_ok & jnp.all(jnp.isfinite(raw_pivot))
+    solved = _solve_lower_small(chol_l, projected.T)
+    masked_solved = jnp.where(
+        active[:, None] & positive, solved, jnp.asarray(0.0, dtype=solved.dtype)
+    )
+    reduced = child_inertia - masked_solved.T @ masked_solved
+    reduced = 0.5 * (reduced + reduced.T)
+    parent_update = transform.T @ reduced @ transform
+    return parent_update, projected, pivot_d, chol_l, scale, positive
+
+
+def factor_articulated_inertia_blocks(
+    spatial_inertia: ArrayLike,
+    transforms: ArrayLike,
+    subspaces: ArrayLike,
+    dof_widths: ArrayLike,
+    parents: ArrayLike,
+    children: ArrayLike,
+    /,
+    *,
+    diagonal_augmentation: ArrayLike | None = None,
+    free_root_indices: Sequence[int] = (),
+    free_root_diagonal: ArrayLike | None = None,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+    """Factor a multi-DOF/floating-base articulated forest by block Cholesky ABA.
+
+    Returns ``(articulated_inertia, projected_U, block_pivots_D, block_cholesky_L,
+    pivot_scales, edge_positive, root_cholesky_L, root_positive)``.
+    """
+
+    spatial = _array(spatial_inertia, "spatial_inertia")
+    if spatial.ndim != 3 or spatial.shape[1:] != (6, 6):
+        raise ValueError("spatial_inertia must have shape (body, 6, 6).")
+    transform = _array(transforms, "transforms")
+    subspace = _array(subspaces, "subspaces")
+    widths, parent, child, edges, max_d = _validate_block_geometry(
+        transform, subspace, dof_widths, parents, children
+    )
+    bodies = spatial.shape[0]
+    free_roots = _validate_free_roots(free_root_indices, bodies)
+    edge_dtype = jnp.result_type(spatial, transform, subspace)
+    if diagonal_augmentation is None:
+        aug = jnp.zeros((edges, max_d), dtype=edge_dtype)
+    else:
+        aug = _array(diagonal_augmentation, "diagonal_augmentation")
+        if aug.shape != (edges, max_d):
+            raise ValueError(f"diagonal_augmentation must have shape ({edges}, {max_d}).")
+        edge_dtype = jnp.result_type(edge_dtype, aug)
+    root_count = len(free_roots)
+    if free_root_diagonal is None:
+        root_diag = jnp.zeros((root_count, 6), dtype=spatial.dtype)
+    else:
+        root_diag = _array(free_root_diagonal, "free_root_diagonal")
+        if root_diag.shape != (root_count, 6):
+            raise ValueError(f"free_root_diagonal must have shape ({root_count}, 6).")
+
+    initial = (
+        spatial,
+        jnp.zeros((edges, 6, max_d), dtype=edge_dtype),
+        jnp.zeros((edges, max_d, max_d), dtype=edge_dtype),
+        jnp.zeros((edges, max_d, max_d), dtype=edge_dtype),
+        jnp.zeros((edges, max_d), dtype=edge_dtype),
+        jnp.ones((edges,), dtype=jnp.bool_),
+    )
+    if edges > 0:
+        type _BlockFactorCarry = tuple[Array, Array, Array, Array, Array, Array]
+
+        def reverse_edge(index: Array, carry: _BlockFactorCarry) -> _BlockFactorCarry:
+            inertia, projected, pivots_d, chol_l, scales, edge_pos = carry
+            edge = edges - 1 - index
+            update, proj_e, piv_e, l_e, scale_e, pos_e = _factor_block_edge(
+                inertia[child[edge]],
+                transform[edge],
+                subspace[edge],
+                widths[edge],
+                aug[edge],
+                max_d,
+            )
+            inertia = _add_to_carry(inertia, parent[edge], update)
+            return (
+                inertia,
+                projected.at[edge].set(proj_e.astype(projected.dtype)),
+                pivots_d.at[edge].set(piv_e.astype(pivots_d.dtype)),
+                chol_l.at[edge].set(l_e.astype(chol_l.dtype)),
+                scales.at[edge].set(scale_e.astype(scales.dtype)),
+                edge_pos.at[edge].set(pos_e),
+            )
+
+        articulated, projected, pivots_d, chol_l, scales, edge_positive = (
+            jax.lax.fori_loop(0, edges, reverse_edge, initial)
+        )
+    else:
+        articulated, projected, pivots_d, chol_l, scales, edge_positive = initial
+
+    if root_count == 0:
+        root_chol_l = jnp.zeros((0, 6, 6), dtype=articulated.dtype)
+        root_positive = jnp.ones((0,), dtype=jnp.bool_)
+    else:
+        root_idx = jnp.asarray(free_roots, dtype=jnp.int32)
+        root_inertias = articulated[root_idx] + jax.vmap(jnp.diag)(root_diag)
+        root_chol_l, root_positive = jax.vmap(_cholesky_small)(root_inertias)
+    return (
+        articulated,
+        projected,
+        pivots_d,
+        chol_l,
+        scales,
+        edge_positive,
+        root_chol_l,
+        root_positive,
+    )
+
+
+def _optional_shaped_array(
+    value: ArrayLike | None,
+    expected_shape: tuple[int, ...],
+    name: str,
+    /,
+) -> Array | None:
+    if value is None:
+        return None
+    array = _array(value, name)
+    if array.shape != expected_shape:
+        raise ValueError(f"{name} must have shape {expected_shape}.")
+    return array
+
+
+def _validate_optional_block_solve_arrays(
+    bodies: int,
+    edges: int,
+    columns: int,
+    root_count: int,
+    body_bias: ArrayLike | None,
+    edge_convective: ArrayLike | None,
+    root_cholesky_l: ArrayLike | None,
+    free_root_effort: ArrayLike | None,
+    /,
+) -> tuple[Array | None, Array | None, Array | None, Array | None]:
+    bias = _optional_shaped_array(body_bias, (bodies, 6, columns), "body_bias")
+    conv = _optional_shaped_array(edge_convective, (edges, 6, columns), "edge_convective")
+    root_l = (
+        None if root_cholesky_l is None else _array(root_cholesky_l, "root_cholesky_L")
+    )
+    if root_count > 0:
+        if root_l is None or root_l.shape != (root_count, 6, 6):
+            raise ValueError(f"root_cholesky_L must have shape ({root_count}, 6, 6).")
+    elif root_l is not None and root_l.shape != (0, 6, 6):
+        raise ValueError("root_cholesky_L must have shape (0, 6, 6) when no free roots.")
+    root_eff = _optional_shaped_array(
+        free_root_effort, (root_count, 6, columns), "free_root_effort"
+    )
+    return bias, conv, root_l, root_eff
+
+
+def _validate_block_solve_inputs(
+    articulated: Array,
+    transforms: Array,
+    subspaces: Array,
+    dof_widths: ArrayLike,
+    projected_u: Array,
+    block_cholesky_l: Array,
+    parents: ArrayLike,
+    children: ArrayLike,
+    edge_effort: Array,
+    body_bias: ArrayLike | None,
+    edge_convective: ArrayLike | None,
+    free_root_indices: Sequence[int],
+    root_cholesky_l: ArrayLike | None,
+    free_root_effort: ArrayLike | None,
+    /,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    int,
+    int,
+    int,
+    tuple[int, ...],
+    Array | None,
+    Array | None,
+    Array | None,
+    Array | None,
+]:
+    if articulated.ndim != 3 or articulated.shape[1:] != (6, 6):
+        raise ValueError("articulated_inertia must have shape (body, 6, 6).")
+    widths, parent, child, edges, max_d = _validate_block_geometry(
+        transforms, subspaces, dof_widths, parents, children
+    )
+    bodies = articulated.shape[0]
+    free_roots = _validate_free_roots(free_root_indices, bodies)
+    if projected_u.shape != (edges, 6, max_d):
+        raise ValueError(f"projected_U must have shape ({edges}, 6, {max_d}).")
+    if block_cholesky_l.shape != (edges, max_d, max_d):
+        raise ValueError(f"block_cholesky_L must have shape ({edges}, {max_d}, {max_d}).")
+    if edge_effort.ndim != 3 or edge_effort.shape[:2] != (edges, max_d):
+        raise ValueError(f"edge_effort must have shape ({edges}, {max_d}, column).")
+    columns = edge_effort.shape[2]
+    bias, conv, root_l, root_eff = _validate_optional_block_solve_arrays(
+        bodies,
+        edges,
+        columns,
+        len(free_roots),
+        body_bias,
+        edge_convective,
+        root_cholesky_l,
+        free_root_effort,
+    )
+    return (
+        widths,
+        parent,
+        child,
+        edges,
+        max_d,
+        columns,
+        free_roots,
+        bias,
+        conv,
+        root_l,
+        root_eff,
+    )
+
+
+def _solve_block_reverse_pass(
+    articulated: Array,
+    transform: Array,
+    subspace: Array,
+    projected: Array,
+    chol_l: Array,
+    widths: Array,
+    parent: Array,
+    child: Array,
+    effort: Array,
+    bias: Array,
+    conv: Array | None,
+    edges: int,
+    max_d: int,
+    columns: int,
+    /,
+) -> tuple[Array, Array]:
+    dtype = articulated.dtype
+    proj_effort = jnp.zeros((edges, max_d, columns), dtype=dtype)
+    if edges == 0:
+        return bias, proj_effort
+    type _RevCarry = tuple[Array, Array]
+
+    def reverse_edge(index: Array, carry: _RevCarry) -> _RevCarry:
+        bias_, eff_ = carry
+        edge = edges - 1 - index
+        active = jnp.arange(max_d, dtype=widths.dtype) < widths[edge]
+        sub = jnp.where(
+            active[None, :], subspace[edge], jnp.asarray(0.0, dtype=subspace.dtype)
+        )
+        u_col = jnp.where(
+            active[None, :], projected[edge], jnp.asarray(0.0, dtype=projected.dtype)
+        )
+        child_bias = bias_[child[edge]]
+        u_e = jnp.where(
+            active[:, None],
+            effort[edge] - sub.T @ child_bias,
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        d_inv_u = jnp.where(
+            active[:, None],
+            _cholesky_solve_small(chol_l[edge], u_e),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        reduced_bias = child_bias + u_col @ d_inv_u
+        if conv is not None:
+            c_e = conv[edge]
+            ut_c = jnp.where(
+                active[:, None], u_col.T @ c_e, jnp.asarray(0.0, dtype=dtype)
+            )
+            d_inv_utc = jnp.where(
+                active[:, None],
+                _cholesky_solve_small(chol_l[edge], ut_c),
+                jnp.asarray(0.0, dtype=dtype),
+            )
+            reduced_bias = (
+                reduced_bias + articulated[child[edge]] @ c_e - u_col @ d_inv_utc
+            )
+        bias_ = _add_to_carry(bias_, parent[edge], transform[edge].T @ reduced_bias)
+        return bias_, eff_.at[edge].set(u_e.astype(eff_.dtype))
+
+    return jax.lax.fori_loop(0, edges, reverse_edge, (bias, proj_effort))
+
+
+def _solve_block_free_roots(
+    bias: Array,
+    free_roots: tuple[int, ...],
+    root_l: Array | None,
+    root_eff_in: Array | None,
+    bodies: int,
+    columns: int,
+    dtype: np.dtype,
+    /,
+) -> tuple[Array, Array]:
+    body_accel = jnp.zeros((bodies, 6, columns), dtype=dtype)
+    root_count = len(free_roots)
+    if root_count == 0:
+        return body_accel, jnp.zeros((0, 6, columns), dtype=dtype)
+    root_idx = jnp.asarray(free_roots, dtype=jnp.int32)
+    root_eff = (
+        jnp.zeros((root_count, 6, columns), dtype=dtype)
+        if root_eff_in is None
+        else root_eff_in
+    )
+    root_rhs = root_eff - bias[root_idx]
+    if root_l is None:
+        raise ValueError(
+            "root_cholesky_L is required when free_root_indices is nonempty."
+        )
+    root_accel = jax.vmap(_cholesky_solve_small)(root_l, root_rhs)
+    body_accel = body_accel.at[root_idx].set(root_accel.astype(body_accel.dtype))
+    return body_accel, root_accel
+
+
+def _solve_block_forward_pass(
+    transform: Array,
+    subspace: Array,
+    projected: Array,
+    chol_l: Array,
+    widths: Array,
+    parent: Array,
+    child: Array,
+    proj_effort: Array,
+    body_accel: Array,
+    conv: Array | None,
+    edges: int,
+    max_d: int,
+    columns: int,
+    dtype: np.dtype,
+    /,
+) -> Array:
+    edge_accel = jnp.zeros((edges, max_d, columns), dtype=dtype)
+    if edges == 0:
+        return edge_accel
+    type _FwdCarry = tuple[Array, Array]
+
+    def forward_edge(edge: Array, carry: _FwdCarry) -> _FwdCarry:
+        accel_, edge_acc_ = carry
+        active = jnp.arange(max_d, dtype=widths.dtype) < widths[edge]
+        sub = jnp.where(
+            active[None, :], subspace[edge], jnp.asarray(0.0, dtype=subspace.dtype)
+        )
+        u_col = jnp.where(
+            active[None, :], projected[edge], jnp.asarray(0.0, dtype=projected.dtype)
+        )
+        base = transform[edge] @ accel_[parent[edge]]
+        if conv is not None:
+            base = base + conv[edge]
+        rhs_e = jnp.where(
+            active[:, None],
+            proj_effort[edge] - u_col.T @ base,
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        qdd_e = jnp.where(
+            active[:, None],
+            _cholesky_solve_small(chol_l[edge], rhs_e),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        child_acc = base + sub @ qdd_e
+        accel_ = accel_.at[child[edge]].set(child_acc.astype(accel_.dtype))
+        return accel_, edge_acc_.at[edge].set(qdd_e.astype(edge_acc_.dtype))
+
+    _, edge_accel = jax.lax.fori_loop(0, edges, forward_edge, (body_accel, edge_accel))
+    return edge_accel
+
+
+def solve_articulated_factor_blocks(
+    articulated_inertia: ArrayLike,
+    transforms: ArrayLike,
+    subspaces: ArrayLike,
+    dof_widths: ArrayLike,
+    projected_U: ArrayLike,
+    block_cholesky_L: ArrayLike,
+    parents: ArrayLike,
+    children: ArrayLike,
+    edge_effort: ArrayLike,
+    /,
+    *,
+    body_bias: ArrayLike | None = None,
+    edge_convective: ArrayLike | None = None,
+    free_root_indices: Sequence[int] = (),
+    root_cholesky_L: ArrayLike | None = None,
+    free_root_effort: ArrayLike | None = None,
+) -> tuple[Array, Array]:
+    """Substitute ``(E, max_d, K)`` edge and ``(R_free, 6, K)`` free-root efforts."""
+
+    articulated = _array(articulated_inertia, "articulated_inertia")
+    transform = _array(transforms, "transforms")
+    subspace = _array(subspaces, "subspaces")
+    projected = _array(projected_U, "projected_U")
+    chol_l = _array(block_cholesky_L, "block_cholesky_L")
+    effort = _array(edge_effort, "edge_effort")
+    (
+        widths,
+        parent,
+        child,
+        edges,
+        max_d,
+        columns,
+        free_roots,
+        bias_in,
+        conv,
+        root_l,
+        root_eff_in,
+    ) = _validate_block_solve_inputs(
+        articulated,
+        transform,
+        subspace,
+        dof_widths,
+        projected,
+        chol_l,
+        parents,
+        children,
+        effort,
+        body_bias,
+        edge_convective,
+        free_root_indices,
+        root_cholesky_L,
+        free_root_effort,
+    )
+    bodies = articulated.shape[0]
+    root_count = len(free_roots)
+    dtype = np.dtype(articulated.dtype)
+    if columns == 0:
+        return (
+            jnp.zeros((edges, max_d, 0), dtype=dtype),
+            jnp.zeros((root_count, 6, 0), dtype=dtype),
+        )
+    bias = jnp.zeros((bodies, 6, columns), dtype=dtype) if bias_in is None else bias_in
+    bias, proj_effort = _solve_block_reverse_pass(
+        articulated,
+        transform,
+        subspace,
+        projected,
+        chol_l,
+        widths,
+        parent,
+        child,
+        effort,
+        bias,
+        conv,
+        edges,
+        max_d,
+        columns,
+    )
+    body_accel, root_accel = _solve_block_free_roots(
+        bias, free_roots, root_l, root_eff_in, bodies, columns, dtype
+    )
+    edge_accel = _solve_block_forward_pass(
+        transform,
+        subspace,
+        projected,
+        chol_l,
+        widths,
+        parent,
+        child,
+        proj_effort,
+        body_accel,
+        conv,
+        edges,
+        max_d,
+        columns,
+        dtype,
+    )
+    return edge_accel, root_accel
+
+
+def reduce_articulated_forces_blocks(
+    transforms: ArrayLike,
+    subspaces: ArrayLike,
+    dof_widths: ArrayLike,
+    parents: ArrayLike,
+    children: ArrayLike,
+    body_force: ArrayLike,
+    /,
+    *,
+    free_root_indices: Sequence[int] = (),
+) -> tuple[Array, Array]:
+    """Accumulate ``(C, 6, K)`` body wrenches into block edge and free-root efforts."""
+
+    force = _array(body_force, "body_force")
+    if force.ndim != 3 or force.shape[1] != 6:
+        raise ValueError("body_force must have shape (body, 6, column).")
+    transform = _array(transforms, "transforms")
+    subspace = _array(subspaces, "subspaces")
+    widths, parent, child, edges, max_d = _validate_block_geometry(
+        transform, subspace, dof_widths, parents, children
+    )
+    bodies = force.shape[0]
+    columns = force.shape[2]
+    free_roots = _validate_free_roots(free_root_indices, bodies)
+    root_count = len(free_roots)
+    effort_dtype = jnp.result_type(subspace, force)
+    if columns == 0:
+        return (
+            jnp.zeros((edges, max_d, 0), dtype=effort_dtype),
+            jnp.zeros((root_count, 6, 0), dtype=force.dtype),
+        )
+    edge_effort = jnp.zeros((edges, max_d, columns), dtype=effort_dtype)
+    if edges > 0:
+        type _ReduceBlockCarry = tuple[Array, Array]
+
+        def reverse_edge(index: Array, carry: _ReduceBlockCarry) -> _ReduceBlockCarry:
+            force_, effort_ = carry
+            edge = edges - 1 - index
+            active = jnp.arange(max_d, dtype=widths.dtype) < widths[edge]
+            sub = jnp.where(
+                active[None, :], subspace[edge], jnp.asarray(0.0, dtype=subspace.dtype)
+            )
+            child_force = force_[child[edge]]
+            effort_ = effort_.at[edge].set((sub.T @ child_force).astype(effort_.dtype))
+            force_ = _add_to_carry(force_, parent[edge], transform[edge].T @ child_force)
+            return force_, effort_
+
+        force, edge_effort = jax.lax.fori_loop(
+            0, edges, reverse_edge, (force, edge_effort)
+        )
+    if root_count == 0:
+        root_wrenches = jnp.zeros((0, 6, columns), dtype=force.dtype)
+    else:
+        root_wrenches = force[jnp.asarray(free_roots, dtype=jnp.int32)]
+    return edge_effort, root_wrenches
+
+
 __all__ = [
     "factor_articulated_inertia",
+    "factor_articulated_inertia_blocks",
     "reduce_articulated_forces",
+    "reduce_articulated_forces_blocks",
     "solve_articulated_factor",
+    "solve_articulated_factor_blocks",
 ]

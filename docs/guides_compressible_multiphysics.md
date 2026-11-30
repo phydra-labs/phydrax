@@ -382,17 +382,33 @@ thermally perfect or reacting states.
 
 ## Transonic RANS and reduced models
 
-`SpalartAllmarasCompressibleSystem` appends one conservative SA-neg-noft2 working
-variable to the canonical mixture Navier--Stokes state. `SpalartAllmarasArguments`
-supplies an exact positive wall-distance field. `SpalartAllmarasWallBoundary` imposes
-zero face working variable while delegating gas velocity and thermal semantics to an
-existing no-slip wall. The former algebraic SA/SST transport hooks were removed:
-they did not represent complete turbulence transport equations.
+`SpalartAllmarasCompressibleSystem` appends one conservative SA-neg working variable
+(`"sa-negative-noft2"` or `"sa-negative"`) to the canonical mixture Navier--Stokes
+state and implements characteristic and normal-frame traits so it composes directly
+with `HLLCFluxPlan`, arbitrary-normal `RoeFluxPlan`, and `FarFieldBoundary`.
+`SpalartAllmarasArguments` supplies an exact positive wall-distance field.
+`SpalartAllmarasWallBoundary` imposes zero face working variable while delegating gas
+velocity and thermal semantics to an existing no-slip wall.
 
-`AirfoilSectionPlan` and `AirfoilOGridPlan` provide a fixed-topology mapped airfoil
-route. `RAE2822CasePlan` requires an explicit rights-bearing reference manifest and
-exact Mach, Reynolds, temperature, and lift conditions. `TransonicFixedLiftPlan`
-solves only a caller-supplied deterministic lift residual.
+`AirfoilSectionPlan`, `AirfoilOGridPlan`, `naca4_coordinates`, and
+`kulfan_cst_coordinates` provide a radially clustered (`GeometricStretchingPlan`,
+`TanhStretchingPlan`, `VinokurStretchingPlan`), orthogonal-blended, and
+shape-differentiable mapped airfoil route (`PreparedAirfoilOGrid.with_coordinates` and
+`PreparedFiniteVolumeDynamics.with_discretization`). `SteadyCompressibleFVPlan`
+composes `EquationScalingPlan`, per-field `CompressibleUpdateRelaxationPlan`,
+local-CFL `PseudoTransient` (with exact 2nd-order Newton--Krylov linearization or
+`"defect-correction"` via `SteadyLinearizationMode`), compact diamond-path viscous face
+gradients (`ViscousFluxPlan(gradient_scheme="diamond")`), smooth van Albada /
+primitive-variable MUSCL reconstruction, and stencil-colored LDU block cyclic
+reduction (`ProbedBlockTridiagonalPreconditionerBuilder`) to converge steady
+compressible flows and attach exact discrete tangent and adjoint sensitivities
+via `implicit_root_output` (preconditioned by `"lhs-first-order"` or
+`"exact-residual"` via `AdjointPreconditionerSource` with zero re-factorization
+on transpose).
+
+`RAE2822CasePlan` requires an explicit rights-bearing reference manifest and exact
+Mach, Reynolds, temperature, and lift conditions. `TransonicFixedLiftPlan` solves only
+a caller-supplied deterministic lift residual.
 
 `TransonicSmallDisturbancePlan` is a separate inviscid low-fidelity model. It is not
 a `CompressibleFlowCaseSpec` route and carries no RANS, separation, buffet, or

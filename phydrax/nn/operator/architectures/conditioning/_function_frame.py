@@ -1112,7 +1112,7 @@ class FunctionFrameReconstructor(AbstractEncodedOperatorModel):
             if not isinstance(branch, ProjectionBranchEncoder):
                 raise TypeError("Invalid projection branch.")
             report = branch.project(
-                batch.input(source.name),
+                batch.function_input(source.name),
                 case_shape=batch.case_shape,
                 key=fold_in_eval_key(key, 2 * index),
             )

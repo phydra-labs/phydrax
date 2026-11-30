@@ -1,6 +1,6 @@
 # Native robotics qualification
 
-This guide states what the native fixed-base articulated robotics path claims,
+This guide states what the native articulated robotics path claims,
 how those claims are exercised, and which comparisons with MuJoCo or MJX are
 scientifically valid. A qualification statement holds only for its code,
 provider, device, dtype and tolerance identity. A missing optional provider is
@@ -15,21 +15,23 @@ below; MJX remains a separate provider-backed plant described in the
 
 | Concern | Native owner | Admitted profile |
 | --- | --- | --- |
-| Model | `NativeRobotModel` | 3-D fixed-base tree; fixed, hinge and prismatic joints; positive-mass fixed root |
-| Inertia | `prepare_articulated_mass` | Configuration-bound ABA factors; true-dual inverse-mass and mass actions; vector and explicit multiple RHS |
-| Actuation | `ScalarJointMotorPlan`, `ScalarJointDampingPlan` | Stateless motors (command clip, signed gear, effort clip) and executed viscous damping |
-| Stops | `ReducedJointStopPlan` | Normal-only hinge/prismatic stops on lifted coordinates, coupled with contact |
-| Geometry | `RobotCollisionGeometryPlan`, `ArticulatedCollisionGeometry` | Positive-radius body spheres and capsules; static planes |
-| Contact law | `PreparedArticulatedContactStep` | Position-level inelastic hard contact; zero restitution and compliance; isotropic static/dynamic Coulomb |
-| Plant | `PreparedArticulatedPlant` | Complete-state payload; full requested interval or rollback; explicit case axes |
+| Model | `NativeRobotModel` | 3-D fixed-base (`root_motion="fixed"`), floating-base (`root_motion="free"`), and multi-root forests; `fixed`, `hinge`, `prismatic`, `ball`, and `d6` joints (`nq != nv`); positive-mass roots |
+| Inertia & sparse mass | `prepare_articulated_mass`, `prepare_sparse_articulated_mass`, `extract_active_body_mobility` | Configuration-bound ABA factors (with diagonal augmentation), fill-free leaf-first reverse-DFS sparse Cholesky `L, L⁻¹` + `Z = J Pᵀ L⁻ᵀ` mass-whitened rows, exact 6×6 active-body spatial mobility |
+| Closed loops & mimics | `prepare_bilateral_constraints`, `recover_bilateral_impulses`, `MimicJointCouplingPlan` | Closed-loop fixed/ball/hinge/prismatic/distance constraints (`mjEQ_CONNECT`, `mjEQ_WELD`) and affine mimic couplings (`mjEQ_JOINT`) via bilateral Schur pre-elimination `M_c⁻¹` |
+| Actuation & joint laws | `ScalarJointMotorPlan`, `ScalarJointDampingPlan`, `JointArmaturePlan`, `ImplicitJointDrivePlan`, `JointFrictionPlan` | Stateless motors, executed viscous damping, reflected rotor inertia (`dof_armature`), implicit diagonal or effort-bounded box-constrained PD drives, and dry/load-dependent Coulomb joint friction (`dof_frictionloss`) |
+| Stops & velocity limits | `ReducedJointStopPlan`, `JointVelocityLimitPlan` | Normal-only unilateral hinge/prismatic position stops on lifted coordinates and velocity limits, coupled in the generalized response |
+| Geometry & watermarks | `RobotCollisionGeometryPlan`, `ArticulatedCollisionGeometry`, `ContactCapacityWatermarks` | Positive-radius body spheres and capsules; static planes; fail-closed search capacity and traversal watermarks |
+| Certified contact step | `PreparedArticulatedContactStep` | Position-level inelastic hard contact; zero restitution and compliance; isotropic static/dynamic Coulomb; full-path CCD and dyadic subdivision |
+| Opt-in velocity step | `PreparedVelocityArticulatedStep`, `VelocityLevelArticulatedStepPolicy` | Single-pass fixed-iteration matrix-free PGS with split-impulse pushout, optional `SE3_ANCHORED` manifolds and coplanar friction patches, Mosaic GPU `pgs_whitened_sweep`; no full-path CCD claim |
+| Plant, worksets & health | `PreparedArticulatedPlant`, `PreparedHeterogeneousArticulatedWorkset`, `diagnose_initial_model_health`, `analyze_rollout_health`, `diagnose_timestep_scaling` | Complete-state payload with optional per-case `ArticulatedPlantParameters` overrides; heterogeneous multi-embodiment worksets; offline model-conditioning, rollout health, and timestep-refinement diagnostics |
 | Control | `PlantControlDynamics` | Complete-state scan carry; endpoint or full retained history |
 | Rank evidence | `RigidConstraintRankAudit("certified-forest")` | Opt-in forest certificate for maximal-coordinate graphs; dense SVD remains the default |
 
-Floating bases, ball joints, loops, tendons, stateful actuators, rolling,
-spinning or adhesive laws, restitution in the native step, mesh/box/cylinder
-collision in the articulated plant, topology mutation and multi-GPU execution
-are outside this profile. Refusals happen at preparation or adaptation; there is
-no fallback to different physics.
+Multi-joint single bodies in MuJoCo, flex bodies, tendons, stateful actuators,
+unsupported equality types, rolling, spinning or adhesive laws inside the
+certified step, mesh/box/cylinder collision in the articulated plant, topology
+mutation, and multi-GPU execution remain outside this profile. Refusals happen
+at preparation or adaptation; there is no fallback to different physics.
 
 ## Comparison tiers
 
@@ -59,12 +61,19 @@ them separate.
 
 **Smooth compatibility** is a mapping of the same model content. Compiled body
 transforms, COM offsets, inertial quaternions and principal inertias become
-native COM-centered bodies without a second parallel-axis shift. Hinge and
-slide joints keep their axes and anchors; the native lifted coordinate is
-`qpos - qpos0` and the velocity is `qvel`. Stateless joint motors (fixed gain,
-zero bias, scalar gear) keep the order control clamp, gain, force clamp,
-transmission, with native gear `gain · gear` and effort limit `|gear| · F` for a
-symmetric `forcerange` `[-F, F]`. Viscous damping is executed. Body-origin and
+native COM-centered bodies without a second parallel-axis shift. Welded roots
+(`root_motion="fixed"`) and floating `mjJNT_FREE` roots (`root_motion="free"`),
+hinge, slide, and `mjJNT_BALL` joints keep their axes and anchors; native
+lifted coordinates subtract `qpos0` and velocities map `qvel`. Stateless joint
+motors (fixed gain, zero bias, scalar gear) keep the order control clamp, gain,
+force clamp, transmission, with native gear `gain · gear` and effort limit
+`|gear| · F` for a symmetric `forcerange` `[-F, F]`, while affine
+position/velocity servo actuators lower to `ImplicitJointDrivePlan`. Viscous
+damping (`dof_damping`), reflected rotor inertia (`dof_armature` →
+`JointArmaturePlan`), and dry friction loss (`dof_frictionloss` →
+`JointFrictionPlan`) are executed natively; closed-loop `mjEQ_CONNECT` and
+`mjEQ_WELD` equalities lower to native ball/fixed loop constraints and linear
+1:1 `mjEQ_JOINT` equalities lower to `MimicJointCouplingPlan`. Body-origin and
 site frames and the admitted sensors keep their names, quantities, units and
 stages. These are the quantities of the smooth tiers, and only they can agree
 within the profile's numerical tolerances.
@@ -126,8 +135,15 @@ python -m tools.qualify_native_mujoco --output native-mujoco-qualification.json
 uses float64. The report records the runtime identity, JAX backend and devices,
 provider availability and versions, profile hash, and per fixture the source
 hash, MuJoCo version, compiled-model hash, native model, prepared, evidence and
-report identities, every adapter loss, the executed laws, integrator, timestep,
-gravity and option flags, and the tolerance set.
+report identities, `model_manifest` structural counts (`root_count`,
+`ball_count`, `d6_count`, `loop_joint_count`, `mimic_count`, `armature_count`,
+`drive_count`, `friction_joint_count`, `velocity_limit_count`), every adapter
+loss, the executed laws, integrator, timestep, gravity and option flags, and
+the tolerance set. For fixtures executing a native contact rollout, the
+`different-native-contact-physics` tier additionally records
+`initial_model_health` (from `diagnose_initial_model_health`) and
+`rollout_health` (from `analyze_rollout_health`) summaries alongside the
+step-by-step physical invariant checks.
 
 Runtime provenance uses `QualificationRuntimeIdentity` and the shared benchmark
 source/build, driver, installed-package, device and numerical-configuration
@@ -153,15 +169,22 @@ claim.
 
 Native correctness does not depend on a provider. The owning suites are:
 
-- articulated inertia: `tests/unit/discretization/test_articulated_mass.py`,
-  `test_reduced_dynamics.py`;
+- articulated inertia, sparse Cholesky, bilateral Schur, and joint laws:
+  `tests/unit/discretization/test_articulated_mass.py`,
+  `test_articulated_sparse_mass.py`, `test_articulated_bilateral.py`,
+  `test_reduced_articulation.py`, `test_reduced_dynamics.py`,
+  `test_rigid_joint_laws.py`;
 - device routes, analytic witnesses and trajectory bounds:
   `tests/unit/discretization/contact/test_device_contact_routes.py`,
   `test_analytic_contact_witnesses.py`, `test_contact_trajectory_bounds.py`;
-- operator cone and history: `tests/unit/applications/contact/test_operator_contact_cone.py`,
-  `test_contact_manifold.py`;
-- coupled step and plant: `tests/unit/applications/contact/test_articulated_step.py`,
-  `tests/unit/applications/test_articulated_plant.py`,
+- operator cone, matrix-free PGS, friction patches, Mosaic PGS, and history:
+  `tests/unit/applications/contact/test_operator_contact_cone.py`,
+  `test_contact_cone_pgs_and_laws.py`, `test_contact_manifold.py`,
+  `test_friction_patches.py`, `test_pgs_mosaic.py`;
+- coupled steps, plant, heterogeneous worksets, and rollout health:
+  `tests/unit/applications/contact/test_articulated_step.py`,
+  `test_velocity_step.py`, `tests/unit/applications/test_articulated_plant.py`,
+  `test_heterogeneous_workset.py`, `test_rollout_diagnostics.py`,
   `tests/integration/test_native_articulated_contact.py`;
 - model and adapters: `tests/unit/applications/test_native_robot_model.py`,
   `test_robot_urdf.py`, `tests/integration/test_native_mujoco_model.py`,

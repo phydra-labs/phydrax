@@ -3,14 +3,19 @@
 #
 
 
+import math
 from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
+from jax import Array
 
 import phydrax as phx
+from phydrax.discretization.particle import quaternion_rotation_matrix
+from phydrax.discretization.particle._rigid_body import RigidBodyGyroscopicMode
 from phydrax.discretization.particle._rigid_constraint_rank import (
     RigidConstraintRankStatus,
 )
@@ -455,3 +460,324 @@ def test_redundant_joint_rows_fail_rank_qualification() -> None:
     assert jnp.allclose(
         result.accepted_state.kinematics.position, state.kinematics.position
     )
+
+
+def test_rigid_body_drift_masks_fixed_body_orientation() -> None:
+    _, bodies = _prepared_bodies(2, fixed_mask=[True, False], dimension=3)
+    raw_kin = phx.discretization.RigidBodyKinematics(
+        position=jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
+        velocity=jnp.asarray([[2.0, -1.0, 0.5], [0.2, 0.0, 0.0]], dtype=jnp.float64),
+        orientation=jnp.asarray(
+            [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=jnp.float64
+        ),
+        angular_velocity=jnp.asarray(
+            [[3.0, -2.0, 1.5], [0.0, 0.0, 1.0]], dtype=jnp.float64
+        ),
+    )
+    dt = jnp.asarray(0.1, dtype=jnp.float64)
+    drifted_explicit = phx.discretization.rigid_body_drift(
+        bodies, raw_kin, dt, symplectic_rotation=False
+    )
+    drifted_symplectic = phx.discretization.rigid_body_drift(
+        bodies, raw_kin, dt, symplectic_rotation=True
+    )
+    np.testing.assert_allclose(
+        drifted_explicit.position[0], raw_kin.position[0], atol=1.0e-15
+    )
+    np.testing.assert_allclose(
+        drifted_explicit.orientation[0], raw_kin.orientation[0], atol=1.0e-15
+    )
+    np.testing.assert_allclose(
+        drifted_symplectic.orientation[0], raw_kin.orientation[0], atol=1.0e-15
+    )
+    assert not bool(jnp.allclose(drifted_explicit.orientation[1], raw_kin.orientation[1]))
+    assert not bool(
+        jnp.allclose(drifted_symplectic.orientation[1], raw_kin.orientation[1])
+    )
+
+    # 2D fixed body orientation is also preserved even with nonzero raw angular velocity.
+    _, bodies_2d = _prepared_bodies(2, fixed_mask=[True, False], dimension=2)
+    raw_kin_2d = phx.discretization.RigidBodyKinematics(
+        position=jnp.asarray([[0.0, 0.0], [1.0, 0.0]], dtype=jnp.float64),
+        velocity=jnp.asarray([[1.5, -0.5], [0.2, 0.0]], dtype=jnp.float64),
+        orientation=jnp.asarray([[0.3], [0.0]], dtype=jnp.float64),
+        angular_velocity=jnp.asarray([[2.5], [1.0]], dtype=jnp.float64),
+    )
+    drifted_2d = phx.discretization.rigid_body_drift(bodies_2d, raw_kin_2d, dt)
+    np.testing.assert_allclose(
+        drifted_2d.position[0], raw_kin_2d.position[0], atol=1.0e-15
+    )
+    np.testing.assert_allclose(
+        drifted_2d.orientation[0], raw_kin_2d.orientation[0], atol=1.0e-15
+    )
+    np.testing.assert_allclose(drifted_2d.orientation[1], [0.1], atol=1.0e-15)
+
+
+def test_rigid_body_kdk_gyroscopic_modes_precession_and_stability() -> None:
+    # Axisymmetric torque-free top (I_perp = 1.0, I_par = 2.5) with a fixed companion body.
+    i_perp = 1.0
+    i_par = 2.5
+    ids = jnp.asarray([100, 101], dtype=jnp.int64)
+    particles = phx.discretization.ParticleSetPlan(
+        ids,
+        jnp.asarray([1.0, 1.0], dtype=jnp.float64),
+        ambient_dimension=3,
+    ).prepare()
+    inertia_top = jnp.diag(jnp.asarray([i_perp, i_perp, i_par], dtype=jnp.float64))
+    bodies = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((2,), dtype=jnp.int32),
+        jnp.stack((inertia_top, inertia_top), axis=0),
+        fixed_mask=jnp.asarray([True, False], dtype=jnp.bool_),
+    ).prepare(particles)
+
+    omega_body_0 = jnp.asarray([1.2, -0.5, 2.0], dtype=jnp.float64)
+    q0 = jnp.asarray([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=jnp.float64)
+    kin0 = bodies.kinematics(
+        jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
+        jnp.zeros((2, 3), dtype=jnp.float64),
+        q0,
+        jnp.stack((jnp.zeros((3,), dtype=jnp.float64), omega_body_0), axis=0),
+    )
+    zero_load = phx.discretization.RigidBodyLoad(
+        jnp.zeros((2, 3), dtype=jnp.float64),
+        jnp.zeros((2, 3), dtype=jnp.float64),
+    )
+
+    def zero_load_fn(
+        time: Array, kinematics: phx.discretization.RigidBodyKinematics, args: Any
+    ) -> phx.discretization.RigidBodyLoad:
+        del time, kinematics, args
+        return zero_load
+
+    steps = 200
+    dt = jnp.asarray(2.0e-3, dtype=jnp.float64)
+    total_time = steps * float(dt)
+    precession_rate = ((i_par - i_perp) / i_perp) * float(omega_body_0[2])
+    cos_p = math.cos(precession_rate * total_time)
+    sin_p = math.sin(precession_rate * total_time)
+    expected_omega_body = np.array(
+        [
+            float(omega_body_0[0]) * cos_p - float(omega_body_0[1]) * sin_p,
+            float(omega_body_0[0]) * sin_p + float(omega_body_0[1]) * cos_p,
+            float(omega_body_0[2]),
+        ],
+        dtype=np.float64,
+    )
+    l_world_0 = np.asarray(inertia_top @ omega_body_0, dtype=np.float64)
+    e0 = float(0.5 * jnp.dot(omega_body_0, inertia_top @ omega_body_0))
+
+    def run_mode(
+        mode: RigidBodyGyroscopicMode,
+        *,
+        step_dt: Array,
+        n_steps: int,
+        substeps: int = 1,
+    ) -> tuple[phx.discretization.RigidBodyKinematics, Array]:
+        def scan_step(
+            carry: tuple[phx.discretization.RigidBodyKinematics, Array], _: None
+        ) -> tuple[tuple[phx.discretization.RigidBodyKinematics, Array], Array]:
+            kin, t = carry
+            step_res = phx.discretization.rigid_body_kick_drift_kick(
+                bodies,
+                kin,
+                zero_load,
+                t,
+                step_dt,
+                zero_load_fn,
+                None,
+                gyroscopic_mode=mode,
+                rotation_substeps=substeps,
+            )
+            return (step_res.kinematics, t + step_dt), step_res.successful
+
+        (final_kin, _), oks = jax.lax.scan(
+            scan_step,
+            (kin0, jnp.asarray(0.0, dtype=jnp.float64)),
+            None,
+            length=n_steps,
+        )
+        return final_kin, jnp.all(oks)
+
+    for mode in ("explicit", "cayley", "symplectic"):
+        substeps = 2 if mode == "symplectic" else 1
+        final_kin, all_ok = jax.jit(
+            lambda m=mode, s=substeps: run_mode(m, step_dt=dt, n_steps=steps, substeps=s)
+        )()
+        assert bool(all_ok)
+        # Fixed body remains stationary in every mode.
+        np.testing.assert_allclose(final_kin.position[0], kin0.position[0], atol=1.0e-15)
+        np.testing.assert_allclose(
+            final_kin.orientation[0], kin0.orientation[0], atol=1.0e-15
+        )
+        np.testing.assert_allclose(final_kin.angular_velocity[0], 0.0, atol=1.0e-15)
+
+        rot_f = quaternion_rotation_matrix(final_kin.orientation[1])
+        omega_body_f = np.asarray(rot_f.T @ final_kin.angular_velocity[1])
+        l_world_f = np.asarray(
+            rot_f @ inertia_top @ rot_f.T @ final_kin.angular_velocity[1]
+        )
+        ef = float(
+            0.5
+            * jnp.dot(
+                final_kin.angular_velocity[1],
+                rot_f @ inertia_top @ rot_f.T @ final_kin.angular_velocity[1],
+            )
+        )
+        # Matching exact analytic precession proves symplectic mode does not double-count -w x (I w).
+        if mode == "explicit":
+            np.testing.assert_allclose(
+                omega_body_f, expected_omega_body, rtol=5.0e-3, atol=5.0e-3
+            )
+        elif mode == "symplectic":
+            np.testing.assert_allclose(
+                omega_body_f, expected_omega_body, rtol=2.0e-5, atol=2.0e-5
+            )
+            np.testing.assert_allclose(l_world_f, l_world_0, rtol=1.0e-11, atol=1.0e-11)
+            assert abs(ef - e0) / e0 < 1.0e-6
+        elif mode == "cayley":
+            np.testing.assert_allclose(
+                omega_body_f, expected_omega_body, rtol=1.0e-5, atol=1.0e-5
+            )
+            assert abs(ef - e0) / e0 < 1.0e-12
+
+    # Large-step energy preservation: Cayley stays machine-exact while explicit diverges.
+    inertia_tri = jnp.diag(jnp.asarray([1.0, 2.0, 3.5], dtype=jnp.float64))
+    bodies_tri = phx.discretization.RigidBodySetPlan(
+        jnp.zeros((2,), dtype=jnp.int32),
+        jnp.stack((inertia_tri, inertia_tri), axis=0),
+        fixed_mask=jnp.asarray([True, False], dtype=jnp.bool_),
+    ).prepare(particles)
+    omega_large = jnp.asarray([0.6, 2.5, -0.8], dtype=jnp.float64)
+    kin_tri = bodies_tri.kinematics(
+        jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64),
+        jnp.zeros((2, 3), dtype=jnp.float64),
+        q0,
+        jnp.stack((jnp.zeros((3,), dtype=jnp.float64), omega_large), axis=0),
+    )
+    e0_tri = float(0.5 * jnp.dot(omega_large, inertia_tri @ omega_large))
+    large_dt = jnp.asarray(0.25, dtype=jnp.float64)
+
+    def run_tri(mode: RigidBodyGyroscopicMode) -> tuple[Array, Array]:
+        def scan_tri(
+            carry: tuple[phx.discretization.RigidBodyKinematics, Array], _: None
+        ) -> tuple[
+            tuple[phx.discretization.RigidBodyKinematics, Array], tuple[Array, Array]
+        ]:
+            kin, t = carry
+            step_res = phx.discretization.rigid_body_kick_drift_kick(
+                bodies_tri,
+                kin,
+                zero_load,
+                t,
+                large_dt,
+                zero_load_fn,
+                None,
+                gyroscopic_mode=mode,
+            )
+            rot = quaternion_rotation_matrix(step_res.kinematics.orientation[1])
+            w = step_res.kinematics.angular_velocity[1]
+            energy = 0.5 * jnp.dot(w, rot @ inertia_tri @ rot.T @ w)
+            return (step_res.kinematics, t + large_dt), (energy, step_res.successful)
+
+        _, (energies, oks) = jax.lax.scan(
+            scan_tri,
+            (kin_tri, jnp.asarray(0.0, dtype=jnp.float64)),
+            None,
+            length=120,
+        )
+        return energies, jnp.all(oks)
+
+    energies_cayley, ok_cayley = jax.jit(lambda: run_tri("cayley"))()
+    energies_explicit, _ = jax.jit(lambda: run_tri("explicit"))()
+    assert bool(ok_cayley)
+    assert float(jnp.max(jnp.abs(energies_cayley - e0_tri)) / e0_tri) < 1.0e-12
+    assert (
+        not bool(jnp.all(jnp.isfinite(energies_explicit)))
+        or float(jnp.max(jnp.abs(energies_explicit - e0_tri)) / e0_tri) > 1.0
+    )
+
+    # 2D parity: explicit, cayley, and symplectic modes match identically.
+    _, bodies_2d = _prepared_bodies(2, fixed_mask=[True, False], dimension=2)
+    ref_2d = _reference(bodies_2d, [[0.0, 0.0], [1.0, 0.0]])
+    force_2d = jnp.asarray([[0.0, 0.0], [1.0, -0.5]], dtype=jnp.float64)
+    torque_2d = jnp.asarray([[0.0], [0.4]], dtype=jnp.float64)
+    load_2d = phx.discretization.RigidBodyLoad(force_2d, torque_2d)
+    load_fn_2d = _constant_load(force_2d, torque_2d)
+    res_2d_exp = phx.discretization.rigid_body_kick_drift_kick(
+        bodies_2d,
+        ref_2d,
+        load_2d,
+        jnp.asarray(0.0),
+        dt,
+        load_fn_2d,
+        None,
+        gyroscopic_mode="explicit",
+    )
+    res_2d_cay = phx.discretization.rigid_body_kick_drift_kick(
+        bodies_2d,
+        ref_2d,
+        load_2d,
+        jnp.asarray(0.0),
+        dt,
+        load_fn_2d,
+        None,
+        gyroscopic_mode="cayley",
+    )
+    res_2d_sym = phx.discretization.rigid_body_kick_drift_kick(
+        bodies_2d,
+        ref_2d,
+        load_2d,
+        jnp.asarray(0.0),
+        dt,
+        load_fn_2d,
+        None,
+        gyroscopic_mode="symplectic",
+    )
+    np.testing.assert_allclose(
+        res_2d_cay.kinematics.angular_velocity,
+        res_2d_exp.kinematics.angular_velocity,
+        atol=1.0e-15,
+    )
+    np.testing.assert_allclose(
+        res_2d_sym.kinematics.angular_velocity,
+        res_2d_exp.kinematics.angular_velocity,
+        atol=1.0e-15,
+    )
+
+    # Negative step size propagates Cayley failure into RigidBodyStepResult.successful.
+    bad_step = phx.discretization.rigid_body_kick_drift_kick(
+        bodies,
+        kin0,
+        zero_load,
+        jnp.asarray(0.0, dtype=jnp.float64),
+        jnp.asarray(-0.01, dtype=jnp.float64),
+        zero_load_fn,
+        None,
+        gyroscopic_mode="cayley",
+    )
+    assert not bool(bad_step.successful)
+
+    # Invalid selector and invalid rotation_substeps raise ValueError.
+    with pytest.raises(ValueError, match="gyroscopic_mode"):
+        phx.discretization.rigid_body_kick_drift_kick(
+            bodies,
+            kin0,
+            zero_load,
+            jnp.asarray(0.0, dtype=jnp.float64),
+            dt,
+            zero_load_fn,
+            None,
+            gyroscopic_mode="invalid",  # ty: ignore[invalid-argument-type]
+        )
+    with pytest.raises(ValueError, match="rotation_substeps"):
+        phx.discretization.rigid_body_kick_drift_kick(
+            bodies,
+            kin0,
+            zero_load,
+            jnp.asarray(0.0, dtype=jnp.float64),
+            dt,
+            zero_load_fn,
+            None,
+            gyroscopic_mode="symplectic",
+            rotation_substeps=0,
+        )

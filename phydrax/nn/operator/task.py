@@ -23,7 +23,12 @@ from .capabilities import (
     OperatorProblemSpec,
     OperatorQuadraturePolicy,
 )
-from .data import FunctionSamples, OperatorBatch, OperatorPrediction
+from .data import (
+    NURBSPatchSamples,
+    OperatorBatch,
+    OperatorInputSamples,
+    OperatorPrediction,
+)
 from .field import OperatorFieldSpec
 
 
@@ -299,10 +304,16 @@ class OperatorTask(StrictModule):
                     f"Field {field.name!r} dimension uses axes absent from dimension_basis: {sorted(missing_axes)}."
                 )
             if field.is_source:
-                assert field.source_name is not None
+                if field.source_name is None:
+                    raise ValueError(
+                        f"Source field {field.name!r} requires a source_name."
+                    )
                 source_bindings.append(field.source_name)
             if field.is_target:
-                assert field.query_name is not None
+                if field.query_name is None:
+                    raise ValueError(
+                        f"Target field {field.name!r} requires a query_name."
+                    )
                 if field.query_name not in query_lookup:
                     raise ValueError(
                         f"Target field {field.name!r} references unknown query {field.query_name!r}."
@@ -411,7 +422,10 @@ class OperatorTask(StrictModule):
                     f"PDE field {pde_field.name!r} dimension disagrees with the task."
                 )
             if field.is_target and pde_field.coordinates:
-                assert field.query_name is not None
+                if field.query_name is None:
+                    raise ValueError(
+                        f"Target field {field.name!r} requires a query_name."
+                    )
                 query_coordinates = query_lookup[field.query_name].coordinate_components
                 if any(name not in query_coordinates for name in pde_field.coordinates):
                     raise ValueError(
@@ -483,7 +497,9 @@ class OperatorTask(StrictModule):
         )
 
     @staticmethod
-    def _geometry_kind(samples: FunctionSamples, /) -> OperatorGeometryKind:
+    def _geometry_kind(samples: OperatorInputSamples, /) -> OperatorGeometryKind:
+        if isinstance(samples, NURBSPatchSamples):
+            return "nurbs_patches"
         if samples.topology is not None:
             return samples.topology.kind
         if samples.axes:
@@ -510,23 +526,57 @@ class OperatorTask(StrictModule):
                 f"Operator batch contains sources absent from the task: {unknown_sources}."
             )
         for field in self.source_fields:
-            assert field.source_name is not None
-            if field.source_name not in batch.inputs:
+            source_name = field.source_name
+            if source_name is None:
+                raise ValueError(f"Source field {field.name!r} requires a source_name.")
+            if source_name not in batch.inputs:
                 if field.required:
                     raise KeyError(
-                        f"Operator batch is missing required source {field.source_name!r}."
+                        f"Operator batch is missing required source {source_name!r}."
                     )
                 continue
-            samples = batch.inputs[field.source_name]
+            samples = batch.inputs[source_name]
+            if isinstance(samples, NURBSPatchSamples):
+                if field.representation != "geometry":
+                    raise ValueError(
+                        f"NURBS patch source {source_name!r} requires "
+                        f"representation='geometry'; got {field.representation!r}."
+                    )
+                if field.channel_count == 0:
+                    if samples.patch_features is not None:
+                        raise ValueError(
+                            f"Geometry-only source {source_name!r} declares 0 channels, "
+                            f"but patch_features has {samples.patch_features.shape[-1]} channels."
+                        )
+                else:
+                    if samples.patch_features is None:
+                        raise ValueError(
+                            f"NURBS patch source {source_name!r} requires patch_features "
+                            f"with {field.channel_count} channels."
+                        )
+                    if samples.patch_features.shape[-1] != field.channel_count:
+                        raise ValueError(
+                            f"NURBS patch source {source_name!r} expected "
+                            f"{field.channel_count} patch feature channels; "
+                            f"got {samples.patch_features.shape[-1]}."
+                        )
+                continue
+            if field.representation == "geometry" and field.channel_count == 0:
+                if samples.values is not None:
+                    raise ValueError(
+                        f"Geometry-only source {source_name!r} declares 0 channels "
+                        "and cannot carry sampled values."
+                    )
+                continue
             if samples.values is None:
-                raise ValueError(f"Source {field.source_name!r} has no sampled values.")
+                raise ValueError(f"Source {source_name!r} has no sampled values.")
             values = samples.values
             sample_ndim = len(samples.sample_shape)
             trailing = values.shape[len(batch.case_shape) + sample_ndim :]
             expected = () if field.channels == "scalar" else (field.channel_count,)
             if tuple(trailing) != expected:
                 raise ValueError(
-                    f"Source {field.source_name!r} expected trailing field shape {expected}; got {trailing}."
+                    f"Source {source_name!r} expected trailing field shape {expected}; got {trailing}."
                 )
         expected_queries = tuple(query.name for query in self.queries)
         if set(batch.queries) != set(expected_queries):
@@ -592,8 +642,10 @@ class OperatorTask(StrictModule):
             )
         for specification in self.target_fields:
             output = prediction.field(specification.name)
-            assert specification.query_name is not None
-            assert specification.output_spec is not None
+            if specification.query_name is None or specification.output_spec is None:
+                raise ValueError(
+                    f"Target field {specification.name!r} requires query_name and output_spec."
+                )
             if output.query_name != specification.query_name:
                 raise ValueError(
                     f"Output field {specification.name!r} is bound to query "
