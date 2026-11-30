@@ -36,7 +36,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
 from phydrax.ein import contract
 
@@ -213,6 +213,26 @@ class ArticulatedMassPolicy(StrictModule):
         return math.sqrt(float(jnp.finfo(dtype).eps))
 
 
+def _dof_armature(
+    articulation: PreparedReducedArticulation,
+    dof_armature: ArrayLike | None,
+    /,
+    *,
+    dtype: DTypeLike,
+) -> Array:
+    """Validate shape and real dtype of optional diagonal joint armature."""
+
+    if dof_armature is None:
+        return jnp.zeros((articulation.nv,), dtype=dtype)
+    raw = jnp.asarray(dof_armature)
+    if raw.dtype == jnp.bool_ or jnp.issubdtype(raw.dtype, jnp.complexfloating):
+        raise TypeError("dof_armature must be a real numeric array.")
+    armature = raw.astype(dtype)
+    if armature.shape != (articulation.nv,):
+        raise ValueError("dof_armature must have articulation velocity shape.")
+    return armature
+
+
 @final
 class ArticulatedMassBinding(StrictModule, NonTrainableState):
     """Exact numerical provenance of one articulated-mass preparation.
@@ -220,7 +240,7 @@ class ArticulatedMassBinding(StrictModule, NonTrainableState):
     The static identities name the prepared topology and mass-property schema;
     they do not prove equal numbers. Every numerical leaf that enters the
     factor is retained so a consumer can reject stale factors after a state,
-    frame or material change without host fingerprints.
+    frame, armature or material change without host fingerprints.
     """
 
     configuration: Array
@@ -232,6 +252,7 @@ class ArticulatedMassBinding(StrictModule, NonTrainableState):
     parent_reference_orientation: Array
     parent_axes: Array
     parent_anchors: Array
+    dof_armature: Array
     articulation_id: str = eqx.field(static=True)
     mass_properties_id: str = eqx.field(static=True)
 
@@ -246,14 +267,15 @@ class ArticulatedMassBinding(StrictModule, NonTrainableState):
             self.parent_reference_orientation,
             self.parent_axes,
             self.parent_anchors,
+            self.dof_armature,
         )
 
     def matches(self, other: ArticulatedMassBinding, /) -> Array:
         """Return exact equality of every bound numerical leaf.
 
         Foreign topology or mass-property identities raise. A binding that
-        contains any NaN or infinite configuration, mass, inertia or frame
-        value never matches, even against an identical copy of itself.
+        contains any NaN or infinite configuration, mass, inertia, armature or
+        frame value never matches, even against an identical copy of itself.
         """
 
         if not isinstance(other, ArticulatedMassBinding):
@@ -279,15 +301,17 @@ class ArticulatedMassBinding(StrictModule, NonTrainableState):
 def _bind(
     articulation: PreparedReducedArticulation,
     configuration: ArrayLike,
+    dof_armature: ArrayLike | None = None,
     /,
 ) -> ArticulatedMassBinding:
-    """Capture the exact numerical state that defines ``M(q)``."""
+    """Capture the exact numerical state that defines ``M(q) + diag(a)``."""
 
     articulation = _require_articulation(articulation)
     dtype = articulation.reference_position.dtype
     q = jnp.asarray(configuration, dtype=dtype)
     if q.shape != (articulation.nq,):
         raise ValueError("configuration must have articulation configuration shape.")
+    armature = _dof_armature(articulation, dof_armature, dtype=dtype)
     properties = articulation.graph.bodies.mass_properties
     return ArticulatedMassBinding(
         q,
@@ -299,6 +323,7 @@ def _bind(
         articulation.parent_reference_orientation,
         articulation.parent_axes,
         articulation.parent_anchors,
+        armature,
         articulation.prepared_id,
         properties.properties_id,
     )
@@ -306,7 +331,7 @@ def _bind(
 
 @final
 class ArticulatedInertiaFactor(StrictModule, NonTrainableState):
-    """Dynamic ABA factors of ``M(q)`` in the articulation's topological edge order.
+    """Dynamic ABA factors of ``M(q) + diag(a)`` in topological edge order.
 
     Fixed edges keep a zero subspace, projected column and reciprocal pivot, so
     they transmit the complete child articulated inertia. ``articulated_inertia``
@@ -326,6 +351,7 @@ class ArticulatedInertiaFactor(StrictModule, NonTrainableState):
     parent_indices: Array
     child_indices: Array
     dof_edge_indices: Array
+    dof_armature: Array
 
     @property
     def edge_count(self) -> int:
@@ -350,7 +376,10 @@ def _prepare_factor(
     articulation: PreparedReducedArticulation,
     position: Array,
     rotation: Array,
+    dof_armature: Array,
     /,
+    *,
+    has_armature: bool = False,
 ) -> ArticulatedInertiaFactor:
     motion_transform, motion_subspace, moving = _edge_motion_geometry(
         articulation, position, rotation
@@ -358,6 +387,14 @@ def _prepare_factor(
     mass, world_inertia = _world_body_inertia(articulation, rotation)
     parent = articulation.parent_indices
     child = articulation.child_indices
+    armature = dof_armature.astype(motion_transform.dtype)
+    edge_armature = (
+        jnp.zeros((articulation.edge_count,), dtype=motion_transform.dtype)
+        .at[articulation.dof_joint_indices]
+        .set(armature)
+        if has_armature
+        else None
+    )
     articulated, projected, pivots, scales, reciprocal = factor_articulated_inertia(
         _spatial_inertia(mass, world_inertia),
         motion_transform,
@@ -365,6 +402,7 @@ def _prepare_factor(
         moving,
         parent,
         child,
+        edge_armature=edge_armature,
     )
     return ArticulatedInertiaFactor(
         motion_transform,
@@ -380,6 +418,7 @@ def _prepare_factor(
         parent,
         child,
         articulation.dof_joint_indices,
+        armature,
     )
 
 
@@ -458,7 +497,9 @@ def _mass_columns(factor: ArticulatedInertiaFactor, velocity: Array, /) -> Array
     )
     edge_effort = reduce_articulated_forces(transform, subspace, parent, child, momentum)
     # Efforts are stored once into the articulated-dtype effort carry.
-    return edge_effort[factor.dof_edge_indices].astype(dtype)
+    return edge_effort[factor.dof_edge_indices].astype(
+        dtype
+    ) + factor.dof_armature.astype(dtype)[:, None] * velocity.astype(dtype)
 
 
 @final
@@ -723,10 +764,12 @@ class PreparedArticulatedMass(StrictModule, NonTrainableState):
         articulation: PreparedReducedArticulation,
         configuration: ArrayLike,
         /,
+        *,
+        dof_armature: ArrayLike | None = None,
     ) -> Array:
-        """Return whether ``(articulation, configuration)`` is the bound state."""
+        """Return whether ``(articulation, configuration, dof_armature)`` matches."""
 
-        return self.binding.matches(_bind(articulation, configuration))
+        return self.binding.matches(_bind(articulation, configuration, dof_armature))
 
     def _columns(self, value: ArrayLike, rhs_axis: int | None, name: str, /) -> Array:
         array = jnp.asarray(value, dtype=self.velocity_space.dtype)
@@ -765,14 +808,15 @@ class PreparedArticulatedMass(StrictModule, NonTrainableState):
         /,
         *,
         rhs_axis: int | None = None,
+        dof_armature: ArrayLike | None = None,
     ) -> ArticulatedMassActionResult:
-        """Apply ``M(q)⁻¹`` to effort covectors and certify the residual.
+        """Apply ``(M(q) + diag(a))⁻¹`` to effort covectors and certify residual.
 
         ``rhs_axis`` selects the column axis of a rank-2 effort; the result
         keeps the same layout. The supplied state must equal the bound state.
         """
 
-        current = self.is_current(articulation, configuration)
+        current = self.is_current(articulation, configuration, dof_armature=dof_armature)
         columns = self._columns(effort, rhs_axis, "effort")
         input_finite = jnp.all(jnp.isfinite(columns))
         candidate = _articulated_solve(self.factor, columns)
@@ -824,10 +868,11 @@ class PreparedArticulatedMass(StrictModule, NonTrainableState):
         /,
         *,
         rhs_axis: int | None = None,
+        dof_armature: ArrayLike | None = None,
     ) -> ArticulatedMassProductResult:
-        """Apply the independent ``M(q)`` action to generalized velocities."""
+        """Apply the independent ``M(q) + diag(a)`` action to velocities."""
 
-        current = self.is_current(articulation, configuration)
+        current = self.is_current(articulation, configuration, dof_armature=dof_armature)
         columns = self._columns(velocity, rhs_axis, "velocity")
         input_finite = jnp.all(jnp.isfinite(columns))
         candidate = _mass_columns(self.factor, columns)
@@ -891,8 +936,9 @@ def prepare_articulated_mass(
     /,
     *,
     policy: ArticulatedMassPolicy | None = None,
+    dof_armature: ArrayLike | None = None,
 ) -> PreparedArticulatedMass:
-    """Prepare the ABA inertia factors of ``M(q)`` once at one configuration.
+    """Prepare the ABA inertia factors of ``M(q) + diag(a)`` once at ``q``.
 
     Velocity, bias, force and right-hand-side work are excluded. Failure is
     reported by status; pivots are never jittered or sign-repaired.
@@ -902,10 +948,16 @@ def prepare_articulated_mass(
     policy_ = ArticulatedMassPolicy() if policy is None else policy
     if not isinstance(policy_, ArticulatedMassPolicy):
         raise TypeError("policy must be ArticulatedMassPolicy or None.")
-    binding = _bind(articulation, configuration)
+    binding = _bind(articulation, configuration, dof_armature)
     q = binding.configuration
     kinematics = articulation.forward_kinematics(q)
-    return _prepare_mass_from_kinematics(articulation, policy_, binding, kinematics)
+    return _prepare_mass_from_kinematics(
+        articulation,
+        policy_,
+        binding,
+        kinematics,
+        has_armature=dof_armature is not None,
+    )
 
 
 def _prepare_mass_from_kinematics(
@@ -914,12 +966,20 @@ def _prepare_mass_from_kinematics(
     binding: ArticulatedMassBinding,
     kinematics: ArticulationKinematics,
     /,
+    *,
+    has_armature: bool = False,
 ) -> PreparedArticulatedMass:
     """Certify one factor using the owner's already evaluated zero-rate geometry."""
 
     q = binding.configuration
     rotation = kinematics.body_transforms[:, :3, :3]
-    factor = _prepare_factor(articulation, kinematics.bodies.position, rotation)
+    factor = _prepare_factor(
+        articulation,
+        kinematics.bodies.position,
+        rotation,
+        binding.dof_armature,
+        has_armature=has_armature,
+    )
     dtype = np.dtype(q.dtype)
     pivot_tolerance = policy_.resolved_pivot_tolerance(dtype)
     moving = factor.moving
@@ -930,7 +990,8 @@ def _prepare_mass_from_kinematics(
     has_scale = scales > 0.0
     relative = jnp.where(has_scale, pivots / jnp.where(has_scale, scales, 1.0), 0.0)
     minimum_relative = jnp.min(jnp.where(moving, relative, infinity), initial=jnp.inf)
-    pivots_positive = jnp.all(
+    armature_nonnegative = jnp.all(binding.dof_armature >= 0.0)
+    pivots_positive = armature_nonnegative & jnp.all(
         ~moving
         | (
             jnp.isfinite(pivots)
@@ -943,6 +1004,7 @@ def _prepare_mass_from_kinematics(
         jnp.all(jnp.isfinite(q))
         & jnp.all(jnp.isfinite(binding.masses))
         & jnp.all(jnp.isfinite(binding.inertia_com))
+        & jnp.all(jnp.isfinite(binding.dof_armature))
     )
     factor_finite = (
         kinematics.finite

@@ -24,17 +24,30 @@ describe usage and evidence.
 existing particle, rigid-body, joint-graph and reduced-articulation plans and
 their zero-configuration reference with named `RobotFramePlan` frames and
 optional `ScalarJointMotorPlan`, `ScalarJointDampingPlan`,
-`ReducedJointStopPlan` and `RobotCollisionGeometryPlan` components; absent
-components are `None`, never inferred from source bounds.
+`ReducedJointStopPlan`, diagonal reflected rotor inertia (`dof_armature`) and
+`RobotCollisionGeometryPlan` components; absent components are `None`, never
+inferred from source bounds.
 `lower_native_robot_tree` builds one from COM-centered bodies and
 `NativeTreeJoint` edges (`NativeTreeJointKind = Literal["fixed", "hinge",
 "prismatic"]`). The supported profile is three-dimensional and fixed-base with a
 fixed root of strictly positive mass; ball and distance joints, floating bases,
-loops, tendons and stateful actuators are refused. `model.prepare()` returns
-`PreparedNativeRobotModel`, binding every owner and the lifted-coordinate
-winding owner to the same reference. `RobotNameIDMap` assigns deterministic
-signed 64-bit sorted-name IDs; `NativeRobotModelManifest` records counts,
-executed capabilities and component identities of `model.model_id`.
+loops and tendons are refused. `model.prepare()` returns
+`PreparedNativeRobotModel`, binding every owner, optional `dof_armature`
+(forwarded through `prepare_mass`, `mass_matrix`, `energy`, `bias_terms`,
+`inverse_dynamics` and `forward_dynamics`), and the lifted-coordinate winding
+owner to the same reference. `graft_rigid_payload` merges a rigid tool or
+magnet payload onto an existing body frame by exact parallel-axis composition,
+and `mount_spinner_rotor` attaches a dynamic continuous-hinge spinning rotor
+(such as a rotating permanent magnet) with rotating centrifugal imbalance checks
+(when `max_spin_rate_rad_s > 0`).
+For RL + back-EMF electromechanical joint actuation,
+`ElectromechanicalJointMotorPlan` binds a `phydrax.circuit.CoupledInductancePlan`
+or `PreparedCoupledInductance` to selected articulation joints and prepares
+`PreparedElectromechanicalJointMotors` with both dynamic stepping
+(`step_dynamic`) and quasistatic evaluation (`evaluate_quasistatic`).
+`RobotNameIDMap` assigns deterministic signed 64-bit sorted-name IDs;
+`NativeRobotModelManifest` records counts, executed capabilities and component
+identities of `model.model_id`.
 
 `RobotCollisionGeometryPlan` declares body-attached positive-radius spheres and
 capsules (endpoint order defines the capsule axis) and static planes
@@ -67,7 +80,11 @@ properties are removed:
 `parse_urdf_text`/`parse_urdf_file` return `RobotAdaptation[URDFFormatEvidence]`.
 URDF supplies no contact law, actuator or physical stop: callers declare
 `URDFCollisionPolicy` (materials, link materials, `URDFStaticPlane` planes,
-exclusions), explicit `URDFJointMotor` mappings and
+exclusions), explicit `URDFJointMotor` mappings,
+`transmissions="parse"` (`URDFTransmissionPolicy = Literal["drop", "parse"]`;
+default `"drop"`) with optional `actuator_rotor_inertias` to parse
+`<transmission>` mechanical reductions into `URDFTransmissionEvidence` and
+reflected rotor armature `dof_armature = N² I_rotor`, and
 `joint_stops="native-unilateral-stops"` (`URDFJointStopPolicy`; the default
 `"evidence-only"` records bounds without stops). Only URDF `<sphere>` collisions
 are lowered (`URDFCollisionEvidence`); boxes, cylinders and meshes are
@@ -86,7 +103,8 @@ profile is:
 - stateless joint motors only: joint transmission, no activation dynamics,
   fixed gain, zero bias, scalar gear, optional `ctrlrange` clamp and symmetric
   `forcerange` (native gear `gain · gear`, effort limit `|gear| · F`);
-- executed linear DOF damping; body-origin and site frames;
+- executed linear DOF damping (`dof_damping`) and nonnegative diagonal joint
+  armature (`dof_armature`); body-origin and site frames;
 - joint position/velocity, clock and world-referenced frame
   position/quaternion/linear/angular-velocity sensors without noise, cutoff,
   delay, interval or history;
@@ -94,7 +112,7 @@ profile is:
 
 Free/ball/multi-joint bodies, flex, tendons, equalities, mocap, plugins,
 activation state, history buffers, gravity compensation, fluid options,
-stiffness, armature, actuator damping/delay, servo bias, nonjoint transmissions,
+stiffness, actuator damping/delay, servo bias, nonjoint transmissions,
 other geoms and sensors, nonzero limit margins and dry friction loss when
 executed are refused with `MujocoModelAdaptationError`. The evidence retains
 timestep, integrator, gravity and option flags; the adapter does not map MuJoCo

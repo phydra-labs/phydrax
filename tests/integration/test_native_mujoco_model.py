@@ -31,7 +31,9 @@ from phydrax.interchange._report import AdapterStatus
 
 mujoco = pytest.importorskip("mujoco")
 
-_FIXTURES = Path(__file__).resolve().parents[1] / "fixtures" / "robotics" / "native_mujoco"
+_FIXTURES = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "robotics" / "native_mujoco"
+)
 
 
 @pytest.fixture(autouse=True)
@@ -336,8 +338,8 @@ def _refusal_source(**overrides: str) -> str:
             "passive joint springs",
         ),
         (
-            {"joint": '<joint name="hinge" type="hinge" axis="0 1 0" armature="0.1"/>'},
-            "armature",
+            {"extra": '<actuator><motor joint="hinge" armature="0.1"/></actuator>'},
+            "actuator armature",
         ),
         (
             {
@@ -360,10 +362,7 @@ def _refusal_source(**overrides: str) -> str:
             "bias",
         ),
         (
-            {
-                "extra": '<actuator><motor joint="hinge" forcerange="-1 2"/>'
-                "</actuator>"
-            },
+            {"extra": '<actuator><motor joint="hinge" forcerange="-1 2"/></actuator>'},
             "asymmetric force range",
         ),
         (
@@ -371,15 +370,11 @@ def _refusal_source(**overrides: str) -> str:
             "bias",
         ),
         (
-            {
-                "extra": '<equality><joint joint1="hinge"/></equality>'
-            },
+            {"extra": '<equality><joint joint1="hinge"/></equality>'},
             "equality",
         ),
         (
-            {
-                "extra": '<sensor><jointpos joint="hinge" noise="0.1"/></sensor>'
-            },
+            {"extra": '<sensor><jointpos joint="hinge" noise="0.1"/></sensor>'},
             "noise",
         ),
         (
@@ -453,3 +448,25 @@ def test_pair_inventory_budget_is_checked_before_scanning() -> None:
         adapt_mujoco_model(model, contact=policy, maximum_geom_pair_checks=2)
     adaptation = adapt_mujoco_model(model, contact=policy, maximum_geom_pair_checks=3)
     assert adaptation.model.collision is not None
+
+
+def test_dof_armature_is_lowered_with_mass_matrix_parity() -> None:
+    model = mujoco.MjModel.from_xml_string(
+        _refusal_source(
+            joint='<joint name="hinge" type="hinge" axis="0 1 0" armature="0.25"/>'
+        )
+    )
+    adaptation = adapt_mujoco_model(model)
+    native = adaptation.model
+    assert native.dof_armature is not None
+    assert "reflected-joint-armature" in native.manifest.capabilities
+    np.testing.assert_allclose(np.asarray(native.dof_armature), [0.25], atol=1.0e-15)
+    prepared = native.prepare()
+    mass = prepared.mass_matrix(np.asarray([0.3], dtype=np.float64))
+    assert bool(mass.successful)
+    data = mujoco.MjData(model)
+    data.qpos[0] = 0.3
+    mujoco.mj_forward(model, data)
+    dense = np.zeros((model.nv, model.nv), dtype=np.float64)
+    mujoco.mj_fullM(model, dense, data.qM)
+    np.testing.assert_allclose(np.asarray(mass.matrix), dense, rtol=1.0e-12, atol=1.0e-12)

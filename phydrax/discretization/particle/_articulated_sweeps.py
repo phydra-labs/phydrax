@@ -121,15 +121,22 @@ def _factor_world(
     moving: Array,
     parents: Array,
     children: Array,
+    edge_armature: Array | None = None,
     /,
+    *,
+    has_armature: bool | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Reverse articulated-inertia recurrence of one world.
 
     The inertia carry keeps the spatial-inertia dtype and the edge results
     the transform (configuration) dtype; each step computes in the promoted
     type of its operands and rounds into its carry, as the original loop did.
+    When ``edge_armature`` is active, each edge's diagonal joint armature adds
+    directly to its scalar pivot ``D_e = S_eᵀ U_e + a_e`` and pivot scale
+    ``|S_e|ᵀ|I^A||S_e| + |a_e|``.
     """
 
+    use_armature = (edge_armature is not None) if has_armature is None else has_armature
     edge_count = transforms.shape[0]
     dtype = transforms.dtype
     initial = (
@@ -152,6 +159,11 @@ def _factor_world(
         column = child_inertia @ subspace
         pivot = subspace @ column
         scale = jnp.abs(subspace) @ jnp.abs(child_inertia) @ jnp.abs(subspace)
+        if use_armature and edge_armature is not None:
+            armature = edge_armature[edge]
+            pivot_dtype = jnp.result_type(pivot, armature)
+            pivot = pivot.astype(pivot_dtype) + armature.astype(pivot_dtype)
+            scale = scale.astype(pivot_dtype) + jnp.abs(armature).astype(pivot_dtype)
         invertible = moving[edge] & jnp.isfinite(pivot) & (pivot != 0.0)
         inverse = jnp.where(invertible, 1.0 / jnp.where(invertible, pivot, 1.0), 0.0)
         reduced = child_inertia - inverse * jnp.outer(column, column)
@@ -314,14 +326,19 @@ def _solve_roles(*, has_bias: bool, has_convective: bool) -> tuple[_Role, ...]:
     )
 
 
-_FACTOR_ROLES = (
-    _Role.WORLD,
-    _Role.WORLD,
-    _Role.WORLD,
-    _Role.WORLD,
-    _Role.INDEX,
-    _Role.INDEX,
-)
+def _factor_roles(*, has_armature: bool) -> tuple[_Role, ...]:
+    world, index, placeholder = _Role.WORLD, _Role.INDEX, _Role.PLACEHOLDER
+    return (
+        world,
+        world,
+        world,
+        world,
+        index,
+        index,
+        world if has_armature else placeholder,
+    )
+
+
 _REDUCE_ROLES = (_Role.WORLD, _Role.WORLD, _Role.INDEX, _Role.INDEX, _Role.WORLD)
 
 
@@ -393,13 +410,24 @@ def _factor_reference(
     moving: Array,
     parents: Array,
     children: Array,
+    edge_armature: Array,
+    *,
+    has_armature: bool,
 ) -> tuple[Array, ...]:
     """Canonical meaning of the factor primitive over its world axis."""
 
     return _map_worlds(
-        _factor_world,
-        _FACTOR_ROLES,
-        (spatial_inertia, transforms, subspaces, moving, parents, children),
+        partial(_factor_world, has_armature=has_armature),
+        _factor_roles(has_armature=has_armature),
+        (
+            spatial_inertia,
+            transforms,
+            subspaces,
+            moving,
+            parents,
+            children,
+            edge_armature,
+        ),
     )
 
 
@@ -532,14 +560,26 @@ def _factor_abstract(
     moving: ShapedArray,
     parents: ShapedArray,
     children: ShapedArray,
+    edge_armature: ShapedArray,
+    *,
+    has_armature: bool,
 ) -> tuple[ShapedArray, ...]:
-    operands = (spatial_inertia, transforms, subspaces, moving, parents, children)
+    operands = (
+        spatial_inertia,
+        transforms,
+        subspaces,
+        moving,
+        parents,
+        children,
+        edge_armature,
+    )
+    roles = _factor_roles(has_armature=has_armature)
     _require_real(spatial_inertia, "spatial inertia")
     if spatial_inertia.ndim != 4 or spatial_inertia.shape[2:] != (6, 6):
         raise ValueError("Articulated sweep spatial inertia must be (world, body, 6, 6).")
     if transforms.ndim != 4:
         raise ValueError("Articulated sweep transforms must be (world, edge, 6, 6).")
-    worlds = _abstract_worlds(operands, _FACTOR_ROLES)
+    worlds = _abstract_worlds(operands, roles)
     bodies = spatial_inertia.shape[1]
     edges = transforms.shape[1]
     _require(spatial_inertia, worlds, (bodies, 6, 6), "spatial inertia")
@@ -555,7 +595,11 @@ def _factor_abstract(
             "Articulated sweep moving mask must be a (1 or world, edge) bool array."
         )
     _require_indices(parents, children, worlds, edges)
-    return _reference_avals(_factor_reference, operands)
+    if has_armature:
+        _require(edge_armature, worlds, (edges,), "edge armature")
+    else:
+        _require_placeholder(edge_armature, "edge armature")
+    return _reference_avals(_factor_reference, operands, has_armature=has_armature)
 
 
 def _solve_abstract(
@@ -932,14 +976,26 @@ def _factor_native(
     moving: Array,
     parents: Array,
     children: Array,
+    edge_armature: Array,
+    *,
+    has_armature: bool,
 ) -> tuple[Array, ...]:
-    operands = (spatial_inertia, transforms, subspaces, moving, parents, children)
-    worlds = _world_count([operand.shape for operand in operands], _FACTOR_ROLES)
+    operands = (
+        spatial_inertia,
+        transforms,
+        subspaces,
+        moving,
+        parents,
+        children,
+        edge_armature,
+    )
+    roles = _factor_roles(has_armature=has_armature)
+    worlds = _world_count([operand.shape for operand in operands], roles)
     bodies = spatial_inertia.shape[1]
     edges = transforms.shape[1]
     dtype = np.dtype(spatial_inertia.dtype)
     if not _admitted(
-        floating=(spatial_inertia, transforms, subspaces),
+        floating=(spatial_inertia, transforms, subspaces, edge_armature),
         indices=(parents, children),
         worlds=worlds,
         bodies=bodies,
@@ -948,26 +1004,34 @@ def _factor_native(
         columns=1,
         buffers=(worlds * bodies * 36, worlds * edges * 36),
     ):
-        return _factor_reference(*operands)
-    spans = _spans_worlds(operands, _FACTOR_ROLES, worlds)
+        return _factor_reference(*operands, has_armature=has_armature)
+    spans = _spans_worlds(operands, roles, worlds)
     parents_shared = parents.ndim == 1
     children_shared = children.ndim == 1
+    kernel_operands = (
+        spatial_inertia,
+        transforms,
+        subspaces,
+        moving,
+        parents,
+        children,
+    ) + ((edge_armature,) if has_armature else ())
 
     def body(emit: _Emitter, world: ir.Value, refs: tuple[ir.Value, ...]) -> None:
         at = _world_reader(emit, world, spans)
-        (
-            spatial_ref,
-            transform_ref,
-            subspace_ref,
-            moving_ref,
-            parent_ref,
-            child_ref,
-            articulated_ref,
-            projected_ref,
-            pivot_ref,
-            scale_ref,
-            reciprocal_ref,
-        ) = refs
+        iterator = iter(refs)
+        spatial_ref = next(iterator)
+        transform_ref = next(iterator)
+        subspace_ref = next(iterator)
+        moving_ref = next(iterator)
+        parent_ref = next(iterator)
+        child_ref = next(iterator)
+        armature_ref = next(iterator) if has_armature else None
+        articulated_ref = next(iterator)
+        projected_ref = next(iterator)
+        pivot_ref = next(iterator)
+        scale_ref = next(iterator)
+        reciprocal_ref = next(iterator)
 
         @emit.loop(bodies)
         def _(body_index: ir.Value) -> None:
@@ -998,6 +1062,10 @@ def _factor_native(
                 for index in range(6)
             ]
             scale = emit.dot(weighted, absolute)
+            if armature_ref is not None:
+                armature = emit.load(armature_ref, at(6), edge)
+                pivot = emit.add(pivot, armature)
+                scale = emit.add(scale, emit.abs(armature))
             invertible = emit.both(
                 emit.both(emit.load(moving_ref, at(3), edge), emit.finite(pivot)),
                 emit.nonzero(pivot),
@@ -1069,14 +1137,18 @@ def _factor_native(
     )
     return _launch(
         body,
-        operands,
+        kernel_operands,
         out_type,
         dtype=dtype,
         index_dtype=np.dtype(parents.dtype),
         lanes=worlds,
-        flops=worlds * edges * 1100,
+        flops=worlds * edges * (1100 + 2 * int(has_armature)),
         bytes_accessed=worlds
-        * (itemsize * (2 * 36 * bodies + edges * (36 + 6 + 36 * 3 + 9)) + edges * 17),
+        * (
+            itemsize
+            * (2 * 36 * bodies + edges * (36 + 6 + 36 * 3 + 9 + int(has_armature)))
+            + edges * 17
+        ),
     )
 
 
@@ -1499,9 +1571,19 @@ def _reference_jvp(
 
 
 def _factor_jvp(
-    primals: tuple[Array, ...], tangents: tuple[Tangent, ...]
+    primals: tuple[Array, ...],
+    tangents: tuple[Tangent, ...],
+    *,
+    has_armature: bool,
 ) -> tuple[tuple[Array, ...], tuple[Tangent, ...]]:
-    return _reference_jvp(_factor_p, _factor_reference, _FACTOR_ROLES, primals, tangents)
+    return _reference_jvp(
+        _factor_p,
+        _factor_reference,
+        _factor_roles(has_armature=has_armature),
+        primals,
+        tangents,
+        has_armature=has_armature,
+    )
 
 
 def _solve_jvp(
@@ -1691,9 +1773,19 @@ def _world_batch(
 
 
 def _factor_batch(
-    operands: tuple[Array, ...], axes: tuple[int | None, ...]
+    operands: tuple[Array, ...],
+    axes: tuple[int | None, ...],
+    *,
+    has_armature: bool,
 ) -> tuple[tuple[Array, ...], tuple[int | None, ...]]:
-    return _world_batch(_factor_p, _factor_reference, _FACTOR_ROLES, operands, axes)
+    return _world_batch(
+        _factor_p,
+        _factor_reference,
+        _factor_roles(has_armature=has_armature),
+        operands,
+        axes,
+        has_armature=has_armature,
+    )
 
 
 def _solve_batch(
@@ -1764,18 +1856,23 @@ def factor_articulated_inertia(
     parents: ArrayLike,
     children: ArrayLike,
     /,
+    *,
+    edge_armature: ArrayLike | None = None,
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Factor one tree's spatial inertias by the reverse articulated recurrence.
 
     Shapes: ``spatial_inertia`` ``(C, 6, 6)``, ``transforms`` ``(E, 6, 6)``,
-    ``subspaces`` ``(E, 6)``, boolean ``moving`` ``(E,)`` and integer
-    ``parents``/``children`` ``(E,)``. Returns final articulated inertias
-    ``(C, 6, 6)``, projected columns ``(E, 6)``, pivots, pivot scales and
-    reciprocal pivots ``(E,)``. A pivot is inverted only on a moving edge when
-    finite and nonzero; otherwise its reciprocal is zero and the complete child
-    inertia is transmitted. Floating operands may differ in dtype: the inertia
-    carries the spatial-inertia dtype, edge results the transform dtype, and
-    every step computes in the promoted type of its operands.
+    ``subspaces`` ``(E, 6)``, boolean ``moving`` ``(E,)``, integer
+    ``parents``/``children`` ``(E,)``, and optional floating ``edge_armature``
+    ``(E,)``. Returns final articulated inertias ``(C, 6, 6)``, projected
+    columns ``(E, 6)``, pivots, pivot scales and reciprocal pivots ``(E,)``.
+    When supplied, ``edge_armature[e]`` adds directly to the scalar pivot
+    ``D_e = S_eᵀ U_e + a_e`` and pivot scale ``|S_e|ᵀ|I^A||S_e| + |a_e|``.
+    A pivot is inverted only on a moving edge when finite and nonzero;
+    otherwise its reciprocal is zero and the complete child inertia is
+    transmitted. Floating operands may differ in dtype: the inertia carries the
+    spatial-inertia dtype, edge results the transform dtype, and every step
+    computes in the promoted type of its operands.
     """
 
     spatial = _array(spatial_inertia, "spatial_inertia")
@@ -1785,8 +1882,22 @@ def factor_articulated_inertia(
     if mask.dtype != jnp.bool_:
         raise TypeError("moving must be a boolean edge mask.")
     parent, child = _topology(parents, children)
+    has_armature = edge_armature is not None
+    armature = jnp.zeros((), dtype=spatial.dtype)
+    if edge_armature is not None:
+        armature_value = _array(edge_armature, "edge_armature")
+        if armature_value.ndim != 1:
+            raise ValueError("edge_armature must be a one-dimensional edge array.")
+        armature = armature_value[None]
     articulated, projected, pivots, scales, reciprocal = _factor_p.bind(
-        spatial[None], transform[None], subspace[None], mask[None], parent, child
+        spatial[None],
+        transform[None],
+        subspace[None],
+        mask[None],
+        parent,
+        child,
+        armature,
+        has_armature=has_armature,
     )
     return articulated[0], projected[0], pivots[0], scales[0], reciprocal[0]
 

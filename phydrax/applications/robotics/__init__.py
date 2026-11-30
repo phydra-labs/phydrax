@@ -4,6 +4,13 @@
 
 """Robot-model adaptation, kinematics, environments, and backend boundaries."""
 
+from ...discretization.particle._rigid_joint_laws import (
+    ElectromechanicalJointMotorPlan,
+    ElectromechanicalMotorEvaluation,
+    ElectromechanicalMotorLedger,
+    ElectromechanicalMotorStepResult,
+    PreparedElectromechanicalJointMotors,
+)
 from ._analytic_wrap import (
     AnalyticWrapEvaluation,
     AnalyticWrapEvidence,
@@ -145,7 +152,9 @@ from ._mujoco_model import (
 )
 from ._native_model import (
     AbstractRobotSourceEvidence,
+    graft_rigid_payload,
     lower_native_robot_tree,
+    mount_spinner_rotor,
     NativeRobotModel,
     NativeRobotModelManifest,
     NativeTreeJoint,
@@ -289,6 +298,8 @@ from ._urdf import (
     URDFJointStopPolicy,
     URDFLinkEvidence,
     URDFStaticPlane,
+    URDFTransmissionEvidence,
+    URDFTransmissionPolicy,
 )
 
 
@@ -325,10 +336,15 @@ __all__ = [
     "mujoco_host_availability",
     "prepare_articulated_plant",
     "AbstractRobotSourceEvidence",
+    "ElectromechanicalJointMotorPlan",
+    "ElectromechanicalMotorEvaluation",
+    "ElectromechanicalMotorLedger",
+    "ElectromechanicalMotorStepResult",
     "NativeRobotModel",
     "NativeRobotModelManifest",
     "NativeTreeJoint",
     "NativeTreeJointKind",
+    "PreparedElectromechanicalJointMotors",
     "PreparedNativeRobotModel",
     "RobotCollisionGeometryPlan",
     "RobotContactLaw",
@@ -339,7 +355,11 @@ __all__ = [
     "URDFJointMotor",
     "URDFJointStopPolicy",
     "URDFStaticPlane",
+    "URDFTransmissionEvidence",
+    "URDFTransmissionPolicy",
+    "graft_rigid_payload",
     "lower_native_robot_tree",
+    "mount_spinner_rotor",
     "CylinderWrapSide",
     "OpenSimCylinderRouteWrapPlan",
     "OpenSimCylinderWrapCandidate",

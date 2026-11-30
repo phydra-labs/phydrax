@@ -394,6 +394,7 @@ def _prepare_plant_step(
         stops=prepared.stops,
         motors=prepared.motors,
         damping=prepared.damping,
+        dof_armature=prepared.dof_armature,
         search_backend=plan.search_backend,
         route_capacities=plan.route_capacities,
         activation_distance=plan.activation_distance,

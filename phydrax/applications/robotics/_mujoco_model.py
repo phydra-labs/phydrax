@@ -26,7 +26,8 @@ Closed compatibility profile (everything else is refused, never ignored):
   symmetric or absent force range. Native ``gear = gain * gear`` and
   ``effort_limit = |gear| * forcerange`` reproduce MuJoCo's order
   ``clip(ctrl) -> gain -> clip(force) -> gear``.
-* executed viscous joint damping ``dof_damping`` unless the damper is disabled.
+* executed viscous joint damping ``dof_damping`` unless the damper is disabled,
+  and nonnegative diagonal joint armature ``dof_armature``.
 * body-origin and site frames retained exactly in the COM body frames.
 * joint position/velocity, frame pose/velocity and clock sensors as evidence.
 
@@ -125,6 +126,7 @@ _CAPABILITY_SEMANTICS = (
     "robot.fixed-world-root",
     "robot.actuation-mapping",
     "robot.executed-joint-damping",
+    "robot.reflected-joint-armature",
     "robot.unilateral-joint-stops",
     "robot.collision-geometry",
     "robot.sensor-selection",
@@ -331,6 +333,7 @@ class MujocoJointMap(StrictModule, NonTrainableState):
     range: tuple[float, float] = eqx.field(static=True)
     anchor: tuple[float, float, float] = eqx.field(static=True)
     axis: tuple[float, float, float] = eqx.field(static=True)
+    armature: float = eqx.field(static=True)
 
     def __init__(
         self,
@@ -349,7 +352,12 @@ class MujocoJointMap(StrictModule, NonTrainableState):
         anchor: _FloatVectorLike,
         axis: _FloatVectorLike,
         /,
+        *,
+        armature: float = 0.0,
     ) -> None:
+        armature_ = float(armature)
+        if not np.isfinite(armature_) or armature_ < 0.0:
+            raise ValueError("armature must be finite and nonnegative.")
         self.name = str(name)
         self.mujoco_joint_id = int(mujoco_joint_id)
         self.native_joint_id = int(native_joint_id)
@@ -364,6 +372,7 @@ class MujocoJointMap(StrictModule, NonTrainableState):
         self.range = _pair(range_, "range")
         self.anchor = _vector3(anchor, "anchor")
         self.axis = _vector3(axis, "axis")
+        self.armature = armature_
 
 
 class MujocoActuatorMap(StrictModule, NonTrainableState):
@@ -802,7 +811,6 @@ def _refuse_unsupported_inventory(mujoco: ModuleType, model: Any, /) -> None:
         ("jnt_stiffnesspoly", "polynomial passive joint springs"),
         ("jnt_actgravcomp", "actuator gravity compensation"),
         ("jnt_actfrclimited", "joint-level actuator force limits"),
-        ("dof_armature", "joint armature"),
         ("dof_dampingpoly", "polynomial joint damping"),
         ("actuator_armature", "actuator armature"),
         ("actuator_damping", "actuator damping"),
@@ -820,6 +828,9 @@ def _refuse_unsupported_inventory(mujoco: ModuleType, model: Any, /) -> None:
                 raise _refuse(f"Compiled {label} are outside the native profile.")
         elif _nonzero(getattr(model, field)):
             raise _refuse(f"Compiled {label} are outside the native profile.")
+    armature = np.asarray(model.dof_armature, dtype=np.float64)
+    if not np.all(np.isfinite(armature)) or np.any(armature < 0.0):
+        raise _refuse("Compiled joint armature must be finite and nonnegative.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1266,6 +1277,11 @@ def _joint_map(
         )
     qpos_address = int(model.jnt_qposadr[source])
     dof_address = int(model.jnt_dofadr[source])
+    armature = float(model.dof_armature[dof_address])
+    if not np.isfinite(armature) or armature < 0.0:
+        raise _refuse(
+            f"Joint {edge.name!r} has non-finite or negative compiled armature."
+        )
     return MujocoJointMap(
         edge.name,
         source,
@@ -1281,6 +1297,7 @@ def _joint_map(
         np.asarray(model.jnt_range[source], dtype=np.float64),
         edge.anchor,
         edge.axis,
+        armature=armature,
     )
 
 
@@ -1313,10 +1330,11 @@ def _tree_joints(
 
 @dataclass(frozen=True, slots=True)
 class _JointLaws:
-    """Executed damping and the declared treatment of compiled limits."""
+    """Executed damping, diagonal armature, and declared treatment of limits."""
 
     damping: ScalarJointDampingPlan | None
     stops: ReducedJointStopPlan | None
+    dof_armature: dict[str, float] | None
     limit_mode: MujocoJointLimitMode
     losses: tuple[AdapterLoss, ...]
     waivers: tuple[AdapterWaiver, ...]
@@ -1339,9 +1357,14 @@ def _joint_laws(
         if damped and options.damping_executed
         else None
     )
+    dof_armature = (
+        {joint.name: joint.armature for joint in scalar}
+        if any(joint.armature > 0.0 for joint in scalar)
+        else None
+    )
     limited = [joint for joint in scalar if joint.limited]
     if not limited:
-        return _JointLaws(damping, None, "none", (), ())
+        return _JointLaws(damping, None, dof_armature, "none", (), ())
     if not options.limits_executed:
         losses = tuple(
             _loss(
@@ -1354,7 +1377,7 @@ def _joint_laws(
             )
             for joint in limited
         )
-        return _JointLaws(damping, None, "disabled-in-source", losses, ())
+        return _JointLaws(damping, None, dof_armature, "disabled-in-source", losses, ())
     if joint_stops is None:
         raise _refuse(
             "Executed MuJoCo joint limits are regularized constraints; pass an "
@@ -1378,7 +1401,9 @@ def _joint_laws(
         affected=(_LIMIT_LAW_CAPABILITY_ID,),
     )
     waiver = AdapterWaiver(loss, joint_stops.rationale)
-    return _JointLaws(damping, stops, "native-hard-stops", (loss,), (waiver,))
+    return _JointLaws(
+        damping, stops, dof_armature, "native-hard-stops", (loss,), (waiver,)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1934,6 +1959,7 @@ def _adapter_report(
             "hinge/slide kinematics and qpos0 reference offsets",
             "stateless joint-motor gain, gear, control and force clamps",
             "executed viscous joint damping",
+            "diagonal joint armature (dof_armature)",
             "site and body-origin frames",
         ),
         assumptions=(
@@ -1971,6 +1997,7 @@ def _executed_semantics(
     optional_entries = (
         (actuation.motors is not None, "robot.actuation-mapping"),
         (laws.damping is not None, "robot.executed-joint-damping"),
+        (laws.dof_armature is not None, "robot.reflected-joint-armature"),
         (laws.stops is not None, "robot.unilateral-joint-stops"),
         (contact.plan is not None, "robot.collision-geometry"),
         (bool(sensors), "robot.sensor-selection"),
@@ -2076,6 +2103,7 @@ def adapt_mujoco_model(
         damping=laws.damping,
         stops=laws.stops,
         collision=lowering.plan,
+        dof_armature=laws.dof_armature,
     )
     digest = _model_digest(mujoco, model)
     source_id = f"mujoco-mjb-sha256:{digest}"

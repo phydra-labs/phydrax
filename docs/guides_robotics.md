@@ -23,8 +23,8 @@ simulation claim.
 
 | Concern | Public owner | Primary contracts |
 | --- | --- | --- |
-| Native robot model and URDF adaptation | `phydrax.applications.robotics` | `NativeRobotModel`, `PreparedNativeRobotModel`, `lower_native_robot_tree`, `RobotCollisionGeometryPlan`, `RobotContactMaterialTable`, `RobotFramePlan`, `parse_urdf_text`, `parse_urdf_file`, `RobotAdaptation`, `URDFFormatEvidence`, `URDFJointMotor`, `URDFCollisionPolicy` |
-| Stateless joint laws, stops, and winding | `phydrax.discretization` | `ScalarJointMotorPlan`, `ScalarJointDampingPlan`, `ReducedJointStopPlan`, `PreparedLiftedJointCoordinates`, `LiftedJointCoordinateState` |
+| Native robot model and URDF adaptation | `phydrax.applications.robotics` | `NativeRobotModel`, `PreparedNativeRobotModel`, `lower_native_robot_tree`, `graft_rigid_payload`, `mount_spinner_rotor`, `RobotCollisionGeometryPlan`, `RobotContactMaterialTable`, `RobotFramePlan`, `parse_urdf_text`, `parse_urdf_file`, `RobotAdaptation`, `URDFFormatEvidence`, `URDFTransmissionPolicy`, `URDFTransmissionEvidence`, `URDFJointMotor`, `URDFCollisionPolicy` |
+| Joint motors, electromechanical actuators, damping, stops, and winding | `phydrax.discretization`, `phydrax.applications.robotics` | `ScalarJointMotorPlan`, `ElectromechanicalJointMotorPlan`, `PreparedElectromechanicalJointMotors`, `ScalarJointDampingPlan`, `ReducedJointStopPlan`, `PreparedLiftedJointCoordinates`, `LiftedJointCoordinateState` |
 | Bounded local resources | `phydrax.interchange` | `ResourceLimits`, `ResourceManifest`, `BoundedResource`, `read_bounded_resource` |
 | Reduced tree kinematics and dynamics | `phydrax.discretization` | `ReducedArticulationPlan`, `PreparedReducedArticulation`, `reduced_inverse_dynamics`, `reduced_forward_dynamics`, `reduced_semi_implicit_velocity_euler_step` |
 | Inertial design coordinates | `phydrax.discretization` | `RigidBodyMassProperties`, `RigidInertialParameterization`, `RigidInertialRealization`, `RigidBodyReferenceFrameRebase` |
@@ -81,7 +81,7 @@ topological runtime order. The articulation root must be a fixed body with its
 own positive mass properties; a massless world anchor is refused rather than
 given an invented mass.
 
-### Stateless actuation, damping, and stops
+### Actuation, reflected armature, payload grafting, and stops
 
 A `ScalarJointMotorPlan` maps a separate command space (rows in
 `model.actuator_names` order) to generalized effort in a fixed order: clip the
@@ -90,6 +90,41 @@ command to its bounds, multiply by the signed gear, then clip to
 motor. Evaluations report command and effort margins, saturation flags, and the
 exact source power `tau · v`. `ScalarJointDampingPlan` executes `-c v` and
 reports the nonnegative dissipation rate `c v²`.
+
+For RL + back-EMF DC/BLDC joint drives, `ElectromechanicalJointMotorPlan` pairs
+selected articulation joints with a `phydrax.circuit.CoupledInductancePlan` (or
+`PreparedCoupledInductance`), torque constant `K_t`, optional back-EMF constant
+`K_e` (defaults to `K_t`), gear ratio `N`, effort clamp, and voltage bounds.
+`plan.prepare(articulation)` returns `PreparedElectromechanicalJointMotors`
+supporting both implicit Euler coupled electrical stepping (`step_dynamic`)
+and quasistatic current evaluation (`evaluate_quasistatic`), each reporting
+generalized joint torque, electrical input power, Ohmic dissipation, inductive
+stored energy, and mechanical power balance.
+
+Reflected rotor inertia enters reduced dynamics as nonnegative diagonal
+`dof_armature` (sourced from `lower_native_robot_tree(..., dof_armature=...)`,
+URDF `<transmission>` parsing, or MuJoCo's compiled `dof_armature`): every
+moving joint `i` adds `dof_armature[i]` to the diagonal of `M(q)`, to the
+articulated-body pivot `D_i = S_iᵀ I_iᴬ S_i + dof_armature[i]`, to the
+recursive Newton–Euler torque `dof_armature[i] a_i`, and to the kinetic energy
+`½ Σ dof_armature[i] v_i²`. `PreparedNativeRobotModel` retains `dof_armature`
+and forwards it automatically through `prepare_mass`, `mass_matrix`, `energy`,
+`bias_terms`, `inverse_dynamics`, and `forward_dynamics`.
+
+Two model-composition helpers extend a `NativeRobotModel` directly in native
+coordinates without re-parsing source files:
+
+- `graft_rigid_payload(model, parent_frame=..., payload_name=..., ...)` merges
+  a rigid tool or permanent-magnet payload onto the body owning `parent_frame`
+  via exact parallel-axis composition, re-centers the body COM, shifts attached
+  frames and collision primitives consistently, and appends optional tool
+  frames.
+- `mount_spinner_rotor(model, parent_frame=..., spinner_name=..., ...)` mounts
+  a dynamic continuous-hinge spinning rotor (such as an end-effector rotating
+  permanent-magnet actuator) about `spin_axis_in_frame`, checking rotating
+  centrifugal imbalance (when `max_spin_rate_rad_s > 0`) against
+  `imbalance_residue_limit` and adding an explicit hinge DOF to the
+  articulation.
 
 `ReducedJointStopPlan` bounds lifted coordinates (radians with full winding,
 or meters). Its prepared rows are normal-only constraint rows, `(joint, side)`
@@ -162,9 +197,17 @@ Lowering installs only explicitly supported runtime semantics:
   installs them as native unilateral stops on lifted coordinates.
 - Effort and velocity limits are not actuators or stops. Motors exist only for
   explicit `URDFJointMotor` mappings; the joint's URDF effort limit is the
-  motor's effort clamp, and a zero effort limit is a disabled motor. URDF
-  transmissions are never interpreted; once motors are requested, a
-  transmission is an unwaivable loss.
+  motor's effort clamp, and a zero effort limit is a disabled motor.
+- URDF `<transmission>` elements are governed by `transmissions`
+  (`URDFTransmissionPolicy = Literal["drop", "parse"]`, default `"drop"`).
+  Under `"drop"`, transmissions are never interpreted and become an unwaivable
+  loss once motors are requested. Under `"parse"`, `SimpleTransmission`
+  elements with a single joint, single actuator, and finite nonzero
+  `mechanicalReduction` `N` are recorded in `URDFFormatEvidence.transmissions`
+  (`URDFTransmissionEvidence`); when `actuator_rotor_inertias` supplies the
+  actuator's rotor inertia `I_rotor`, the reflected armature `N² I_rotor` is
+  accumulated directly into `NativeRobotModel.dof_armature`. Unsupported
+  transmission types or mismatched references still fail closed.
 - Collision geometry is lowered only under an explicit `URDFCollisionPolicy`
   (contact materials, per-link material, static planes, excluded link pairs).
   Only `<sphere>` is lowered; there is no URDF capsule tag and cylinders,
@@ -174,9 +217,9 @@ Lowering installs only explicitly supported runtime semantics:
 
 Every unsupported or dropped source field becomes an `AdapterLoss` with exact
 `affected_capability_ids`. Visual geometry is a declared
-non-interpretation-changing loss. Unlowered collision geometry, transmissions,
-joint friction, and other dynamics-changing data are interpretation-changing
-losses.
+non-interpretation-changing loss. Unlowered collision geometry, unparsed
+transmissions, joint friction, and other dynamics-changing data are
+interpretation-changing losses.
 An interpretation-changing loss that affects a required capability is
 non-waivable: supplying its loss ID or path does not make negotiation valid.
 Only an otherwise eligible loss can be accepted by an exact `AdapterWaiver` or
@@ -294,21 +337,25 @@ the represented mechanism. `evaluation.requires_repreparation` and the rebase
 identity make this cutover explicit.
 
 Native reduced dynamics uses the convention
-`M(q) a + c(q, v) + g(q) = τ + Jᵀw`:
+`(M(q) + diag(dof_armature)) a + c(q, v) + g(q) = τ + Jᵀw` (where `dof_armature`
+is optional and defaults to zero when omitted):
 
 - `reduced_mass_matrix` materializes the symmetric generalized mass operator
-  and reports symmetry and positive-definiteness evidence.
+  (including optional `dof_armature`) and reports symmetry and
+  positive-definiteness evidence.
 - `reduced_bias_terms` separates velocity bias, gravity, and their sum.
 - `reduced_inverse_dynamics` uses a topological recursive Newton–Euler action
-  and reports its decomposition and external-load power residuals.
-- `reduced_forward_dynamics` uses articulated-body dynamics and certifies the
+  (adding `dof_armature · a` when supplied) and reports its decomposition and
+  external-load power residuals.
+- `reduced_forward_dynamics` uses articulated-body dynamics (adding
+  `dof_armature` to the scalar joint pivots when supplied) and certifies the
   candidate acceleration by inverse reconstruction. Its result carries the
   configuration-bound factor it used as `mass`. Without `mass_policy` it and
   the Euler step keep their original pivot acceptance (finite and above the
   smallest normal number); an explicit `ArticulatedMassPolicy` requires the
   relative pivot certificate described below.
-- `reduced_energy` reports kinetic, potential, and total energy for an explicit
-  world gravity vector.
+- `reduced_energy` reports kinetic (including `½ Σ dof_armature[i] v_i²`),
+  potential, and total energy for an explicit world gravity vector.
 - `reduced_semi_implicit_velocity_euler_step` performs bounded semi-implicit
   velocity Euler on the fixed-base reduced articulation: it advances velocity,
   integrates configuration with that candidate velocity, checks dynamics,

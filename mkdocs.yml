@@ -317,6 +317,8 @@ nav:
         - Native robotics qualification: "guides_native_robotics_qualification.md"
         - Soft robotics: "guides_soft_robotics.md"
         - Robotics muscle routes and MJX projections: "guides_robotics_muscle_routes.md"
+        - Microrobotics: "guides_microrobotics.md"
+        - Microrobotics sources: "microrobotics_sources.md"
         - Extended constrained and deformable mechanics: "guides_extended_mechanics.md"
         - Deformable contact: "guides_deformable_contact.md"
         - Monolithic implicit contact: "guides_monolithic_contact.md"
@@ -740,6 +742,7 @@ nav:
         - Deformable-contact applications: "api/applications/contact.md"
         - Robotics applications: "api/applications/robotics.md"
         - Soft robotics applications: "api/applications/soft_robotics.md"
+        - Microrobotics applications: "api/applications/microrobotics.md"
         - Computational topology:
             - Overview: "api/topology/index.md"
             - Exact homology: "api/topology/homology.md"

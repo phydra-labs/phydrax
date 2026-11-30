@@ -58,6 +58,7 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._tree_math import tree_where
+from ..._validation import real_number_array
 from ...discretization.contact._articulated_geometry import (
     ArticulatedCollisionGeometry,
     ArticulatedContactTrajectory,
@@ -1297,6 +1298,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
     stops: PreparedReducedJointStops | None
     motors: PreparedScalarJointMotors | None
     damping: PreparedScalarJointDamping | None
+    dof_armature: Array | None
     policy: ArticulatedContactStepPolicy
     layout: ContactBlockLayout | None
     feature_material_rank: Array
@@ -1327,6 +1329,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         stops: PreparedReducedJointStops | None = None,
         motors: PreparedScalarJointMotors | None = None,
         damping: PreparedScalarJointDamping | None = None,
+        dof_armature: ConvertibleToArray | None = None,
         search_backend: ArticulatedContactSearchBackend = "exhaustive",
         route_capacities: tuple[int, int, int, int, int, int] | None = None,
         activation_distance: float | None = None,
@@ -1368,9 +1371,30 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         self.coordinates = coordinates
         self.scene = contact.scene
         self.search = search
+        armature_array: Array | None = None
+        armature_fingerprint: tuple[float, ...] | None = None
+        if dof_armature is not None:
+            if isinstance(dof_armature, (bool, np.bool_)) or (
+                isinstance(dof_armature, (list, tuple))
+                and any(isinstance(item, (bool, np.bool_)) for item in dof_armature)
+            ):
+                raise TypeError(
+                    "dof_armature must contain real numeric values, not bool."
+                )
+            armature_host = real_number_array(dof_armature, "dof_armature")
+            if armature_host.shape != (articulation.nv,):
+                raise ValueError(
+                    f"dof_armature must have shape ({articulation.nv},), "
+                    f"got {armature_host.shape}."
+                )
+            if not np.all(np.isfinite(armature_host)) or np.any(armature_host < 0.0):
+                raise ValueError("dof_armature entries must be finite and nonnegative.")
+            armature_array = jnp.asarray(armature_host, dtype=dtype)
+            armature_fingerprint = tuple(float(value) for value in armature_host)
         self.stops = stops
         self.motors = motors
         self.damping = damping
+        self.dof_armature = armature_array
         self.policy = policy
         self.layout = layout
         self.feature_material_rank = jnp.asarray(contact.feature_rank)
@@ -1383,24 +1407,25 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         self.stop_capacity = stop_capacity
         self.history_capacity = history
         self.catalogue_id = contact.catalogue_id
-        self.step_id = canonical_fingerprint(
-            {
-                "kind": "prepared-articulated-contact-step",
-                "articulation": articulation.prepared_id,
-                "coordinates": coordinates.prepared_id,
-                "geometry": None if geometry is None else geometry.geometry_id,
-                "contact_free_geometry": contact.contact_free_geometry,
-                "search": None if search is None else search.plan_id,
-                "stops": None if stops is None else stops.prepared_id,
-                "motors": None if motors is None else motors.prepared_id,
-                "damping": None if damping is None else damping.prepared_id,
-                "policy": policy.policy_id,
-                "layout": None if layout is None else layout.layout_id,
-                "actuation_mode": int(mode),
-                "history_capacity": history,
-                "law": "position-level-inelastic-coulomb-hard-contact-coupled-stops",
-            }
-        )
+        step_payload: dict[str, object] = {
+            "kind": "prepared-articulated-contact-step",
+            "articulation": articulation.prepared_id,
+            "coordinates": coordinates.prepared_id,
+            "geometry": None if geometry is None else geometry.geometry_id,
+            "contact_free_geometry": contact.contact_free_geometry,
+            "search": None if search is None else search.plan_id,
+            "stops": None if stops is None else stops.prepared_id,
+            "motors": None if motors is None else motors.prepared_id,
+            "damping": None if damping is None else damping.prepared_id,
+            "policy": policy.policy_id,
+            "layout": None if layout is None else layout.layout_id,
+            "actuation_mode": int(mode),
+            "history_capacity": history,
+            "law": "position-level-inelastic-coulomb-hard-contact-coupled-stops",
+        }
+        if armature_fingerprint is not None:
+            step_payload["dof_armature"] = armature_fingerprint
+        self.step_id = canonical_fingerprint(step_payload)
         self.program_id = canonical_fingerprint(
             {"kind": "articulated-contact-step-program", "step": self.step_id}
         )
@@ -2136,6 +2161,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 gravity,
                 step_size,
                 policy=policy.smooth,
+                dof_armature=self.dof_armature,
             )
         )
         mass = free.dynamics.mass
@@ -2346,9 +2372,13 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             cone_certificate = None
             response_certificate = None
         correction = velocity1 - free_velocity
-        mass_correction = mass.apply_mass(articulation, principal, correction)
+        mass_correction = mass.apply_mass(
+            articulation, principal, correction, dof_armature=self.dof_armature
+        )
         residual_effort = mass_correction.candidate - pullback
-        residual_velocity = mass.apply_inverse(articulation, principal, residual_effort)
+        residual_velocity = mass.apply_inverse(
+            articulation, principal, residual_effort, dof_armature=self.dof_armature
+        )
         momentum_energy = 0.5 * jnp.abs(
             jnp.vdot(residual_effort, residual_velocity.candidate)
         )
@@ -2372,13 +2402,30 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         path_ok = stop_path_ok & (jnp.asarray(True) if path is None else path.successful)
 
         # Mechanical-energy ledger (plan section 3.4) with native energy owners.
-        energy0 = reduced_energy(articulation, principal, velocity0, gravity)
-        energy1 = reduced_energy(articulation, end_principal, velocity1, gravity)
-        energy_free = reduced_energy(articulation, free_principal, free_velocity, gravity)
+        energy0 = reduced_energy(
+            articulation, principal, velocity0, gravity, dof_armature=self.dof_armature
+        )
+        energy1 = reduced_energy(
+            articulation,
+            end_principal,
+            velocity1,
+            gravity,
+            dof_armature=self.dof_armature,
+        )
+        energy_free = reduced_energy(
+            articulation,
+            free_principal,
+            free_velocity,
+            gravity,
+            dof_armature=self.dof_armature,
+        )
 
         def frozen_kinetic(value: Array) -> Array:
             return 0.5 * jnp.vdot(
-                value, mass.apply_mass(articulation, principal, value).candidate
+                value,
+                mass.apply_mass(
+                    articulation, principal, value, dof_armature=self.dof_armature
+                ).candidate,
             )
 
         kinetic_free_m0 = frozen_kinetic(free_velocity)
@@ -2935,6 +2982,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 gravity,
                 step_size,
                 policy=step.policy.smooth,
+                dof_armature=step.dof_armature,
             )
             certificate = step.policy.certificate.segment_cone_certificate(
                 step_size, jnp.asarray(1.0, dtype=step_size.dtype)

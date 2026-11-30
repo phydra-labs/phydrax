@@ -27,6 +27,7 @@ from ._articulated_mass import (
     _articulated_solve,
     _bind,
     _capability_supported,
+    _dof_armature,
     _edge_motion_geometry,
     _prepare_mass_from_kinematics,
     _require_articulation,
@@ -369,13 +370,16 @@ def reduced_energy(
     velocity: ArrayLike,
     gravity: ArrayLike,
     /,
+    *,
+    dof_armature: ArrayLike | None = None,
 ) -> ReducedEnergyResult:
-    """Evaluate kinetic energy and V=-sum(m g·x) for explicit world gravity."""
+    """Evaluate kinetic energy (including diagonal armature) and V=-sum(m g·x)."""
 
     articulation = _require_articulation(articulation)
     q = _configuration(articulation, configuration)
     v = _tangent(articulation, velocity, name="velocity")
     gravity_ = _gravity(articulation, gravity)
+    armature = _dof_armature(articulation, dof_armature, dtype=q.dtype)
     kinematics = articulation.forward_kinematics(q, v)
     selected = articulation.body_indices
     mass, world_inertia = _world_body_inertia(
@@ -388,6 +392,8 @@ def reduced_energy(
     kinetic = 0.5 * jnp.sum(mass_ * jnp.sum(linear * linear, axis=-1))
     angular_momentum = contract("bij,bj->bi", inertia_, angular)
     kinetic = kinetic + 0.5 * jnp.sum(angular * angular_momentum)
+    if dof_armature is not None:
+        kinetic = kinetic + 0.5 * jnp.sum(armature * v * v)
     potential = -jnp.sum(
         mass_ * contract("bi,i->b", kinematics.bodies.position[selected], gravity_)
     )
@@ -396,10 +402,12 @@ def reduced_energy(
         jnp.all(jnp.isfinite(q))
         & jnp.all(jnp.isfinite(v))
         & jnp.all(jnp.isfinite(gravity_))
+        & jnp.all(jnp.isfinite(armature))
     )
+    armature_nonnegative = jnp.all(armature >= 0.0)
     finite = input_finite & kinematics.finite & jnp.isfinite(total)
     capability = _capability_supported(articulation)
-    successful = finite & capability
+    successful = finite & capability & armature_nonnegative
     return ReducedEnergyResult(
         kinetic,
         potential,
@@ -409,6 +417,7 @@ def reduced_energy(
         _status(
             input_finite=input_finite,
             capability_supported=capability,
+            inertia_positive=armature_nonnegative,
             output_finite=kinematics.finite & jnp.isfinite(total),
         ),
     )
@@ -417,9 +426,10 @@ def reduced_energy(
 def _dense_mass_matrix_reference(
     articulation: PreparedReducedArticulation,
     configuration: Array,
+    dof_armature: Array | None = None,
     /,
 ) -> Array:
-    """Materialize JᵀGJ for diagnostics; ABA remains the forward dynamics path."""
+    """Materialize JᵀGJ + diag(a) for diagnostics; ABA remains forward dynamics."""
 
     body_transforms = articulation.forward_kinematics(configuration).body_transforms
     mass, world_inertia = _world_body_inertia(articulation, body_transforms[:, :3, :3])
@@ -432,6 +442,8 @@ def _dense_mass_matrix_reference(
     matrix = contract("bai,b,baj->ij", linear, mass[selected], linear) + contract(
         "bai,bac,bcj->ij", angular, world_inertia[selected], angular
     )
+    if dof_armature is not None:
+        matrix = matrix + jnp.diag(dof_armature.astype(matrix.dtype))
     return matrix
 
 
@@ -439,12 +451,17 @@ def reduced_mass_matrix(
     articulation: PreparedReducedArticulation,
     configuration: ArrayLike,
     /,
+    *,
+    dof_armature: ArrayLike | None = None,
 ) -> ReducedMassMatrixResult:
     """Materialize the symmetric generalized mass operator and SPD evidence."""
 
     articulation = _require_articulation(articulation)
     q = _configuration(articulation, configuration)
-    raw_matrix = _dense_mass_matrix_reference(articulation, q)
+    armature = _dof_armature(articulation, dof_armature, dtype=q.dtype)
+    raw_matrix = _dense_mass_matrix_reference(
+        articulation, q, armature if dof_armature is not None else None
+    )
     symmetry_residual = jnp.max(jnp.abs(raw_matrix - raw_matrix.T), initial=0.0)
     matrix = 0.5 * (raw_matrix + raw_matrix.T)
     finite = jnp.all(jnp.isfinite(matrix))
@@ -455,8 +472,9 @@ def reduced_mass_matrix(
         spectrum = HermitianSpectrum(matrix)
         minimum = spectrum.minimum_eigenvalue
         spectral_valid = spectrum.valid
-    positive = spectral_valid & (minimum > 0.0)
-    input_finite = jnp.all(jnp.isfinite(q))
+    armature_nonnegative = jnp.all(armature >= 0.0)
+    positive = spectral_valid & (minimum > 0.0) & armature_nonnegative
+    input_finite = jnp.all(jnp.isfinite(q)) & jnp.all(jnp.isfinite(armature))
     capability = _capability_supported(articulation)
     successful = input_finite & finite & positive & capability
     safe_matrix = jnp.where(
@@ -518,13 +536,17 @@ def _rnea_efforts(
     /,
     *,
     factor: ArticulatedInertiaFactor | None = None,
+    dof_armature: Array | None = None,
+    generalized_acceleration: Array | None = None,
 ) -> Array:
     """Reconstruct ``(nv, K)`` topological world-frame RNEA effort columns.
 
     Column ``k`` uses twists ``body_velocity[k]``, accelerations
     ``body_acceleration[k]`` and gravity ``gravity[k]``. The configuration
     geometry is evaluated once and all columns share one reverse force
-    reduction; columns never mix arithmetically.
+    reduction; columns never mix arithmetically. When ``dof_armature`` and
+    ``generalized_acceleration`` are supplied, ``dof_armature[:, None] * a``
+    is added per column.
     """
 
     if factor is None:
@@ -548,7 +570,13 @@ def _rnea_efforts(
         articulation.child_indices,
         body_force,
     )
-    return edge_effort[articulation.dof_joint_indices].astype(configuration.dtype)
+    efforts = edge_effort[articulation.dof_joint_indices].astype(configuration.dtype)
+    if dof_armature is not None and generalized_acceleration is not None:
+        efforts = efforts + (
+            dof_armature.astype(configuration.dtype)[:, None]
+            * generalized_acceleration.astype(configuration.dtype)
+        )
+    return efforts
 
 
 def reduced_bias_terms(
@@ -557,13 +585,16 @@ def reduced_bias_terms(
     velocity: ArrayLike,
     gravity: ArrayLike,
     /,
+    *,
+    dof_armature: ArrayLike | None = None,
 ) -> ReducedBiasTermsResult:
-    """Return c(q,v), g(q), and c+g in M a+c+g=tau+Jᵀw."""
+    """Return c(q,v), g(q), and c+g in (M+diag(a)) a+c+g=tau+Jᵀw."""
 
     articulation = _require_articulation(articulation)
     q = _configuration(articulation, configuration)
     v = _tangent(articulation, velocity, name="velocity")
     gravity_ = _gravity(articulation, gravity)
+    armature = _dof_armature(articulation, dof_armature, dtype=q.dtype)
     zero_gravity = jnp.zeros((3,), dtype=q.dtype)
     motion, _ = _body_motion(articulation, q, v)
     efforts = _rnea_efforts(
@@ -586,10 +617,12 @@ def reduced_bias_terms(
         jnp.all(jnp.isfinite(q))
         & jnp.all(jnp.isfinite(v))
         & jnp.all(jnp.isfinite(gravity_))
+        & jnp.all(jnp.isfinite(armature))
     )
+    armature_nonnegative = jnp.all(armature >= 0.0)
     finite = jnp.all(jnp.isfinite(total))
     capability = _capability_supported(articulation)
-    successful = input_finite & finite & capability
+    successful = input_finite & finite & capability & armature_nonnegative
     accepted_velocity = jnp.where(
         successful, velocity_effort, jnp.zeros_like(velocity_effort)
     )
@@ -605,6 +638,7 @@ def reduced_bias_terms(
         _status(
             input_finite=input_finite,
             capability_supported=capability,
+            inertia_positive=armature_nonnegative,
             output_finite=finite,
         ),
     )
@@ -620,6 +654,7 @@ def reduced_inverse_dynamics(
     *,
     external_load: RigidBodyLoad | None = None,
     power_tolerance: float = 1.0e-6,
+    dof_armature: ArrayLike | None = None,
 ) -> ReducedInverseDynamicsResult:
     """Compute actuator effort with topological world-frame RNEA."""
 
@@ -631,6 +666,11 @@ def reduced_inverse_dynamics(
     a = _tangent(articulation, acceleration, name="acceleration")
     gravity_ = _gravity(articulation, gravity)
     load = _body_load(articulation, external_load)
+    armature = (
+        None
+        if dof_armature is None
+        else _dof_armature(articulation, dof_armature, dtype=q.dtype)
+    )
     motion, acceleration_twist = _body_motion(articulation, q, v, a)
     return _inverse_dynamics(
         articulation,
@@ -642,6 +682,7 @@ def reduced_inverse_dynamics(
         power_tolerance,
         motion,
         acceleration_twist,
+        dof_armature=armature,
     )
 
 
@@ -658,6 +699,7 @@ def _inverse_dynamics(
     /,
     *,
     factor: ArticulatedInertiaFactor | None = None,
+    dof_armature: Array | None = None,
 ) -> ReducedInverseDynamicsResult:
     """Certify validated inverse dynamics from precomputed body motion.
 
@@ -667,6 +709,7 @@ def _inverse_dynamics(
     """
 
     zero_gravity = jnp.zeros((3,), dtype=q.dtype)
+    zero_acceleration = jnp.zeros_like(a)
     efforts = _rnea_efforts(
         articulation,
         q,
@@ -689,6 +732,12 @@ def _inverse_dynamics(
         ),
         jnp.stack((zero_gravity, zero_gravity, gravity, gravity)),
         factor=factor,
+        dof_armature=dof_armature,
+        generalized_acceleration=(
+            None
+            if dof_armature is None
+            else jnp.stack((a, zero_acceleration, zero_acceleration, a), axis=-1)
+        ),
     )
     mass_effort = efforts[:, 0]
     bias_effort = efforts[:, 1]
@@ -717,6 +766,12 @@ def _inverse_dynamics(
     decomposition_residual = (
         jnp.max(jnp.abs(candidate - direct), initial=0.0) / decomposition_scale
     )
+    armature_finite = (
+        jnp.asarray(True) if dof_armature is None else jnp.all(jnp.isfinite(dof_armature))
+    )
+    armature_nonnegative = (
+        jnp.asarray(True) if dof_armature is None else jnp.all(dof_armature >= 0.0)
+    )
     input_finite = (
         jnp.all(jnp.isfinite(q))
         & jnp.all(jnp.isfinite(v))
@@ -724,6 +779,7 @@ def _inverse_dynamics(
         & jnp.all(jnp.isfinite(gravity))
         & jnp.all(jnp.isfinite(load.force))
         & jnp.all(jnp.isfinite(load.torque))
+        & armature_finite
     )
     finite = (
         jnp.all(jnp.isfinite(candidate))
@@ -737,7 +793,9 @@ def _inverse_dynamics(
         & (decomposition_residual <= power_tolerance)
     )
     capability = _capability_supported(articulation)
-    successful = input_finite & finite & residual_accepted & capability
+    successful = (
+        input_finite & finite & residual_accepted & capability & armature_nonnegative
+    )
     accepted = jnp.where(successful, candidate, jnp.zeros_like(candidate))
     return ReducedInverseDynamicsResult(
         candidate,
@@ -754,6 +812,7 @@ def _inverse_dynamics(
         _status(
             input_finite=input_finite,
             capability_supported=capability,
+            inertia_positive=armature_nonnegative,
             output_finite=finite,
             residual_accepted=residual_accepted,
         ),
@@ -803,6 +862,7 @@ def reduced_forward_dynamics(
     external_load: RigidBodyLoad | None = None,
     residual_tolerance: float = 1.0e-6,
     mass_policy: ArticulatedMassPolicy | None = None,
+    dof_armature: ArrayLike | None = None,
 ) -> ReducedForwardDynamicsResult:
     """Compute acceleration with ABA and certify it by inverse reconstruction.
 
@@ -825,6 +885,11 @@ def reduced_forward_dynamics(
     effort = _tangent(articulation, generalized_effort, name="generalized_effort")
     gravity_ = _gravity(articulation, gravity)
     load = _body_load(articulation, external_load)
+    armature = (
+        None
+        if dof_armature is None
+        else _dof_armature(articulation, dof_armature, dtype=q.dtype)
+    )
     return evaluate_with_result_storage(
         _forward_dynamics,
         articulation,
@@ -835,6 +900,7 @@ def reduced_forward_dynamics(
         load,
         residual_tolerance,
         mass_policy,
+        armature,
     )
 
 
@@ -847,20 +913,28 @@ def _forward_dynamics(
     load: RigidBodyLoad,
     residual_tolerance: float,
     mass_policy: ArticulatedMassPolicy | None,
+    dof_armature: Array | None,
     /,
 ) -> ReducedForwardDynamicsResult:
     """Compute and certify a query inside its private result-storage lifetime."""
 
     motion, _ = _body_motion(articulation, q, v)
     policy = ArticulatedMassPolicy() if mass_policy is None else mass_policy
+    has_armature = dof_armature is not None
+    armature = _dof_armature(articulation, dof_armature, dtype=q.dtype)
     mass = _prepare_mass_from_kinematics(
-        articulation, policy, _bind(articulation, q), motion.kinematics
+        articulation,
+        policy,
+        _bind(articulation, q, armature),
+        motion.kinematics,
+        has_armature=has_armature,
     )
     candidate = _aba_acceleration(mass, motion, effort, gravity_, load)
     minimum_inertia = mass.evidence.minimum_pivot
+    armature_nonnegative = jnp.all(armature >= 0.0)
     if mass_policy is None:
         pivots = mass.evidence.pivots
-        inertia_positive = jnp.all(
+        inertia_positive = armature_nonnegative & jnp.all(
             ~mass.evidence.moving
             | (jnp.isfinite(pivots) & (pivots > jnp.finfo(q.dtype).tiny))
         )
@@ -882,6 +956,7 @@ def _forward_dynamics(
             motion.kinematics.bodies.orientation,
         ),
         factor=mass.factor,
+        dof_armature=dof_armature,
     )
     residual_vector = inverse.candidate_effort - effort
     residual = jnp.max(jnp.abs(residual_vector), initial=0.0)
@@ -894,6 +969,7 @@ def _forward_dynamics(
         & jnp.all(jnp.isfinite(gravity_))
         & jnp.all(jnp.isfinite(load.force))
         & jnp.all(jnp.isfinite(load.torque))
+        & jnp.all(jnp.isfinite(armature))
     )
     finite = (
         jnp.all(jnp.isfinite(candidate))
@@ -946,6 +1022,7 @@ def reduced_semi_implicit_velocity_euler_step(
     external_load: RigidBodyLoad | None = None,
     policy: ReducedSemiImplicitVelocityEulerStepPolicy | None = None,
     mass_policy: ArticulatedMassPolicy | None = None,
+    dof_armature: ArrayLike | None = None,
 ) -> ReducedSemiImplicitVelocityEulerStepResult:
     """Advance by bounded semi-implicit velocity Euler with atomic rollback."""
 
@@ -962,6 +1039,11 @@ def reduced_semi_implicit_velocity_euler_step(
     effort = _tangent(articulation, generalized_effort, name="generalized_effort")
     gravity_ = _gravity(articulation, gravity)
     load = _body_load(articulation, external_load)
+    armature = (
+        None
+        if dof_armature is None
+        else _dof_armature(articulation, dof_armature, dtype=q.dtype)
+    )
     dt = jnp.asarray(step_size, dtype=q.dtype).reshape(())
     dynamics = reduced_forward_dynamics(
         articulation,
@@ -972,15 +1054,20 @@ def reduced_semi_implicit_velocity_euler_step(
         external_load=load,
         residual_tolerance=policy_.inverse_forward_tolerance,
         mass_policy=mass_policy,
+        dof_armature=armature,
     )
     candidate_velocity = v + dt * dynamics.candidate_acceleration
     candidate_configuration = articulation.integrate_configuration(
         q, candidate_velocity, dt
     )
     candidate = ReducedArticulationState(candidate_configuration, candidate_velocity)
-    initial_energy = reduced_energy(articulation, q, v, gravity_)
+    initial_energy = reduced_energy(articulation, q, v, gravity_, dof_armature=armature)
     candidate_energy = reduced_energy(
-        articulation, candidate_configuration, candidate_velocity, gravity_
+        articulation,
+        candidate_configuration,
+        candidate_velocity,
+        gravity_,
+        dof_armature=armature,
     )
     external_effort, _ = articulation.body_load_pullback(q, load, candidate_velocity)
     applied_work = dt * jnp.vdot(effort + external_effort, candidate_velocity).real

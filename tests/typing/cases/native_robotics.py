@@ -46,6 +46,11 @@ from phydrax.applications.robotics import (
     ArticulatedPlantControlView,
     ArticulatedPlantObservation,
     ArticulatedPlantRefreshResult,
+    ElectromechanicalJointMotorPlan,
+    ElectromechanicalMotorEvaluation,
+    ElectromechanicalMotorStepResult,
+    graft_rigid_payload,
+    mount_spinner_rotor,
     MujocoJointStopTransformation,
     MujocoModelEvidence,
     MujocoNativeContactTransformation,
@@ -54,11 +59,15 @@ from phydrax.applications.robotics import (
     parse_urdf_text,
     prepare_articulated_plant,
     PreparedArticulatedPlant,
+    PreparedElectromechanicalJointMotors,
     PreparedNativeRobotModel,
     RobotAdaptation,
     RobotContactMaterialTable,
     URDFFormatEvidence,
+    URDFTransmissionEvidence,
+    URDFTransmissionPolicy,
 )
+from phydrax.circuit import CoupledInductancePlan, PreparedCoupledInductance
 from phydrax.control import (
     AbstractControlParameterization,
     PlantControlDynamics,
@@ -92,6 +101,8 @@ from phydrax.discretization.particle import (
     prepare_articulated_mass,
     PreparedArticulatedMass,
     PreparedReducedArticulation,
+    reduced_forward_dynamics,
+    ReducedForwardDynamicsResult,
     RigidConstraintDiagnostics,
     RigidConstraintRankAudit,
     RigidConstraintRankEvidence,
@@ -433,3 +444,121 @@ def rank_evidence(
         BlockForestRankCertificate,
     )
     certify_block_forest_rank(prepared)  # ty: ignore[missing-argument]
+
+
+def wave_4a_robotics_extensions(
+    model: NativeRobotModel,
+    prepared: PreparedNativeRobotModel,
+    articulation: PreparedReducedArticulation,
+    inductance_plan: CoupledInductancePlan,
+    prepared_inductance: PreparedCoupledInductance,
+    configuration: Array,
+    velocity: Array,
+    effort: Array,
+    gravity: Array,
+    armature: Array,
+    joint_ids: Array,
+    torque_constant: Array,
+    gear_ratio: Array,
+    current_a: Array,
+    voltage_v: Array,
+    inertia_3x3: Array,
+) -> tuple[
+    RobotAdaptation[URDFFormatEvidence],
+    NativeRobotModel,
+    ElectromechanicalMotorStepResult,
+    ReducedForwardDynamicsResult,
+]:
+    policy: URDFTransmissionPolicy = "parse"
+    urdf_adapted = parse_urdf_text(
+        "<robot name='arm'/>",
+        root_policy="fixed_world",
+        transmissions=policy,
+        actuator_rotor_inertias={"motor_1": 1.0e-4},
+    )
+    assert_type(urdf_adapted, RobotAdaptation[URDFFormatEvidence])
+    assert_type(urdf_adapted.evidence.transmissions, tuple[URDFTransmissionEvidence, ...])
+    assert_type(urdf_adapted.evidence.transmission_policy, URDFTransmissionPolicy)
+    parse_urdf_text(
+        "<robot name='arm'/>",
+        root_policy="fixed_world",
+        transmissions="ignore",  # ty: ignore[invalid-argument-type]
+    )
+
+    grafted = graft_rigid_payload(
+        model,
+        parent_frame="tool0",
+        payload_name="magnet_holder",
+        mass_kg=0.25,
+        com_in_frame_m=(0.0, 0.0, 0.05),
+        inertia_about_com_kg_m2=inertia_3x3,
+    )
+    assert_type(grafted, NativeRobotModel)
+    graft_rigid_payload(
+        configuration,  # ty: ignore[invalid-argument-type]
+        parent_frame="tool0",
+        payload_name="magnet_holder",
+        mass_kg=0.25,
+        com_in_frame_m=(0.0, 0.0, 0.05),
+        inertia_about_com_kg_m2=inertia_3x3,
+    )
+
+    with_spinner = mount_spinner_rotor(
+        grafted,
+        parent_frame="tool0",
+        spinner_name="permanent_magnet_spinner",
+        spin_axis_in_frame=(0.0, 0.0, 1.0),
+        rotor_mass_kg=0.1,
+        rotor_inertia_about_com_kg_m2=inertia_3x3,
+        max_spin_rate_rad_s=100.0,
+    )
+    assert_type(with_spinner, NativeRobotModel)
+    mount_spinner_rotor(
+        configuration,  # ty: ignore[invalid-argument-type]
+        parent_frame="tool0",
+        spinner_name="permanent_magnet_spinner",
+        spin_axis_in_frame=(0.0, 0.0, 1.0),
+        rotor_mass_kg=0.1,
+        rotor_inertia_about_com_kg_m2=inertia_3x3,
+    )
+
+    assert_type(prepared.dof_armature, Array | None)
+    assert_type(
+        prepared.forward_dynamics(configuration, velocity, effort, gravity),
+        ReducedForwardDynamicsResult,
+    )
+    fwd = reduced_forward_dynamics(
+        articulation,
+        configuration,
+        velocity,
+        effort,
+        gravity,
+        dof_armature=armature,
+    )
+    assert_type(fwd, ReducedForwardDynamicsResult)
+
+    motor_plan = ElectromechanicalJointMotorPlan(
+        joint_ids,
+        inductance_plan,
+        torque_constant_nm_per_a=torque_constant,
+        gear_ratio=gear_ratio,
+    )
+    ElectromechanicalJointMotorPlan(
+        joint_ids,
+        prepared_inductance,
+        torque_constant_nm_per_a=torque_constant,
+    )
+    ElectromechanicalJointMotorPlan(
+        joint_ids,
+        configuration,  # ty: ignore[invalid-argument-type]
+        torque_constant_nm_per_a=torque_constant,
+    )
+    prepared_motors = motor_plan.prepare(articulation)
+    assert_type(prepared_motors, PreparedElectromechanicalJointMotors)
+    motor_plan.prepare(configuration)  # ty: ignore[invalid-argument-type]
+
+    step_result = prepared_motors.step_dynamic(current_a, voltage_v, velocity, 1.0e-3)
+    assert_type(step_result, ElectromechanicalMotorStepResult)
+    quasi_result = prepared_motors.evaluate_quasistatic(voltage_v, velocity)
+    assert_type(quasi_result, ElectromechanicalMotorEvaluation)
+    return urdf_adapted, with_spinner, step_result, fwd
