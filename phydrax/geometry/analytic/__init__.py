@@ -16,6 +16,16 @@ from ._extended import (
     Triangle,
     Wedge,
 )
+from ._microrobot_shapes import (
+    Capsule,
+    FilamentCapKind,
+    FilamentHandedness,
+    HelicalFilament,
+    HelicalScrew,
+    HelicalScrewStarts,
+    VesselLumen,
+    VesselLumenKind,
+)
 from ._operations import (
     BlendCSG,
     BlendDifference,
@@ -60,6 +70,7 @@ __all__ = [
     "BlendUnion",
     "Ball",
     "Box",
+    "Capsule",
     "Circle",
     "Cone",
     "Cube",
@@ -68,6 +79,11 @@ __all__ = [
     "Ellipse",
     "Ellipsoid",
     "Extrusion",
+    "FilamentCapKind",
+    "FilamentHandedness",
+    "HelicalFilament",
+    "HelicalScrew",
+    "HelicalScrewStarts",
     "Intersection",
     "Polygon",
     "Orthotope",
@@ -102,5 +118,7 @@ __all__ = [
     "SpecimenEnvelopeKind",
     "TrigonometricThicknessDistribution",
     "Union",
+    "VesselLumen",
+    "VesselLumenKind",
     "Wedge",
 ]

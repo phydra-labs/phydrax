@@ -4,14 +4,17 @@ from typing import Any
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 import pytest
 
+import phydrax.applications.solid_mechanics as solid_mechanics
 from phydrax.applications.solid_mechanics._rod_advanced_actuation import (
-    AffineMagneticActuationPlan,
     combine_rod_constitutive_controls,
     IntrinsicStrainActuationPlan,
     IntrinsicStrainCommand,
     MagneticCurrentCommand,
+    MagneticCurrentState,
+    MagneticRodActuationPlan,
     ReducedTubeChamberPlan,
     RegulatedReducedTubePressurePlan,
     RegulatedTubePressureCommand,
@@ -21,11 +24,33 @@ from phydrax.applications.solid_mechanics._rod_advanced_actuation import (
     VariableStiffnessCommand,
 )
 from phydrax.applications.solid_mechanics._rod_dynamics import prepare_rod, RodPlan
+from phydrax.applications.solid_mechanics._rod_floating import (
+    floating_reduced_rod_forward_dynamics,
+    FloatingReducedRodDirectLoad,
+    FloatingReducedRodPlan,
+    FloatingReducedRodState,
+    prepare_floating_reduced_rod,
+)
 from phydrax.applications.solid_mechanics._rod_reduced_basis import RodStrainBasisPlan
+from phydrax.applications.solid_mechanics._rod_reduced_dynamics import (
+    prepare_reduced_rod_dynamics,
+    reduced_rod_forward_dynamics,
+    ReducedRodDirectLoad,
+)
 from phydrax.applications.solid_mechanics._rod_reduction import (
     prepare_reduced_rod,
     ReducedRodPlan,
     ReducedRodState,
+)
+from phydrax.electromagnetics import (
+    AffineCoilFieldProvider,
+    DipoleDipoleInteractionPlan,
+    EMNSFieldProvider,
+    MovingMagnetState,
+    PointDipoleMagneticFieldProvider,
+    SuperparamagneticResponsePlan,
+    UniformWaveformMagneticFieldProvider,
+    UniformWaveformState,
 )
 
 
@@ -397,20 +422,23 @@ def _magnetic_plan(*, affine: bool) -> Any:
             (((3.0, 0.0, 0.0), (0.0, -3.0, 0.0), (0.0, 0.0, 0.0)),), dtype=dtype
         )
         uniform = jnp.zeros((1, 3), dtype=dtype)
-    return AffineMagneticActuationPlan(
+    provider = AffineCoilFieldProvider(
         uniform,
         gradient,
         jnp.zeros((3,), dtype=dtype),
-        jnp.asarray(((1.0, 0.0, 0.0), (1.0, 0.0, 0.0)), dtype=dtype),
         position_bounds=(
             jnp.full((3,), -10.0, dtype=dtype),
             jnp.full((3,), 10.0, dtype=dtype),
         ),
+        calibration_id="affine-field-fit",
+        source_manifest_id="field-map-and-dipoles",
+    )
+    return MagneticRodActuationPlan(
+        provider,
+        jnp.asarray(((1.0, 0.0, 0.0), (1.0, 0.0, 0.0)), dtype=dtype),
         current_bounds=(-2.0, 2.0),
         maximum_rise_rate=10.0,
         maximum_fall_rate=10.0,
-        source_manifest_id="field-map-and-dipoles",
-        calibration_id="affine-field-fit",
     )
 
 
@@ -459,9 +487,310 @@ def test_affine_magnetic_gradient_gives_analytic_force_and_exact_reduced_power()
     assert evaluation.valid
 
 
+def _spatial_rod_float64() -> Any:
+    dtype = jnp.float64
+    return prepare_rod(
+        RodPlan(
+            jnp.asarray(((0, 1), (1, 2)), dtype=jnp.int32),
+            jnp.asarray(
+                ((0.0, 0.0, 0.0), (0.05, 0.0, 0.0), (0.10, 0.0, 0.0)),
+                dtype=dtype,
+            ),
+            jnp.broadcast_to(jnp.eye(3, dtype=dtype), (2, 3, 3)),
+            jnp.asarray((0.01, 0.01, 0.01), dtype=dtype),
+            jnp.broadcast_to(1.0e-4 * jnp.eye(3, dtype=dtype), (2, 3, 3)),
+            jnp.broadcast_to(
+                jnp.diag(jnp.asarray((80.0, 50.0, 40.0), dtype=dtype)),
+                (2, 3, 3),
+            ),
+            jnp.broadcast_to(
+                jnp.diag(jnp.asarray((7.0, 8.0, 9.0), dtype=dtype)),
+                (1, 3, 3),
+            ),
+        )
+    )
+
+
+@pytest.mark.strict_jax
+def test_magnetic_rod_actuation_native_rod_strict_jax() -> None:
+    rod = _spatial_rod_float64()
+    dtype = jnp.float64
+    provider = PointDipoleMagneticFieldProvider(
+        jnp.asarray((0.0, 2.5, 0.4), dtype=dtype),
+        minimum_radius_m=0.02,
+    )
+    magnet_state = MovingMagnetState(
+        jnp.asarray((0.04, 0.12, 0.03), dtype=dtype),
+        jnp.asarray((1.0, 0.0, 0.0, 0.0), dtype=dtype),
+    )
+    dipoles = jnp.asarray(((0.02, -0.005, 0.0), (0.015, 0.01, 0.004)), dtype=dtype)
+    dd_plan = DipoleDipoleInteractionPlan(minimum_separation_m=0.01)
+    prep_native = MagneticRodActuationPlan(
+        provider, dipoles, dipole_dipole=dd_plan
+    ).prepare(rod)
+    native_state = rod.initialize_state()
+    native_vel = (
+        jnp.asarray(
+            ((0.0, 0.0, 0.0), (0.02, -0.01, 0.03), (0.05, 0.02, -0.01)), dtype=dtype
+        ),
+        jnp.asarray(((0.1, -0.2, 0.3), (-0.15, 0.25, 0.05)), dtype=dtype),
+    )
+    eval_native = prep_native.evaluate(
+        rod.state_with_velocity(native_state, native_vel), magnet_state
+    )
+    assert eval_native.reduced_effort is None
+    assert eval_native.valid
+    assert eval_native.native_virtual_work_residual == pytest.approx(0.0, abs=1.0e-12)
+    assert eval_native.power_residual == pytest.approx(0.0, abs=1.0e-12)
+
+
+def test_magnetic_rod_actuation_nonlinear_dipole_on_native_reduced_and_floating_rods() -> (
+    None
+):
+    rod = _spatial_rod_float64()
+    dtype = jnp.float64
+    basis = RodStrainBasisPlan.shifted_legendre(
+        0,
+        dimension=3,
+        component_scales=jnp.ones((6,), dtype=dtype),
+    )
+    reduction_plan = ReducedRodPlan(basis)
+    reduced = prepare_reduced_rod(rod, reduction_plan)
+    floating = prepare_floating_reduced_rod(rod, FloatingReducedRodPlan(reduction_plan))
+
+    provider = PointDipoleMagneticFieldProvider(
+        jnp.asarray((0.0, 2.5, 0.4), dtype=dtype),
+        minimum_radius_m=0.02,
+    )
+    magnet_state = MovingMagnetState(
+        jnp.asarray((0.04, 0.12, 0.03), dtype=dtype),
+        jnp.asarray((1.0, 0.0, 0.0, 0.0), dtype=dtype),
+    )
+    dipoles = jnp.asarray(((0.02, -0.005, 0.0), (0.015, 0.01, 0.004)), dtype=dtype)
+    plan = MagneticRodActuationPlan(provider, dipoles)
+
+    # 1. Native PreparedRod target
+    prep_native = plan.prepare(rod)
+    native_state = rod.initialize_state()
+    native_vel = (
+        jnp.asarray(
+            ((0.0, 0.0, 0.0), (0.02, -0.01, 0.03), (0.05, 0.02, -0.01)), dtype=dtype
+        ),
+        jnp.asarray(((0.1, -0.2, 0.3), (-0.15, 0.25, 0.05)), dtype=dtype),
+    )
+    native_moving = rod.state_with_velocity(native_state, native_vel)
+    eval_native = prep_native.evaluate(native_moving, magnet_state)
+    assert eval_native.reduced_effort is None
+    assert eval_native.reduced_mechanical_power is None
+    assert eval_native.valid
+    assert eval_native.native_virtual_work_residual == pytest.approx(0.0, abs=1.0e-12)
+    assert eval_native.power_residual == pytest.approx(0.0, abs=1.0e-12)
+    with pytest.raises(ValueError, match="direct_load"):
+        prep_native.direct_load(eval_native)
+
+    # 2. Fixed-base PreparedReducedRod target + exact energy-gradient virtual work
+    prep_reduced = plan.prepare(reduced)
+    q = reduced.reference_coefficients + jnp.asarray(
+        (0.05, -0.02, 0.01, 0.15, -0.1, 0.2), dtype=dtype
+    )
+    q_dot = jnp.asarray((0.1, 0.2, -0.1, 0.3, -0.2, 0.15), dtype=dtype)
+    red_state = ReducedRodState(q, q_dot)
+    eval_reduced = prep_reduced.evaluate(red_state, magnet_state)
+    assert eval_reduced.valid
+    assert eval_reduced.reduced_effort is not None
+    energy_grad_q = jax.grad(
+        lambda coeff: (
+            prep_reduced.evaluate(
+                ReducedRodState(coeff, jnp.zeros_like(coeff)), magnet_state
+            ).stored_energy
+        )
+    )(q)
+    np.testing.assert_allclose(
+        eval_reduced.reduced_effort, -energy_grad_q, rtol=1.0e-11, atol=1.0e-12
+    )
+    assert eval_reduced.reduced_virtual_work_residual == pytest.approx(0.0, abs=1.0e-12)
+    direct_red = prep_reduced.direct_load(eval_reduced)
+    assert isinstance(direct_red, ReducedRodDirectLoad)
+    red_dyn = prepare_reduced_rod_dynamics(reduced)
+    fwd_red = reduced_rod_forward_dynamics(
+        red_dyn, red_state, direct_reduced_loads=(direct_red,)
+    )
+    assert fwd_red.valid
+
+    # 3. Free-root PreparedFloatingReducedRod target + SE(3) pullback virtual work
+    prep_floating = plan.prepare(floating)
+    base_quat = jnp.asarray(
+        (0.9238795325112867, 0.0, 0.3826834323650898, 0.0), dtype=dtype
+    )
+    base_pos = jnp.asarray((0.01, -0.02, 0.015), dtype=dtype)
+    base_twist = jnp.asarray((0.05, -0.03, 0.02, 0.2, -0.1, 0.15), dtype=dtype)
+    flt_state = FloatingReducedRodState(
+        jnp.concatenate((base_quat, base_pos)), q, base_twist, q_dot
+    )
+    eval_flt = prep_floating.evaluate(flt_state, magnet_state)
+    assert eval_flt.valid
+    assert eval_flt.reduced_effort is not None
+    assert eval_flt.reduced_effort.shape == (6 + q.shape[0],)
+    assert eval_flt.native_virtual_work_residual == pytest.approx(0.0, abs=1.0e-12)
+    assert eval_flt.reduced_virtual_work_residual == pytest.approx(0.0, abs=1.0e-12)
+    direct_flt = prep_floating.direct_load(eval_flt)
+    assert isinstance(direct_flt, FloatingReducedRodDirectLoad)
+    fwd_flt = floating_reduced_rod_forward_dynamics(
+        floating, flt_state, direct_loads=(direct_flt,)
+    )
+    assert fwd_flt.valid
+
+    # 4. Near-field singularity triggers domain refusal
+    singular_state = MovingMagnetState(
+        jnp.asarray((0.025, 0.0, 0.0), dtype=dtype),
+        jnp.asarray((1.0, 0.0, 0.0, 0.0), dtype=dtype),
+    )
+    eval_sing = prep_native.evaluate(native_state, singular_state)
+    assert not bool(eval_sing.within_domain)
+    assert not bool(eval_sing.valid)
+    assert float(eval_sing.position_margin) < 0.0
+
+
+def test_magnetic_rod_actuation_emns_and_dipole_dipole_self_interaction() -> None:
+    rod = _spatial_rod_float64()
+    dtype = jnp.float64
+    basis = RodStrainBasisPlan.shifted_legendre(
+        0,
+        dimension=3,
+        component_scales=jnp.ones((6,), dtype=dtype),
+    )
+    reduced = prepare_reduced_rod(rod, ReducedRodPlan(basis))
+    # Regular solid harmonics degree 2: 8 modes for 2 independent channels
+    coeffs = jnp.zeros((2, 8), dtype=dtype)
+    coeffs = coeffs.at[0, 1].set(0.05)  # uniform B_z
+    coeffs = coeffs.at[0, 3].set(0.15)  # quadrupole gradient
+    coeffs = coeffs.at[1, 0].set(0.04)  # uniform B_y
+    coeffs = coeffs.at[1, 4].set(0.12)
+    provider = EMNSFieldProvider(
+        "regular-solid-harmonic",
+        declared_roi_bounds=(
+            jnp.full((3,), -0.5, dtype=dtype),
+            jnp.full((3,), 0.5, dtype=dtype),
+        ),
+        harmonic_coeffs=coeffs,
+        maximum_degree=2,
+        reference_radius_m=1.0,
+        calibration_id="emns-rod-test",
+    )
+    dipoles = jnp.asarray(((0.03, 0.0, 0.0), (0.02, 0.01, 0.0)), dtype=dtype)
+    dd_plan = DipoleDipoleInteractionPlan(minimum_separation_m=0.01)
+    plan = MagneticRodActuationPlan(
+        provider,
+        dipoles,
+        dipole_dipole=dd_plan,
+        current_bounds=(-5.0, 5.0),
+        maximum_rise_rate=2.0,
+        maximum_fall_rate=2.0,
+    )
+    prepared = plan.prepare(reduced)
+    q = reduced.reference_coefficients + jnp.asarray(
+        (0.02, 0.0, 0.0, 0.1, 0.2, -0.15), dtype=dtype
+    )
+    q_dot = jnp.asarray((0.05, -0.02, 0.03, 0.1, -0.05, 0.08), dtype=dtype)
+    rod_state = ReducedRodState(q, q_dot)
+    cur_state = prepared.initialize_state(jnp.asarray((0.5, -0.2), dtype=dtype))
+    cmd = MagneticCurrentCommand(jnp.asarray((3.0, 1.0), dtype=dtype))
+    evaluation = prepared.evaluate(
+        rod_state, cur_state, cmd, jnp.asarray(0.5, dtype=dtype)
+    )
+
+    assert evaluation.valid
+    assert bool(evaluation.saturated)
+    assert evaluation.dipole_dipole_evaluation is not None
+    assert evaluation.reduced_effort is not None
+    # Verify exact conservative gradient including mutual dipole-dipole self-interaction
+    assert isinstance(evaluation.candidate_state, MagneticCurrentState)
+    fixed_cur = evaluation.candidate_state
+    energy_grad = jax.grad(
+        lambda coeff: (
+            prepared.evaluate(
+                ReducedRodState(coeff, jnp.zeros_like(coeff)), fixed_cur
+            ).stored_energy
+        )
+    )(q)
+    np.testing.assert_allclose(
+        evaluation.reduced_effort, -energy_grad, rtol=1.0e-11, atol=1.0e-12
+    )
+    assert evaluation.native_virtual_work_residual == pytest.approx(0.0, abs=1.0e-12)
+    assert evaluation.reduced_virtual_work_residual == pytest.approx(0.0, abs=1.0e-12)
+    assert evaluation.power_residual == pytest.approx(0.0, abs=1.0e-12)
+
+    # Confirm mutual dipole-dipole separation guard flags violation
+    tight_dd = DipoleDipoleInteractionPlan(minimum_separation_m=0.2)
+    tight_prep = MagneticRodActuationPlan(
+        provider,
+        dipoles,
+        dipole_dipole=tight_dd,
+        current_bounds=(-5.0, 5.0),
+        maximum_rise_rate=2.0,
+        maximum_fall_rate=2.0,
+    ).prepare(reduced)
+    tight_eval = tight_prep.evaluate(rod_state, fixed_cur)
+    assert not bool(tight_eval.within_domain)
+    assert not bool(tight_eval.valid)
+
+
+def test_magnetic_rod_actuation_superparamagnetic_segments_and_rotating_waveform() -> (
+    None
+):
+    rod = _spatial_rod_float64()
+    dtype = jnp.float64
+    basis = RodStrainBasisPlan.shifted_legendre(
+        0,
+        dimension=3,
+        component_scales=jnp.ones((6,), dtype=dtype),
+    )
+    reduced = prepare_reduced_rod(rod, ReducedRodPlan(basis))
+    # Prolate superparamagnetic segments (easy axis along x -> N_x < N_y = N_z)
+    spm = SuperparamagneticResponsePlan(
+        volume_m3=jnp.asarray(1.0e-7, dtype=dtype),
+        law="langevin",
+        saturation_magnetization_a_per_m=jnp.asarray(4.0e5, dtype=dtype),
+        initial_susceptibility=jnp.asarray(2.0, dtype=dtype),
+        demagnetization_factors=jnp.asarray((0.1, 0.45, 0.45), dtype=dtype),
+    )
+    waveform_provider = UniformWaveformMagneticFieldProvider(
+        "rotating", axis=(0.0, 0.0, 1.0)
+    )
+    wf_state = UniformWaveformState(
+        amplitude_t=jnp.asarray(0.04, dtype=dtype),
+        phase_rad=jnp.asarray(0.4, dtype=dtype),
+        frequency_hz=jnp.asarray(5.0, dtype=dtype),
+    )
+    plan = MagneticRodActuationPlan(waveform_provider, segment_response=spm)
+    prepared = plan.prepare(reduced)
+    rod_state = ReducedRodState(
+        reduced.reference_coefficients,
+        jnp.zeros_like(reduced.reference_coefficients),
+    )
+    evaluation = prepared.evaluate(
+        rod_state, wf_state, time_s=jnp.asarray(0.01, dtype=dtype)
+    )
+
+    assert evaluation.valid
+    # Uniform field -> zero net force, nonzero shape-anisotropy torque along z!
+    np.testing.assert_allclose(evaluation.segment_forces_world, 0.0, atol=1.0e-15)
+    assert jnp.all(jnp.abs(evaluation.segment_torques_world[:, 2]) > 0.0)
+    # Time-varying rotating waveform produces exact nonzero source_power = d(-U*)/dt
+    d_energy_dt = jax.grad(
+        lambda t: prepared.evaluate(rod_state, wf_state, time_s=t).stored_energy
+    )(jnp.asarray(0.01, dtype=dtype))
+    np.testing.assert_allclose(
+        evaluation.source_power, d_energy_dt, rtol=1.0e-10, atol=1.0e-13
+    )
+    assert evaluation.power_residual == pytest.approx(0.0, abs=1.0e-12)
+
+
 def test_unsupported_pressure_constitutive_and_magnetic_capabilities_fail_closed() -> (
     None
 ):
+    assert not hasattr(solid_mechanics, "AffineMagneticActuationPlan")
+    assert not hasattr(solid_mechanics, "PreparedAffineMagneticActuation")
     with pytest.raises(ValueError, match="deformable_cross_sections"):
         ReducedTubeChamberPlan(
             _tube_plan().stations,
@@ -492,20 +821,144 @@ def test_unsupported_pressure_constitutive_and_magnetic_capabilities_fail_closed
             calibration_id="stiffness",
             jamming=True,
         )
+    affine_provider = AffineCoilFieldProvider(
+        jnp.zeros((1, 3), dtype=jnp.float32),
+        jnp.zeros((1, 3, 3), dtype=jnp.float32),
+        jnp.zeros((3,), dtype=jnp.float32),
+        position_bounds=(
+            -jnp.ones((3,), dtype=jnp.float32),
+            jnp.ones((3,), dtype=jnp.float32),
+        ),
+        calibration_id="magnetic",
+        source_manifest_id="magnetic",
+    )
     with pytest.raises(ValueError, match="maxwell_solves"):
-        AffineMagneticActuationPlan(
+        MagneticRodActuationPlan(
+            affine_provider,
             jnp.zeros((1, 3), dtype=jnp.float32),
-            jnp.zeros((1, 3, 3), dtype=jnp.float32),
-            jnp.zeros((3,), dtype=jnp.float32),
-            jnp.zeros((1, 3), dtype=jnp.float32),
-            position_bounds=(
-                -jnp.ones((3,), dtype=jnp.float32),
-                jnp.ones((3,), dtype=jnp.float32),
-            ),
             current_bounds=(-1.0, 1.0),
             maximum_rise_rate=1.0,
             maximum_fall_rate=1.0,
-            source_manifest_id="magnetic",
-            calibration_id="magnetic",
             maxwell_solves=True,
         )
+    with pytest.raises(ValueError, match="Specify exactly one"):
+        MagneticRodActuationPlan(affine_provider)
+    with pytest.raises(ValueError, match="must either all be supplied"):
+        MagneticRodActuationPlan(
+            affine_provider,
+            jnp.zeros((1, 3), dtype=jnp.float32),
+            current_bounds=(-1.0, 1.0),
+        )
+    spm = SuperparamagneticResponsePlan(
+        volume_m3=jnp.asarray(1.0e-7, dtype=jnp.float64),
+        law="langevin",
+        saturation_magnetization_a_per_m=jnp.asarray(4.0e5, dtype=jnp.float64),
+        initial_susceptibility=jnp.asarray(2.0, dtype=jnp.float64),
+    )
+    dd_plan = DipoleDipoleInteractionPlan(minimum_separation_m=0.01)
+    with pytest.raises(ValueError, match="mutual-field"):
+        MagneticRodActuationPlan(
+            affine_provider,
+            segment_response=spm,
+            dipole_dipole=dd_plan,
+        )
+
+
+def test_magnetic_rod_genuine_jvp_stored_power_matches_finite_difference() -> None:
+    """C5 regression: stored_power = dU/dt via jax.jvp matches kinematic FD across all models."""
+    rod = _spatial_rod_float64()
+    dtype = jnp.float64
+    basis = RodStrainBasisPlan.shifted_legendre(
+        0,
+        dimension=3,
+        component_scales=jnp.ones((6,), dtype=dtype),
+    )
+    reduced = prepare_reduced_rod(rod, ReducedRodPlan(basis))
+    q = reduced.reference_coefficients + jnp.asarray(
+        (0.03, -0.02, 0.01, 0.12, -0.15, 0.18), dtype=dtype
+    )
+    q_dot = jnp.asarray((0.08, -0.04, 0.05, 0.15, -0.12, 0.10), dtype=dtype)
+    rod_state = ReducedRodState(q, q_dot)
+    eps = 1.0e-6
+
+    # 1. Moving permanent-magnet + dipole-dipole rod with ramping EMNS currents.
+    coeffs = jnp.zeros((2, 8), dtype=dtype)
+    coeffs = coeffs.at[0, 1].set(0.05).at[0, 3].set(0.15)
+    coeffs = coeffs.at[1, 0].set(0.04).at[1, 4].set(0.12)
+    emns = EMNSFieldProvider(
+        "regular-solid-harmonic",
+        declared_roi_bounds=(
+            jnp.full((3,), -0.5, dtype=dtype),
+            jnp.full((3,), 0.5, dtype=dtype),
+        ),
+        harmonic_coeffs=coeffs,
+        maximum_degree=2,
+        reference_radius_m=1.0,
+        calibration_id="jvp-power-emns",
+    )
+    dipoles = jnp.asarray(((0.03, -0.01, 0.005), (0.02, 0.015, -0.008)), dtype=dtype)
+    prep_pm = MagneticRodActuationPlan(
+        emns,
+        dipoles,
+        dipole_dipole=DipoleDipoleInteractionPlan(minimum_separation_m=0.01),
+        current_bounds=(-5.0, 5.0),
+        maximum_rise_rate=2.0,
+        maximum_fall_rate=2.0,
+    ).prepare(reduced)
+    cur_state = prep_pm.initialize_state(jnp.asarray((0.5, -0.2), dtype=dtype))
+    cmd = MagneticCurrentCommand(jnp.asarray((1.1, 0.3), dtype=dtype))
+    ev_pm = prep_pm.evaluate(rod_state, cur_state, cmd, jnp.asarray(0.5, dtype=dtype))
+    assert ev_pm.valid
+    assert isinstance(ev_pm.candidate_state, MagneticCurrentState)
+    assert ev_pm.applied_current_rate is not None
+    cur_applied = ev_pm.candidate_state.currents
+    cur_rate = ev_pm.applied_current_rate
+    u_plus = prep_pm.evaluate(
+        ReducedRodState(q + eps * q_dot, jnp.zeros_like(q)),
+        MagneticCurrentState(cur_applied + eps * cur_rate),
+    ).stored_energy
+    u_minus = prep_pm.evaluate(
+        ReducedRodState(q - eps * q_dot, jnp.zeros_like(q)),
+        MagneticCurrentState(cur_applied - eps * cur_rate),
+    ).stored_energy
+    fd_stored_power_pm = (u_plus - u_minus) / (2.0 * eps)
+    np.testing.assert_allclose(
+        ev_pm.stored_power, fd_stored_power_pm, rtol=1.0e-7, atol=1.0e-11
+    )
+    assert abs(float(ev_pm.power_residual)) < 1.0e-11
+
+    # 2. Moving anisotropic superparamagnetic rod under time-varying rotating waveform.
+    spm = SuperparamagneticResponsePlan(
+        volume_m3=jnp.asarray(1.0e-7, dtype=dtype),
+        law="langevin",
+        saturation_magnetization_a_per_m=jnp.asarray(4.0e5, dtype=dtype),
+        initial_susceptibility=jnp.asarray(2.5, dtype=dtype),
+        demagnetization_factors=jnp.asarray((0.15, 0.425, 0.425), dtype=dtype),
+    )
+    wf_provider = UniformWaveformMagneticFieldProvider("rotating", axis=(0.0, 0.0, 1.0))
+    wf_state = UniformWaveformState(
+        amplitude_t=jnp.asarray(0.05, dtype=dtype),
+        phase_rad=jnp.asarray(0.3, dtype=dtype),
+        frequency_hz=jnp.asarray(4.0, dtype=dtype),
+    )
+    prep_spm = MagneticRodActuationPlan(wf_provider, segment_response=spm).prepare(
+        reduced
+    )
+    t0 = jnp.asarray(0.02, dtype=dtype)
+    ev_spm = prep_spm.evaluate(rod_state, wf_state, time_s=t0)
+    assert ev_spm.valid
+    u_spm_p = prep_spm.evaluate(
+        ReducedRodState(q + eps * q_dot, jnp.zeros_like(q)),
+        wf_state,
+        time_s=t0 + eps,
+    ).stored_energy
+    u_spm_m = prep_spm.evaluate(
+        ReducedRodState(q - eps * q_dot, jnp.zeros_like(q)),
+        wf_state,
+        time_s=t0 - eps,
+    ).stored_energy
+    fd_stored_power_spm = (u_spm_p - u_spm_m) / (2.0 * eps)
+    np.testing.assert_allclose(
+        ev_spm.stored_power, fd_stored_power_spm, rtol=1.0e-6, atol=1.0e-10
+    )
+    assert abs(float(ev_spm.power_residual)) < 1.0e-10

@@ -35,6 +35,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...materials import PropertyValidityRange
+from ...units import KELVIN, METER
 from ._cladding_properties import ZIRCALOY_DENSITY
 from ._constants import SECONDS_PER_DAY
 from ._identity import CladdingAlloy
@@ -159,7 +160,7 @@ class ZircaloyWatersideCorrosion(StrictModule):
         # MATPRO CORROS (NUREG/CR-6150 Rev. 2 Vol. 4, Section 4.15.1.1 and
         # Appendix A2.2.13): typical reactor operation, 523-673 K.
         self.validity = PropertyValidityRange(
-            {"interface_temperature": (523.0, 673.0, "K")}, source_id=self.source_id
+            {"interface_temperature": (523.0, 673.0, KELVIN)}, source_id=self.source_id
         )
         self.law_id = canonical_fingerprint(
             {"kind": "zircaloy-4-pwr-waterside-corrosion", "parameters": parameters}
@@ -317,7 +318,7 @@ class ZirconiaThermalConductivity(StrictModule):
         self.cubic = arrays["cubic"]
         self.source_id = "frapcon-4.0-pnnl-19417-rev2:ZOTCON-eq-3.7"
         self.validity = PropertyValidityRange(
-            {"temperature": (375.0, 1673.0, "K")}, source_id=self.source_id
+            {"temperature": (375.0, 1673.0, KELVIN)}, source_id=self.source_id
         )
         self.law_id = canonical_fingerprint(
             {"kind": "zirconia-thermal-conductivity", "parameters": parameters}
@@ -355,7 +356,7 @@ class ZircaloyHydrogenPickup(StrictModule):
         self.source_id = "frapcon-4.0-pnnl-19418-vol1-rev2:section-2.6.2"
         # MATPRO CHUPTK (Section 4.16): typical operation at 523-650 K.
         self.validity = PropertyValidityRange(
-            {"temperature": (523.0, 650.0, "K")}, source_id=self.source_id
+            {"temperature": (523.0, 650.0, KELVIN)}, source_id=self.source_id
         )
         self.law_id = canonical_fingerprint(
             {"kind": "zircaloy-4-pwr-hydrogen-pickup", "pickup_fraction": fraction}
@@ -463,8 +464,8 @@ class ZircaloyEmissivity(StrictModule):
         # layers to 150 um (Figures 5-7 and 5-8).
         self.validity = PropertyValidityRange(
             {
-                "oxide_thickness": (0.0, 1.5e-4, "m"),
-                "surface_temperature": (373.15, 1575.0, "K"),
+                "oxide_thickness": (0.0, 1.5e-4, METER),
+                "surface_temperature": (373.15, 1575.0, KELVIN),
             },
             source_id=self.source_id,
         )

@@ -14,7 +14,12 @@ from ._cubature import CubatureAtlasProvider
 
 
 if TYPE_CHECKING:
-    from ._contracts import ClosestPointResult, ContactCurvatureResult
+    from ._contracts import (
+        ClosestPointResult,
+        ContactCurvatureResult,
+        GeometryMassProperties,
+    )
+    from .design._schema import DesignState
 
 
 class GeometryCapability(str, Enum):
@@ -28,6 +33,7 @@ class GeometryCapability(str, Enum):
     SUPPORT_MAP = "support_map"
     INTERIOR_MEASURE = "interior_measure"
     BOUNDARY_MEASURE = "boundary_measure"
+    MASS_PROPERTIES = "mass_properties"
     INTERIOR_SAMPLING = "interior_sampling"
     BOUNDARY_SAMPLING = "boundary_sampling"
     BOUNDARY_ATLAS = "boundary_atlas"
@@ -69,6 +75,13 @@ class BoundaryAtlasProvider(Protocol):
 
 
 @runtime_checkable
+class MassPropertiesProvider(Protocol):
+    """Provider of volume, centroid, and unit-density inertia tensor."""
+
+    def mass_properties(self, state: DesignState, /) -> GeometryMassProperties: ...
+
+
+@runtime_checkable
 class SeamDiagnosticsProvider(Protocol):
     """Structural provider of differentiable fixed-topology seam diagnostics."""
 
@@ -81,6 +94,7 @@ __all__ = [
     "ContactCurvatureProvider",
     "CubatureAtlasProvider",
     "GeometryCapability",
+    "MassPropertiesProvider",
     "SupportMapProvider",
     "SeamDiagnosticsProvider",
 ]

@@ -40,8 +40,10 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...materials import PropertyValidityRange
+from ...units import KELVIN, ONE
 from ._material_math import zero_safe_log_power
 from ._material_parameters import finite_parameter, float64_array, positive_parameter
+from ._specification import MEGAWATT_DAY_PER_KILOGRAM_HM
 
 
 # FRAPCON-4.0 (PNNL-19418 Vol. 1 Rev. 2, Appendix A, input ``den``): "Theoretical
@@ -127,7 +129,7 @@ class UO2HeatCapacity(StrictModule):
         self.molar_mass = jnp.asarray(parameters["molar_mass"])
         # IAEA-TECDOC-1496 Section 6.1.1.1: "for 298.15 K < T < 3120 K".
         self.validity = PropertyValidityRange(
-            {"temperature": (_ENTHALPY_REFERENCE_TEMPERATURE, 3120.0, "K")},
+            {"temperature": (_ENTHALPY_REFERENCE_TEMPERATURE, 3120.0, KELVIN)},
             source_id="iaea-tecdoc-1496:6.1.1.1",
         )
         self.source_id = "fink-2000-jnm-279-1:iaea-tecdoc-1496-6.1.1.1-eq-1-2"
@@ -306,10 +308,10 @@ class UO2ThermalConductivity(StrictModule):
         # 0-62 GWd/MTU, as-fabricated density 92-97 %TD, gadolinia 0-10 wt%.
         self.validity = PropertyValidityRange(
             {
-                "temperature": (300.0, 3000.0, "K"),
-                "burnup_mwd_per_kghm": (0.0, 62.0, "MWd/kgHM"),
-                "as_fabricated_porosity": (0.03, 0.08, "1"),
-                "gadolinia_weight_fraction": (0.0, 0.10, "1"),
+                "temperature": (300.0, 3000.0, KELVIN),
+                "burnup_mwd_per_kghm": (0.0, 62.0, MEGAWATT_DAY_PER_KILOGRAM_HM),
+                "as_fabricated_porosity": (0.03, 0.08, ONE),
+                "gadolinia_weight_fraction": (0.0, 0.10, ONE),
             },
             source_id="pnnl-19417-rev2:2.3.2",
         )
@@ -422,7 +424,7 @@ class UO2ThermalExpansion(StrictModule):
         # PNNL-19417 Rev. 2 Section 2.5.2: applicable through the melting
         # temperature of the fuel (3111.15 K for UO2); zero strain at 300 K.
         self.validity = PropertyValidityRange(
-            {"temperature": (300.0, 3111.15, "K")},
+            {"temperature": (300.0, 3111.15, KELVIN)},
             source_id="pnnl-19417-rev2:2.5.2",
         )
         self.reference_temperature = reference
@@ -511,7 +513,7 @@ class UO2Elasticity(StrictModule):
         # linear form, extrapolated to the approximate melting point 3113 K;
         # porosity dependence fitted for porosities between 0 and 0.1.
         self.validity = PropertyValidityRange(
-            {"temperature": (300.0, 3113.0, "K"), "porosity": (0.0, 0.1, "1")},
+            {"temperature": (300.0, 3113.0, KELVIN), "porosity": (0.0, 0.1, ONE)},
             source_id="nureg-cr-6150-vol4:2.6.3",
         )
         self.source_id = "nureg-cr-6150-vol4:felmod-eq-2-48:fpoir-2.6.5"
@@ -588,7 +590,7 @@ class UO2Emissivity(StrictModule):
         self.slope = jnp.asarray(parameters["slope"])
         # MatLib-1.2.1 (PNNL-35702) Section 2.1.5.3: applicable 300 to 2500 K.
         self.validity = PropertyValidityRange(
-            {"temperature": (300.0, 2500.0, "K")},
+            {"temperature": (300.0, 2500.0, KELVIN)},
             source_id="pnnl-35702:2.1.5.3",
         )
         self.source_id = "pnnl-19417-rev2:eq-2.23"

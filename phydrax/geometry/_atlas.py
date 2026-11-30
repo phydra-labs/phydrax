@@ -1508,7 +1508,8 @@ class _CircleBoundaryMap(AbstractBoundaryMap):
     def map(self, chart_indices: Array, reference: Array, /) -> Array:
         angle = 0.5 * jnp.pi * (chart_indices.astype(reference.dtype) + reference[..., 0])
         direction = jnp.stack((jnp.cos(angle), jnp.sin(angle)), axis=-1)
-        return self.center + self.radius * direction
+        center = jnp.reshape(self.center, (1,) * (direction.ndim - 1) + self.center.shape)
+        return center + self.radius * direction
 
     def jacobian(self, chart_indices: Array, reference: Array, /) -> Array:
         del chart_indices
@@ -1553,7 +1554,8 @@ class _SphereBoundaryMap(AbstractBoundaryMap):
             ),
             axis=-1,
         )
-        return self.center + self.radius * direction
+        center = jnp.reshape(self.center, (1,) * (direction.ndim - 1) + self.center.shape)
+        return center + self.radius * direction
 
     def jacobian(self, chart_indices: Array, reference: Array, /) -> Array:
         del chart_indices

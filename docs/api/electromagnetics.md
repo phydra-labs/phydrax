@@ -596,3 +596,203 @@ growth and ambiguous mode labels.
 ---
 
 ::: phydrax.electromagnetics.HorseshoeDistribution
+
+## 3-D magnetostatics, eMNS conditioning, and magnetic body response
+
+The 3-D magnetostatics substrate provides differentiable SI-unit field,
+gradient, and optional Hessian evaluation in vacuum (`B` in T, `∇B` in T/m,
+`∇²B` in T/m², dipole moments in A·m², forces in N, torques in N·m) with
+explicit admissibility margins and `MagnetostaticStatus` evidence flags.
+
+- **Core contracts and field derivatives**: `AbstractMagneticFieldProvider`
+  evaluates `MagneticFieldSample` (checking curl-free and divergence-free
+  residuals via `compute_field_and_derivatives` and packing/unpacking the 5
+  independent components of a symmetric traceless field gradient with
+  `pack_symmetric_traceless_gradient` / `unpack_symmetric_traceless_gradient`).
+- **Field providers**:
+  - `UniformWaveformMagneticFieldProvider` (`MagneticWaveformKind`:
+    `"constant"`, `"rotating"`, `"conical-precessing"`, `"oscillating"`,
+    `"chirp"`) with `UniformWaveformState` and phase integrator `advance_phase`.
+  - `PointDipoleMagneticFieldProvider` and `FinitePermanentMagnetFieldProvider`
+    (`FiniteMagnetShape`: `"sphere"`, `"cylinder"`, `"cuboid"`) driven by
+    `MovingMagnetState` poses.
+  - `BiotSavartCoilFieldProvider` (`CoilGeometryKind`: `"polygonal-segments"`,
+    `"circular-loop"`, `"thick-solenoid"`), calibrated linear
+    `AffineCoilFieldProvider`, and composite `SuperposedMagneticFieldProvider`.
+- **Electromagnetic navigation systems (eMNS) and RL coil circuits**:
+  `EMNSFieldProvider` supports calibrated multipole (`"mpem-multipole"`) and
+  regular solid-harmonic (`"regular-solid-harmonic"`) bases (`EMNSBasisKind`)
+  within declared ROI and validated envelope bounds.
+  `emns_field_actuation_matrix` and `emns_wrench_actuation_matrix` assemble
+  actuation Jacobians; `EMNSCurrentAllocationPlan` and `allocate_emns_currents`
+  solve damped constrained current allocation (`EMNSAllocationMethod`:
+  `"dense-svd"`, `"dense-cholesky"`) with box, slew-rate, and power-norm
+  projections; `EMNSCircuitDynamicsPlan` couples any linear coil field provider
+  to a `phydrax.circuit.PreparedCoupledInductance` RL network with voltage and
+  current bounds.
+- **Magnetic body responses and mutual dipole interactions**:
+  `PermanentMagnetResponsePlan` evaluates rigid-dipole Zeeman energy, force,
+  and torque (`MagneticWrenchEvaluation`); `SuperparamagneticResponsePlan`
+  solves anisotropic demagnetized internal-field equilibrium
+  (`ellipsoid_demagnetization_factors`) under `MagnetizationLaw`
+  (`"langevin"`, `"frohlich-kennelly"`, `"linear-saturated"`); and
+  `DipoleDipoleInteractionPlan` computes conservative pairwise dipole–dipole
+  forces, torques, and interaction energy (`DipoleDipoleEvaluation`).
+
+::: phydrax.electromagnetics.VACUUM_PERMEABILITY_SI
+
+---
+
+::: phydrax.electromagnetics.MagneticObserverDim
+
+---
+
+::: phydrax.electromagnetics.MagneticChannelDim
+
+---
+
+::: phydrax.electromagnetics.MagneticSourceDim
+
+---
+
+::: phydrax.electromagnetics.MagneticBodyDim
+
+---
+
+::: phydrax.electromagnetics.MagnetostaticStatus
+
+---
+
+::: phydrax.electromagnetics.MagneticFieldSample
+
+---
+
+::: phydrax.electromagnetics.AbstractMagneticFieldProvider
+
+---
+
+::: phydrax.electromagnetics.compute_field_and_derivatives
+
+---
+
+::: phydrax.electromagnetics.pack_symmetric_traceless_gradient
+
+---
+
+::: phydrax.electromagnetics.unpack_symmetric_traceless_gradient
+
+---
+
+::: phydrax.electromagnetics.MagneticWaveformKind
+
+---
+
+::: phydrax.electromagnetics.FiniteMagnetShape
+
+---
+
+::: phydrax.electromagnetics.CoilGeometryKind
+
+---
+
+::: phydrax.electromagnetics.UniformWaveformState
+
+---
+
+::: phydrax.electromagnetics.advance_phase
+
+---
+
+::: phydrax.electromagnetics.UniformWaveformMagneticFieldProvider
+
+---
+
+::: phydrax.electromagnetics.MovingMagnetState
+
+---
+
+::: phydrax.electromagnetics.PointDipoleMagneticFieldProvider
+
+---
+
+::: phydrax.electromagnetics.FinitePermanentMagnetFieldProvider
+
+---
+
+::: phydrax.electromagnetics.BiotSavartCoilFieldProvider
+
+---
+
+::: phydrax.electromagnetics.AffineCoilFieldProvider
+
+---
+
+::: phydrax.electromagnetics.SuperposedMagneticFieldProvider
+
+---
+
+::: phydrax.electromagnetics.EMNSBasisKind
+
+---
+
+::: phydrax.electromagnetics.EMNSAllocationMethod
+
+---
+
+::: phydrax.electromagnetics.EMNSFieldProvider
+
+---
+
+::: phydrax.electromagnetics.emns_field_actuation_matrix
+
+---
+
+::: phydrax.electromagnetics.emns_wrench_actuation_matrix
+
+---
+
+::: phydrax.electromagnetics.EMNSCurrentAllocationPlan
+
+---
+
+::: phydrax.electromagnetics.EMNSCurrentAllocationResult
+
+---
+
+::: phydrax.electromagnetics.allocate_emns_currents
+
+---
+
+::: phydrax.electromagnetics.EMNSCircuitDynamicsPlan
+
+---
+
+::: phydrax.electromagnetics.EMNSCircuitStepResult
+
+---
+
+::: phydrax.electromagnetics.MagnetizationLaw
+
+---
+
+::: phydrax.electromagnetics.ellipsoid_demagnetization_factors
+
+---
+
+::: phydrax.electromagnetics.MagneticWrenchEvaluation
+
+---
+
+::: phydrax.electromagnetics.PermanentMagnetResponsePlan
+
+---
+
+::: phydrax.electromagnetics.SuperparamagneticResponsePlan
+
+---
+
+::: phydrax.electromagnetics.DipoleDipoleEvaluation
+
+---
+
+::: phydrax.electromagnetics.DipoleDipoleInteractionPlan

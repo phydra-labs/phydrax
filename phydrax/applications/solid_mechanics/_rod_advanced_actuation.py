@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 from math import isfinite
-from typing import TypeAlias
+from typing import assert_never, final, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -15,18 +16,42 @@ from jax.typing import ArrayLike
 
 import phydrax.ein as ein
 
+from ..._admissibility import AdmissibilityHeader
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import positive_finite_float
+from ...electromagnetics._magnetostatics_core import (
+    AbstractMagneticFieldProvider,
+    MagneticActuationState,
+    MagneticFieldSample,
+)
+from ...electromagnetics._magnetostatics_emns import EMNSFieldProvider
+from ...electromagnetics._magnetostatics_providers import (
+    AffineCoilFieldProvider,
+    BiotSavartCoilFieldProvider,
+)
+from ...electromagnetics._magnetostatics_response import (
+    DipoleDipoleEvaluation,
+    DipoleDipoleInteractionPlan,
+    MagneticWrenchEvaluation,
+    PermanentMagnetResponsePlan,
+    SuperparamagneticResponsePlan,
+)
 from ...linalg import ArraySpace, FunctionLinearOperator
 from ...typing import checked
-from ._rod_dynamics import RodState
+from ._rod_dynamics import PreparedRod, RodState
+from ._rod_floating import (
+    FloatingReducedRodDirectLoad,
+    FloatingReducedRodState,
+    PreparedFloatingReducedRod,
+)
 from ._rod_materials import (
     RodConstitutiveControl,
     RodConstitutiveResult,
     RodConstitutiveTrial,
 )
+from ._rod_reduced_dynamics import ReducedRodDirectLoad
 from ._rod_reduction import PreparedReducedRod, ReducedRodState
 from ._rod_tendon import _rotation_matrices
 
@@ -62,12 +87,12 @@ _STIFFNESS_EXCLUSIONS = (
     "topology_change",
 )
 _MAGNETIC_EXCLUSIONS = (
-    "nonlinear_ferromagnetics",
     "hysteresis",
-    "mutual_fields",
     "maxwell_solves",
     "coupled_rl_circuits",
 )
+_MAGNETIC_PRECISION = jax.lax.Precision.HIGHEST
+type MagneticRodTargetKind = Literal["native", "reduced", "floating"]
 
 
 def _identifier(value: str, owner: str, /) -> str:
@@ -1772,29 +1797,33 @@ class MagneticCurrentCommand(StrictModule):
         self.target_currents = value
 
 
+@final
 class MagneticActuationEvaluation(StrictModule):
-    """Prescribed affine-field dipole mechanics and interaction-energy power."""
+    """Differentiable 3-D magnetic rod actuation mechanics and power evidence."""
 
-    candidate_state: MagneticCurrentState
-    requested_current_rate: Array
-    applied_current_rate: Array
+    candidate_state: MagneticActuationState
+    requested_current_rate: Array | None
+    applied_current_rate: Array | None
     segment_centers: Array
     segment_moments_world: Array
     magnetic_field: Array
+    magnetic_gradient: Array
+    field_sample: MagneticFieldSample
+    dipole_dipole_evaluation: DipoleDipoleEvaluation | None
     segment_forces_world: Array
     segment_torques_world: Array
     native_forces: Array
     native_moments: Array
-    reduced_effort: Array
+    reduced_effort: Array | None
     stored_energy: Array
     stored_power: Array
     source_power: Array
     mechanical_power: Array
     native_mechanical_power: Array
-    reduced_mechanical_power: Array
+    reduced_mechanical_power: Array | None
     power_residual: Array
     native_virtual_work_residual: Array
-    reduced_virtual_work_residual: Array
+    reduced_virtual_work_residual: Array | None
     source_margin: Array
     candidate_margin: Array
     position_margin: Array
@@ -1808,123 +1837,298 @@ class MagneticActuationEvaluation(StrictModule):
     provenance_id: str = eqx.field(static=True)
 
 
-class AffineMagneticActuationPlan(StrictModule, NonTrainableState):
-    """Calibrated source-free affine fields acting on rigid body dipoles."""
+def _infer_provider_channels(provider: AbstractMagneticFieldProvider, /) -> int | None:
+    if isinstance(provider, (AffineCoilFieldProvider, BiotSavartCoilFieldProvider)):
+        return provider.channel_count
+    if isinstance(provider, EMNSFieldProvider):
+        return provider.coil_count
+    return None
 
-    uniform_field_per_current: Array
-    field_gradient_per_current: Array
-    field_origin: Array
-    position_lower: Array
-    position_upper: Array
-    current_lower: Array
-    current_upper: Array
-    maximum_rise_rate: Array
-    maximum_fall_rate: Array
-    segment_dipoles_material: Array
-    channel_count: int = eqx.field(static=True)
+
+def _infer_provider_dtype(provider: AbstractMagneticFieldProvider, /) -> np.dtype:
+    if isinstance(provider, AffineCoilFieldProvider):
+        return np.dtype(provider.uniform_field_per_current.dtype)
+    if isinstance(provider, BiotSavartCoilFieldProvider):
+        return np.dtype(provider.coil_positions_m.dtype)
+    if isinstance(provider, EMNSFieldProvider):
+        if provider.source_positions_m is not None:
+            return np.dtype(provider.source_positions_m.dtype)
+        if provider.harmonic_coeffs is not None:
+            return np.dtype(provider.harmonic_coeffs.dtype)
+    return np.dtype(np.float64)
+
+
+def _resolve_magnetic_metadata(
+    provider: AbstractMagneticFieldProvider,
+    source_manifest_id: str | None,
+    calibration_id: str | None,
+    /,
+) -> tuple[str, str]:
+    default_manifest = (
+        provider.source_manifest_id
+        if isinstance(provider, AffineCoilFieldProvider)
+        else provider.provider_id
+    )
+    default_calibration = (
+        provider.calibration_id
+        if isinstance(provider, (AffineCoilFieldProvider, EMNSFieldProvider))
+        else provider.provider_id
+    )
+    manifest = _identifier(
+        default_manifest if source_manifest_id is None else source_manifest_id,
+        "source_manifest_id",
+    )
+    calibration = _identifier(
+        default_calibration if calibration_id is None else calibration_id,
+        "calibration_id",
+    )
+    return manifest, calibration
+
+
+def _validate_current_limits(
+    provider: AbstractMagneticFieldProvider,
+    current_bounds: tuple[ArrayLike | float, ArrayLike | float] | None,
+    maximum_rise_rate: ArrayLike | float | None,
+    maximum_fall_rate: ArrayLike | float | None,
+    dtype: np.dtype,
+    /,
+) -> tuple[Array | None, Array | None, Array | None, Array | None, int | None, object]:
+    inferred_channels = _infer_provider_channels(provider)
+    provided = (
+        current_bounds is not None,
+        maximum_rise_rate is not None,
+        maximum_fall_rate is not None,
+    )
+    if not any(provided):
+        return None, None, None, None, inferred_channels, None
+    if not all(provided):
+        raise ValueError(
+            "current_bounds, maximum_rise_rate, and maximum_fall_rate must either "
+            "all be supplied or all be omitted."
+        )
+    if current_bounds is None or maximum_rise_rate is None or maximum_fall_rate is None:
+        raise RuntimeError("Missing current-limit parameters after validation.")
+    if not isinstance(current_bounds, tuple) or len(current_bounds) != 2:
+        raise TypeError("current_bounds must be a (lower, upper) 2-tuple.")
+    channels = inferred_channels
+    if channels is None:
+        probe = np.asarray(current_bounds[0])
+        if probe.ndim != 1 or probe.shape[0] < 1:
+            raise ValueError(
+                "current_bounds must be rank-one vectors when provider does not "
+                "declare channel_count."
+            )
+        channels = probe.shape[0]
+    lower = _vector_parameter("current lower bound", current_bounds[0], channels, dtype)
+    upper = _vector_parameter("current upper bound", current_bounds[1], channels, dtype)
+    rise = _vector_parameter("maximum_rise_rate", maximum_rise_rate, channels, dtype)
+    fall = _vector_parameter("maximum_fall_rate", maximum_fall_rate, channels, dtype)
+    if np.any(lower > upper) or np.any(rise <= 0.0) or np.any(fall <= 0.0):
+        raise ValueError("Current bounds and slew limits are invalid.")
+    fingerprint: object = {
+        "bounds_a": array_tree_fingerprint({"lower": lower, "upper": upper}),
+        "slew_a_per_s": array_tree_fingerprint({"rise": rise, "fall": fall}),
+    }
+    return (
+        jnp.asarray(lower),
+        jnp.asarray(upper),
+        jnp.asarray(rise),
+        jnp.asarray(fall),
+        channels,
+        fingerprint,
+    )
+
+
+def _evaluate_permanent_segments(
+    dipoles_material: Array,
+    orientations: Array,
+    centers: Array,
+    field_sample: MagneticFieldSample,
+    source_position: Array | None,
+    /,
+) -> MagneticWrenchEvaluation:
+    """Delegate per-segment permanent dipole wrenches to PermanentMagnetResponsePlan."""
+    adm = field_sample.admissibility
+    model_id = adm.model_id
+    evidence_id = adm.evidence_id
+
+    def eval_one(
+        m_body: Array,
+        quat: Array,
+        center: Array,
+        b_vec: Array,
+        grad_b: Array,
+        div_res: Array,
+        curl_res: Array,
+        status: Array,
+        margin: Array,
+        reason: Array,
+    ) -> MagneticWrenchEvaluation:
+        single_sample = MagneticFieldSample(
+            field_t=b_vec[None, :],
+            gradient_t_per_m=grad_b[None, :, :],
+            hessian_t_per_m2=None,
+            divergence_residual=div_res[None],
+            curl_residual=curl_res[None],
+            field_cancellation_ratio=None,
+            status_bits=status[None],
+            admissibility=AdmissibilityHeader(
+                margin[None], reason[None], model_id, evidence_id
+            ),
+        )
+        return PermanentMagnetResponsePlan(m_body).evaluate(
+            quat[None, :],
+            single_sample,
+            body_position_m=center[None, :],
+            source_position_m=source_position,
+        )
+
+    batched = jax.vmap(eval_one)(
+        dipoles_material,
+        orientations,
+        centers,
+        field_sample.field_t,
+        field_sample.gradient_t_per_m,
+        field_sample.divergence_residual,
+        field_sample.curl_residual,
+        field_sample.status_bits,
+        adm.margin,
+        adm.reason_bits,
+    )
+    return MagneticWrenchEvaluation(
+        moment_world_a_m2=batched.moment_world_a_m2[:, 0, :],
+        force_n=batched.force_n[:, 0, :],
+        torque_nm=batched.torque_nm[:, 0, :],
+        reaction_force_n=batched.reaction_force_n[:, 0, :],
+        reaction_torque_about_source_nm=(
+            None
+            if batched.reaction_torque_about_source_nm is None
+            else batched.reaction_torque_about_source_nm[:, 0, :]
+        ),
+        zeeman_energy_j=batched.zeeman_energy_j[:, 0],
+        coenergy_j=batched.coenergy_j[:, 0],
+        converged=batched.converged[:, 0],
+        residual_norm=batched.residual_norm[:, 0],
+        admissibility=AdmissibilityHeader(
+            batched.admissibility.margin[:, 0],
+            batched.admissibility.reason_bits[:, 0],
+            batched.admissibility.model_id,
+            batched.admissibility.evidence_id,
+        ),
+    )
+
+
+@final
+class MagneticRodActuationPlan(StrictModule, NonTrainableState):
+    """Differentiable 3-D magnetic actuation plan for native, reduced, and floating rods.
+
+    Delegates all field evaluations to ``provider`` and all segment wrench
+    arithmetic to :class:`~phydrax.electromagnetics.PermanentMagnetResponsePlan`,
+    :class:`~phydrax.electromagnetics.SuperparamagneticResponsePlan`, and optional
+    :class:`~phydrax.electromagnetics.DipoleDipoleInteractionPlan`.
+    """
+
+    provider: AbstractMagneticFieldProvider
+    segment_dipoles_material: Array | None
+    segment_response: SuperparamagneticResponsePlan | None
+    dipole_dipole: DipoleDipoleInteractionPlan | None
+    current_lower: Array | None
+    current_upper: Array | None
+    maximum_rise_rate: Array | None
+    maximum_fall_rate: Array | None
+    channel_count: int | None = eqx.field(static=True)
     source_manifest_id: str = eqx.field(static=True)
     calibration_id: str = eqx.field(static=True)
     power_tolerance: float = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
     excluded_capabilities: tuple[MagneticExclusion, ...] = eqx.field(static=True)
 
+    @checked
     def __init__(
         self,
-        uniform_field_per_current: ArrayLike,
-        field_gradient_per_current: ArrayLike,
-        field_origin: ArrayLike,
-        segment_dipoles_material: ArrayLike,
+        provider: AbstractMagneticFieldProvider,
         /,
+        segment_dipoles_material: ArrayLike | None = None,
         *,
-        position_bounds: tuple[ArrayLike, ArrayLike],
-        current_bounds: tuple[ArrayLike | float, ArrayLike | float],
-        maximum_rise_rate: ArrayLike | float,
-        maximum_fall_rate: ArrayLike | float,
-        source_manifest_id: str,
-        calibration_id: str,
+        segment_response: SuperparamagneticResponsePlan | None = None,
+        dipole_dipole: DipoleDipoleInteractionPlan | None = None,
+        current_bounds: tuple[ArrayLike | float, ArrayLike | float] | None = None,
+        maximum_rise_rate: ArrayLike | float | None = None,
+        maximum_fall_rate: ArrayLike | float | None = None,
+        source_manifest_id: str | None = None,
+        calibration_id: str | None = None,
         power_tolerance: float = 1.0e-6,
-        nonlinear_ferromagnetics: bool = False,
         hysteresis: bool = False,
-        mutual_fields: bool = False,
         maxwell_solves: bool = False,
         coupled_rl_circuits: bool = False,
     ) -> None:
         _reject_requested_exclusions(
-            "AffineMagneticActuationPlan",
-            nonlinear_ferromagnetics=nonlinear_ferromagnetics,
+            "MagneticRodActuationPlan",
             hysteresis=hysteresis,
-            mutual_fields=mutual_fields,
             maxwell_solves=maxwell_solves,
             coupled_rl_circuits=coupled_rl_circuits,
         )
-        uniform = _real_array("uniform_field_per_current", uniform_field_per_current, 2)
-        gradient = _real_array(
-            "field_gradient_per_current", field_gradient_per_current, 3
-        )
-        origin = _real_array("field_origin", field_origin, 1)
-        dipoles = _real_array("segment_dipoles_material", segment_dipoles_material, 2)
-        channels = uniform.shape[0]
-        if (
-            channels < 1
-            or uniform.shape != (channels, 3)
-            or gradient.shape != (channels, 3, 3)
-            or origin.shape != (3,)
-            or dipoles.shape[1:] != (3,)
-        ):
-            raise ValueError("Affine magnetic calibration shapes are invalid.")
-        dtype = uniform.dtype
-        if any(value.dtype != dtype for value in (gradient, origin, dipoles)):
-            raise TypeError("Magnetic calibration arrays must share one dtype.")
-        tolerance = 500.0 * np.finfo(dtype).eps
-        scale = max(1.0, float(np.max(np.abs(gradient))))
-        if not np.allclose(
-            gradient,
-            np.swapaxes(gradient, -1, -2),
-            rtol=tolerance,
-            atol=tolerance * scale,
-        ) or np.any(np.abs(np.trace(gradient, axis1=-2, axis2=-1)) > tolerance * scale):
+        if (segment_dipoles_material is None) == (segment_response is None):
             raise ValueError(
-                "Every affine field gradient must be symmetric and trace-free."
+                "Specify exactly one of segment_dipoles_material or segment_response."
             )
-        position_lower = _real_array("position lower bound", position_bounds[0], 1)
-        position_upper = _real_array("position upper bound", position_bounds[1], 1)
-        if (
-            position_lower.shape != (3,)
-            or position_upper.shape != (3,)
-            or position_lower.dtype != dtype
-            or position_upper.dtype != dtype
-            or np.any(position_lower > position_upper)
-        ):
+        if segment_response is not None and dipole_dipole is not None:
             raise ValueError(
-                "Position bounds must be ordered spatial vectors of calibration dtype."
+                "Combining superparamagnetic segment_response with dipole_dipole is not "
+                "supported: coupled mutual-field superparamagnetic equilibrium is not implemented."
             )
-        current_lower = _vector_parameter(
-            "current lower bound", current_bounds[0], channels, dtype
+        dipoles_arr: Array | None = None
+        response_fp: object
+        if segment_dipoles_material is not None:
+            dipoles_np = _real_array(
+                "segment_dipoles_material", segment_dipoles_material, 2
+            )
+            if dipoles_np.shape[0] < 1 or dipoles_np.shape[1] != 3:
+                raise ValueError(
+                    "segment_dipoles_material must have shape (segment_count, 3)."
+                )
+            dipoles_arr = jnp.asarray(dipoles_np)
+            param_dtype = dipoles_np.dtype
+            response_fp = {
+                "kind": "permanent",
+                "dipoles_a_m2": array_tree_fingerprint(dipoles_np),
+            }
+        elif segment_response is not None:
+            param_dtype = _infer_provider_dtype(provider)
+            response_fp = {
+                "kind": "superparamagnetic",
+                "response_plan": segment_response.plan_id,
+            }
+        else:
+            raise RuntimeError("Missing segment magnetic response specification.")
+
+        (
+            current_lower,
+            current_upper,
+            rise,
+            fall,
+            channels,
+            current_fp,
+        ) = _validate_current_limits(
+            provider,
+            current_bounds,
+            maximum_rise_rate,
+            maximum_fall_rate,
+            param_dtype,
         )
-        current_upper = _vector_parameter(
-            "current upper bound", current_bounds[1], channels, dtype
+        manifest, calibration = _resolve_magnetic_metadata(
+            provider, source_manifest_id, calibration_id
         )
-        rise = _vector_parameter("maximum_rise_rate", maximum_rise_rate, channels, dtype)
-        fall = _vector_parameter("maximum_fall_rate", maximum_fall_rate, channels, dtype)
-        if (
-            np.any(current_lower > current_upper)
-            or np.any(rise <= 0.0)
-            or np.any(fall <= 0.0)
-        ):
-            raise ValueError("Current bounds and slew limits are invalid.")
-        manifest = _identifier(source_manifest_id, "source_manifest_id")
-        calibration = _identifier(calibration_id, "calibration_id")
         power_tolerance_ = positive_finite_float(power_tolerance, "power_tolerance")
-        self.uniform_field_per_current = jnp.asarray(uniform)
-        self.field_gradient_per_current = jnp.asarray(gradient)
-        self.field_origin = jnp.asarray(origin)
-        self.position_lower = jnp.asarray(position_lower)
-        self.position_upper = jnp.asarray(position_upper)
-        self.current_lower = jnp.asarray(current_lower)
-        self.current_upper = jnp.asarray(current_upper)
-        self.maximum_rise_rate = jnp.asarray(rise)
-        self.maximum_fall_rate = jnp.asarray(fall)
-        self.segment_dipoles_material = jnp.asarray(dipoles)
+
+        self.provider = provider
+        self.segment_dipoles_material = dipoles_arr
+        self.segment_response = segment_response
+        self.dipole_dipole = dipole_dipole
+        self.current_lower = current_lower
+        self.current_upper = current_upper
+        self.maximum_rise_rate = rise
+        self.maximum_fall_rate = fall
         self.channel_count = channels
         self.source_manifest_id = manifest
         self.calibration_id = calibration
@@ -1932,18 +2136,13 @@ class AffineMagneticActuationPlan(StrictModule, NonTrainableState):
         self.excluded_capabilities = _MAGNETIC_EXCLUSIONS
         self.plan_id = canonical_fingerprint(
             {
-                "kind": "affine-prescribed-field-magnetized-rod-plan",
-                "field": array_tree_fingerprint(
-                    {"uniform": uniform, "gradient": gradient, "origin": origin}
+                "kind": "magnetic-rod-actuation-plan",
+                "provider_id": provider.provider_id,
+                "segment_response": response_fp,
+                "dipole_dipole": (
+                    None if dipole_dipole is None else dipole_dipole.plan_id
                 ),
-                "position_bounds_m": array_tree_fingerprint(
-                    {"lower": position_lower, "upper": position_upper}
-                ),
-                "current_bounds_a": array_tree_fingerprint(
-                    {"lower": current_lower, "upper": current_upper}
-                ),
-                "slew_a_per_s": array_tree_fingerprint({"rise": rise, "fall": fall}),
-                "dipoles_a_m2": array_tree_fingerprint(dipoles),
+                "current_limits": current_fp,
                 "source_manifest": manifest,
                 "calibration": calibration,
                 "units": "A,T,T/m,A*m^2,N,N*m,W",
@@ -1951,216 +2150,803 @@ class AffineMagneticActuationPlan(StrictModule, NonTrainableState):
             }
         )
 
-    def prepare(self, rod: PreparedReducedRod, /) -> "PreparedAffineMagneticActuation":
-        return PreparedAffineMagneticActuation(self, rod)
+    def prepare(
+        self,
+        target: PreparedRod | PreparedReducedRod | PreparedFloatingReducedRod,
+        /,
+    ) -> PreparedMagneticRodActuation:
+        return PreparedMagneticRodActuation(self, target)
 
 
-class PreparedAffineMagneticActuation(StrictModule, NonTrainableState):
-    plan: AffineMagneticActuationPlan
-    reduction: PreparedReducedRod
+def _unpack_rod_target(
+    target: PreparedRod | PreparedReducedRod | PreparedFloatingReducedRod, /
+) -> tuple[PreparedRod, np.dtype, MagneticRodTargetKind, str, str | None]:
+    if isinstance(target, PreparedRod):
+        return (
+            target,
+            np.dtype(target.plan.rest_positions.dtype),
+            "native",
+            target.effort_space.space_id,
+            None,
+        )
+    if isinstance(target, PreparedReducedRod):
+        return (
+            target.rod,
+            target.coefficient_space.dtype,
+            "reduced",
+            target.native_effort_space.space_id,
+            target.reduced_effort_space.space_id,
+        )
+    if isinstance(target, PreparedFloatingReducedRod):
+        return (
+            target.reduction.rod,
+            target.reduction.coefficient_space.dtype,
+            "floating",
+            target.reduction.native_effort_space.space_id,
+            target.effort_space.space_id,
+        )
+    raise TypeError(
+        "target must be PreparedRod, PreparedReducedRod, or PreparedFloatingReducedRod."
+    )
+
+
+class _MagneticLoadBundle(NamedTuple):
+    field_sample: MagneticFieldSample
+    wrench_eval: MagneticWrenchEvaluation
+    dd_eval: DipoleDipoleEvaluation | None
+    field: Array
+    gradient: Array
+    dipoles_world: Array
+    segment_forces: Array
+    torques_world: Array
+    stored_energy: Array
+
+
+class _ActuationTransitionBundle(NamedTuple):
+    candidate_state: MagneticActuationState
+    raw_actuation: MagneticActuationState
+    requested_rate: Array | None
+    applied_rate: Array | None
+    source_margin: Array
+    candidate_margin: Array
+    saturated: Array
+    transition_valid: Array
+
+
+def _quaternion_body_rate(orientations: Array, omega_body: Array, /) -> Array:
+    """Compute scalar-first quaternion time derivative ``dq/dt = 0.5 * q * (0, omega_body)``."""
+    w = orientations[:, 0]
+    x = orientations[:, 1]
+    y = orientations[:, 2]
+    z = orientations[:, 3]
+    ox = omega_body[:, 0]
+    oy = omega_body[:, 1]
+    oz = omega_body[:, 2]
+    half = jnp.asarray(0.5, dtype=orientations.dtype)
+    return half * jnp.stack(
+        (
+            -(x * ox + y * oy + z * oz),
+            w * ox + y * oz - z * oy,
+            w * oy + z * ox - x * oz,
+            w * oz + x * oy - y * ox,
+        ),
+        axis=-1,
+    )
+
+
+@final
+class PreparedMagneticRodActuation(StrictModule, NonTrainableState):
+    """Prepared magnetic rod actuation bound to a native, reduced, or floating rod."""
+
+    plan: MagneticRodActuationPlan
+    target: PreparedRod | PreparedReducedRod | PreparedFloatingReducedRod
+    rod: PreparedRod
+    target_kind: MagneticRodTargetKind = eqx.field(static=True)
     actuation_id: str = eqx.field(static=True)
     provenance_id: str = eqx.field(static=True)
 
     @checked
     def __init__(
-        self, plan: AffineMagneticActuationPlan, rod: PreparedReducedRod, /
+        self,
+        plan: MagneticRodActuationPlan,
+        target: PreparedRod | PreparedReducedRod | PreparedFloatingReducedRod,
+        /,
     ) -> None:
-        if rod.rod.plan.dimension != 3:
-            raise ValueError("Affine magnetic actuation supports spatial rods only.")
-        if plan.segment_dipoles_material.shape != (rod.rod.plan.segment_count, 3):
-            raise ValueError("There must be one material dipole per rod segment.")
-        if plan.segment_dipoles_material.dtype != rod.coefficient_space.dtype:
-            raise TypeError(
-                "Magnetic calibration dtype must match the reduced rod dtype."
-            )
+        rod, rod_dtype, target_kind, native_effort_id, reduced_effort_id = (
+            _unpack_rod_target(target)
+        )
+        if rod.plan.dimension != 3:
+            raise ValueError("Magnetic rod actuation supports spatial 3-D rods only.")
+        if plan.segment_dipoles_material is not None:
+            if plan.segment_dipoles_material.shape != (rod.plan.segment_count, 3):
+                raise ValueError("There must be one material dipole per rod segment.")
+            if np.dtype(plan.segment_dipoles_material.dtype) != rod_dtype:
+                raise TypeError("Magnetic segment dipole dtype must match the rod dtype.")
         provenance = canonical_fingerprint(
             {
-                "kind": "affine-magnetic-rod-actuation-provenance",
+                "kind": "magnetic-rod-actuation-provenance",
                 "plan": plan.plan_id,
-                "rod": rod.prepared_id,
-                "native_effort_space": rod.native_effort_space.space_id,
-                "reduced_effort_space": rod.reduced_effort_space.space_id,
+                "target": target.prepared_id,
+                "target_kind": target_kind,
+                "native_effort_space": native_effort_id,
+                "reduced_effort_space": reduced_effort_id,
+                "provider": plan.provider.provider_id,
                 "source_manifest": plan.source_manifest_id,
                 "calibration": plan.calibration_id,
                 "exclusions": plan.excluded_capabilities,
             }
         )
         self.plan = plan
-        self.reduction = rod
+        self.target = target
+        self.rod = rod
+        self.target_kind = target_kind
         self.provenance_id = provenance
         self.actuation_id = canonical_fingerprint(
-            {"kind": "prepared-affine-magnetic-rod-actuation", "provenance": provenance}
+            {"kind": "prepared-magnetic-rod-actuation", "provenance": provenance}
         )
 
-    def initialize_state(self, currents: ArrayLike | None = None) -> MagneticCurrentState:
-        value = jnp.zeros_like(self.plan.current_lower) if currents is None else currents
+    @property
+    def _rod_dtype(self) -> np.dtype:
+        return np.dtype(self.rod.plan.rest_positions.dtype)
+
+    def initialize_state(
+        self, currents: ArrayLike | None = None, /
+    ) -> MagneticCurrentState:
+        if self.plan.channel_count is None:
+            raise ValueError(
+                "initialize_state requires a current-driven magnetic actuation plan."
+            )
+        value = (
+            jnp.zeros((self.plan.channel_count,), dtype=self._rod_dtype)
+            if currents is None
+            else currents
+        )
         state = MagneticCurrentState(value)
         self._validate_currents(state.currents, "currents")
         return state
 
     def _validate_currents(self, currents: Array, owner: str) -> None:
+        if self.plan.channel_count is None:
+            raise ValueError("Plan does not define current channels.")
         if currents.shape != (self.plan.channel_count,):
             raise ValueError(f"{owner} must have shape ({self.plan.channel_count},).")
-        if currents.dtype != self.plan.uniform_field_per_current.dtype:
-            raise TypeError(f"{owner} must match the field calibration dtype.")
+        if np.dtype(currents.dtype) != self._rod_dtype:
+            raise TypeError(f"{owner} must match the rod dtype.")
 
     @checked
-    def evaluate(
+    def direct_load(
         self,
-        rod_state: ReducedRodState,
-        state: MagneticCurrentState,
-        command: MagneticCurrentCommand,
-        time_step: ArrayLike,
+        evaluation: MagneticActuationEvaluation,
         /,
-    ) -> MagneticActuationEvaluation:
-        self._validate_currents(state.currents, "currents")
-        self._validate_currents(command.target_currents, "target_currents")
-        self.reduction.validate_state(rod_state)
-        dtype = self.plan.uniform_field_per_current.dtype
-        step = jnp.asarray(time_step, dtype=dtype)
-        if step.shape != ():
-            raise ValueError("time_step must be scalar.")
-        transition = _transition(
-            state.currents,
-            command.target_currents,
-            self.plan.current_lower,
-            self.plan.current_upper,
-            self.plan.maximum_rise_rate,
-            self.plan.maximum_fall_rate,
-            step,
-        )
-        currents = transition[0]
-        current_rate = transition[2]
-        candidate_state = MagneticCurrentState(currents)
-        native = self.reduction.lift(rod_state)
-        positions, orientations = self.reduction.rod.configuration_from_state(native)
-        frames = _rotation_matrices(orientations, 3)
-        topology = self.reduction.rod.plan.segment_node_ids
-        centers = 0.5 * (positions[topology[:, 0]] + positions[topology[:, 1]])
-        dipoles_world = ein.contract(
-            "sij,sj->si", frames, self.plan.segment_dipoles_material
-        )
-        relative = centers - self.plan.field_origin
-        field_basis = self.plan.uniform_field_per_current[:, None, :] + ein.contract(
-            "cij,sj->csi", self.plan.field_gradient_per_current, relative
-        )
-        field = ein.contract("c,csi->si", currents, field_basis)
-        gradient = ein.contract(
-            "c,cij->ij", currents, self.plan.field_gradient_per_current
-        )
-        segment_forces = ein.contract("ij,sj->si", gradient.T, dipoles_world)
-        torques_world = jnp.cross(dipoles_world, field)
-        forces = jnp.zeros_like(positions)
-        forces = forces.at[topology[:, 0]].add(0.5 * segment_forces)
-        forces = forces.at[topology[:, 1]].add(0.5 * segment_forces)
-        moments = ein.contract("sji,sj->si", frames, torques_world)
-        native_effort = self.reduction.native_effort_space.validate((forces, moments))
-        reduced_effort = self.reduction.lift_effort_pullback_operator(
-            rod_state.coefficients
-        ).mv(native_effort)
-        native_velocity = self.reduction.rod.velocity_from_state(native)
-        native_power = self.reduction.native_effort_space.pair(
-            native_effort, native_velocity
-        ).real
-        reduced_power = self.reduction.reduced_effort_space.pair(
-            reduced_effort, rod_state.coefficient_velocities
-        ).real
-        mechanical_power = native_power
-        stored_energy = -jnp.sum(dipoles_world * field)
-        current_energy_gradient = -jnp.sum(
-            dipoles_world[None, :, :] * field_basis, axis=(1, 2)
-        )
-        source_power = jnp.sum(current_energy_gradient * current_rate)
-        stored_power = -mechanical_power + source_power
-        power_residual = stored_power + mechanical_power - source_power
-        native_residual = native_power - mechanical_power
-        reduced_residual = reduced_power - mechanical_power
-        position_margin = jnp.min(
-            jnp.minimum(
-                centers - self.plan.position_lower,
-                self.plan.position_upper - centers,
+        *,
+        power_channel: str = "magnetic",
+    ) -> ReducedRodDirectLoad | FloatingReducedRodDirectLoad:
+        """Convert a magnetic actuation evaluation into a reduced or floating direct load."""
+        if evaluation.actuation_id != self.actuation_id:
+            raise ValueError(
+                "MagneticActuationEvaluation belongs to a different prepared actuation."
             )
+        if evaluation.reduced_effort is None:
+            raise ValueError(
+                "direct_load is only defined for reduced and floating reduced rod targets."
+            )
+        if isinstance(self.target, PreparedReducedRod):
+            return ReducedRodDirectLoad(
+                evaluation.reduced_effort,
+                source_id=self.actuation_id,
+                power_channel=power_channel,
+            )
+        if isinstance(self.target, PreparedFloatingReducedRod):
+            return FloatingReducedRodDirectLoad(
+                evaluation.reduced_effort,
+                source_id=self.actuation_id,
+                power_channel=power_channel,
+            )
+        raise ValueError(
+            "direct_load is only defined for reduced and floating reduced rod targets."
         )
-        finite = _all_finite(
-            state.currents,
-            command.target_currents,
-            currents,
-            current_rate,
-            centers,
-            dipoles_world,
-            field,
-            segment_forces,
+
+    def _resolve_actuation(
+        self,
+        actuation_state: MagneticActuationState,
+        command: MagneticCurrentCommand | None,
+        time_step: ArrayLike | None,
+        dtype: np.dtype,
+        /,
+    ) -> tuple[
+        MagneticActuationState,
+        MagneticActuationState,
+        Array | None,
+        Array | None,
+        Array,
+        Array,
+        Array,
+        Array,
+    ]:
+        inf_margin = jnp.asarray(jnp.inf, dtype=dtype)
+        if command is not None:
+            if not isinstance(actuation_state, MagneticCurrentState):
+                raise TypeError(
+                    "Current-commanded magnetic actuation requires a MagneticCurrentState."
+                )
+            if (
+                self.plan.current_lower is None
+                or self.plan.current_upper is None
+                or self.plan.maximum_rise_rate is None
+                or self.plan.maximum_fall_rate is None
+            ):
+                raise ValueError(
+                    "MagneticCurrentCommand requires current_bounds and slew limits on the plan."
+                )
+            if time_step is None:
+                raise ValueError("time_step is required when command is provided.")
+            self._validate_currents(actuation_state.currents, "currents")
+            self._validate_currents(command.target_currents, "target_currents")
+            step = jnp.asarray(time_step, dtype=dtype)
+            if step.shape != ():
+                raise ValueError("time_step must be scalar.")
+            transition = _transition(
+                actuation_state.currents,
+                command.target_currents,
+                self.plan.current_lower.astype(dtype),
+                self.plan.current_upper.astype(dtype),
+                self.plan.maximum_rise_rate.astype(dtype),
+                self.plan.maximum_fall_rate.astype(dtype),
+                step,
+            )
+            currents = transition[0]
+            return (
+                MagneticCurrentState(currents),
+                currents,
+                transition[1],
+                transition[2],
+                transition[3],
+                transition[4],
+                transition[5],
+                transition[6],
+            )
+        if isinstance(actuation_state, MagneticCurrentState):
+            if self.plan.channel_count is not None:
+                self._validate_currents(actuation_state.currents, "currents")
+            currents = actuation_state.currents
+            if (
+                self.plan.current_lower is not None
+                and self.plan.current_upper is not None
+            ):
+                margin = jnp.min(
+                    jnp.minimum(
+                        currents - self.plan.current_lower.astype(dtype),
+                        self.plan.current_upper.astype(dtype) - currents,
+                    )
+                )
+                valid = jnp.all(jnp.isfinite(currents)) & (
+                    margin >= jnp.asarray(0.0, dtype=dtype)
+                )
+            else:
+                margin = inf_margin
+                valid = jnp.all(jnp.isfinite(currents))
+            zeros = jnp.zeros_like(currents)
+            return (
+                actuation_state,
+                currents,
+                zeros,
+                zeros,
+                margin,
+                margin,
+                jnp.asarray(False, dtype=jnp.bool_),
+                valid,
+            )
+        return (
+            actuation_state,
+            actuation_state,
+            None,
+            None,
+            inf_margin,
+            inf_margin,
+            jnp.asarray(False, dtype=jnp.bool_),
+            jnp.asarray(True, dtype=jnp.bool_),
+        )
+
+    def _extract_rod_kinematics(
+        self,
+        rod_state: RodState | ReducedRodState | FloatingReducedRodState,
+        /,
+    ) -> tuple[Array, Array, tuple[Array, Array]]:
+        if isinstance(self.target, PreparedRod):
+            if not isinstance(rod_state, RodState):
+                raise TypeError("PreparedRod target requires a RodState.")
+            native = rod_state
+        elif isinstance(self.target, PreparedReducedRod):
+            if not isinstance(rod_state, ReducedRodState):
+                raise TypeError("PreparedReducedRod target requires a ReducedRodState.")
+            self.target.validate_state(rod_state)
+            native = self.target.lift(rod_state)
+        elif isinstance(self.target, PreparedFloatingReducedRod):
+            if not isinstance(rod_state, FloatingReducedRodState):
+                raise TypeError(
+                    "PreparedFloatingReducedRod target requires a FloatingReducedRodState."
+                )
+            self.target.validate_state(rod_state)
+            native = self.target.lift(rod_state)
+        else:
+            assert_never(self.target)
+        positions, orientations = self.rod.configuration_from_state(native)
+        native_velocity = self.rod.velocity_from_state(native)
+        return positions, orientations, native_velocity
+
+    def _evaluate_wrenches(
+        self,
+        centers: Array,
+        orientations: Array,
+        field_sample: MagneticFieldSample,
+        raw_actuation: MagneticActuationState,
+        /,
+    ) -> tuple[MagneticWrenchEvaluation, DipoleDipoleEvaluation | None]:
+        source_pos = self.plan.provider.source_positions(raw_actuation)
+        if self.plan.segment_dipoles_material is not None:
+            wrench_eval = _evaluate_permanent_segments(
+                self.plan.segment_dipoles_material,
+                orientations,
+                centers,
+                field_sample,
+                source_pos,
+            )
+        elif self.plan.segment_response is not None:
+            wrench_eval = self.plan.segment_response.evaluate(
+                orientations,
+                field_sample,
+                body_position_m=centers,
+                source_position_m=source_pos,
+            )
+        else:
+            raise RuntimeError(
+                "Missing segment response model on MagneticRodActuationPlan."
+            )
+        dd_eval: DipoleDipoleEvaluation | None = None
+        if self.plan.dipole_dipole is not None:
+            dd_eval = self.plan.dipole_dipole.evaluate(
+                centers, wrench_eval.moment_world_a_m2
+            )
+        return wrench_eval, dd_eval
+
+    def _stored_energy_at(
+        self,
+        centers: Array,
+        orientations: Array,
+        raw_actuation: MagneticActuationState,
+        time_arr: Array,
+        dtype: np.dtype,
+        /,
+    ) -> Array:
+        field_sample = self.plan.provider.evaluate(centers, raw_actuation, time_arr)
+        wrench_eval, dd_eval = self._evaluate_wrenches(
+            centers, orientations, field_sample, raw_actuation
+        )
+        energy = jnp.sum(wrench_eval.zeeman_energy_j.astype(dtype))
+        if dd_eval is not None:
+            energy = energy + dd_eval.energy_j.astype(dtype)
+        return energy
+
+    def _compute_stored_power(
+        self,
+        centers: Array,
+        orientations: Array,
+        segment_vel: Array,
+        omega_body: Array,
+        raw_actuation: MagneticActuationState,
+        applied_rate: Array | None,
+        time_arr: Array,
+        dtype: np.dtype,
+        /,
+    ) -> Array:
+        quat_rate = _quaternion_body_rate(orientations, omega_body)
+        one_t = jnp.asarray(1.0, dtype=dtype)
+        if applied_rate is not None:
+            _, stored_power = jax.jvp(
+                lambda c, q, act, t: self._stored_energy_at(c, q, act, t, dtype),
+                (centers, orientations, raw_actuation, time_arr),
+                (segment_vel, quat_rate, applied_rate, one_t),
+            )
+        else:
+            _, stored_power = jax.jvp(
+                lambda c, q, t: self._stored_energy_at(c, q, raw_actuation, t, dtype),
+                (centers, orientations, time_arr),
+                (segment_vel, quat_rate, one_t),
+            )
+        return stored_power
+
+    def _compute_source_power(
+        self,
+        centers: Array,
+        dipoles_world: Array,
+        raw_actuation: MagneticActuationState,
+        applied_rate: Array | None,
+        time_arr: Array,
+        dtype: np.dtype,
+        /,
+    ) -> Array:
+        one_t = jnp.asarray(1.0, dtype=dtype)
+        if applied_rate is not None:
+            _, db_dt = jax.jvp(
+                lambda cur, t: self.plan.provider.evaluate(
+                    centers, cur, t
+                ).field_t.astype(dtype),
+                (raw_actuation, time_arr),
+                (applied_rate, one_t),
+            )
+        else:
+            _, db_dt = jax.jvp(
+                lambda t: self.plan.provider.evaluate(
+                    centers, raw_actuation, t
+                ).field_t.astype(dtype),
+                (time_arr,),
+                (one_t,),
+            )
+        return -jnp.sum(dipoles_world * db_dt)
+
+    def _pullback_and_power(
+        self,
+        rod_state: RodState | ReducedRodState | FloatingReducedRodState,
+        native_velocity: tuple[Array, Array],
+        forces: Array,
+        moments: Array,
+        mechanical_power: Array,
+        /,
+    ) -> tuple[
+        tuple[Array, Array],
+        Array | None,
+        Array,
+        Array | None,
+        Array,
+        Array | None,
+    ]:
+        if isinstance(self.target, PreparedRod):
+            native_effort = self.target.effort_space.validate((forces, moments))
+            native_power = self.target.effort_space.pair(
+                native_effort, native_velocity
+            ).real
+            return (
+                native_effort,
+                None,
+                native_power,
+                None,
+                native_power - mechanical_power,
+                None,
+            )
+        if isinstance(self.target, PreparedReducedRod):
+            if not isinstance(rod_state, ReducedRodState):
+                raise TypeError("PreparedReducedRod target requires a ReducedRodState.")
+            native_effort = self.target.native_effort_space.validate((forces, moments))
+            reduced_effort = self.target.lift_effort_pullback_operator(
+                rod_state.coefficients
+            ).mv(native_effort)
+            native_power = self.target.native_effort_space.pair(
+                native_effort, native_velocity
+            ).real
+            reduced_power = self.target.reduced_effort_space.pair(
+                reduced_effort, rod_state.coefficient_velocities
+            ).real
+            return (
+                native_effort,
+                reduced_effort,
+                native_power,
+                reduced_power,
+                native_power - mechanical_power,
+                reduced_power - mechanical_power,
+            )
+        if isinstance(self.target, PreparedFloatingReducedRod):
+            if not isinstance(rod_state, FloatingReducedRodState):
+                raise TypeError(
+                    "PreparedFloatingReducedRod target requires a FloatingReducedRodState."
+                )
+            native_effort = self.target.reduction.native_effort_space.validate(
+                (forces, moments)
+            )
+            reduced_effort = self.target.effort_pullback_operator(rod_state).mv(
+                native_effort
+            )
+            native_power = self.target.reduction.native_effort_space.pair(
+                native_effort, native_velocity
+            ).real
+            reduced_power = self.target.effort_space.pair(
+                reduced_effort, rod_state.velocity
+            ).real
+            return (
+                native_effort,
+                reduced_effort,
+                native_power,
+                reduced_power,
+                native_power - mechanical_power,
+                reduced_power - mechanical_power,
+            )
+        assert_never(self.target)
+
+    def _accumulate_native_efforts_and_power(
+        self,
+        positions: Array,
+        frames: Array,
+        native_velocity: tuple[Array, Array],
+        segment_forces: Array,
+        torques_world: Array,
+        dtype: np.dtype,
+        /,
+    ) -> tuple[Array, Array, Array, Array]:
+        topology = self.rod.plan.segment_node_ids
+        half = jnp.asarray(0.5, dtype=dtype)
+        forces = jnp.zeros_like(positions)
+        forces = forces.at[topology[:, 0]].add(half * segment_forces)
+        forces = forces.at[topology[:, 1]].add(half * segment_forces)
+        moments = ein.contract(
+            "sji,sj->si",
+            frames,
             torques_world,
-            forces,
-            moments,
-            reduced_effort,
-            stored_energy,
+            use_blas=False,
+            precision=_MAGNETIC_PRECISION,
+        )
+        segment_vel = half * (
+            native_velocity[0][topology[:, 0]] + native_velocity[0][topology[:, 1]]
+        )
+        segment_omega_world = ein.contract(
+            "sij,sj->si",
+            frames,
+            native_velocity[1],
+            use_blas=False,
+            precision=_MAGNETIC_PRECISION,
+        )
+        mechanical_power = jnp.sum(segment_forces * segment_vel) + jnp.sum(
+            torques_world * segment_omega_world
+        )
+        return forces, moments, segment_vel, mechanical_power
+
+    def _evaluate_magnetic_status(
+        self,
+        field_sample: MagneticFieldSample,
+        wrench_eval: MagneticWrenchEvaluation,
+        dd_eval: DipoleDipoleEvaluation | None,
+        transition_valid: Array,
+        finite_leaves: tuple[Array | None, ...],
+        power_terms: tuple[Array, Array, Array, Array],
+        virtual_work: tuple[Array, Array, Array | None, Array | None],
+        dtype: np.dtype,
+        /,
+    ) -> tuple[Array, Array, Array, Array]:
+        stored_power, source_power, mechanical_power, power_residual = power_terms
+        native_power, native_residual, reduced_power, reduced_residual = virtual_work
+        position_margin = jnp.min(field_sample.admissibility.margin.astype(dtype))
+        zero_u32 = jnp.asarray(0, dtype=jnp.uint32)
+        field_ok = (
+            jnp.all(field_sample.status_bits == zero_u32)
+            & jnp.all(wrench_eval.admissibility.reason_bits == zero_u32)
+            & jnp.all(wrench_eval.converged)
+        )
+        if dd_eval is not None:
+            position_margin = jnp.minimum(
+                position_margin, jnp.min(dd_eval.admissibility.margin.astype(dtype))
+            )
+            field_ok = field_ok & jnp.all(dd_eval.status_bits == zero_u32)
+        present_leaves = tuple(leaf for leaf in finite_leaves if leaf is not None)
+        finite = _all_finite(*present_leaves)
+        within_domain = (
+            transition_valid
+            & field_ok
+            & (position_margin >= jnp.asarray(0.0, dtype=dtype))
+        )
+        balanced = _power_balanced(
+            power_residual,
             stored_power,
             source_power,
             mechanical_power,
+            tolerance=self.plan.power_tolerance,
+        ) & _power_balanced(
+            native_residual,
             native_power,
-            reduced_power,
-            power_residual,
+            mechanical_power,
+            tolerance=self.plan.power_tolerance,
         )
-        within_domain = transition[6] & (position_margin >= 0.0)
-        balanced = (
-            _power_balanced(
-                power_residual,
-                stored_power,
-                source_power,
-                mechanical_power,
-                tolerance=self.plan.power_tolerance,
-            )
-            & _power_balanced(
-                native_residual,
-                native_power,
-                mechanical_power,
-                tolerance=self.plan.power_tolerance,
-            )
-            & _power_balanced(
+        if reduced_residual is not None and reduced_power is not None:
+            balanced = balanced & _power_balanced(
                 reduced_residual,
                 reduced_power,
                 mechanical_power,
                 tolerance=self.plan.power_tolerance,
             )
+        return position_margin, finite, within_domain, balanced
+
+    def _evaluate_field_and_loads(
+        self,
+        centers: Array,
+        orientations: Array,
+        raw_actuation: MagneticActuationState,
+        time_arr: Array,
+        dtype: np.dtype,
+        /,
+    ) -> _MagneticLoadBundle:
+        field_sample = self.plan.provider.evaluate(centers, raw_actuation, time_arr)
+        wrench_eval, dd_eval = self._evaluate_wrenches(
+            centers, orientations, field_sample, raw_actuation
         )
-        return MagneticActuationEvaluation(
-            candidate_state,
-            transition[1],
-            current_rate,
-            centers,
-            dipoles_world,
+        field = field_sample.field_t.astype(dtype)
+        gradient = field_sample.gradient_t_per_m.astype(dtype)
+        dipoles_world = wrench_eval.moment_world_a_m2.astype(dtype)
+        segment_forces = wrench_eval.force_n.astype(dtype)
+        torques_world = wrench_eval.torque_nm.astype(dtype)
+        stored_energy = jnp.sum(wrench_eval.zeeman_energy_j.astype(dtype))
+        if dd_eval is not None:
+            segment_forces = segment_forces + dd_eval.forces_n.astype(dtype)
+            torques_world = torques_world + dd_eval.torques_nm.astype(dtype)
+            stored_energy = stored_energy + dd_eval.energy_j.astype(dtype)
+        return _MagneticLoadBundle(
+            field_sample,
+            wrench_eval,
+            dd_eval,
             field,
+            gradient,
+            dipoles_world,
             segment_forces,
             torques_world,
+            stored_energy,
+        )
+
+    def _assemble_evaluation(
+        self,
+        act: _ActuationTransitionBundle,
+        centers: Array,
+        loads: _MagneticLoadBundle,
+        efforts: tuple[Array, Array, Array | None],
+        powers: tuple[Array, Array, Array, Array],
+        virtual_work: tuple[Array, Array, Array | None, Array | None],
+        dtype: np.dtype,
+        /,
+    ) -> MagneticActuationEvaluation:
+        forces, moments, reduced_effort = efforts
+        stored_power, source_power, mechanical_power, power_residual = powers
+        native_power, native_residual, reduced_power, reduced_residual = virtual_work
+        leaves = (
+            centers,
+            loads.dipoles_world,
+            loads.field,
+            loads.gradient,
+            loads.segment_forces,
+            loads.torques_world,
             forces,
             moments,
-            reduced_effort,
-            stored_energy,
+            loads.stored_energy,
             stored_power,
             source_power,
             mechanical_power,
             native_power,
-            reduced_power,
             power_residual,
             native_residual,
+            act.requested_rate,
+            act.applied_rate,
+            reduced_effort,
+            reduced_power,
             reduced_residual,
-            transition[3],
-            transition[4],
-            position_margin,
-            transition[5],
-            finite,
-            within_domain,
-            balanced,
-            finite & within_domain & balanced,
-            False,
-            self.actuation_id,
-            self.provenance_id,
+        )
+        position_margin, finite, within_domain, balanced = self._evaluate_magnetic_status(
+            loads.field_sample,
+            loads.wrench_eval,
+            loads.dd_eval,
+            act.transition_valid,
+            leaves,
+            powers,
+            virtual_work,
+            dtype,
+        )
+        return MagneticActuationEvaluation(
+            candidate_state=act.candidate_state,
+            requested_current_rate=act.requested_rate,
+            applied_current_rate=act.applied_rate,
+            segment_centers=centers,
+            segment_moments_world=loads.dipoles_world,
+            magnetic_field=loads.field,
+            magnetic_gradient=loads.gradient,
+            field_sample=loads.field_sample,
+            dipole_dipole_evaluation=loads.dd_eval,
+            segment_forces_world=loads.segment_forces,
+            segment_torques_world=loads.torques_world,
+            native_forces=forces,
+            native_moments=moments,
+            reduced_effort=reduced_effort,
+            stored_energy=loads.stored_energy,
+            stored_power=stored_power,
+            source_power=source_power,
+            mechanical_power=mechanical_power,
+            native_mechanical_power=native_power,
+            reduced_mechanical_power=reduced_power,
+            power_residual=power_residual,
+            native_virtual_work_residual=native_residual,
+            reduced_virtual_work_residual=reduced_residual,
+            source_margin=act.source_margin,
+            candidate_margin=act.candidate_margin,
+            position_margin=position_margin,
+            saturated=act.saturated,
+            finite=finite,
+            within_domain=within_domain,
+            power_balanced=balanced,
+            valid=finite & within_domain & balanced,
+            electrical_power_available=False,
+            actuation_id=self.actuation_id,
+            provenance_id=self.provenance_id,
+        )
+
+    @checked
+    def evaluate(
+        self,
+        rod_state: RodState | ReducedRodState | FloatingReducedRodState,
+        actuation_state: MagneticActuationState = None,
+        command: MagneticCurrentCommand | None = None,
+        time_step: ArrayLike | None = None,
+        /,
+        *,
+        time_s: ArrayLike = 0.0,
+    ) -> MagneticActuationEvaluation:
+        dtype = self._rod_dtype
+        time_arr = jnp.asarray(time_s, dtype=dtype)
+        if time_arr.shape != ():
+            raise ValueError("time_s must be scalar.")
+        act = _ActuationTransitionBundle(
+            *self._resolve_actuation(actuation_state, command, time_step, dtype)
+        )
+        positions, orientations, native_velocity = self._extract_rod_kinematics(rod_state)
+        frames = _rotation_matrices(orientations, 3)
+        topology = self.rod.plan.segment_node_ids
+        half = jnp.asarray(0.5, dtype=dtype)
+        centers = half * (positions[topology[:, 0]] + positions[topology[:, 1]])
+        loads = self._evaluate_field_and_loads(
+            centers, orientations, act.raw_actuation, time_arr, dtype
+        )
+        forces, moments, segment_vel, mechanical_power = (
+            self._accumulate_native_efforts_and_power(
+                positions,
+                frames,
+                native_velocity,
+                loads.segment_forces,
+                loads.torques_world,
+                dtype,
+            )
+        )
+        (
+            _,
+            reduced_effort,
+            native_power,
+            reduced_power,
+            native_residual,
+            reduced_residual,
+        ) = self._pullback_and_power(
+            rod_state, native_velocity, forces, moments, mechanical_power
+        )
+        source_power = self._compute_source_power(
+            centers,
+            loads.dipoles_world,
+            act.raw_actuation,
+            act.applied_rate,
+            time_arr,
+            dtype,
+        )
+        stored_power = self._compute_stored_power(
+            centers,
+            orientations,
+            segment_vel,
+            native_velocity[1],
+            act.raw_actuation,
+            act.applied_rate,
+            time_arr,
+            dtype,
+        )
+        power_residual = stored_power + mechanical_power - source_power
+        return self._assemble_evaluation(
+            act,
+            centers,
+            loads,
+            (forces, moments, reduced_effort),
+            (stored_power, source_power, mechanical_power, power_residual),
+            (native_power, native_residual, reduced_power, reduced_residual),
+            dtype,
         )
 
 
 __all__ = [
-    "AffineMagneticActuationPlan",
     "IntrinsicStrainActuationPlan",
     "IntrinsicStrainActuationState",
     "IntrinsicStrainCandidate",
@@ -2169,8 +2955,10 @@ __all__ = [
     "MagneticActuationEvaluation",
     "MagneticCurrentCommand",
     "MagneticCurrentState",
-    "PreparedAffineMagneticActuation",
+    "MagneticRodActuationPlan",
+    "MagneticRodTargetKind",
     "PreparedIntrinsicStrainActuation",
+    "PreparedMagneticRodActuation",
     "PreparedReducedTubeChamber",
     "PreparedRegulatedReducedTubePressureActuation",
     "PreparedSealedReducedTubePressureActuation",

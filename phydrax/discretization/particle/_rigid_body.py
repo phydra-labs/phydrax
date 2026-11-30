@@ -16,6 +16,7 @@ from jax.typing import ArrayLike
 
 from phydrax.ein import contract
 
+from ..._admissibility import domain_guard, safe_norm
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -521,21 +522,44 @@ def _quaternion_multiply(left: Array, right: Array, /) -> Array:
 
 
 def _normalize_quaternion(value: Array, /) -> Array:
-    norm = jnp.sqrt(jnp.sum(value * value, axis=-1, keepdims=True))
-    normalized = value / jnp.maximum(norm, jnp.finfo(value.dtype).eps)
-    sign = jnp.where(normalized[..., :1] < 0.0, -1.0, 1.0)
-    return normalized * sign
+    """Normalize scalar-first quaternions safely and canonicalize to ``w >= 0``."""
+    dtype = value.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    neg_one = jnp.asarray(-1.0, dtype=dtype)
+    all_finite = jnp.all(jnp.isfinite(value), axis=-1, keepdims=True)
+    norm = safe_norm(value, axis=-1)[..., None]
+    valid = all_finite & (norm > zero)
+    safe_n = domain_guard(valid, norm, one)
+    identity = jnp.broadcast_to(
+        jnp.asarray((1.0, 0.0, 0.0, 0.0), dtype=dtype), value.shape
+    )
+    normalized = jnp.where(valid, value / safe_n, identity)
+    sign = jnp.where(normalized[..., :1] < zero, neg_one, one)
+    return jnp.where(all_finite, normalized * sign, jnp.asarray(jnp.nan, dtype=dtype))
 
 
 def _quaternion_increment(rotation_vector: Array, /) -> Array:
+    """Exponential map ``exp(phi)`` from spatial rotation vector to unit quaternion."""
+    dtype = rotation_vector.dtype
+    half = jnp.asarray(0.5, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    threshold = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
     squared_angle = jnp.sum(rotation_vector * rotation_vector, axis=-1, keepdims=True)
-    threshold = jnp.finfo(rotation_vector.dtype).eps
     safe_angle = jnp.sqrt(jnp.maximum(squared_angle, threshold))
-    exact_scale = jnp.sin(0.5 * safe_angle) / safe_angle
-    series_scale = 0.5 - squared_angle / 48.0 + squared_angle * squared_angle / 3840.0
+    exact_scale = jnp.sin(half * safe_angle) / safe_angle
+    series_scale = (
+        half
+        - squared_angle / jnp.asarray(48.0, dtype=dtype)
+        + squared_angle * squared_angle / jnp.asarray(3840.0, dtype=dtype)
+    )
     scale = jnp.where(squared_angle > threshold, exact_scale, series_scale)
-    exact_scalar = jnp.cos(0.5 * safe_angle)
-    series_scalar = 1.0 - squared_angle / 8.0 + squared_angle * squared_angle / 384.0
+    exact_scalar = jnp.cos(half * safe_angle)
+    series_scalar = (
+        one
+        - squared_angle / jnp.asarray(8.0, dtype=dtype)
+        + squared_angle * squared_angle / jnp.asarray(384.0, dtype=dtype)
+    )
     scalar = jnp.where(squared_angle > threshold, exact_scalar, series_scalar)
     return jnp.concatenate((scalar, scale * rotation_vector), axis=-1)
 

@@ -4,7 +4,7 @@ This page is generated from `phydrax.qualification` declarations. It is an
 inventory, not a release index. Only a trusted signed release index can
 authorize a released support tuple.
 
-Catalog ID: `02ec097214fc721505cc72684e99d0a104918c453c0c32153ce2997d41f3c3f6`
+Catalog ID: `6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8`
 
 ## Dispositions
 
@@ -12,7 +12,7 @@ Catalog ID: `02ec097214fc721505cc72684e99d0a104918c453c0c32153ce2997d41f3c3f6`
 | --- | ---: |
 | released | 0 |
 | candidate | 354 |
-| research | 173 |
+| research | 174 |
 | internal | 5 |
 | retired | 0 |
 
@@ -79,6 +79,7 @@ Catalog ID: `02ec097214fc721505cc72684e99d0a104918c453c0c32153ce2997d41f3c3f6`
 | `application.magnetism` | `phydrax.applications.magnetism` | research | application-research | 0 |
 | `application.marine-dynamics` | `phydrax.applications.marine_dynamics` | research | application-research | 0 |
 | `application.microfluidics` | `phydrax.applications.microfluidics` | research | application-research | 0 |
+| `application.microrobotics` | `phydrax.applications.microrobotics` | research | application-research | 0 |
 | `application.mineral-processing` | `phydrax.applications.mineral_processing` | research | application-research | 0 |
 | `application.neurofluid` | `phydrax.applications.neurofluid` | research | application-research | 0 |
 | `application.neuroscience` | `phydrax.applications.neuroscience` | research | application-research | 0 |

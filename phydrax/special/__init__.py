@@ -21,6 +21,7 @@ from ._dilog import dilog, spence
 from ._faddeeva import dawsn, voigt_profile, wofz
 from ._gegenbauer import gegenbauer_alpha_derivative, gegenbauer_c, gegenbauer_vander
 from ._jacobi import ellipam, ellipj
+from ._langevin import inverse_langevin, langevin, langevin_derivative
 from ._legendre import ellipe, ellipeinc, ellipk, ellipkinc, ellipkm1, ellippi, ellippiinc
 from ._modified_bessel import iv, ive, kv, kve
 from ._normal import (
@@ -73,6 +74,7 @@ __all__ = [
     "hankel1",
     "hankel2",
     "hurwitz_zeta",
+    "inverse_langevin",
     "iv",
     "iv_order_derivative",
     "ive",
@@ -83,6 +85,8 @@ __all__ = [
     "kv_order_derivative",
     "kve",
     "kve_order_derivative",
+    "langevin",
+    "langevin_derivative",
     "normal_cdf",
     "normal_logcdf",
     "normal_logpdf",

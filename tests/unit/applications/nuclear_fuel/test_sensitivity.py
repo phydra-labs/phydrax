@@ -28,6 +28,7 @@ from phydrax.applications.nuclear_fuel import (
 )
 from phydrax.materials import PropertyValidityRange
 from phydrax.observation import CoordinateLayout
+from phydrax.units import KELVIN
 from tests._support.nuclear_fuel import synthetic_model_bundle
 
 
@@ -72,7 +73,7 @@ def checkpoint_tangent() -> _CheckpointTangent:
             diffusivity=(1.0e-12, 1.0e-12),
             henry_constant=(2.0e18, 4.0e18),
             validity=PropertyValidityRange(
-                {"temperature": (293.0, 2500.0, "K")}, source_id=source
+                {"temperature": (293.0, 2500.0, KELVIN)}, source_id=source
             ),
             source_id=source,
         )

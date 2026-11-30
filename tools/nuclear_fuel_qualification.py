@@ -95,6 +95,7 @@ from phydrax.qualification._nuclear_fuel_release_matrix import (
     nuclear_fuel_closure_matrices,
 )
 from phydrax.typing import parse
+from phydrax.units import KELVIN
 
 
 if TYPE_CHECKING:
@@ -307,7 +308,7 @@ def numerical_rod_inputs(
             diffusivity=(1e-20, 1e-20),
             henry_constant=(1e12, 1e12),
             validity=PropertyValidityRange(
-                {"temperature": (293.0, 2500.0, "K")},
+                {"temperature": (293.0, 2500.0, KELVIN)},
                 source_id="synthetic-numerical-verification:helium-transport",
             ),
             source_id="synthetic-numerical-verification:helium-transport",

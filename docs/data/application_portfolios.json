@@ -1,5 +1,5 @@
 {
-  "catalog_id": "02ec097214fc721505cc72684e99d0a104918c453c0c32153ce2997d41f3c3f6",
+  "catalog_id": "6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8",
   "kind": "application-promotion-portfolios",
   "portfolios": [
     {
@@ -513,11 +513,12 @@
         "research-capabilities-present"
       ],
       "capability_ids": [
+        "application.microrobotics",
         "application.robotics"
       ],
       "kind": "application-promotion-portfolio",
       "name": "robotics",
-      "portfolio_id": "5274227d95bfc624f6266f164bb4ca80129545e484fcad1b7dee9285fa917184",
+      "portfolio_id": "0c2156f8ca45dc2e6b029867dde32c102dae53b6df89cde9856969136405e503",
       "profile_ids": [],
       "ready_for_release_review": false
     }

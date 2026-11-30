@@ -30,7 +30,12 @@ from .._certificate import (
     SignReliability,
     ZeroSetAccuracy,
 )
-from .._contracts import GeometryKernel, GeometryKind, GeometrySource
+from .._contracts import (
+    GeometryKernel,
+    GeometryKind,
+    GeometryMassProperties,
+    GeometrySource,
+)
 from .._polygon import signed_area2, validate_simple_polygon
 from .._sampling import (
     bounded_rejection_sample,
@@ -105,7 +110,9 @@ def _ellipsoid_boundary_measure(radii: Array, order: int, /) -> Array:
         ),
         axis=-1,
     )
-    density = jnp.prod(radii) * jnp.linalg.norm(direction / radii, axis=-1)
+    density = jnp.prod(radii) * jnp.linalg.norm(
+        direction / jnp.broadcast_to(radii, direction.shape), axis=-1
+    )
     return jnp.pi * jnp.sum(weights[:, None] * weights[None, :] * density)
 
 
@@ -186,10 +193,10 @@ def _axial_coordinates(
     points: Array, base: Array, axis: Array
 ) -> tuple[Array, Array, Array, Array, Array]:
     first, second, direction, height = _axis_frame(axis)
-    relative = points - base
-    x = jnp.sum(relative * first, axis=-1)
-    y = jnp.sum(relative * second, axis=-1)
-    z = jnp.sum(relative * direction, axis=-1)
+    relative = points - jnp.broadcast_to(base, points.shape)
+    x = jnp.sum(relative * jnp.broadcast_to(first, points.shape), axis=-1)
+    y = jnp.sum(relative * jnp.broadcast_to(second, points.shape), axis=-1)
+    z = jnp.sum(relative * jnp.broadcast_to(direction, points.shape), axis=-1)
     return x, y, z, height, jnp.stack((first, second, direction))
 
 
@@ -787,7 +794,10 @@ class _EllipsoidBoundaryMap(AbstractBoundaryMap):
 
     def map(self, chart_indices: Array, reference: Array, /) -> Array:
         del chart_indices
-        return self.center + self.radii * self._direction(reference)
+        direction = self._direction(reference)
+        return jnp.broadcast_to(self.center, direction.shape) + (
+            jnp.broadcast_to(self.radii, direction.shape) * direction
+        )
 
     def jacobian(self, chart_indices: Array, reference: Array, /) -> Array:
         del chart_indices
@@ -796,7 +806,9 @@ class _EllipsoidBoundaryMap(AbstractBoundaryMap):
             4.0
             * jnp.pi
             * jnp.prod(self.radii)
-            * jnp.linalg.norm(direction / self.radii, axis=-1)
+            * jnp.linalg.norm(
+                direction / jnp.broadcast_to(self.radii, direction.shape), axis=-1
+            )
         )
 
 
@@ -854,7 +866,12 @@ class _EllipsoidKernel(GeometryKernel):
 
     @property
     def capabilities(self) -> frozenset[GeometryCapability]:
-        return _REGION_CAPABILITIES
+        return _REGION_CAPABILITIES | frozenset(
+            {
+                GeometryCapability.SUPPORT_MAP,
+                GeometryCapability.MASS_PROPERTIES,
+            }
+        )
 
     @property
     def field_certificate(self) -> FieldCertificate:
@@ -866,13 +883,49 @@ class _EllipsoidKernel(GeometryKernel):
     def boundary_field(self, state: DesignState, points: Array, /) -> Array:
         points_ = _check_points(points, 3)
         center, radii = self._parameters(state)
-        return (_finite_norm((points_ - center) / radii) - 1.0) * jnp.min(radii)
+        return (
+            _finite_norm(
+                (points_ - jnp.broadcast_to(center, points_.shape))
+                / jnp.broadcast_to(radii, points_.shape)
+            )
+            - 1.0
+        ) * jnp.min(radii)
 
     def contains(self, state: DesignState, points: Array, /) -> Array:
         return self.boundary_field(state, points) <= 0.0
 
     def boundary_normal(self, state: DesignState, points: Array, /) -> Array:
         return _normal_from_field(self, state, points)
+
+    def support_map(self, state: DesignState, directions: Array, /) -> Array:
+        direction = _check_points(directions, 3)
+        center, radii = self._parameters(state)
+        radii_b = jnp.broadcast_to(radii, direction.shape)
+        scaled = radii_b * direction
+        norm = _finite_norm(scaled)
+        nonzero = norm > 0.0
+        safe_norm = jnp.where(nonzero, norm, jnp.ones_like(norm))
+        fallback = jnp.zeros_like(direction).at[..., 0].set(radii[0])
+        offset = jnp.where(
+            nonzero[..., None],
+            (radii_b * scaled) / safe_norm[..., None],
+            fallback,
+        )
+        return jnp.broadcast_to(center, direction.shape) + offset
+
+    def mass_properties(self, state: DesignState, /) -> GeometryMassProperties:
+        center, radii = self._parameters(state)
+        volume = self.measure(state)
+        sq = radii * radii
+        diagonal = (
+            0.2
+            * volume
+            * jnp.asarray(
+                [sq[1] + sq[2], sq[0] + sq[2], sq[0] + sq[1]],
+                dtype=radii.dtype,
+            )
+        )
+        return GeometryMassProperties(volume, center, jnp.diag(diagonal))
 
     def bounds(self, state: DesignState, /) -> Array:
         center, radii = self._parameters(state)
@@ -1144,26 +1197,31 @@ class _CylinderBoundaryMap(AbstractBoundaryMap):
 
     def map(self, chart_indices: Array, reference: Array, /) -> Array:
         first, second, direction, height = _axis_frame(self.axis)
+        shape = (*reference.shape[:-1], 3)
+        base_b = jnp.broadcast_to(self.base, shape)
+        axis_b = jnp.broadcast_to(self.axis, shape)
+        first_b = jnp.broadcast_to(first, shape)
+        second_b = jnp.broadcast_to(second, shape)
         theta = self.angle * reference[..., 0]
         radial_direction = (
-            jnp.cos(theta)[..., None] * first + jnp.sin(theta)[..., None] * second
+            jnp.cos(theta)[..., None] * first_b + jnp.sin(theta)[..., None] * second_b
         )
-        side = (
-            self.base + reference[..., 1:2] * self.axis + self.radius * radial_direction
-        )
+        side = base_b + reference[..., 1:2] * axis_b + self.radius * radial_direction
         rho = self.radius * jnp.sqrt(reference[..., 1])
         disk = rho[..., None] * radial_direction
-        bottom = self.base + disk
-        top = self.base + self.axis + disk
+        bottom = base_b + disk
+        top = base_b + axis_b + disk
         radial0 = (
-            self.base
-            + reference[..., :1] * self.axis
-            + reference[..., 1:2] * self.radius * first
+            base_b
+            + reference[..., :1] * axis_b
+            + reference[..., 1:2] * self.radius * first_b
         )
-        end_direction = jnp.cos(self.angle) * first + jnp.sin(self.angle) * second
+        end_direction = jnp.broadcast_to(
+            jnp.cos(self.angle) * first + jnp.sin(self.angle) * second, shape
+        )
         radial1 = (
-            self.base
-            + reference[..., :1] * self.axis
+            base_b
+            + reference[..., :1] * axis_b
             + reference[..., 1:2] * self.radius * end_direction
         )
         result = jnp.where((chart_indices == 0)[..., None], side, bottom)
@@ -1275,7 +1333,14 @@ class _CylinderKernel(GeometryKernel):
 
     @property
     def capabilities(self) -> frozenset[GeometryCapability]:
-        return _EXACT_REGION_CAPABILITIES if self.full else _REGION_CAPABILITIES
+        if self.full:
+            return _EXACT_REGION_CAPABILITIES | frozenset(
+                {
+                    GeometryCapability.SUPPORT_MAP,
+                    GeometryCapability.MASS_PROPERTIES,
+                }
+            )
+        return _REGION_CAPABILITIES
 
     @property
     def field_certificate(self) -> FieldCertificate:
@@ -1355,6 +1420,48 @@ class _CylinderKernel(GeometryKernel):
         height = _finite_norm(axis)
         area = angle * radius * height + angle * radius**2
         return area if self.full else area + 2.0 * radius * height
+
+    def support_map(self, state: DesignState, directions: Array, /) -> Array:
+        if not self.full:
+            raise NotImplementedError(
+                "Support mapping is available only for full cylinders."
+            )
+        direction = _check_points(directions, 3)
+        base, axis, radius, _ = self._parameters(state)
+        height = _finite_norm(axis)
+        unit_axis = axis / jnp.maximum(height, jnp.finfo(axis.dtype).eps)
+        midpoint = base + 0.5 * axis
+        unit_axis_b = jnp.broadcast_to(unit_axis, direction.shape)
+        half_axis_b = jnp.broadcast_to(0.5 * axis, direction.shape)
+        d_axial = jnp.sum(direction * unit_axis_b, axis=-1)
+        d_perp = direction - d_axial[..., None] * unit_axis_b
+        perp_norm = _finite_norm(d_perp)
+        perp_nonzero = perp_norm > 0.0
+        safe_perp = jnp.where(perp_nonzero, perp_norm, jnp.ones_like(perp_norm))
+        radial_offset = jnp.where(
+            perp_nonzero[..., None],
+            radius * d_perp / safe_perp[..., None],
+            jnp.zeros_like(direction),
+        )
+        axial_offset = jnp.sign(d_axial)[..., None] * half_axis_b
+        return jnp.broadcast_to(midpoint, direction.shape) + axial_offset + radial_offset
+
+    def mass_properties(self, state: DesignState, /) -> GeometryMassProperties:
+        if not self.full:
+            raise NotImplementedError(
+                "Mass properties are available only for full cylinders."
+            )
+        base, axis, radius, _ = self._parameters(state)
+        height = _finite_norm(axis)
+        unit_axis = axis / jnp.maximum(height, jnp.finfo(axis.dtype).eps)
+        volume = jnp.pi * radius * radius * height
+        centroid = base + 0.5 * axis
+        i_par = 0.5 * volume * radius * radius
+        i_perp = volume * (0.25 * radius * radius + (height * height) / 12.0)
+        inertia = i_perp * jnp.eye(3, dtype=radius.dtype) + (i_par - i_perp) * jnp.outer(
+            unit_axis, unit_axis
+        )
+        return GeometryMassProperties(volume, centroid, inertia)
 
     def sample_interior(
         self,

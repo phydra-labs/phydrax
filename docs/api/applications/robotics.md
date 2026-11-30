@@ -37,11 +37,22 @@ and closed kinematic loops (`loop_joints`), with every root declared as a
 physical body of strictly positive mass (`nq != nv` whenever floating roots,
 `ball` joints, or spherical `d6` joints are present). Tendons and stateful
 actuators remain outside this profile and are refused. `model.prepare()` returns
-`PreparedNativeRobotModel`, binding every owner and the lifted-coordinate
-winding owner to the same reference. `RobotNameIDMap` assigns deterministic
-signed 64-bit sorted-name IDs; `NativeRobotModelManifest` records counts
-(including `root_count`, `ball_count`, `d6_count`, `loop_joint_count`,
-`mimic_count`, `armature_count`, `drive_count`, `friction_joint_count`, and
+`PreparedNativeRobotModel`, binding every owner (including optional
+`prepared_armature` from `model.armature`) and the lifted-coordinate winding
+owner to the same reference. `graft_rigid_payload` merges a rigid tool or
+magnet payload onto an existing body frame by exact parallel-axis composition,
+and `mount_spinner_rotor` attaches a dynamic continuous-hinge spinning rotor
+(such as a rotating permanent magnet) with rotating centrifugal imbalance checks
+(when `max_spin_rate_rad_s > 0`). For standalone RL + back-EMF electromechanical
+joint actuation, `ElectromechanicalJointMotorPlan` binds a
+`phydrax.circuit.CoupledInductancePlan` or `PreparedCoupledInductance` to
+selected articulation joints and prepares `PreparedElectromechanicalJointMotors`
+with both dynamic implicit-Euler stepping (`step_dynamic`, returning
+`ElectromechanicalMotorStepResult`) and quasistatic evaluation
+(`evaluate_quasistatic`). `RobotNameIDMap` assigns deterministic signed 64-bit
+sorted-name IDs; `NativeRobotModelManifest` records counts (including
+`root_count`, `ball_count`, `d6_count`, `loop_joint_count`, `mimic_count`,
+`armature_count`, `drive_count`, `friction_joint_count`, and
 `velocity_limit_count`), executed capabilities, and component identities of
 `model.model_id`.
 
@@ -76,7 +87,12 @@ properties are removed:
 `parse_urdf_text`/`parse_urdf_file` return `RobotAdaptation[URDFFormatEvidence]`.
 URDF supplies no contact law, actuator or physical stop: callers declare
 `URDFCollisionPolicy` (materials, link materials, `URDFStaticPlane` planes,
-exclusions), explicit `URDFJointMotor` mappings and
+exclusions), explicit `URDFJointMotor` mappings,
+`transmissions="parse"` (`URDFTransmissionPolicy = Literal["drop", "parse"]`;
+default `"drop"`) with optional `actuator_rotor_inertias` to parse
+`<transmission>` mechanical reductions into `URDFTransmissionEvidence` and
+reflected rotor inertia `N² I_rotor` lowered into `JointArmaturePlan`
+(`model.armature`), and
 `joint_stops="native-unilateral-stops"` (`URDFJointStopPolicy`; the default
 `"evidence-only"` records bounds without stops). Only URDF `<sphere>` collisions
 are lowered (`URDFCollisionEvidence`); boxes, cylinders and meshes are

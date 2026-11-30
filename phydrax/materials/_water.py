@@ -42,6 +42,7 @@ from jax.typing import ArrayLike
 from .._dtype_names import inexact_result_type
 from .._strict import StrictModule
 from ..ein import contract
+from ..units import KELVIN, PASCAL
 from ._validity import PropertyValidityRange
 
 
@@ -604,9 +605,9 @@ IAPWS97_LIQUID_RANGE = PropertyValidityRange(
         "temperature": (
             _REGION1_MINIMUM_TEMPERATURE,
             _REGION1_MAXIMUM_TEMPERATURE,
-            "K",
+            KELVIN,
         ),
-        "pressure": (_REGION1_MINIMUM_PRESSURE, _REGION1_MAXIMUM_PRESSURE, "Pa"),
+        "pressure": (_REGION1_MINIMUM_PRESSURE, _REGION1_MAXIMUM_PRESSURE, PASCAL),
     },
     source_id="iapws-r7-97-2012:region-1",
 )

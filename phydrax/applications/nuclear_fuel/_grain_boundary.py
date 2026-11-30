@@ -35,6 +35,7 @@ from ._gas_math import (
     host_parameters,
     positive_quadratic_root,
 )
+from ._specification import MEGAWATT_DAY_PER_KILOGRAM_HM
 
 
 # Ainscough et al. (1973) rate constant is quoted in um^2/h.
@@ -247,7 +248,7 @@ class AinscoughGrainGrowth(StrictModule):
         # Default drag validity: the operating burnup interval, not a fitted range.
         self.drag_validity = (
             PropertyValidityRange(
-                {"burnup_mwd_per_kghm": (0.0, 130.0, "MWd/kgHM")},
+                {"burnup_mwd_per_kghm": (0.0, 130.0, MEGAWATT_DAY_PER_KILOGRAM_HM)},
                 source_id=f"{drag_source_id}:declared-operating-interval",
             )
             if drag_validity is None

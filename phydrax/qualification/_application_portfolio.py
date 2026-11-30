@@ -80,7 +80,7 @@ _PORTFOLIO_PATTERNS = {
         "systems_biology",
     ),
     "finance": ("finance",),
-    "robotics": ("robotics",),
+    "robotics": ("robotics", "microrobotics"),
 }
 
 

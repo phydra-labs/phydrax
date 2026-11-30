@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import cos, inf, isfinite, isnan, sin
 from pathlib import Path
-from typing import assert_never, get_args, Literal, Never
+from typing import assert_never, final, get_args, Literal, Never
 
 import equinox as eqx
 import numpy as np
@@ -34,6 +34,7 @@ from ..._trainable import NonTrainableState
 from ...discretization.contact._articulated_geometry import ArticulatedPrimitiveKind
 from ...discretization.particle._articulated_kinematics import ArticulationRootMotion
 from ...discretization.particle._rigid_joint_laws import (
+    JointArmaturePlan,
     JointFrictionPlan,
     ScalarJointDampingPlan,
     ScalarJointMotorPlan,
@@ -92,6 +93,7 @@ type _URDFJointKind = Literal[
 _SUPPORTED_JOINT_KINDS: frozenset[str] = frozenset(get_args(_URDFJointKind.__value__))
 type _URDFRootPolicy = Literal["fixed_world", "floating", "reject_unpinned"]
 type URDFJointStopPolicy = Literal["evidence-only", "native-unilateral-stops"]
+type URDFTransmissionPolicy = Literal["drop", "parse"]
 _URDF_BASE_CAPABILITIES = (
     AdapterCapability("robot.connected-oriented-tree"),
     AdapterCapability("robot.inertial-rigid-links"),
@@ -127,11 +129,15 @@ _VISUAL_CAPABILITY_ID = AdapterCapability("robot.visual-description").capability
 _COLLISION_CAPABILITY = AdapterCapability("robot.collision-geometry")
 _ACTUATION_CAPABILITY = AdapterCapability("robot.actuation-mapping")
 _STOP_CAPABILITY = AdapterCapability("robot.unilateral-joint-stops")
+_ARMATURE_CAPABILITY = AdapterCapability("robot.joint-armature")
 _COLLISION_CAPABILITY_ID = _COLLISION_CAPABILITY.capability_id
 _ACTUATION_CAPABILITY_ID = _ACTUATION_CAPABILITY.capability_id
 _FRICTION_CAPABILITY_ID = _FRICTION_CAPABILITY.capability_id
 _MIMIC_CAPABILITY_ID = _MIMIC_CAPABILITY.capability_id
 _IDENTITY_ORIENTATION = (1.0, 0.0, 0.0, 0.0)
+_SIMPLE_TRANSMISSION_TYPES = frozenset(
+    ("SimpleTransmission", "transmission_interface/SimpleTransmission")
+)
 
 
 class URDFLinkEvidence(StrictModule, NonTrainableState):
@@ -316,6 +322,19 @@ class URDFCollisionPolicy(StrictModule, NonTrainableState):
         self.exclude_jointed_links = bool(exclude_jointed_links)
 
 
+@final
+class URDFTransmissionEvidence(StrictModule, NonTrainableState):
+    """One parsed URDF ``<SimpleTransmission>`` and its reflected rotor armature."""
+
+    name: str = eqx.field(static=True)
+    transmission_type: str = eqx.field(static=True)
+    joint: str = eqx.field(static=True)
+    actuator: str = eqx.field(static=True)
+    mechanical_reduction: float = eqx.field(static=True)
+    rotor_inertia_kg_m2: float = eqx.field(static=True)
+    reflected_armature_kg_m2: float = eqx.field(static=True)
+
+
 class URDFFormatEvidence(AbstractRobotSourceEvidence):
     """Auditable format, security, topology, mapping, and frame evidence."""
 
@@ -329,6 +348,7 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
     resource_manifest: ResourceManifest = eqx.field(static=True)
     root_policy: _URDFRootPolicy = eqx.field(static=True)
     joint_stop_policy: URDFJointStopPolicy = eqx.field(static=True)
+    transmission_policy: URDFTransmissionPolicy = eqx.field(static=True)
     root_link: str = eqx.field(static=True)
     link_count: int = eqx.field(static=True)
     joint_count: int = eqx.field(static=True)
@@ -338,6 +358,7 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
     joints: tuple[URDFJointEvidence, ...]
     collisions: tuple[URDFCollisionEvidence, ...]
     motors: tuple[URDFJointMotor, ...]
+    transmissions: tuple[URDFTransmissionEvidence, ...]
     execution_policy: tuple[str, ...] = eqx.field(static=True)
     loss_paths: tuple[str, ...] = eqx.field(static=True)
     source_id: str = eqx.field(static=True)
@@ -361,11 +382,15 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
         source_id: str,
         target_id: str,
         /,
+        *,
+        transmission_policy: URDFTransmissionPolicy = "drop",
+        transmissions: Sequence[URDFTransmissionEvidence] = (),
     ) -> None:
         links_ = tuple(links)
         joints_ = tuple(joints)
         collisions_ = tuple(collisions)
         motors_ = tuple(motors)
+        transmissions_ = tuple(transmissions)
         manifest = resource.manifest
         policies = (
             "host-only parsing",
@@ -375,6 +400,7 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
             "plugin execution disabled",
             "URDF joint damping executed as native viscous damping",
             f"URDF position limits lowered as {joint_stop_policy}",
+            f"URDF transmissions handled as {transmission_policy}",
             "motors only from explicit caller joint mappings",
             "collision spheres only under an explicit native contact policy",
             f"root interpretation explicitly selected as {root_policy}",
@@ -390,6 +416,7 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
         self.resource_manifest = manifest
         self.root_policy = root_policy
         self.joint_stop_policy = joint_stop_policy
+        self.transmission_policy = transmission_policy
         self.root_link = root_link
         self.link_count = len(links_)
         self.joint_count = len(joints_)
@@ -399,6 +426,7 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
         self.joints = joints_
         self.collisions = collisions_
         self.motors = motors_
+        self.transmissions = transmissions_
         self.execution_policy = policies
         self.loss_paths = paths
         self.source_id = source_id
@@ -414,6 +442,7 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
                 "resource_manifest": manifest.manifest_id,
                 "root_policy": root_policy,
                 "joint_stop_policy": joint_stop_policy,
+                "transmission_policy": transmission_policy,
                 "root_link": root_link,
                 "link_mapping": link_ids.mapping_id,
                 "joint_mapping": joint_ids.mapping_id,
@@ -421,6 +450,9 @@ class URDFFormatEvidence(AbstractRobotSourceEvidence):
                 "joints": [_joint_evidence_payload(item) for item in joints_],
                 "collisions": [_collision_evidence_payload(item) for item in collisions_],
                 "motors": [_motor_evidence_payload(item) for item in motors_],
+                "transmissions": [
+                    _transmission_evidence_payload(item) for item in transmissions_
+                ],
                 "execution_policy": list(policies),
                 "loss_paths": list(paths),
                 "source_id": source_id,
@@ -490,12 +522,22 @@ class _JointRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class _TransmissionRecord:
+    name: str
+    transmission_type: str
+    joint: str
+    actuator: str
+    mechanical_reduction: float
+
+
+@dataclass(frozen=True, slots=True)
 class _ParsedURDF:
     robot_name: str
     links: tuple[_LinkRecord, ...]
     joints: tuple[_JointRecord, ...]
     root_link: str
     traversal: tuple[_JointRecord, ...]
+    transmissions: tuple[_TransmissionRecord, ...]
     losses: tuple[AdapterLoss, ...]
 
 
@@ -1171,6 +1213,157 @@ def _parse_joint(element: ET.Element, losses: _LossAccumulator, /) -> _JointReco
     )
 
 
+def _parse_text_leaf(element: ET.Element, path: str, losses: _LossAccumulator, /) -> str:
+    _attribute_losses(element, frozenset(), path, losses)
+    _unknown_child_losses(element, frozenset(), path, losses)
+    for child in element:
+        if child.tail is not None and child.tail.strip():
+            _fail(AdapterStatus.MALFORMED_SOURCE, f"{path} cannot contain mixed text.")
+    text = "" if element.text is None else element.text.strip()
+    if not text:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"{path} requires non-empty text.")
+    return text
+
+
+def _parse_transmission(
+    element: ET.Element,
+    index: int,
+    losses: _LossAccumulator,
+    joints_by_name: Mapping[str, _JointRecord],
+    /,
+) -> _TransmissionRecord:
+    name = _required_attribute(element, "name", f"/robot/transmission/{index}")
+    path = f"/robot/transmissions/{_pointer(name)}"
+    _check_leaf_text(element, path)
+    _attribute_losses(element, frozenset(("name",)), path, losses)
+    _unknown_child_losses(
+        element,
+        frozenset(("type", "joint", "actuator", "mechanicalReduction")),
+        path,
+        losses,
+    )
+    type_el = _single_child(element, "type", path, required=True)
+    if type_el is None:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"{path}/type is required.")
+    tx_type = _parse_text_leaf(type_el, f"{path}/type", losses)
+    if tx_type not in _SIMPLE_TRANSMISSION_TYPES:
+        _fail(
+            AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+            f"{path}/type {tx_type!r} is outside the supported SimpleTransmission profile.",
+        )
+    joint_el = _single_child(element, "joint", path, required=True)
+    actuator_el = _single_child(element, "actuator", path, required=True)
+    if joint_el is None or actuator_el is None:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"{path} requires <joint> and <actuator>.")
+    joint_path = f"{path}/joint"
+    _check_leaf_text(joint_el, joint_path)
+    _attribute_losses(joint_el, frozenset(("name",)), joint_path, losses)
+    _unknown_child_losses(joint_el, frozenset(("hardwareInterface",)), joint_path, losses)
+    joint_name = _required_attribute(joint_el, "name", joint_path)
+    joint_record = joints_by_name.get(joint_name)
+    if joint_record is None or joint_record.kind not in (
+        "revolute",
+        "continuous",
+        "prismatic",
+    ):
+        _fail(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            f"{joint_path} must reference a declared revolute, continuous, or "
+            f"prismatic joint; got {joint_name!r}.",
+        )
+    actuator_path = f"{path}/actuator"
+    _check_leaf_text(actuator_el, actuator_path)
+    _attribute_losses(actuator_el, frozenset(("name",)), actuator_path, losses)
+    _unknown_child_losses(
+        actuator_el,
+        frozenset(("hardwareInterface", "mechanicalReduction")),
+        actuator_path,
+        losses,
+    )
+    actuator_name = _required_attribute(actuator_el, "name", actuator_path)
+    act_red = _single_child(
+        actuator_el, "mechanicalReduction", actuator_path, required=False
+    )
+    top_red = _single_child(element, "mechanicalReduction", path, required=False)
+    if act_red is not None and top_red is not None:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{path} cannot declare mechanicalReduction in both actuator and transmission.",
+        )
+    red_el = act_red if act_red is not None else top_red
+    if red_el is None:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{path} requires a <mechanicalReduction> element.",
+        )
+    red_path = (
+        f"{actuator_path}/mechanicalReduction"
+        if act_red is not None
+        else f"{path}/mechanicalReduction"
+    )
+    reduction = _float(_parse_text_leaf(red_el, red_path, losses), red_path)
+    if reduction == 0.0:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{red_path} must be nonzero.",
+        )
+    return _TransmissionRecord(name, tx_type, joint_name, actuator_name, reduction)
+
+
+def _parse_transmissions(
+    root: ET.Element,
+    transmission_policy: URDFTransmissionPolicy,
+    joints: tuple[_JointRecord, ...],
+    losses: _LossAccumulator,
+    /,
+) -> tuple[_TransmissionRecord, ...]:
+    match transmission_policy:
+        case "drop":
+            for index, transmission in enumerate(_children(root, "transmission")):
+                del transmission
+                losses.append(
+                    _loss(
+                        f"/robot/transmission/{index}",
+                        "URDF transmissions and actuator mappings are not represented "
+                        "by the native articulation target.",
+                        changes_interpretation=True,
+                        category="dropped",
+                        affected_capability_ids=(_ACTUATION_CAPABILITY_ID,),
+                    )
+                )
+            return ()
+        case "parse":
+            joints_by_name = {joint.name: joint for joint in joints}
+            seen_tx_names: set[str] = set()
+            seen_tx_joints: set[str] = set()
+            seen_tx_actuators: set[str] = set()
+            parsed: list[_TransmissionRecord] = []
+            for index, transmission in enumerate(_children(root, "transmission")):
+                record = _parse_transmission(transmission, index, losses, joints_by_name)
+                if record.name in seen_tx_names:
+                    _fail(
+                        AdapterStatus.INCONSISTENT_SOURCE,
+                        f"Duplicate URDF transmission name {record.name!r}.",
+                    )
+                if record.joint in seen_tx_joints:
+                    _fail(
+                        AdapterStatus.INCONSISTENT_SOURCE,
+                        f"Multiple URDF SimpleTransmissions target joint {record.joint!r}.",
+                    )
+                if record.actuator in seen_tx_actuators:
+                    _fail(
+                        AdapterStatus.INCONSISTENT_SOURCE,
+                        f"Duplicate URDF transmission actuator name {record.actuator!r}.",
+                    )
+                seen_tx_names.add(record.name)
+                seen_tx_joints.add(record.joint)
+                seen_tx_actuators.add(record.actuator)
+                parsed.append(record)
+            return tuple(sorted(parsed, key=lambda item: item.name))
+        case unknown:
+            assert_never(unknown)
+
+
 def _validate_mimic_graph(joints: tuple[_JointRecord, ...], /) -> None:
     by_name = {joint.name: joint for joint in joints}
     leaders: dict[str, str] = {}
@@ -1276,7 +1469,11 @@ def _validate_tree_topology(
 
 
 def _parse_tree(
-    root: ET.Element, max_losses: int, collision_requested: bool, /
+    root: ET.Element,
+    max_losses: int,
+    collision_requested: bool,
+    transmission_policy: URDFTransmissionPolicy,
+    /,
 ) -> _ParsedURDF:
     if _tag_name(root) != "robot":
         _fail(
@@ -1318,23 +1515,14 @@ def _parse_tree(
                 affected_capability_ids=(_VISUAL_CAPABILITY_ID,),
             )
         )
-    for index, transmission in enumerate(_children(root, "transmission")):
-        del transmission
-        losses.append(
-            _loss(
-                f"/robot/transmission/{index}",
-                "URDF transmissions and actuator mappings are not represented by the native articulation target.",
-                changes_interpretation=True,
-                category="dropped",
-                affected_capability_ids=(_ACTUATION_CAPABILITY_ID,),
-            )
-        )
+    parsed_transmissions = _parse_transmissions(root, transmission_policy, joints, losses)
     return _ParsedURDF(
         robot_name,
         tuple(sorted(links, key=lambda item: item.name)),
         tuple(sorted(joints, key=lambda item: item.name)),
         root_name,
         traversal,
+        parsed_transmissions,
         tuple(sorted(losses.items, key=lambda item: (item.path, item.loss_id))),
     )
 
@@ -1579,6 +1767,20 @@ def _collision_evidence_payload(item: URDFCollisionEvidence, /) -> dict[str, obj
         "origin_rpy_rad": list(item.origin_rpy_rad),
         "center_in_body_frame_m": list(item.center_in_body_frame_m),
         "material_id": item.material_id,
+    }
+
+
+def _transmission_evidence_payload(
+    item: URDFTransmissionEvidence, /
+) -> dict[str, object]:
+    return {
+        "name": item.name,
+        "transmission_type": item.transmission_type,
+        "joint": item.joint,
+        "actuator": item.actuator,
+        "mechanical_reduction": item.mechanical_reduction,
+        "rotor_inertia_kg_m2": item.rotor_inertia_kg_m2,
+        "reflected_armature_kg_m2": item.reflected_armature_kg_m2,
     }
 
 
@@ -1955,6 +2157,91 @@ def _collision_components(
     return plan, evidence
 
 
+def _validated_actuator_rotor_inertias(
+    actuator_rotor_inertias: Mapping[str, float] | None,
+    known_actuators: set[str],
+    /,
+) -> dict[str, float]:
+    if actuator_rotor_inertias is None:
+        return {}
+    inertias: dict[str, float] = {}
+    for name, value in actuator_rotor_inertias.items():
+        key = str(name)
+        if not key:
+            raise ValueError("actuator_rotor_inertias keys must be non-empty strings.")
+        if isinstance(value, (bool, np.bool_)):
+            raise TypeError(
+                f"Rotor inertia for actuator {key!r} must be a real float, not bool."
+            )
+        inertia = float(value)
+        if not isfinite(inertia) or inertia < 0.0:
+            raise ValueError(
+                f"Rotor inertia for actuator {key!r} must be finite and nonnegative."
+            )
+        inertias[key] = inertia
+    unknown = sorted(set(inertias) - known_actuators)
+    if unknown:
+        raise ValueError(
+            f"actuator_rotor_inertias names unknown transmission actuators {unknown!r}."
+        )
+    return inertias
+
+
+def _transmission_components(
+    parsed: _ParsedURDF,
+    joint_ids: RobotNameIDMap,
+    transmission_policy: URDFTransmissionPolicy,
+    actuator_rotor_inertias: Mapping[str, float] | None,
+    /,
+) -> tuple[tuple[URDFTransmissionEvidence, ...], JointArmaturePlan | None]:
+    match transmission_policy:
+        case "drop":
+            if actuator_rotor_inertias is not None:
+                raise ValueError(
+                    "actuator_rotor_inertias requires transmissions='parse'."
+                )
+            return (), None
+        case "parse":
+            known_actuators = {tx.actuator for tx in parsed.transmissions}
+            inertias = _validated_actuator_rotor_inertias(
+                actuator_rotor_inertias, known_actuators
+            )
+            evidence: list[URDFTransmissionEvidence] = []
+            armature_entries: list[tuple[int, float]] = []
+            for tx in parsed.transmissions:
+                rotor_inertia = inertias.get(tx.actuator, 0.0)
+                reflected = (
+                    tx.mechanical_reduction * tx.mechanical_reduction
+                ) * rotor_inertia
+                evidence.append(
+                    URDFTransmissionEvidence(
+                        tx.name,
+                        tx.transmission_type,
+                        tx.joint,
+                        tx.actuator,
+                        tx.mechanical_reduction,
+                        rotor_inertia,
+                        reflected,
+                    )
+                )
+                if reflected > 0.0:
+                    armature_entries.append(
+                        (int(joint_ids.id_for_name(tx.joint)), reflected)
+                    )
+            if not armature_entries:
+                return tuple(evidence), None
+            armature_entries.sort(key=lambda item: item[0])
+            plan = JointArmaturePlan(
+                np.asarray([item[1] for item in armature_entries], dtype=np.float64),
+                joint_ids=np.asarray(
+                    [item[0] for item in armature_entries], dtype=np.int64
+                ),
+            )
+            return tuple(evidence), plan
+        case unknown:
+            assert_never(unknown)
+
+
 def _requirements_and_capabilities(
     *,
     root_motion: ArticulationRootMotion,
@@ -1965,6 +2252,7 @@ def _requirements_and_capabilities(
     motors: bool,
     stops: bool,
     collision: bool,
+    armature: bool,
 ) -> tuple[tuple[AdapterRequirement, ...], tuple[AdapterCapability, ...]]:
     capabilities = list(_URDF_BASE_CAPABILITIES)
     match root_motion:
@@ -1982,6 +2270,7 @@ def _requirements_and_capabilities(
         (motors, _ACTUATION_CAPABILITY),
         (stops, _STOP_CAPABILITY),
         (collision, _COLLISION_CAPABILITY),
+        (armature, _ARMATURE_CAPABILITY),
     )
     capabilities.extend(cap for present, cap in optional if present)
     requirements = tuple(
@@ -2073,6 +2362,7 @@ def _build_urdf_report(
     root_policy: _URDFRootPolicy,
     root_motion: ArticulationRootMotion,
     joint_stop_policy: URDFJointStopPolicy,
+    transmission_policy: URDFTransmissionPolicy,
     collision: RobotCollisionGeometryPlan | None,
     losses: tuple[AdapterLoss, ...],
     requirements: tuple[AdapterRequirement, ...],
@@ -2085,6 +2375,8 @@ def _build_urdf_report(
         "coordinates": "SI",
         "joint-stops": joint_stop_policy,
     }
+    if transmission_policy == "parse":
+        target_qualifiers["transmissions"] = "parse"
     if collision is not None:
         target_qualifiers["contact-law"] = collision.contact_law
     return AdapterReport(
@@ -2174,6 +2466,7 @@ def _finalize_urdf_adaptation(
     root_policy: _URDFRootPolicy,
     root_motion: ArticulationRootMotion,
     joint_stop_policy: URDFJointStopPolicy,
+    transmission_policy: URDFTransmissionPolicy,
     collision: RobotCollisionGeometryPlan | None,
     collision_requested: bool,
     applied_waivers: tuple[AdapterWaiver, ...],
@@ -2187,6 +2480,7 @@ def _finalize_urdf_adaptation(
         motors=model.motors is not None,
         stops=joint_stop_policy == "native-unilateral-stops",
         collision=collision_requested,
+        armature=model.armature is not None,
     )
     negotiation = negotiate_adapter(
         requirements, capabilities, losses=parsed.losses, waivers=applied_waivers
@@ -2198,6 +2492,7 @@ def _finalize_urdf_adaptation(
         root_policy=root_policy,
         root_motion=root_motion,
         joint_stop_policy=joint_stop_policy,
+        transmission_policy=transmission_policy,
         collision=collision,
         losses=parsed.losses,
         requirements=requirements,
@@ -2228,6 +2523,8 @@ def _adapt(
     root_policy: _URDFRootPolicy,
     root_motion: ArticulationRootMotion,
     joint_stop_policy: URDFJointStopPolicy,
+    transmission_policy: URDFTransmissionPolicy,
+    actuator_rotor_inertias: Mapping[str, float] | None,
     motors: Sequence[URDFJointMotor],
     collision_policy: URDFCollisionPolicy | None,
     waivers: Sequence[AdapterWaiver],
@@ -2251,6 +2548,9 @@ def _adapt(
     collision, collision_evidence = _collision_components(
         collision_policy, parsed, link_ids
     )
+    transmission_evidence, armature_plan = _transmission_components(
+        parsed, joint_ids, transmission_policy, actuator_rotor_inertias
+    )
     model = lower_native_robot_tree(
         parsed.robot_name,
         link_ids,
@@ -2269,6 +2569,7 @@ def _adapt(
         stops=_stop_plan(parsed, joint_ids, joint_stop_policy),
         collision=collision,
         mimics=_mimic_plan(parsed, joint_ids),
+        armature=armature_plan,
         joint_friction=_friction_plan(parsed, joint_ids),
         velocity_limits=_velocity_limit_plan(parsed, joint_ids),
     )
@@ -2288,6 +2589,8 @@ def _adapt(
         tuple(loss.path for loss in parsed.losses),
         source_id,
         model.model_id,
+        transmission_policy=transmission_policy,
+        transmissions=transmission_evidence,
     )
     return _finalize_urdf_adaptation(
         parsed=parsed,
@@ -2297,6 +2600,7 @@ def _adapt(
         root_policy=root_policy,
         root_motion=root_motion,
         joint_stop_policy=joint_stop_policy,
+        transmission_policy=transmission_policy,
         collision=collision,
         collision_requested=collision_policy is not None,
         applied_waivers=applied_waivers,
@@ -2307,6 +2611,8 @@ def _adapt_resource(
     resource: BoundedResource,
     root_policy: _URDFRootPolicy,
     joint_stop_policy: URDFJointStopPolicy,
+    transmission_policy: URDFTransmissionPolicy,
+    actuator_rotor_inertias: Mapping[str, float] | None,
     motors: Sequence[URDFJointMotor],
     collision: URDFCollisionPolicy | None,
     waivers: Sequence[AdapterWaiver],
@@ -2316,7 +2622,12 @@ def _adapt_resource(
     if collision is not None and not isinstance(collision, URDFCollisionPolicy):
         raise TypeError("collision must be a URDFCollisionPolicy or None.")
     root, _, depth, nodes, attributes = _validated_xml(resource)
-    parsed = _parse_tree(root, resource.manifest.limits.max_losses, collision is not None)
+    parsed = _parse_tree(
+        root,
+        resource.manifest.limits.max_losses,
+        collision is not None,
+        transmission_policy,
+    )
     try:
         accounted = account_bounded_resource(
             resource,
@@ -2354,6 +2665,8 @@ def _adapt_resource(
         root_policy,
         root_motion,
         joint_stop_policy,
+        transmission_policy,
+        actuator_rotor_inertias,
         motors,
         collision,
         waivers,
@@ -2367,6 +2680,8 @@ def parse_urdf_text(
     *,
     root_policy: _URDFRootPolicy,
     joint_stops: URDFJointStopPolicy = "evidence-only",
+    transmissions: URDFTransmissionPolicy = "drop",
+    actuator_rotor_inertias: Mapping[str, float] | None = None,
     motors: Sequence[URDFJointMotor] = (),
     collision: URDFCollisionPolicy | None = None,
     max_bytes: int = _DEFAULT_MAX_BYTES,
@@ -2381,13 +2696,16 @@ def parse_urdf_text(
 
     ``root_policy`` is the required root interpretation. URDF damping is
     executed; position limits become native unilateral stops only under
-    ``joint_stops="native-unilateral-stops"``; motors exist only for explicit
-    ``motors`` mappings; sphere collisions are lowered only under an explicit
-    ``collision`` policy.
+    ``joint_stops="native-unilateral-stops"``; ``<SimpleTransmission>``
+    elements are parsed into reflected rotor armature ``N^2 I_rotor`` under
+    ``transmissions="parse"`` with optional ``actuator_rotor_inertias``;
+    motors exist only for explicit ``motors`` mappings; sphere collisions are
+    lowered only under an explicit ``collision`` policy.
     """
 
     policy = _root_policy(root_policy)
     stop_policy = parse(joint_stops, URDFJointStopPolicy, "joint_stops")
+    tx_policy = parse(transmissions, URDFTransmissionPolicy, "transmissions")
     if not isinstance(text, str):
         raise TypeError("URDF text must be a string.")
     try:
@@ -2403,7 +2721,15 @@ def parse_urdf_text(
     except ResourceReadError as error:
         _resource_failure(error)
     return _adapt_resource(
-        resource, policy, stop_policy, motors, collision, waivers, waived_loss_paths
+        resource,
+        policy,
+        stop_policy,
+        tx_policy,
+        actuator_rotor_inertias,
+        motors,
+        collision,
+        waivers,
+        waived_loss_paths,
     )
 
 
@@ -2414,6 +2740,8 @@ def parse_urdf_file(
     allowed_root: str | Path,
     root_policy: _URDFRootPolicy,
     joint_stops: URDFJointStopPolicy = "evidence-only",
+    transmissions: URDFTransmissionPolicy = "drop",
+    actuator_rotor_inertias: Mapping[str, float] | None = None,
     motors: Sequence[URDFJointMotor] = (),
     collision: URDFCollisionPolicy | None = None,
     max_bytes: int = _DEFAULT_MAX_BYTES,
@@ -2428,6 +2756,7 @@ def parse_urdf_file(
 
     policy = _root_policy(root_policy)
     stop_policy = parse(joint_stops, URDFJointStopPolicy, "joint_stops")
+    tx_policy = parse(transmissions, URDFTransmissionPolicy, "transmissions")
     limits = _resource_limits(max_bytes, max_depth, max_nodes, max_attributes, max_losses)
     try:
         resource = read_bounded_resource(
@@ -2438,7 +2767,15 @@ def parse_urdf_file(
     except ResourceReadError as error:
         _resource_failure(error)
     return _adapt_resource(
-        resource, policy, stop_policy, motors, collision, waivers, waived_loss_paths
+        resource,
+        policy,
+        stop_policy,
+        tx_policy,
+        actuator_rotor_inertias,
+        motors,
+        collision,
+        waivers,
+        waived_loss_paths,
     )
 
 
@@ -2452,6 +2789,8 @@ __all__ = [
     "URDFJointStopPolicy",
     "URDFLinkEvidence",
     "URDFStaticPlane",
+    "URDFTransmissionEvidence",
+    "URDFTransmissionPolicy",
     "parse_urdf_file",
     "parse_urdf_text",
 ]

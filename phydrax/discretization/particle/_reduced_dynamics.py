@@ -410,13 +410,18 @@ def reduced_energy(
     velocity: ArrayLike,
     gravity: ArrayLike,
     /,
+    *,
+    diagonal_augmentation: ArrayLike | None = None,
 ) -> ReducedEnergyResult:
-    """Evaluate kinetic energy and V=-sum(m g·x) for explicit world gravity."""
+    """Evaluate kinetic energy (including ``0.5 vᵀ diag(d) v``) and V=-sum(m g·x)."""
 
     articulation = _require_articulation(articulation)
     q = _configuration(articulation, configuration)
     v = _tangent(articulation, velocity, name="velocity")
     gravity_ = _gravity(articulation, gravity)
+    diag, has_diagonal = _normalize_diagonal_augmentation(
+        articulation, diagonal_augmentation, np.dtype(v.dtype)
+    )
     kinematics = articulation.forward_kinematics(q, v)
     selected = articulation.body_indices
     mass, world_inertia = _world_body_inertia(
@@ -429,6 +434,8 @@ def reduced_energy(
     kinetic = 0.5 * jnp.sum(mass_ * jnp.sum(linear * linear, axis=-1))
     angular_momentum = contract("bij,bj->bi", inertia_, angular)
     kinetic = kinetic + 0.5 * jnp.sum(angular * angular_momentum)
+    if has_diagonal:
+        kinetic = kinetic + 0.5 * jnp.sum(diag * v * v)
     potential = -jnp.sum(
         mass_ * contract("bi,i->b", kinematics.bodies.position[selected], gravity_)
     )
@@ -437,10 +444,12 @@ def reduced_energy(
         jnp.all(jnp.isfinite(q))
         & jnp.all(jnp.isfinite(v))
         & jnp.all(jnp.isfinite(gravity_))
+        & jnp.all(jnp.isfinite(diag))
     )
+    diag_nonnegative = jnp.all(diag >= 0.0)
     finite = input_finite & kinematics.finite & jnp.isfinite(total)
     capability = _capability_supported(articulation)
-    successful = finite & capability
+    successful = finite & diag_nonnegative & capability
     return ReducedEnergyResult(
         kinetic,
         potential,
@@ -449,6 +458,7 @@ def reduced_energy(
         successful,
         _status(
             input_finite=input_finite,
+            input_valid=diag_nonnegative,
             capability_supported=capability,
             output_finite=kinematics.finite & jnp.isfinite(total),
         ),
