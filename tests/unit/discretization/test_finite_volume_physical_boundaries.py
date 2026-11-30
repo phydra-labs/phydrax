@@ -721,3 +721,345 @@ def test_moving_slip_wall_is_jittable_and_differentiable_in_wall_speed() -> None
 
     np.testing.assert_allclose(reflected, -0.3, rtol=1e-12)
     np.testing.assert_allclose(derivative, 2.0, rtol=1e-12)
+
+
+def _two_species_mixture_system() -> phx.equations.HomogeneousMixtureEulerSystem:
+    r_gas = phx.equations.UNIVERSAL_GAS_CONSTANT
+    schema = phx.equations.ChemicalSpeciesSchema.from_unique_species(
+        ("N2", "O2"),
+        (
+            phx.equations.ChemicalPhaseKind.GAS,
+            phx.equations.ChemicalPhaseKind.GAS,
+        ),
+        jnp.asarray((0.0280134, 0.0319988)),
+        ("N", "O"),
+        jnp.asarray(((2, 0), (0, 2)), dtype=jnp.int32),
+        jnp.asarray((0, 0), dtype=jnp.int32),
+        gas_standard_pressure=1.0e5,
+    )
+    calorics = phx.equations.PolynomialSpeciesThermodynamicsPlan(
+        schema,
+        jnp.asarray(((2.5 * r_gas,), (2.5 * r_gas,))),
+        jnp.asarray((0.0, 0.0)),
+        reference_temperature=300.0,
+        minimum_temperature=100.0,
+        maximum_temperature=3000.0,
+    )
+    model = phx.equations.HomogeneousHelmholtzPlan(
+        phx.equations.IdealGasReferenceHelmholtzTerm(schema, calorics),
+        phx.equations.ZeroResidualHelmholtzTerm(schema),
+    )
+    return phx.equations.HomogeneousMixtureEulerSystem(model, 2)
+
+
+def test_characteristic_outflow_preserves_composition_and_hits_pressure_on_mixture() -> (
+    None
+):
+    system = _two_species_mixture_system()
+    # Subsonic interior flow with two species.
+    interior_prim = jnp.asarray(((0.9, 0.25, 45.0, -10.0, 320.0),))
+    interior = system.primitive_to_conserved(interior_prim)
+    p_int = float(system.pressure(interior)[0])
+    p_out = 0.92 * p_int
+
+    def target_pressure(
+        time: Any, primitive: Any, coordinates: Any, normal: Any, args: Any
+    ) -> float:
+        del time, primitive, coordinates, normal, args
+        return p_out
+
+    outflow = phx.discretization.CharacteristicOutflowBoundary(
+        target_pressure, boundary_id="mixture-subsonic-outflow"
+    )
+    exterior = outflow.exterior_state(
+        system,
+        jnp.asarray(0.0),
+        interior,
+        jnp.asarray(((1.0, 0.5),)),
+        jnp.asarray(((1.0, 0.0),)),
+        0,
+        None,
+    )
+    assert jnp.all(jnp.isfinite(exterior))
+    assert jnp.all(system.admissible(exterior))
+    # Mass fractions are preserved along outgoing contact/entropy waves.
+    y_int = interior[..., :2] / system.density(interior)[..., None]
+    y_ext = exterior[..., :2] / system.density(exterior)[..., None]
+    np.testing.assert_allclose(y_ext, y_int, rtol=1e-10)
+    # Linearized subsonic characteristic projection replaces only the incoming (u - c)
+    # acoustic wave, shifting pressure halfway toward p_out: p_ext ≈ 0.5 * (p_int + p_out).
+    p_ext = float(system.pressure(exterior)[0])
+    expected_midpoint = 0.5 * (p_int + p_out)
+    assert abs(p_ext - expected_midpoint) < 0.01 * abs(p_int - p_out)
+
+    # Supersonic outflow has no incoming waves, so exterior equals interior exactly.
+    super_prim = jnp.asarray(((0.9, 0.25, 600.0, -10.0, 320.0),))
+    super_interior = system.primitive_to_conserved(super_prim)
+    super_ext = outflow.exterior_state(
+        system,
+        jnp.asarray(0.0),
+        super_interior,
+        jnp.asarray(((1.0, 0.5),)),
+        jnp.asarray(((1.0, 0.0),)),
+        0,
+        None,
+    )
+    np.testing.assert_allclose(super_ext, super_interior, rtol=1e-12, atol=1e-12)
+
+    # When target pressure equals interior pressure, exterior state is exactly interior.
+    same_outflow = phx.discretization.CharacteristicOutflowBoundary(
+        lambda t, prim, x, n, a: p_int, boundary_id="mixture-matched-outflow"
+    )
+    matched = same_outflow.exterior_state(
+        system,
+        jnp.asarray(0.0),
+        interior,
+        jnp.asarray(((1.0, 0.5),)),
+        jnp.asarray(((1.0, 0.0),)),
+        0,
+        None,
+    )
+    np.testing.assert_allclose(matched, interior, rtol=1e-12, atol=1e-12)
+
+
+def test_materialize_full_halo_orders_walls_first_and_wraps_periodic_ogrid_corners() -> (
+    None
+):
+    system = phx.equations.EulerSystem(2)
+    # 1. Bounded box: wall on axis 1, extrapolation on axis 0.
+    grid = phx.discretization.TensorGridPlan(
+        (
+            phx.discretization.UniformCellAxisSpec(4, periodic=False),
+            phx.discretization.UniformCellAxisSpec(4, periodic=False),
+        ),
+        axis_names=("x", "y"),
+    ).prepare(jnp.asarray([[0.0, 0.0], [1.0, 1.0]]))
+    base = phx.discretization.FiniteVolumePlan(
+        grid, component_names=system.component_names
+    ).prepare()
+    mapped = phx.discretization.MappedFiniteVolumePlan(
+        base,
+        lambda point: jnp.stack((point[0] + 0.25 * point[1], point[1])),
+        mapping_id="skewed-box-full-halo",
+    ).prepare()
+    extrap = phx.discretization.FiniteVolumeBoundaryPair(
+        phx.discretization.ExtrapolationBoundary(),
+        phx.discretization.ExtrapolationBoundary(),
+    )
+    wall = phx.discretization.FiniteVolumeBoundaryPair(
+        phx.discretization.NoSlipAdiabaticWallBoundary(jnp.asarray((0.0, 0.0))),
+        phx.discretization.ExtrapolationBoundary(),
+    )
+    halo = phx.discretization.FiniteVolumeHaloPlan(
+        mapped,
+        phx.discretization.PiecewiseConstantReconstruction(),
+        phx.discretization.FiniteVolumeBoundarySet(("x", "y"), (extrap, wall)),
+    ).prepare()
+    prim = jnp.broadcast_to(jnp.asarray((1.0, 0.4, 0.2, 1.0)), mapped.state_shape)
+    state = system.primitive_to_conserved(prim)
+    full = halo.materialize_full(system, jnp.asarray(0.0), state, depth=1)
+
+    assert isinstance(full, phx.discretization.FiniteVolumeFullHalo)
+    assert full.values.shape == (6, 6, 4)
+    assert full.physical_centers.shape == (6, 6, 2)
+    np.testing.assert_allclose(full.values[full.interior_slices], state, rtol=1e-14)
+    # Wall on y=0 was applied FIRST, so corner ghost (0, 0) inherits negated velocity!
+    corner_prim = system.conserved_to_primitive(full.values[0, 0])
+    np.testing.assert_allclose(corner_prim[1:3], (-0.4, -0.2), atol=1e-12)
+    # Corner 4-cell average recovers exact vertex (0.0, 0.0) on skewed box!
+    corner_vertex = 0.25 * (
+        full.physical_centers[0, 0]
+        + full.physical_centers[1, 0]
+        + full.physical_centers[0, 1]
+        + full.physical_centers[1, 1]
+    )
+    np.testing.assert_allclose(corner_vertex, (0.0, 0.0), atol=1e-12)
+
+    # 2. O-grid (periodic theta axis 0, no-slip wall on radial inner boundary axis 1).
+    ogrid = phx.discretization.TensorGridPlan(
+        (
+            phx.discretization.UniformCellAxisSpec(8, periodic=True),
+            phx.discretization.UniformCellAxisSpec(4, periodic=False),
+        ),
+        axis_names=("theta", "r"),
+    ).prepare(jnp.asarray([[0.0, 0.0], [1.0, 1.0]]))
+    obase = phx.discretization.FiniteVolumePlan(
+        ogrid, component_names=system.component_names
+    ).prepare()
+    omapped = phx.discretization.MappedFiniteVolumePlan(
+        obase,
+        lambda point: jnp.stack(
+            (
+                (1.0 + point[1]) * jnp.cos(2.0 * jnp.pi * point[0]),
+                -(1.0 + point[1]) * jnp.sin(2.0 * jnp.pi * point[0]),
+            )
+        ),
+        mapping_id="ogrid-full-halo",
+    ).prepare()
+    ohalo = phx.discretization.FiniteVolumeHaloPlan(
+        omapped,
+        phx.discretization.PiecewiseConstantReconstruction(),
+        phx.discretization.FiniteVolumeBoundarySet(("theta", "r"), (None, wall)),
+    ).prepare()
+    theta_idx = jnp.arange(8, dtype=jnp.float64)[:, None]
+    o_prim = jnp.stack(
+        (
+            jnp.ones((8, 4)),
+            0.2 + 0.05 * jnp.broadcast_to(theta_idx, (8, 4)),
+            jnp.full((8, 4), -0.1),
+            jnp.ones((8, 4)),
+        ),
+        axis=-1,
+    )
+    o_state = system.primitive_to_conserved(o_prim)
+    ofull = ohalo.materialize_full(system, jnp.asarray(0.0), o_state, depth=1)
+    # Periodic corner (0, 0) must wrap exactly from upper theta wall-ghost (8, 0)!
+    np.testing.assert_allclose(ofull.values[0, 0], ofull.values[8, 0], rtol=1e-13)
+    np.testing.assert_allclose(ofull.values[9, 0], ofull.values[1, 0], rtol=1e-13)
+    np.testing.assert_allclose(
+        ofull.physical_centers[0, 0], ofull.physical_centers[8, 0], rtol=1e-13
+    )
+
+
+def test_characteristic_outflow_peng_robinson_real_gas_hits_target_pressure_and_is_ad_safe() -> (
+    None
+):
+    r_gas = phx.equations.UNIVERSAL_GAS_CONSTANT
+    schema = phx.equations.ChemicalSpeciesSchema.from_unique_species(
+        ("N2",),
+        (phx.equations.ChemicalPhaseKind.GAS,),
+        jnp.asarray((0.0280134,)),
+        ("N",),
+        jnp.asarray(((2,),), dtype=jnp.int32),
+        jnp.asarray((0,), dtype=jnp.int32),
+        gas_standard_pressure=1.0e5,
+        provenance="NIST N2 critical constants",
+    )
+    calorics = phx.equations.PolynomialSpeciesThermodynamicsPlan(
+        schema,
+        jnp.asarray(((2.5 * r_gas,),)),
+        jnp.asarray((0.0,)),
+        reference_temperature=300.0,
+        minimum_temperature=100.0,
+        maximum_temperature=2000.0,
+    )
+    pr_params = phx.equations.PengRobinsonParameters(
+        schema.catalog,
+        jnp.asarray((126.192,)),
+        jnp.asarray((3.3958e6,)),
+        jnp.asarray((0.0372,)),
+        jnp.zeros((1, 1)),
+        provenance="NIST N2 critical constants",
+    )
+    model = phx.equations.HomogeneousHelmholtzPlan(
+        phx.equations.IdealGasReferenceHelmholtzTerm(schema, calorics),
+        phx.equations.PengRobinsonResidualHelmholtzTerm(schema, pr_params),
+        maximum_molar_density=5.0e4,
+    )
+    system = phx.equations.HomogeneousMixtureEulerSystem(model, 1)
+    # Supercritical N2: rho = 200 kg/m^3, T = 200 K, subsonic u = 40 m/s.
+    interior_prim = jnp.asarray(((200.0, 40.0, 200.0),))
+    interior = system.primitive_to_conserved(interior_prim)
+    thermo_int = system.recover_thermodynamics(interior).state
+    p_int = float(thermo_int.pressure[0])
+    s_int = float(thermo_int.molar_entropy[0])
+    p_target = 8.325e6
+
+    from phydrax.discretization.finite_volume._physical_boundaries import (
+        _outflow_pressure_target_state,
+    )
+
+    target_state = _outflow_pressure_target_state(
+        system, interior, interior_prim, jnp.asarray(p_target)
+    )
+    thermo_target = system.recover_thermodynamics(target_state).state
+    np.testing.assert_allclose(float(thermo_target.pressure[0]), p_target, rtol=1e-6)
+    np.testing.assert_allclose(float(thermo_target.molar_entropy[0]), s_int, rtol=1e-6)
+
+    outflow = phx.discretization.CharacteristicOutflowBoundary(
+        lambda t, prim, x, n, a: a["p_out"], boundary_id="pr-n2-outflow"
+    )
+    ext = outflow.exterior_state(
+        system,
+        jnp.asarray(0.0),
+        interior,
+        jnp.asarray(((1.0,),)),
+        jnp.asarray(((1.0,),)),
+        0,
+        {"p_out": jnp.asarray(p_target)},
+    )
+    assert jnp.all(jnp.isfinite(ext))
+    assert jnp.all(system.admissible(ext))
+    p_ext = float(system.pressure(ext)[0])
+    expected_mid = 0.5 * (p_int + p_target)
+    assert abs(p_ext - expected_mid) < 0.02 * abs(p_int - p_target)
+
+    grad_p = jax.grad(
+        lambda p_val: jnp.sum(
+            outflow.exterior_state(
+                system,
+                jnp.asarray(0.0),
+                interior,
+                jnp.asarray(((1.0,),)),
+                jnp.asarray(((1.0,),)),
+                0,
+                {"p_out": p_val},
+            )
+            ** 2
+        )
+    )(jnp.asarray(p_target))
+    assert jnp.isfinite(grad_p)
+
+
+def test_degenerate_pole_outward_normal_works_with_characteristic_boundaries() -> None:
+    system = phx.equations.EulerSystem(2)
+    grid = phx.discretization.TensorGridPlan(
+        (
+            phx.discretization.UniformCellAxisSpec(4, periodic=False),
+            phx.discretization.UniformCellAxisSpec(4, periodic=False),
+        ),
+        axis_names=("r", "theta"),
+    ).prepare(jnp.asarray([[0.0, 0.0], [1.0, 0.5 * jnp.pi]]))
+    ref = phx.discretization.FiniteVolumePlan(
+        grid, component_names=system.component_names
+    ).prepare()
+    mapped = phx.discretization.MappedFiniteVolumePlan(
+        ref,
+        lambda point: jnp.stack(
+            (point[0] * jnp.cos(point[1]), point[0] * jnp.sin(point[1]))
+        ),
+        mapping_id="degenerate-pole-characteristic",
+        allow_degenerate_faces=True,
+    ).prepare()
+
+    pole_normals = mapped.outward_normal(0, "lower")
+    np.testing.assert_allclose(
+        jnp.sqrt(jnp.sum(pole_normals * pole_normals, axis=-1)), 1.0, rtol=1e-12
+    )
+
+    outflow = phx.discretization.CharacteristicOutflowBoundary(
+        lambda t, prim, x, n, a: 1.0, boundary_id="pole-outflow"
+    )
+    extrap = phx.discretization.ExtrapolationBoundary()
+    boundaries = phx.discretization.FiniteVolumeBoundarySet(
+        ("r", "theta"),
+        (
+            phx.discretization.FiniteVolumeBoundaryPair(outflow, extrap),
+            phx.discretization.FiniteVolumeBoundaryPair(extrap, extrap),
+        ),
+    )
+    method = phx.discretization.FiniteVolumeMethodPlan(
+        phx.discretization.PiecewiseConstantReconstruction(),
+        phx.discretization.HLLCFluxPlan(),
+    )
+    compiled = phx.equations.compile_conservation_problem(
+        phx.equations.ConservationProblemIR("pole-char", "state", system, boundaries),
+        mapped,
+        method,
+    )
+    uniform = system.primitive_to_conserved(
+        jnp.broadcast_to(jnp.asarray((1.0, 0.2, 0.1, 1.0)), mapped.state_shape)
+    )
+    residual = compiled(jnp.asarray(0.0), uniform)
+    assert jnp.all(jnp.isfinite(residual))
+    np.testing.assert_allclose(residual, 0.0, atol=1e-12)
