@@ -2589,7 +2589,7 @@ class EnforcementProgram(StrictModule):
         /,
         *,
         state: EnforcementState | None = None,
-        accepted_step: int = 0,
+        accepted_step: int | None = None,
         attempt: int = 0,
         time: Any = None,
         caller_sources: Mapping[str, Any] = frozendict(),
@@ -2600,7 +2600,14 @@ class EnforcementProgram(StrictModule):
         exact_required: bool = True,
     ) -> PreparedEnforcementStep:
         """Prepare one atomic field-realization transaction without committing it."""
+        if state is not None and not isinstance(state, EnforcementState):
+            raise TypeError("state must be an EnforcementState or None.")
         current = EnforcementState(functions) if state is None else state
+        if isinstance(accepted_step, bool):
+            raise TypeError("accepted_step must be an integer or None, not bool.")
+        resolved_accepted_step = (
+            current.accepted_step if accepted_step is None else int(accepted_step)
+        )
         out = self._apply_local(functions)
         realization_states: dict[str, RealizationLifecycleState] = dict(
             current.realizations
@@ -2621,7 +2628,7 @@ class EnforcementProgram(StrictModule):
             condition_id = condition.condition_id
             context = ConditionEvaluationContext(
                 condition,
-                accepted_step=accepted_step,
+                accepted_step=resolved_accepted_step,
                 attempt=attempt,
                 time=time,
                 caller_sources=caller_sources,
@@ -2641,7 +2648,7 @@ class EnforcementProgram(StrictModule):
                 return PreparedEnforcementStep.failure(
                     result.status,
                     state=current,
-                    accepted_step=accepted_step,
+                    accepted_step=resolved_accepted_step,
                     message=result.message,
                     results=results,
                 )
@@ -2656,7 +2663,7 @@ class EnforcementProgram(StrictModule):
             out,
             realization_states,
             state=current,
-            accepted_step=accepted_step,
+            accepted_step=resolved_accepted_step,
             results=results,
             unchanged=unchanged,
         )
@@ -2666,7 +2673,8 @@ class EnforcementProgram(StrictModule):
         functions: Mapping[str, Any],
         /,
         *,
-        accepted_step: int = 0,
+        state: EnforcementState | None = None,
+        accepted_step: int | None = None,
         attempt: int = 0,
         time: Any = None,
         caller_sources: Mapping[str, Any] = frozendict(),
@@ -2676,9 +2684,10 @@ class EnforcementProgram(StrictModule):
         key: Any = DOC_KEY0,
         exact_required: bool = True,
     ) -> frozendict[str, Any]:
-        """Apply local and typed realizations as one checked stateless transaction."""
+        """Apply local and typed realizations as one checked transaction."""
         prepared = self.prepare_step(
             functions,
+            state=state,
             accepted_step=accepted_step,
             attempt=attempt,
             time=time,

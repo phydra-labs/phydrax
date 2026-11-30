@@ -137,6 +137,11 @@ _DEFERRED_EXPORTS = {
     "ReferenceMapConstraintLoss": ".free_boundary",
     "ReferenceMapEvidence": ".free_boundary",
     "solver_corrected_operator_rollout": ".free_boundary",
+    "AbstractBoundaryDataExtractor": "._global_relation",
+    "BoundaryCompletedOperator": "._global_relation",
+    "CallableBoundaryDataExtractor": "._global_relation",
+    "CompletedOperatorQueryMode": "._global_relation",
+    "MappingBoundaryDataExtractor": "._global_relation",
     "operator_conservation_error": ".metrics",
     "operator_h1_loss": ".metrics",
     "operator_l2_loss": ".metrics",
@@ -249,6 +254,13 @@ if TYPE_CHECKING:
         sharding,
         topology,
         training,
+    )
+    from ._global_relation import (
+        AbstractBoundaryDataExtractor,
+        BoundaryCompletedOperator,
+        CallableBoundaryDataExtractor,
+        CompletedOperatorQueryMode,
+        MappingBoundaryDataExtractor,
     )
     from .branches import (
         apply_branch_interactions,
@@ -597,4 +609,9 @@ __all__ = [
     "PreparedOperatorCorrection",
     "TrainedOperatorPreconditioner",
     "TrainedOperatorPreconditionerBuilder",
+    "AbstractBoundaryDataExtractor",
+    "BoundaryCompletedOperator",
+    "CallableBoundaryDataExtractor",
+    "CompletedOperatorQueryMode",
+    "MappingBoundaryDataExtractor",
 ]
