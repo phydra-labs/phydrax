@@ -21,8 +21,10 @@ from ..._frozendict import frozendict
 from ..._strict import StrictModule
 from .data import (
     FunctionSamples,
+    NURBSPatchSamples,
     OperatorAxis,
     OperatorBatch,
+    OperatorInputSamples,
     OperatorTargetBatch,
 )
 
@@ -194,7 +196,7 @@ def _shard_axis(axis: OperatorAxis, policy: OperatorShardingPolicy, /) -> Operat
     )
 
 
-def _shard_samples(
+def _shard_function_samples(
     samples: FunctionSamples,
     policy: OperatorShardingPolicy,
     /,
@@ -271,6 +273,58 @@ def _shard_samples(
     )
 
 
+def _shard_samples(
+    samples: OperatorInputSamples,
+    policy: OperatorShardingPolicy,
+    /,
+    *,
+    has_cases: bool,
+    process_local: bool = False,
+    global_case_count: int | None = None,
+) -> OperatorInputSamples:
+    if isinstance(samples, NURBSPatchSamples):
+        geometry_cases = bool(samples.geometry_case_shape)
+
+        def put(array: jax.Array) -> jax.Array:
+            return _put_array(
+                array,
+                policy,
+                per_case=geometry_cases,
+                process_local=process_local,
+                global_case_count=global_case_count,
+            )
+
+        return NURBSPatchSamples(
+            control_points=put(samples.control_points),
+            control_weights=put(samples.control_weights),
+            control_param_coords=put(samples.control_param_coords),
+            control_mask=put(samples.control_mask),
+            knot_vectors=tuple(put(kv) for kv in samples.knot_vectors),
+            knot_masks=tuple(put(km) for km in samples.knot_masks),
+            degrees=put(samples.degrees),
+            patch_mask=put(samples.patch_mask),
+            patch_measure=(
+                None if samples.patch_measure is None else put(samples.patch_measure)
+            ),
+            patch_centroids=(
+                None if samples.patch_centroids is None else put(samples.patch_centroids)
+            ),
+            patch_features=(
+                None if samples.patch_features is None else put(samples.patch_features)
+            ),
+            support_id=samples.support_id,
+            measure_id=samples.measure_id,
+            dtype=samples.geometry_dtype,
+        )
+    return _shard_function_samples(
+        samples,
+        policy,
+        has_cases=has_cases,
+        process_local=process_local,
+        global_case_count=global_case_count,
+    )
+
+
 def shard_operator_batch(
     batch: OperatorBatch,
     policy: OperatorShardingPolicy,
@@ -304,7 +358,7 @@ def shard_operator_batch(
         }
     )
     queries = {
-        name: _shard_samples(
+        name: _shard_function_samples(
             samples,
             policy,
             has_cases=samples.values is not None,

@@ -194,7 +194,7 @@ def test_operator_topology_scenario_2() -> None:
     assert stacked.case_shape == (2,)
     assert stacked.graph.num_graphs == 2
     assert sliced.case_shape == ()
-    sliced_u = sliced.input("u")
+    sliced_u = sliced.function_input("u")
     assert sliced_u.topology is not None
     assert sliced_u.topology.case_shape == ()
     first = phx.nn.operator.OperatorTopology.from_graph(_graph())
@@ -236,7 +236,7 @@ def test_operator_topology_scenario_2() -> None:
 
     assert stacked.case_axes == ("outer", "case")
     assert stacked.case_shape == (2, 2)
-    for samples in (stacked.input("u"), stacked.query("query")):
+    for samples in (stacked.function_input("u"), stacked.query("query")):
         assert samples.topology is not None
         assert samples.topology.case_shape == stacked.case_shape
         assert samples.topology.graph.num_graphs == 4
@@ -244,9 +244,9 @@ def test_operator_topology_scenario_2() -> None:
 
     outer = phx.nn.operator.slice_operator_batch(stacked, 1, axis="outer")
     inner = phx.nn.operator.slice_operator_batch(outer, 0, axis="case")
-    outer_u = outer.input("u")
-    inner_u = inner.input("u")
-    second_u = second.input("u")
+    outer_u = outer.function_input("u")
+    inner_u = inner.function_input("u")
+    second_u = second.function_input("u")
     assert outer_u.topology is not None
     assert outer_u.topology.case_shape == (2,)
     assert inner_u.topology is not None

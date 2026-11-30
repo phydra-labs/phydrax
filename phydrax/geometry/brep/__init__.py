@@ -135,6 +135,26 @@ _DEFERRED_EXPORTS = {
     "ExtrusionSurface": "._patches",
     "FixedTopologyBRepRealization": "._differentiable",
     "FixedTopologyBRepSource": "._differentiable",
+    "UntrimmedAtlasParameterMap": "._differentiable",
+    "NURBSQuadraturePlan": "._nurbs_quadrature",
+    "NURBSQuadratureState": "._nurbs_quadrature",
+    "PatchSplitStrategy": "._nurbs_quadrature",
+    "PreparedNURBSPatchSplit": "._nurbs_quadrature",
+    "QuadratureRuleKind": "._nurbs_quadrature",
+    "prepare_nurbs_patch_split": "._nurbs_quadrature",
+    "prepare_nurbs_quadrature": "._nurbs_quadrature",
+    "UntrimPolicy": "._untrim",
+    "UntrimRegularizationPolicy": "._untrim",
+    "UntrimStatus": "._untrim",
+    "UntrimmedBRepAtlas": "._untrim",
+    "UntrimmedBRepEvidence": "._untrim",
+    "UntrimmedPatchAdjacency": "._untrim",
+    "UntrimmedPatchDim": "._untrim",
+    "UntrimmedPoolDim": "._untrim",
+    "untrim_brep_model": "._untrim",
+    "curve_to_nurbs": "._nurbs_conversion",
+    "surface_patch_to_nurbs": "._nurbs_conversion",
+    "certify_bspline_patches_embedding": "._bspline_embedding",
     "HyperbolaCurve": "._patches",
     "PlanarProfile": "._constructors",
     "ProfileArc": "._constructors",
@@ -230,6 +250,9 @@ if TYPE_CHECKING:
         BRepBooleanResult as BRepBooleanResult,
     )
     from ._bridge_embedding_proof import BridgeSeparation as BridgeSeparation
+    from ._bspline_embedding import (
+        certify_bspline_patches_embedding as certify_bspline_patches_embedding,
+    )
     from ._certified_approximation import (
         CertifiedApproximationContinuity as CertifiedApproximationContinuity,
         CertifiedApproximationEvidence as CertifiedApproximationEvidence,
@@ -271,6 +294,7 @@ if TYPE_CHECKING:
         evaluate_fixed_topology_mesh as evaluate_fixed_topology_mesh,
         FixedTopologyBRepRealization as FixedTopologyBRepRealization,
         FixedTopologyBRepSource as FixedTopologyBRepSource,
+        UntrimmedAtlasParameterMap as UntrimmedAtlasParameterMap,
     )
     from ._direct_modeling import (
         brep_move_faces as brep_move_faces,
@@ -347,6 +371,19 @@ if TYPE_CHECKING:
         BRepNormalSingularity as BRepNormalSingularity,
         BRepNormalStatus as BRepNormalStatus,
         BRepNormalUnresolvedReason as BRepNormalUnresolvedReason,
+    )
+    from ._nurbs_conversion import (
+        curve_to_nurbs as curve_to_nurbs,
+        surface_patch_to_nurbs as surface_patch_to_nurbs,
+    )
+    from ._nurbs_quadrature import (
+        NURBSQuadraturePlan as NURBSQuadraturePlan,
+        NURBSQuadratureState as NURBSQuadratureState,
+        PatchSplitStrategy as PatchSplitStrategy,
+        prepare_nurbs_patch_split as prepare_nurbs_patch_split,
+        prepare_nurbs_quadrature as prepare_nurbs_quadrature,
+        PreparedNURBSPatchSplit as PreparedNURBSPatchSplit,
+        QuadratureRuleKind as QuadratureRuleKind,
     )
     from ._offset_result import BRepOffsetResult as BRepOffsetResult
     from ._partition import (
@@ -467,3 +504,14 @@ if TYPE_CHECKING:
         BRepSurfaceBridgeResult as BRepSurfaceBridgeResult,
     )
     from ._tspline import TSplineSurfacePatch as TSplineSurfacePatch
+    from ._untrim import (
+        untrim_brep_model as untrim_brep_model,
+        UntrimmedBRepAtlas as UntrimmedBRepAtlas,
+        UntrimmedBRepEvidence as UntrimmedBRepEvidence,
+        UntrimmedPatchAdjacency as UntrimmedPatchAdjacency,
+        UntrimmedPatchDim as UntrimmedPatchDim,
+        UntrimmedPoolDim as UntrimmedPoolDim,
+        UntrimPolicy as UntrimPolicy,
+        UntrimRegularizationPolicy as UntrimRegularizationPolicy,
+        UntrimStatus as UntrimStatus,
+    )

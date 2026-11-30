@@ -31,6 +31,10 @@ from ._constructors import (
     assemble_brep_model,
     BRepTessellationPolicy,
 )
+from ._coons_reparam import (
+    _coons_reparameterize_4sided_face,
+    _eval_pcurve_chain,
+)
 from ._differentiable import FixedTopologyBRepSource
 from ._model import (
     _certify_edge_face_gap_bounds,
@@ -60,11 +64,7 @@ from ._rolling_ball_certify import (
     _convert_and_recertify_quartic_ribbon,
     _validate_2d_uv_loop_non_self_intersecting,
 )
-from ._rolling_ball_coons import (
-    _build_corner_cap_for_vertex,
-    _coons_reparameterize_4sided_face,
-    _eval_pcurve_chain,
-)
+from ._rolling_ball_coons import _build_corner_cap_for_vertex
 from ._rolling_ball_trace import (
     _check_evidence_policy,
     _check_policy_patch_limits,

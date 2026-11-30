@@ -52,15 +52,15 @@ def test_normalization_is_training_only_invertible_and_persisted(tmp_path: Any) 
         split.train.targets,
         normalize_coordinates=True,
     )
-    train_state = split.train.batch.input("state")
+    train_state = split.train.batch.function_input("state")
     assert train_state.values is not None
     expected_mean = jnp.mean(train_state.values)
     assert jnp.allclose(policy.input_values["state"].mean, expected_mean)
 
     normalized = policy.normalize_batch(split.validation.batch)
     restored = policy.denormalize_batch(normalized)
-    restored_state = restored.input("state")
-    validation_state = split.validation.batch.input("state")
+    restored_state = restored.function_input("state")
+    validation_state = split.validation.batch.function_input("state")
     assert restored_state.values is not None
     assert validation_state.values is not None
     assert jnp.allclose(
@@ -68,8 +68,8 @@ def test_normalization_is_training_only_invertible_and_persisted(tmp_path: Any) 
         validation_state.values,
     )
     assert jnp.allclose(
-        restored.input("state").axes[0].nodes,
-        split.validation.batch.input("state").axes[0].nodes,
+        restored.function_input("state").axes[0].nodes,
+        split.validation.batch.function_input("state").axes[0].nodes,
     )
     normalized_targets = policy.normalize_targets(split.validation.targets)
     restored_targets = policy.denormalize_targets(normalized_targets)
@@ -122,11 +122,11 @@ def test_operator_training_scenario_1() -> None:
 
     assert jnp.allclose(
         # ty: ignore[invalid-argument-type]
-        normalized.input("state").quadrature_weights,
+        normalized.function_input("state").quadrature_weights,
         weights / jacobian,
     )
     # ty: ignore[invalid-argument-type]
-    assert jnp.allclose(restored.input("state").quadrature_weights, weights)
+    assert jnp.allclose(restored.function_input("state").quadrature_weights, weights)
     assert normalized.input("state").has_physical_quadrature
     dataset = _dataset(cases=12)
     policy = phx.nn.operator.training.OperatorSplitPolicy(seed=3)
@@ -395,7 +395,7 @@ def test_named_normalization_and_dtype_preserve_complex_fields(tmp_path: Any) ->
     dtype = phx.nn.operator.training.OperatorDTypePolicy(compute_dtype="float32")
     cast_targets = dtype.cast_targets(targets)
     cast_batch = dtype.cast_batch(batch)
-    cast_wave = cast_batch.input("wave")
+    cast_wave = cast_batch.function_input("wave")
     assert cast_wave.values is not None
     assert cast_targets.field("wave").values.dtype == jnp.complex64
     assert cast_targets.field("sensor").values.dtype == jnp.float32
@@ -673,7 +673,7 @@ def test_operator_training_scenario_2() -> None:
     first = tuple(loader.epoch(2))
     second = tuple(loader.epoch(2))
     assert tuple(item.indices for item in first) == tuple(item.indices for item in second)
-    first_state = first[0].batch.input("state")
+    first_state = first[0].batch.function_input("state")
     assert first_state.values is not None
     assert isinstance(first_state.values.sharding, jax.sharding.NamedSharding)
     assert first_state.values.dtype == jnp.float32

@@ -880,7 +880,10 @@ store coordinates with shape `S + (coord_dim,)` when shared, or
 `C + S + (coord_dim,)` when geometry varies by case. Quadrature and masks have
 shape `S` or `C + S`. Queries normally set `values=None` and follow the same
 geometry rules. `case_axes` names every dimension of `C`; it never includes
-sample or channel axes.
+sample or channel axes. CAD-native operators also accept `NURBSPatchSamples`
+inputs in `OperatorBatch.inputs` (narrowed with `OperatorBatch.nurbs_input` or
+`OperatorBatch.function_input`), carrying padded rational control nets, knots,
+degrees, patch masks, and optional physical patch measures directly.
 
 Masks are mathematical metadata, not merely a padding optimization: a false
 source entry contributes zero measure, and a false query entry is restored as
@@ -2355,39 +2358,106 @@ Operator-attention layers and latent-token architecture attention tile defaults
 also use `None`, so they inherit the budget-derived behavior.
 
 `MeasureAwareAttention`, the operator-attention layers (`OperatorAttention`,
-`SliceAttention`, `CodomainAttention`, `AxialOperatorAttention`),
-`LatentTokenBlock`, `LatentTokenProcessor`, `UPT`, `ABUPT`, `Transolver`,
-`GNOT`, `InContextOperator`, `CoDABlock`, `CoDANO` and `SpectralConvND` accept a
-keyword-only construction `dtype` (default `None`), following `Linear` and
-`MLP`. It selects the real floating dtype of every learned parameter:
-projections, learned tokens and embeddings, normalization weights,
-feed-forward and MLP layers, and the complex companion (`complex64` for
-`float32`) of spectral weights. Invalid dtypes are refused before any key use;
-`None` keeps the default initialization and values. It is a construction
+`SliceAttention`, `CodomainAttention`, `AxialOperatorAttention`, `AdaLNZero`,
+`PerceiverPool`, `AnchoredFieldDecoder`), `LatentTokenBlock`,
+`LatentTokenProcessor`, `NURBSPatchTokenizer`, `UPT`, `ABUPT`, `CANTO`,
+`Transolver`, `GNOT`, `InContextOperator`, `CoDABlock`, `CoDANO` and
+`SpectralConvND` accept a keyword-only construction `dtype` (default `None`),
+following `Linear` and `MLP`. It selects the real floating dtype of every
+learned parameter: projections, learned tokens and embeddings, normalization
+weights, feed-forward and MLP layers, and the complex companion (`complex64`
+for `float32`) of spectral weights. Invalid dtypes are refused before any key
+use; `None` keeps the default initialization and values. It is a construction
 choice, not an input cast, and stays separate from `accumulation_dtype`.
 `CoDANO` also builds its model-owned latent grid geometry in the selected
 dtype.
 
 Sample geometry has its own explicit precision. `OperatorAxis(..., dtype=...)`,
-`FunctionSamples(..., dtype=...)` and `TensorGridLatentGeometry(..., dtype=...)`
-(default `None`) store nodes, coordinates, quadrature weights, bounds and every
+`FunctionSamples(..., dtype=...)`, `NURBSPatchSamples(..., dtype=...)`, and
+`TensorGridLatentGeometry(..., dtype=...)` (default `None`) store nodes,
+coordinates, NURBS control nets and knots, quadrature weights, bounds and every
 derived quadrature, coordinate grid and latent axis in one real floating dtype.
 `None` keeps canonical float64 geometry; tensor-grid `FunctionSamples` instead
 inherit their axes' precision and refuse mixed or mismatched axes. An explicit
-`FunctionSamples` dtype requires axes or coordinates, and sample values are
-always stored as given. `FunctionSamples.geometry_dtype` reports the selected
-precision, and padding, slicing, stacking, value replacement, normalization,
-sharding, sampling and coreset selection preserve it. Case bounding boxes
-promote a float32 latent grid with float64 source coordinates rather than
-downcasting them. With x64 enabled, a `dtype=jnp.float32` model evaluated on
-float32 values and `dtype=jnp.float32` samples traces forward passes,
-derivatives, gradients and Adam updates with no float64 value.
+`FunctionSamples` dtype requires axes or coordinates, and sample values (or
+`NURBSPatchSamples.patch_features`) are always stored as given.
+`FunctionSamples.geometry_dtype` and `NURBSPatchSamples.geometry_dtype` report
+the selected precision, and padding, slicing, stacking, value replacement,
+normalization, sharding, sampling and coreset selection preserve it. Case
+bounding boxes promote a float32 latent grid with float64 source coordinates
+rather than downcasting them. With x64 enabled, a `dtype=jnp.float32` model
+evaluated on float32 values and `dtype=jnp.float32` samples traces forward
+passes, derivatives, gradients and Adam updates with no float64 value.
 
 `UPT` compresses one source function to a fixed learned token set and decodes an
 independent query set. `ABUPT` extends that pattern to an `OperatorBranchGraph`
 whose typed conditioning/prediction branches have fixed anchor capacities and
-declared cross-branch interactions. Both support arbitrary query coordinates,
-but the finite token/anchor set remains an information bottleneck.
+declared cross-branch interactions. Branches declaring the same
+`OperatorBranchSpec.processor_group` share one `LatentTokenBlock` per stage,
+optional `pre_processor_depths` insert per-branch latent pre-processing stacks,
+and coordinate-only branches declare `input_channels[name] == 0` (refusing
+unexpected source values). `ABUPT` supports optional continuous ND
+`RotaryPositionEmbedding` (`use_rotary=True`) across self-processors,
+cross-branch interactions, and decoders, optional `AdaLNZero` global
+conditioning (`condition_dim`, `global_condition_key`), and multi-layer
+KV-cached `AnchoredFieldDecoder` heads with bounded-memory `query_chunk_size`
+tiling (`decoder_depth`, `query_chunk_size`, `query_workspace_bytes`). Both
+`UPT` and `ABUPT` support arbitrary query coordinates, while the finite
+token/anchor set remains an information bottleneck.
+
+### CAD-native transformer operators (`CANTO`) and shared pooling/decoding layers
+
+`NURBSPatchSamples` represents padded multi-patch rational NURBS CAD geometry
+directly in `OperatorBatch` without meshing or voxelization. Each patch stores
+control points `(case..., P, C, D)`, positive rational weights `(case..., P, C)`,
+Greville parametric coordinates `(case..., P, C, d_p)`, per-axis knot vectors
+and masks, integer degrees `(case..., P, d_p)`, a patch validity mask, and
+optional physical patch measure (arc length, surface area, or volume),
+centroids, and per-patch features. Padding and stacking (`pad_nurbs_patch_samples`,
+`stack_operator_batches`) preserve mask semantics and precision cleanly, and
+construction inside `jax.jit`/`jax.grad` stays tracer-safe without host
+synchronization.
+
+`NURBSPatchTokenizer` encodes padded `NURBSPatchSamples` into patch tokens
+while enforcing exact NURBS gauge invariances: projective rational weights are
+normalized per active patch (`w / mean_active(w)`), and knot vectors are mapped
+to affine- and padding-invariant coordinates before pooling. `mode="perceiver"`
+uses variable-cardinality, control-point-permutation-invariant `PerceiverPool`
+encoders for control nets and knot vectors; `mode="fixed_grid"` uses a
+fixed-layout MLP when control and knot capacities are static; optional
+`patch_chunk_size` bounds tokenizer workspace over large patch assemblies.
+
+Three reusable operator layers in `phydrax.nn.operator.layers` power both
+`CANTO` and upgraded `ABUPT`:
+
+- `AdaLNZero` maps global conditioning tensors through `SiLU` and a
+  zero-initialized linear projection into six modulation tensors
+  `(shift_attn, scale_attn, gate_attn, shift_ffn, scale_ffn, gate_ffn)`, so
+  every modulated transformer or decoder block initializes as an exact identity
+  on active tokens while keeping nonzero first-step gate gradients.
+- `PerceiverPool` alternates measure-aware cross-attention from learned query
+  latents into a variable-length masked sequence with `LatentTokenBlock`
+  self-attention. Rows with empty valid source support evaluate to exact zeros
+  with finite zero first- and higher-order derivatives.
+- `AnchoredFieldDecoder` evaluates multi-layer pre-RMSNorm cross-attention plus
+  SwiGLU decoding with optional ND-RoPE and `AdaLNZero` conditioning.
+  `project_context` hoists per-layer anchor `(K, V)` projections (and anchor
+  rotations) once for repeated query evaluations, and `query_chunk_size` tiles
+  arbitrary query clouds with `jax.lax.map` using clamped tail indices and
+  explicit validity masks to keep decoder workspace bounded in `query_count`.
+
+`CANTO` composes `NURBSPatchTokenizer`, optional patch-level
+`MeasureAwareAttention` geometry processing (`measure_mode="area"` or
+`"uniform"`) with ND-RoPE on patch centroids, optional `PerceiverPool`
+compression (`num_geometry_latents`), shared-weight branched physics processing
+stages with bidirectional cross-branch interactions, optional `AdaLNZero`
+global conditioning, and KV-cached chunked `AnchoredFieldDecoder` heads. Default
+constructors build surface-only, volume-only, or coupled surface–volume graphs,
+and `graph=` accepts custom `OperatorBranchGraph` topologies (including
+prediction-only branches decoding from shared CAD geometry via `decoder_group`).
+Run `python -m benchmarks.canto_operator_scaling --quick` to measure
+phase-separated lowering, compilation, cold/warm execution, compiler memory,
+and logical retained bytes across patch counts and decoder query chunk sizes.
 
 `Transolver` turns weighted physical points into learned slice tokens and then
 decodes arbitrary queries. `slice_top_k=1` is the hard, non-overlapping
@@ -2432,6 +2502,93 @@ does not remove its finite-radius or representation-content assumptions.
         members:
             - __init__
             - __call__
+            - encode_inputs
+            - decode_branch
+            - decode_queries
+            - decode_query
+
+---
+
+::: phydrax.nn.operator.NURBSPatchSamples
+    options:
+        members:
+            - __init__
+            - geometry_dtype
+            - mask_array
+            - quadrature
+            - weights
+            - centroids
+            - geometry_fingerprint
+
+---
+
+The five CAD-to-operator NURBS packing bridges from `phydrax.geometry.operator`
+are re-exported on `phydrax.nn.operator` for direct use alongside `CANTO` and
+`NURBSPatchSamples`:
+
+::: phydrax.nn.operator.nurbs_patch_samples_from_patches
+
+---
+
+::: phydrax.nn.operator.nurbs_patch_samples_from_untrimmed_atlas
+
+---
+
+::: phydrax.nn.operator.nurbs_patch_samples_from_brep
+
+---
+
+::: phydrax.nn.operator.nurbs_patch_samples_from_realization
+
+---
+
+::: phydrax.nn.operator.nurbs_patch_samples_from_split
+
+---
+
+::: phydrax.nn.operator.layers.AdaLNZero
+    options:
+        members:
+            - __init__
+            - __call__
+
+---
+
+::: phydrax.nn.operator.layers.PerceiverPool
+    options:
+        members:
+            - __init__
+            - __call__
+
+---
+
+::: phydrax.nn.operator.layers.AnchoredFieldDecoder
+    options:
+        members:
+            - __init__
+            - project_context
+            - __call__
+
+---
+
+::: phydrax.nn.operator.architectures.NURBSPatchTokenizer
+    options:
+        members:
+            - __init__
+            - __call__
+
+---
+
+::: phydrax.nn.operator.architectures.CANTO
+    options:
+        members:
+            - __init__
+            - __call__
+            - encode_inputs
+            - project_decoder_context
+            - decode_branch
+            - decode_queries
+            - decode_query
 
 ---
 
@@ -2820,7 +2977,7 @@ every PDE:
 | --- | --- | --- | --- |
 | Stable | `FNO`, `TFNO`, `DeepONet`, `MIONet`, `PODDeepONet` | Stable | Requires a current promoted scenario |
 | Experimental | `HOFNO`, `CNO`, `GraphNeuralOperator`, `SFNO`, `LocalDifferentialOperator`, `LocalGlobalOperator`, `LocalIntegralOperator`, `OperatorAttention`, `SliceAttention`, `AxialOperatorAttention`, `CodomainAttention`, `IFNO`, `AxialFactorizedFNO`, `ConditionalFlowFunctionOperator`, `LinearRecurrentOperator` | Experimental | Requires a current promoted scenario |
-| Research | `Flower`, `UNO`, `DiagonalStateSpaceMixer`, `SelectiveStateSpaceMixer`, `WeightSpaceOperator`, `LatticeEquivariantCNO`, `OrthogonalEquivariantPointCNO`, `LaplaceTemporalOperator`, `GINO`, `FunctionFrameReconstructor`, `GeometryInformedFlower`, `RIGNO`, `GAOT`, `WaveletNeuralOperator`, `MultiwaveletOperator`, `ManifoldSpectralOperator`, `CoordinateConditionedOperator`, `ChemicalConditionalAffineOperator`, `ConditionalFunctionFrameFlowOperator`, `UPT`, `CochainNeuralOperator`, `ABUPT`, `CoDANO`, `EqGINO`, `InContextOperator`, `GaussianFunctionOperator`, `Poseidon`, `DPOT`, `Transolver`, `TransolverPlusPlus`, `GNOT`, `KoopmanTemporalOperator`, `GreenKernelOperator` | Research | Requires a current promoted scenario |
+| Research | `Flower`, `UNO`, `DiagonalStateSpaceMixer`, `SelectiveStateSpaceMixer`, `WeightSpaceOperator`, `LatticeEquivariantCNO`, `OrthogonalEquivariantPointCNO`, `LaplaceTemporalOperator`, `GINO`, `FunctionFrameReconstructor`, `GeometryInformedFlower`, `RIGNO`, `GAOT`, `WaveletNeuralOperator`, `MultiwaveletOperator`, `ManifoldSpectralOperator`, `CoordinateConditionedOperator`, `ChemicalConditionalAffineOperator`, `ConditionalFunctionFrameFlowOperator`, `UPT`, `CochainNeuralOperator`, `ABUPT`, `CANTO`, `CoDANO`, `EqGINO`, `InContextOperator`, `GaussianFunctionOperator`, `Poseidon`, `DPOT`, `Transolver`, `TransolverPlusPlus`, `GNOT`, `KoopmanTemporalOperator`, `GreenKernelOperator` | Research | Requires a current promoted scenario |
 
 TFNO is `FNO(factorization="tucker")`. MIONet is a product-fusion `DeepONet`
 with a mapping of branch encoders. POD-DeepONet is a `DeepONet` with a fixed
@@ -2885,7 +3042,8 @@ The benchmark harness enforces the same source/query protocol across families.
 | `GeometryInformedFlower` | Weighted point clouds or rasterized irregular domains | Yes | Geometry transfer around a masked multiscale Flower processor; ambient point neighborhoods do not encode mesh connectivity or intrinsic geodesics |
 | `EqGINO` | 3D point geometry with O(3) representations | Yes | Equivariant scalar/vector/tensor fields; finite radius and declared representation content constrain the map |
 | `UPT` | Weighted source set | Yes | Fixed latent-token compression and arbitrary-query decoding; token count is an information bottleneck |
-| `ABUPT` | Typed weighted branches and anchors | Yes, by declared prediction branch | Heterogeneous interacting physics branches; graph roles, anchor capacities, and interactions must be specified |
+| `ABUPT` | Typed weighted branches and anchors (including coordinate-only branches) | Yes, by declared prediction branch | Heterogeneous interacting physics branches with optional shared `processor_group` weights, ND-RoPE, `AdaLNZero` conditioning, and chunked multi-layer decoding; graph roles, anchor capacities, and interactions must be specified |
+| `CANTO` | Rational multi-patch NURBS CAD (`NURBSPatchSamples`) plus optional point/grid volume branches | Yes, surface, volume, or custom prediction branches | Gauge-invariant NURBS tokenization, area-weighted patch attention or `PerceiverPool` compression, ND-RoPE, `AdaLNZero`, and KV-cached chunked field decoding; research tier requires CAD-PDE validation before promotion |
 | `CoDANO` | Heterogeneous named fields on a common tensor latent grid | Yes | Multiphysics field fusion with declared roles; common-grid transfer and latent spectral discretization remain |
 | `CoordinateConditionedOperator` | Any branch-encoder source geometry | Yes | NOMAD-style nonlinear coordinate decoding; one global function latent can bottleneck complex fields |
 | `InContextOperator` | Weighted demonstrations plus current source/query | Yes | Supervised function demonstrations; static prompt capacity and no bundled task-distribution pretraining |
@@ -3271,7 +3429,7 @@ operator's capabilities and applies the same admission.
         members:
             - normalize_batch
             - denormalize_batch
-            - normalize_target
+            - normalize_targets
             - denormalize_prediction
 
 ---

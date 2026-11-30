@@ -67,17 +67,15 @@ def _source(
     /,
 ) -> FunctionSamples:
     if source_key is not None:
-        return batch.input(source_key)
+        return batch.function_input(source_key)
     candidates = tuple(
-        samples
-        for name, samples in batch.inputs.items()
-        if excluded_key is None or name != excluded_key
+        name for name in batch.inputs if excluded_key is None or name != excluded_key
     )
     if len(candidates) != 1:
         raise ValueError(
             "source_key is required when multiple source fields are present."
         )
-    return candidates[0]
+    return batch.function_input(candidates[0])
 
 
 def _prepare_field(
@@ -113,7 +111,9 @@ def _prepare_time(
 ) -> Array | None:
     if time_input_name is None:
         return None
-    values = _single_array(batch.input(time_input_name), "Poseidon time conditioning")
+    values = _single_array(
+        batch.function_input(time_input_name), "Poseidon time conditioning"
+    )
     expected = batch.case_shape
     if values.shape == expected:
         return values.reshape((prod(expected) if expected else 1,))

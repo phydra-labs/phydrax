@@ -37,21 +37,26 @@ from phydrax.nn.operator import (
 )
 from phydrax.nn.operator.architectures import (
     ABUPT,
+    CANTO,
     CoDABlock,
     CoDANO,
     GNOT,
     InContextOperator,
     LatentTokenBlock,
     LatentTokenProcessor,
+    NURBSPatchTokenizer,
     SpectralConvND,
     SpectralConvolutionResourcePolicy,
     Transolver,
     UPT,
 )
 from phydrax.nn.operator.layers import (
+    AdaLNZero,
+    AnchoredFieldDecoder,
     AxialOperatorAttention,
     CodomainAttention,
     OperatorAttention,
+    PerceiverPool,
     SliceAttention,
 )
 from phydrax.optim import adam
@@ -116,6 +121,57 @@ _CONSTRUCTORS: dict[str, Callable[..., Any]] = {
     ),
     "LatentTokenProcessor": lambda key, **kwargs: LatentTokenProcessor(
         4, 2, num_heads=2, key=key, **kwargs
+    ),
+    "AdaLNZero": lambda key, **kwargs: AdaLNZero(
+        condition_dim=3, width=4, key=key, **kwargs
+    ),
+    "PerceiverPool": lambda key, **kwargs: PerceiverPool(
+        in_channels=3,
+        width=4,
+        num_latents=2,
+        depth=1,
+        self_depth=1,
+        num_heads=2,
+        feed_forward_multiplier=2.0,
+        key=key,
+        **kwargs,
+    ),
+    "AnchoredFieldDecoder": lambda key, **kwargs: AnchoredFieldDecoder(
+        coord_dim=2,
+        width=4,
+        out_size="scalar",
+        depth=2,
+        num_heads=1,
+        feed_forward_multiplier=2.0,
+        condition_dim=2,
+        key=key,
+        **kwargs,
+    ),
+    "NURBSPatchTokenizer": lambda key, **kwargs: NURBSPatchTokenizer(
+        coord_dim=3,
+        param_dim=2,
+        width=8,
+        control_latents=2,
+        knot_latents=1,
+        num_heads=2,
+        feed_forward_multiplier=2.0,
+        key=key,
+        **kwargs,
+    ),
+    "CANTO": lambda key, **kwargs: CANTO(
+        coord_dim=3,
+        param_dim=2,
+        surface_out_channels="scalar",
+        width=12,
+        geometry_depth=1,
+        physics_depth=1,
+        decoder_depth=1,
+        num_heads=2,
+        feed_forward_multiplier=2.0,
+        control_latents=2,
+        knot_latents=1,
+        key=key,
+        **kwargs,
     ),
     "SpectralConvND-dense": lambda key, **kwargs: SpectralConvND(
         in_channels=2, out_channels=3, n_modes=(2, 2), key=key, **kwargs

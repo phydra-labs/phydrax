@@ -58,7 +58,7 @@ def _dataset(cases: Any = 4, resolution: Any = 8) -> Any:
 
 def test_dtype_policy_casts_values_without_quantizing_geometry() -> None:
     dataset = _dataset()
-    original = dataset.batch.input("state")
+    original = dataset.batch.function_input("state")
     policy = phx.nn.operator.training.OperatorDTypePolicy(
         parameter_dtype="float32",
         compute_dtype="bfloat16",
@@ -67,7 +67,7 @@ def test_dtype_policy_casts_values_without_quantizing_geometry() -> None:
 
     cast_batch = policy.cast_batch(dataset.batch)
     cast_targets = policy.cast_targets(dataset.targets)
-    cast_samples = cast_batch.input("state")
+    cast_samples = cast_batch.function_input("state")
     original_axis = original.axes[0]
     cast_axis = cast_samples.axes[0]
 
@@ -113,7 +113,7 @@ def test_point_geometry_and_topology_are_not_compute_cast() -> None:
     policy = phx.nn.operator.training.OperatorDTypePolicy(compute_dtype="float16")
 
     cast = policy.cast_batch(batch)
-    cast_samples = cast.input("state")
+    cast_samples = cast.function_input("state")
 
     # ty: ignore[unresolved-attribute]
     assert cast_samples.values.dtype == jnp.float16
@@ -206,8 +206,8 @@ def test_fno_bfloat16_values_preserve_uniform_physical_grid() -> None:
     assert jnp.all(jnp.isfinite(output))
     assert output.dtype == jnp.bfloat16
     assert jnp.array_equal(
-        batch.input("state").axes[0].nodes,
-        dataset.batch.input("state").axes[0].nodes,
+        batch.function_input("state").axes[0].nodes,
+        dataset.batch.function_input("state").axes[0].nodes,
     )
 
 

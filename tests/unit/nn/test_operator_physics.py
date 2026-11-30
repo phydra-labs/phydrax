@@ -389,7 +389,7 @@ def test_trained_operator_applies_conservation_inside_physical_prediction() -> N
         ),
         phx.nn.operator.training.operator_integral(
             source,
-            batch.input("source"),
+            batch.function_input("source"),
             case_shape=batch.case_shape,
         ),
     )

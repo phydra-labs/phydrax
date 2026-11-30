@@ -233,7 +233,7 @@ class SpectralPDEResidualLoss(AbstractOperatorLossTerm):
 
         flat_parameters = {}
         for parameter_name, input_name in self.parameter_inputs.items():
-            samples = physical_batch.input(input_name)
+            samples = physical_batch.function_input(input_name)
             if samples.values is None:
                 raise ValueError(
                     f"Functional parameter input {input_name!r} has no values."

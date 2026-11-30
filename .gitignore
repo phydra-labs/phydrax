@@ -184,6 +184,8 @@ benchmarks/*
 # Block-tridiagonal line solvers and steady compressible RANS adjoint drivers.
 !benchmarks/block_tridiagonal_lines.py
 !benchmarks/transonic_airfoil_steady_adjoint.py
+# CAD-native transformer operator scaling benchmark driver.
+!benchmarks/canto_operator_scaling.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

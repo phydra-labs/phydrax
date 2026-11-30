@@ -22,6 +22,7 @@ from ...._frozendict import frozendict
 from ...._strict import StrictModule
 from ...._trainable import NonTrainableState
 from ....nn.operator.data import (
+    FunctionSamples,
     OperatorBatch,
     OperatorCaseProvenance,
     OperatorPrediction,
@@ -760,17 +761,36 @@ def _require_finite_case(case: CanonicalOperatorCase, case_id: str, /) -> None:
         ("query", case.batch.queries),
     ):
         for name, samples in mapping.items():
-            arrays.extend(
-                (
-                    (f"{category}:{name}:values", samples.values),
-                    (f"{category}:{name}:coordinates", samples.coordinates),
-                    (f"{category}:{name}:quadrature", samples.quadrature_weights),
+            if isinstance(samples, FunctionSamples):
+                arrays.extend(
+                    (
+                        (f"{category}:{name}:values", samples.values),
+                        (f"{category}:{name}:coordinates", samples.coordinates),
+                        (f"{category}:{name}:quadrature", samples.quadrature_weights),
+                    )
                 )
-            )
-            arrays.extend(
-                (f"{category}:{name}:axis:{axis.name}", axis.nodes)
-                for axis in samples.axes
-            )
+                arrays.extend(
+                    (f"{category}:{name}:axis:{axis.name}", axis.nodes)
+                    for axis in samples.axes
+                )
+            else:
+                arrays.extend(
+                    (
+                        (f"{category}:{name}:control_points", samples.control_points),
+                        (f"{category}:{name}:control_weights", samples.control_weights),
+                        (
+                            f"{category}:{name}:control_param_coords",
+                            samples.control_param_coords,
+                        ),
+                        (f"{category}:{name}:patch_measure", samples.patch_measure),
+                        (f"{category}:{name}:patch_centroids", samples.patch_centroids),
+                        (f"{category}:{name}:patch_features", samples.patch_features),
+                    )
+                )
+                arrays.extend(
+                    (f"{category}:{name}:knot_vector:{index}", knots)
+                    for index, knots in enumerate(samples.knot_vectors)
+                )
     arrays.extend(
         (f"target:{name}", field.values) for name, field in case.targets.fields.items()
     )

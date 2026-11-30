@@ -36,13 +36,24 @@ configuration_spec.loader.exec_module(configuration)
 """
 
 
-def _run_contract(source: str, *, x64: bool = True) -> None:
+def _run_contract(
+    source: str, *, x64: bool = True, strict_promotion: bool = False
+) -> None:
     environment = {
         key: value
         for key, value in os.environ.items()
-        if key not in ("JAX_PLATFORMS", "JAX_ENABLE_X64", "XLA_FLAGS", "PYTHONPATH")
+        if key
+        not in (
+            "JAX_PLATFORMS",
+            "JAX_ENABLE_X64",
+            "JAX_NUMPY_DTYPE_PROMOTION",
+            "XLA_FLAGS",
+            "PYTHONPATH",
+        )
     }
     environment.update(JAX_PLATFORMS="cpu", JAX_ENABLE_X64=str(int(x64)))
+    if strict_promotion:
+        environment["JAX_NUMPY_DTYPE_PROMOTION"] = "strict"
     result = subprocess.run(
         [sys.executable, "-I", "-c", _LOAD + source, str(_SOURCE)],
         env=environment,
@@ -262,7 +273,6 @@ from jax import lax
 from jax.lax import dynamic_slice as cached_slice
 from jax.numpy import take as cached_take
 frontend.install_frontend_index_patch()
-jax.config.update("jax_numpy_dtype_promotion", "strict")
 
 values = np.arange(200, dtype=np.float32)
 matrix = np.arange(400, dtype=np.float32).reshape(200, 2)
@@ -356,6 +366,7 @@ assert cached_slice(empty, (i,), (0,)).shape == (0,)
 np.testing.assert_array_equal(jnp.take_along_axis(empty, jnp.asarray([-1], np.int8)), [0])
 """,
         x64=x64,
+        strict_promotion=True,
     )
 
 
@@ -365,7 +376,7 @@ def test_narrow_index_jvp_transpose_and_symbolic_export(x64: bool) -> None:
         _INSTALL
         + """
 from jax import export, lax
-jax.config.update("jax_numpy_dtype_promotion", "strict")
+import os
 values = np.arange(200, dtype=np.float32)
 indices = jnp.asarray([-1, -128, 127], np.int8)
 locations = [199, 72, 127]
@@ -412,7 +423,7 @@ compiled = export.export(jax.jit(reads))(
 for got in compiled.call(values, indices):
     np.testing.assert_array_equal(got, values[locations])
 
-if not jax.config.x64_enabled:
+if os.environ.get("JAX_ENABLE_X64") != "1":
     def wide_host(a):
         return a.at[-(2**32)].get(mode="fill")
     try:
@@ -423,6 +434,7 @@ if not jax.config.x64_enabled:
         raise AssertionError("out-of-width negative host scalar was admitted")
 """,
         x64=x64,
+        strict_promotion=True,
     )
 
 

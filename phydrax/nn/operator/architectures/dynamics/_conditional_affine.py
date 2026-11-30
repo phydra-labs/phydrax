@@ -308,7 +308,7 @@ class ChemicalConditionalAffineOperator(AbstractOperatorModel):
         }
 
     def _source_state(self, batch: OperatorBatch, /) -> Array:
-        source = batch.input(self.state_name)
+        source = batch.function_input(self.state_name)
         if source.sample_shape or source.values is None:
             raise ValueError("Conditional-affine state input must be one abstract value.")
         values = jnp.asarray(source.values)
@@ -320,7 +320,7 @@ class ChemicalConditionalAffineOperator(AbstractOperatorModel):
         return values
 
     def _scalar_source(self, batch: OperatorBatch, name: str, /) -> Array:
-        source = batch.input(name)
+        source = batch.function_input(name)
         if source.sample_shape or source.values is None:
             raise ValueError(
                 f"Conditional-affine input {name!r} must be abstract scalar data."

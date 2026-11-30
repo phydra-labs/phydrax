@@ -246,9 +246,9 @@ class CoordinateConditionedOperator(AbstractEncodedOperatorModel):
 
     def _source(self, batch: OperatorBatch, name: str, /) -> FunctionSamples:
         if name in batch.inputs:
-            return batch.input(name)
+            return batch.function_input(name)
         if len(self.branches) == 1 and len(batch.inputs) == 1:
-            return next(iter(batch.inputs.values()))
+            return batch.function_input(next(iter(batch.inputs)))
         raise KeyError(f"No operator input matches branch {name!r}.")
 
     def encode_inputs(

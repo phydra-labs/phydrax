@@ -271,7 +271,7 @@ class GNOT(AbstractOperatorModel):
             self.fusion_gates,
             strict=True,
         ):
-            source = batch.input(name)
+            source = batch.function_input(name)
             source_count = prod(source.sample_shape)
             source_coordinates = _sample_coordinates(source, case_shape)
             if source_coordinates.shape[-1] != self.coord_dim:

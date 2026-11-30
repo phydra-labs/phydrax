@@ -69,6 +69,7 @@ from ._recurrent_cells import (
     RNNCell,
     StackedRecurrentCell,
 )
+from ._rotary import attend_with_rotary, RotaryPositionEmbedding
 from ._selective_sequence import (
     ResetAwareCausalConv1D,
     SelectiveStateSpaceBlock,
@@ -142,6 +143,7 @@ __all__ = [
     "RecurrentTimeDirection",
     "ResetAwareCausalConv1D",
     "RNNCell",
+    "RotaryPositionEmbedding",
     "StackedRecurrentCell",
     "SineLayer",
     "SelectiveStateSpaceBlock",
@@ -152,6 +154,7 @@ __all__ = [
     "WeightSpaceState",
     "GaussianWarpRoute",
     "WarpMaskMode",
+    "attend_with_rotary",
     "conservative_remap",
     "normalized_axis_nodes",
     "normalized_lattice_from_nodes",

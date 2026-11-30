@@ -7,6 +7,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Iterable, Sequence
 from fractions import Fraction
+from numbers import Integral, Real
 from typing import final, Generic, TYPE_CHECKING, TypeVar
 
 import equinox as eqx
@@ -52,8 +53,10 @@ from ..design._schema import (
 from ..simplicial import MeshQueryResult, TriangleBVH, TriangleMesh
 from ..simplicial._mesh import _closest_points_on_triangles
 from ._model import BRepBoundaryMap, BRepGeometry, BRepModel
-from ._patches import AbstractCurve, AbstractSurfacePatch
+from ._nurbs_quadrature import NURBSQuadraturePlan
+from ._patches import AbstractCurve, AbstractSurfacePatch, BSplineSurfacePatch
 from ._source import _require_closed_solid
+from ._untrim import UntrimmedBRepAtlas
 
 
 if TYPE_CHECKING:
@@ -2629,11 +2632,247 @@ def _seam_residual(
     return jnp.max(distances)
 
 
+@final
+class _BoundUntrimmedAtlasParameterMap(AbstractBoundBRepParameterMap):
+    """Bound watertight homogeneous-pool map realizing shared NURBS patches."""
+
+    atlas: UntrimmedBRepAtlas
+    model: BRepModel
+    active_pool_indices: Array
+    coord_binding: ParameterBinding = eqx.field(static=True)
+    weight_binding: ParameterBinding = eqx.field(static=True)
+    all_active: bool = eqx.field(static=True)
+
+    def realize(self, state: DesignState, /) -> BRepParameterGeometry:
+        coords = self.coord_binding.read(state)
+        weights = self.weight_binding.read(state)
+        if self.all_active:
+            pool = jnp.concatenate((coords, weights[:, None]), axis=-1)
+        else:
+            pool = (
+                self.atlas.homogeneous_pool.at[self.active_pool_indices, :3]
+                .set(coords)
+                .at[self.active_pool_indices, 3]
+                .set(weights)
+            )
+        realized = self.atlas.realize_patches(pool)
+        return BRepParameterGeometry(
+            patches=realized,
+            source_geometry=self.model.geometry,
+            parameter_bounds=self.model.parameter_bounds,
+            orientation=self.model.orientation,
+            trim_domains=self.model.trim_domains,
+            source_patches=self.model.patches,
+        )
+
+
+def _validate_untrimmed_atlas_model_alignment(
+    atlas: UntrimmedBRepAtlas, model: BRepModel, /
+) -> None:
+    """Verify ``model`` matches ``atlas`` patches, unit bounds, +1 orientations, and no trims."""
+    if len(model.patches) != atlas.num_patches:
+        raise ValueError(
+            "UntrimmedAtlasParameterMap requires a BRepModel aligned with atlas.patches "
+            f"(expected {atlas.num_patches} patches; got {len(model.patches)})."
+        )
+    if any(trim is not None for trim in model.trim_domains):
+        raise ValueError(
+            "UntrimmedAtlasParameterMap requires an untrimmed BRepModel with all trim_domains None."
+        )
+    orientations = np.asarray(model.orientation, dtype=np.float64)
+    if not bool(np.all(orientations == 1.0)):
+        raise ValueError(
+            "UntrimmedAtlasParameterMap requires all BRepModel face orientations to be +1."
+        )
+    unit_box = np.asarray(((0.0, 0.0), (1.0, 1.0)), dtype=np.float64)
+    bounds = np.asarray(model.parameter_bounds, dtype=np.float64)
+    if bounds.shape != (atlas.num_patches, 2, 2) or not bool(
+        np.allclose(bounds, unit_box[None, :, :], rtol=0.0, atol=1.0e-12)
+    ):
+        raise ValueError(
+            "UntrimmedAtlasParameterMap requires [0, 1]^2 parameter_bounds on every face."
+        )
+    for idx, (m_patch, a_patch) in enumerate(
+        zip(model.patches, atlas.patches, strict=True)
+    ):
+        if not isinstance(m_patch, BSplineSurfacePatch):
+            raise TypeError(
+                f"UntrimmedAtlasParameterMap requires BSplineSurfacePatch on face {idx}; "
+                f"got {type(m_patch).__name__}."
+            )
+        if (
+            m_patch.control_points.shape != a_patch.control_points.shape
+            or m_patch.u_degree != a_patch.u_degree
+            or m_patch.v_degree != a_patch.v_degree
+            or not bool(
+                np.allclose(
+                    np.asarray(m_patch.u_knots, dtype=np.float64),
+                    np.asarray(a_patch.u_knots, dtype=np.float64),
+                    rtol=0.0,
+                    atol=1.0e-12,
+                )
+            )
+            or not bool(
+                np.allclose(
+                    np.asarray(m_patch.v_knots, dtype=np.float64),
+                    np.asarray(a_patch.v_knots, dtype=np.float64),
+                    rtol=0.0,
+                    atol=1.0e-12,
+                )
+            )
+        ):
+            raise ValueError(
+                f"Model face {idx} B-spline structure does not match atlas.patches[{idx}]."
+            )
+
+
+def _validate_quadrature_plan_model_alignment(
+    model: BRepModel, quadrature_plan: NURBSQuadraturePlan, /
+) -> None:
+    """Verify ``model`` is untrimmed, positively oriented, and matches ``quadrature_plan``."""
+    if quadrature_plan.num_patches != len(model.patches):
+        raise ValueError(
+            "quadrature_plan patch count must match model.patches "
+            f"(expected {len(model.patches)}; got {quadrature_plan.num_patches})."
+        )
+    if any(trim is not None for trim in model.trim_domains):
+        raise ValueError(
+            "FixedTopologyBRepSource with quadrature_plan requires all trim_domains to be None."
+        )
+    if not bool(np.all(np.asarray(model.orientation, dtype=np.float64) == 1.0)):
+        raise ValueError(
+            "FixedTopologyBRepSource with quadrature_plan requires all face orientations to be +1."
+        )
+    for idx, (patch, b0u, b0v) in enumerate(
+        zip(model.patches, quadrature_plan.b0_u, quadrature_plan.b0_v, strict=True)
+    ):
+        if not isinstance(patch, BSplineSurfacePatch):
+            raise TypeError(
+                f"FixedTopologyBRepSource with quadrature_plan requires BSplineSurfacePatch on face {idx}; "
+                f"got {type(patch).__name__}."
+            )
+        expected = (b0u.shape[1], b0v.shape[1])
+        actual = (patch.control_points.shape[0], patch.control_points.shape[1])
+        if actual != expected:
+            raise ValueError(
+                f"Model face {idx} control grid shape {actual} does not match "
+                f"quadrature_plan basis grid {expected}."
+            )
+
+
+@final
+class UntrimmedAtlasParameterMap(AbstractBRepParameterMap):
+    """Expose a watertight untrimmed atlas's shared homogeneous pool as ``DesignState``.
+
+    All patches sharing a topological edge or vertex gather from the same pool row,
+    preserving watertightness under arbitrary continuous deformations, with an
+    explicit strictly positive lower bound on every rational weight ``w > 0``.
+    """
+
+    atlas: UntrimmedBRepAtlas
+    active_faces: tuple[int, ...] | None = eqx.field(static=True)
+    weight_lower_bound: float = eqx.field(static=True)
+    feature_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        atlas: UntrimmedBRepAtlas,
+        /,
+        *,
+        active_faces: Sequence[int] | None = None,
+        weight_lower_bound: float = 1.0e-6,
+        feature_id: str = "untrimmed_atlas",
+    ) -> None:
+        if isinstance(weight_lower_bound, bool) or not isinstance(
+            weight_lower_bound, Real
+        ):
+            raise TypeError("weight_lower_bound must be a positive finite real number.")
+        lower = float(weight_lower_bound)
+        if not np.isfinite(lower) or lower <= 0.0:
+            raise ValueError("weight_lower_bound must be finite and strictly positive.")
+        if not isinstance(feature_id, str):
+            raise TypeError("feature_id must be a string.")
+        if not feature_id:
+            raise ValueError("feature_id must be a nonempty string.")
+        selected_faces: tuple[int, ...] | None = None
+        if active_faces is not None:
+            valid_faces = set(atlas.parent_face_indices)
+            faces_list: list[int] = []
+            for face in active_faces:
+                if isinstance(face, bool) or not isinstance(face, Integral):
+                    raise TypeError("active_faces entries must be integers.")
+                face_i = int(face)
+                if face_i not in valid_faces:
+                    raise ValueError(
+                        f"active_faces entry {face_i} is not a parent face index in this atlas."
+                    )
+                faces_list.append(face_i)
+            if not faces_list:
+                raise ValueError("active_faces must be nonempty when supplied.")
+            selected_faces = tuple(sorted(set(faces_list)))
+        self.atlas = atlas
+        self.active_faces = selected_faces
+        self.weight_lower_bound = lower
+        self.feature_id = feature_id
+
+    def compile(
+        self, context: _ParameterCollector, model: BRepModel, /
+    ) -> AbstractBoundBRepParameterMap:
+        _validate_untrimmed_atlas_model_alignment(self.atlas, model)
+        if self.active_faces is None:
+            active_rows = np.arange(self.atlas.num_pool_points, dtype=np.int32)
+        else:
+            active_set = set(self.active_faces)
+            pool_ids: set[int] = set()
+            for p_idx, parent_face in enumerate(self.atlas.parent_face_indices):
+                if parent_face in active_set:
+                    pool_ids.update(
+                        int(v)
+                        for v in np.asarray(
+                            self.atlas.patch_pool_indices[p_idx], dtype=np.int32
+                        ).flat
+                    )
+            active_rows = np.asarray(sorted(pool_ids), dtype=np.int32)
+        base_pool = np.asarray(self.atlas.homogeneous_pool, dtype=np.float64)
+        active_coords = base_pool[active_rows, :3]
+        active_weights = base_pool[active_rows, 3]
+        if bool(np.any(active_weights < self.weight_lower_bound)):
+            raise ValueError("Atlas homogeneous weights fall below weight_lower_bound.")
+        coord_scale = float(max(np.max(np.abs(active_coords), initial=0.0), 1.0))
+        weight_scale = float(max(np.max(np.abs(active_weights), initial=0.0), 1.0))
+        coord_binding = context.bind(
+            ParameterId(self.feature_id, "homogeneous_coordinates"),
+            active_coords,
+            role="homogeneous_coordinates",
+            physical_scale=coord_scale,
+            bounds=(None, None),
+            trainable=True,
+        )
+        weight_binding = context.bind(
+            ParameterId(self.feature_id, "rational_weights"),
+            active_weights,
+            role="rational_weights",
+            physical_scale=weight_scale,
+            bounds=(self.weight_lower_bound, None),
+            trainable=True,
+        )
+        return _BoundUntrimmedAtlasParameterMap(
+            atlas=self.atlas,
+            model=model,
+            active_pool_indices=jnp.asarray(active_rows, dtype=jnp.int32),
+            coord_binding=coord_binding,
+            weight_binding=weight_binding,
+            all_active=(active_rows.size == self.atlas.num_pool_points),
+        )
+
+
 class FixedTopologyBRepSource(GeometrySource):
     """Differentiable B-Rep source with immutable incidence and optional tessellation."""
 
     model: BRepModel
     parameter_map: AbstractBRepParameterMap | None
+    quadrature_plan: NURBSQuadraturePlan | None
     trainable_fields: frozenset[str] = eqx.field(static=True)
 
     @checked
@@ -2642,6 +2881,7 @@ class FixedTopologyBRepSource(GeometrySource):
         model: BRepModel,
         *,
         parameter_map: AbstractBRepParameterMap | None = None,
+        quadrature_plan: NURBSQuadraturePlan | None = None,
         trainable_fields: Sequence[str] = (
             "origin",
             "center",
@@ -2654,14 +2894,13 @@ class FixedTopologyBRepSource(GeometrySource):
             "weights",
         ),
     ) -> None:
-        if parameter_map is not None and not isinstance(
-            parameter_map, AbstractBRepParameterMap
-        ):
-            raise TypeError("parameter_map must be an AbstractBRepParameterMap or None.")
+        if quadrature_plan is not None:
+            _validate_quadrature_plan_model_alignment(model, quadrature_plan)
         # The kernel is a REGION source: like BRepSource it requires a closed solid.
         _require_closed_solid(model)
         self.model = model
         self.parameter_map = parameter_map
+        self.quadrature_plan = quadrature_plan
         self.trainable_fields = frozenset(trainable_fields)
 
     @property
@@ -2681,6 +2920,7 @@ class FixedTopologyBRepSource(GeometrySource):
             self.model,
             bound_map,
             _corner_weld_weights(self.model),
+            quadrature_plan=self.quadrature_plan,
         )
 
 
@@ -2689,12 +2929,15 @@ class _FixedTopologyBRepKernel(GeometryKernel):
     bound_parameter_map: AbstractBoundBRepParameterMap
     corner_weights: Array
     query_bvh: TriangleBVH | None
+    quadrature_plan: NURBSQuadraturePlan | None
 
     def __init__(
         self,
         model: BRepModel,
         bound_parameter_map: AbstractBoundBRepParameterMap,
         corner_weights: ArrayLike,
+        *,
+        quadrature_plan: NURBSQuadraturePlan | None = None,
     ) -> None:
         self.model = model
         self.bound_parameter_map = bound_parameter_map
@@ -2708,6 +2951,7 @@ class _FixedTopologyBRepKernel(GeometryKernel):
                 )
             )
         )
+        self.quadrature_plan = quadrature_plan
 
     @property
     def ambient_dimension(self) -> int:
@@ -2730,6 +2974,13 @@ class _FixedTopologyBRepKernel(GeometryKernel):
             for curve in self.model.geometry.pcurves
         )
         capabilities = {GeometryCapability.BOUNDARY_ATLAS}
+        if self.quadrature_plan is not None:
+            capabilities.update(
+                {
+                    GeometryCapability.INTERIOR_MEASURE,
+                    GeometryCapability.BOUNDARY_MEASURE,
+                }
+            )
         if self.query_bvh is not None:
             capabilities.update(
                 {
@@ -2961,7 +3212,24 @@ class _FixedTopologyBRepKernel(GeometryKernel):
             )
         return jnp.stack((jnp.min(vertices, axis=0), jnp.max(vertices, axis=0)))
 
+    def _nurbs_patches(
+        self, state: DesignState, /
+    ) -> tuple[BSplineSurfacePatch | _RealizedBSplineSurfacePatch, ...]:
+        patches = self._patches(state)
+        out: list[BSplineSurfacePatch | _RealizedBSplineSurfacePatch] = []
+        for patch in patches:
+            if not isinstance(patch, (BSplineSurfacePatch, _RealizedBSplineSurfacePatch)):
+                raise TypeError(
+                    "NURBS quadrature_plan requires BSplineSurfacePatch or realized NURBS patches."
+                )
+            out.append(patch)
+        return tuple(out)
+
     def measure(self, state: DesignState, /) -> Array:
+        if self.quadrature_plan is not None:
+            return self.quadrature_plan.evaluate(
+                self._nurbs_patches(state)
+            ).enclosed_volume
         triangles = self._triangles(state)
         return jnp.abs(
             jnp.sum(
@@ -2974,6 +3242,8 @@ class _FixedTopologyBRepKernel(GeometryKernel):
         )
 
     def boundary_measure(self, state: DesignState, /) -> Array:
+        if self.quadrature_plan is not None:
+            return self.quadrature_plan.evaluate(self._nurbs_patches(state)).surface_area
         triangles = self._triangles(state)
         return jnp.sum(
             0.5
@@ -3045,5 +3315,6 @@ __all__ = [
     "BRepParameterGeometry",
     "FixedTopologyBRepRealization",
     "FixedTopologyBRepSource",
+    "UntrimmedAtlasParameterMap",
     "evaluate_fixed_topology_mesh",
 ]

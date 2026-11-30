@@ -493,20 +493,16 @@ class _GeometryOperatorCore(StrictModule):
         /,
     ) -> tuple[tuple[str, FunctionSamples], ...]:
         if self.source_keys:
-            return tuple((key, batch.input(key)) for key in self.source_keys)
+            return tuple((key, batch.function_input(key)) for key in self.source_keys)
         excluded = {name for name, _ in self.conditioning_channels}
         if self.latent_support_key is not None:
             excluded.add(self.latent_support_key)
-        candidates = tuple(
-            (name, samples)
-            for name, samples in batch.inputs.items()
-            if name not in excluded
-        )
+        candidates = tuple(name for name in batch.inputs if name not in excluded)
         if len(self.encoders) != 1 or len(candidates) != 1:
             raise ValueError(
                 "Explicit source_keys are required unless the model and batch contain one non-auxiliary source."
             )
-        return candidates
+        return ((candidates[0], batch.function_input(candidates[0])),)
 
     def _condition_values(
         self,
@@ -516,7 +512,7 @@ class _GeometryOperatorCore(StrictModule):
         values = []
         case_ndim = len(batch.case_shape)
         for name, channels in self.conditioning_channels:
-            samples = batch.input(name)
+            samples = batch.function_input(name)
             if samples.values is None:
                 raise ValueError(f"Condition {name!r} has no values.")
             array = samples.values
@@ -549,7 +545,7 @@ class _GeometryOperatorCore(StrictModule):
     ) -> tuple[Array | None, Array]:
         if self.latent_support_key is None:
             return None, jnp.ones(latent_coordinates.shape[:-1], dtype=jnp.bool_)
-        support = batch.input(self.latent_support_key)
+        support = batch.function_input(self.latent_support_key)
         case_shape = batch.case_shape
         source_coordinates = _sample_coordinates(support, case_shape)
         source_mask = _sample_mask(support, case_shape)

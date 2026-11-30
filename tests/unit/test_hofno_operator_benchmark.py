@@ -54,7 +54,7 @@ def test_hofno_operator_benchmark_scenario_1() -> None:
     transfer_target = scenario.evaluations[-1].target
     assert isinstance(train_target, jax.Array)
     assert isinstance(transfer_target, jax.Array)
-    source = scenario.train_batch.input("source")
+    source = scenario.train_batch.function_input("source")
     collocation_target = _collocation_poisson_solution(source.values)
     relative_gap = np.linalg.norm(collocation_target - train_target) / np.linalg.norm(
         train_target

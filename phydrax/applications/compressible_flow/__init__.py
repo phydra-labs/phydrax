@@ -106,11 +106,15 @@ from ._steady_rans import (
     SteadyLinearizationMode,
 )
 from ._surface import (
+    AerodynamicCADSurfaceFunctional,
+    AerodynamicSurfaceLoads,
     CompressibleAerodynamicReference,
     CompressibleSurfaceObservation,
     CompressibleSurfaceObservationPlan,
     CompressibleSurfacePatchObservation,
     CompressibleSurfacePatchPlan,
+    integrate_aerodynamic_surface_loads,
+    SurfaceNormalOrientation,
 )
 from ._transonic_small_disturbance import (
     TransonicSmallDisturbancePlan,
@@ -126,6 +130,8 @@ from ._unsteady import (
 
 __all__ = [
     "AdjointPreconditionerSource",
+    "AerodynamicCADSurfaceFunctional",
+    "AerodynamicSurfaceLoads",
     "AirfoilOGridBlending",
     "AirfoilOGridPlan",
     "AirfoilSectionPlan",
@@ -213,7 +219,9 @@ __all__ = [
     "SteadyCompressibleFVResult",
     "SteadyLinearizationMode",
     "StructuredFVCompressibleProductionPlan",
+    "SurfaceNormalOrientation",
     "TemporalSlowGrowthModelPlan",
     "TransonicFixedLiftPlan",
     "TransonicFixedLiftResult",
+    "integrate_aerodynamic_surface_loads",
 ]
