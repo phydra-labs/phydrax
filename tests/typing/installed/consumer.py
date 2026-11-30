@@ -15,9 +15,13 @@ import numpy.typing as npt
 import phydrax as phx
 import phydrax.typing as pt
 from phydrax import (
+    backends as backends,
+    discretization as discretization,
     equations as equations,
     geometry as geometry,
     linalg as linalg,
+    nonlinear as nonlinear,
+    optim as optim,
     rheology as rheology,
     solver as solver,
 )
@@ -27,6 +31,7 @@ from phydrax.applications.incompressible_flow import (
 )
 from phydrax.atomistic.crystal import CrystalPackingPlan, CrystalPackingRecipeReceipt
 from phydrax.discretization import (
+    amr as amr,
     DistributedSpectralExecutionPlan,
     iga as iga,
     mpm as mpm,
@@ -39,6 +44,7 @@ from phydrax.discretization import (
 )
 from phydrax.discretization.flip import FLIPViscousEvidence
 from phydrax.equations import ChemicalComponentCatalog
+from phydrax.geometry import surface as surface
 from phydrax.geometry.brep import TSplineSurfacePatch
 from phydrax.linalg.svd import (
     prepare_svd,
@@ -52,6 +58,7 @@ from phydrax.linalg.svd import (
     SVDSolvePolicy,
     SVDSolveResult,
 )
+from phydrax.operators import mechanics as mechanics
 from phydrax.precision import precision_dtype_name, ScalarPrecisionDType
 from phydrax.solver import (
     analyze_projector_monte_carlo,
@@ -503,3 +510,191 @@ def minibatch_clustering_consumer(
     recipe = phx.ml.clustering.MiniBatchKMeans(4, revival=revival, batch_law=law)
     assert_type(recipe, phx.ml.clustering.MiniBatchKMeans)
     evidence.updates
+
+
+def multigrid_amr_and_tangent_consumer(
+    compiler: amr.ForestTopologyCompiler,
+    topology: amr.ForestHierarchyTopology,
+    anchors: jax.Array,
+    constraint: linalg.ConstraintMap,
+    operator: linalg.AbstractLinearOperator,
+    problem: equations.CompiledFiniteElementProblem,
+    state: jax.Array,
+) -> None:
+    sa = linalg.SmoothedAggregationPolicy(block_size=3)
+    assert_type(sa, linalg.SmoothedAggregationPolicy)
+    eq = linalg.EquilibrationPolicy("symmetric-jacobi")
+    assert_type(eq, linalg.EquilibrationPolicy)
+    amgx = backends.AmgXPolicy(block_size=3, noise_guard="component-relative")
+    assert_type(amgx, backends.AmgXPolicy)
+    assert_type(amgx.noise_guard, backends.AmgXNoiseGuardMode)
+    backends.AmgXPolicy(noise_guard="bad")  # ty: ignore[invalid-argument-type]
+
+    anchor_policy = amr.ForestFeatureAnchorPolicy((0.1,), (2,))
+    assert_type(anchor_policy, amr.ForestFeatureAnchorPolicy)
+    assert_type(
+        amr.adapt_forest_to_feature_anchors(
+            compiler,
+            topology,
+            anchors,
+            radii=anchor_policy.radii,
+            target_levels=anchor_policy.target_levels,
+        ),
+        amr.ForestAdaptResult,
+    )
+    reduced = constraint.prepare_sparse_reduction(operator)
+    assert_type(reduced, linalg.PreparedConstraintReduction)
+    assert_type(problem.assemble_tangent(state), linalg.AbstractSparseLinearOperator)
+
+
+def unfitted_mechanics_consumer(
+    fe_disc: discretization.FiniteElementDiscretization,
+    cell_mesh: discretization.CellMesh,
+    facet_domain: discretization.IntegrationDomain,
+    tri_mesh: geometry.TriangleMesh,
+    tri_bvh: geometry.TriangleBVH,
+    arr: jax.Array,
+) -> None:
+    moments = discretization.rigid_body_moment_rows(arr, arr, dimension=3)
+    assert_type(moments, jax.Array)
+    trace_ev = discretization.certify_trace_inverse(
+        arr,
+        arr,
+        moments,
+        arr,
+        owner_id="installed-owner",
+        flux_action_id="installed-flux",
+        facets=arr,
+        side_cells=arr,
+        facet_rule_id="installed-rule",
+        facet_exact_degree=2,
+    )
+    assert_type(trace_ev, discretization.TraceInverseEvidence)
+    cut = discretization.prepare_cut_finite_element_plan(
+        fe_disc, arr, sign_convention="negative_inside"
+    )
+    assert_type(cut, discretization.CutFiniteElementPlan)
+    assert_type(cut.surface_quadrature, discretization.EmbeddedSurfaceQuadrature)
+    diffuse = discretization.DiffuseDomainPlan(0.05, profile="tanh")
+    assert_type(diffuse, discretization.DiffuseDomainPlan)
+    trimmed = discretization.trim_inactive_cells(cell_mesh, arr)
+    assert_type(trimmed, discretization.TrimmedMeshPlan)
+    nitsche = equations.ExteriorNitscheAction(
+        "u",
+        arr,
+        equations.linear_elasticity_nitsche_flux(1.0, 1.0),
+        10.0,
+        flux_id="hooke",
+        surface_quadrature=cut.surface_quadrature,
+        action_id="installed-nitsche",
+    )
+    assert_type(nitsche, equations.ExteriorNitscheAction)
+    ghost = equations.GhostPenaltyFacetAction(
+        "u", 0.05, facet_domain, action_id="installed-ghost"
+    )
+    assert_type(ghost, equations.GhostPenaltyFacetAction)
+    traction = solid.prepare_diffuse_surface_traction(
+        arr, tri_bvh, 1.0, arr, arr, arr, arr, diffuse, maximum_patch_distance=0.1
+    )
+    assert_type(traction, solid.DiffuseSurfaceTraction)
+    selection = surface.select_surface_facets_by_plane(
+        tri_mesh,
+        (0.0, 0.0, 0.0),
+        (0.0, 0.0, 1.0),
+        distance_tolerance=1e-3,
+        name="support",
+        cell_entity_set_id="faces",
+    )
+    mapping = surface.map_quadrature_to_surface_selection(
+        tri_bvh, selection, arr, maximum_distance=0.05
+    )
+    assert_type(mapping, surface.SurfaceQuadratureMapping)
+    audit = discretization.audit_unfitted_resolution(
+        tri_bvh, mesh_spacing=0.1, support_selection=selection
+    )
+    assert_type(audit, discretization.UnfittedResolutionEvidence)
+    assert_type(audit.rigid_mode_evidence, discretization.SupportRigidModeEvidence | None)
+
+
+def implicit_topology_consumer(
+    fe_disc: discretization.FiniteElementDiscretization,
+    tri_mesh: geometry.TriangleMesh,
+    tri_bvh: geometry.TriangleBVH,
+    load_case: solid.LoadCase,
+    material: solid.MaterialInterpolation,
+    state_solver: optim.AbstractStateSolver,
+    arr: jax.Array,
+) -> None:
+    rs_policy = geometry.RussoSmerekaPolicy(steps=10)
+    reinit_phi, reinit_ev = geometry.reinitialize_sdf_pde(arr, 0.1, policy=rs_policy)
+    assert_type(reinit_phi, jax.Array)
+    assert_type(reinit_ev, geometry.SDFReinitializationEvidence)
+    blend = geometry.ImplicitBoundaryPatchBlend(
+        tri_bvh, 0.05, 0.15, profile="cubic_smoothstep"
+    )
+    assert_type(blend, geometry.ImplicitBoundaryPatchBlend)
+    trust = geometry.SurfaceDistanceTrustPolicy(0.05)
+    assert_type(
+        geometry.audit_surface_distance_trust(tri_mesh, tri_mesh, policy=trust),
+        geometry.SurfaceDistanceTrustEvidence,
+    )
+    mma = optim.MMAPolicy(globalization="gcmma")
+    assert_type(mma, optim.MMAPolicy)
+    optim.MMAPolicy(globalization="invalid")  # ty: ignore[invalid-argument-type]
+    helmholtz = optim.HelmholtzDensityFilterPlan(fe_disc, "rho", 0.2, arr).prepare()
+    assert_type(helmholtz, optim.PreparedHelmholtzDensityFilter)
+    pb_policy = optim.PullbackMetricPolicy(damping_mode="rayleigh_relative")
+    assert_type(pb_policy, optim.PullbackMetricPolicy)
+    assert_type(
+        optim.pullback_natural_gradient(lambda z: z, arr, arr, policy=pb_policy),
+        optim.PullbackNaturalGradientResult,
+    )
+    nuc_policy = solid.HiddenPhiNucleationPolicy()
+    design = solid.ImplicitShapeTopologyDesign(
+        lambda state, mat, case, args: arr,
+        (load_case,),
+        helmholtz,
+        material,
+        0.4,
+        state_solver,
+        arr,
+        reference_sdf=arr,
+        bc_patch_blend=blend,
+        nucleation_policy=nuc_policy,
+        trust_policy=trust,
+    )
+    assert_type(design, solid.ImplicitShapeTopologyDesign)
+    assert_type(
+        solid.solve_implicit_shape_topology(design, arr, (arr,), steps=1),
+        solid.ImplicitShapeTopologyResult,
+    )
+
+
+def hyperelastic_and_mixed_precision_consumer(
+    nl_problem: nonlinear.NonlinearSystemProblem,
+    nl_method: nonlinear.AbstractNonlinearMethod,
+    nl_termination: nonlinear.NonlinearTermination,
+    arr: jax.Array,
+) -> None:
+    law = mechanics.DecoupledNeoHookeanLaw(mechanics.NeoHookeanParameters(1.0, 2.0))
+    assert_type(law, mechanics.DecoupledNeoHookeanLaw)
+    formulation = pt.parse(
+        "decoupled_isochoric", mechanics.NeoHookeanFormulation, "formulation"
+    )
+    assert_type(formulation, mechanics.NeoHookeanFormulation)
+    assert_type(
+        mechanics.diagnose_small_strain_precision(arr),
+        mechanics.SmallStrainPrecisionEvidence,
+    )
+    moduli = equations.SpatialNeoHookeanModuli(1.0, 2.0, second_kind="bulk_modulus")
+    stab = equations.FiniteElementVolumetricStabilizationPlan("f_bar")
+    kernel = equations.FBarHyperelasticKernel(
+        moduli, formulation=formulation, stabilization=stab
+    )
+    assert_type(kernel, equations.FBarHyperelasticKernel)
+    mp_exec = nonlinear.MixedPrecisionRootExecution(defect_correction_steps=2)
+    assert_type(mp_exec, nonlinear.MixedPrecisionRootExecution)
+    assert_type(
+        mp_exec.solve(nl_problem, arr, nl_method, nl_termination),
+        nonlinear.NonlinearResult,
+    )
