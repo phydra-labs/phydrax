@@ -130,6 +130,12 @@ _DEFERRED_EXPORTS = {
     "FidelityInputSampler": "._fidelity",
     "FidelityLevelEvaluator": "._fidelity",
     "FidelityMultilevelSampler": "._fidelity",
+    "InterpolatoryAliasingAudit": "._interpolatory_moments",
+    "InterpolatoryAxisSpec": "._interpolatory_moments",
+    "InterpolatoryMomentPlan": "._interpolatory_moments",
+    "NodeRuleKind": "._interpolatory_moments",
+    "prepare_interpolatory_moments": "._interpolatory_moments",
+    "PreparedInterpolatoryMoments": "._interpolatory_moments",
     "FixedBayesianQuadratureDesign": "._kernel_mean_bq",
     "prepare_kernel_mean_bayesian_quadrature": "._kernel_mean_bq",
     "PreparedKernelMeanBayesianQuadrature": "._kernel_mean_bq",
@@ -380,6 +386,14 @@ if TYPE_CHECKING:
         FidelityInputSampler,
         FidelityLevelEvaluator,
         FidelityMultilevelSampler,
+    )
+    from ._interpolatory_moments import (
+        InterpolatoryAliasingAudit,
+        InterpolatoryAxisSpec,
+        InterpolatoryMomentPlan,
+        NodeRuleKind,
+        prepare_interpolatory_moments,
+        PreparedInterpolatoryMoments,
     )
     from ._kernel_mean_bq import (
         FixedBayesianQuadratureDesign,
@@ -749,4 +763,10 @@ __all__ = [
     "EmpiricalCubatureDiagnostics",
     "EmpiricalCubaturePlan",
     "empirical_cubature",
+    "InterpolatoryAliasingAudit",
+    "InterpolatoryAxisSpec",
+    "InterpolatoryMomentPlan",
+    "NodeRuleKind",
+    "PreparedInterpolatoryMoments",
+    "prepare_interpolatory_moments",
 ]

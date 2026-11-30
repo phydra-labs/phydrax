@@ -8,7 +8,7 @@ import math
 from abc import abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from math import prod
-from typing import ClassVar, Literal, TypeAlias
+from typing import ClassVar, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -22,7 +22,7 @@ from phydrax._frozendict import frozendict
 from phydrax._model import AbstractArrayModel, FrozenModel, register_artifact_value
 from phydrax._numerics import solve_weighted_least_squares, WeightedLeastSquaresResult
 from phydrax._strict import StrictModule
-from phydrax._trainable import NonTrainableState
+from phydrax._trainable import fixed_field, NonTrainableState
 from phydrax.nn._contracts import AFFINE, model_regularity, sum_regularity
 from phydrax.nn._keys import EvalKey, fold_in_eval_key
 from phydrax.nn._utils import _get_size
@@ -514,9 +514,23 @@ class LearnedFunctionFrame(AbstractBasisTrunk):
                 self.rank,
                 key=key,
             )
-            mask = query.mask_array(case_shape=cases)
-            return jnp.where(mask[..., None, None], values, 0.0)
+            mask = jnp.broadcast_to(
+                query.mask_array(case_shape=cases)[..., None, None],
+                values.shape,
+            )
+            return jnp.where(mask, values, jnp.zeros_like(values))
         assert self.basis_model is not None
+        if not query.geometry_case_shape:
+            coordinates, usable = _frame_coordinates(query, self.coord_dim, ())
+            flat_basis = _evaluate_pointwise_model(
+                self.basis_model,
+                coordinates,
+                usable,
+                self.channels * self.rank,
+                key=fold_in_eval_key(key, 0),
+            )
+            shared = flat_basis.reshape(query.sample_shape + (self.channels, self.rank))
+            return jnp.broadcast_to(shared, cases + shared.shape)
         coordinates, usable = _frame_coordinates(query, self.coord_dim, cases)
         flat_basis = _evaluate_pointwise_model(
             self.basis_model,
@@ -539,8 +553,21 @@ class LearnedFunctionFrame(AbstractBasisTrunk):
         offset_model = self.offset_model
         if offset_model is None:
             return jnp.zeros(
-                cases + query.sample_shape + (self.channels,), dtype=jnp.float64
+                cases + query.sample_shape + (self.channels,),
+                dtype=(
+                    jnp.float64 if query.geometry_dtype is None else query.geometry_dtype
+                ),
             )
+        if not query.geometry_case_shape:
+            coordinates, usable = _frame_coordinates(query, self.coord_dim, ())
+            shared = _evaluate_pointwise_model(
+                offset_model,
+                coordinates,
+                usable,
+                self.channels,
+                key=fold_in_eval_key(key, 1),
+            )
+            return jnp.broadcast_to(shared, cases + shared.shape)
         coordinates, usable = _frame_coordinates(query, self.coord_dim, cases)
         return _evaluate_pointwise_model(
             offset_model,
@@ -574,15 +601,56 @@ class LearnedFunctionFrame(AbstractBasisTrunk):
             raise ValueError(
                 f"Function coefficients must have shape {expected}; got {coefficient_array.shape}."
             )
-        basis = self.evaluate(query, case_shape=cases, key=key)
-        offset = self.evaluate_offset(query, case_shape=cases, key=key)
-        coefficient_shape = cases + (1,) * len(query.sample_shape) + (1, self.rank)
-        output = offset + jnp.sum(
-            basis * coefficient_array.reshape(coefficient_shape),
-            axis=-1,
-        )
-        mask = query.mask_array(case_shape=cases)
-        output = output * mask[..., None]
+        if self.evaluator is None and not query.geometry_case_shape:
+            shared_basis = self.evaluate(query, case_shape=(), key=key)
+            dtype = jnp.result_type(coefficient_array.dtype, shared_basis.dtype)
+            flat_coeff = coefficient_array.astype(dtype).reshape((-1, self.rank))
+            flat_basis = shared_basis.astype(dtype).reshape(
+                (-1, self.channels, self.rank)
+            )
+            contracted = ein.contract("cr,qor->cqo", flat_coeff, flat_basis).reshape(
+                cases + query.sample_shape + (self.channels,)
+            )
+            if self.offset_model is not None:
+                shared_offset = self.evaluate_offset(query, case_shape=(), key=key)
+                out_dtype = jnp.result_type(contracted.dtype, shared_offset.dtype)
+                output = jnp.broadcast_to(
+                    shared_offset.astype(out_dtype),
+                    contracted.shape,
+                ) + contracted.astype(out_dtype)
+            else:
+                output = contracted
+            mask = jnp.broadcast_to(
+                query.mask_array(case_shape=())[..., None],
+                output.shape,
+            )
+            output = jnp.where(mask, output, jnp.zeros_like(output))
+        else:
+            basis = self.evaluate(query, case_shape=cases, key=key)
+            dtype = jnp.result_type(basis.dtype, coefficient_array.dtype)
+            coefficient_shape = cases + (1,) * len(query.sample_shape) + (1, self.rank)
+            contracted = jnp.sum(
+                basis.astype(dtype)
+                * jnp.broadcast_to(
+                    coefficient_array.astype(dtype).reshape(coefficient_shape),
+                    basis.shape,
+                ),
+                axis=-1,
+            )
+            if self.offset_model is not None:
+                offset = self.evaluate_offset(query, case_shape=cases, key=key)
+                out_dtype = jnp.result_type(contracted.dtype, offset.dtype)
+                output = jnp.broadcast_to(
+                    offset.astype(out_dtype),
+                    contracted.shape,
+                ) + contracted.astype(out_dtype)
+            else:
+                output = contracted
+            mask = jnp.broadcast_to(
+                query.mask_array(case_shape=cases)[..., None],
+                output.shape,
+            )
+            output = jnp.where(mask, output, jnp.zeros_like(output))
         if self.out_size == "scalar":
             return output[..., 0]
         return output
@@ -1010,6 +1078,70 @@ class FunctionFrameEncoding(StrictModule):
         self.fusion = fusion
 
 
+def _normalize_frame_context_coordinates(coordinates: Array, /) -> Array:
+    coords = jnp.asarray(coordinates)
+    if jnp.issubdtype(coords.dtype, jnp.floating):
+        return coords
+    return coords.astype(jnp.float64)
+
+
+@final
+class _PreparedFunctionFramePointContext(StrictModule):
+    """Differentiable point evaluator bound to fused function-frame coefficients."""
+
+    target_frame: LearnedFunctionFrame
+    fused_coefficients: Array
+    case_shape: tuple[int, ...] = eqx.field(static=True)
+    coord_dim: int = eqx.field(static=True)
+    out_size: int | Literal["scalar"] = eqx.field(static=True)
+    frame_ids: tuple[tuple[str, str], ...] = eqx.field(static=True)
+    fusion: Literal["sum", "product", "concat"] = eqx.field(static=True)
+    decode_key: EvalKey = fixed_field()
+
+    def __init__(
+        self,
+        *,
+        target_frame: LearnedFunctionFrame,
+        fused_coefficients: Array,
+        case_shape: tuple[int, ...],
+        coord_dim: int,
+        out_size: int | Literal["scalar"],
+        frame_ids: tuple[tuple[str, str], ...],
+        fusion: Literal["sum", "product", "concat"],
+        decode_key: EvalKey,
+    ) -> None:
+        self.target_frame = target_frame
+        self.fused_coefficients = fused_coefficients
+        self.case_shape = tuple(case_shape)
+        self.coord_dim = coord_dim
+        self.out_size = out_size
+        self.frame_ids = frame_ids
+        self.fusion = fusion
+        self.decode_key = decode_key
+
+    def __call__(self, coordinates: Array, /) -> Array:
+        coords = _normalize_frame_context_coordinates(coordinates)
+        if coords.ndim < 1 or coords.shape[-1] != self.coord_dim:
+            raise ValueError(
+                f"Expected coordinates with trailing size {self.coord_dim}; "
+                f"got shape {coords.shape}."
+            )
+        point_shape = tuple(coords.shape[:-1])
+        query = FunctionSamples(
+            values=None,
+            coordinates=coords.reshape((-1, self.coord_dim)),
+            dtype=coords.dtype,
+        )
+        output = self.target_frame.decode(
+            self.fused_coefficients,
+            query,
+            case_shape=self.case_shape,
+            key=self.decode_key,
+        )
+        channel_shape = () if self.out_size == "scalar" else (_get_size(self.out_size),)
+        return output.reshape(self.case_shape + point_shape + channel_shape)
+
+
 class FunctionFrameReconstructor(AbstractEncodedOperatorModel):
     """Project ordered named sources and decode their fused target coefficients."""
 
@@ -1080,14 +1212,15 @@ class FunctionFrameReconstructor(AbstractEncodedOperatorModel):
             result = values[0]
             for value in values[1:]:
                 result = result + value
-            return result / jnp.sqrt(float(len(values)))
+            return result / jnp.sqrt(jnp.asarray(len(values), dtype=result.dtype))
         if self.operator.fusion == "product":
             result = values[0]
             for value in values[1:]:
                 result = result * value
             return result
         mixer = self.operator.branch_mixer
-        assert mixer is not None
+        if mixer is None:
+            raise ValueError("concat fusion requires branch_mixer.")
         concatenated = jnp.concatenate(values, axis=-1)
         flat = concatenated.reshape((-1, concatenated.shape[-1]))
         mixed = jax.vmap(lambda value: mixer(value, key=key))(flat)
@@ -1163,6 +1296,39 @@ class FunctionFrameReconstructor(AbstractEncodedOperatorModel):
         key: EvalKey = None,
     ) -> Array:
         return self.__call_operator_batch__(batch, key=key)
+
+    def prepare_point_context(
+        self,
+        batch: OperatorBatch,
+        /,
+        *,
+        query_name: str,
+        field_name: str | None,
+        key: EvalKey,
+    ) -> _PreparedFunctionFramePointContext:
+        if query_name not in batch.queries:
+            raise KeyError(
+                f"Unknown context query {query_name!r}; expected one of {tuple(batch.queries)!r}."
+            )
+        if len(batch.queries) != 1:
+            raise ValueError(
+                f"This operator requires exactly one query branch; got {tuple(batch.queries)}."
+            )
+        if field_name is not None and field_name not in self.operator_output_specs:
+            raise KeyError(
+                f"Unknown output field {field_name!r}; expected one of {tuple(self.operator_output_specs)!r}."
+            )
+        encoding = self.encode_inputs(batch, key=key)
+        return _PreparedFunctionFramePointContext(
+            target_frame=self.target_frame,
+            fused_coefficients=encoding.fused_coefficients,
+            case_shape=encoding.case_shape,
+            coord_dim=self.coord_dim,
+            out_size=self.out_size,
+            frame_ids=encoding.frame_ids,
+            fusion=encoding.fusion,
+            decode_key=key,
+        )
 
     def frozen(self) -> "FunctionFrameReconstructor":
         frozen_sources = tuple(

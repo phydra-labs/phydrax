@@ -20,6 +20,7 @@ from ..._iteration import IterationEvidence
 from ..._precision import PrecisionEvidenceEnvelope
 from ..._strict import StrictModule
 from ..._tree_math import validate_real_inexact_tree as _validate_real_inexact_tree
+from ...linalg import PreparedLinearization
 from ...typing import checked, parse
 
 
@@ -333,12 +334,20 @@ class _PreparedMinimizationValue(StrictModule):
 
 
 class NonlinearLeastSquaresProblem(StrictModule):
-    """Residual-valued nonlinear least-squares problem."""
+    """Residual-valued nonlinear least-squares problem.
+
+    ``residual_linearization`` may prepare the exact residual at the supplied
+    current parameters and arguments. Its canonical ``PreparedLinearization``
+    primal and derivative actions are reused without an extra residual replay.
+    The provider owns same-point correctness and must use the canonical
+    ``PyTreeSpace(parameters)`` source identity. Provider array leaves are dynamic.
+    """
 
     residual: Callable[[PyTree[Any], Any], Any]
     bounds: Bounds | None
     has_aux: bool = eqx.field(static=True)
     problem_id: str = eqx.field(static=True)
+    residual_linearization: Callable[[PyTree[Any], Any], PreparedLinearization] | None
 
     def __init__(
         self,
@@ -348,11 +357,16 @@ class NonlinearLeastSquaresProblem(StrictModule):
         has_aux: bool = False,
         bounds: Bounds | None = None,
         problem_id: str = "nonlinear-least-squares",
+        residual_linearization: (
+            Callable[[PyTree[Any], Any], PreparedLinearization] | None
+        ) = None,
     ) -> None:
         if not callable(residual):
             raise TypeError("residual must be callable.")
         if bounds is not None and not isinstance(bounds, Bounds):
             raise TypeError("bounds must be Bounds or None.")
+        if residual_linearization is not None and not callable(residual_linearization):
+            raise TypeError("residual_linearization must be callable or None.")
         identifier = str(problem_id)
         if not identifier:
             raise ValueError("problem_id must be non-empty.")
@@ -360,6 +374,7 @@ class NonlinearLeastSquaresProblem(StrictModule):
         self.bounds = bounds
         self.has_aux = bool(has_aux)
         self.problem_id = identifier
+        self.residual_linearization = residual_linearization
 
     def value(
         self,
@@ -609,7 +624,14 @@ class IterativeStepMetrics(StrictModule):
         status: Any = OptimizationStatus.ITERATING,
     ) -> None:
         objective_ = jnp.asarray(objective)
-        scalar_dtype = jnp.result_type(objective_, jnp.float32)
+        if (
+            not objective_.weak_type
+            and jnp.issubdtype(objective_.dtype, jnp.floating)
+            and objective_.dtype.itemsize >= 4
+        ):
+            scalar_dtype = objective_.dtype
+        else:
+            scalar_dtype = jnp.float32
         self.objective = objective_.astype(scalar_dtype)
         self.residual_objective = jnp.asarray(residual_objective, dtype=scalar_dtype)
         self.scalar_objective = jnp.asarray(scalar_objective, dtype=scalar_dtype)

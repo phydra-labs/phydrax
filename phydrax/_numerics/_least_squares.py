@@ -160,15 +160,18 @@ def _prepare_least_squares_design(
     finite_design = jnp.all(jnp.isfinite(values), axis=-1)
     finite_weights = jnp.isfinite(raw_weights) & (raw_weights >= 0.0)
     valid_rows = requested & finite_design & finite_weights & (raw_weights > 0.0)
-    safe_weights = jnp.where(valid_rows, raw_weights, 0.0)
+    zero_w = jnp.zeros((), dtype=raw_weights.dtype)
+    zero_v = jnp.zeros((), dtype=values.dtype)
+    one_r = jnp.ones((), dtype=_real_dtype(values.dtype))
+    safe_weights = jnp.where(valid_rows, raw_weights, zero_w)
     weight_sum = jnp.sum(safe_weights)
     denominator = jnp.maximum(weight_sum, jnp.asarray(1.0, dtype=safe_weights.dtype))
-    safe_values = jnp.where(valid_rows[:, None], values, jnp.zeros((), values.dtype))
-    weighted_mean = jnp.sum(safe_weights[:, None] * safe_values, axis=0) / denominator
-    around_mean = values - weighted_mean
-    safe_around_mean = jnp.where(
-        valid_rows[:, None], around_mean, jnp.zeros((), values.dtype)
-    )
+    safe_values = jnp.where(valid_rows[:, None], values, zero_v)
+    weighted_mean = jnp.sum(
+        safe_weights.astype(values.dtype)[:, None] * safe_values, axis=0
+    ) / denominator.astype(values.dtype)
+    around_mean = values - weighted_mean[None, :]
+    safe_around_mean = jnp.where(valid_rows[:, None], around_mean, zero_v)
     variance = (
         jnp.sum(safe_weights[:, None] * jnp.abs(safe_around_mean) ** 2, axis=0)
         / denominator
@@ -176,21 +179,19 @@ def _prepare_least_squares_design(
     threshold = jnp.finfo(_real_dtype(values.dtype)).eps
     varying = variance > threshold
     offset = (
-        jnp.where(varying, weighted_mean, 0.0)
+        jnp.where(varying, weighted_mean, zero_v)
         if bool(center)
         else jnp.zeros_like(weighted_mean)
     )
-    centered_values = values - offset
-    safe_centered = jnp.where(
-        valid_rows[:, None], centered_values, jnp.zeros((), values.dtype)
-    )
+    centered_values = values - offset[None, :]
+    safe_centered = jnp.where(valid_rows[:, None], centered_values, zero_v)
     second_moment = (
         jnp.sum(safe_weights[:, None] * jnp.abs(safe_centered) ** 2, axis=0) / denominator
     )
-    resolved_scale = jnp.where(second_moment > threshold, jnp.sqrt(second_moment), 1.0)
+    resolved_scale = jnp.where(second_moment > threshold, jnp.sqrt(second_moment), one_r)
     scales = resolved_scale if bool(scale) else jnp.ones_like(resolved_scale)
     return _PreparedLeastSquaresDesign(
-        values=centered_values / scales,
+        values=centered_values / scales.astype(values.dtype)[None, :],
         valid_rows=valid_rows,
         weights=safe_weights,
         offset=offset,
@@ -214,7 +215,9 @@ def _diagnose_prepared_design(
         design.weight_sum,
         jnp.asarray(1.0, dtype=design.weights.dtype),
     )
-    weighted = jnp.sqrt(design.weights / denominator)[:, None] * jnp.where(
+    weighted = jnp.sqrt(design.weights / denominator).astype(design.values.dtype)[
+        :, None
+    ] * jnp.where(
         design.valid_rows[:, None],
         design.values,
         jnp.zeros((), design.values.dtype),
@@ -320,8 +323,9 @@ def _solve_prepared_least_squares(
     active_count = jnp.sum(active).astype(jnp.int32)
     safe_matrix = jnp.where(valid_rows[:, None], matrix, jnp.zeros((), dtype))
     safe_response = jnp.where(valid_rows[:, None], flat_response, jnp.zeros((), dtype))
-    root_weights = jnp.sqrt(weights / denominator)
-    weighted_matrix = root_weights[:, None] * safe_matrix * active[None, :]
+    root_weights = jnp.sqrt(weights / denominator).astype(dtype)
+    active_mask = active.astype(dtype)
+    weighted_matrix = root_weights[:, None] * safe_matrix * active_mask[None, :]
     weighted_response = root_weights[:, None] * safe_response
 
     resolved_rcond = _rcond(rcond, dtype, design.num_samples, design.num_features)
@@ -340,7 +344,7 @@ def _solve_prepared_least_squares(
     condition_estimate = jnp.asarray(
         linear_result.diagnostics.condition_estimate
     ).reshape(-1)[0]
-    coefficients_flat = linear_result.value * active[:, None]
+    coefficients_flat = linear_result.value * active_mask[:, None]
     prediction_flat = matrix @ coefficients_flat
     residual_flat = flat_response - prediction_flat
     weighted_residual = jnp.where(
@@ -348,11 +352,11 @@ def _solve_prepared_least_squares(
     )
     normal_moment = (
         jnp.swapaxes(jnp.conj(safe_matrix), -1, -2)
-        @ (weights[:, None] * weighted_residual)
-        / denominator
+        @ (weights.astype(dtype)[:, None] * weighted_residual)
+        / denominator.astype(dtype)
         - ridge_value * coefficients_flat
     )
-    normal_moment = normal_moment * active[:, None]
+    normal_moment = normal_moment * active_mask[:, None]
     normal_error = jnp.max(jnp.abs(normal_moment), initial=0.0)
     condition = jnp.where(
         rank == active_count,
@@ -386,8 +390,10 @@ def _solve_prepared_least_squares(
         ),
     ).astype(jnp.int32)
 
-    raw_coefficients_flat = coefficients_flat / design.scale[:, None]
-    intercept_flat = -jnp.sum(design.offset[:, None] * raw_coefficients_flat, axis=0)
+    raw_coefficients_flat = coefficients_flat / design.scale.astype(dtype)[:, None]
+    intercept_flat = -jnp.sum(
+        design.offset.astype(dtype)[:, None] * raw_coefficients_flat, axis=0
+    )
     coefficient_shape = (design.num_features,) + output_shape
     coefficients = coefficients_flat.reshape(coefficient_shape)
     raw_coefficients = raw_coefficients_flat.reshape(coefficient_shape)

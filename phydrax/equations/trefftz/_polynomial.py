@@ -320,6 +320,16 @@ class HarmonicPolynomialBasis(AbstractTrefftzBasis):
 
     def evaluate(self, point: ArrayLike, /) -> Array:
         normalized = self.normalization(point)
+        # Build integer coordinate powers via multiplication rather than jnp.power so
+        # higher-order AD at coordinate zeros (0**0, 0**1) never produces NaN.
+        one = jnp.ones_like(normalized)
+        power_levels: list[Array] = [one]
+        current = one
+        for _ in range(self.maximum_degree):
+            current = current * normalized
+            power_levels.append(current)
+        power_table = jnp.stack(power_levels, axis=1)
+        axis_indices = jnp.arange(self.dimension, dtype=jnp.int32)[None, :]
         features = []
         for exponents, coefficients in zip(
             self.exponent_blocks,
@@ -327,7 +337,7 @@ class HarmonicPolynomialBasis(AbstractTrefftzBasis):
             strict=True,
         ):
             monomials = jnp.prod(
-                jnp.power(normalized[None, :], exponents),
+                power_table[axis_indices, exponents],
                 axis=-1,
             )
             features.append(monomials @ coefficients.astype(monomials.dtype))
@@ -487,13 +497,15 @@ class PolyharmonicAlmansiBasis(AbstractTrefftzBasis):
     def evaluate(self, point: ArrayLike, /) -> Array:
         normalized = self.harmonic_bases[0].normalization(point)
         radius_squared = jnp.sum(normalized * normalized)
-        return jnp.concatenate(
-            tuple(
-                (radius_squared**power) * basis.evaluate(point)
-                for power, basis in enumerate(self.harmonic_bases)
-            ),
-            axis=0,
-        )
+        blocks: list[Array] = []
+        radial_scale: Array | None = None
+        for basis in self.harmonic_bases:
+            values = basis.evaluate(point)
+            blocks.append(values if radial_scale is None else radial_scale * values)
+            radial_scale = (
+                radius_squared if radial_scale is None else radial_scale * radius_squared
+            )
+        return jnp.concatenate(tuple(blocks), axis=0)
 
     def _value_regularity(self) -> DerivativeRegularity:
         # Block ``power`` multiplies degree-``degree`` harmonics by ``|x|**(2 * power)``.

@@ -1,7 +1,19 @@
 """Prepared boundary layer representations, discretizations, and evaluators."""
 
 from importlib import import_module
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+
+if TYPE_CHECKING:
+    from ._calderon_global_relation import (
+        audit_calderon_bridge,
+        CalderonBoundaryPartition,
+        CalderonBridgeEvidence,
+        CalderonGeometryKind,
+        CalderonGlobalRelationPlan,
+        CalderonKernelFamily,
+        prepare_calderon_global_relation,
+    )
 
 from ...._jax_config import process_numerics
 from ._acceleration import (
@@ -157,8 +169,24 @@ _FACADE_EXPORT_MODULES = (
 )
 
 
+_CALDERON_GLOBAL_RELATION_EXPORTS = (
+    "CalderonBoundaryPartition",
+    "CalderonBridgeEvidence",
+    "CalderonGeometryKind",
+    "CalderonGlobalRelationPlan",
+    "CalderonKernelFamily",
+    "audit_calderon_bridge",
+    "prepare_calderon_global_relation",
+)
+
+
 def __getattr__(name: str) -> Any:
     with process_numerics():
+        if name in _CALDERON_GLOBAL_RELATION_EXPORTS:
+            module = import_module("._calderon_global_relation", __package__)
+            value = getattr(module, name)
+            globals()[name] = value
+            return value
         for module_name in reversed(_FACADE_EXPORT_MODULES):
             module = import_module(module_name, __package__)
             if name in module.__all__:
@@ -244,6 +272,13 @@ __all__ = [
     "BoundaryTraceProjection2D",
     "TraceProjectionResult2D",
     "prepare_boundary_trace_projection_2d",
+    "CalderonBoundaryPartition",
+    "CalderonBridgeEvidence",
+    "CalderonGeometryKind",
+    "CalderonGlobalRelationPlan",
+    "CalderonKernelFamily",
+    "audit_calderon_bridge",
+    "prepare_calderon_global_relation",
 ]
 
 __all__ += [

@@ -390,6 +390,13 @@ from ._proximal import (
     ProximalState,
     SimplexIndicator,
 )
+from ._quasi_newton_dense import (
+    BFGS,
+    BroydenPhiPolicy,
+    DenseQuasiNewtonState,
+    SelfScalingPolicy,
+    SSBroyden,
+)
 from ._reduced_newton import ReducedNewtonKrylov
 from ._residual_graph import (
     factor_graph_certificate,
@@ -1025,4 +1032,9 @@ __all__ = [
     "ChanceConstraintCertificate",
     "ChanceSamplingProvenance",
     "certify_chance_constraint",
+    "BFGS",
+    "BroydenPhiPolicy",
+    "DenseQuasiNewtonState",
+    "SelfScalingPolicy",
+    "SSBroyden",
 ]

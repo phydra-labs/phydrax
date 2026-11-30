@@ -28,6 +28,7 @@ from jaxtyping import PyTree
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._training_kernel import AbstractKernelUpdateRule, KernelUpdateContext
+from ..linalg import PreparedLinearization
 from ..typing import checked
 from ._iterative import (
     AbstractCompositeLeastSquaresMethod,
@@ -35,6 +36,7 @@ from ._iterative import (
     AbstractScalarIterativeMethod,
     OptimizationTermination,
 )
+from ._least_squares import _require_residual_linearization_support
 from ._mirror_descent import AbstractMirrorOptimizer
 from ._riemannian import (
     AbstractRiemannianLineSearchOptimizer,
@@ -44,6 +46,9 @@ from ._riemannian import (
 
 # Payload-bound problem builders: `(model_state, fixed, payload)` of one attempt.
 ResidualBuilder = Callable[[Any, Any, Any], Callable[[PyTree[Any]], PyTree[Any]]]
+type ResidualLinearizationBuilder = Callable[
+    [Any, Any, Any], Callable[[PyTree[Any]], PreparedLinearization] | None
+]
 CompositeProblemBuilder = Callable[[Any, Any, Any], Any]
 
 # Diagnostic fields of native method states that hold not-a-number sentinels
@@ -112,9 +117,13 @@ class LeastSquaresUpdateRule(_AbstractNativeMethodRule):
     """Native nonlinear least-squares method as a training-kernel rule.
 
     `residual(model_state, fixed, payload)` returns the residual function of the
-    attempt; the method forms its own Jacobian products. The method's accepted
-    flag decides acceptance; a finite rejection commits the method state (damping,
-    counters, linear refresh state), which it defines at the unchanged parameters.
+    attempt; the method forms its own Jacobian products. When
+    `residual_linearization` is provided,
+    `residual_linearization(model_state, fixed, payload)` returns an optional
+    attempt-bound linearization hook forwarded to `method.step`. The method's
+    accepted flag decides acceptance; a finite rejection commits the method
+    state (damping, counters, linear refresh state), which it defines at the
+    unchanged parameters.
     """
 
     method: AbstractLeastSquaresMethod
@@ -122,6 +131,7 @@ class LeastSquaresUpdateRule(_AbstractNativeMethodRule):
     residual: ResidualBuilder = eqx.field(static=True)
     termination: OptimizationTermination | None = eqx.field(static=True)
     rule_id: str = eqx.field(static=True)
+    residual_linearization: ResidualLinearizationBuilder | None = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -133,20 +143,25 @@ class LeastSquaresUpdateRule(_AbstractNativeMethodRule):
         termination: OptimizationTermination | None,
         rule_id: str,
         prepared_state: Any = None,
+        residual_linearization: ResidualLinearizationBuilder | None = None,
     ) -> None:
         if not callable(residual):
             raise TypeError("residual must be callable.")
+        if residual_linearization is not None:
+            _require_residual_linearization_support(method)
         self.method = method
         self.prepared_state = prepared_state
         self.residual = residual
         self.termination = termination
-        self.rule_id = canonical_fingerprint(
-            {
-                "kind": "least-squares-rule",
-                "method": method.method_id,
-                "frontend": rule_id,
-            }
-        )
+        rule_identity: dict[str, Any] = {
+            "kind": "least-squares-rule",
+            "method": method.method_id,
+            "frontend": rule_id,
+        }
+        if residual_linearization is not None:
+            rule_identity["residual_linearization"] = True
+        self.rule_id = canonical_fingerprint(rule_identity)
+        self.residual_linearization = residual_linearization
 
     def propose(
         self,
@@ -159,12 +174,25 @@ class LeastSquaresUpdateRule(_AbstractNativeMethodRule):
     ) -> tuple[PyTree[Any], NativeMethodState, NativeMethodState, Array]:
         del gradients, value
         residual = self.residual(context.model_state, context.fixed, context.payload)
-        candidate, method_state, _ = self.method.step(
-            residual,
-            parameters,
-            rule_state.method_state,
-            termination=self.termination,
-        )
+        if self.residual_linearization is None:
+            candidate, method_state, _ = self.method.step(
+                residual,
+                parameters,
+                rule_state.method_state,
+                termination=self.termination,
+            )
+        else:
+            supported = _require_residual_linearization_support(self.method)
+            linearization = self.residual_linearization(
+                context.model_state, context.fixed, context.payload
+            )
+            candidate, method_state, _ = supported.step(
+                residual,
+                parameters,
+                rule_state.method_state,
+                termination=self.termination,
+                residual_linearization=linearization,
+            )
         state = NativeMethodState(method_state)
         return candidate, state, state, self.method.step_metrics(method_state).accepted
 

@@ -96,7 +96,9 @@ def _apply_factor_columns(
 ) -> Array:
     """Economy-factor action on coordinate columns, without a dense inverse."""
     projected = _adjoint(left) @ rhs
-    return _adjoint(right_adjoint) @ (reciprocal[..., :, None] * projected)
+    return _adjoint(right_adjoint) @ (
+        reciprocal[..., :, None].astype(projected.dtype) * projected
+    )
 
 
 def fixed_rank_pseudoinverse_action(
@@ -173,9 +175,9 @@ def materialize_pseudoinverse(
 ) -> Array:
     """Materialize A⁺ directly from economy factors with one matrix product."""
     reciprocal = _reciprocal_singular_values(factors.singular_values, factors.retained)
-    scaled_right = (
-        jnp.conj(jnp.swapaxes(factors.right_adjoint, -1, -2)) * reciprocal[..., None, :]
-    )
+    scaled_right = jnp.conj(jnp.swapaxes(factors.right_adjoint, -1, -2)) * reciprocal[
+        ..., None, :
+    ].astype(factors.right_adjoint.dtype)
     value = jnp.matmul(
         scaled_right,
         jnp.conj(jnp.swapaxes(factors.left_vectors, -1, -2)),
