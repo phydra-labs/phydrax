@@ -7,15 +7,15 @@ curved chamfers, smooth G1 chains, and N-sided biquintic setback corners.
 
 from __future__ import annotations
 
+from ._coons_reparam import (
+    _coons_reparameterize_4sided_face as _coons_reparameterize_4sided_face,
+)
 from ._rolling_ball_assemble import (
     _partition_variable_law_across_chains as _partition_variable_law_across_chains,
     brep_rolling_ball_blend as brep_rolling_ball_blend,
 )
 from ._rolling_ball_certify import (
     _convert_and_recertify_quartic_ribbon as _convert_and_recertify_quartic_ribbon,
-)
-from ._rolling_ball_coons import (
-    _coons_reparameterize_4sided_face as _coons_reparameterize_4sided_face,
 )
 from ._rolling_ball_trace import (
     _bspline_basis_row as _bspline_basis_row,
