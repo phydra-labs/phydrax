@@ -5,7 +5,9 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from typing import assert_never, final
 
+import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import ArrayLike
@@ -13,12 +15,27 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...equations import finite_element_form_from_functional, FiniteElementForm
+from ...equations import (
+    CellResidualAction,
+    finite_element_form_from_functional,
+    FiniteElementForm,
+)
+from ...equations.fem._volumetric import (
+    _SupportBoundLocalDensity,
+    FBarHyperelasticKernel,
+    FiniteElementVolumetricStabilizationPlan,
+    SpatialNeoHookeanModuli,
+)
 from ...operators.mechanics import (
+    decoupled_neo_hookean_reference_energy,
+    decoupled_neo_hookean_reference_energy_from_moduli,
     neo_hookean_first_piola,
     neo_hookean_reference_energy,
+    neo_hookean_reference_energy_from_moduli,
+    NeoHookeanFormulation,
     NeoHookeanParameters,
 )
+from ...typing import parse
 from ...variational import (
     FieldJetSpec,
     Functional,
@@ -29,28 +46,102 @@ from ...variational import (
 )
 
 
-def neo_hookean_functional(
-    field_name: str,
-    parameters: NeoHookeanParameters,
+def _neo_hookean_density_id(
+    parameters: NeoHookeanParameters | SpatialNeoHookeanModuli,
+    formulation: NeoHookeanFormulation,
+    /,
+) -> str:
+    if isinstance(parameters, SpatialNeoHookeanModuli):
+        return canonical_fingerprint(
+            {
+                "kind": "neo-hookean-reference-energy",
+                "formulation": formulation,
+                "moduli_id": parameters.moduli_id,
+            }
+        )
+    match formulation:
+        case "coupled_log":
+            return canonical_fingerprint(
+                {
+                    "kind": "neo-hookean-reference-energy",
+                    "shear_modulus": float(parameters.shear_modulus),
+                    "lame_lambda": float(parameters.lame_lambda),
+                }
+            )
+        case "decoupled_isochoric":
+            return canonical_fingerprint(
+                {
+                    "kind": "neo-hookean-reference-energy",
+                    "formulation": formulation,
+                    "shear_modulus": float(parameters.shear_modulus),
+                    "lame_lambda": float(parameters.lame_lambda),
+                }
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _evaluate_neo_hookean_energy(
+    deformation: Array,
+    parameters: NeoHookeanParameters | SpatialNeoHookeanModuli,
+    formulation: NeoHookeanFormulation,
+    geometry: LocalGeometry,
+    context: FunctionalContext,
     /,
     *,
-    region: str = "body",
-    functional_id: str = "neo-hookean-equilibrium",
-) -> Functional:
-    """Build one representation-independent stored-energy functional."""
-    if not isinstance(parameters, NeoHookeanParameters):
-        raise TypeError("parameters must be NeoHookeanParameters.")
-    field = str(field_name)
-    if not field:
-        raise ValueError("field_name must be non-empty.")
+    support_id: str | None = None,
+    entity_set_id: str | None = None,
+    rule_id: str | None = None,
+) -> Array:
+    if isinstance(parameters, NeoHookeanParameters):
+        match formulation:
+            case "coupled_log":
+                return neo_hookean_reference_energy(deformation, parameters)
+            case "decoupled_isochoric":
+                return decoupled_neo_hookean_reference_energy(deformation, parameters)
+            case _ as unreachable:
+                assert_never(unreachable)
+    shear, lame_lambda, bulk = parameters.evaluate_lame_and_bulk(
+        geometry.points,
+        context.user_args,
+        entity_indices=geometry.entity_indices,
+        support_id=support_id,
+        entity_set_id=entity_set_id,
+        rule_id=rule_id,
+    )
+    match formulation:
+        case "coupled_log":
+            return neo_hookean_reference_energy_from_moduli(
+                deformation, shear, lame_lambda
+            )
+        case "decoupled_isochoric":
+            return decoupled_neo_hookean_reference_energy_from_moduli(
+                deformation, shear, bulk
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
 
-    def density(
+
+@final
+class _NeoHookeanEnergyDensity(_SupportBoundLocalDensity):
+    """Support-aware Neo-Hookean stored-energy density callable."""
+
+    field_name: str = eqx.field(static=True)
+    parameters: NeoHookeanParameters | SpatialNeoHookeanModuli
+    formulation: NeoHookeanFormulation = eqx.field(static=True)
+
+    def evaluate_on_support(
+        self,
         fields: Mapping[str, LocalFieldJet],
         geometry: LocalGeometry,
         context: FunctionalContext,
+        /,
+        *,
+        support_id: str | None = None,
+        entity_set_id: str | None = None,
+        rule_id: str | None = None,
     ) -> Array:
-        del geometry, context
-        gradient = fields[field].gradient
+        gradient = fields[self.field_name].gradient
         if gradient is None:
             raise ValueError("Neo-Hookean density requires a displacement gradient.")
         if (
@@ -62,8 +153,50 @@ def neo_hookean_functional(
                 "Neo-Hookean displacement gradients must end in a 2x2 or 3x3 square matrix."
             )
         dimension = gradient.shape[-1]
-        deformation = jnp.eye(dimension, dtype=gradient.dtype) + gradient
-        return neo_hookean_reference_energy(deformation, parameters)
+        identity = jnp.broadcast_to(
+            jnp.eye(dimension, dtype=gradient.dtype),
+            gradient.shape,
+        )
+        deformation = identity + gradient
+        return _evaluate_neo_hookean_energy(
+            deformation,
+            self.parameters,
+            self.formulation,
+            geometry,
+            context,
+            support_id=support_id,
+            entity_set_id=entity_set_id,
+            rule_id=rule_id,
+        )
+
+    def __call__(
+        self,
+        fields: Mapping[str, LocalFieldJet],
+        geometry: LocalGeometry,
+        context: FunctionalContext,
+    ) -> Array:
+        return self.evaluate_on_support(fields, geometry, context)
+
+
+def neo_hookean_functional(
+    field_name: str,
+    parameters: NeoHookeanParameters | SpatialNeoHookeanModuli,
+    /,
+    *,
+    region: str = "body",
+    functional_id: str = "neo-hookean-equilibrium",
+    formulation: NeoHookeanFormulation = "coupled_log",
+) -> Functional:
+    """Build one representation-independent stored-energy functional."""
+    if not isinstance(parameters, (NeoHookeanParameters, SpatialNeoHookeanModuli)):
+        raise TypeError(
+            "parameters must be NeoHookeanParameters or SpatialNeoHookeanModuli."
+        )
+    field = str(field_name)
+    if not field:
+        raise ValueError("field_name must be non-empty.")
+    formulation_ = parse(formulation, NeoHookeanFormulation, "formulation")
+    density = _NeoHookeanEnergyDensity(field, parameters, formulation_)
 
     return Functional(
         functional_id,
@@ -73,13 +206,7 @@ def neo_hookean_functional(
                 region=region,
                 fields=(FieldJetSpec(field, gradient=True),),
                 density=density,
-                density_id=canonical_fingerprint(
-                    {
-                        "kind": "neo-hookean-reference-energy",
-                        "shear_modulus": float(parameters.shear_modulus),
-                        "lame_lambda": float(parameters.lame_lambda),
-                    }
-                ),
+                density_id=_neo_hookean_density_id(parameters, formulation_),
             ),
         ),
         variable_fields=(field,),
@@ -88,22 +215,67 @@ def neo_hookean_functional(
 
 def neo_hookean_form(
     field_name: str,
-    parameters: NeoHookeanParameters,
+    parameters: NeoHookeanParameters | SpatialNeoHookeanModuli,
     /,
     *,
     form_id: str = "neo-hookean-equilibrium",
+    formulation: NeoHookeanFormulation = "coupled_log",
+    stabilization: FiniteElementVolumetricStabilizationPlan | None = None,
 ) -> FiniteElementForm:
-    functional = neo_hookean_functional(
-        field_name,
-        parameters,
-        functional_id=form_id,
-    )
-    return finite_element_form_from_functional(
-        functional,
-        {field_name: field_name},
-        {"body": None},
-        form_id=form_id,
-    )
+    if not isinstance(parameters, (NeoHookeanParameters, SpatialNeoHookeanModuli)):
+        raise TypeError(
+            "parameters must be NeoHookeanParameters or SpatialNeoHookeanModuli."
+        )
+    field = str(field_name)
+    if not field:
+        raise ValueError("field_name must be non-empty.")
+    formulation_ = parse(formulation, NeoHookeanFormulation, "formulation")
+    if stabilization is None:
+        plan = FiniteElementVolumetricStabilizationPlan("none")
+    elif isinstance(stabilization, FiniteElementVolumetricStabilizationPlan):
+        plan = stabilization
+    else:
+        raise TypeError(
+            "stabilization must be FiniteElementVolumetricStabilizationPlan or None."
+        )
+    match plan.kind:
+        case "none":
+            functional = neo_hookean_functional(
+                field,
+                parameters,
+                functional_id=form_id,
+                formulation=formulation_,
+            )
+            return finite_element_form_from_functional(
+                functional,
+                {field: field},
+                {"body": None},
+                form_id=form_id,
+            )
+        case "f_bar":
+            return FiniteElementForm(
+                form_id,
+                (field,),
+                (
+                    CellResidualAction(
+                        field,
+                        (field,),
+                        FBarHyperelasticKernel(
+                            parameters,
+                            formulation=formulation_,
+                            stabilization=plan,
+                        ),
+                        action_id="neo-hookean-f-bar",
+                    ),
+                ),
+            )
+        case "b_bar":
+            raise ValueError(
+                "B-bar volumetric stabilization applies to small-strain linear "
+                "elasticity; use F-bar for finite-strain neo-Hookean hyperelasticity."
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 class J2PlasticityParameters(StrictModule, NonTrainableState):

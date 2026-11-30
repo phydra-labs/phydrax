@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import cast, Protocol, TypeAlias
 
 import equinox as eqx
@@ -22,6 +22,11 @@ from ...discretization._cell_complex import (
     PolyhedralConnectivity,
     TetrahedralConnectivity,
 )
+from ...discretization._cell_geometry import (
+    PerCellRestrictedCellGeometryElement,
+    ScalarCoordinateElement,
+)
+from ...discretization._cell_geometry_validity import cell_jacobian_inverse_and_measure
 from ...discretization._cell_mesh import SimplicialConnectivity
 from ...discretization._hexahedral import HexahedralConnectivity
 from ...discretization._local_variational import (
@@ -35,6 +40,7 @@ from ...discretization.fem import (
     IntegrationDomain,
 )
 from ...discretization.fem._boundary import tensor_local_face
+from ...discretization.fem._embedded import EmbeddedQuadrature
 from ...discretization.fem._high_order import SumFactorizationPlan
 from ...discretization.fem._reference_operator import (
     FiniteElementFacetReference,
@@ -60,6 +66,7 @@ from .._finite_element_variational import (
     FiniteElementExecutionContext,
     FiniteElementForm,
     InteriorFacetAction,
+    LinearElasticityKernel,
     LocalFunctionalAction,
     MassAction,
     PairwiseVolumeFluxAction,
@@ -69,6 +76,12 @@ from .._finite_element_variational import (
     TensorDiffusionAction,
 )
 from .._variational import VariationalCoefficient
+from ._exterior_nitsche import (
+    execute_exterior_nitsche_residual,
+    execute_ghost_penalty_residual,
+    ExteriorNitscheAction,
+    GhostPenaltyFacetAction,
+)
 from ._ir import LocalActionIR
 from ._kernels import KernelTable
 from ._operators import (
@@ -76,6 +89,7 @@ from ._operators import (
     FiniteElementFacetMetricData,
     FiniteElementMetricData,
 )
+from ._volumetric import _SupportBoundLocalDensity, FBarHyperelasticKernel
 from ._worksets import CompiledWorkset, WorksetProgram
 
 
@@ -121,6 +135,86 @@ _FunctionalEvaluation: TypeAlias = tuple[
 def _runtime_coordinates(context: FiniteElementExecutionContext, /) -> Array:
     # FiniteElementDiscretization.validate_local_runtime admitted this runtime.
     return cast(FiniteElementRuntimeData, context.runtime).coordinates
+
+
+def _evaluate_embedded_block_geometry(
+    discretization: FiniteElementDiscretization,
+    field_name: str,
+    block_index: int,
+    local_cells: Array,
+    embedded_quadrature: EmbeddedQuadrature,
+    coordinates: Array,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    """Evaluate per-cell embedded quadrature points, gradients, weights, and basis."""
+    ref_points = embedded_quadrature.reference_points.astype(coordinates.dtype)
+    ref_weights = embedded_quadrature.reference_weights.astype(coordinates.dtype)
+    valid = jnp.asarray(embedded_quadrature.valid, dtype=jnp.bool_)
+    cell_count, q_cap, ref_dim = ref_points.shape
+    flat_points = ref_points.reshape((cell_count * q_cap, ref_dim))
+
+    coord_element = discretization.coordinate_elements[block_index]
+    if isinstance(coord_element, PerCellRestrictedCellGeometryElement) or not isinstance(
+        coord_element, ScalarCoordinateElement
+    ):
+        raise ValueError(
+            "EmbeddedQuadrature execution requires a shared scalar coordinate element."
+        )
+    coord_val, coord_grad = coord_element.tabulate(flat_points)
+    coord_val = coord_val.reshape((cell_count, q_cap, -1)).astype(coordinates.dtype)
+    coord_grad = coord_grad.reshape((cell_count, q_cap, -1, ref_dim)).astype(
+        coordinates.dtype
+    )
+    cell_coords = coordinates[discretization.coordinate_dofs[block_index][local_cells]]
+    physical_points = ein.contract("cqi,cid->cqd", coord_val, cell_coords)
+    jacobian = ein.contract("cqir,cid->cqdr", coord_grad, cell_coords)
+    inv_j, _, measure, _, successful = cell_jacobian_inverse_and_measure(jacobian)
+    bad = valid & (~successful | ~jnp.isfinite(measure) | (measure <= 0.0))
+    measure = eqx.error_if(
+        measure,
+        jnp.any(bad),
+        "Embedded quadrature requires positive finite metric determinant.",
+    )
+    zero = jnp.asarray(0.0, dtype=coordinates.dtype)
+    safe_inv_j = jnp.where(valid[..., None, None], inv_j, zero)
+    safe_measure = jnp.where(valid, measure, zero)
+    physical_weights = jnp.where(valid, safe_measure * ref_weights, zero)
+    coord_measure = discretization.coordinate_measure
+    if coord_measure is not None:
+        weighted = coord_measure.weight(
+            physical_points, physical_weights, frame=coord_measure.frame
+        )
+        physical_weights = jnp.where(valid, weighted, zero)
+
+    field_index = discretization._field_index(field_name)
+    element = discretization.elements[field_index][block_index]
+    if element.mapping != "identity" or element.value_shape:
+        raise ValueError(
+            "EmbeddedQuadrature currently requires identity-mapped scalar-basis elements."
+        )
+    raw_basis, raw_ref_grad = element.tabulate(flat_points)
+    basis_values = raw_basis.reshape((cell_count, q_cap, -1)).astype(coordinates.dtype)
+    ref_grad = raw_ref_grad.reshape((cell_count, q_cap, -1, ref_dim)).astype(
+        coordinates.dtype
+    )
+    physical_gradients = ein.contract("cqir,cqrd->cqid", ref_grad, safe_inv_j)
+    return physical_points, physical_gradients, physical_weights, basis_values
+
+
+def _interpolate_basis(basis: Array, local: Array, /) -> Array:
+    if basis.ndim == 2:
+        return ein.contract("qi,ci...->cq...", basis, local)
+    if basis.ndim == 3:
+        return ein.contract("cqi,ci...->cq...", basis, local)
+    return ein.contract("cqiv,ci->cqv", basis, local)
+
+
+def _integrate_basis_test(weights: Array, values: Array, basis: Array, /) -> Array:
+    if basis.ndim == 2:
+        return ein.contract("cq,cq...,qi->ci...", weights, values, basis)
+    if basis.ndim == 3:
+        return ein.contract("cq,cq...,cqi->ci...", weights, values, basis)
+    raise ValueError("Built-in terms require a scalar reference basis.")
 
 
 def execute_finite_element_mortar_flux(
@@ -491,7 +585,14 @@ def _cell_coefficient_values(
             if candidate_id == field_space_id:
                 coefficient_field = field_name
                 coefficient_element = discretization.elements[field_index][block_index]
-                coefficient_basis = coefficient_element.tabulate(reference_points)[0]
+                if workset.embedded_quadrature is not None:
+                    emb_pts = workset.embedded_quadrature.reference_points
+                    c_count, q_cap, r_dim = emb_pts.shape
+                    coefficient_basis = coefficient_element.tabulate(
+                        emb_pts.reshape((c_count * q_cap, r_dim))
+                    )[0].reshape((c_count, q_cap, -1))
+                else:
+                    coefficient_basis = coefficient_element.tabulate(reference_points)[0]
                 break
         if coefficient_field is None:
             raise ValueError(
@@ -659,6 +760,118 @@ def _prepared_local_coefficient_values(
     )
 
 
+def _evaluate_functional_density(
+    density: Callable[
+        [Mapping[str, LocalFieldJet], LocalGeometry, FunctionalContext], Array
+    ],
+    jets: Mapping[str, LocalFieldJet],
+    geometry: LocalGeometry,
+    functional_context: FunctionalContext,
+    /,
+    *,
+    support_id: str,
+    entity_set_id: str,
+    rule_id: str,
+) -> Array:
+    if isinstance(density, _SupportBoundLocalDensity):
+        return jnp.asarray(
+            density.evaluate_on_support(
+                jets,
+                geometry,
+                functional_context,
+                support_id=support_id,
+                entity_set_id=entity_set_id,
+                rule_id=rule_id,
+            )
+        )
+    return jnp.asarray(density(jets, geometry, functional_context))
+
+
+def _execute_linear_elasticity_residual(
+    kernel: LinearElasticityKernel,
+    input_gradients: list[Array],
+    lam_values: Array,
+    mu_values: Array,
+    physical_weights: Array,
+    physical_gradients: Array | None,
+    cell_valid: Array,
+    quad_valid: Array,
+    /,
+) -> Array:
+    if len(input_gradients) != 1:
+        raise ValueError("LinearElasticityKernel expects exactly one input field.")
+    if physical_gradients is None:
+        raise RuntimeError(
+            "LinearElasticityKernel requires evaluated physical basis gradients."
+        )
+    if kernel.stabilization is not None and kernel.stabilization.kind == "b_bar":
+        safe_weights = jnp.where(
+            cell_valid[:, None],
+            physical_weights,
+            jnp.ones_like(physical_weights),
+        )
+    else:
+        safe_weights = physical_weights
+    local = kernel.cell_residual_from_moduli(
+        input_gradients[0],
+        lam_values,
+        mu_values,
+        safe_weights,
+        physical_gradients,
+        valid=quad_valid,
+    )
+    return jnp.where(
+        cell_valid[:, None, None],
+        local,
+        jnp.asarray(0.0, dtype=local.dtype),
+    )
+
+
+def _execute_f_bar_residual(
+    kernel: FBarHyperelasticKernel,
+    input_values: list[Array],
+    input_gradients: list[Array],
+    physical_points: Array,
+    physical_weights: Array,
+    basis_values: Array,
+    physical_gradients: Array | None,
+    context: FiniteElementExecutionContext,
+    cell_valid: Array,
+    /,
+    *,
+    entity_indices: Array,
+    support_id: str,
+    entity_set_id: str,
+    rule_id: str,
+) -> Array:
+    if physical_gradients is None:
+        raise RuntimeError(
+            "FBarHyperelasticKernel requires evaluated physical basis gradients."
+        )
+    safe_weights = jnp.where(
+        cell_valid[:, None],
+        physical_weights,
+        jnp.ones_like(physical_weights),
+    )
+    raw = jnp.asarray(
+        kernel.evaluate_residual(
+            tuple(input_values),
+            tuple(input_gradients),
+            physical_points,
+            safe_weights,
+            basis_values,
+            physical_gradients,
+            context,
+            entity_indices=entity_indices,
+            support_id=support_id,
+            entity_set_id=entity_set_id,
+            rule_id=rule_id,
+        )
+    )
+    mask = cell_valid.reshape((cell_valid.shape[0],) + (1,) * (raw.ndim - 1))
+    return jnp.where(mask, raw, jnp.asarray(0.0, dtype=raw.dtype))
+
+
 def _prepared_local_volume_residual(
     action: FiniteElementAction,
     discretization: AbstractPreparedLocalDiscretization,
@@ -800,17 +1013,68 @@ def _prepared_local_volume_residual(
             )
             input_physical_gradient = metric.physical_gradient(input_reference_gradient)
             input_gradients.append(jnp.moveaxis(input_physical_gradient, -1, 2))
-        local = jnp.asarray(
-            action.kernel(
-                tuple(input_values),
-                tuple(input_gradients),
+        if isinstance(action.kernel, LinearElasticityKernel):
+            lam_values = _prepared_local_coefficient_values(
+                action.kernel.lame_lambda,
+                discretization,
+                workset,
+                references,
+                metric,
+                context,
+            )
+            mu_values = _prepared_local_coefficient_values(
+                action.kernel.shear_modulus,
+                discretization,
+                workset,
+                references,
+                metric,
+                context,
+            )
+            cell_valid = jnp.asarray(workset.valid, dtype=jnp.bool_) & jnp.asarray(
+                metric.valid, dtype=jnp.bool_
+            )
+            quad_valid = jnp.broadcast_to(cell_valid[:, None], physical_weights.shape)
+            local = _execute_linear_elasticity_residual(
+                action.kernel,
+                input_gradients,
+                lam_values,
+                mu_values,
+                physical_weights,
+                physical_basis_gradients,
+                cell_valid,
+                quad_valid,
+            )
+        elif isinstance(action.kernel, FBarHyperelasticKernel):
+            cell_valid = jnp.asarray(workset.valid, dtype=jnp.bool_) & jnp.asarray(
+                metric.valid, dtype=jnp.bool_
+            )
+            local = _execute_f_bar_residual(
+                action.kernel,
+                input_values,
+                input_gradients,
                 metric.points,
                 physical_weights,
                 basis_values,
                 physical_basis_gradients,
                 context,
+                cell_valid,
+                entity_indices=workset.entity_indices,
+                support_id=workset.signature.support_id,
+                entity_set_id=workset.signature.entity_set_id,
+                rule_id=workset.signature.rule_id,
             )
-        )
+        else:
+            local = jnp.asarray(
+                action.kernel(
+                    tuple(input_values),
+                    tuple(input_gradients),
+                    metric.points,
+                    physical_weights,
+                    basis_values,
+                    physical_basis_gradients,
+                    context,
+                )
+            )
         if local.shape != local_state.shape:
             raise ValueError(
                 "Cell residual kernel must return one local test residual per selected entity and output-field DOF."
@@ -1174,17 +1438,19 @@ def _prepared_local_functional_value_and_residual(
                 value=value,
                 gradient=gradient,
             )
-        density = jnp.asarray(
-            action.term.density(
-                jets,
-                LocalGeometry(
-                    metric.points,
-                    normal=normal,
-                    entity_indices=jnp.asarray(workset.entity_index_values),
-                    block_name=workset.signature.block_name,
-                ),
-                functional_context,
-            )
+        density = _evaluate_functional_density(
+            action.term.density,
+            jets,
+            LocalGeometry(
+                metric.points,
+                normal=normal,
+                entity_indices=jnp.asarray(workset.entity_index_values),
+                block_name=workset.signature.block_name,
+            ),
+            functional_context,
+            support_id=workset.signature.support_id,
+            entity_set_id=workset.signature.entity_set_id,
+            rule_id=workset.signature.rule_id,
         )
         if density.shape != metric.physical_weights.shape:
             raise ValueError(
@@ -1192,8 +1458,13 @@ def _prepared_local_functional_value_and_residual(
             )
         if jnp.iscomplexobj(density):
             raise TypeError("Prepared functional densities must be real.")
+        weighted_density = density * metric.physical_weights
         return action.term.weight * jnp.sum(
-            density * metric.physical_weights * valid[:, None]
+            jnp.where(
+                valid[:, None],
+                weighted_density,
+                jnp.zeros_like(weighted_density),
+            )
         )
 
     if not with_residual:
@@ -1223,7 +1494,11 @@ def _cell_functional_problem(
     context: FiniteElementExecutionContext,
     /,
 ) -> _CellFunctionalProblem:
-    if workset.reference is not None:
+    embedded_quad = workset.embedded_quadrature
+    if embedded_quad is not None:
+        reference_points = None
+        reference_weights = None
+    elif workset.reference is not None:
         reference_points = workset.reference.volume_rule.points
         reference_weights = workset.reference.volume_rule.weights
     else:
@@ -1242,25 +1517,37 @@ def _cell_functional_problem(
     for field_name in action.input_fields:
         field_index = discretization._field_index(field_name)
         dof_map = discretization.dof_maps[field_index]
-        geometry = discretization.evaluate_block_geometry(
-            field_name,
-            block_index,
-            _runtime_coordinates(context),
-            reference_points,
-            reference_weights,
-        )
         dofs = gathers[field_name]
         local = state_by_field[field_name][dofs]
         orientation = dof_map.orientations[block_index][local_cells]
         local = local * orientation.reshape(
             orientation.shape + (1,) * (local.ndim - orientation.ndim)
         )
-        basis = geometry.basis_values
-        physical_gradient = geometry.physical_gradients[local_cells]
-        if basis.ndim > 2:
-            basis = basis[local_cells]
-        points = geometry.physical_points[local_cells]
-        weights = geometry.physical_weights[local_cells]
+        if embedded_quad is not None:
+            points, physical_gradient, weights, basis = _evaluate_embedded_block_geometry(
+                discretization,
+                field_name,
+                block_index,
+                local_cells,
+                embedded_quad,
+                _runtime_coordinates(context),
+            )
+        else:
+            if reference_points is None or reference_weights is None:
+                raise RuntimeError("Missing volume reference points.")
+            geometry = discretization.evaluate_block_geometry(
+                field_name,
+                block_index,
+                _runtime_coordinates(context),
+                reference_points,
+                reference_weights,
+            )
+            basis = geometry.basis_values
+            physical_gradient = geometry.physical_gradients[local_cells]
+            if basis.ndim > 2:
+                basis = basis[local_cells]
+            points = geometry.physical_points[local_cells]
+            weights = geometry.physical_weights[local_cells]
         if physical_points is None or physical_weights is None:
             physical_points = points
             physical_weights = weights
@@ -1296,9 +1583,9 @@ def _cell_functional_problem(
             coefficient = coefficients[index]
             basis = bases[index]
             physical_gradient = gradients[index]
-            if basis.ndim == 2:
+            if basis.ndim in (2, 3):
                 value = (
-                    ein.contract("qi,ci...->cq...", basis, coefficient)
+                    _interpolate_basis(basis, coefficient)
                     if specification.value
                     else None
                 )
@@ -1334,16 +1621,18 @@ def _cell_functional_problem(
                 value=value,
                 gradient=gradient,
             )
-        density = jnp.asarray(
-            action.term.density(
-                jets,
-                LocalGeometry(
-                    physical_points,
-                    entity_indices=jnp.asarray(workset.owner_cells),
-                    block_name=workset.signature.block_name,
-                ),
-                functional_context,
-            )
+        density = _evaluate_functional_density(
+            action.term.density,
+            jets,
+            LocalGeometry(
+                physical_points,
+                entity_indices=jnp.asarray(workset.owner_cells),
+                block_name=workset.signature.block_name,
+            ),
+            functional_context,
+            support_id=workset.signature.support_id,
+            entity_set_id=workset.signature.entity_set_id,
+            rule_id=workset.signature.rule_id,
         )
         if density.shape != physical_weights.shape:
             raise ValueError(
@@ -1351,7 +1640,14 @@ def _cell_functional_problem(
             )
         if jnp.iscomplexobj(density):
             raise TypeError("Finite-element functional densities must be real.")
-        return action.term.weight * jnp.sum(density * physical_weights * valid[:, None])
+        weighted_density = density * physical_weights
+        return action.term.weight * jnp.sum(
+            jnp.where(
+                valid[:, None],
+                weighted_density,
+                jnp.zeros_like(weighted_density),
+            )
+        )
 
     return (
         energy,
@@ -1542,17 +1838,19 @@ def _exterior_functional_value(
             else:
                 value = ein.contract("eqiv,ei->eqv", basis, coefficient)
             jets[specification.field_name] = LocalFieldJet(value=value)
-        density = jnp.asarray(
-            action.term.density(
-                jets,
-                LocalGeometry(
-                    physical_points,
-                    normal=normal,
-                    entity_indices=facets,
-                    block_name=block.name,
-                ),
-                functional_context,
-            )
+        density = _evaluate_functional_density(
+            action.term.density,
+            jets,
+            LocalGeometry(
+                physical_points,
+                normal=normal,
+                entity_indices=facets,
+                block_name=block.name,
+            ),
+            functional_context,
+            support_id=workset.signature.support_id,
+            entity_set_id=workset.signature.entity_set_id,
+            rule_id=workset.signature.rule_id,
         )
         if density.shape != weights.shape:
             raise ValueError(
@@ -1560,7 +1858,14 @@ def _exterior_functional_value(
             )
         if jnp.iscomplexobj(density):
             raise TypeError("Finite-element functional densities must be real.")
-        return action.term.weight * jnp.sum(density * weights * valid[:, None])
+        weighted_density = density * weights
+        return action.term.weight * jnp.sum(
+            jnp.where(
+                valid[:, None],
+                weighted_density,
+                jnp.zeros_like(weighted_density),
+            )
+        )
 
     if residual_by_field is None:
         return energy(*local_inputs)
@@ -1688,6 +1993,36 @@ def _accumulate_finite_element_workset(
             )
             residual_by_field[output_field] = output_residual + image
             continue
+        if isinstance(action, ExteriorNitscheAction):
+            residual_by_field[output_field] = (
+                output_residual
+                + execute_exterior_nitsche_residual(
+                    discretization,
+                    output_field_index,
+                    output_state,
+                    action,
+                    workset,
+                    block_index,
+                    local_cells,
+                    context,
+                    accumulation,
+                )
+            )
+            continue
+        if isinstance(action, GhostPenaltyFacetAction):
+            residual_by_field[output_field] = (
+                output_residual
+                + execute_ghost_penalty_residual(
+                    discretization,
+                    output_field_index,
+                    output_state,
+                    action,
+                    workset,
+                    context,
+                    accumulation,
+                )
+            )
+            continue
         if isinstance(action, SIPGFacetAction):
             residual_by_field[output_field] = output_residual + _sipg_facet_residual(
                 discretization,
@@ -1782,7 +2117,25 @@ def _accumulate_finite_element_workset(
             residual_by_field[output_field] = output_residual + facet_residual
             continue
         reference = workset.reference
-        if reference is None:
+        embedded_quad = workset.embedded_quadrature
+        if embedded_quad is not None:
+            reference_points = embedded_quad.reference_points
+            reference_weights = embedded_quad.reference_weights
+            (
+                physical_points,
+                physical_gradients,
+                physical_weights,
+                basis_values,
+            ) = _evaluate_embedded_block_geometry(
+                discretization,
+                output_field,
+                block_index,
+                local_cells,
+                embedded_quad,
+                _runtime_coordinates(context),
+            )
+            metric = None
+        elif reference is None:
             reference_points = workset.volume_points
             reference_weights = workset.volume_weights
             if reference_points is None or reference_weights is None:
@@ -1836,7 +2189,7 @@ def _accumulate_finite_element_workset(
             )
             physical_weights = metric.weighted_measure
             basis_values = reference.basis_values
-        if isinstance(action, MassAction):
+        if isinstance(action, MassAction) and embedded_quad is None:
             physical_weights = _capacity_weights(discretization, physical_weights)
             if metric is not None:
                 metric = eqx.tree_at(
@@ -1980,7 +2333,7 @@ def _accumulate_finite_element_workset(
                     field_gradient,
                 )
         elif isinstance(action, MassAction):
-            if basis_values.ndim != 2:
+            if basis_values.ndim not in (2, 3):
                 raise ValueError("Built-in mass terms require a scalar reference basis.")
             values = _cell_coefficient_values(
                 action.coefficient,
@@ -2012,20 +2365,14 @@ def _accumulate_finite_element_workset(
                     component_shape,
                 )
             else:
-                field_value = ein.contract(
-                    "qi,ci...->cq...",
-                    basis_values,
-                    local_state,
-                )
-                local = ein.contract(
-                    "cq,cq,qi,cq...->ci...",
-                    physical_weights,
-                    values,
-                    basis_values,
+                field_value = _interpolate_basis(basis_values, local_state)
+                local = _integrate_basis_test(
+                    physical_weights * values,
                     field_value,
+                    basis_values,
                 )
         elif isinstance(action, SourceAction):
-            if basis_values.ndim != 2:
+            if basis_values.ndim not in (2, 3):
                 raise ValueError(
                     "Built-in source terms require a scalar reference basis."
                 )
@@ -2062,8 +2409,7 @@ def _accumulate_finite_element_workset(
                     component_shape,
                 )
             else:
-                local = -ein.contract(
-                    "cq,cq...,qi->ci...",
+                local = -_integrate_basis_test(
                     physical_weights,
                     values,
                     basis_values,
@@ -2074,13 +2420,6 @@ def _accumulate_finite_element_workset(
             for input_field in action.input_fields:
                 input_field_index = discretization._field_index(input_field)
                 input_dof_map = discretization.dof_maps[input_field_index]
-                input_geometry = discretization.evaluate_block_geometry(
-                    input_field,
-                    block_index,
-                    _runtime_coordinates(context),
-                    reference_points,
-                    reference_weights,
-                )
                 input_dofs = gathers[input_field]
                 local_input = state_by_field[input_field][input_dofs]
                 input_orientation = input_dof_map.orientations[block_index][local_cells]
@@ -2088,16 +2427,36 @@ def _accumulate_finite_element_workset(
                     input_orientation.shape
                     + (1,) * (local_input.ndim - input_orientation.ndim)
                 )
-                input_basis = input_geometry.basis_values
-                input_physical_gradients = input_geometry.physical_gradients[local_cells]
-                if input_basis.ndim == 2:
-                    input_values.append(
-                        ein.contract(
-                            "qi,ci...->cq...",
-                            input_basis,
-                            local_input,
-                        )
+                if embedded_quad is not None:
+                    (
+                        _,
+                        input_physical_gradients,
+                        _,
+                        input_basis,
+                    ) = _evaluate_embedded_block_geometry(
+                        discretization,
+                        input_field,
+                        block_index,
+                        local_cells,
+                        embedded_quad,
+                        _runtime_coordinates(context),
                     )
+                else:
+                    input_geometry = discretization.evaluate_block_geometry(
+                        input_field,
+                        block_index,
+                        _runtime_coordinates(context),
+                        reference_points,
+                        reference_weights,
+                    )
+                    input_basis = input_geometry.basis_values
+                    if input_basis.ndim > 2:
+                        input_basis = input_basis[local_cells]
+                    input_physical_gradients = input_geometry.physical_gradients[
+                        local_cells
+                    ]
+                if input_basis.ndim in (2, 3):
+                    input_values.append(_interpolate_basis(input_basis, local_input))
                     input_gradients.append(
                         ein.contract(
                             "cqid,ci...->cqd...",
@@ -2109,7 +2468,7 @@ def _accumulate_finite_element_workset(
                     input_values.append(
                         ein.contract(
                             "cqiv,ci->cqv",
-                            input_basis[local_cells],
+                            input_basis,
                             local_input,
                         )
                     )
@@ -2120,17 +2479,84 @@ def _accumulate_finite_element_workset(
                             local_input,
                         )
                     )
-            local = jnp.asarray(
-                action.kernel(
-                    tuple(input_values),
-                    tuple(input_gradients),
+            if isinstance(action.kernel, LinearElasticityKernel):
+                lam_values = _cell_coefficient_values(
+                    action.kernel.lame_lambda,
+                    discretization,
+                    block_index,
+                    workset,
+                    gathers,
+                    physical_points,
+                    reference_points,
+                    context,
+                    work_cells,
+                )
+                mu_values = _cell_coefficient_values(
+                    action.kernel.shear_modulus,
+                    discretization,
+                    block_index,
+                    workset,
+                    gathers,
+                    physical_points,
+                    reference_points,
+                    context,
+                    work_cells,
+                )
+                workset_valid = jnp.asarray(workset.valid, dtype=jnp.bool_)
+                if embedded_quad is not None:
+                    emb_valid = jnp.asarray(embedded_quad.valid, dtype=jnp.bool_)
+                    cell_valid = workset_valid & jnp.any(emb_valid, axis=-1)
+                    quad_valid = cell_valid[:, None] & emb_valid
+                else:
+                    cell_valid = workset_valid
+                    quad_valid = jnp.broadcast_to(
+                        cell_valid[:, None], physical_weights.shape
+                    )
+                local = _execute_linear_elasticity_residual(
+                    action.kernel,
+                    input_gradients,
+                    lam_values,
+                    mu_values,
+                    physical_weights,
+                    physical_gradients,
+                    cell_valid,
+                    quad_valid,
+                )
+            elif isinstance(action.kernel, FBarHyperelasticKernel):
+                workset_valid = jnp.asarray(workset.valid, dtype=jnp.bool_)
+                if embedded_quad is not None:
+                    cell_valid = workset_valid & jnp.any(
+                        jnp.asarray(embedded_quad.valid, dtype=jnp.bool_), axis=-1
+                    )
+                else:
+                    cell_valid = workset_valid
+                local = _execute_f_bar_residual(
+                    action.kernel,
+                    input_values,
+                    input_gradients,
                     physical_points,
                     physical_weights,
                     basis_values,
                     physical_gradients,
                     context,
+                    cell_valid,
+                    entity_indices=work_cells,
+                    support_id=workset.signature.support_id,
+                    entity_set_id=workset.signature.entity_set_id,
+                    rule_id=workset.signature.rule_id,
                 )
-            )
+            else:
+                local = jnp.asarray(
+                    action.kernel(
+                        tuple(input_values),
+                        tuple(input_gradients),
+                        physical_points,
+                        physical_weights,
+                        basis_values,
+                        physical_gradients,
+                        context,
+                    )
+                )
             if local.shape != local_state.shape:
                 raise ValueError(
                     "Cell residual kernel must return one local test residual "
@@ -2197,12 +2623,8 @@ def _accumulate_finite_element_workset(
             else:
 
                 def energy(local_coefficients: Array) -> Array:
-                    if basis_values.ndim == 2:
-                        values_ = ein.contract(
-                            "qi,ci...->cq...",
-                            basis_values,
-                            local_coefficients,
-                        )
+                    if basis_values.ndim in (2, 3):
+                        values_ = _interpolate_basis(basis_values, local_coefficients)
                         gradients_ = ein.contract(
                             "cqid,ci...->cqd...",
                             physical_gradients,

@@ -5,15 +5,18 @@
 from __future__ import annotations
 
 import abc
-from typing import Literal, TypeAlias
+from math import isfinite
+from numbers import Real
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
 import phydrax.ein as ein
 
+from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...linalg import SmallLinearSolvePlan, solve_small_linear
@@ -21,6 +24,7 @@ from ...typing import checked, parse
 
 
 VolumetricConstraintKind: TypeAlias = Literal["jacobian", "logarithmic"]
+type NeoHookeanFormulation = Literal["coupled_log", "decoupled_isochoric"]
 _FINITE_STRAIN_SOLVE_PLAN = SmallLinearSolvePlan(3)
 
 
@@ -644,18 +648,507 @@ class NeoHookeanLaw(HyperelasticLaw, NonTrainableState):
         return neo_hookean_response(deformation_gradient, self.parameters)
 
 
+def _real_finite_strain_kinematics(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike, /
+) -> FiniteStrainKinematics:
+    if isinstance(deformation_gradient, FiniteStrainKinematics):
+        if jnp.iscomplexobj(deformation_gradient.deformation_gradient):
+            raise TypeError("Decoupled Neo-Hookean deformation gradients must be real.")
+        return deformation_gradient
+    array = jnp.asarray(deformation_gradient)
+    if jnp.iscomplexobj(array):
+        raise TypeError("Decoupled Neo-Hookean deformation gradients must be real.")
+    return finite_strain_kinematics(array)
+
+
+def _as_real_decoupled_modulus(value: ArrayLike, /) -> Array:
+    if isinstance(value, bool):
+        raise TypeError("Decoupled Neo-Hookean material values must be real.")
+    array = jnp.asarray(value)
+    if jnp.iscomplexobj(array) or not (
+        jnp.issubdtype(array.dtype, jnp.floating)
+        or jnp.issubdtype(array.dtype, jnp.integer)
+    ):
+        raise TypeError("Decoupled Neo-Hookean material values must be real.")
+    return array
+
+
+def _decoupled_neo_hookean_material_values(
+    shear_modulus: ArrayLike,
+    bulk_modulus: ArrayLike,
+    /,
+    *,
+    batch_shape: tuple[int, ...],
+) -> tuple[Array, Array, Array]:
+    shear = _as_real_decoupled_modulus(shear_modulus)
+    bulk = _as_real_decoupled_modulus(bulk_modulus)
+    broadcast_shape = jnp.broadcast_shapes(
+        shear.shape,
+        bulk.shape,
+        batch_shape,
+    )
+    if broadcast_shape != batch_shape:
+        raise ValueError(
+            "Decoupled Neo-Hookean material values must be scalar fields on the deformation batch."
+        )
+    shear = jnp.broadcast_to(shear, batch_shape)
+    bulk = jnp.broadcast_to(bulk, batch_shape)
+    admissible = jnp.isfinite(shear) & jnp.isfinite(bulk) & (shear > 0.0) & (bulk > 0.0)
+    return shear, bulk, admissible
+
+
+def _decoupled_neo_hookean_state(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    shear_modulus: ArrayLike,
+    bulk_modulus: ArrayLike,
+    /,
+) -> tuple[FiniteStrainKinematics, Array, Array, Array, Array, Array, Array]:
+    kinematics = _real_finite_strain_kinematics(deformation_gradient)
+    shear, bulk, material_admissible = _decoupled_neo_hookean_material_values(
+        shear_modulus,
+        bulk_modulus,
+        batch_shape=kinematics.jacobian.shape,
+    )
+    admissible = kinematics.admissible & material_admissible
+    safe_jacobian = jnp.where(admissible, kinematics.jacobian, 1.0)
+    logarithm = jnp.log(safe_jacobian)
+    isochoric_scale = jnp.exp((-2.0 / 3.0) * logarithm)
+    first_invariant = ein.contract(
+        "...ij,...ij->...",
+        kinematics.deformation_gradient,
+        kinematics.deformation_gradient,
+    )
+    return (
+        kinematics,
+        shear,
+        bulk,
+        material_admissible,
+        logarithm,
+        isochoric_scale,
+        first_invariant,
+    )
+
+
+def decoupled_neo_hookean_reference_energy_from_moduli(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    shear_modulus: ArrayLike,
+    bulk_modulus: ArrayLike,
+    /,
+) -> Array:
+    r"""Evaluate the decoupled isochoric-volumetric Neo-Hookean energy density.
+
+    Computes ``0.5 * mu * (J^(-2/3) * I_1 - 3) + 0.5 * kappa * (ln J)^2``.
+    """
+    (
+        kinematics,
+        shear,
+        bulk,
+        material_admissible,
+        logarithm,
+        isochoric_scale,
+        first_invariant,
+    ) = _decoupled_neo_hookean_state(deformation_gradient, shear_modulus, bulk_modulus)
+    energy = (
+        0.5 * shear * (isochoric_scale * first_invariant - 3.0)
+        + 0.5 * bulk * logarithm * logarithm
+    )
+    admissible = kinematics.admissible & material_admissible
+    return jnp.where(admissible, energy, jnp.nan)
+
+
+def decoupled_neo_hookean_first_piola_from_moduli(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    shear_modulus: ArrayLike,
+    bulk_modulus: ArrayLike,
+    /,
+) -> Array:
+    r"""Evaluate the decoupled isochoric-volumetric Neo-Hookean first Piola stress."""
+    (
+        kinematics,
+        shear,
+        bulk,
+        material_admissible,
+        logarithm,
+        isochoric_scale,
+        first_invariant,
+    ) = _decoupled_neo_hookean_state(deformation_gradient, shear_modulus, bulk_modulus)
+    inverse_transpose = kinematics.inverse_transpose
+    isochoric_factor = (shear * isochoric_scale)[..., None, None]
+    stress = (
+        isochoric_factor
+        * (
+            kinematics.deformation_gradient
+            - ((1.0 / 3.0) * first_invariant)[..., None, None] * inverse_transpose
+        )
+        + (bulk * logarithm)[..., None, None] * inverse_transpose
+    )
+    admissible = kinematics.admissible & material_admissible
+    return jnp.where(
+        admissible[..., None, None],
+        stress,
+        jnp.full_like(stress, jnp.nan),
+    )
+
+
+def decoupled_neo_hookean_cauchy_from_moduli(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    shear_modulus: ArrayLike,
+    bulk_modulus: ArrayLike,
+    /,
+) -> Array:
+    r"""Evaluate the decoupled isochoric-volumetric Neo-Hookean Cauchy stress."""
+    (
+        kinematics,
+        shear,
+        bulk,
+        material_admissible,
+        logarithm,
+        isochoric_scale,
+        first_invariant,
+    ) = _decoupled_neo_hookean_state(deformation_gradient, shear_modulus, bulk_modulus)
+    admissible = kinematics.admissible & material_admissible
+    safe_jacobian = jnp.where(admissible, kinematics.jacobian, 1.0)
+    identity = jnp.broadcast_to(
+        jnp.eye(3, dtype=kinematics.deformation_gradient.dtype),
+        kinematics.deformation_gradient.shape,
+    )
+    deviatoric_b = (
+        kinematics.left_cauchy_green
+        - ((1.0 / 3.0) * first_invariant)[..., None, None] * identity
+    )
+    cauchy = (shear * isochoric_scale / safe_jacobian)[..., None, None] * deviatoric_b + (
+        bulk * logarithm / safe_jacobian
+    )[..., None, None] * identity
+    return jnp.where(
+        admissible[..., None, None],
+        cauchy,
+        jnp.full_like(cauchy, jnp.nan),
+    )
+
+
+def decoupled_neo_hookean_tangent_from_moduli(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    shear_modulus: ArrayLike,
+    bulk_modulus: ArrayLike,
+    /,
+) -> Array:
+    r"""Evaluate ``dP_iJ/dF_kL`` for the decoupled Neo-Hookean first Piola stress."""
+    (
+        kinematics,
+        shear,
+        bulk,
+        material_admissible,
+        logarithm,
+        isochoric_scale,
+        first_invariant,
+    ) = _decoupled_neo_hookean_state(deformation_gradient, shear_modulus, bulk_modulus)
+    deformation = kinematics.deformation_gradient
+    inverse_transpose = kinematics.inverse_transpose
+    mu_iso = shear * isochoric_scale
+    identity = jnp.eye(3, dtype=deformation.dtype)
+    direct = mu_iso[..., None, None, None, None] * jnp.broadcast_to(
+        ein.contract("ik,jl->ijkl", identity, identity),
+        shear.shape + (3, 3, 3, 3),
+    )
+    mixed = (-(2.0 / 3.0) * mu_iso)[..., None, None, None, None] * (
+        ein.contract("...ij,...kl->...ijkl", deformation, inverse_transpose)
+        + ein.contract("...ij,...kl->...ijkl", inverse_transpose, deformation)
+    )
+    volumetric = ((2.0 / 9.0) * mu_iso * first_invariant + bulk)[
+        ..., None, None, None, None
+    ] * ein.contract("...ij,...kl->...ijkl", inverse_transpose, inverse_transpose)
+    geometric = ((1.0 / 3.0) * mu_iso * first_invariant - bulk * logarithm)[
+        ..., None, None, None, None
+    ] * ein.contract("...il,...kj->...ijkl", inverse_transpose, inverse_transpose)
+    tangent = direct + mixed + volumetric + geometric
+    admissible = kinematics.admissible & material_admissible
+    return jnp.where(
+        admissible[..., None, None, None, None],
+        tangent,
+        jnp.full_like(tangent, jnp.nan),
+    )
+
+
+def decoupled_neo_hookean_response_from_moduli(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    shear_modulus: ArrayLike,
+    bulk_modulus: ArrayLike,
+    /,
+) -> HyperelasticResponse:
+    """Evaluate all decoupled Neo-Hookean observables from shear and bulk moduli."""
+    kinematics = _real_finite_strain_kinematics(deformation_gradient)
+    _, _, material_admissible = _decoupled_neo_hookean_material_values(
+        shear_modulus,
+        bulk_modulus,
+        batch_shape=kinematics.jacobian.shape,
+    )
+    energy = decoupled_neo_hookean_reference_energy_from_moduli(
+        kinematics, shear_modulus, bulk_modulus
+    )
+    first_piola = decoupled_neo_hookean_first_piola_from_moduli(
+        kinematics, shear_modulus, bulk_modulus
+    )
+    cauchy = decoupled_neo_hookean_cauchy_from_moduli(
+        kinematics, shear_modulus, bulk_modulus
+    )
+    tangent = decoupled_neo_hookean_tangent_from_moduli(
+        kinematics, shear_modulus, bulk_modulus
+    )
+    admissible = kinematics.admissible & material_admissible
+    return HyperelasticResponse(
+        kinematics,
+        energy,
+        first_piola,
+        cauchy,
+        tangent,
+        kinematics.admissible,
+        material_admissible,
+        admissible,
+    )
+
+
+def decoupled_neo_hookean_reference_energy(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    parameters: NeoHookeanParameters,
+    /,
+) -> Array:
+    if not isinstance(parameters, NeoHookeanParameters):
+        raise TypeError("parameters must be NeoHookeanParameters.")
+    return decoupled_neo_hookean_reference_energy_from_moduli(
+        deformation_gradient, parameters.shear_modulus, parameters.bulk_modulus
+    )
+
+
+def decoupled_neo_hookean_first_piola(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    parameters: NeoHookeanParameters,
+    /,
+) -> Array:
+    if not isinstance(parameters, NeoHookeanParameters):
+        raise TypeError("parameters must be NeoHookeanParameters.")
+    return decoupled_neo_hookean_first_piola_from_moduli(
+        deformation_gradient, parameters.shear_modulus, parameters.bulk_modulus
+    )
+
+
+def decoupled_neo_hookean_cauchy(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    parameters: NeoHookeanParameters,
+    /,
+) -> Array:
+    if not isinstance(parameters, NeoHookeanParameters):
+        raise TypeError("parameters must be NeoHookeanParameters.")
+    return decoupled_neo_hookean_cauchy_from_moduli(
+        deformation_gradient, parameters.shear_modulus, parameters.bulk_modulus
+    )
+
+
+def decoupled_neo_hookean_tangent(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    parameters: NeoHookeanParameters,
+    /,
+) -> Array:
+    if not isinstance(parameters, NeoHookeanParameters):
+        raise TypeError("parameters must be NeoHookeanParameters.")
+    return decoupled_neo_hookean_tangent_from_moduli(
+        deformation_gradient, parameters.shear_modulus, parameters.bulk_modulus
+    )
+
+
+def decoupled_neo_hookean_response(
+    deformation_gradient: FiniteStrainKinematics | ArrayLike,
+    parameters: NeoHookeanParameters,
+    /,
+) -> HyperelasticResponse:
+    if not isinstance(parameters, NeoHookeanParameters):
+        raise TypeError("parameters must be NeoHookeanParameters.")
+    return decoupled_neo_hookean_response_from_moduli(
+        deformation_gradient, parameters.shear_modulus, parameters.bulk_modulus
+    )
+
+
+@final
+class DecoupledNeoHookeanLaw(HyperelasticLaw, NonTrainableState):
+    """Decoupled isochoric-volumetric compressible Neo-Hookean constitutive law."""
+
+    parameters: NeoHookeanParameters
+
+    @checked
+    def __init__(self, parameters: NeoHookeanParameters, /) -> None:
+        self.parameters = parameters
+
+    def evaluate(self, deformation_gradient: ArrayLike, /) -> HyperelasticResponse:
+        return decoupled_neo_hookean_response(deformation_gradient, self.parameters)
+
+
+def _validate_displacement_gradient(displacement_gradient: ArrayLike, /) -> Array:
+    gradient = jnp.asarray(displacement_gradient)
+    if jnp.iscomplexobj(gradient) or not jnp.issubdtype(gradient.dtype, jnp.floating):
+        raise TypeError("Displacement gradients must be real floating-point arrays.")
+    if gradient.ndim < 2 or gradient.shape[-2:] not in ((2, 2), (3, 3)):
+        raise ValueError("Displacement gradients must end in 2x2 or 3x3.")
+    return gradient
+
+
+def green_lagrange_strain_from_displacement_gradient(
+    displacement_gradient: ArrayLike, /
+) -> Array:
+    r"""Evaluate ``E = 0.5 * (H + H^T + H^T H)`` directly from ``H = grad_u``.
+
+    Computing Green-Lagrange strain directly from the displacement gradient
+    eliminates catastrophic ``F = I + H`` and ``F^T F - I`` cancellation in
+    single precision at small strains.
+    """
+    gradient = _validate_displacement_gradient(displacement_gradient)
+    quadratic = ein.contract("...ki,...kj->...ij", gradient, gradient)
+    return 0.5 * (gradient + jnp.swapaxes(gradient, -1, -2) + quadratic)
+
+
+@final
+class SmallStrainPrecisionEvidence(StrictModule, NonTrainableState):
+    """Pure-JAX small-strain cancellation diagnostic for ``F = I + grad_u``."""
+
+    dtype_name: str = eqx.field(static=True)
+    machine_epsilon: float = eqx.field(static=True)
+    max_displacement_gradient_norm: Array
+    min_nonzero_gradient_norm: Array
+    estimated_cancellation_digits: Array
+    estimated_relative_strain_error: Array
+    condition_amplified_floor: Array
+    cancellation_risk: Array
+    evidence_id: str = eqx.field(static=True)
+
+
+def _validate_condition_estimate(
+    condition_estimate: ArrayLike,
+    metric_dtype: DTypeLike,
+    /,
+) -> Array:
+    if isinstance(condition_estimate, bool):
+        raise TypeError("condition_estimate must be a real scalar.")
+    cond_raw = jnp.asarray(condition_estimate)
+    if jnp.iscomplexobj(cond_raw) or not (
+        jnp.issubdtype(cond_raw.dtype, jnp.floating)
+        or jnp.issubdtype(cond_raw.dtype, jnp.integer)
+    ):
+        raise TypeError("condition_estimate must be a real scalar.")
+    if cond_raw.ndim != 0:
+        raise ValueError("condition_estimate must be a scalar.")
+    raw_one = jnp.asarray(
+        1.0 if jnp.issubdtype(cond_raw.dtype, jnp.floating) else 1,
+        dtype=cond_raw.dtype,
+    )
+    one = jnp.asarray(1.0, dtype=metric_dtype)
+    cond = cond_raw.astype(metric_dtype)
+    invalid = (
+        (~jnp.isfinite(cond_raw))
+        | (cond_raw < raw_one)
+        | (~jnp.isfinite(cond))
+        | (cond < one)
+    )
+    return eqx.error_if(
+        cond,
+        invalid,
+        "condition_estimate must be finite and at least 1.0.",
+    )
+
+
+def diagnose_small_strain_precision(
+    displacement_gradient: ArrayLike,
+    /,
+    *,
+    condition_estimate: ArrayLike = 1.0,
+    tolerance: float = 1e-4,
+) -> SmallStrainPrecisionEvidence:
+    """Diagnose catastrophic small-strain cancellation in ``F = I + grad_u``."""
+    gradient = _validate_displacement_gradient(displacement_gradient)
+    if gradient.size == 0:
+        raise ValueError("Displacement gradients must be non-empty.")
+    if isinstance(tolerance, bool) or not isinstance(tolerance, Real):
+        raise TypeError("tolerance must be a real number.")
+    tol_scalar = float(tolerance)
+    if not isfinite(tol_scalar) or tol_scalar <= 0.0:
+        raise ValueError("tolerance must be finite and positive.")
+
+    dtype_name = str(gradient.dtype.name)
+    eps_scalar = float(jnp.finfo(gradient.dtype).eps)
+    metric_dtype = jnp.float64 if gradient.dtype == jnp.float64 else jnp.float32
+    cond = _validate_condition_estimate(condition_estimate, metric_dtype)
+    work = gradient.astype(metric_dtype)
+    eps = jnp.asarray(eps_scalar, dtype=metric_dtype)
+    tol = jnp.asarray(tol_scalar, dtype=metric_dtype)
+    one = jnp.asarray(1.0, dtype=metric_dtype)
+    zero = jnp.asarray(0.0, dtype=metric_dtype)
+    inf = jnp.asarray(jnp.inf, dtype=metric_dtype)
+
+    point_norms = jnp.sqrt(jnp.sum(work * work, axis=(-2, -1)))
+    max_norm = jnp.max(point_norms)
+    nonzero = point_norms > zero
+    min_nonzero = jnp.where(
+        jnp.any(nonzero),
+        jnp.min(jnp.where(nonzero, point_norms, inf)),
+        zero,
+    )
+    safe_norm = jnp.maximum(max_norm, eps)
+    cancellation_digits = jnp.log10(one + one / safe_norm)
+    relative_strain_error = eps / safe_norm
+    condition_floor = cond * eps
+    effective_tol = jnp.maximum(tol, eps)
+    cancellation_risk = (
+        (relative_strain_error > tol)
+        | (max_norm < condition_floor / effective_tol)
+        | (~jnp.isfinite(max_norm))
+        | (~jnp.isfinite(cond))
+    )
+    evidence_id = canonical_fingerprint(
+        {
+            "kind": "small-strain-precision-evidence",
+            "dtype_name": dtype_name,
+            "machine_epsilon": eps_scalar,
+            "shape": list(gradient.shape),
+            "tolerance": tol_scalar,
+        }
+    )
+    return SmallStrainPrecisionEvidence(
+        dtype_name=dtype_name,
+        machine_epsilon=eps_scalar,
+        max_displacement_gradient_norm=max_norm,
+        min_nonzero_gradient_norm=min_nonzero,
+        estimated_cancellation_digits=cancellation_digits,
+        estimated_relative_strain_error=relative_strain_error,
+        condition_amplified_floor=condition_floor,
+        cancellation_risk=cancellation_risk,
+        evidence_id=evidence_id,
+    )
+
+
 __all__ = [
+    "DecoupledNeoHookeanLaw",
     "FiniteStrainKinematics",
     "HyperelasticLaw",
     "HyperelasticResponse",
     "NansonResponse",
+    "NeoHookeanFormulation",
     "NeoHookeanLaw",
     "NeoHookeanParameters",
+    "SmallStrainPrecisionEvidence",
     "VolumetricConstraint",
     "VolumetricConstraintKind",
     "cauchy_to_first_piola",
+    "decoupled_neo_hookean_cauchy",
+    "decoupled_neo_hookean_cauchy_from_moduli",
+    "decoupled_neo_hookean_first_piola",
+    "decoupled_neo_hookean_first_piola_from_moduli",
+    "decoupled_neo_hookean_reference_energy",
+    "decoupled_neo_hookean_reference_energy_from_moduli",
+    "decoupled_neo_hookean_response",
+    "decoupled_neo_hookean_response_from_moduli",
+    "decoupled_neo_hookean_tangent",
+    "decoupled_neo_hookean_tangent_from_moduli",
+    "diagnose_small_strain_precision",
     "finite_strain_kinematics",
     "first_piola_to_cauchy",
+    "green_lagrange_strain_from_displacement_gradient",
     "inverse_nanson_transform",
     "logarithmic_volumetric_constraint",
     "nanson_response",

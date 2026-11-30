@@ -47,6 +47,7 @@ from ...discretization import (
     TraceInverseEvidence,
 )
 from ...discretization.fem import FiniteElementDiscretization
+from ...discretization.fem._embedded import EmbeddedQuadrature
 from ...discretization.fem._point_interpolation import (
     finite_element_side_revision,
     FiniteElementSideGradient,
@@ -71,12 +72,20 @@ from .._finite_element_variational import (
     TensorDiffusionAction,
 )
 from .._variational import VariationalCoefficient
+from ._exterior_nitsche import ExteriorNitscheAction, GhostPenaltyFacetAction
 
 
 type _Diffusion = DiffusionAction | TensorDiffusionAction
 
 # Terms that act on the traced field without contributing a volume flux.
-_FLUX_FREE = (MassAction, SourceAction, BoundaryLoadAction, ExteriorFacetAction)
+_FLUX_FREE = (
+    MassAction,
+    SourceAction,
+    BoundaryLoadAction,
+    ExteriorFacetAction,
+    ExteriorNitscheAction,
+    GhostPenaltyFacetAction,
+)
 # Facet polynomial degree of a degree-k DOF coefficient per cell kind.
 _FACET_DEGREE_FACTOR = {
     "interval": 1,
@@ -458,6 +467,11 @@ def _block_energy(
     moments: Array | None = None
     for action in actions:
         rule = _action_rule(action, mesh_block.name, mesh_block.cell_kind)
+        if isinstance(rule, EmbeddedQuadrature):
+            raise ValueError(
+                "Trace-inverse flux certification requires a reference cell rule, "
+                "not EmbeddedQuadrature."
+            )
         rule_data = _reference_rule_data(rule)
         geometry = discretization.evaluate_block_geometry(
             field_name, block, coordinates, rule_data.points, rule_data.weights
