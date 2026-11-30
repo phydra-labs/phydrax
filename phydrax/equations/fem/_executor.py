@@ -1351,7 +1351,9 @@ def _cell_functional_problem(
             )
         if jnp.iscomplexobj(density):
             raise TypeError("Finite-element functional densities must be real.")
-        return action.term.weight * jnp.sum(density * physical_weights * valid[:, None])
+        return action.term.weight * jnp.sum(
+            density * physical_weights * valid[:, None].astype(physical_weights.dtype)
+        )
 
     return (
         energy,
