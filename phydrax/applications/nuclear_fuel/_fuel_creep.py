@@ -24,6 +24,7 @@ from jax.typing import ArrayLike
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...materials import PropertyValidityRange
+from ...units import ONE
 from ._material_math import zero_safe_log_power
 from ._material_parameters import finite_parameter, float64_array, positive_parameter
 
@@ -222,11 +223,11 @@ class UO2Creep(StrictModule):
         # [2, 2.99999) (Table A-6.1 clamps below 2).
         self.validity = PropertyValidityRange(
             {
-                "density_fraction": (0.95, 1.0, "1"),
+                "density_fraction": (0.95, 1.0, ONE),
                 "oxygen_to_metal_ratio": (
                     _FCREEP_STOICHIOMETRIC_RATIO,
                     math.nextafter(_FCREEP_STOICHIOMETRY_GUARD + 1.0, -math.inf),
-                    "1",
+                    ONE,
                 ),
             },
             source_id="nureg-cr-6150-vol4:2.7:nureg-cr-0497-table-a-6.1",

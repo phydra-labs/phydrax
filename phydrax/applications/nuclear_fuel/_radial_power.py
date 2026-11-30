@@ -52,6 +52,7 @@ from ...nonlinear import LocalRootPlan
 from ...nuclear import FISSIONING_NUCLIDES, HeavyMetalReference, NuclideKey
 from ._constants import JOULE_PER_MEGAWATT_DAY
 from ._host_validation import finite_scalar, finite_vector, host_list
+from ._specification import MEGAWATT_DAY_PER_KILOGRAM_HM
 
 
 # PNNL-19418 Vol. 1 Rev. 2 Table 2.1, LWR one-group cross sections [barn].
@@ -196,7 +197,13 @@ class RadialPowerProfileModel(StrictModule):
             plan_id="tubrnp-flux-time",
         )
         self.validity = PropertyValidityRange(
-            {"burnup_mwd_per_kghm": (0.0, _MAXIMUM_BURNUP_MWD_PER_KGHM, "MWd/kgHM")},
+            {
+                "burnup_mwd_per_kghm": (
+                    0.0,
+                    _MAXIMUM_BURNUP_MWD_PER_KGHM,
+                    MEGAWATT_DAY_PER_KILOGRAM_HM,
+                )
+            },
             source_id="nureg-cr-6534-vol1:TUBRNP",
         )
         self.source_id = source

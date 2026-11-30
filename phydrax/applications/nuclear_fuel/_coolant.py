@@ -46,6 +46,7 @@ from ...materials import (
     PropertyValidityRange,
 )
 from ...typing import as_host_array, ConvertibleToArray, Dim, Float64, HostFloat64, Scope
+from ...units import KELVIN, PASCAL, WATT_PER_SQUARE_METER
 from ._constants import SECONDS_PER_HOUR
 from ._identity import AxialLayerDim
 
@@ -160,16 +161,16 @@ def _jens_lottes_validity() -> PropertyValidityRange:
     # water temperatures 300-600 F, and heat fluxes to 2,500,000 Btu/(hr ft^2).
     return PropertyValidityRange(
         {
-            "pressure": (85.0 * _PASCAL_PER_PSI, 2500.0 * _PASCAL_PER_PSI, "Pa"),
+            "pressure": (85.0 * _PASCAL_PER_PSI, 2500.0 * _PASCAL_PER_PSI, PASCAL),
             "bulk_temperature": (
                 _kelvin_from_fahrenheit(300.0),
                 _kelvin_from_fahrenheit(600.0),
-                "K",
+                KELVIN,
             ),
             "heat_flux": (
                 0.0,
                 2.5e6 * _WATT_PER_SQUARE_METER_PER_BTU_HOUR_SQUARE_FOOT,
-                "W/m^2",
+                WATT_PER_SQUARE_METER,
             ),
         },
         source_id="jens-lottes-anl-4627-1951:section-iv",

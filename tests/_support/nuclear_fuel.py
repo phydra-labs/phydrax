@@ -57,6 +57,7 @@ from phydrax.nuclear import (
     NuclideKey,
 )
 from phydrax.qualification import ReferenceArtifactManifest
+from phydrax.units import KELVIN
 
 
 PELLET_RADIUS = 4.095e-3  # [m]
@@ -215,7 +216,7 @@ def synthetic_model_bundle(
                 diffusivity=(1e-20, 1e-20),
                 henry_constant=(1e12, 1e12),
                 validity=PropertyValidityRange(
-                    {"temperature": (293.0, 2500.0, "K")}, source_id=transport_source
+                    {"temperature": (293.0, 2500.0, KELVIN)}, source_id=transport_source
                 ),
                 source_id=transport_source,
             ),

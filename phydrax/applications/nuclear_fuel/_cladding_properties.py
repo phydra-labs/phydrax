@@ -36,6 +36,7 @@ from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...materials import PropertyValidityRange
 from ...typing import ConvertibleToArray
+from ...units import KELVIN, ONE
 from ._identity import CladdingAlloy, CladdingHeatTreatment
 from ._material_math import cubic_polynomial
 from ._material_parameters import (
@@ -174,7 +175,7 @@ class ZircaloyThermalExpansion(StrictModule):
         self.texture = texture_law
         self.source_id = "matpro-nureg-cr-6150-rev2-vol4:CTHEXP-eqs-4-27-4-28-4-34-4-36"
         self.validity = PropertyValidityRange(
-            {"temperature": (300.0, 1083.0, "K")},
+            {"temperature": (300.0, 1083.0, KELVIN)},
             source_id=self.source_id,
             exceedance="refuse",
         )
@@ -240,7 +241,7 @@ class ZircaloyThermalConductivity(StrictModule):
         self.cubic = arrays["cubic"]
         self.source_id = "frapcon-4.0-pnnl-19417-rev2:CTHCON"
         self.validity = PropertyValidityRange(
-            {"temperature": (300.0, 1800.0, "K")}, source_id=self.source_id
+            {"temperature": (300.0, 1800.0, KELVIN)}, source_id=self.source_id
         )
         self.law_id = canonical_fingerprint(
             {"kind": "zircaloy-thermal-conductivity", "parameters": parameters}
@@ -334,7 +335,7 @@ class ZircaloyHeatCapacity(StrictModule):
         self.temperatures = _HEAT_CAPACITY_TEMPERATURES
         self.source_id = "frapcon-4.0-pnnl-19417-rev2:CCP-table-3.2"
         self.validity = PropertyValidityRange(
-            {"temperature": (300.0, 2098.0, "K")}, source_id=self.source_id
+            {"temperature": (300.0, 2098.0, KELVIN)}, source_id=self.source_id
         )
         self.law_id = canonical_fingerprint(
             {
@@ -558,7 +559,7 @@ class ZircaloyElasticity(StrictModule):
         # Moduli are defined below the 2098 K melting point (PNNL-19417 Section
         # 3.6.2); cold work 0-0.75 (PNNL-17700 Section 2.1).
         self.validity = PropertyValidityRange(
-            {"temperature": (300.0, 2098.0, "K"), "cold_work": (0.0, 0.75, "1")},
+            {"temperature": (300.0, 2098.0, KELVIN), "cold_work": (0.0, 0.75, ONE)},
             source_id=self.source_id,
         )
         self.law_id = canonical_fingerprint(

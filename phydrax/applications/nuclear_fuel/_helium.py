@@ -34,6 +34,7 @@ from ...typing import (
     Float64,
     Int32,
 )
+from ...units import KELVIN, SQUARE_METER_PER_SECOND
 from ._constants import (
     BOLTZMANN_J_PER_K,
     JOULE_PER_ELECTRON_VOLT,
@@ -47,6 +48,7 @@ from ._gas_math import (
     require_site_shape,
 )
 from ._gas_state import SiteDims
+from ._specification import ATOMS_PER_CUBIC_METER_PASCAL
 
 
 # Bit OR-ed into the helium reaction-solve status when the shell-interface
@@ -106,16 +108,26 @@ class HeliumTransportTable(StrictModule):
         if (
             validity.lower[0] < temperatures[0]
             or validity.upper[0] > temperatures[-1]
-            or validity.units != ("K",)
+            or validity.units != (KELVIN,)
         ):
             raise ValueError(
                 "Helium validity must lie within its measured temperature table in K."
             )
         if not isinstance(source_id, str) or not source_id.strip():
             raise ValueError("Helium transport data require source_id.")
-        self.diffusivity_table = TabulatedProperty(temperatures, diffusivities, "m^2/s")
+        self.diffusivity_table = TabulatedProperty(
+            temperatures,
+            diffusivities,
+            SQUARE_METER_PER_SECOND,
+            argument_unit=KELVIN,
+            validity=validity,
+        )
         self.henry_table = TabulatedProperty(
-            temperatures, henry_constants, "atoms/m^3/Pa"
+            temperatures,
+            henry_constants,
+            ATOMS_PER_CUBIC_METER_PASCAL,
+            argument_unit=KELVIN,
+            validity=validity,
         )
         self.validity = validity
         self.source_id = source_id
@@ -392,7 +404,7 @@ class HeliumGasModel(StrictModule):
             )
             self.source_id = literature_source_id
             self.validity = PropertyValidityRange(
-                {"temperature": (1073.0, 1773.0, "K")}, source_id=literature_source_id
+                {"temperature": (1073.0, 1773.0, KELVIN)}, source_id=literature_source_id
             )
         else:
             self.source_id = transport.source_id

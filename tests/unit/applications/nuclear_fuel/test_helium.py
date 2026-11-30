@@ -10,6 +10,7 @@ import pytest
 
 from phydrax.applications.nuclear_fuel import HeliumGasModel, HeliumTransportTable
 from phydrax.materials import PropertyValidityRange
+from phydrax.units import KELVIN
 
 
 pytestmark = pytest.mark.strict_jax
@@ -95,7 +96,7 @@ def test_declared_cold_helium_data_drive_absorption_without_hidden_defaults() ->
         diffusivity=[1.0e-15, 1.0e-15],
         henry_constant=[1.0e14, 1.0e14],
         validity=PropertyValidityRange(
-            {"temperature": (300.0, 500.0, "K")}, source_id="test-table"
+            {"temperature": (300.0, 500.0, KELVIN)}, source_id="test-table"
         ),
         source_id="test-table",
     )
@@ -119,7 +120,7 @@ def test_declared_cold_helium_data_drive_absorption_without_hidden_defaults() ->
 
 def test_helium_model_with_supplied_transport_reports_the_table_source() -> None:
     validity = PropertyValidityRange(
-        {"temperature": (300.0, 500.0, "K")}, source_id="measured-helium-table"
+        {"temperature": (300.0, 500.0, KELVIN)}, source_id="measured-helium-table"
     )
     data = HeliumTransportTable(
         temperature=[300.0, 500.0],
@@ -151,7 +152,7 @@ def test_helium_pressure_step_matches_positive_spherical_helmholtz_oracle(
         diffusivity=[diffusivity, diffusivity],
         henry_constant=[henry, henry],
         validity=PropertyValidityRange(
-            {"temperature": (300.0, 500.0, "K")}, source_id="cold-step-oracle"
+            {"temperature": (300.0, 500.0, KELVIN)}, source_id="cold-step-oracle"
         ),
         source_id="cold-step-oracle",
     )
@@ -189,7 +190,7 @@ def test_zero_diffusivity_helium_pressure_jump_has_zero_uptake() -> None:
         diffusivity=[0.0, 0.0],
         henry_constant=[1.0e12, 1.0e12],
         validity=PropertyValidityRange(
-            {"temperature": (300.0, 500.0, "K")}, source_id="immobile-step"
+            {"temperature": (300.0, 500.0, KELVIN)}, source_id="immobile-step"
         ),
         source_id="immobile-step",
     )

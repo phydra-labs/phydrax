@@ -23,9 +23,15 @@ from ...units import (
     CUBIC_METER,
     derived_unit,
     KELVIN,
+    KILOGRAM,
     KILOGRAM_PER_CUBIC_METER,
     METER,
+    ONE,
     PASCAL,
+    POWER,
+    SECOND,
+    SI_REFERENCE_SYSTEM_ID,
+    TIME,
     UnitDefinition,
 )
 from ._identity import (
@@ -33,6 +39,20 @@ from ._identity import (
     CladdingHeatTreatment,
     FUEL_GAS_SPECIES,
     FuelForm,
+)
+
+
+_MEGAWATT = UnitDefinition("MW", POWER, SI_REFERENCE_SYSTEM_ID, 1_000_000)
+_DAY = UnitDefinition("d", TIME, SI_REFERENCE_SYSTEM_ID, 86_400)
+MEGAWATT_DAY_PER_KILOGRAM_HM = derived_unit(
+    "MWd/kgHM", ((_MEGAWATT, 1), (_DAY, 1), (KILOGRAM, -1))
+)
+NEUTRONS_PER_SQUARE_METER = derived_unit("n/m^2", ((ONE, 1), (METER, -2)))
+NEUTRONS_PER_SQUARE_METER_SECOND = derived_unit(
+    "n/(m^2 s)", ((ONE, 1), (METER, -2), (SECOND, -1))
+)
+ATOMS_PER_CUBIC_METER_PASCAL = derived_unit(
+    "atoms/(m^3 Pa)", ((ONE, 1), (CUBIC_METER, -1), (PASCAL, -1))
 )
 
 
@@ -434,8 +454,12 @@ class FuelRodSpecification(StrictModule, NonTrainableState):
 
 
 __all__ = [
+    "ATOMS_PER_CUBIC_METER_PASCAL",
     "CladdingSpecification",
     "FuelRodSpecification",
+    "MEGAWATT_DAY_PER_KILOGRAM_HM",
+    "NEUTRONS_PER_SQUARE_METER",
+    "NEUTRONS_PER_SQUARE_METER_SECOND",
     "PelletSpecification",
     "RodSpecification",
 ]

@@ -14,6 +14,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from jax.typing import ArrayLike
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._mass import ExactMass, known_mass_value, Mass
@@ -23,6 +24,7 @@ from ._capabilities import (
     ClosestPointProvider,
     ContactCurvatureProvider,
     GeometryCapability,
+    MassPropertiesProvider,
     SupportMapProvider,
 )
 from ._certificate import FieldCertificate
@@ -216,6 +218,36 @@ class ContactCurvatureResult(StrictModule):
         self.valid = valid_
         self.regularity_margin = margin
         self.ambient_dimension = ambient_dimension
+
+
+@final
+class GeometryMassProperties(StrictModule):
+    """Volume, centroid, and unit-density inertia tensor about the centroid."""
+
+    volume: Array
+    centroid: Array
+    inertia_unit_density: Array
+
+    def __init__(
+        self,
+        volume: ArrayLike,
+        centroid: ArrayLike,
+        inertia_unit_density: ArrayLike,
+    ) -> None:
+        volume_ = jnp.asarray(volume, dtype=jnp.float64)
+        centroid_ = jnp.asarray(centroid, dtype=jnp.float64)
+        inertia_ = jnp.asarray(inertia_unit_density, dtype=jnp.float64)
+        if volume_.shape != ():
+            raise ValueError(f"volume must be scalar, got shape {volume_.shape}.")
+        if centroid_.shape != (3,):
+            raise ValueError(f"centroid must have shape (3,), got {centroid_.shape}.")
+        if inertia_.shape != (3, 3):
+            raise ValueError(
+                f"inertia_unit_density must have shape (3, 3), got {inertia_.shape}."
+            )
+        self.volume = volume_
+        self.centroid = centroid_
+        self.inertia_unit_density = inertia_
 
 
 class AbstractGeometryKernel(StrictModule):
@@ -444,6 +476,17 @@ class CompiledGeometry(StrictModule):
         if not isinstance(kernel, SupportMapProvider):
             raise TypeError("Geometry advertises support mapping without a provider.")
         return kernel.support_map(self.state, directions)
+
+    def mass_properties(self) -> GeometryMassProperties:
+        kernel = self.require(GeometryCapability.MASS_PROPERTIES)
+        if not isinstance(kernel, MassPropertiesProvider):
+            raise TypeError("Geometry advertises mass properties without a provider.")
+        result = kernel.mass_properties(self.state)
+        if not isinstance(result, GeometryMassProperties):
+            raise TypeError(
+                "Mass-properties provider must return GeometryMassProperties."
+            )
+        return result
 
     @property
     def bounds(self) -> Array:
@@ -704,6 +747,7 @@ __all__ = [
     "CompiledGeometry",
     "GeometryKernel",
     "GeometryKind",
+    "GeometryMassProperties",
     "GeometrySource",
     "GeometryTolerance",
 ]
