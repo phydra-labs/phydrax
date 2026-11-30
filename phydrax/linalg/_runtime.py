@@ -54,18 +54,26 @@ from ._policies import (
     FGMRES,
     GeneralizedLSMR,
     GMRES,
+    KrylovOrthogonalization,
     LinearDerivativeSolvePolicy,
     LinearSolveCheckPolicy,
     LinearSolveControl,
     LinearSolvePolicy,
     LSMR,
+    MixedPrecisionPolicy,
 )
 from ._preconditioners import (
-    _AdjointApplicablePreconditioner,
+    _AdjointPreconditioner,
+    _supports_adjoint_action,
     _TransposePreconditioner,
     AbstractPreconditioner,
 )
-from ._preconditioning import prepare_preconditioner, PreparedPreconditioner
+from ._preconditioning import (
+    PreconditioningPolicy,
+    PreconditioningSide,
+    prepare_preconditioner,
+    PreparedPreconditioner,
+)
 from ._prepared import PreparedLinearSolve
 from ._problems import (
     _problem_structure,
@@ -88,7 +96,12 @@ from ._results import (
     LinearSolveStatus,
     MinimumNormEvidence,
 )
-from ._spaces import _coordinate_dtype, AbstractVectorSpace, RHSLayout
+from ._spaces import (
+    _coordinate_dtype,
+    _has_euclidean_pairing,
+    AbstractVectorSpace,
+    RHSLayout,
+)
 from ._subspaces import KernelCertificate, LinearSubspace, NullspacePolicy
 from ._tree import _implicit_tree_value, _prepare_tree, TreeLinearOperator
 from .backends._cudss import CudssBackendOutput
@@ -1561,7 +1574,9 @@ def solve_transpose(
                 rhs_layout=declared_layout,
                 adjoint_mode=False,
             )
-    problem, selected_policy = _transformed_problem(problem_or_prepared, policy)
+    problem, selected_policy = _transformed_problem(
+        problem_or_prepared, policy, adjoint_mode=False
+    )
     transformed = _transformed_linear_system(problem, adjoint_mode=False)
     return solve(
         transformed,
@@ -1598,7 +1613,9 @@ def solve_adjoint(
                 rhs_layout=declared_layout,
                 adjoint_mode=True,
             )
-    problem, selected_policy = _transformed_problem(problem_or_prepared, policy)
+    problem, selected_policy = _transformed_problem(
+        problem_or_prepared, policy, adjoint_mode=True
+    )
     transformed = _transformed_linear_system(problem, adjoint_mode=True)
     return solve(
         transformed,
@@ -2079,16 +2096,95 @@ def _solve_prepared_transformed(
     )
 
 
+def _with_supplied_preconditioner(
+    selected: LinearSolvePolicy,
+    action: AbstractPreconditioner,
+    side: PreconditioningSide,
+    /,
+) -> LinearSolvePolicy:
+    updated = eqx.tree_at(
+        lambda current: current.preconditioning,
+        selected,
+        PreconditioningPolicy(action, side=side, refresh="frozen"),
+    )
+    precision = updated.precision
+    if precision is not None and precision.preconditioner_dtype is not None:
+        replacement = (
+            None
+            if precision.krylov_dtype is None
+            else MixedPrecisionPolicy(
+                operator_dtype=precision.operator_dtype,
+                factorization_dtype=precision.factorization_dtype,
+                preconditioner_dtype=None,
+                krylov_dtype=precision.krylov_dtype,
+                residual_dtype=precision.residual_dtype,
+                accumulation_dtype=precision.accumulation_dtype,
+                maximum_refinement_steps=precision.maximum_refinement_steps,
+                condition_limit=precision.condition_limit,
+            )
+        )
+        updated = eqx.tree_at(
+            lambda current: current.precision,
+            updated,
+            replacement,
+            is_leaf=lambda value: value is None,
+        )
+    return updated
+
+
+def _transformed_prepared_policy(
+    prepared: PreparedLinearSolve,
+    /,
+    *,
+    adjoint_mode: bool,
+) -> LinearSolvePolicy:
+    selected = prepared.plan.policy
+    preconditioning = selected.preconditioning
+    if preconditioning is None:
+        return selected
+    prepared_precond = prepared.preconditioning_state
+    if prepared_precond is not None:
+        action = prepared_precond.action
+        is_self_adjoint = action.properties.certifies("self_adjoint")
+        is_complex = bool(
+            jnp.issubdtype(_coordinate_dtype(action.space), jnp.complexfloating)
+        )
+        is_euclidean = _has_euclidean_pairing(action.space)
+        if is_self_adjoint and (adjoint_mode or (not is_complex and is_euclidean)):
+            return _with_supplied_preconditioner(selected, action, preconditioning.side)
+        if _supports_adjoint_action(action) or (is_self_adjoint and not adjoint_mode):
+            wrapped: AbstractPreconditioner = (
+                _AdjointPreconditioner(action)
+                if adjoint_mode
+                else _TransposePreconditioner(action)
+            )
+            return _with_supplied_preconditioner(selected, wrapped, preconditioning.side)
+    if preconditioning.builder is not None and preconditioning.setup_operator is not None:
+        setup = (
+            adjoint(preconditioning.setup_operator)
+            if adjoint_mode
+            else transpose(preconditioning.setup_operator)
+        )
+        return eqx.tree_at(
+            lambda current: current.preconditioning,
+            selected,
+            preconditioning.with_setup_operator(setup),
+        )
+    return selected
+
+
 def _transformed_problem(
     value: LinearSystem | PreparedLinearSolve,
     policy: LinearSolvePolicy | None,
     /,
+    *,
+    adjoint_mode: bool,
 ) -> tuple[LinearSystem, LinearSolvePolicy]:
     if isinstance(value, PreparedLinearSolve):
         if policy is not None:
             raise ValueError("policy must be omitted for prepared transformed solves.")
         problem = value.problem
-        selected = value.plan.policy
+        selected = _transformed_prepared_policy(value, adjoint_mode=adjoint_mode)
     else:
         problem = value
         selected = LinearSolvePolicy() if policy is None else policy
@@ -3056,14 +3152,20 @@ def _implicit_custom_root(
     its own single-column block, so k columns require k column actions.
     """
 
-    transpose_preconditioner = (
-        _TransposePreconditioner(preconditioner)
-        if (
-            isinstance(preconditioner, _AdjointApplicablePreconditioner)
-            and not preconditioner.properties.certifies("self_adjoint")
+    if preconditioner is None:
+        transpose_preconditioner: AbstractPreconditioner | None = None
+    else:
+        is_self_adjoint = preconditioner.properties.certifies("self_adjoint")
+        is_complex = bool(
+            jnp.issubdtype(_coordinate_dtype(preconditioner.space), jnp.complexfloating)
         )
-        else preconditioner
-    )
+        is_euclidean = _has_euclidean_pairing(preconditioner.space)
+        if is_self_adjoint and not is_complex and is_euclidean:
+            transpose_preconditioner = preconditioner
+        elif _supports_adjoint_action(preconditioner) or is_self_adjoint:
+            transpose_preconditioner = _TransposePreconditioner(preconditioner)
+        else:
+            transpose_preconditioner = preconditioner
 
     def solve_columns(action: Callable[[Array], Array], rhs: Array) -> Array:
         return _solve_independent_columns(action, rhs, plan, preconditioner, block_action)
@@ -3373,7 +3475,11 @@ def _callable_derivative_solve(
             preconditioner=preconditioner,
         )
     else:
-        restart = _derivative_restart(plan.policy.method, max_steps, dimension)
+        method = plan.policy.method
+        orthogonalization: KrylovOrthogonalization = (
+            method.orthogonalization if isinstance(method, (GMRES, FGMRES)) else "cgs2"
+        )
+        restart = _derivative_restart(method, max_steps, dimension)
         result = _run_callable_gmres(
             action,
             rhs,
@@ -3383,6 +3489,7 @@ def _callable_derivative_solve(
             relative=relative,
             absolute=absolute,
             preconditioner=preconditioner,
+            orthogonalization=orthogonalization,
         )
     return _checked_callable_value(
         result,
@@ -3471,6 +3578,7 @@ def _callable_gmres_for_policy(
         stagnation_iterations=method.stagnation_iterations,
         relative=policy.tolerance.relative,
         absolute=policy.tolerance.absolute,
+        orthogonalization=method.orthogonalization,
     )
     return _checked_callable_value(
         result,
@@ -3490,6 +3598,7 @@ def _run_callable_gmres(
     relative: float,
     absolute: float,
     preconditioner: AbstractPreconditioner | None = None,
+    orthogonalization: KrylovOrthogonalization = "cgs2",
 ) -> _CallableLinearSolve:
     from .backends._native_krylov import _fgmres_raw, _preconditioner_action
 
@@ -3517,6 +3626,7 @@ def _run_callable_gmres(
         jnp.asarray(relative, dtype=rhs.real.dtype),
         jnp.asarray(absolute, dtype=rhs.real.dtype),
         identity_preconditioner=preconditioner is None,
+        orthogonalization=orthogonalization,
     )
     iterations = auxiliary[0]
     residual_norm = auxiliary[1]

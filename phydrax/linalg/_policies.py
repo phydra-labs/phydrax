@@ -39,6 +39,7 @@ DifferentiationMode: TypeAlias = Literal[
     "none",
 ]
 DerivativeSolveRoute: TypeAlias = Literal["krylov", "primal-factors"]
+KrylovOrthogonalization: TypeAlias = Literal["cgs2", "mgs2"]
 PrecisionDType: TypeAlias = Literal[
     "float16",
     "bfloat16",
@@ -459,14 +460,24 @@ class MINRES(AbstractLinearMethod):
 class GMRES(AbstractLinearMethod):
     restart: int = eqx.field(static=True)
     stagnation_iterations: int = eqx.field(static=True)
+    orthogonalization: KrylovOrthogonalization = eqx.field(static=True)
 
-    def __init__(self, *, restart: int = 20, stagnation_iterations: int = 20) -> None:
+    def __init__(
+        self,
+        *,
+        restart: int = 20,
+        stagnation_iterations: int = 20,
+        orthogonalization: KrylovOrthogonalization = "cgs2",
+    ) -> None:
         restart_ = int(restart)
         stagnation = int(stagnation_iterations)
         if restart_ < 1 or stagnation < 1:
             raise ValueError("GMRES restart and stagnation_iterations must be positive.")
         self.restart = restart_
         self.stagnation_iterations = stagnation
+        self.orthogonalization = parse(
+            orthogonalization, KrylovOrthogonalization, "orthogonalization"
+        )
 
     @property
     def name(self) -> str:
@@ -494,14 +505,24 @@ class FGMRES(AbstractLinearMethod):
 
     restart: int = eqx.field(static=True)
     stagnation_iterations: int = eqx.field(static=True)
+    orthogonalization: KrylovOrthogonalization = eqx.field(static=True)
 
-    def __init__(self, *, restart: int = 30, stagnation_iterations: int = 30) -> None:
+    def __init__(
+        self,
+        *,
+        restart: int = 30,
+        stagnation_iterations: int = 30,
+        orthogonalization: KrylovOrthogonalization = "cgs2",
+    ) -> None:
         restart_ = int(restart)
         stagnation = int(stagnation_iterations)
         if restart_ < 1 or stagnation < 1:
             raise ValueError("FGMRES restart and stagnation_iterations must be positive.")
         self.restart = restart_
         self.stagnation_iterations = stagnation
+        self.orthogonalization = parse(
+            orthogonalization, KrylovOrthogonalization, "orthogonalization"
+        )
 
     @property
     def name(self) -> str:
@@ -1060,6 +1081,7 @@ __all__ = [
     "FailureMode",
     "FailurePolicy",
     "GeneralizedLSMR",
+    "KrylovOrthogonalization",
     "LinearDerivativeSolvePolicy",
     "LinearSolveCheckPolicy",
     "LinearSolveControl",

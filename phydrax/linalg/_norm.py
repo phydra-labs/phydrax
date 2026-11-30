@@ -87,3 +87,12 @@ def scaled_norm(
     # Avoid sqrt's singular derivative at exact zero in both JVP and VJP.
     magnitude = jnp.where(is_zero, zero, jnp.sqrt(jnp.where(is_zero, one, squared)))
     return divisor * magnitude
+
+
+def _safe_sqrt(value: Array, /) -> Array:
+    """Square root of ``max(value, 0)`` with finite zero derivative at ``<= 0``."""
+    zero = jnp.asarray(0.0, dtype=value.dtype)
+    one = jnp.asarray(1.0, dtype=value.dtype)
+    positive = value > zero
+    clamped = jnp.where(jnp.isnan(value), value, zero)
+    return jnp.where(positive, jnp.sqrt(jnp.where(positive, value, one)), clamped)
