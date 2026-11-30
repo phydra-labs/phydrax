@@ -93,11 +93,15 @@ from ._slow_growth import (
     TemporalSlowGrowthModelPlan,
 )
 from ._surface import (
+    AerodynamicCADSurfaceFunctional,
+    AerodynamicSurfaceLoads,
     CompressibleAerodynamicReference,
     CompressibleSurfaceObservation,
     CompressibleSurfaceObservationPlan,
     CompressibleSurfacePatchObservation,
     CompressibleSurfacePatchPlan,
+    integrate_aerodynamic_surface_loads,
+    SurfaceNormalOrientation,
 )
 from ._transonic_small_disturbance import (
     TransonicSmallDisturbancePlan,
@@ -112,6 +116,8 @@ from ._unsteady import (
 
 
 __all__ = [
+    "AerodynamicCADSurfaceFunctional",
+    "AerodynamicSurfaceLoads",
     "AirfoilOGridPlan",
     "AirfoilSectionPlan",
     "AdditiveIMEXCompressibleFixedStepAdapter",
@@ -189,7 +195,9 @@ __all__ = [
     "TransonicSmallDisturbanceResult",
     "SpatialSlowGrowthModelPlan",
     "StructuredFVCompressibleProductionPlan",
+    "SurfaceNormalOrientation",
     "TemporalSlowGrowthModelPlan",
     "TransonicFixedLiftPlan",
     "TransonicFixedLiftResult",
+    "integrate_aerodynamic_surface_loads",
 ]
