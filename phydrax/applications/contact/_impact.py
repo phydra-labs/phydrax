@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import equinox as eqx
+import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -137,27 +138,62 @@ def assemble_contact_impulses(
     if not isinstance(result, ContactConeResult):
         raise TypeError("result must be ContactConeResult.")
     current = jnp.asarray(positions)
+    if current.ndim != 2:
+        raise ValueError("positions must have shape (vertices, ambient_dimension).")
     dt = jnp.asarray(step_size, dtype=current.dtype)
-    if dt.shape != () or bool(dt <= 0.0):
+    if dt.shape != ():
         raise ValueError("step_size must be positive and scalar.")
+    if not isinstance(dt, jax_core.Tracer) and not bool(
+        np.isfinite(np.asarray(dt)) and np.asarray(dt) > 0.0
+    ):
+        raise ValueError("step_size must be positive and scalar.")
+    step_valid = jnp.isfinite(dt) & (dt > 0.0)
+    safe_dt = jnp.where(step_valid, dt, jnp.asarray(1.0, dtype=current.dtype))
+    if result.impulse.ndim != 2:
+        raise ValueError("result.impulse must have shape (blocks, width).")
+    impulse_width = result.impulse.shape[1]
+    total_capacity = sum(batch.capacity for batch in kinematics.batches)
+    if result.impulse.shape[0] != total_capacity:
+        raise ValueError(
+            "result.impulse block count does not match kinematics route capacity."
+        )
+    for batch in kinematics.batches:
+        expected_width = 1 + batch.tangential_velocity.shape[-1]
+        if impulse_width != expected_width:
+            raise ValueError(
+                f"assemble_contact_impulses requires translational impulse width "
+                f"{expected_width}, got {impulse_width}; higher-dimensional "
+                "torsional or spatial impulses cannot be assembled into "
+                "translational surface impulses alone."
+            )
     surface_impulse = jnp.zeros_like(current)
     offset = 0
-    dissipated = jnp.asarray(0.0, dtype=current.dtype)
+    zero = jnp.asarray(0.0, dtype=current.dtype)
+    dissipated = zero
     for batch in kinematics.batches:
         stop = offset + batch.capacity
         impulse = result.impulse[offset:stop]
         tangent_world = jnp.sum(batch.tangent_basis * impulse[:, None, 1:], axis=-1)
         route_impulse = impulse[:, :1] * batch.normal + tangent_world
-        route_impulse = jnp.where(batch.valid[:, None], route_impulse, 0.0)
-        safe = jnp.clip(batch.vertex_indices, 0, current.shape[0] - 1)
-        local = batch.coefficients[..., None] * route_impulse[:, None, :]
-        local = jnp.where((batch.vertex_indices >= 0)[..., None], local, 0.0)
-        surface_impulse = surface_impulse.at[safe.reshape((-1,))].add(
-            local.reshape((-1, current.shape[1]))
+        route_impulse = jnp.where(batch.valid[:, None], route_impulse, zero)
+        if current.shape[0] > 0:
+            safe = jnp.clip(batch.vertex_indices, 0, current.shape[0] - 1)
+            valid_vertex = (batch.vertex_indices >= 0) & (
+                batch.vertex_indices < current.shape[0]
+            )
+            local = batch.coefficients[..., None] * route_impulse[:, None, :]
+            local = jnp.where(valid_vertex[..., None], local, zero)
+            surface_impulse = surface_impulse.at[safe.reshape((-1,))].add(
+                local.reshape((-1, current.shape[1]))
+            )
+        valid_tangent_work = jnp.where(
+            batch.valid[:, None],
+            impulse[:, 1:] * batch.tangential_velocity,
+            zero,
         )
-        dissipated = dissipated - jnp.sum(impulse[:, 1:] * batch.tangential_velocity)
+        dissipated = dissipated - jnp.sum(valid_tangent_work)
         offset = stop
-    force = surface_impulse / dt
+    force = jnp.where(step_valid, surface_impulse / safe_dt, zero)
     balance = jnp.sum(surface_impulse, axis=0)
     finite = (
         jnp.all(jnp.isfinite(surface_impulse))
@@ -171,7 +207,7 @@ def assemble_contact_impulses(
         balance,
         dissipated,
         finite,
-        result.evidence.successful & finite,
+        result.evidence.successful & finite & step_valid,
     )
 
 
