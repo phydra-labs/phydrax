@@ -34,13 +34,16 @@ from phydrax.discretization.particle._articulated_kinematics import (
     _primal_program,
     _transpose_program,
     articulated_body_velocity,
+    articulated_body_velocity_transpose,
     articulated_motion,
     articulated_poses,
     KinematicTopology,
 )
 from phydrax.discretization.particle._rigid_body import (
+    _quaternion_conjugate,
     _quaternion_increment,
     _quaternion_multiply,
+    _quaternion_retract,
     quaternion_rotation_matrix,
 )
 from phydrax.discretization.particle._rigid_joints import RigidJointKind
@@ -1018,4 +1021,257 @@ def test_interfaces_refuse_invalid_layouts() -> None:
             configuration,
             jnp.zeros((1, tree.size)),
             jnp.zeros((1, tree.size), jnp.float32),
+        )
+
+
+def _multi_dof_forest_fixture() -> tuple[
+    KinematicTopology,
+    Geometry,
+    Array,
+    Array,
+    Array,
+]:
+    """Two-root forest: fixed root (0->1 euler-2 D6) + free root (2->3 BALL ->4 full-6D D6)."""
+
+    rng = np.random.default_rng(707)
+    bodies = 5
+    edges = 3
+    ref_pos = rng.normal(size=(bodies, 3))
+    ref_quat = rng.normal(size=(bodies, 4))
+    ref_quat /= np.linalg.norm(ref_quat, axis=-1, keepdims=True)
+    translation = rng.normal(size=(edges, 3))
+    rel_quat = rng.normal(size=(edges, 4))
+    rel_quat /= np.linalg.norm(rel_quat, axis=-1, keepdims=True)
+    axes = np.zeros((edges, 3), dtype=np.float64)
+    anchors = rng.normal(size=(edges, 3))
+    frames = np.zeros((edges, 3, 3), dtype=np.float64)
+    for e in range(edges):
+        q, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        if np.linalg.det(q) < 0.0:
+            q[:, 0] *= -1.0
+        frames[e] = q
+
+    # Root 0 fixed (0/0), root 2 free (7/6).
+    # Edge 0: 0->1 D6 (False, False, False) + euler-2 -> (2, 2), q=[7:9], v=[6:8]
+    # Edge 1: 2->3 BALL -> (4, 3), q=[9:13], v=[8:11]
+    # Edge 2: 3->4 D6 (True, True, True) + spherical -> (7, 6), q=[13:20], v=[11:17]
+    topology = KinematicTopology(
+        (int(RigidJointKind.D6), int(RigidJointKind.BALL), int(RigidJointKind.D6)),
+        (7, 9, 13),
+        (0, 2, 3),
+        (1, 3, 4),
+        q_offsets=(7, 9, 13),
+        q_widths=(2, 4, 7),
+        v_offsets=(6, 8, 11),
+        v_widths=(2, 3, 6),
+        root_indices=(0, 2),
+        root_motions=("fixed", "free"),
+        root_q_offsets=(0, 0),
+        root_v_offsets=(0, 0),
+        d6_translation_masks=(
+            (False, False, False),
+            (False, False, False),
+            (True, True, True),
+        ),
+        d6_rotation_modes=("euler-2", "none", "spherical"),
+    )
+    q = np.zeros((20,), dtype=np.float64)
+    q[0:3] = rng.normal(size=(3,))
+    q[3:7] = rng.normal(size=(4,))
+    q[3:7] /= np.linalg.norm(q[3:7])
+    q[7:9] = rng.normal(scale=0.5, size=(2,))
+    q[9:13] = rng.normal(size=(4,))
+    q[9:13] /= np.linalg.norm(q[9:13])
+    q[13:16] = rng.normal(scale=0.5, size=(3,))
+    q[16:20] = rng.normal(size=(4,))
+    q[16:20] /= np.linalg.norm(q[16:20])
+
+    v = rng.normal(scale=0.6, size=(2, 17))
+    geometry: Geometry = (
+        jnp.asarray(ref_pos, dtype=jnp.float64),
+        jnp.asarray(ref_quat, dtype=jnp.float64),
+        jnp.asarray(translation, dtype=jnp.float64),
+        jnp.asarray(rel_quat, dtype=jnp.float64),
+        jnp.asarray(axes, dtype=jnp.float64),
+        jnp.asarray(anchors, dtype=jnp.float64),
+    )
+    return (
+        topology,
+        geometry,
+        jnp.asarray(frames, dtype=jnp.float64),
+        jnp.asarray(q, dtype=jnp.float64),
+        jnp.asarray(v, dtype=jnp.float64),
+    )
+
+
+def _retract_forest_q(q: Array, v: Array, dt: Array) -> Array:
+    out = q
+    out = out.at[0:3].set(q[0:3] + dt * v[0:3])
+    out = out.at[3:7].set(_quaternion_retract(q[3:7], dt * v[3:6]))
+    out = out.at[7:9].set(q[7:9] + dt * v[6:8])
+    out = out.at[9:13].set(_quaternion_retract(q[9:13], dt * v[8:11]))
+    out = out.at[13:16].set(q[13:16] + dt * v[11:14])
+    out = out.at[16:20].set(_quaternion_retract(q[16:20], dt * v[14:17]))
+    return out
+
+
+def test_multi_dof_forest_kinematics_transpose_motion_and_vmap() -> None:
+    topology, geometry, frames, q, v = _multi_dof_forest_fixture()
+    assert not topology.is_scalar_fixed_tree
+    assert topology.has_quaternions
+
+    pos, orient = articulated_poses(topology, *geometry, q, frames=frames)
+    twists = articulated_body_velocity(
+        topology, geometry[4], geometry[5], pos, orient, v, frames=frames, configuration=q
+    )
+
+    # Check velocity matches pose time derivative along configuration_velocity_map.
+    q_dot = jnp.zeros_like(q)
+    q_dot = q_dot.at[0:3].set(v[0, 0:3])
+    q_dot = q_dot.at[3:7].set(
+        0.5 * _quaternion_multiply(jnp.concatenate((jnp.zeros((1,)), v[0, 3:6])), q[3:7])
+    )
+    q_dot = q_dot.at[7:9].set(v[0, 6:8])
+    q_dot = q_dot.at[9:13].set(
+        0.5
+        * _quaternion_multiply(jnp.concatenate((jnp.zeros((1,)), v[0, 8:11])), q[9:13])
+    )
+    q_dot = q_dot.at[13:16].set(v[0, 11:14])
+    q_dot = q_dot.at[16:20].set(
+        0.5
+        * _quaternion_multiply(jnp.concatenate((jnp.zeros((1,)), v[0, 14:17])), q[16:20])
+    )
+    _, (pos_dot, orient_dot) = jax.jvp(
+        lambda point: articulated_poses(topology, *geometry, point, frames=frames),
+        (q,),
+        (q_dot,),
+    )
+    ang_dot = jax.vmap(
+        lambda dq_b, q_b: 2.0 * _quaternion_multiply(dq_b, _quaternion_conjugate(q_b))[1:]
+    )(orient_dot, orient)
+    np.testing.assert_allclose(twists[0, :, :3], pos_dot, atol=1.0e-12, rtol=1.0e-12)
+    np.testing.assert_allclose(twists[0, :, 3:], ang_dot, atol=1.0e-12, rtol=1.0e-12)
+
+    # Check articulated_body_velocity_transpose matches virtual work and linear_transpose.
+    rng = np.random.default_rng(708)
+    load = jnp.asarray(rng.normal(size=(2, 5, 6)), dtype=jnp.float64)
+    gen = articulated_body_velocity_transpose(
+        topology,
+        geometry[4],
+        geometry[5],
+        pos,
+        orient,
+        load,
+        velocity_size=17,
+        frames=frames,
+        configuration=q,
+    )
+    (expected_gen,) = jax.linear_transpose(
+        lambda rate: articulated_body_velocity(
+            topology,
+            geometry[4],
+            geometry[5],
+            pos,
+            orient,
+            rate,
+            frames=frames,
+            configuration=q,
+        ),
+        v,
+    )(load)
+    np.testing.assert_allclose(gen, expected_gen, atol=1.0e-12, rtol=1.0e-12)
+    np.testing.assert_allclose(
+        jnp.sum(load * twists, axis=(1, 2)),
+        jnp.sum(gen * v, axis=1),
+        atol=1.0e-12,
+    )
+
+    # Check articulated_motion Jdot(q, v) v against central finite differences along retract(q, t v).
+    m_pos, m_orient, m_twists, m_deriv = articulated_motion(
+        topology, *geometry, q, v, v, frames=frames
+    )
+    np.testing.assert_allclose(m_pos, pos, atol=1.0e-14)
+    np.testing.assert_allclose(m_orient, orient, atol=1.0e-14)
+    np.testing.assert_allclose(m_twists, twists, atol=1.0e-13)
+    eps = jnp.asarray(1.0e-6, dtype=jnp.float64)
+    for col in range(2):
+        q_plus = _retract_forest_q(q, v[col], eps)
+        q_minus = _retract_forest_q(q, v[col], -eps)
+        p_plus, o_plus = articulated_poses(topology, *geometry, q_plus, frames=frames)
+        p_minus, o_minus = articulated_poses(topology, *geometry, q_minus, frames=frames)
+        t_plus = articulated_body_velocity(
+            topology,
+            geometry[4],
+            geometry[5],
+            p_plus,
+            o_plus,
+            v[col : col + 1],
+            frames=frames,
+            configuration=q_plus,
+        )[0]
+        t_minus = articulated_body_velocity(
+            topology,
+            geometry[4],
+            geometry[5],
+            p_minus,
+            o_minus,
+            v[col : col + 1],
+            frames=frames,
+            configuration=q_minus,
+        )[0]
+        fd = (t_plus - t_minus) / (2.0 * eps)
+        np.testing.assert_allclose(m_deriv[col], fd, atol=1.0e-8, rtol=1.0e-8)
+
+    # Check vmap over worlds and jax.grad through multi-DOF motion.
+    q_batch = jnp.stack(
+        (q, _retract_forest_q(q, v[0], jnp.asarray(0.1, dtype=jnp.float64)))
+    )
+    v_batch = jnp.stack((v, 0.5 * v))
+    batched = jax.jit(
+        jax.vmap(
+            lambda qb, vb: articulated_motion(
+                topology, *geometry, qb, vb, vb, frames=frames
+            )
+        )
+    )(q_batch, v_batch)
+    for w in range(2):
+        single = articulated_motion(
+            topology, *geometry, q_batch[w], v_batch[w], v_batch[w], frames=frames
+        )
+        for left, right in zip(batched, single, strict=True):
+            np.testing.assert_allclose(left[w], right, atol=1.0e-12)
+
+    grad_q = jax.jit(
+        jax.grad(
+            lambda point: jnp.sum(
+                articulated_motion(topology, *geometry, point, v, v, frames=frames)[3]
+            )
+        )
+    )(q)
+    assert grad_q.shape == q.shape
+    assert bool(jnp.all(jnp.isfinite(grad_q)))
+
+
+def test_kinematic_topology_multi_dof_validation() -> None:
+    with pytest.raises(ValueError, match="D6 edge width"):
+        KinematicTopology(
+            (int(RigidJointKind.D6),),
+            (0,),
+            (0,),
+            (1,),
+            q_offsets=(0,),
+            q_widths=(1,),
+            v_offsets=(0,),
+            v_widths=(1,),
+            d6_translation_masks=((True, True, False),),
+            d6_rotation_modes=("axial-1",),
+        )
+    with pytest.raises(ValueError, match="root_motions"):
+        KinematicTopology(
+            (),
+            (),
+            (),
+            (),
+            root_indices=(0,),
+            root_motions=("sliding",),  # ty: ignore[invalid-argument-type]
         )

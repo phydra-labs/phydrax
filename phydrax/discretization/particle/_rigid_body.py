@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, assert_never, final, Literal
 
 import equinox as eqx
 import jax
@@ -27,11 +27,12 @@ from ...linalg import (
     OperatorProperties,
     PyTreeSpace,
     SmallLinearSolvePlan,
+    solve_small_linear,
 )
 from ...linalg.eigen import Eigenproblem, self_adjoint_spectrum
 from ...metrix._quaternion_state_geometry import ScalarFirstQuaternionStateGeometry
 from ...metrix._state_geometry import AbstractStateGeometry
-from ...typing import checked
+from ...typing import checked, parse
 from .._core import DiscretizationKey, DiscretizationRole, PreparationReport
 from ._core import ParticleDiscretization, ParticleSetPlan
 
@@ -480,6 +481,9 @@ class RigidBodyReferenceFrameRebase(StrictModule, NonTrainableState):
         return jnp.asarray(points_host, dtype=offsets.dtype) - offsets
 
 
+type RigidBodyGyroscopicMode = Literal["explicit", "cayley", "symplectic"]
+
+
 class RigidBodyLoad(StrictModule):
     force: Array
     torque: Array
@@ -488,6 +492,19 @@ class RigidBodyLoad(StrictModule):
 class RigidBodyStepResult(StrictModule):
     kinematics: RigidBodyKinematics
     load: RigidBodyLoad
+    successful: Array
+
+
+@final
+class CayleyGyroscopicResult(StrictModule):
+    """Result and conservation evidence of one Cayley gyroscopic velocity update."""
+
+    angular_velocity: Array
+    energy_defect: Array
+    angular_momentum_defect: Array
+    fixed_point_residual: Array
+    linear_successful: Array
+    finite: Array
     successful: Array
 
 
@@ -655,8 +672,9 @@ def rigid_body_drift(
     )
     angular_velocity = kinematics.angular_velocity
     if bodies.ambient_dimension == 2:
-        orientation = kinematics.orientation + step_size * kinematics.angular_velocity
-        orientation = (orientation + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+        next_angle = kinematics.orientation + step_size * kinematics.angular_velocity
+        next_angle = (next_angle + jnp.pi) % (2.0 * jnp.pi) - jnp.pi
+        orientation = jnp.where(mobile, next_angle, kinematics.orientation)
     elif symplectic_rotation:
         body_inertia = (
             bodies.mass_properties.inertia_com if inertia_com is None else inertia_com
@@ -671,10 +689,11 @@ def rigid_body_drift(
         orientation = jnp.where(mobile, next_q, kinematics.orientation)
         angular_velocity = jnp.where(mobile, next_omega, kinematics.angular_velocity)
     else:
-        orientation = _quaternion_retract(
+        next_q = _quaternion_retract(
             kinematics.orientation,
             step_size * kinematics.angular_velocity,
         )
+        orientation = jnp.where(mobile, next_q, kinematics.orientation)
     return RigidBodyKinematics(
         position,
         kinematics.velocity,
@@ -773,6 +792,326 @@ def rigid_body_angular_acceleration(
     return contract("...ij,...j->...i", inverse_world, rhs)
 
 
+def _skew_3x3(vector: Array, /) -> Array:
+    """Build batched 3x3 skew-symmetric cross-product matrices ``[v]_x``."""
+    zero = jnp.zeros_like(vector[..., 0])
+    vx = vector[..., 0]
+    vy = vector[..., 1]
+    vz = vector[..., 2]
+    row0 = jnp.stack((zero, -vz, vy), axis=-1)
+    row1 = jnp.stack((vz, zero, -vx), axis=-1)
+    row2 = jnp.stack((-vy, vx, zero), axis=-1)
+    return jnp.stack((row0, row1, row2), axis=-2)
+
+
+def _safe_vector_norm(vector: Array, /) -> Array:
+    """Differentiable Euclidean norm along the trailing axis, exact and finite at zero."""
+    squared = jnp.sum(vector * vector, axis=-1)
+    nonzero = squared > 0.0
+    one = jnp.asarray(1.0, dtype=squared.dtype)
+    zero = jnp.asarray(0.0, dtype=squared.dtype)
+    safe_squared = jnp.where(nonzero, squared, one)
+    return jnp.where(nonzero, jnp.sqrt(safe_squared), zero)
+
+
+def _validate_cayley_controls(
+    iterations: int,
+    solve_plan: SmallLinearSolvePlan | None,
+    /,
+) -> SmallLinearSolvePlan:
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 1:
+        raise ValueError("iterations must be a positive integer.")
+    if solve_plan is None:
+        return SmallLinearSolvePlan(3)
+    if not isinstance(solve_plan, SmallLinearSolvePlan):
+        raise TypeError("solve_plan must be a SmallLinearSolvePlan or None.")
+    if solve_plan.dimension != 3:
+        raise ValueError("solve_plan must have dimension 3.")
+    return solve_plan
+
+
+def _prepare_cayley_inputs(
+    angular_velocity: ArrayLike,
+    effective_inertia: ArrayLike,
+    step_size: ArrayLike,
+    torque: ArrayLike | None,
+    /,
+) -> tuple[Array, Array, Array, Array | None, Array]:
+    omega_raw = jnp.asarray(angular_velocity)
+    inertia_raw = jnp.asarray(effective_inertia)
+    dt_raw = jnp.asarray(step_size)
+    torque_raw = None if torque is None else jnp.asarray(torque)
+    if omega_raw.ndim < 1 or omega_raw.shape[-1] != 3:
+        raise ValueError("angular_velocity must have trailing axis of length 3.")
+    if inertia_raw.ndim < 2 or inertia_raw.shape[-2:] != (3, 3):
+        raise ValueError("effective_inertia must have trailing shape (3, 3).")
+    if torque_raw is not None and (torque_raw.ndim < 1 or torque_raw.shape[-1] != 3):
+        raise ValueError("torque must have trailing axis of length 3.")
+    dtypes = (
+        (omega_raw.dtype, inertia_raw.dtype, dt_raw.dtype)
+        if torque_raw is None
+        else (omega_raw.dtype, inertia_raw.dtype, dt_raw.dtype, torque_raw.dtype)
+    )
+    dtype = jnp.result_type(*dtypes)
+    if not jnp.issubdtype(dtype, jnp.inexact):
+        dtype = jnp.float64
+    batch_shapes = (
+        (omega_raw.shape[:-1], inertia_raw.shape[:-2], dt_raw.shape)
+        if torque_raw is None
+        else (
+            omega_raw.shape[:-1],
+            inertia_raw.shape[:-2],
+            dt_raw.shape,
+            torque_raw.shape[:-1],
+        )
+    )
+    batch_shape = jnp.broadcast_shapes(*batch_shapes)
+    omega = jnp.broadcast_to(omega_raw.astype(dtype), batch_shape + (3,))
+    inertia_cast = jnp.broadcast_to(inertia_raw.astype(dtype), batch_shape + (3, 3))
+    inertia = 0.5 * (inertia_cast + jnp.swapaxes(inertia_cast, -1, -2))
+    dt = jnp.broadcast_to(dt_raw.astype(dtype), batch_shape)
+    torque_arr = (
+        None
+        if torque_raw is None
+        else jnp.broadcast_to(torque_raw.astype(dtype), batch_shape + (3,))
+    )
+    inputs_finite = (
+        jnp.all(jnp.isfinite(omega))
+        & jnp.all(jnp.isfinite(inertia))
+        & jnp.all(jnp.isfinite(dt))
+    )
+    if torque_arr is not None:
+        inputs_finite = inputs_finite & jnp.all(jnp.isfinite(torque_arr))
+    return omega, inertia, dt, torque_arr, inputs_finite
+
+
+def _is_symmetric_3x3_spd(matrix: Array, /) -> Array:
+    """Branch-free Sylvester positive-definiteness check for symmetric 3x3 tensors."""
+    scale = jnp.max(jnp.abs(matrix), axis=(-2, -1))
+    nonzero = scale > 0.0
+    safe_scale = jnp.where(nonzero, scale, jnp.asarray(1.0, dtype=matrix.dtype))
+    a = matrix / safe_scale[..., None, None]
+    a00 = a[..., 0, 0]
+    a01 = a[..., 0, 1]
+    a02 = a[..., 0, 2]
+    a11 = a[..., 1, 1]
+    a12 = a[..., 1, 2]
+    a22 = a[..., 2, 2]
+    minor1 = a00
+    minor2 = a00 * a11 - a01 * a01
+    minor3 = (
+        a00 * (a11 * a22 - a12 * a12)
+        - a01 * (a01 * a22 - a12 * a02)
+        + a02 * (a01 * a12 - a11 * a02)
+    )
+    return nonzero & (minor1 > 0.0) & (minor2 > 0.0) & (minor3 > 0.0)
+
+
+def _cayley_gyroscopic_core(
+    start_velocity: Array,
+    inertia: Array,
+    step_size: Array,
+    iterations: int,
+    plan: SmallLinearSolvePlan,
+    /,
+) -> tuple[Array, Array]:
+    """Advance torque-free Euler velocity with Newton steps and an energy-exact Cayley finish."""
+    half_dt = 0.5 * step_size[..., None, None]
+    initial_ok = jnp.ones(step_size.shape, dtype=jnp.bool_)
+
+    def newton_iterate(
+        _: Array,
+        carry: tuple[Array, Array],
+    ) -> tuple[Array, Array]:
+        velocity, linear_ok = carry
+        midpoint = 0.5 * (start_velocity + velocity)
+        momentum_mid = contract("...ij,...j->...i", inertia, midpoint)
+        residual = contract(
+            "...ij,...j->...i", inertia, velocity - start_velocity
+        ) + step_size[..., None] * jnp.cross(midpoint, momentum_mid)
+        jacobian = inertia - half_dt * (
+            _skew_3x3(momentum_mid) - (_skew_3x3(midpoint) @ inertia)
+        )
+        delta = solve_small_linear(plan, jacobian, residual)
+        return velocity - delta.value, linear_ok & delta.successful
+
+    velocity, newton_ok = jax.lax.fori_loop(
+        0, iterations - 1, newton_iterate, (start_velocity, initial_ok)
+    )
+    midpoint = 0.5 * (start_velocity + velocity)
+    momentum_mid = contract("...ij,...j->...i", inertia, midpoint)
+    skew = half_dt * _skew_3x3(momentum_mid)
+    rhs = contract("...ij,...j->...i", inertia + skew, start_velocity)
+    final_solve = solve_small_linear(plan, inertia - skew, rhs)
+    return final_solve.value, newton_ok & final_solve.successful
+
+
+def cayley_gyroscopic_velocity_update(
+    angular_velocity: ArrayLike,
+    effective_inertia: ArrayLike,
+    step_size: ArrayLike,
+    /,
+    *,
+    torque: ArrayLike | None = None,
+    iterations: int = 3,
+    solve_plan: SmallLinearSolvePlan | None = None,
+) -> CayleyGyroscopicResult:
+    """Advance rigid-body angular velocity via energy-conserving Cayley gyroscopic updates.
+
+    Solves the implicit midpoint gyroscopic system ``A (w - u) + dt w_mid x (A w_mid) = 0``
+    via ``iterations - 1`` damped-free 3x3 Newton steps followed by an energy-exact Cayley
+    solve ``(A - S) w = (A + S) u`` with skew-symmetric ``S = (dt / 2) [A w_mid]_x``.
+    Verifies symmetric positive-definiteness of ``A`` via Sylvester's criterion so
+    indefinite or singular inertia tensors fail closed. Optional external ``torque`` is
+    incorporated with symmetric Strang half-kicks.
+    """
+    plan = _validate_cayley_controls(iterations, solve_plan)
+    omega, inertia, dt, torque_arr, inputs_finite = _prepare_cayley_inputs(
+        angular_velocity, effective_inertia, step_size, torque
+    )
+    inertia_spd = _is_symmetric_3x3_spd(inertia)
+    if torque_arr is None:
+        start_velocity = omega
+        half_torque_kick = None
+        torque_ok = jnp.ones(dt.shape, dtype=jnp.bool_)
+    else:
+        torque_solve = solve_small_linear(plan, inertia, torque_arr)
+        half_torque_kick = 0.5 * dt[..., None] * torque_solve.value
+        start_velocity = omega + half_torque_kick
+        torque_ok = torque_solve.successful
+
+    evolved_velocity, core_ok = _cayley_gyroscopic_core(
+        start_velocity, inertia, dt, iterations, plan
+    )
+    linear_successful = torque_ok & core_ok
+
+    momentum_before = contract("...ij,...j->...i", inertia, start_velocity)
+    momentum_after = contract("...ij,...j->...i", inertia, evolved_velocity)
+    energy_before = 0.5 * jnp.sum(start_velocity * momentum_before, axis=-1)
+    energy_after = 0.5 * jnp.sum(evolved_velocity * momentum_after, axis=-1)
+    energy_defect = jnp.abs(energy_after - energy_before)
+    angular_momentum_defect = jnp.abs(
+        _safe_vector_norm(momentum_after) - _safe_vector_norm(momentum_before)
+    )
+
+    midpoint = 0.5 * (start_velocity + evolved_velocity)
+    momentum_mid = contract("...ij,...j->...i", inertia, midpoint)
+    midpoint_residual_vec = (
+        momentum_after
+        - momentum_before
+        + dt[..., None] * jnp.cross(midpoint, momentum_mid)
+    )
+    fixed_point_residual = _safe_vector_norm(midpoint_residual_vec)
+
+    omega_next = (
+        evolved_velocity
+        if half_torque_kick is None
+        else evolved_velocity + half_torque_kick
+    )
+    outputs_finite = (
+        jnp.all(jnp.isfinite(omega_next))
+        & jnp.all(jnp.isfinite(energy_defect))
+        & jnp.all(jnp.isfinite(angular_momentum_defect))
+        & jnp.all(jnp.isfinite(fixed_point_residual))
+    )
+    finite = outputs_finite & inputs_finite
+    nonnegative_dt = jnp.all(dt >= 0.0)
+    successful = (
+        finite & nonnegative_dt & jnp.all(inertia_spd) & jnp.all(linear_successful)
+    )
+    return CayleyGyroscopicResult(
+        angular_velocity=omega_next,
+        energy_defect=energy_defect,
+        angular_momentum_defect=angular_momentum_defect,
+        fixed_point_residual=fixed_point_residual,
+        linear_successful=linear_successful,
+        finite=finite,
+        successful=successful,
+    )
+
+
+def _rigid_body_torque_only_kick(
+    bodies: PreparedRigidBodySet,
+    kinematics: RigidBodyKinematics,
+    load: RigidBodyLoad,
+    step_size: Array,
+    /,
+) -> RigidBodyKinematics:
+    mobile = (bodies.particles.active_mask & ~bodies.fixed_mask)[:, None]
+    velocity = kinematics.velocity + 0.5 * step_size * (
+        bodies.mass_properties.inverse_masses[:, None] * load.force
+    )
+    if bodies.ambient_dimension == 2:
+        angular_accel = bodies.mass_properties.inverse_inertia_com[:, None] * load.torque
+    else:
+        _, inverse_world = rigid_body_world_inertia(bodies, kinematics.orientation)
+        angular_accel = contract("...ij,...j->...i", inverse_world, load.torque)
+    angular = kinematics.angular_velocity + 0.5 * step_size * angular_accel
+    return RigidBodyKinematics(
+        kinematics.position,
+        jnp.where(mobile, velocity, 0.0),
+        kinematics.orientation,
+        jnp.where(mobile, angular, 0.0),
+    )
+
+
+def _rigid_body_cayley_half_kick(
+    bodies: PreparedRigidBodySet,
+    kinematics: RigidBodyKinematics,
+    load: RigidBodyLoad,
+    step_size: Array,
+    /,
+) -> tuple[RigidBodyKinematics, Array]:
+    if bodies.ambient_dimension == 2:
+        return (
+            _rigid_body_half_kick(bodies, kinematics, load, step_size),
+            jnp.asarray(True, dtype=jnp.bool_),
+        )
+    mobile = (bodies.particles.active_mask & ~bodies.fixed_mask)[:, None]
+    velocity = kinematics.velocity + 0.5 * step_size * (
+        bodies.mass_properties.inverse_masses[:, None] * load.force
+    )
+    rotation = quaternion_rotation_matrix(kinematics.orientation)
+    omega_body = jnp.where(
+        mobile,
+        contract("...ji,...j->...i", rotation, kinematics.angular_velocity),
+        0.0,
+    )
+    torque_body = jnp.where(
+        mobile,
+        contract("...ji,...j->...i", rotation, load.torque),
+        0.0,
+    )
+    cayley = cayley_gyroscopic_velocity_update(
+        omega_body,
+        bodies.mass_properties.inertia_com,
+        0.5 * step_size,
+        torque=torque_body,
+    )
+    omega_world = contract("...ij,...j->...i", rotation, cayley.angular_velocity)
+    updated = RigidBodyKinematics(
+        kinematics.position,
+        jnp.where(mobile, velocity, 0.0),
+        kinematics.orientation,
+        jnp.where(mobile, omega_world, 0.0),
+    )
+    return updated, cayley.successful
+
+
+def _evaluate_rigid_body_load(
+    load_function: Callable[[Array, RigidBodyKinematics, Any], RigidBodyLoad],
+    time: Array,
+    step_size: Array,
+    staged: RigidBodyKinematics,
+    args: Any,
+    /,
+) -> RigidBodyLoad:
+    next_load = load_function(time + step_size, staged, args)
+    if not isinstance(next_load, RigidBodyLoad):
+        raise TypeError("load_function must return RigidBodyLoad.")
+    return next_load
+
+
 def rigid_body_kick_drift_kick(
     bodies: PreparedRigidBodySet,
     kinematics: RigidBodyKinematics,
@@ -782,19 +1121,61 @@ def rigid_body_kick_drift_kick(
     load_function: Callable[[Array, RigidBodyKinematics, Any], RigidBodyLoad],
     args: Any = None,
     /,
+    *,
+    gyroscopic_mode: RigidBodyGyroscopicMode = "explicit",
+    rotation_substeps: int = 1,
 ) -> RigidBodyStepResult:
     if not callable(load_function):
         raise TypeError("load_function must be callable.")
-    half = _rigid_body_half_kick(bodies, kinematics, load, step_size)
-    staged = rigid_body_drift(bodies, half, step_size)
-    next_load = load_function(time + step_size, staged, args)
-    if not isinstance(next_load, RigidBodyLoad):
-        raise TypeError("load_function must return RigidBodyLoad.")
-    result = _rigid_body_close_kick(bodies, staged, next_load, step_size)
+    if (
+        isinstance(rotation_substeps, bool)
+        or not isinstance(rotation_substeps, int)
+        or rotation_substeps < 1
+    ):
+        raise ValueError("rotation_substeps must be a positive integer.")
+    mode = parse(gyroscopic_mode, RigidBodyGyroscopicMode, "gyroscopic_mode")
+    match mode:
+        case "explicit":
+            half = _rigid_body_half_kick(bodies, kinematics, load, step_size)
+            staged = rigid_body_drift(bodies, half, step_size)
+            next_load = _evaluate_rigid_body_load(
+                load_function, time, step_size, staged, args
+            )
+            result = _rigid_body_close_kick(bodies, staged, next_load, step_size)
+            mode_successful = jnp.asarray(True, dtype=jnp.bool_)
+        case "cayley":
+            half, open_ok = _rigid_body_cayley_half_kick(
+                bodies, kinematics, load, step_size
+            )
+            staged = rigid_body_drift(bodies, half, step_size)
+            next_load = _evaluate_rigid_body_load(
+                load_function, time, step_size, staged, args
+            )
+            result, close_ok = _rigid_body_cayley_half_kick(
+                bodies, staged, next_load, step_size
+            )
+            mode_successful = open_ok & close_ok
+        case "symplectic":
+            half = _rigid_body_torque_only_kick(bodies, kinematics, load, step_size)
+            staged = rigid_body_drift(
+                bodies,
+                half,
+                step_size,
+                symplectic_rotation=True,
+                rotation_substeps=rotation_substeps,
+            )
+            next_load = _evaluate_rigid_body_load(
+                load_function, time, step_size, staged, args
+            )
+            result = _rigid_body_torque_only_kick(bodies, staged, next_load, step_size)
+            mode_successful = jnp.asarray(True, dtype=jnp.bool_)
+        case _:
+            assert_never(mode)
     successful = (
         tree_allfinite(result)
         & jnp.all(jnp.isfinite(next_load.force))
         & jnp.all(jnp.isfinite(next_load.torque))
+        & mode_successful
     )
     return RigidBodyStepResult(result, next_load, successful)
 
@@ -1433,7 +1814,9 @@ def symplectic_free_rigid_rotation(
 
 
 __all__ = [
+    "CayleyGyroscopicResult",
     "PreparedRigidBodySet",
+    "RigidBodyGyroscopicMode",
     "RigidBodyKinematics",
     "RigidBodyMassProperties",
     "RigidBodyLoad",
@@ -1441,6 +1824,7 @@ __all__ = [
     "RigidBodySetPlan",
     "RigidBodyStateGeometry",
     "RigidBodyStepResult",
+    "cayley_gyroscopic_velocity_update",
     "no_squish_rotate",
     "quaternion_rotation_matrix",
     "rigid_body_angular_acceleration",

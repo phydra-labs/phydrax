@@ -13,8 +13,18 @@ Joint plans use stable particle IDs:
 - `HingeJointSetPlan` is spatial-only and leaves axial rotation free.
 - `PrismaticJointSetPlan` leaves one axial translation free.
 - `DistanceJointSetPlan` enforces one positive reference length.
+- `D6JointSetPlan` selects an arbitrary three-axis translation mask and rotation mode (`"none"`, `"axial-1"`, `"euler-2"`, or `"spherical"`) in a per-joint SO(3) reference frame.
+- `MimicJointCouplingPlan` declares acyclic linear follower--leader joint coordinate couplings `q_follower = multiplier * q_leader + offset` for bilateral pre-elimination.
 
 `RigidJointGraphPlan.prepare(bodies, reference)` resolves IDs, converts reference geometry to body-local data, and builds a canonical stable row layout. Topology and reference data are immutable within the prepared epoch.
+
+## Gyroscopic integration and kick--drift--kick modes
+
+Free-body and unconstrained predictor integration through `rigid_body_kick_drift_kick` supports three explicit `RigidBodyGyroscopicMode` selectors:
+
+- `"explicit"` (default): explicit Euler gyroscopic kick `−ω × (I ω)` coupled with exponential quaternion drift.
+- `"cayley"`: body-frame implicit-midpoint Cayley gyroscopic update (`cayley_gyroscopic_velocity_update`) solving `(A − ½ h [A ω̄]_×) ω_{n+1} = (A + ½ h [A ω̄]_×) ω_n` via `SmallLinearSolvePlan(3)` with symmetric Strang half-torque kicks. Because the bilinear skew form annihilates `ω̄ᵀ (ω̄ × A ω̄)` identically, rotational kinetic energy `½ ωᵀ A ω` is conserved to machine precision for arbitrary symmetric positive-definite effective inertia tensors `A` (including rotated or armature-augmented non-diagonal tensors) and arbitrary step sizes, with exact `CayleyGyroscopicResult` diagnostics (`energy_defect`, `angular_momentum_defect`, `fixed_point_residual`, `linear_successful`, `finite`, `successful`).
+- `"symplectic"`: torque-only half kicks (without double-counting `−ω × (I ω)`) paired with torque-free symplectic splitting rotation drift controlled by `rotation_substeps`.
 
 ## One constrained step
 

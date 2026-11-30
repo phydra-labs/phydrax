@@ -56,6 +56,9 @@ from ...discretization.mpm._types import MPMRuntimeState
 from ...discretization.particle._reduced_articulation import (
     PreparedReducedArticulation,
 )
+from ...discretization.particle._rigid_body import (
+    _quaternion_relative_rotation_vector,
+)
 from ...equations._finite_element_material import MaterialTransaction
 from ...equations._finite_element_variational import (
     CompiledFiniteElementProblem,
@@ -450,7 +453,33 @@ class ArticulatedPrimitiveContactParticipant(AbstractContactParticipant):
     ) -> ParticipantTrajectoryBounds:
         start = self.source_space.validate(start_state)
         end = self.source_space.validate(end_state)
-        enclosure = self.trajectory(start, end - start, 1.0).enclosure(0.0, 1.0)
+        if not self.articulation.quaternion_q_slices:
+            displacement = end - start
+        else:
+            dtype = jnp.result_type(start, end)
+            displacement = jnp.zeros((self.articulation.nv,), dtype=dtype)
+            q_cursor = 0
+            v_cursor = 0
+            for (qs, qe), (vs, ve) in zip(
+                self.articulation.quaternion_q_slices,
+                self.articulation.quaternion_v_slices,
+                strict=True,
+            ):
+                if qs > q_cursor:
+                    displacement = displacement.at[v_cursor:vs].set(
+                        end[q_cursor:qs] - start[q_cursor:qs]
+                    )
+                displacement = displacement.at[vs:ve].set(
+                    _quaternion_relative_rotation_vector(start[qs:qe], end[qs:qe])
+                )
+                q_cursor = qe
+                v_cursor = ve
+            if q_cursor < self.articulation.nq:
+                displacement = displacement.at[v_cursor : self.articulation.nv].set(
+                    end[q_cursor : self.articulation.nq]
+                    - start[q_cursor : self.articulation.nq]
+                )
+        enclosure = self.trajectory(start, displacement, 1.0).enclosure(0.0, 1.0)
         return ParticipantTrajectoryBounds(
             enclosure.lower,
             enclosure.upper,

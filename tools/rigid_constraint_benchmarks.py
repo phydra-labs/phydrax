@@ -76,6 +76,14 @@ from benchmarks._runtime import (
 )
 from phydrax._fingerprint import canonical_json
 from phydrax._jax_config import configuration_values
+from phydrax.discretization.particle._rigid_body import (
+    PreparedRigidBodySet,
+    rigid_body_kick_drift_kick,
+    rigid_body_world_inertia,
+    RigidBodyGyroscopicMode,
+    RigidBodyKinematics,
+    RigidBodyLoad,
+)
 from phydrax.discretization.particle._rigid_constraint_dynamics import (
     _constraint_operator,
     PreparedRigidConstraintDynamics,
@@ -91,6 +99,7 @@ from phydrax.discretization.particle._rigid_constraint_rank import (
     RigidConstraintRankStatus,
 )
 from phydrax.discretization.particle._rigid_joints import _RigidMobileIncrement
+from phydrax.ein import contract
 from phydrax.linalg._forest_bounds import BlockForestRankStatus
 from phydrax.linalg.svd import SVDResourcePolicy
 from phydrax.typing import parse
@@ -102,7 +111,7 @@ AuditMode: TypeAlias = Literal[
 Topology: TypeAlias = Literal["chain", "binary-tree"]
 Phase: TypeAlias = Literal["step", "rank"]
 Profile: TypeAlias = Literal["nominal", "global-unit-pivot", "unequal-scales"]
-Suite: TypeAlias = Literal["smoke", "scaling", "conditioning"]
+Suite: TypeAlias = Literal["smoke", "scaling", "conditioning", "gyroscopic"]
 
 type JsonValue = None | bool | int | float | str | list[JsonValue] | dict[str, JsonValue]
 
@@ -1049,6 +1058,142 @@ def _row(
     return _Row(body_count, topology, profile, audit, phase, rank_tolerance, *budgets)
 
 
+def _measure_gyroscopic_mode(
+    mode: RigidBodyGyroscopicMode,
+    body_count: int,
+    step_count: int,
+    step_size: float,
+    settings: _Settings,
+) -> dict[str, JsonValue]:
+    """Phase-separated timing and energy/momentum drift for one KDK gyroscopic mode."""
+
+    started = time.perf_counter_ns()
+
+    def build_host() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        ids = np.arange(body_count, dtype=np.int64)
+        masses = np.ones((body_count,), dtype=np.float64)
+        inertia = np.broadcast_to(
+            np.diag(np.asarray([1.0, 2.5, 4.0], dtype=np.float64)), (body_count, 3, 3)
+        ).copy()
+        angles = np.linspace(0.0, 0.5, body_count, dtype=np.float64)
+        orient = np.stack(
+            (
+                np.cos(angles),
+                np.sin(angles),
+                np.zeros_like(angles),
+                np.zeros_like(angles),
+            ),
+            axis=-1,
+        )
+        omega = np.broadcast_to(
+            np.asarray([0.2, 4.0, 0.15], dtype=np.float64), (body_count, 3)
+        ).copy()
+        return ids, masses, inertia, orient, omega
+
+    host_data, host_sec = measure_host(build_host)
+    ids_h, masses_h, inertia_h, orient_h, omega_h = host_data
+
+    def prepare_bodies() -> tuple[PreparedRigidBodySet, RigidBodyKinematics, Array]:
+        particles = phx.discretization.ParticleSetPlan(
+            ids_h, masses_h, ambient_dimension=3
+        ).prepare()
+        bodies = phx.discretization.RigidBodySetPlan(
+            jnp.zeros((body_count,), dtype=jnp.int32),
+            inertia_h,
+            fixed_mask=jnp.zeros((body_count,), dtype=jnp.bool_),
+        ).prepare(particles)
+        kin = RigidBodyKinematics(
+            position=jnp.zeros((body_count, 3), dtype=jnp.float64),
+            velocity=jnp.zeros((body_count, 3), dtype=jnp.float64),
+            orientation=jnp.asarray(orient_h, dtype=jnp.float64),
+            angular_velocity=jnp.asarray(omega_h, dtype=jnp.float64),
+        )
+        return bodies, kin, jnp.asarray(step_size, dtype=jnp.float64)
+
+    (bodies, kin0, dt), prep_sec = measure_synchronized(prepare_bodies)
+    zero_load = RigidBodyLoad(
+        jnp.zeros((body_count, 3), dtype=jnp.float64),
+        jnp.zeros((body_count, 3), dtype=jnp.float64),
+    )
+
+    def zero_load_fn(
+        _t: Array, _kin: RigidBodyKinematics, _args: object
+    ) -> RigidBodyLoad:
+        return zero_load
+
+    def rollout(
+        b: PreparedRigidBodySet, k: RigidBodyKinematics, h: Array
+    ) -> tuple[RigidBodyKinematics, Array]:
+        def one_step(
+            carry: tuple[RigidBodyKinematics, Array], _: None
+        ) -> tuple[tuple[RigidBodyKinematics, Array], None]:
+            cur, ok = carry
+            step_res = rigid_body_kick_drift_kick(
+                b,
+                cur,
+                zero_load,
+                jnp.asarray(0.0, dtype=jnp.float64),
+                h,
+                zero_load_fn,
+                None,
+                gyroscopic_mode=mode,
+            )
+            return (step_res.kinematics, ok & step_res.successful), None
+
+        return jax.lax.scan(one_step, (k, jnp.asarray(True)), None, length=step_count)[0]
+
+    arguments: tuple[object, ...] = (bodies, kin0, dt)
+    executable, compiled_meta = _compile(rollout, arguments)
+    (kin_end, all_ok), first_sec = measure_synchronized(
+        lambda: executable(bodies, kin0, dt)
+    )
+    _, warm = measure_repeated(
+        lambda: executable(bodies, kin0, dt),
+        warmup=settings.warmup,
+        repeats=settings.repeats,
+    )
+    i0 = rigid_body_world_inertia(bodies, kin0.orientation)[0]
+    i1 = rigid_body_world_inertia(bodies, kin_end.orientation)[0]
+    l0_vec = contract("bij,bj->bi", i0, kin0.angular_velocity)
+    l1_vec = contract("bij,bj->bi", i1, kin_end.angular_velocity)
+    e0 = float(0.5 * jnp.sum(kin0.angular_velocity * l0_vec))
+    e1 = float(0.5 * jnp.sum(kin_end.angular_velocity * l1_vec))
+    l0 = jnp.linalg.norm(l0_vec, axis=-1)
+    l1 = jnp.linalg.norm(l1_vec, axis=-1)
+    rel_e = abs(e1 - e0) / max(abs(e0), 1.0e-30)
+    rel_l = float(jnp.max(jnp.abs(l1 - l0) / jnp.maximum(l0, 1.0e-30)))
+    end_to_end = (time.perf_counter_ns() - started) / 1_000_000_000.0
+    accepted = bool(all_ok) and bool(np.isfinite(rel_e)) and bool(np.isfinite(rel_l))
+    return {
+        "case": {
+            "kind": "gyroscopic-kdk",
+            "gyroscopic_mode": mode,
+            "body_count": body_count,
+            "step_count": step_count,
+            "step_size": step_size,
+        },
+        "audit_policy": None,
+        "status": "completed",
+        "refusal": None,
+        "preparation": {"host_seconds": host_sec, "prepare_seconds": prep_sec},
+        "compiled": _executed_record(compiled_meta, first_sec, warm, settings),
+        "logical_bytes": {
+            "prepared_bodies": logical_array_bytes(bodies),
+            "initial_kinematics": logical_array_bytes(kin0),
+            "final_kinematics": logical_array_bytes(kin_end),
+        },
+        "provider_memory": _PROVIDER_MEMORY,
+        "scientific": {
+            "outcome": "accepted" if accepted else "unsuccessful",
+            "timing_comparable": accepted,
+            "relative_rotational_energy_drift": float(rel_e),
+            "maximum_relative_angular_momentum_drift": float(rel_l),
+        },
+        "identity": {"bodies_id": bodies.prepared_id, "gyroscopic_mode": mode},
+        "end_to_end_seconds": end_to_end,
+    }
+
+
 def _suite_rows(suite: Suite, budgets: _Budgets) -> list[_Row]:
     """Explicit bounded diagnostic rows, never an unbounded Cartesian product."""
     audits: tuple[AuditMode, ...] = get_args(AuditMode)
@@ -1125,6 +1270,8 @@ def _suite_rows(suite: Suite, budgets: _Budgets) -> list[_Row]:
                 for audit in audits
                 for tolerance in (1.0e-10, 1.0e-3)
             ]
+        case "gyroscopic":
+            return []
         case unknown:
             assert_never(unknown)
 
@@ -1235,7 +1382,16 @@ def main() -> None:
     driver = Path(__file__).resolve()
     identity = capture_benchmark_identity(driver.parent.parent, driver, _ROW_FIELDS)
     environment = capture_environment()
-    results: list[JsonValue] = [_measure(row, settings) for row in rows]
+    results: list[JsonValue]
+    if suite == "gyroscopic":
+        modes: tuple[RigidBodyGyroscopicMode, ...] = get_args(
+            getattr(RigidBodyGyroscopicMode, "__value__", RigidBodyGyroscopicMode)
+        )
+        results = [
+            _measure_gyroscopic_mode(mode, 128, 64, 0.05, settings) for mode in modes
+        ]
+    else:
+        results = [_measure(row, settings) for row in rows]
     payload: dict[str, JsonValue] = {
         "benchmark": "rigid-constraint-dynamics",
         "command": [sys.executable, *sys.argv],

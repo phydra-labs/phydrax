@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import final
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -14,7 +16,12 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ...discretization.contact._kinematics import ContactKinematicsEpoch
-from ...linalg import SmallLinearSolvePlan, solve_small_linear
+from ...linalg import (
+    prepare_local_block_factorization,
+    SmallLinearSolvePlan,
+    solve_local_blocks_detailed,
+    solve_small_linear,
+)
 from ...typing import checked
 
 
@@ -76,11 +83,13 @@ class ContactGraphPlan(StrictModule, NonTrainableState):
         )
 
 
+@final
 class ContactBlockPreconditionerPlan(StrictModule, NonTrainableState):
-    solve_plan: SmallLinearSolvePlan
+    solve_plan: SmallLinearSolvePlan | None
     regularization: float = eqx.field(static=True)
     coarse_weight: float = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
+    local_dimension: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -90,26 +99,37 @@ class ContactBlockPreconditionerPlan(StrictModule, NonTrainableState):
         regularization: float = 1.0e-10,
         coarse_weight: float = 0.5,
     ) -> None:
+        dimension = int(local_dimension)
         regularization_ = float(regularization)
         coarse = float(coarse_weight)
+        if dimension < 1:
+            raise ValueError("local_dimension must be positive.")
         if regularization_ <= 0.0 or not np.isfinite(regularization_):
             raise ValueError("Preconditioner regularization must be positive.")
         if not 0.0 <= coarse <= 1.0:
             raise ValueError("coarse_weight must lie in [0, 1].")
-        solve_plan = SmallLinearSolvePlan(local_dimension)
+        solve_plan = SmallLinearSolvePlan(dimension) if dimension <= 4 else None
         self.solve_plan = solve_plan
         self.regularization = regularization_
         self.coarse_weight = coarse
+        self.local_dimension = dimension
+        solve_identity = (
+            solve_plan.plan_id
+            if solve_plan is not None
+            else f"local-blocks-lu-{dimension}"
+        )
         self.plan_id = canonical_fingerprint(
             {
                 "kind": "contact-block-preconditioner-plan",
-                "solve": solve_plan.plan_id,
+                "local_dimension": dimension,
+                "solve": solve_identity,
                 "regularization": regularization_.hex(),
                 "coarse_weight": coarse.hex(),
             }
         )
 
 
+@final
 class ContactPreconditionerResult(StrictModule):
     value: Array
     local_success: Array
@@ -117,6 +137,25 @@ class ContactPreconditionerResult(StrictModule):
     finite: Array
     successful: Array
     plan_id: str = eqx.field(static=True)
+
+
+def _solve_preconditioner_blocks(
+    plan: ContactBlockPreconditionerPlan,
+    regularized: Array,
+    right: Array,
+    /,
+) -> tuple[Array, Array]:
+    if plan.solve_plan is not None:
+        fine = solve_small_linear(plan.solve_plan, regularized, right)
+        return fine.value, fine.successful
+    if regularized.shape[0] == 0:
+        return (
+            jnp.zeros_like(right),
+            jnp.ones((0,), dtype=jnp.bool_),
+        )
+    factorization = prepare_local_block_factorization(regularized)
+    detailed = solve_local_blocks_detailed(factorization, right)
+    return detailed.value, ~detailed.failed_blocks
 
 
 def apply_contact_block_preconditioner(
@@ -131,15 +170,14 @@ def apply_contact_block_preconditioner(
         raise TypeError("plan must be ContactBlockPreconditionerPlan.")
     blocks = jnp.asarray(local_blocks)
     right = jnp.asarray(right_hand_side, dtype=blocks.dtype)
-    dimension = plan.solve_plan.dimension
+    dimension = plan.local_dimension
     if blocks.ndim != 3 or blocks.shape[-2:] != (dimension, dimension):
         raise ValueError("Contact preconditioner blocks have invalid shape.")
     if right.shape != blocks.shape[:-1]:
         raise ValueError("Contact preconditioner right-hand side has invalid shape.")
     identity = jnp.eye(dimension, dtype=blocks.dtype)
     regularized = blocks + plan.regularization * identity[None, :, :]
-    fine = solve_small_linear(plan.solve_plan, regularized, right)
-    value = fine.value
+    value, local_success = _solve_preconditioner_blocks(plan, regularized, right)
     component_count = 0
     if graph is not None:
         if graph.route_count != blocks.shape[0]:
@@ -151,7 +189,7 @@ def apply_contact_block_preconditioner(
         )
         for component in range(graph.component_count):
             mask = graph.component_ids == component
-            count = jnp.maximum(jnp.sum(mask), 1)
+            count = jnp.maximum(jnp.sum(mask), 1).astype(blocks.dtype)
             coarse_rhs = jnp.sum(jnp.where(mask[:, None], right, 0.0), axis=0) / count
             coarse_diagonal = jnp.sum(jnp.where(mask, diagonal, 0.0)) / count
             correction = coarse_rhs / coarse_diagonal
@@ -159,10 +197,10 @@ def apply_contact_block_preconditioner(
                 mask[:, None], correction[None, :], 0.0
             )
     finite = jnp.all(jnp.isfinite(value))
-    successful = finite & jnp.all(fine.successful)
+    successful = finite & jnp.all(local_success)
     return ContactPreconditionerResult(
         value,
-        fine.successful,
+        local_success,
         jnp.asarray(component_count, dtype=jnp.int32),
         finite,
         successful,

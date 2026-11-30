@@ -14,22 +14,51 @@ import numpy as np
 import pytest
 
 from phydrax.applications.contact._articulated_step import (
+    ArticulatedActuationMode,
     ArticulatedContactStepStatus,
     PreparedArticulatedContactStep,
 )
 from phydrax.applications.contact._cone import ContactConeBranch
+from phydrax.applications.contact._cone_pgs import MatrixFreePGSContactSolverPlan
+from phydrax.applications.contact._manifold import (
+    ContactFrameTransport,
+    ContactManifoldPolicy,
+)
 from phydrax.applications.contact._participant_adapters import (
     ArticulatedPrimitiveContactParticipant,
 )
+from phydrax.discretization.contact._articulated_geometry import (
+    ArticulatedCollisionGeometry,
+    ArticulatedPrimitiveKind,
+)
+from phydrax.discretization.particle._articulated_bilateral import BilateralSchurPolicy
+from phydrax.discretization.particle._core import ParticleSetPlan
 from phydrax.discretization.particle._reduced_articulation import (
+    ReducedArticulationPlan,
     ReducedArticulationState,
 )
 from phydrax.discretization.particle._reduced_dynamics import (
     reduced_semi_implicit_velocity_euler_step,
 )
+from phydrax.discretization.particle._rigid_body import (
+    RigidBodyKinematics,
+    RigidBodySetPlan,
+)
 from phydrax.discretization.particle._rigid_joint_coordinates import (
     LiftedJointCoordinateState,
+    PreparedLiftedJointCoordinates,
 )
+from phydrax.discretization.particle._rigid_joint_laws import (
+    ImplicitJointDrivePlan,
+    JointArmaturePlan,
+    JointFrictionPlan,
+    ScalarJointDampingPlan,
+)
+from phydrax.discretization.particle._rigid_joints import (
+    MimicJointCouplingPlan,
+    RigidJointGraphPlan,
+)
+from phydrax.discretization.particle._rigid_unilateral import JointVelocityLimitPlan
 from phydrax.linalg import MaterializationPolicy
 from phydrax.linalg.svd import DenseSVD, SVDSolvePolicy
 from tests._support.native_articulated import (
@@ -851,3 +880,357 @@ def test_geometry_without_possible_routes_runs_contact_free_with_zero_capacity()
     assert jnp.array_equal(result.accepted.velocity, native.candidate_state.velocity)
     with pytest.raises(ValueError, match="Zero route capacity"):
         contact_step(slider_model(), route_capacities=(0, 0, 0, 0, 0, 0))
+
+
+def test_floating_base_contact_step_pgs_se3_manifold_and_lbvh_watermarks() -> None:
+    mass, radius = 2.0, 0.1
+    inertia_val = 0.4 * mass * radius * radius
+    particles = ParticleSetPlan(
+        jnp.asarray([0, 1], dtype=jnp.int64),
+        jnp.asarray([mass, mass], dtype=jnp.float64),
+        ambient_dimension=3,
+    ).prepare()
+    inertia_eye = [
+        [inertia_val, 0.0, 0.0],
+        [0.0, inertia_val, 0.0],
+        [0.0, 0.0, inertia_val],
+    ]
+    bodies = RigidBodySetPlan(
+        jnp.asarray([1, 2], dtype=jnp.int32),
+        jnp.asarray([inertia_eye, inertia_eye], dtype=jnp.float64),
+        fixed_mask=jnp.asarray([False, True], dtype=jnp.bool_),
+    ).prepare(particles)
+    reference = RigidBodyKinematics(
+        position=jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.5]], dtype=jnp.float64),
+        velocity=jnp.zeros((2, 3), dtype=jnp.float64),
+        orientation=jnp.asarray(
+            [[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]], dtype=jnp.float64
+        ),
+        angular_velocity=jnp.zeros((2, 3), dtype=jnp.float64),
+    )
+    graph = RigidJointGraphPlan().prepare(bodies, reference)
+    articulation = ReducedArticulationPlan(
+        0,
+        jnp.empty((0,), dtype=jnp.int64),
+        jnp.empty((0,), dtype=jnp.int64),
+        jnp.empty((0,), dtype=jnp.int64),
+        root_body_ids=(0, 1),
+        root_motions=("free", "fixed"),
+    ).prepare(graph, reference)
+    coordinates = PreparedLiftedJointCoordinates(articulation)
+    geometry = ArticulatedCollisionGeometry(
+        articulation,
+        primitive_ids=np.asarray([0, 1], dtype=np.int64),
+        primitive_body_ids=np.asarray([0, 1], dtype=np.int64),
+        primitive_kinds=(
+            ArticulatedPrimitiveKind.SPHERE,
+            ArticulatedPrimitiveKind.SPHERE,
+        ),
+        local_first=np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64),
+        local_second=np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64),
+        radii=np.asarray([radius, radius], dtype=np.float64),
+        plane_ids=np.asarray([10], dtype=np.int64),
+        plane_normals=np.asarray([[0.0, 0.0, 1.0]], dtype=np.float64),
+        plane_offsets=np.asarray([0.0], dtype=np.float64),
+        primitive_material_ids=np.asarray([1, 1], dtype=np.int64),
+        plane_material_ids=np.asarray([2], dtype=np.int64),
+    )
+    policy = step_policy(
+        cone_solver=MatrixFreePGSContactSolverPlan(
+            maximum_iterations=256,
+            tolerance=1.0e-13,
+            sweep_order="symmetric-gauss-seidel",
+        ),
+        manifold=ContactManifoldPolicy(
+            frame_transport=ContactFrameTransport.SE3_ANCHORED
+        ),
+    )
+    step = PreparedArticulatedContactStep(
+        articulation,
+        coordinates,
+        policy,
+        actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+        geometry=geometry,
+        material_pairs=np.asarray([[1, 1], [1, 2]], dtype=np.int64),
+        static_friction=np.asarray([0.5, 0.5], dtype=np.float64),
+        dynamic_friction=np.asarray([0.5, 0.5], dtype=np.float64),
+        search_backend="lbvh",
+        route_capacities=(2, 0, 0, 0, 2, 0),
+        activation_distance=0.05,
+        maximum_traversal_visits=64,
+    )
+    q0 = jnp.asarray([0.0, 0.0, radius, 1.0, 0.0, 0.0, 0.0], dtype=jnp.float64)
+    w0 = jnp.zeros((7,), dtype=jnp.int32)
+    v0 = jnp.asarray([0.2, 0.0, -1.0, 0.0, 0.0, 0.0], dtype=jnp.float64)
+    source = step.initial_source(q0, w0, v0)
+    result = _run(step, source, 0.01, zero_gravity())
+
+    assert bool(result.successful)
+    assert abs(float(result.accepted.velocity[2])) <= 1.0e-8
+    assert result.peak_watermarks is not None
+    assert int(result.peak_watermarks.requested_per_kind[4]) >= 1
+    assert int(result.peak_watermarks.peak_traversal_visits) > 0
+    assert result.accepted.contact_history is not None
+    assert result.accepted.contact_history.left_local_anchor is not None
+
+
+def test_articulated_step_sparse_mass_armature_and_mimic_bilateral_schur() -> None:
+    mass, speed, extra_armature = 2.0, 1.0, 1.5
+    model = slider_model(mass=mass)
+    prepared = model.prepare()
+    armature = JointArmaturePlan(np.asarray([extra_armature], dtype=np.float64)).prepare(
+        prepared.articulation
+    )
+    _, step_aba = contact_step(model, armature=armature, use_sparse_mass=False)
+    _, step_sparse = contact_step(model, armature=armature, use_sparse_mass=True)
+
+    res_aba = _run(step_aba, _source(step_aba, [0.0], [-speed]), 0.01, zero_gravity())
+    res_sparse = _run(
+        step_sparse, _source(step_sparse, [0.0], [-speed]), 0.01, zero_gravity()
+    )
+    assert bool(res_aba.successful) and bool(res_sparse.successful)
+    normal_aba = float(
+        jnp.sum(
+            jnp.where(
+                res_aba.last_segment.block_valid, res_aba.last_segment.impulse[:, 0], 0.0
+            )
+        )
+    )
+    normal_sparse = float(
+        jnp.sum(
+            jnp.where(
+                res_sparse.last_segment.block_valid,
+                res_sparse.last_segment.impulse[:, 0],
+                0.0,
+            )
+        )
+    )
+    assert normal_aba == pytest.approx((mass + extra_armature) * speed, rel=1.0e-8)
+    assert normal_sparse == pytest.approx(normal_aba, rel=1.0e-11)
+
+    # Mimic bilateral Schur coupling on planar slider: q_slider = 0.5 * q_carriage.
+    planar = planar_slider_model(carriage_mass=3.0, slider_mass=1.0)
+    prep_p = planar.prepare()
+    j_ids = np.asarray(prep_p.articulation.joint_ids, dtype=np.int64)
+    mimic = MimicJointCouplingPlan(
+        follower_joint_ids=j_ids[1:2],
+        leader_joint_ids=j_ids[0:1],
+        multiplier=np.asarray([0.5], dtype=np.float64),
+        offset=np.asarray([0.0], dtype=np.float64),
+    )
+    _, step_mimic = contact_step(planar, mimics=mimic)
+    res_mimic = _run(
+        step_mimic, _source(step_mimic, [0.0, 0.2], [1.0, 0.5]), 0.01, zero_gravity()
+    )
+    assert bool(res_mimic.successful)
+    v_out = np.asarray(res_mimic.accepted.velocity)
+    assert v_out[1] == pytest.approx(0.5 * v_out[0], abs=1.0e-10)
+
+
+def _two_link_pendulum_articulation() -> tuple[Any, PreparedLiftedJointCoordinates]:
+    from phydrax import DimensionalScaleContract
+    from phydrax.applications.robotics._native_model import (
+        lower_native_robot_tree,
+        NativeTreeJoint,
+        RobotFramePlan,
+        RobotNameIDMap,
+    )
+
+    bodies = RobotNameIDMap(("base", "link1", "link2"))
+    model = lower_native_robot_tree(
+        "double-pendulum",
+        bodies,
+        np.asarray([10.0, 1.5, 1.0], dtype=np.float64),
+        np.tile(0.05 * np.eye(3, dtype=np.float64), (3, 1, 1)),
+        np.asarray([[0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (3, 1)),
+        "base",
+        (
+            NativeTreeJoint(
+                "j1",
+                "hinge",
+                "base",
+                "link1",
+                anchor=(0.0, 0.0, 0.0),
+                axis=(0.0, 1.0, 0.0),
+            ),
+            NativeTreeJoint(
+                "j2",
+                "hinge",
+                "link1",
+                "link2",
+                anchor=(0.5, 0.0, 0.0),
+                axis=(0.0, 1.0, 0.0),
+            ),
+        ),
+        DimensionalScaleContract.si(),
+        RobotFramePlan(
+            RobotNameIDMap(("tip",)),
+            np.asarray([bodies.ids[2]], dtype=np.int64),
+            np.asarray([[0.0, 0.0, 0.0]]),
+            np.asarray([[1.0, 0.0, 0.0, 0.0]]),
+        ),
+    )
+    prepared = model.prepare()
+    return prepared.articulation, prepared.coordinates
+
+
+def test_certified_step_rejects_unexecuted_velocity_only_laws_and_bad_winding() -> None:
+    model = slider_model(mass=2.0)
+    prepared = model.prepare()
+    art = prepared.articulation
+    j_ids = np.asarray(art.joint_ids, dtype=np.int64)
+    drives = ImplicitJointDrivePlan(
+        j_ids,
+        np.asarray([10.0], dtype=np.float64),
+        np.asarray([1.0], dtype=np.float64),
+    ).prepare(art)
+    jfric = JointFrictionPlan(j_ids, np.asarray([0.5], dtype=np.float64)).prepare(art)
+    vlim = JointVelocityLimitPlan(
+        j_ids,
+        np.asarray([-1.0], dtype=np.float64),
+        np.asarray([1.0], dtype=np.float64),
+    ).prepare(art)
+
+    with pytest.raises(ValueError, match="VelocityLevelArticulatedStepPolicy"):
+        contact_step(model, drives=drives)
+    with pytest.raises(ValueError, match="VelocityLevelArticulatedStepPolicy"):
+        contact_step(model, joint_friction=jfric)
+    with pytest.raises(ValueError, match="VelocityLevelArticulatedStepPolicy"):
+        contact_step(model, velocity_limits=vlim)
+
+    _, step = contact_step(model)
+    bad_source = step.initial_source(
+        jnp.asarray([0.1], dtype=jnp.float64),
+        jnp.asarray([1], dtype=jnp.int32),
+        jnp.asarray([0.0], dtype=jnp.float64),
+    )
+    adm = step.admissibility(bad_source)
+    assert not bool(adm.successful)
+    assert not bool(adm.winding_valid)
+    assert int(adm.status) == int(ArticulatedContactStepStatus.WINDING_RANGE_EXCEEDED)
+
+
+@pytest.mark.strict_jax
+def test_certified_step_bilateral_armature_implicit_damping_ledger_and_ad() -> None:
+    art, coords = _two_link_pendulum_articulation()
+    j_ids = np.asarray(art.joint_ids, dtype=np.int64)
+    mimic = MimicJointCouplingPlan(
+        follower_joint_ids=j_ids[1:2],
+        leader_joint_ids=j_ids[0:1],
+        multiplier=np.asarray([0.5], dtype=np.float64),
+        offset=np.asarray([0.0], dtype=np.float64),
+    )
+    armature = JointArmaturePlan(np.asarray([0.4, 0.25], dtype=np.float64)).prepare(art)
+    damping = ScalarJointDampingPlan(
+        j_ids, np.asarray([0.8, 0.5], dtype=np.float64), implicit=True
+    ).prepare(art)
+    policy = step_policy()
+    step = PreparedArticulatedContactStep(
+        art,
+        coords,
+        policy,
+        actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
+        armature=armature,
+        damping=damping,
+        mimics=mimic,
+        bilateral_policy=BilateralSchurPolicy(baumgarte_stiffness=0.05),
+    )
+    # Nonzero winding on leader hinge (q1 = 2*pi + 0.2, q2 = pi + 0.1 satisfies q2 = 0.5*q1).
+    q_lifted = jnp.asarray([2.0 * math.pi + 0.2, math.pi + 0.1], dtype=jnp.float64)
+    v0 = jnp.asarray([0.6, 0.3], dtype=jnp.float64)
+    src = _source(step, q_lifted, v0)
+    assert int(src.winding[0]) == 1
+    act = jnp.asarray([0.3, -0.1], dtype=jnp.float64)
+    grav = standard_gravity()
+    dt = 0.005
+
+    res = step.step(src, dt, act, grav)
+    assert bool(res.successful)
+    v1 = np.asarray(res.accepted.velocity)
+    assert v1[1] == pytest.approx(0.5 * v1[0], abs=1.0e-10)
+    assert abs(float(res.ledger.identity_residual)) <= 1.0e-11
+    assert float(res.last_segment.momentum_residual_energy) <= 1.0e-14
+
+    # JVP and VJP under strict_jax with nonzero winding + bilateral mimic match FD!
+    dv = jnp.asarray([0.2, -0.3], dtype=jnp.float64)
+    da = jnp.asarray([0.4, 0.1], dtype=jnp.float64)
+    jvp = step.step_jvp(
+        res,
+        act,
+        grav,
+        (None, jnp.zeros((2,), dtype=jnp.float64), dv, da, jnp.zeros((3,))),
+    )
+    assert bool(jvp.successful)
+
+    eps = 1.0e-6
+    src_p = _source(step, q_lifted, v0 + eps * dv)
+    src_m = _source(step, q_lifted, v0 - eps * dv)
+    res_p = step.step(src_p, dt, act + eps * da, grav)
+    res_m = step.step(src_m, dt, act - eps * da, grav)
+    assert bool(res_p.successful) and bool(res_m.successful)
+    fd_v = (res_p.accepted.velocity - res_m.accepted.velocity) / (2.0 * eps)
+    np.testing.assert_allclose(
+        np.asarray(jvp.velocity_tangent), np.asarray(fd_v), rtol=1.0e-5, atol=1.0e-6
+    )
+
+    v_bar = jnp.asarray([1.1, -0.7], dtype=jnp.float64)
+    vjp = step.step_vjp(
+        res,
+        act,
+        grav,
+        (
+            jnp.zeros((2,), dtype=jnp.float64),
+            v_bar,
+            jnp.zeros_like(res.last_segment.impulse),
+        ),
+    )
+    assert bool(vjp.successful)
+    lhs = float(jnp.vdot(v_bar, jvp.velocity_tangent))
+    rhs = float(
+        jnp.vdot(vjp.velocity_cotangent, dv) + jnp.vdot(vjp.actuation_cotangent, da)
+    )
+    assert lhs == pytest.approx(rhs, rel=1.0e-8, abs=1.0e-10)
+
+
+def test_certified_step_coupled_contact_with_mimic_ad() -> None:
+    # Coupled contact + bilateral mimic JVP matches FD on planar slider.
+    eps = 1.0e-6
+    planar = planar_slider_model(carriage_mass=3.0, slider_mass=1.0)
+    prep_p = planar.prepare()
+    p_jids = np.asarray(prep_p.articulation.joint_ids, dtype=np.int64)
+    p_mimic = MimicJointCouplingPlan(
+        follower_joint_ids=p_jids[1:2],
+        leader_joint_ids=p_jids[0:1],
+        multiplier=np.asarray([0.5], dtype=np.float64),
+        offset=np.asarray([0.0], dtype=np.float64),
+    )
+    _, step_p = contact_step(
+        planar,
+        actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
+        mimics=p_mimic,
+    )
+    src_p0 = _source(step_p, [0.0, 0.0], [0.5, -0.4])
+    act_p = jnp.asarray([2.0, 0.0], dtype=jnp.float64)
+    res_p0 = step_p.step(src_p0, 0.01, act_p, standard_gravity())
+    assert bool(res_p0.successful) and bool(res_p0.fixed_branch_candidate)
+    da_p = jnp.asarray([1.0, 0.0], dtype=jnp.float64)
+    jvp_p = step_p.step_jvp(
+        res_p0,
+        act_p,
+        standard_gravity(),
+        (
+            None,
+            jnp.zeros((2,), dtype=jnp.float64),
+            jnp.zeros((2,), dtype=jnp.float64),
+            da_p,
+            jnp.zeros((3,), dtype=jnp.float64),
+        ),
+    )
+    assert bool(jvp_p.successful)
+    res_pp = step_p.step(src_p0, 0.01, act_p + eps * da_p, standard_gravity())
+    res_pm = step_p.step(src_p0, 0.01, act_p - eps * da_p, standard_gravity())
+    fd_vp = (res_pp.accepted.velocity - res_pm.accepted.velocity) / (2.0 * eps)
+    np.testing.assert_allclose(
+        np.asarray(jvp_p.velocity_tangent), np.asarray(fd_vp), rtol=1.0e-5, atol=1.0e-6
+    )

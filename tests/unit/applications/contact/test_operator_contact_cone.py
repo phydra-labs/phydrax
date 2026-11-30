@@ -15,13 +15,16 @@ import pytest
 import phydrax as phx
 from phydrax.applications.contact._articulated import build_delassus_operator
 from phydrax.applications.contact._closure_sensitivity import (
+    contact_cone_fixed_branch_residual,
     contact_cone_solution_jvp,
     contact_cone_solution_vjp,
     ContactConeTangent,
+    fix_contact_cone_branch,
     prepare_contact_cone_sensitivity,
 )
 from phydrax.applications.contact._cone import (
     certify_contact_cone_impulse,
+    component_scales,
     contact_cone_numeric_revision_matches,
     contact_cone_result_is_certified,
     contact_cone_space,
@@ -39,6 +42,10 @@ from phydrax.applications.contact._cone import (
 from phydrax.applications.contact._cone_advanced import (
     SAPContactSolverPlan,
     solve_contact_sap,
+)
+from phydrax.applications.contact._cone_pgs import (
+    MatrixFreePGSContactSolverPlan,
+    solve_contact_pgs,
 )
 from phydrax.discretization.particle._articulated_mass import prepare_articulated_mass
 from phydrax.linalg import DualSpace, FunctionLinearOperator
@@ -869,3 +876,540 @@ def test_true_dual_mass_artifact_response_and_binding_refusal() -> None:
     stale = eqx.tree_at(lambda value: value.response_binding, program, moved.binding)
     assert bool(contact_cone_result_is_certified(program, result))
     assert not bool(contact_cone_numeric_revision_matches(stale, result))
+
+
+def _assert_adjoint_pairing(
+    program: ContactConeProgram,
+    result: Any,
+    tangent: ContactConeTangent,
+    cotangent: Any,
+    *,
+    rtol: float = 1.0e-7,
+    atol: float = 1.0e-9,
+) -> None:
+    sensitivity = prepare_contact_cone_sensitivity(
+        program, result, regularity=_REGULARITY
+    )
+    jvp = contact_cone_solution_jvp(program, result, tangent, sensitivity=sensitivity)
+    vjp = contact_cone_solution_vjp(program, result, cotangent, sensitivity=sensitivity)
+    assert bool(jvp.evidence.successful)
+    assert bool(vjp.evidence.successful)
+    assert vjp.cotangent.static_friction is not None
+    assert vjp.cotangent.dynamic_friction is not None
+    assert vjp.cotangent.torsional_friction is not None
+    assert vjp.cotangent.rolling_friction is not None
+    left = jnp.sum(cotangent * jvp.impulse_tangent)
+    right = (
+        jnp.sum(vjp.cotangent.response_action * tangent.response_action)
+        + jnp.sum(vjp.cotangent.free_velocity * tangent.free_velocity)
+        + jnp.sum(vjp.cotangent.normal_bias * tangent.normal_bias)
+        + jnp.sum(vjp.cotangent.compliance * tangent.compliance)
+        + jnp.sum(vjp.cotangent.static_friction * tangent.static_friction)
+        + jnp.sum(vjp.cotangent.dynamic_friction * tangent.dynamic_friction)
+        + jnp.sum(vjp.cotangent.adhesion * tangent.adhesion)
+        + jnp.sum(vjp.cotangent.box_lower * tangent.box_lower)
+        + jnp.sum(vjp.cotangent.box_upper * tangent.box_upper)
+        + jnp.sum(vjp.cotangent.torsional_friction * tangent.torsional_friction)
+        + jnp.sum(vjp.cotangent.rolling_friction * tangent.rolling_friction)
+    )
+    np.testing.assert_allclose(left, right, rtol=rtol, atol=atol)
+
+
+@pytest.mark.strict_jax
+def test_fixed_branch_jvp_vjp_bilateral_and_box_branches() -> None:
+    layout = ContactBlockLayout(
+        (
+            int(ContactBlockLaw.BILATERAL),
+            int(ContactBlockLaw.BOX),
+            int(ContactBlockLaw.BOX),
+            int(ContactBlockLaw.BOX),
+        ),
+        (
+            int(ContactBlockIdentity.BILATERAL_CONSTRAINT),
+            int(ContactBlockIdentity.JOINT_DRIVE),
+            int(ContactBlockIdentity.JOINT_DRIVE),
+            int(ContactBlockIdentity.JOINT_DRIVE),
+        ),
+        ((True, True),) * 4,
+        (0, 0, 0, 0),
+        family_count=1,
+    )
+    rng = np.random.default_rng(42)
+    a = rng.normal(size=(8, 8))
+    W = a.T @ a / 20.0 + 1.5 * np.eye(8, dtype=np.float64)
+    free = jnp.asarray(
+        (
+            (0.4, -0.3),  # BILATERAL_ACTIVE
+            (0.2, -0.15),  # BOX_INTERIOR
+            (2.2, 0.1),  # BOX_LOWER: comp 0 pinned at lower, comp 1 interior!
+            (-2.5, -2.0),  # BOX_UPPER: both pinned at upper
+        ),
+        dtype=jnp.float64,
+    )
+    box_lo = jnp.asarray(
+        (
+            (-np.inf, -np.inf),
+            (-1.0, -1.0),
+            (-0.4, -1.5),
+            (-1.0, -1.0),
+        ),
+        dtype=jnp.float64,
+    )
+    box_hi = jnp.asarray(
+        (
+            (np.inf, np.inf),
+            (1.0, 1.0),
+            (1.0, 1.5),
+            (0.5, 0.6),
+        ),
+        dtype=jnp.float64,
+    )
+
+    def make_prog(f: Any, lo: Any, hi: Any) -> ContactConeProgram:
+        space = contact_cone_space(4, 2, jnp.float64)
+        return ContactConeProgram(
+            dense_contact_response(jnp.asarray(W), space),
+            f,
+            0.0,
+            0.0,
+            jnp.arange(4, dtype=jnp.int64),
+            jnp.ones((4,), dtype=jnp.bool_),
+            layout,
+            _policy(),
+            "bilateral-box-sensitivity",
+            box_lower=lo,
+            box_upper=hi,
+        )
+
+    program = make_prog(free, box_lo, box_hi)
+    result = solve_contact_cone(program, solver=_SOLVER)
+    assert bool(result.successful)
+    np.testing.assert_array_equal(
+        result.branch,
+        (
+            int(ContactConeBranch.BILATERAL_ACTIVE),
+            int(ContactConeBranch.BOX_INTERIOR),
+            int(ContactConeBranch.BOX_LOWER),
+            int(ContactConeBranch.BOX_UPPER),
+        ),
+    )
+    fixed = fix_contact_cone_branch(program, result)
+    comp_scale = component_scales(program)
+    res_val = contact_cone_fixed_branch_residual(
+        fixed,
+        result.impulse / comp_scale,
+        comp_scale * result.contact_law_velocity,
+        program.dynamic_friction,
+        box_lower=program.box_lower,
+        box_upper=program.box_upper,
+    )
+    np.testing.assert_allclose(res_val, 0.0, atol=1.0e-10)
+
+    df = jnp.asarray(
+        ((0.05, -0.03), (0.04, 0.02), (0.06, -0.04), (-0.02, 0.03)),
+        dtype=jnp.float64,
+    )
+    dlo = jnp.asarray(
+        ((0.0, 0.0), (0.02, -0.01), (0.08, 0.03), (0.01, -0.02)), dtype=jnp.float64
+    )
+    dhi = jnp.asarray(
+        ((0.0, 0.0), (-0.02, 0.01), (0.01, -0.01), (0.07, -0.05)), dtype=jnp.float64
+    )
+    tangent = ContactConeTangent(program, free_velocity=df, box_lower=dlo, box_upper=dhi)
+    jvp = contact_cone_solution_jvp(program, result, tangent, regularity=_REGULARITY)
+    assert bool(jvp.evidence.successful)
+    eps = 1.0e-6
+    plus = solve_contact_cone(
+        make_prog(
+            free + eps * df,
+            jnp.where(jnp.isfinite(box_lo), box_lo + eps * dlo, box_lo),
+            jnp.where(jnp.isfinite(box_hi), box_hi + eps * dhi, box_hi),
+        ),
+        solver=_SOLVER,
+    )
+    minus = solve_contact_cone(
+        make_prog(
+            free - eps * df,
+            jnp.where(jnp.isfinite(box_lo), box_lo - eps * dlo, box_lo),
+            jnp.where(jnp.isfinite(box_hi), box_hi - eps * dhi, box_hi),
+        ),
+        solver=_SOLVER,
+    )
+    fd = (plus.impulse - minus.impulse) / (2.0 * eps)
+    np.testing.assert_allclose(jvp.impulse_tangent, fd, rtol=1.0e-5, atol=1.0e-6)
+
+    cot = jnp.asarray(
+        ((0.7, -0.4), (0.3, 0.9), (-0.6, 0.5), (0.8, -0.2)), dtype=jnp.float64
+    )
+    _assert_adjoint_pairing(program, result, tangent, cot)
+
+
+@pytest.mark.strict_jax
+def test_fixed_branch_jvp_vjp_adhesion_separating_and_sliding() -> None:
+    W = np.asarray(
+        (
+            (2.0, 0.05, 0.0, 0.1, 0.0, 0.0),
+            (0.05, 1.5, 0.0, 0.0, 0.05, 0.0),
+            (0.0, 0.0, 1.4, 0.0, 0.0, 0.05),
+            (0.1, 0.0, 0.0, 1.8, 0.1, -0.05),
+            (0.0, 0.05, 0.0, 0.1, 1.3, 0.05),
+            (0.0, 0.0, 0.05, -0.05, 0.05, 1.2),
+        ),
+        dtype=np.float64,
+    )
+    free = jnp.asarray(((2.0, 0.2, -0.1), (-1.2, 2.0, -1.0)), dtype=jnp.float64)
+    mu = jnp.asarray((0.35, 0.4), dtype=jnp.float64)
+    adh = jnp.asarray((0.5, 0.4), dtype=jnp.float64)
+
+    def make_prog(f: Any, mu_: Any, adh_: Any) -> ContactConeProgram:
+        space = contact_cone_space(2, 3, jnp.float64)
+        return ContactConeProgram(
+            dense_contact_response(jnp.asarray(W), space),
+            f,
+            0.0,
+            mu_,
+            jnp.arange(2, dtype=jnp.int64),
+            jnp.ones((2,), dtype=jnp.bool_),
+            ContactBlockLayout.coulomb(2, 3),
+            _policy(),
+            "adhesion-sensitivity",
+            adhesion=adh_,
+        )
+
+    program = make_prog(free, mu, adh)
+    result = solve_contact_cone(program, solver=_SOLVER)
+    assert bool(result.successful)
+    np.testing.assert_array_equal(
+        result.branch,
+        (int(ContactConeBranch.SEPARATING), int(ContactConeBranch.SLIDING)),
+    )
+    fixed = fix_contact_cone_branch(program, result)
+    comp_scale = component_scales(program)
+    res_val = contact_cone_fixed_branch_residual(
+        fixed,
+        result.impulse / comp_scale,
+        comp_scale * result.contact_law_velocity,
+        program.dynamic_friction,
+        adhesion=program.adhesion,
+    )
+    np.testing.assert_allclose(res_val, 0.0, atol=1.0e-10)
+
+    df = jnp.asarray(((0.03, -0.02, 0.01), (-0.04, 0.05, -0.03)), dtype=jnp.float64)
+    dmu = jnp.asarray((0.02, 0.05), dtype=jnp.float64)
+    dadh = jnp.asarray((0.1, 0.08), dtype=jnp.float64)
+    tangent = ContactConeTangent(
+        program, free_velocity=df, dynamic_friction=dmu, adhesion=dadh
+    )
+    jvp = contact_cone_solution_jvp(program, result, tangent, regularity=_REGULARITY)
+    assert bool(jvp.evidence.successful)
+    # Separating block has exact analytic dp_n / da = -1 -> tangent = -dadh[0]
+    np.testing.assert_allclose(jvp.impulse_tangent[0], (-0.1, 0.0, 0.0), atol=1.0e-10)
+
+    eps = 1.0e-6
+    plus = solve_contact_cone(
+        make_prog(free + eps * df, mu + eps * dmu, adh + eps * dadh), solver=_SOLVER
+    )
+    minus = solve_contact_cone(
+        make_prog(free - eps * df, mu - eps * dmu, adh - eps * dadh), solver=_SOLVER
+    )
+    fd = (plus.impulse - minus.impulse) / (2.0 * eps)
+    np.testing.assert_allclose(jvp.impulse_tangent, fd, rtol=1.0e-5, atol=1.0e-6)
+
+    cot = jnp.asarray(((0.5, -0.2, 0.3), (-0.4, 0.8, -0.6)), dtype=jnp.float64)
+    _assert_adjoint_pairing(program, result, tangent, cot)
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize(
+    ("law", "width"),
+    (
+        pytest.param(ContactBlockLaw.COULOMB_TORSIONAL, 4, id="condim4-torsional"),
+        pytest.param(ContactBlockLaw.COULOMB_SPATIAL, 6, id="condim6-spatial"),
+    ),
+)
+def test_fixed_branch_jvp_vjp_elliptic_torsional_and_spatial(
+    law: ContactBlockLaw, width: int
+) -> None:
+    rng = np.random.default_rng(100 + width)
+    dim = 2 * width
+    raw = rng.normal(size=(dim, dim))
+    W = raw.T @ raw / (4.0 * dim) + 1.5 * np.eye(dim, dtype=np.float64)
+    layout = ContactBlockLayout(
+        (int(law), int(law)),
+        (
+            int(ContactBlockIdentity.CONTACT_ROUTE),
+            int(ContactBlockIdentity.CONTACT_ROUTE),
+        ),
+        ((True,) * width, (True,) * width),
+        (0, 0),
+        family_count=1,
+    )
+    policy = ContactCertificatePolicy(
+        ("contact",),
+        reference_velocity=2.0,
+        impulse_tolerance=1.0e-8,
+        law_velocity_tolerance=1.0e-8,
+        slip_speed_tolerance=1.0e-8,
+        complementarity_work_tolerance=1.0e-8,
+        friction_work_tolerance=1.0e-8,
+        characteristic_length=0.25,
+    )
+    # Block 0 sticks, Block 1 slides
+    stick_row = np.asarray([-1.6, 0.05, -0.04, 0.02, -0.01, 0.01][:width])
+    slide_row = np.asarray([-1.4, 2.2, -1.3, 1.5, -1.1, 0.9][:width])
+    free = jnp.asarray(np.stack((stick_row, slide_row), axis=0), dtype=jnp.float64)
+    mu_d = jnp.asarray((0.5, 0.4), dtype=jnp.float64)
+    mu_t = jnp.asarray((0.12, 0.09), dtype=jnp.float64)
+    mu_r = jnp.asarray((0.06, 0.05), dtype=jnp.float64)
+    adh = jnp.asarray((0.2, 0.15), dtype=jnp.float64)
+
+    def make_prog(f: Any, md: Any, mt: Any, mr: Any, a_: Any) -> ContactConeProgram:
+        space = contact_cone_space(2, width, jnp.float64)
+        return ContactConeProgram(
+            dense_contact_response(jnp.asarray(W), space),
+            f,
+            0.0,
+            md,
+            jnp.arange(2, dtype=jnp.int64),
+            jnp.ones((2,), dtype=jnp.bool_),
+            layout,
+            policy,
+            f"elliptic-sensitivity-{width}",
+            adhesion=a_,
+            torsional_friction=mt,
+            rolling_friction=mr,
+        )
+
+    pgs_plan = MatrixFreePGSContactSolverPlan(maximum_iterations=600, tolerance=1.0e-12)
+    program = make_prog(free, mu_d, mu_t, mu_r, adh)
+    result = solve_contact_pgs(program, solver=pgs_plan)
+    assert bool(result.successful)
+    np.testing.assert_array_equal(
+        result.branch,
+        (int(ContactConeBranch.STICKING), int(ContactConeBranch.SLIDING)),
+    )
+    fixed = fix_contact_cone_branch(program, result)
+    comp_scale = component_scales(program)
+    res_val = contact_cone_fixed_branch_residual(
+        fixed,
+        result.impulse / comp_scale,
+        comp_scale * result.contact_law_velocity,
+        program.dynamic_friction,
+        adhesion=program.adhesion,
+        torsional_friction=program.torsional_friction,
+        rolling_friction=program.rolling_friction,
+    )
+    np.testing.assert_allclose(res_val, 0.0, atol=1.0e-9)
+
+    df = jnp.asarray(np.linspace(-0.04, 0.05, dim, dtype=np.float64).reshape((2, width)))
+    dmd = jnp.asarray((0.03, 0.04), dtype=jnp.float64)
+    dmt = jnp.asarray((0.01, 0.02), dtype=jnp.float64)
+    dmr = jnp.asarray((0.005, 0.015), dtype=jnp.float64)
+    dadh = jnp.asarray((0.04, 0.06), dtype=jnp.float64)
+    tangent = ContactConeTangent(
+        program,
+        free_velocity=df,
+        dynamic_friction=dmd,
+        adhesion=dadh,
+        torsional_friction=dmt,
+        rolling_friction=dmr,
+    )
+    jvp = contact_cone_solution_jvp(program, result, tangent, regularity=_REGULARITY)
+    assert bool(jvp.evidence.successful)
+
+    eps = 1.0e-6
+    plus = solve_contact_pgs(
+        make_prog(
+            free + eps * df,
+            mu_d + eps * dmd,
+            mu_t + eps * dmt,
+            mu_r + eps * dmr,
+            adh + eps * dadh,
+        ),
+        solver=pgs_plan,
+    )
+    minus = solve_contact_pgs(
+        make_prog(
+            free - eps * df,
+            mu_d - eps * dmd,
+            mu_t - eps * dmt,
+            mu_r - eps * dmr,
+            adh - eps * dadh,
+        ),
+        solver=pgs_plan,
+    )
+    fd = (plus.impulse - minus.impulse) / (2.0 * eps)
+    np.testing.assert_allclose(jvp.impulse_tangent, fd, rtol=1.0e-5, atol=1.0e-6)
+
+    cot = jnp.asarray(np.linspace(0.2, -0.7, dim, dtype=np.float64).reshape((2, width)))
+    _assert_adjoint_pairing(program, result, tangent, cot)
+
+
+@pytest.mark.strict_jax
+def test_stale_revision_refuses_new_law_parameters_and_elliptic_frictionless_boundary() -> (
+    None
+):
+    layout = ContactBlockLayout(
+        (int(ContactBlockLaw.COULOMB_SPATIAL), int(ContactBlockLaw.BOX)),
+        (
+            int(ContactBlockIdentity.CONTACT_ROUTE),
+            int(ContactBlockIdentity.JOINT_DRIVE),
+        ),
+        ((True,) * 6, (True,) * 6),
+        (0, 0),
+        family_count=1,
+    )
+    space = contact_cone_space(2, 6, jnp.float64)
+    box_lo = jnp.full((2, 6), -2.0, dtype=jnp.float64)
+    box_hi = jnp.full((2, 6), 2.0, dtype=jnp.float64)
+    program = ContactConeProgram(
+        dense_contact_response(jnp.eye(12, dtype=jnp.float64), space),
+        jnp.asarray(
+            (
+                (-1.0, 1.2, -0.6, 0.8, -0.4, 0.3),
+                (0.5, -0.4, 0.2, -0.1, 0.3, -0.2),
+            ),
+            dtype=jnp.float64,
+        ),
+        0.0,
+        jnp.asarray((0.4, 0.0), dtype=jnp.float64),
+        jnp.arange(2, dtype=jnp.int64),
+        jnp.ones((2,), dtype=jnp.bool_),
+        layout,
+        _policy(),
+        "stale-new-params",
+        adhesion=jnp.asarray((0.2, 0.0), dtype=jnp.float64),
+        box_lower=box_lo,
+        box_upper=box_hi,
+        torsional_friction=jnp.asarray((0.08, 0.0), dtype=jnp.float64),
+        rolling_friction=jnp.asarray((0.04, 0.0), dtype=jnp.float64),
+    )
+    result = solve_contact_pgs(
+        program, solver=MatrixFreePGSContactSolverPlan(tolerance=1.0e-10)
+    )
+    assert bool(result.successful)
+    mutations = (
+        eqx.tree_at(lambda p: p.adhesion, program, program.adhesion + 0.05),
+        eqx.tree_at(lambda p: p.box_lower, program, program.box_lower - 0.1),
+        eqx.tree_at(lambda p: p.box_upper, program, program.box_upper + 0.1),
+        eqx.tree_at(
+            lambda p: p.torsional_friction,
+            program,
+            program.torsional_friction + 0.01,
+        ),
+        eqx.tree_at(
+            lambda p: p.rolling_friction, program, program.rolling_friction + 0.01
+        ),
+    )
+    for stale in mutations:
+        assert not bool(contact_cone_numeric_revision_matches(stale, result))
+        assert not bool(contact_cone_result_is_certified(stale, result))
+        stale_jvp = contact_cone_solution_jvp(
+            stale,
+            result,
+            ContactConeTangent(stale, free_velocity=jnp.ones((2, 6))),
+            regularity=_REGULARITY,
+        )
+        assert not bool(stale_jvp.evidence.successful)
+        np.testing.assert_array_equal(stale_jvp.impulse_tangent, 0.0)
+
+    # Fully frictionless COULOMB_SPATIAL block refuses torsional/rolling perturbations
+    spatial_layout = ContactBlockLayout(
+        (int(ContactBlockLaw.COULOMB_SPATIAL),),
+        (int(ContactBlockIdentity.CONTACT_ROUTE),),
+        ((True,) * 6,),
+        (0,),
+        family_count=1,
+    )
+    fricless_prog = ContactConeProgram(
+        dense_contact_response(
+            jnp.eye(6, dtype=jnp.float64), contact_cone_space(1, 6, jnp.float64)
+        ),
+        jnp.asarray(((-1.0, 0.8, -0.4, 0.5, -0.3, 0.2),), dtype=jnp.float64),
+        0.0,
+        0.0,
+        jnp.asarray((0,), dtype=jnp.int64),
+        jnp.asarray((True,)),
+        spatial_layout,
+        _policy(),
+        "spatial-frictionless-boundary",
+        torsional_friction=0.0,
+        rolling_friction=0.0,
+    )
+    fricless_res = solve_contact_pgs(
+        fricless_prog, solver=MatrixFreePGSContactSolverPlan(tolerance=1.0e-10)
+    )
+    assert bool(fricless_res.successful)
+    assert int(fricless_res.branch[0]) == int(ContactConeBranch.FRICTIONLESS_BOUNDARY)
+    sens = prepare_contact_cone_sensitivity(
+        fricless_prog, fricless_res, regularity=_REGULARITY
+    )
+    for bad_tan in (
+        ContactConeTangent(fricless_prog, torsional_friction=(1.0,)),
+        ContactConeTangent(fricless_prog, rolling_friction=(1.0,)),
+    ):
+        refused = contact_cone_solution_jvp(
+            fricless_prog, fricless_res, bad_tan, sensitivity=sens
+        )
+        assert refused.evidence.friction_boundary_refused is not None
+        assert bool(refused.evidence.friction_boundary_refused)
+        assert not bool(refused.evidence.successful)
+        np.testing.assert_array_equal(refused.impulse_tangent, 0.0)
+    vel_ok = contact_cone_solution_jvp(
+        fricless_prog,
+        fricless_res,
+        ContactConeTangent(
+            fricless_prog, free_velocity=((-0.2, 0.0, 0.0, 0.0, 0.0, 0.0),)
+        ),
+        sensitivity=sens,
+    )
+    assert bool(vel_ok.evidence.successful)
+    np.testing.assert_allclose(
+        vel_ok.impulse_tangent, ((0.2, 0.0, 0.0, 0.0, 0.0, 0.0),), atol=1.0e-10
+    )
+    vjp_no_fric = contact_cone_solution_vjp(
+        fricless_prog,
+        fricless_res,
+        jnp.ones((1, 6), dtype=jnp.float64),
+        sensitivity=sens,
+        friction_cotangent=False,
+    )
+    assert bool(vjp_no_fric.evidence.successful)
+    assert vjp_no_fric.cotangent.static_friction is None
+    assert vjp_no_fric.cotangent.dynamic_friction is None
+    assert vjp_no_fric.cotangent.torsional_friction is None
+    assert vjp_no_fric.cotangent.rolling_friction is None
+
+    # Partial-zero rolling friction on contacting COULOMB_SPATIAL refuses rolling tangent
+    partial_prog = eqx.tree_at(
+        lambda p: (p.dynamic_friction, p.static_friction, p.torsional_friction),
+        fricless_prog,
+        (
+            jnp.asarray((0.4,), dtype=jnp.float64),
+            jnp.asarray((0.4,), dtype=jnp.float64),
+            jnp.asarray((0.1,), dtype=jnp.float64),
+        ),
+    )
+    partial_res = solve_contact_pgs(
+        partial_prog, solver=MatrixFreePGSContactSolverPlan(tolerance=1.0e-10)
+    )
+    assert bool(partial_res.successful)
+    partial_sens = prepare_contact_cone_sensitivity(
+        partial_prog, partial_res, regularity=_REGULARITY
+    )
+    roll_refused = contact_cone_solution_jvp(
+        partial_prog,
+        partial_res,
+        ContactConeTangent(partial_prog, rolling_friction=(1.0,)),
+        sensitivity=partial_sens,
+    )
+    assert roll_refused.evidence.friction_boundary_refused is not None
+    assert bool(roll_refused.evidence.friction_boundary_refused)
+    assert not bool(roll_refused.evidence.successful)
+    tors_ok = contact_cone_solution_jvp(
+        partial_prog,
+        partial_res,
+        ContactConeTangent(partial_prog, torsional_friction=(0.05,)),
+        sensitivity=partial_sens,
+    )
+    assert bool(tors_ok.evidence.successful)

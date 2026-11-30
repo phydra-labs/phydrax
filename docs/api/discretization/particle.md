@@ -399,9 +399,29 @@ inside one mapped owner region. Completeness over translations is the caller's
 
 ---
 
+::: phydrax.discretization.RigidBodyGyroscopicMode
+
+---
+
+::: phydrax.discretization.CayleyGyroscopicResult
+
+---
+
+::: phydrax.discretization.cayley_gyroscopic_velocity_update
+
+---
+
 #### Holonomic rigid-body constraints
 
 ::: phydrax.discretization.BallJointSetPlan
+
+---
+
+::: phydrax.discretization.D6RotationMode
+
+---
+
+::: phydrax.discretization.D6JointSetPlan
 
 ---
 
@@ -410,6 +430,10 @@ inside one mapped owner region. Completeness over translations is the caller's
 ---
 
 ::: phydrax.discretization.HingeJointSetPlan
+
+---
+
+::: phydrax.discretization.MimicJointCouplingPlan
 
 ---
 
@@ -547,11 +571,12 @@ inside one mapped owner region. Completeness over translations is the caller's
 
 ::: phydrax.discretization.PreparedConvexShapeSet
 
-#### Reduced scalar-joint coordinates, actuation, and stops
+#### Reduced joint coordinates, actuation, and stops
 
-These owners serve prepared fixed-base reduced articulations with fixed, hinge
-and prismatic joints. Rows address scientific joint IDs, never source order;
-fixed edges and unknown IDs are refused.
+These owners serve prepared reduced articulations (fixed-base, floating-base,
+and multi-root forests with fixed, hinge, prismatic, `BALL`, and `D6` joints).
+Scalar motor, damping, and stop rows address scientific hinge/prismatic joint
+IDs, never source order; fixed or non-scalar edges and unknown IDs are refused.
 
 `PreparedLiftedJointCoordinates` keeps the standalone principal-angle reduced
 state unchanged and owns the integer hinge winding that lifts it.
@@ -622,6 +647,136 @@ kinks are discrete events for derivatives.
 ---
 
 ::: phydrax.discretization.PreparedReducedJointStops
+
+#### Multi-DOF articulation roots, joint laws, sparse Cholesky, and bilateral Schur
+
+Reduced articulations support fixed roots (`root_motion="fixed"`), floating
+6-DOF SE(3) roots (`root_motion="free"`), multi-root forests, and `BALL`/`D6`
+joints (`nq != nv`) alongside scalar hinge and prismatic joints.
+`JointArmaturePlan` adds nonnegative reflected rotor inertia to velocity DOFs,
+`ImplicitJointDrivePlan` provides backward-Euler `"implicit-diagonal"` or
+effort-bounded `"box-constrained"` PD drives, `JointFrictionPlan` enforces dry
+plus reaction-load-dependent Coulomb joint friction (using
+`reduced_joint_reaction_wrenches`), and `JointVelocityLimitPlan` enforces
+unilateral joint-velocity bounds in the coupled constraint response.
+
+`extract_active_body_mobility` computes exact 6×6 active-body spatial mobility
+blocks `B_{ab} = J_a M̃⁻¹ J_bᵀ` via bounded multi-RHS ABA substitutions.
+`prepare_sparse_articulated_mass` builds the exact zero-fill-in leaf-first
+reverse-DFS Cholesky factor `L` and inverse `L⁻¹` of `P M̃ Pᵀ` (with
+`ArticulatedSparseTopology` and `SparseArticulatedInverseMassOperator`), and
+`whiten_constraint_rows` produces `O(m · depth)` mass-whitened contact rows
+`Z_i = J_i Pᵀ L⁻ᵀ` (`MassWhitenedRows`). `prepare_bilateral_constraints`
+eliminates closed-loop and mimic bilateral constraints via exact Schur
+pre-elimination `M_c⁻¹ = H̃⁻¹ - Y_B S_reg⁻¹ Y_Bᵀ`
+(`ConstrainedArticulatedInverseMassOperator`), and `recover_bilateral_impulses`
+recovers certified multipliers and post-impulse velocities.
+
+::: phydrax.discretization.ArticulationRootMotion
+
+---
+
+::: phydrax.discretization.JointArmaturePlan
+
+---
+
+::: phydrax.discretization.PreparedJointArmature
+
+---
+
+::: phydrax.discretization.JointDriveMode
+
+---
+
+::: phydrax.discretization.JointDriveBoxRows
+
+---
+
+::: phydrax.discretization.ImplicitJointDrivePlan
+
+---
+
+::: phydrax.discretization.PreparedImplicitJointDrives
+
+---
+
+::: phydrax.discretization.JointFrictionPlan
+
+---
+
+::: phydrax.discretization.PreparedJointFriction
+
+---
+
+::: phydrax.discretization.JointVelocityLimitPlan
+
+---
+
+::: phydrax.discretization.PreparedJointVelocityLimits
+
+---
+
+::: phydrax.discretization.reduced_joint_reaction_wrenches
+
+---
+
+::: phydrax.discretization.ActiveBodyMobilityResult
+
+---
+
+::: phydrax.discretization.extract_active_body_mobility
+
+---
+
+::: phydrax.discretization.ArticulatedSparseTopology
+
+---
+
+::: phydrax.discretization.PreparedSparseArticulatedMass
+
+---
+
+::: phydrax.discretization.SparseArticulatedInverseMassOperator
+
+---
+
+::: phydrax.discretization.MassWhitenedRows
+
+---
+
+::: phydrax.discretization.prepare_sparse_articulated_mass
+
+---
+
+::: phydrax.discretization.whiten_constraint_rows
+
+---
+
+::: phydrax.discretization.BilateralSchurPolicy
+
+---
+
+::: phydrax.discretization.BilateralSchurEvidence
+
+---
+
+::: phydrax.discretization.PreparedBilateralConstraints
+
+---
+
+::: phydrax.discretization.ConstrainedArticulatedInverseMassOperator
+
+---
+
+::: phydrax.discretization.BilateralRecoveryResult
+
+---
+
+::: phydrax.discretization.prepare_bilateral_constraints
+
+---
+
+::: phydrax.discretization.recover_bilateral_impulses
 
 #### Rigid-constraint rank routes
 

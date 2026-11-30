@@ -44,6 +44,11 @@ from phydrax.discretization.particle import (
     SweptCapsuleChainPlan,
     symplectic_free_rigid_rotation,
 )
+from phydrax.discretization.particle._rigid_body import (
+    cayley_gyroscopic_velocity_update,
+    CayleyGyroscopicResult,
+)
+from phydrax.linalg import SmallLinearSolvePlan
 
 
 pytestmark = pytest.mark.strict_jax
@@ -1614,3 +1619,516 @@ def test_potential_block_thin_slab_convergence_and_clump_extreme_ratio_samples()
     )
     expected_v = (4.0 / 3.0) * math.pi * (10.0**3 + 20.0 * (0.01**3))
     np.testing.assert_allclose(clump.union_volume, expected_v, rtol=1.0e-12)
+
+
+# ---------------------------------------------------------------------------
+# 6. Cayley gyroscopic velocity update
+# ---------------------------------------------------------------------------
+
+
+def _rk4_euler_body_reference(
+    omega0: np.ndarray,
+    inertia: np.ndarray,
+    torque: np.ndarray,
+    dt: float,
+    substeps: int = 200,
+) -> np.ndarray:
+    """Independent NumPy RK4 reference for A dw/dt + w x (A w) = torque."""
+    h = dt / substeps
+    w = np.asarray(omega0, dtype=np.float64).copy()
+    inertia_arr = np.asarray(inertia, dtype=np.float64)
+    torque_arr = np.asarray(torque, dtype=np.float64)
+
+    def rhs(state: np.ndarray) -> np.ndarray:
+        return np.linalg.solve(
+            inertia_arr, torque_arr - np.cross(state, inertia_arr @ state)
+        )
+
+    for _ in range(substeps):
+        k1 = rhs(w)
+        k2 = rhs(w + 0.5 * h * k1)
+        k3 = rhs(w + 0.5 * h * k2)
+        k4 = rhs(w + h * k3)
+        w = w + (h / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+    return w
+
+
+def test_cayley_gyroscopic_dzhanibekov_energy_and_angular_momentum() -> None:
+    inertia = jnp.diag(jnp.asarray([1.0, 2.0, 3.5], dtype=jnp.float64))
+    omega0 = jnp.asarray([0.05, 4.0, 0.05], dtype=jnp.float64)
+    omega0_norm = float(jnp.linalg.norm(omega0))
+    e0 = 0.5 * jnp.dot(omega0, inertia @ omega0)
+    l0 = jnp.linalg.norm(inertia @ omega0)
+
+    # Large step h * ||omega|| = 2.0 over 2500 steps: exact kinetic energy even with iterations=1.
+    large_dt = jnp.asarray(2.0 / omega0_norm, dtype=jnp.float64)
+
+    def rollout_scan(
+        init: Array, dt_step: Array, iterations: int, steps: int
+    ) -> tuple[Array, Array, Array, Array]:
+        def step(
+            omega: Array, _: None
+        ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
+            res = cayley_gyroscopic_velocity_update(
+                omega, inertia, dt_step, iterations=iterations
+            )
+            return res.angular_velocity, (
+                res.angular_velocity,
+                res.energy_defect,
+                res.angular_momentum_defect,
+                res.successful,
+            )
+
+        _, (omegas, e_defects, l_defects, ok) = jax.lax.scan(
+            step, init, None, length=steps
+        )
+        return omegas, e_defects, l_defects, ok
+
+    omegas_1, e_def_1, l_def_1, ok_1 = jax.jit(
+        lambda w: rollout_scan(w, large_dt, 1, 2500)
+    )(omega0)
+    assert bool(jnp.all(ok_1))
+    energies_1 = 0.5 * jnp.sum(omegas_1 * (omegas_1 @ inertia.T), axis=-1)
+    assert float(jnp.max(jnp.abs(energies_1 - e0)) / e0) < 1.0e-12
+    assert float(jnp.max(e_def_1) / e0) < 1.0e-12
+
+    omegas_3, e_def_3, l_def_3, ok_3 = jax.jit(
+        lambda w: rollout_scan(w, large_dt, 3, 2500)
+    )(omega0)
+    assert bool(jnp.all(ok_3))
+    energies_3 = 0.5 * jnp.sum(omegas_3 * (omegas_3 @ inertia.T), axis=-1)
+    assert float(jnp.max(jnp.abs(energies_3 - e0)) / e0) < 1.0e-12
+    assert float(jnp.max(e_def_3) / e0) < 1.0e-12
+    # Intermediate-axis Dzhanibekov inversion actually occurs.
+    assert float(jnp.min(omegas_3[:, 1])) < -3.0
+    # Additional fixed-point iterations tighten single-step angular momentum defect.
+    assert float(l_def_3[0]) < float(l_def_1[0])
+
+    # Moderate step h * ||omega|| = 0.05 over 2500 steps with iterations=3 conserves both E and ||L||.
+    moderate_dt = jnp.asarray(0.05 / omega0_norm, dtype=jnp.float64)
+    omegas_mod, e_def_mod, l_def_mod, ok_mod = jax.jit(
+        lambda w: rollout_scan(w, moderate_dt, 3, 2500)
+    )(omega0)
+    assert bool(jnp.all(ok_mod))
+    energies_mod = 0.5 * jnp.sum(omegas_mod * (omegas_mod @ inertia.T), axis=-1)
+    momenta_mod = jnp.linalg.norm(omegas_mod @ inertia.T, axis=-1)
+    assert float(jnp.max(jnp.abs(energies_mod - e0)) / e0) < 1.0e-12
+    assert float(jnp.max(e_def_mod) / e0) < 1.0e-12
+    assert float(jnp.max(jnp.abs(momenta_mod - l0)) / l0) < 5.0e-4
+    assert float(jnp.max(l_def_mod) / l0) < 1.0e-6
+    assert float(jnp.min(omegas_mod[:, 1])) < -3.8
+
+    # Fixed-point residual and angular momentum defect decrease monotonically with iterations.
+    probe = jnp.asarray([1.1, 2.3, -0.9], dtype=jnp.float64)
+    r1 = cayley_gyroscopic_velocity_update(probe, inertia, 0.1, iterations=1)
+    r3 = cayley_gyroscopic_velocity_update(probe, inertia, 0.1, iterations=3)
+    r6 = cayley_gyroscopic_velocity_update(probe, inertia, 0.1, iterations=6)
+    assert isinstance(r3, CayleyGyroscopicResult)
+    assert float(r6.fixed_point_residual) < float(r3.fixed_point_residual)
+    assert float(r3.fixed_point_residual) < float(r1.fixed_point_residual)
+    assert float(r6.angular_momentum_defect) < float(r3.angular_momentum_defect)
+    assert float(r3.angular_momentum_defect) < float(r1.angular_momentum_defect)
+
+
+def test_cayley_gyroscopic_nondiagonal_high_aspect_ratio_inertia() -> None:
+    q_frame = _axis_angle_quaternion(np.array([0.4, -0.7, 0.5], dtype=np.float64), 1.1)
+    rot = np.asarray(quaternion_rotation_matrix(jnp.asarray(q_frame, dtype=jnp.float64)))
+    principal = np.diag(np.array([1.0, 50.0, 1000.0], dtype=np.float64))
+    armature = np.diag(np.array([0.1, 0.2, 0.3], dtype=np.float64))
+    inertia_host = rot @ principal @ rot.T + armature
+    inertia = jnp.asarray(inertia_host, dtype=jnp.float64)
+    omega0 = jnp.asarray([1.5, -2.0, 0.8], dtype=jnp.float64)
+    e0 = float(0.5 * jnp.dot(omega0, inertia @ omega0))
+    l0 = float(jnp.linalg.norm(inertia @ omega0))
+
+    res_1 = cayley_gyroscopic_velocity_update(
+        omega0, inertia, jnp.asarray(0.05, dtype=jnp.float64), iterations=1
+    )
+    res_3 = cayley_gyroscopic_velocity_update(
+        omega0, inertia, jnp.asarray(0.05, dtype=jnp.float64), iterations=3
+    )
+    assert bool(res_1.successful) and bool(res_1.linear_successful) and bool(res_1.finite)
+    assert bool(res_3.successful) and bool(res_3.linear_successful) and bool(res_3.finite)
+    assert float(res_1.energy_defect) / e0 < 1.0e-12
+    assert float(res_3.energy_defect) / e0 < 1.0e-12
+    assert float(res_3.angular_momentum_defect) / l0 < 1.0e-4
+
+    # SO(3) frame equivariance: rotating both inertia and omega commutes with Cayley update.
+    q_extra = _axis_angle_quaternion(np.array([-0.2, 0.6, 0.7], dtype=np.float64), 0.7)
+    r_extra = quaternion_rotation_matrix(jnp.asarray(q_extra, dtype=jnp.float64))
+    res_rot = cayley_gyroscopic_velocity_update(
+        r_extra @ omega0,
+        r_extra @ inertia @ r_extra.T,
+        jnp.asarray(0.05, dtype=jnp.float64),
+        iterations=3,
+    )
+    np.testing.assert_allclose(
+        res_rot.angular_velocity,
+        r_extra @ res_3.angular_velocity,
+        rtol=1.0e-11,
+        atol=1.0e-11,
+    )
+
+    # Torque-driven Strang splitting exhibits second-order convergence vs independent RK4.
+    torque_host = np.array([12.0, -7.5, 4.0], dtype=np.float64)
+    torque = jnp.asarray(torque_host, dtype=jnp.float64)
+    dt_coarse = 2.0e-4
+    dt_fine = 1.0e-4
+    ref_coarse = _rk4_euler_body_reference(
+        np.asarray(omega0), inertia_host, torque_host, dt_coarse
+    )
+    ref_fine = _rk4_euler_body_reference(
+        np.asarray(omega0), inertia_host, torque_host, dt_fine
+    )
+    out_coarse = cayley_gyroscopic_velocity_update(
+        omega0, inertia, jnp.asarray(dt_coarse, dtype=jnp.float64), torque=torque
+    )
+    out_fine = cayley_gyroscopic_velocity_update(
+        omega0, inertia, jnp.asarray(dt_fine, dtype=jnp.float64), torque=torque
+    )
+    assert bool(out_coarse.successful) and bool(out_fine.successful)
+    assert float(out_coarse.energy_defect) / e0 < 1.0e-12
+    err_coarse = float(
+        np.linalg.norm(np.asarray(out_coarse.angular_velocity) - ref_coarse)
+    )
+    err_fine = float(np.linalg.norm(np.asarray(out_fine.angular_velocity) - ref_fine))
+    assert err_coarse < 1.0e-4
+    # Single-step local truncation error of Strang splitting is O(dt^3), so halving dt cuts error ~8x.
+    assert err_fine < 0.2 * err_coarse
+
+
+def test_cayley_gyroscopic_edge_cases_batching_and_validation() -> None:
+    inertia = jnp.diag(jnp.asarray([1.0, 2.0, 3.5], dtype=jnp.float64))
+    dt = jnp.asarray(0.1, dtype=jnp.float64)
+
+    # 1. Zero angular velocity: exact fixed point, zero defects, finite derivatives (no NaN at norm=0).
+    zero_w = jnp.zeros((3,), dtype=jnp.float64)
+    res_zero = cayley_gyroscopic_velocity_update(zero_w, inertia, dt)
+    assert bool(res_zero.successful) and bool(res_zero.finite)
+    np.testing.assert_array_equal(res_zero.angular_velocity, zero_w)
+    assert float(res_zero.energy_defect) == 0.0
+    assert float(res_zero.angular_momentum_defect) == 0.0
+    assert float(res_zero.fixed_point_residual) == 0.0
+    grad_zero = jax.grad(
+        lambda w: (
+            jnp.sum(cayley_gyroscopic_velocity_update(w, inertia, dt).angular_velocity)
+            + cayley_gyroscopic_velocity_update(w, inertia, dt).angular_momentum_defect
+        )
+    )(zero_w)
+    assert bool(jnp.all(jnp.isfinite(grad_zero)))
+
+    # 2. Zero step size h = 0: preserves omega cleanly and has exact analytical d(omega_next)/dh at h = 0.
+    omega_nz = jnp.asarray([1.2, -0.7, 2.1], dtype=jnp.float64)
+    torque_nz = jnp.asarray([0.5, -1.1, 0.3], dtype=jnp.float64)
+    res_h0 = cayley_gyroscopic_velocity_update(
+        omega_nz, inertia, jnp.asarray(0.0, dtype=jnp.float64), torque=torque_nz
+    )
+    assert bool(res_h0.successful) and bool(res_h0.finite)
+    np.testing.assert_allclose(res_h0.angular_velocity, omega_nz, atol=1.0e-14)
+    assert float(res_h0.energy_defect) < 1.0e-14
+    assert float(res_h0.angular_momentum_defect) < 1.0e-14
+    assert float(res_h0.fixed_point_residual) < 1.0e-14
+    _, domega_dh = jax.jvp(
+        lambda h: (
+            cayley_gyroscopic_velocity_update(
+                omega_nz, inertia, h, torque=torque_nz
+            ).angular_velocity
+        ),
+        (jnp.asarray(0.0, dtype=jnp.float64),),
+        (jnp.asarray(1.0, dtype=jnp.float64),),
+    )
+    expected_domega_dh = jnp.linalg.solve(
+        inertia, torque_nz - jnp.cross(omega_nz, inertia @ omega_nz)
+    )
+    np.testing.assert_allclose(domega_dh, expected_domega_dh, rtol=1.0e-12, atol=1.0e-12)
+
+    # 3. Collinear principal-axis spin is an exact fixed point even for iterations=1.
+    collinear = jnp.asarray([0.0, 3.0, 0.0], dtype=jnp.float64)
+    res_col = cayley_gyroscopic_velocity_update(collinear, inertia, dt, iterations=1)
+    assert bool(res_col.successful)
+    np.testing.assert_allclose(res_col.angular_velocity, collinear, atol=1.0e-14)
+    assert float(res_col.fixed_point_residual) < 1.0e-14
+    assert float(res_col.angular_momentum_defect) < 1.0e-14
+
+    # 4. Batched shape (4, 3) with batched inertia, step sizes, and torques matches vmap.
+    omegas_b = jnp.asarray(
+        [
+            [1.0, 0.5, -0.2],
+            [0.0, 2.0, 0.0],
+            [-0.4, 1.3, 0.9],
+            [0.2, -0.8, 1.5],
+        ],
+        dtype=jnp.float64,
+    )
+    inertias_b = jnp.stack(
+        (
+            inertia,
+            jnp.diag(jnp.asarray([2.0, 3.0, 4.0], dtype=jnp.float64)),
+            inertia
+            + jnp.asarray(
+                [[0.0, 0.1, -0.05], [0.1, 0.0, 0.08], [-0.05, 0.08, 0.0]],
+                dtype=jnp.float64,
+            ),
+            jnp.diag(jnp.asarray([0.5, 1.5, 5.0], dtype=jnp.float64)),
+        ),
+        axis=0,
+    )
+    dts_b = jnp.asarray([0.05, 0.0, 0.12, 0.08], dtype=jnp.float64)
+    torques_b = jnp.asarray(
+        [
+            [0.1, -0.2, 0.3],
+            [0.0, 0.0, 0.0],
+            [-0.5, 0.4, 0.1],
+            [0.2, 0.3, -0.4],
+        ],
+        dtype=jnp.float64,
+    )
+    res_batch = jax.jit(
+        lambda w, a, h, t: cayley_gyroscopic_velocity_update(w, a, h, torque=t)
+    )(omegas_b, inertias_b, dts_b, torques_b)
+    assert res_batch.angular_velocity.shape == (4, 3)
+    assert res_batch.energy_defect.shape == (4,)
+    assert res_batch.angular_momentum_defect.shape == (4,)
+    assert res_batch.fixed_point_residual.shape == (4,)
+    assert res_batch.linear_successful.shape == (4,)
+    assert res_batch.finite.shape == ()
+    assert res_batch.successful.shape == ()
+    assert bool(res_batch.successful) and bool(jnp.all(res_batch.linear_successful))
+    vmap_w = jax.vmap(
+        lambda w, a, h, t: (
+            cayley_gyroscopic_velocity_update(w, a, h, torque=t).angular_velocity
+        )
+    )(omegas_b, inertias_b, dts_b, torques_b)
+    np.testing.assert_allclose(res_batch.angular_velocity, vmap_w, atol=1.0e-14)
+
+    # 5. Nonfinite inputs, negative step size, and singular inertia fail cleanly.
+    res_nan = cayley_gyroscopic_velocity_update(
+        jnp.asarray([jnp.nan, 1.0, 0.0], dtype=jnp.float64), inertia, dt
+    )
+    assert not bool(res_nan.finite) and not bool(res_nan.successful)
+
+    res_inf_torque = cayley_gyroscopic_velocity_update(
+        omega_nz,
+        inertia,
+        dt,
+        torque=jnp.asarray([jnp.inf, 0.0, 0.0], dtype=jnp.float64),
+    )
+    assert not bool(res_inf_torque.finite) and not bool(res_inf_torque.successful)
+
+    res_neg_dt = cayley_gyroscopic_velocity_update(
+        omega_nz, inertia, jnp.asarray(-0.05, dtype=jnp.float64)
+    )
+    assert bool(res_neg_dt.finite) and not bool(res_neg_dt.successful)
+
+    res_singular = cayley_gyroscopic_velocity_update(
+        omega_nz, jnp.zeros((3, 3), dtype=jnp.float64), dt
+    )
+    assert not bool(res_singular.linear_successful) and not bool(res_singular.successful)
+
+    # 6. Control and shape validation.
+    with pytest.raises(ValueError, match="iterations"):
+        cayley_gyroscopic_velocity_update(omega_nz, inertia, dt, iterations=0)
+    with pytest.raises(ValueError, match="iterations"):
+        cayley_gyroscopic_velocity_update(omega_nz, inertia, dt, iterations=-3)
+    with pytest.raises(ValueError, match="iterations"):
+        cayley_gyroscopic_velocity_update(omega_nz, inertia, dt, iterations=True)
+    with pytest.raises(ValueError, match="dimension 3"):
+        cayley_gyroscopic_velocity_update(
+            omega_nz, inertia, dt, solve_plan=SmallLinearSolvePlan(2)
+        )
+    with pytest.raises(TypeError, match="SmallLinearSolvePlan"):
+        cayley_gyroscopic_velocity_update(
+            omega_nz,
+            inertia,
+            dt,
+            solve_plan="invalid",  # ty: ignore[invalid-argument-type]
+        )
+    with pytest.raises(ValueError, match="angular_velocity"):
+        cayley_gyroscopic_velocity_update(jnp.zeros((2,), dtype=jnp.float64), inertia, dt)
+    with pytest.raises(ValueError, match="effective_inertia"):
+        cayley_gyroscopic_velocity_update(omega_nz, jnp.eye(2, dtype=jnp.float64), dt)
+    with pytest.raises(ValueError, match="torque"):
+        cayley_gyroscopic_velocity_update(
+            omega_nz, inertia, dt, torque=jnp.zeros((4,), dtype=jnp.float64)
+        )
+
+
+@pytest.mark.parametrize(
+    "dtype",
+    [jnp.float32, jnp.float64],
+    ids=["float32", "float64"],
+)
+def test_cayley_gyroscopic_jvp_and_vjp_strict_jax(dtype: jnp.dtype) -> None:
+    q_frame = _axis_angle_quaternion(np.array([0.2, 0.5, -0.3], dtype=np.float64), 0.65)
+    rot = np.asarray(quaternion_rotation_matrix(jnp.asarray(q_frame, dtype=jnp.float64)))
+    inertia_np = rot @ np.diag(np.array([1.1, 2.3, 3.8], dtype=np.float64)) @ rot.T
+    omega = jnp.asarray([0.9, -1.4, 0.6], dtype=dtype)
+    inertia = jnp.asarray(inertia_np, dtype=dtype)
+    dt = jnp.asarray(0.08, dtype=dtype)
+    torque = jnp.asarray([0.4, -0.3, 0.7], dtype=dtype)
+    weights = jnp.asarray([1.3, -0.7, 2.1], dtype=dtype)
+
+    def map_fn(w: Array, a: Array, h: Array, t: Array) -> Array:
+        res = cayley_gyroscopic_velocity_update(w, a, h, torque=t, iterations=3)
+        assert res.angular_velocity.dtype == dtype
+        return res.angular_velocity
+
+    t_w = jnp.asarray([0.3, -0.2, 0.5], dtype=dtype)
+    t_a_raw = jnp.asarray(
+        [[0.1, 0.04, -0.02], [0.04, -0.08, 0.03], [-0.02, 0.03, 0.12]], dtype=dtype
+    )
+    t_h = jnp.asarray(0.05, dtype=dtype)
+    t_t = jnp.asarray([-0.2, 0.4, 0.1], dtype=dtype)
+
+    primals = (omega, inertia, dt, torque)
+    tangents = (t_w, t_a_raw, t_h, t_t)
+
+    out_jvp, tangent_out = jax.jit(lambda p, t: jax.jvp(map_fn, p, t))(primals, tangents)
+    out_vjp, pullback = jax.vjp(map_fn, *primals)
+    cotangents = pullback(weights)
+
+    np.testing.assert_allclose(out_jvp, out_vjp, rtol=1.0e-6, atol=1.0e-6)
+    # Exact JVP-VJP adjoint identity <cotangent, tangent> == <weights, tangent_out>.
+    lhs = float(
+        jnp.sum(cotangents[0] * t_w)
+        + jnp.sum(cotangents[1] * t_a_raw)
+        + jnp.sum(cotangents[2] * t_h)
+        + jnp.sum(cotangents[3] * t_t)
+    )
+    rhs = float(jnp.sum(weights * tangent_out))
+    adjoint_tol = 1.0e-5 if dtype == jnp.float32 else 1.0e-12
+    np.testing.assert_allclose(lhs, rhs, rtol=adjoint_tol, atol=adjoint_tol)
+
+    # Compare JVP directional derivative and VJP gradients against float64 central finite differences.
+    eps = 1.0e-6
+    p64 = tuple(jnp.asarray(x, dtype=jnp.float64) for x in primals)
+    t64 = tuple(jnp.asarray(x, dtype=jnp.float64) for x in tangents)
+    fd_plus = cayley_gyroscopic_velocity_update(
+        p64[0] + eps * t64[0],
+        p64[1] + eps * t64[1],
+        p64[2] + eps * t64[2],
+        torque=p64[3] + eps * t64[3],
+        iterations=3,
+    ).angular_velocity
+    fd_minus = cayley_gyroscopic_velocity_update(
+        p64[0] - eps * t64[0],
+        p64[1] - eps * t64[1],
+        p64[2] - eps * t64[2],
+        torque=p64[3] - eps * t64[3],
+        iterations=3,
+    ).angular_velocity
+    fd_jvp = (fd_plus - fd_minus) / (2.0 * eps)
+
+    rtol = 2.0e-3 if dtype == jnp.float32 else 1.0e-6
+    atol = 2.0e-3 if dtype == jnp.float32 else 1.0e-8
+    np.testing.assert_allclose(
+        np.asarray(tangent_out, dtype=np.float64),
+        np.asarray(fd_jvp, dtype=np.float64),
+        rtol=rtol,
+        atol=atol,
+    )
+
+    w64 = jnp.asarray(weights, dtype=jnp.float64)
+    grad_w_fd = _central_fd_gradient(
+        lambda w: jnp.sum(
+            w64
+            * cayley_gyroscopic_velocity_update(
+                w, p64[1], p64[2], torque=p64[3], iterations=3
+            ).angular_velocity
+        ),
+        p64[0],
+    )
+    grad_a_fd = _central_fd_gradient(
+        lambda a: jnp.sum(
+            w64
+            * cayley_gyroscopic_velocity_update(
+                p64[0], a, p64[2], torque=p64[3], iterations=3
+            ).angular_velocity
+        ),
+        p64[1],
+    )
+    grad_h_fd = _central_fd_gradient(
+        lambda h: jnp.sum(
+            w64
+            * cayley_gyroscopic_velocity_update(
+                p64[0], p64[1], h, torque=p64[3], iterations=3
+            ).angular_velocity
+        ),
+        p64[2],
+    )
+    grad_t_fd = _central_fd_gradient(
+        lambda t: jnp.sum(
+            w64
+            * cayley_gyroscopic_velocity_update(
+                p64[0], p64[1], p64[2], torque=t, iterations=3
+            ).angular_velocity
+        ),
+        p64[3],
+    )
+    np.testing.assert_allclose(
+        np.asarray(cotangents[0], dtype=np.float64), grad_w_fd, rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        np.asarray(cotangents[1], dtype=np.float64), grad_a_fd, rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        np.asarray(cotangents[2], dtype=np.float64), grad_h_fd, rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        np.asarray(cotangents[3], dtype=np.float64), grad_t_fd, rtol=rtol, atol=atol
+    )
+
+
+@pytest.mark.strict_jax
+def test_cayley_gyroscopic_spd_refusal_and_high_spin_newton_convergence() -> None:
+    """Sylvester SPD check refuses indefinite/singular inertia; Newton-Cayley handles high spin."""
+
+    omega = jnp.asarray((1.2, -0.8, 0.5), dtype=jnp.float64)
+    bad_inertias = jnp.asarray(
+        (
+            np.diag((2.0, -1.0, 3.0)),  # indefinite
+            np.diag((-2.0, -3.0, -4.0)),  # negative definite
+            np.diag((2.0, 0.0, 3.0)),  # singular
+            np.asarray(((1.0, 2.0, 0.0), (2.0, 1.0, 0.0), (0.0, 0.0, 3.0))),  # det2 < 0
+        ),
+        dtype=jnp.float64,
+    )
+    batched_omega = jnp.broadcast_to(omega[None, :], (4, 3))
+    bad_res = jax.jit(
+        lambda w, a: cayley_gyroscopic_velocity_update(w, a, 0.05, iterations=6)
+    )(batched_omega, bad_inertias)
+    assert not bool(bad_res.successful)
+
+    # High-spin regime where fixed-point iteration diverges or stalls: ||h * w|| ~ 134
+    a_iso = jnp.diag(jnp.asarray((1.0, 2.0, 3.0), dtype=jnp.float64))
+    w_high = jnp.asarray((100.0, 200.0, 150.0), dtype=jnp.float64)
+    res_high = cayley_gyroscopic_velocity_update(w_high, a_iso, 0.5, iterations=10)
+    assert bool(res_high.successful)
+    assert float(res_high.fixed_point_residual) < 1.0e-10
+    e0 = 0.5 * float(w_high @ (a_iso @ w_high))
+    assert float(res_high.energy_defect) / e0 < 1.0e-12
+
+    # High-anisotropy tensor at large spin: diag(1, 10, 100), w = (10, 20, 15), h = 0.5
+    a_aniso = jnp.diag(jnp.asarray((1.0, 10.0, 100.0), dtype=jnp.float64))
+    w_aniso = jnp.asarray((10.0, 20.0, 15.0), dtype=jnp.float64)
+    res_aniso = cayley_gyroscopic_velocity_update(w_aniso, a_aniso, 0.5, iterations=8)
+    assert bool(res_aniso.successful)
+    assert float(res_aniso.fixed_point_residual) < 1.0e-10
+    e0_aniso = 0.5 * float(w_aniso @ (a_aniso @ w_aniso))
+    assert float(res_aniso.energy_defect) / e0_aniso < 1.0e-12
+
+    # Rotated non-diagonal SPD inertia under high spin
+    q_rot, _ = np.linalg.qr(
+        np.asarray(((1.0, 2.0, -1.0), (0.5, -1.0, 2.0), (-1.5, 0.5, 1.0)))
+    )
+    a_rot = jnp.asarray(q_rot @ np.diag((1.5, 7.0, 25.0)) @ q_rot.T, dtype=jnp.float64)
+    res_rot = jax.jit(
+        lambda w, a: cayley_gyroscopic_velocity_update(w, a, 0.25, iterations=8)
+    )(jnp.asarray((20.0, -35.0, 15.0), dtype=jnp.float64), a_rot)
+    assert bool(res_rot.successful)
+    assert float(res_rot.fixed_point_residual) < 1.0e-10
+    e0_rot = 0.5 * float(
+        np.asarray((20.0, -35.0, 15.0))
+        @ (np.asarray(a_rot) @ np.asarray((20.0, -35.0, 15.0)))
+    )
+    assert float(res_rot.energy_defect) / e0_rot < 1.0e-12
