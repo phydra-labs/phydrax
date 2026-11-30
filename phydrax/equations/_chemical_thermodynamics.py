@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import abc
 from enum import StrEnum
+from typing import final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -26,6 +27,7 @@ from ._chemical_species import ChemicalPhaseKind, ChemicalSpeciesSchema
 UNIVERSAL_GAS_CONSTANT = 8.31446261815324
 
 
+@final
 class SpeciesThermodynamicEvaluation(StrictModule):
     molar_heat_capacity_pressure: Array
     molar_heat_capacity_volume: Array
@@ -50,6 +52,7 @@ class AbstractSpeciesThermodynamicsPlan(StrictModule, NonTrainableState, abc.ABC
         raise NotImplementedError
 
 
+@final
 class PolynomialSpeciesThermodynamicsPlan(AbstractSpeciesThermodynamicsPlan):
     """Species internal-energy polynomials with thermodynamic completion."""
 
@@ -128,40 +131,57 @@ class PolynomialSpeciesThermodynamicsPlan(AbstractSpeciesThermodynamicsPlan):
         value = jnp.asarray(temperature)
         if not jnp.issubdtype(value.dtype, jnp.inexact):
             raise ValueError("temperature must have inexact dtype.")
+        dtype = value.dtype
         valid = (
             jnp.isfinite(value)
             & (value >= self.minimum_temperature)
             & (value <= self.maximum_temperature)
         )
-        safe = jnp.where(valid, value, self.reference_temperature)
+        t_ref = jnp.asarray(self.reference_temperature, dtype=dtype)
+        safe = jnp.where(valid, value, t_ref)
+        batch_axes = (1,) * safe.ndim
+        species_count = self.schema.species_count
         coefficient_count = self.heat_capacity_volume_coefficients.shape[1]
-        powers = safe[..., None] ** jnp.arange(coefficient_count, dtype=safe.dtype)
-        cv = contract("...k,sk->...s", powers, self.heat_capacity_volume_coefficients)
-        integral_order = jnp.arange(1, coefficient_count + 1, dtype=safe.dtype)
+        coefficients = self.heat_capacity_volume_coefficients.astype(dtype)
+        power_orders = jnp.arange(coefficient_count, dtype=dtype).reshape(
+            batch_axes + (coefficient_count,)
+        )
+        powers = safe[..., None] ** power_orders
+        cv = contract("...k,sk->...s", powers, coefficients)
+        integral_order = jnp.arange(1, coefficient_count + 1, dtype=dtype).reshape(
+            batch_axes + (coefficient_count,)
+        )
         energy_integral = (
-            safe[..., None] ** integral_order
-            - jnp.asarray(self.reference_temperature, dtype=safe.dtype) ** integral_order
+            safe[..., None] ** integral_order - t_ref**integral_order
         ) / integral_order
-        internal_energy = self.reference_molar_internal_energy + contract(
+        ref_energy = self.reference_molar_internal_energy.astype(dtype).reshape(
+            batch_axes + (species_count,)
+        )
+        internal_energy = ref_energy + contract(
             "...k,sk->...s",
             energy_integral,
-            self.heat_capacity_volume_coefficients,
+            coefficients,
         )
-        logarithm = jnp.log(safe / self.reference_temperature)
-        entropy_terms = []
+        logarithm = jnp.log(safe / t_ref)
+        entropy_sum = jnp.zeros(safe.shape + (species_count,), dtype=dtype)
         for order in range(coefficient_count):
-            coefficient = self.heat_capacity_volume_coefficients[:, order]
+            coefficient = coefficients[:, order].reshape(batch_axes + (species_count,))
             if order == 0:
                 term = logarithm[..., None] * coefficient
             else:
                 term = (
-                    (safe[..., None] ** order - self.reference_temperature**order)
-                    / float(order)
-                    * coefficient
+                    (safe[..., None] ** order - t_ref**order) / float(order) * coefficient
                 )
-            entropy_terms.append(term)
-        entropy = self.reference_molar_entropy + sum(entropy_terms)
-        gas_mask = self.schema.phase_mask(ChemicalPhaseKind.GAS).astype(safe.dtype)
+            entropy_sum = entropy_sum + term
+        ref_entropy = self.reference_molar_entropy.astype(dtype).reshape(
+            batch_axes + (species_count,)
+        )
+        entropy = ref_entropy + entropy_sum
+        gas_mask = (
+            self.schema.phase_mask(ChemicalPhaseKind.GAS)
+            .astype(dtype)
+            .reshape(batch_axes + (species_count,))
+        )
         cp = cv + UNIVERSAL_GAS_CONSTANT * gas_mask
         enthalpy = internal_energy + (UNIVERSAL_GAS_CONSTANT * safe[..., None] * gas_mask)
         entropy = entropy + UNIVERSAL_GAS_CONSTANT * logarithm[..., None] * gas_mask
@@ -177,7 +197,7 @@ class PolynomialSpeciesThermodynamicsPlan(AbstractSpeciesThermodynamicsPlan):
             safe - self.minimum_temperature,
             self.maximum_temperature - safe,
         )
-        interval = jnp.zeros(safe.shape + (self.schema.species_count,), dtype=jnp.int32)
+        interval = jnp.zeros(safe.shape + (species_count,), dtype=jnp.int32)
         return SpeciesThermodynamicEvaluation(
             cp,
             cv,
@@ -197,6 +217,7 @@ class NASAPolynomialKind(StrEnum):
     NASA9 = "nasa9"
 
 
+@final
 class NASASpeciesThermodynamicsPlan(AbstractSpeciesThermodynamicsPlan):
     """Piecewise NASA-7 or NASA-9 ideal-gas species thermodynamics."""
 
@@ -270,23 +291,32 @@ class NASASpeciesThermodynamicsPlan(AbstractSpeciesThermodynamicsPlan):
         value = jnp.asarray(temperature)
         if not jnp.issubdtype(value.dtype, jnp.inexact):
             raise ValueError("temperature must have inexact dtype.")
+        dtype = value.dtype
+        batch_axes = (1,) * value.ndim
+        species_count = self.schema.species_count
         expanded = value[..., None, None]
-        lower = self.lower_temperature.astype(value.dtype)
-        upper = self.upper_temperature.astype(value.dtype)
+        lower = self.lower_temperature.astype(dtype).reshape(
+            batch_axes + self.lower_temperature.shape
+        )
+        upper = self.upper_temperature.astype(dtype).reshape(
+            batch_axes + self.upper_temperature.shape
+        )
         interval_mask = (expanded >= lower) & (expanded <= upper)
         valid_species = jnp.any(interval_mask, axis=-1)
         interval = jnp.argmax(interval_mask, axis=-1).astype(jnp.int32)
         safe = jnp.where(
             jnp.all(valid_species, axis=-1),
             value,
-            0.5 * (self.minimum_temperature + self.maximum_temperature),
+            jnp.asarray(
+                0.5 * (self.minimum_temperature + self.maximum_temperature), dtype=dtype
+            ),
         )
         gather_index = interval[..., None, None]
+        coefficients_table = self.coefficients.astype(dtype).reshape(
+            batch_axes + self.coefficients.shape
+        )
         coefficients = jnp.take_along_axis(
-            jnp.broadcast_to(
-                self.coefficients.astype(value.dtype),
-                value.shape + self.coefficients.shape,
-            ),
+            jnp.broadcast_to(coefficients_table, value.shape + self.coefficients.shape),
             gather_index,
             axis=-2,
         )[..., 0, :]
@@ -297,7 +327,11 @@ class NASASpeciesThermodynamicsPlan(AbstractSpeciesThermodynamicsPlan):
         cp = UNIVERSAL_GAS_CONSTANT * cp_r
         enthalpy = UNIVERSAL_GAS_CONSTANT * safe[..., None] * h_rt
         entropy = UNIVERSAL_GAS_CONSTANT * s_r
-        gas_mask = self.schema.phase_mask(ChemicalPhaseKind.GAS).astype(value.dtype)
+        gas_mask = (
+            self.schema.phase_mask(ChemicalPhaseKind.GAS)
+            .astype(dtype)
+            .reshape(batch_axes + (species_count,))
+        )
         cv = cp - UNIVERSAL_GAS_CONSTANT * gas_mask
         internal_energy = enthalpy - (UNIVERSAL_GAS_CONSTANT * safe[..., None] * gas_mask)
         gibbs = enthalpy - safe[..., None] * entropy
@@ -308,8 +342,14 @@ class NASASpeciesThermodynamicsPlan(AbstractSpeciesThermodynamicsPlan):
             & jnp.all(cp > 0.0, axis=-1)
             & jnp.all(cv > 0.0, axis=-1)
         )
-        species_lower = jnp.take_along_axis(lower, interval[..., None], axis=-1)[..., 0]
-        species_upper = jnp.take_along_axis(upper, interval[..., None], axis=-1)[..., 0]
+        lower_full = jnp.broadcast_to(lower, value.shape + self.lower_temperature.shape)
+        upper_full = jnp.broadcast_to(upper, value.shape + self.upper_temperature.shape)
+        species_lower = jnp.take_along_axis(lower_full, interval[..., None], axis=-1)[
+            ..., 0
+        ]
+        species_upper = jnp.take_along_axis(upper_full, interval[..., None], axis=-1)[
+            ..., 0
+        ]
         margin = jnp.min(
             jnp.minimum(safe[..., None] - species_lower, species_upper - safe[..., None]),
             axis=-1,

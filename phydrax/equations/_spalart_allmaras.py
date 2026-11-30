@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, assert_never, final, Literal, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -17,7 +18,7 @@ from phydrax.ein import contract
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..typing import checked
+from ..typing import checked, parse
 from ._gas_dynamics import HomogeneousMixtureCompressibleNavierStokesSystem
 from ._homogeneous_thermodynamics import (
     DensityEnergyStateResult,
@@ -25,10 +26,24 @@ from ._homogeneous_thermodynamics import (
 )
 from ._hyperbolic_systems import (
     AbstractAdmissibleSystem,
+    AbstractCharacteristicSystem,
     AbstractEntropyDiffusionSystem,
+    AbstractNormalCharacteristicSystem,
+    AbstractNormalFrameSystem,
     AbstractNormalReflectionSystem,
     ConservationDiffusionEvaluation,
 )
+
+
+SpalartAllmarasVariant: TypeAlias = Literal["sa-negative-noft2", "sa-negative"]
+
+
+def _as_real_float(value: float, name: str, /) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating)
+    ):
+        raise TypeError(f"{name} must be a real float, not {type(value).__name__}.")
+    return float(value)
 
 
 def _signed_floor(value: Array, floor: Array, /) -> Array:
@@ -36,6 +51,78 @@ def _signed_floor(value: Array, floor: Array, /) -> Array:
     return jnp.where(jnp.abs(value) < floor, sign * floor, value)
 
 
+def _safe_sqrt(value: Array, /) -> Array:
+    positive = value > 0.0
+    return jnp.where(
+        positive,
+        jnp.sqrt(jnp.where(positive, value, jnp.ones_like(value))),
+        jnp.zeros_like(value),
+    )
+
+
+def _denominator_floor(dtype: jnp.dtype[Any], /) -> Array:
+    # Guarantees 1 / d**2 cannot overflow in JAX reverse-mode division.
+    return jnp.asarray(16.0 * np.sqrt(float(np.finfo(dtype).tiny)), dtype=dtype)
+
+
+def _bounded_positive_ratio(
+    numerator: Array,
+    denominator: Array,
+    cap: Array,
+    /,
+) -> Array:
+    denom_floor = _denominator_floor(numerator.dtype)
+    active = (
+        (numerator > 0.0) & (denominator > denom_floor) & (numerator < cap * denominator)
+    )
+    safe_denominator = jnp.where(active, denominator, jnp.ones_like(denominator))
+    ratio = numerator / safe_denominator
+    return jnp.where(
+        numerator <= 0.0,
+        jnp.zeros_like(numerator),
+        jnp.where(active, ratio, cap),
+    )
+
+
+def _validate_sa_inputs(
+    density: ArrayLike,
+    molecular_kinematic_viscosity: ArrayLike,
+    working_variable: ArrayLike,
+    velocity_gradient: ArrayLike,
+    working_variable_gradient: ArrayLike,
+    wall_distance: ArrayLike,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array]:
+    density_ = jnp.asarray(density)
+    dtype = density_.dtype
+    molecular = jnp.asarray(molecular_kinematic_viscosity, dtype=dtype)
+    working = jnp.asarray(working_variable, dtype=dtype)
+    velocity_gradient_ = jnp.asarray(velocity_gradient, dtype=dtype)
+    gradient = jnp.asarray(working_variable_gradient, dtype=dtype)
+    distance = jnp.asarray(wall_distance, dtype=dtype)
+    if velocity_gradient_.ndim < 2:
+        raise ValueError("SA-neg velocity_gradient must have at least two axes.")
+    cell_shape = density_.shape
+    dimension = velocity_gradient_.shape[-1]
+    if (
+        molecular.shape != cell_shape
+        or working.shape != cell_shape
+        or distance.shape not in ((), cell_shape)
+        or velocity_gradient_.shape != cell_shape + (dimension, dimension)
+        or gradient.shape != cell_shape + (dimension,)
+    ):
+        raise ValueError("SA-neg inputs have incompatible cell shapes.")
+    return (
+        density_,
+        molecular,
+        working,
+        velocity_gradient_,
+        gradient,
+        jnp.broadcast_to(distance, cell_shape),
+    )
+
+
+@final
 class SpalartAllmarasArguments(StrictModule):
     """Runtime wall distance and base-transport arguments."""
 
@@ -47,6 +134,7 @@ class SpalartAllmarasArguments(StrictModule):
         self.transport_args = transport_args
 
 
+@final
 class SpalartAllmarasEvaluation(StrictModule):
     eddy_viscosity: Array
     modified_strain: Array
@@ -60,9 +148,11 @@ class SpalartAllmarasEvaluation(StrictModule):
     successful: Array
 
 
+@final
 class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
-    """NASA-TMR SA-neg-noft2 closure with explicit model identity."""
+    """NASA-TMR SA-neg and SA-neg-noft2 closures with explicit model identity."""
 
+    variant: SpalartAllmarasVariant = eqx.field(static=True)
     sigma: float = eqx.field(static=True)
     cb1: float = eqx.field(static=True)
     cb2: float = eqx.field(static=True)
@@ -74,6 +164,7 @@ class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
     cv2: float = eqx.field(static=True)
     cv3: float = eqx.field(static=True)
     ct3: float = eqx.field(static=True)
+    ct4: float = eqx.field(static=True)
     cn1: float = eqx.field(static=True)
     turbulent_prandtl: float = eqx.field(static=True)
     minimum_working_ratio: float = eqx.field(static=True)
@@ -81,7 +172,7 @@ class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
 
     def __init__(
         self,
-        /,
+        variant: SpalartAllmarasVariant = "sa-negative-noft2",
         *,
         sigma: float = 2.0 / 3.0,
         cb1: float = 0.1355,
@@ -92,52 +183,70 @@ class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
         cv1: float = 7.1,
         cv2: float = 0.7,
         cv3: float = 0.9,
-        ct3: float = 1.2,
+        ct3: float | None = None,
+        ct4: float = 0.5,
         cn1: float = 16.0,
         turbulent_prandtl: float = 0.9,
-        minimum_working_ratio: float = -0.9,
+        minimum_working_ratio: float = -10.0,
     ) -> None:
-        values = tuple(
-            float(value)
-            for value in (
-                sigma,
-                cb1,
-                cb2,
-                kappa,
-                cw2,
-                cw3,
-                cv1,
-                cv2,
-                cv3,
-                ct3,
-                cn1,
-                turbulent_prandtl,
-                minimum_working_ratio,
-            )
+        variant_ = parse(variant, SpalartAllmarasVariant, "variant")
+        match variant_:
+            case "sa-negative-noft2":
+                ct3_value = 0.0 if ct3 is None else _as_real_float(ct3, "ct3")
+                ct3_valid = np.isfinite(ct3_value) and ct3_value == 0.0
+            case "sa-negative":
+                ct3_value = 1.2 if ct3 is None else _as_real_float(ct3, "ct3")
+                ct3_valid = np.isfinite(ct3_value) and ct3_value > 0.0
+            case _:
+                assert_never(variant_)
+        named_positive = (
+            ("sigma", sigma),
+            ("cb1", cb1),
+            ("cb2", cb2),
+            ("kappa", kappa),
+            ("cw2", cw2),
+            ("cw3", cw3),
+            ("cv1", cv1),
+            ("cv2", cv2),
+            ("cv3", cv3),
+            ("ct4", ct4),
+            ("cn1", cn1),
+            ("turbulent_prandtl", turbulent_prandtl),
         )
+        positive_values = tuple(
+            _as_real_float(value, name) for name, value in named_positive
+        )
+        minimum_ratio = _as_real_float(minimum_working_ratio, "minimum_working_ratio")
+        cv2_value = positive_values[7]
+        cv3_value = positive_values[8]
         if (
-            any(not np.isfinite(value) for value in values)
-            or min(values[:12]) <= 0.0
-            or not -1.0 < values[12] < 0.0
+            any(not np.isfinite(value) or value <= 0.0 for value in positive_values)
+            or not cv2_value < cv3_value < 1.0
+            or not ct3_valid
+            or not np.isfinite(minimum_ratio)
+            or minimum_ratio >= 0.0
         ):
             raise ValueError("SA-neg constants or admissibility ratio are invalid.")
-        self.sigma = values[0]
-        self.cb1 = values[1]
-        self.cb2 = values[2]
-        self.kappa = values[3]
-        self.cw2 = values[4]
-        self.cw3 = values[5]
-        self.cv1 = values[6]
-        self.cv2 = values[7]
-        self.cv3 = values[8]
-        self.ct3 = values[9]
-        self.cn1 = values[10]
-        self.turbulent_prandtl = values[11]
-        self.minimum_working_ratio = values[12]
+        self.variant = variant_
+        self.sigma = positive_values[0]
+        self.cb1 = positive_values[1]
+        self.cb2 = positive_values[2]
+        self.kappa = positive_values[3]
+        self.cw2 = positive_values[4]
+        self.cw3 = positive_values[5]
+        self.cv1 = positive_values[6]
+        self.cv2 = cv2_value
+        self.cv3 = cv3_value
+        self.ct3 = ct3_value
+        self.ct4 = positive_values[9]
+        self.cn1 = positive_values[10]
+        self.turbulent_prandtl = positive_values[11]
+        self.minimum_working_ratio = minimum_ratio
         self.cw1 = self.cb1 / self.kappa**2 + (1.0 + self.cb2) / self.sigma
         self.plan_id = canonical_fingerprint(
             {
-                "kind": "spalart-allmaras-negative-noft2",
+                "kind": "spalart-allmaras-negative",
+                "variant": self.variant,
                 "sigma": self.sigma,
                 "cb1": self.cb1,
                 "cb2": self.cb2,
@@ -149,6 +258,7 @@ class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
                 "cv2": self.cv2,
                 "cv3": self.cv3,
                 "ct3": self.ct3,
+                "ct4": self.ct4,
                 "cn1": self.cn1,
                 "turbulent_prandtl": self.turbulent_prandtl,
                 "minimum_working_ratio": self.minimum_working_ratio,
@@ -162,15 +272,75 @@ class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
         /,
     ) -> Array:
         molecular = jnp.asarray(molecular_kinematic_viscosity)
-        working = jnp.asarray(working_variable, dtype=molecular.dtype)
-        safe = jnp.maximum(molecular, jnp.finfo(molecular.dtype).tiny)
-        ratio = working / safe
-        ratio_cubed = ratio**3
-        negative_factor = (self.cn1 + ratio_cubed) / _signed_floor(
-            self.cn1 - ratio_cubed,
-            jnp.asarray(jnp.finfo(molecular.dtype).eps, dtype=molecular.dtype),
+        dtype = molecular.dtype
+        working = jnp.asarray(working_variable, dtype=dtype)
+        denom_floor = _denominator_floor(dtype)
+        zero = jnp.zeros_like(working)
+        one = jnp.ones_like(working)
+        negative = working < 0.0
+        positive_molecular = jnp.where(molecular > 0.0, molecular, zero)
+        a = (self.cn1 ** (1.0 / 3.0)) * positive_molecular
+        b = -jnp.where(negative, working, zero)
+        peak = jnp.maximum(a, b)
+        active = negative & (peak > denom_floor)
+        scale = jax.lax.stop_gradient(jnp.where(active, peak, one))
+        a_scaled = a / scale
+        b_scaled = b / scale
+        a_cubed = a_scaled**3
+        b_cubed = b_scaled**3
+        negative_factor = jnp.where(
+            active,
+            (a_cubed - b_cubed) / jnp.where(active, a_cubed + b_cubed, one),
+            one,
         )
-        return molecular + jnp.where(working >= 0.0, working, negative_factor * working)
+        return molecular + jnp.where(negative, negative_factor * working, working)
+
+    def _modified_strain_and_fw(
+        self,
+        strain: Array,
+        positive: Array,
+        positive_working: Array,
+        fv2: Array,
+        distance: Array,
+        denom_floor: Array,
+        /,
+    ) -> tuple[Array, Array]:
+        dtype = strain.dtype
+        epsilon = jnp.asarray(jnp.finfo(dtype).eps, dtype=dtype)
+        zero = jnp.zeros_like(positive_working)
+        one = jnp.ones_like(positive_working)
+        kappa_d = self.kappa * distance
+        kappa_d_sq = kappa_d * kappa_d
+        s_bar_active = positive & (kappa_d_sq > denom_floor)
+        s_bar = jnp.where(
+            s_bar_active,
+            positive_working * fv2 / jnp.where(s_bar_active, kappa_d_sq, one),
+            zero,
+        )
+        ordinary = strain + s_bar
+        use_corrected = s_bar < -self.cv2 * strain
+        denominator = (self.cv3 - 2.0 * self.cv2) * strain - s_bar
+        safe_denominator = jnp.where(
+            use_corrected, _signed_floor(denominator, epsilon), one
+        )
+        corrected = (
+            strain + strain * (self.cv2**2 * strain + self.cv3 * s_bar) / safe_denominator
+        )
+        modified_strain = jnp.maximum(jnp.where(use_corrected, corrected, ordinary), zero)
+        r = _bounded_positive_ratio(
+            positive_working,
+            modified_strain * kappa_d_sq,
+            jnp.full_like(positive_working, 10.0),
+        )
+        g = r + self.cw2 * (r**6 - r)
+        cw3 = jnp.asarray(self.cw3, dtype=dtype)
+        fw_scale = jax.lax.stop_gradient(jnp.maximum(g, cw3))
+        g_scaled = g / fw_scale
+        cw3_scaled = cw3 / fw_scale
+        fw = g_scaled * ((1.0 + self.cw3**6) / (g_scaled**6 + cw3_scaled**6)) ** (
+            1.0 / 6.0
+        )
+        return modified_strain, fw
 
     def evaluate(
         self,
@@ -182,62 +352,78 @@ class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
         wall_distance: ArrayLike,
         /,
     ) -> SpalartAllmarasEvaluation:
-        density_ = jnp.asarray(density)
-        molecular = jnp.asarray(molecular_kinematic_viscosity, dtype=density_.dtype)
-        working = jnp.asarray(working_variable, dtype=density_.dtype)
-        velocity_gradient_ = jnp.asarray(velocity_gradient, dtype=density_.dtype)
-        gradient = jnp.asarray(working_variable_gradient, dtype=density_.dtype)
-        distance = jnp.asarray(wall_distance, dtype=density_.dtype)
-        cell_shape = density_.shape
-        dimension = velocity_gradient_.shape[-1]
-        if (
-            molecular.shape != cell_shape
-            or working.shape != cell_shape
-            or distance.shape not in ((), cell_shape)
-            or velocity_gradient_.shape != cell_shape + (dimension, dimension)
-            or gradient.shape != cell_shape + (dimension,)
-        ):
-            raise ValueError("SA-neg inputs have incompatible cell shapes.")
-        distance = jnp.broadcast_to(distance, cell_shape)
-        tiny = jnp.asarray(jnp.finfo(density_.dtype).tiny, dtype=density_.dtype)
-        epsilon = jnp.asarray(jnp.finfo(density_.dtype).eps, dtype=density_.dtype)
-        safe_molecular = jnp.maximum(molecular, tiny)
-        safe_distance_squared = jnp.maximum(distance * distance, tiny)
-        ratio = working / safe_molecular
-        ratio_cubed = ratio**3
-        fv1 = ratio_cubed / _signed_floor(ratio_cubed + self.cv1**3, epsilon)
-        eddy_kinematic = jnp.where(working > 0.0, working * fv1, 0.0)
-        eddy_viscosity = density_ * jnp.maximum(eddy_kinematic, 0.0)
-        rotation = 0.5 * (velocity_gradient_ - jnp.swapaxes(velocity_gradient_, -1, -2))
-        strain = jnp.sqrt(
-            jnp.maximum(2.0 * jnp.sum(rotation * rotation, axis=(-2, -1)), 0.0)
+        density_, molecular, working, velocity_gradient_, gradient, distance = (
+            _validate_sa_inputs(
+                density,
+                molecular_kinematic_viscosity,
+                working_variable,
+                velocity_gradient,
+                working_variable_gradient,
+                wall_distance,
+            )
         )
-        fv2 = 1.0 - ratio / _signed_floor(1.0 + ratio * fv1, epsilon)
-        s_bar = working * fv2 / (self.kappa**2 * safe_distance_squared)
-        ordinary = strain + s_bar
-        denominator = (self.cv3 - 2.0 * self.cv2) * strain - s_bar
-        corrected = strain + strain * (
-            self.cv2**2 * strain + self.cv3 * s_bar
-        ) / _signed_floor(denominator, epsilon)
-        modified_strain = jnp.where(s_bar >= -self.cv2 * strain, ordinary, corrected)
-        modified_strain = jnp.maximum(modified_strain, tiny)
-        r = jnp.clip(
-            working / (modified_strain * self.kappa**2 * safe_distance_squared),
-            0.0,
-            10.0,
-        )
-        g = r + self.cw2 * (r**6 - r)
-        fw = g * ((1.0 + self.cw3**6) / (g**6 + self.cw3**6)) ** (1.0 / 6.0)
+        denom_floor = _denominator_floor(density_.dtype)
+        zero = jnp.zeros_like(working)
+        one = jnp.ones_like(working)
         positive = working >= 0.0
+        positive_working = jnp.where(positive, working, zero)
+        positive_molecular = jnp.where(molecular > 0.0, molecular, zero)
+        molecular_active = molecular > denom_floor
+        ratio = jnp.where(
+            molecular_active,
+            working / jnp.where(molecular_active, molecular, one),
+            zero,
+        )
+        cv1_nu = self.cv1 * positive_molecular
+        fv1_peak = jnp.maximum(positive_working, cv1_nu)
+        fv1_active = (positive_working > 0.0) & (fv1_peak > denom_floor)
+        fv1_scale = jax.lax.stop_gradient(jnp.where(fv1_active, fv1_peak, one))
+        w_cubed = (positive_working / fv1_scale) ** 3
+        nu_cubed = (cv1_nu / fv1_scale) ** 3
+        fv1 = jnp.where(
+            fv1_active,
+            w_cubed / jnp.where(fv1_active, w_cubed + nu_cubed, one),
+            zero,
+        )
+        eddy_viscosity = density_ * (positive_working * fv1)
+        rotation = 0.5 * (velocity_gradient_ - jnp.swapaxes(velocity_gradient_, -1, -2))
+        strain = _safe_sqrt(2.0 * jnp.sum(rotation * rotation, axis=(-2, -1)))
+        fv2_denom = positive_molecular + positive_working * fv1
+        fv2_active = fv2_denom > denom_floor
+        fv2 = jnp.where(
+            fv2_active,
+            1.0 - positive_working / jnp.where(fv2_active, fv2_denom, one),
+            one,
+        )
+        modified_strain, fw = self._modified_strain_and_fw(
+            strain, positive, positive_working, fv2, distance, denom_floor
+        )
+        match self.variant:
+            case "sa-negative-noft2":
+                ft2 = zero
+            case "sa-negative":
+                ft2_ratio = _bounded_positive_ratio(
+                    positive_working, positive_molecular, jnp.full_like(working, 40.0)
+                )
+                ft2 = self.ct3 * jnp.exp(-self.ct4 * ft2_ratio**2)
+            case _:
+                assert_never(self.variant)
         production = jnp.where(
             positive,
-            self.cb1 * modified_strain * working,
+            self.cb1 * (1.0 - ft2) * modified_strain * positive_working,
             self.cb1 * (1.0 - self.ct3) * strain * working,
         )
+        dist_active = distance > denom_floor
+        scaled_working = jnp.where(
+            dist_active,
+            working / jnp.where(dist_active, distance, one),
+            zero,
+        )
+        scaled_working_squared = scaled_working * scaled_working
         destruction = jnp.where(
             positive,
-            self.cw1 * fw * (working / jnp.maximum(distance, tiny)) ** 2,
-            -self.cw1 * (working / jnp.maximum(distance, tiny)) ** 2,
+            (self.cw1 * fw - (self.cb1 / self.kappa**2) * ft2) * scaled_working_squared,
+            -self.cw1 * scaled_working_squared,
         )
         cross_diffusion = self.cb2 / self.sigma * jnp.sum(gradient * gradient, axis=-1)
         source = production - destruction + cross_diffusion
@@ -276,9 +462,13 @@ class SpalartAllmarasNegativePlan(StrictModule, NonTrainableState):
         )
 
 
+@final
 class SpalartAllmarasCompressibleSystem(
+    AbstractCharacteristicSystem,
     AbstractAdmissibleSystem,
     AbstractNormalReflectionSystem,
+    AbstractNormalCharacteristicSystem,
+    AbstractNormalFrameSystem,
     AbstractEntropyDiffusionSystem,
 ):
     """Canonical homogeneous-mixture Navier-Stokes plus one SA-neg density."""
@@ -296,8 +486,6 @@ class SpalartAllmarasCompressibleSystem(
         model_ = SpalartAllmarasNegativePlan() if model is None else model
         if base.favre_les is not None:
             raise ValueError("SA-neg and Favre LES cannot share one canonical state.")
-        if not isinstance(model_, SpalartAllmarasNegativePlan):
-            raise TypeError("model must be SpalartAllmarasNegativePlan.")
         self.base = base
         self.model = model_
         self.dimension = base.dimension
@@ -466,6 +654,88 @@ class SpalartAllmarasCompressibleSystem(
         gas = self.base.reflect_normal_state(self.gas_state(value), normal)
         return value.at[..., : self.base.component_count].set(gas)
 
+    def rotate_state_to_normal_frame(self, state: Array, normal: Array, /) -> Array:
+        value = self._check_state(state, "SA-neg state")
+        gas = self.base.rotate_state_to_normal_frame(self.gas_state(value), normal)
+        return value.at[..., : self.base.component_count].set(gas)
+
+    def rotate_flux_to_normal_frame(self, flux: Array, normal: Array, /) -> Array:
+        value = self._check_state(flux, "SA-neg normal flux")
+        gas = self.base.rotate_flux_to_normal_frame(self.gas_state(value), normal)
+        return value.at[..., : self.base.component_count].set(gas)
+
+    def rotate_flux_from_normal_frame(self, flux: Array, normal: Array, /) -> Array:
+        value = self._check_state(flux, "SA-neg normal flux")
+        gas = self.base.rotate_flux_from_normal_frame(self.gas_state(value), normal)
+        return value.at[..., : self.base.component_count].set(gas)
+
+    def normal_eigensystem(
+        self,
+        left: Array,
+        right: Array,
+        normal: Array,
+        args: Any = None,
+        /,
+    ) -> tuple[Array, Array, Array]:
+        left_value = self._check_state(left, "Left state")
+        right_value = self._check_state(right, "Right state")
+        if left_value.shape != right_value.shape:
+            raise ValueError("Characteristic states must have matching shapes.")
+        left_gas_state = self.gas_state(left_value)
+        right_gas_state = self.gas_state(right_value)
+        left_gas, right_gas, speeds_gas = self.base.normal_eigensystem(
+            left_gas_state, right_gas_state, normal, args
+        )
+        normal_value = jnp.asarray(normal, dtype=left_value.dtype)
+        expected_normal_shape = left_value.shape[:-1] + (self.dimension,)
+        if normal_value.shape != expected_normal_shape:
+            normal_value = jnp.broadcast_to(normal_value, expected_normal_shape)
+        left_velocity = left_gas_state[..., self.momentum_slice] / jnp.maximum(
+            self.density(left_value)[..., None], self.density_floor
+        )
+        right_velocity = right_gas_state[..., self.momentum_slice] / jnp.maximum(
+            self.density(right_value)[..., None], self.density_floor
+        )
+        average_velocity = 0.5 * (left_velocity + right_velocity)
+        normal_velocity = contract(
+            "...d,...d->...", average_velocity, normal_value, backend="jax"
+        )
+        nu_average = 0.5 * (
+            self.working_variable(left_value) + self.working_variable(right_value)
+        )
+        batch_shape = left_value.shape[:-1]
+        n_base = self.base.component_count
+        n_full = self.component_count
+        species_count = self.species_count
+        right_full = jnp.zeros(batch_shape + (n_full, n_full), dtype=right_gas.dtype)
+        right_full = right_full.at[..., :n_base, :n_base].set(right_gas)
+        right_full = right_full.at[..., n_base, :n_base].set(
+            nu_average[..., None] * jnp.sum(right_gas[..., :species_count, :], axis=-2)
+        )
+        right_full = right_full.at[..., n_base, n_base].set(1.0)
+        left_full = jnp.zeros(batch_shape + (n_full, n_full), dtype=left_gas.dtype)
+        left_full = left_full.at[..., :n_base, :n_base].set(left_gas)
+        left_full = left_full.at[..., n_base, :species_count].set(-nu_average[..., None])
+        left_full = left_full.at[..., n_base, n_base].set(1.0)
+        speeds_full = jnp.concatenate((speeds_gas, normal_velocity[..., None]), axis=-1)
+        return left_full, right_full, speeds_full
+
+    def eigensystem(
+        self,
+        left: Array,
+        right: Array,
+        axis: int,
+        args: Any = None,
+        /,
+    ) -> tuple[Array, Array, Array]:
+        axis_value = int(axis)
+        if axis_value < 0 or axis_value >= self.dimension:
+            raise ValueError("axis is outside the physical dimension.")
+        left_value = self._check_state(left, "Left state")
+        normal = jax.nn.one_hot(axis_value, self.dimension, dtype=left_value.dtype)
+        normal = jnp.broadcast_to(normal, left_value.shape[:-1] + (self.dimension,))
+        return self.normal_eigensystem(left_value, right, normal, args)
+
     def admissible(self, state: Array, /) -> Array:
         value = self._check_state(state, "SA-neg state")
         gas = self.gas_state(value)
@@ -528,7 +798,9 @@ class SpalartAllmarasCompressibleSystem(
             args.wall_distance,
         )
         divergence = jnp.trace(velocity_gradient, axis1=-2, axis2=-1)
-        identity = jnp.eye(self.dimension, dtype=value.dtype)
+        identity = jnp.eye(self.dimension, dtype=value.dtype).reshape(
+            (1,) * (value.ndim - 1) + (self.dimension, self.dimension)
+        )
         deviatoric = (
             velocity_gradient
             + jnp.swapaxes(velocity_gradient, -1, -2)
@@ -651,4 +923,5 @@ __all__ = [
     "SpalartAllmarasCompressibleSystem",
     "SpalartAllmarasEvaluation",
     "SpalartAllmarasNegativePlan",
+    "SpalartAllmarasVariant",
 ]

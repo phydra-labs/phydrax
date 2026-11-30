@@ -70,6 +70,18 @@ def _cross2(left: Array, right: Array, /) -> Array:
     return left[..., 0] * right[..., 1] - left[..., 1] * right[..., 0]
 
 
+def _quad_face_area_and_center(
+    p00: Array,
+    p01: Array,
+    p10: Array,
+    p11: Array,
+    /,
+) -> tuple[Array, Array]:
+    first = jnp.cross(p10 - p00, p11 - p00)
+    second = jnp.cross(p11 - p00, p01 - p00)
+    return 0.5 * (first + second), 0.25 * (p00 + p01 + p10 + p11)
+
+
 def _cell_geometry(
     vertices: Array, cell_shape: tuple[int, ...], /
 ) -> tuple[Array, Array]:
@@ -104,9 +116,6 @@ def _cell_geometry(
     if dimension != 3:
         raise ValueError("Mapped finite volumes support one, two, or three dimensions.")
 
-    def tetra(a: Array, b: Array, c: Array, d: Array) -> Array:
-        return jnp.linalg.det(jnp.stack((b - a, c - a, d - a), axis=-1)) / 6.0
-
     p000 = corners[(0, 0, 0)]
     p100 = corners[(1, 0, 0)]
     p010 = corners[(0, 1, 0)]
@@ -115,24 +124,28 @@ def _cell_geometry(
     p101 = corners[(1, 0, 1)]
     p011 = corners[(0, 1, 1)]
     p111 = corners[(1, 1, 1)]
-    parts = (
-        tetra(p000, p100, p010, p001),
-        tetra(p100, p110, p010, p111),
-        tetra(p100, p010, p001, p111),
-        tetra(p100, p001, p101, p111),
-        tetra(p010, p001, p111, p011),
+    # Exact discrete-GCL trilinear hex volume: V = (1/3) sum_f S_f^out . (x_f - x_c).
+    # Because the 6 bilinear face area vectors sum identically to zero, subtracting
+    # cell center preserves exact volume while avoiding cancellation far from the origin.
+    face_specs = (
+        (1.0, p100, p101, p110, p111),
+        (-1.0, p000, p001, p010, p011),
+        (-1.0, p010, p011, p110, p111),
+        (1.0, p000, p001, p100, p101),
+        (1.0, p001, p011, p101, p111),
+        (-1.0, p000, p010, p100, p110),
     )
-    volume = sum(jnp.abs(part) for part in parts)
-    orientation = jnp.linalg.det(
-        jnp.stack(
-            (
-                0.25 * (p100 + p110 + p101 + p111 - p000 - p010 - p001 - p011),
-                0.25 * (p010 + p110 + p011 + p111 - p000 - p100 - p001 - p101),
-                0.25 * (p001 + p101 + p011 + p111 - p000 - p100 - p010 - p110),
-            ),
-            axis=-1,
+    divergence_sum = jnp.zeros(cell_shape, dtype=vertices.dtype)
+    for sign, q00, q01, q10, q11 in face_specs:
+        area, face_center = _quad_face_area_and_center(q00, q01, q10, q11)
+        divergence_sum = divergence_sum + jnp.sum(
+            (sign * area) * (face_center - center), axis=-1
         )
-    )
+    volume = divergence_sum / 3.0
+    e0 = 0.25 * (p100 + p110 + p101 + p111 - p000 - p010 - p001 - p011)
+    e1 = 0.25 * (p010 + p110 + p011 + p111 - p000 - p100 - p001 - p101)
+    e2 = 0.25 * (p001 + p101 + p011 + p111 - p000 - p100 - p010 - p110)
+    orientation = jnp.sum(e0 * jnp.cross(e1, e2), axis=-1)
     volume = eqx.error_if(
         volume,
         jnp.any(~jnp.isfinite(volume) | (volume <= 0.0) | (orientation <= 0.0)),
@@ -148,6 +161,7 @@ def _face_geometry(
     /,
     *,
     include_periodic_endpoint: bool = False,
+    allow_degenerate_faces: bool = False,
 ) -> tuple[Array, Array, Array]:
     dimension = len(base.cell_shape)
     tangential = tuple(index for index in range(dimension) if index != axis)
@@ -169,7 +183,7 @@ def _face_geometry(
     corners = tuple(face_corner(bits) for bits in product((0, 1), repeat=dimension - 1))
     center = jnp.mean(jnp.stack(corners, axis=0), axis=0)
     if dimension == 1:
-        area_vector = jnp.ones(center.shape)
+        area_vector = jnp.ones(center.shape, dtype=center.dtype)
     elif dimension == 2:
         tangent = corners[1] - corners[0]
         area_vector = (
@@ -179,9 +193,7 @@ def _face_geometry(
         )
     else:
         p00, p01, p10, p11 = corners
-        first = jnp.cross(p10 - p00, p11 - p00)
-        second = jnp.cross(p11 - p00, p01 - p00)
-        area_vector = 0.5 * (first + second)
+        area_vector, _ = _quad_face_area_and_center(p00, p01, p10, p11)
         if axis == 1:
             area_vector = -area_vector
     if base.grid.structured_axes[axis].periodic and not include_periodic_endpoint:
@@ -189,19 +201,76 @@ def _face_geometry(
         keep[axis] = slice(0, base.face_layouts[axis].shape[axis])
         center = center[tuple(keep)]
         area_vector = area_vector[tuple(keep)]
-    measure = jnp.linalg.norm(area_vector, axis=-1)
-    measure = eqx.error_if(
-        measure,
-        jnp.any(~jnp.isfinite(measure) | (measure <= 0.0)),
-        "Mapped finite-volume faces require finite positive measure.",
-    )
+    area_sq = jnp.sum(area_vector * area_vector, axis=-1)
+    if allow_degenerate_faces:
+        nonzero = area_sq > 0.0
+        safe_sq = jnp.where(nonzero, area_sq, jnp.ones_like(area_sq))
+        measure = jnp.where(nonzero, jnp.sqrt(safe_sq), jnp.zeros_like(area_sq))
+        measure = eqx.error_if(
+            measure,
+            jnp.any(~jnp.isfinite(measure) | (measure < 0.0)),
+            "Mapped finite-volume faces require finite non-negative measure.",
+        )
+    else:
+        measure = jnp.sqrt(area_sq)
+        measure = eqx.error_if(
+            measure,
+            jnp.any(~jnp.isfinite(measure) | (measure <= 0.0)),
+            "Mapped finite-volume faces require finite positive measure.",
+        )
     return center, measure, area_vector
+
+
+def evaluate_mapped_finite_volume_geometry_from_vertices(
+    reference: FiniteVolumeDiscretization,
+    vertices: ArrayLike,
+    /,
+    *,
+    allow_degenerate_faces: bool = False,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    tuple[Array, ...],
+    tuple[Array, ...],
+    tuple[Array, ...],
+]:
+    """Pure fixed-topology mapped geometry directly from physical vertices."""
+    if not isinstance(reference, FiniteVolumeDiscretization):
+        raise TypeError("Mapped geometry evaluation requires reference geometry.")
+    vertices_ = jnp.asarray(vertices)
+    dimension = len(reference.cell_shape)
+    expected_shape = tuple(count + 1 for count in reference.cell_shape) + (dimension,)
+    if vertices_.shape != expected_shape:
+        raise ValueError(
+            f"Mapped vertices must have shape {expected_shape}; got {vertices_.shape}."
+        )
+    cell_centers, cell_volumes = _cell_geometry(vertices_, reference.cell_shape)
+    face_geometry = tuple(
+        _face_geometry(
+            vertices_,
+            reference,
+            axis,
+            allow_degenerate_faces=allow_degenerate_faces,
+        )
+        for axis in range(dimension)
+    )
+    return (
+        vertices_,
+        cell_centers,
+        cell_volumes,
+        tuple(value[0] for value in face_geometry),
+        tuple(value[1] for value in face_geometry),
+        tuple(value[2] for value in face_geometry),
+    )
 
 
 def evaluate_mapped_finite_volume_geometry(
     reference: FiniteVolumeDiscretization,
     coordinate_map: CoordinateMap,
     /,
+    *,
+    allow_degenerate_faces: bool = False,
 ) -> tuple[
     Array,
     Array,
@@ -218,18 +287,10 @@ def evaluate_mapped_finite_volume_geometry(
             "Mapped geometry evaluation requires reference geometry and a map."
         )
     vertices = _mapped_vertices(reference, coordinate_map)
-    cell_centers, cell_volumes = _cell_geometry(vertices, reference.cell_shape)
-    face_geometry = tuple(
-        _face_geometry(vertices, reference, axis)
-        for axis in range(len(reference.cell_shape))
-    )
-    return (
+    return evaluate_mapped_finite_volume_geometry_from_vertices(
+        reference,
         vertices,
-        cell_centers,
-        cell_volumes,
-        tuple(value[0] for value in face_geometry),
-        tuple(value[1] for value in face_geometry),
-        tuple(value[2] for value in face_geometry),
+        allow_degenerate_faces=allow_degenerate_faces,
     )
 
 
@@ -247,18 +308,33 @@ class MappedPeriodicSeam(StrictModule, NonTrainableState):
         points = jnp.asarray(coordinates)
         rotation = self.rotation.T if inverse else self.rotation
         shifted = points - self.translation if inverse else points
-        mapped = jnp.matmul(shifted, rotation.T)
+        mapped = shifted @ rotation.T
         return mapped if inverse else mapped + self.translation
 
-    def transform_conserved(self, state: ArrayLike, /, *, inverse: bool = False) -> Array:
-        """Rotate the momentum block of a density-momentum-energy state."""
+    def transform_conserved(
+        self,
+        state: ArrayLike,
+        /,
+        *,
+        inverse: bool = False,
+        momentum_slice: slice | None = None,
+    ) -> Array:
+        """Rotate the momentum block of a conserved state."""
         value = jnp.asarray(state)
         dimension = self.rotation.shape[0]
-        if value.shape[-1] < dimension + 1:
-            raise ValueError("Conserved state does not contain a momentum block.")
+        target_slice = (
+            slice(1, dimension + 1) if momentum_slice is None else momentum_slice
+        )
+        if not isinstance(target_slice, slice):
+            raise TypeError("momentum_slice must be a slice or None.")
+        start, stop, step = target_slice.indices(value.shape[-1])
+        if step != 1 or stop - start != dimension:
+            raise ValueError(
+                "Conserved state does not contain a matching momentum block."
+            )
         rotation = self.rotation.T if inverse else self.rotation
-        momentum = jnp.matmul(value[..., 1 : dimension + 1], rotation.T)
-        return value.at[..., 1 : dimension + 1].set(momentum)
+        momentum = value[..., target_slice] @ rotation.T
+        return value.at[..., target_slice].set(momentum)
 
 
 class MappedPeriodicSeamPlan(StrictModule, NonTrainableState):
@@ -325,6 +401,7 @@ class MappedPeriodicSeamPlan(StrictModule, NonTrainableState):
             discretization.reference,
             axis,
             include_periodic_endpoint=True,
+            allow_degenerate_faces=discretization.allow_degenerate_faces,
         )
         upper_index = centers.shape[axis] - 1
         lower_centers = np.asarray(jax.device_get(jnp.take(centers, 0, axis=axis)))
@@ -346,8 +423,26 @@ class MappedPeriodicSeamPlan(StrictModule, NonTrainableState):
         upper_area = np.asarray(
             jax.device_get(jnp.take(area_vectors, upper_index, axis=axis))
         )
-        lower_normal = -lower_area / lower_measure[..., None]
-        upper_normal = upper_area / upper_measure[..., None]
+        if discretization.allow_degenerate_faces:
+            lower_active = lower_measure > self.tolerance
+            upper_active = upper_measure > self.tolerance
+            if not np.array_equal(lower_active, upper_active):
+                raise ValueError("Mapped periodic seam degenerate faces do not match.")
+            active = lower_active & upper_active
+        else:
+            active = np.ones(lower_measure.shape, dtype=np.bool_)
+        lower_safe = np.where(active, lower_measure, 1.0)
+        upper_safe = np.where(active, upper_measure, 1.0)
+        lower_normal = np.where(
+            active[..., None],
+            -lower_area / lower_safe[..., None],
+            0.0,
+        )
+        upper_normal = np.where(
+            active[..., None],
+            upper_area / upper_safe[..., None],
+            0.0,
+        )
         mapped_normal = lower_normal @ np.asarray(self.rotation).T
         if not np.allclose(mapped_normal, -upper_normal, atol=self.tolerance, rtol=0.0):
             raise ValueError("Mapped periodic seam normals do not oppose.")
@@ -365,7 +460,7 @@ class MappedPeriodicSeamPlan(StrictModule, NonTrainableState):
         )
         seam_distance = np.sum((mapped_lower - upper_cells) * upper_normal, axis=-1)
         seam_distance += np.sum((lower_centers - lower_cells) * lower_normal, axis=-1)
-        if np.any(~np.isfinite(seam_distance)) or np.any(seam_distance <= 0.0):
+        if np.any(~np.isfinite(seam_distance)) or np.any(active & (seam_distance <= 0.0)):
             raise ValueError("Mapped periodic seam distance must be positive and finite.")
         return MappedPeriodicSeam(
             axis=self.axis,
@@ -387,6 +482,7 @@ class MappedFiniteVolumePlan(AbstractDiscretizationPlan):
     coordinate_map: CoordinateMap = eqx.field(static=True)
     mapping_id: str = eqx.field(static=True)
     periodic_seams: tuple[MappedPeriodicSeamPlan, ...]
+    allow_degenerate_faces: bool = eqx.field(static=True)
     key: DiscretizationKey
     capabilities: tuple[DiscretizationCapability, ...] = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
@@ -399,11 +495,15 @@ class MappedFiniteVolumePlan(AbstractDiscretizationPlan):
         *,
         mapping_id: str,
         periodic_seams: tuple[MappedPeriodicSeamPlan, ...] = (),
+        allow_degenerate_faces: bool = False,
     ) -> None:
         if not isinstance(reference, FiniteVolumeDiscretization) or not callable(
             coordinate_map
         ):
             raise TypeError("Mapped finite volumes require reference geometry and a map.")
+        if not isinstance(allow_degenerate_faces, (bool, np.bool_)):
+            raise TypeError("allow_degenerate_faces must be a Boolean.")
+        allow_degenerate = bool(allow_degenerate_faces)
         identifier = str(mapping_id)
         if not identifier:
             raise ValueError("mapping_id must be non-empty.")
@@ -424,6 +524,7 @@ class MappedFiniteVolumePlan(AbstractDiscretizationPlan):
         self.coordinate_map = coordinate_map
         self.mapping_id = identifier
         self.periodic_seams = seams
+        self.allow_degenerate_faces = allow_degenerate
         self.key = reference.key
         self.capabilities = reference.capabilities
         self.plan_id = canonical_fingerprint(
@@ -432,6 +533,7 @@ class MappedFiniteVolumePlan(AbstractDiscretizationPlan):
                 "reference": reference.prepared_id,
                 "mapping": identifier,
                 "periodic_seams": tuple(seam.seam_id for seam in seams),
+                "allow_degenerate_faces": allow_degenerate,
             }
         )
 
@@ -469,6 +571,7 @@ class MappedFiniteVolumeDiscretization(AbstractPreparedDiscretization):
     mapped_vertices: Array
     mapping_id: str = eqx.field(static=True)
     periodic_seams: tuple[MappedPeriodicSeam, ...]
+    allow_degenerate_faces: bool = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -479,6 +582,7 @@ class MappedFiniteVolumeDiscretization(AbstractPreparedDiscretization):
         numeric_version: str = "0",
     ) -> None:
         reference = plan.reference
+        allow_degenerate = plan.allow_degenerate_faces
         (
             vertices,
             cell_centers,
@@ -486,7 +590,11 @@ class MappedFiniteVolumeDiscretization(AbstractPreparedDiscretization):
             face_centers,
             face_measures,
             face_area_vectors,
-        ) = evaluate_mapped_finite_volume_geometry(reference, plan.coordinate_map)
+        ) = evaluate_mapped_finite_volume_geometry(
+            reference,
+            plan.coordinate_map,
+            allow_degenerate_faces=allow_degenerate,
+        )
         component_count = reference.component_count
         cell_shape = reference.cell_shape + (component_count,)
         cell_space = DiscreteFieldSpace(
@@ -522,7 +630,15 @@ class MappedFiniteVolumeDiscretization(AbstractPreparedDiscretization):
                     layout.shape + (component_count,),
                     pairing=DiagonalPairing(
                         jnp.broadcast_to(
-                            face_measures[axis][..., None],
+                            (
+                                jnp.where(
+                                    face_measures[axis] > 0.0,
+                                    face_measures[axis],
+                                    jnp.ones_like(face_measures[axis]),
+                                )
+                                if allow_degenerate
+                                else face_measures[axis]
+                            )[..., None],
                             layout.shape + (component_count,),
                         )
                     ),
@@ -546,6 +662,11 @@ class MappedFiniteVolumeDiscretization(AbstractPreparedDiscretization):
                     reference.support.support_id,
                     layout.entity_set_id,
                     face_measures[axis].reshape((-1,)),
+                    active_mask=(
+                        (face_measures[axis] > 0.0).reshape((-1,))
+                        if allow_degenerate
+                        else None
+                    ),
                 )
                 for axis, layout in enumerate(reference.face_layouts)
             ),
@@ -606,6 +727,7 @@ class MappedFiniteVolumeDiscretization(AbstractPreparedDiscretization):
         self.reference = reference
         self.mapped_vertices = vertices
         self.mapping_id = plan.mapping_id
+        self.allow_degenerate_faces = allow_degenerate
         self.periodic_seams = tuple(seam.prepare(self) for seam in plan.periodic_seams)
 
     @property
@@ -620,18 +742,138 @@ class MappedFiniteVolumeDiscretization(AbstractPreparedDiscretization):
     def state_shape(self) -> tuple[int, ...]:
         return self.cell_shape + (self.component_count,)
 
+    def with_vertices(self, vertices: ArrayLike, /) -> "MappedFiniteVolumeDiscretization":
+        """Refresh mapped control-volume geometry purely in JAX from new vertices."""
+        (
+            mapped_vertices,
+            cell_centers,
+            cell_volumes,
+            face_centers,
+            face_measures,
+            face_area_vectors,
+        ) = evaluate_mapped_finite_volume_geometry_from_vertices(
+            self.reference,
+            vertices,
+            allow_degenerate_faces=self.allow_degenerate_faces,
+        )
+        cell_space = _update_field_space_weights(
+            self.cell_space,
+            jnp.broadcast_to(cell_volumes[..., None], self.state_shape),
+        )
+        face_spaces = tuple(
+            _update_field_space_weights(
+                space,
+                jnp.broadcast_to(
+                    (
+                        jnp.where(
+                            face_measures[axis] > 0.0,
+                            face_measures[axis],
+                            jnp.ones_like(face_measures[axis]),
+                        )
+                        if self.allow_degenerate_faces
+                        else face_measures[axis]
+                    )[..., None],
+                    self.face_layouts[axis].shape + (self.component_count,),
+                ),
+            )
+            for axis, space in enumerate(self.face_spaces)
+        )
+        field_spaces = (cell_space, *face_spaces)
+        measures = (
+            _update_discrete_measure(self.measures[0], cell_volumes, None),
+            *tuple(
+                _update_discrete_measure(
+                    self.measures[1 + axis],
+                    face_measures[axis],
+                    (face_measures[axis] > 0.0) if self.allow_degenerate_faces else None,
+                )
+                for axis in range(len(self.face_layouts))
+            ),
+        )
+        return eqx.tree_at(
+            lambda item: (
+                item.mapped_vertices,
+                item.cell_centers,
+                item.cell_volumes,
+                item.face_centers,
+                item.face_measures,
+                item.face_area_vectors,
+                item.cell_space,
+                item.face_spaces,
+                item.field_spaces,
+                item.measures,
+            ),
+            self,
+            (
+                mapped_vertices,
+                cell_centers,
+                cell_volumes,
+                face_centers,
+                face_measures,
+                face_area_vectors,
+                cell_space,
+                face_spaces,
+                field_spaces,
+                measures,
+            ),
+        )
+
     def outward_normal(self, axis: int, side: str, /) -> Array:
-        if not 0 <= int(axis) < len(self.cell_shape) or side not in (
+        if not 0 <= axis < len(self.cell_shape) or side not in (
             "lower",
             "upper",
         ):
             raise ValueError("axis and side must identify one mapped boundary.")
-        axis_ = int(axis)
-        index = 0 if side == "lower" else self.face_layouts[axis_].shape[axis_] - 1
-        area_vector = jnp.take(self.face_area_vectors[axis_], index, axis=axis_)
-        measure = jnp.take(self.face_measures[axis_], index, axis=axis_)
+        index = 0 if side == "lower" else self.face_layouts[axis].shape[axis] - 1
+        area_vector = jnp.take(self.face_area_vectors[axis], index, axis=axis)
+        measure = jnp.take(self.face_measures[axis], index, axis=axis)
         sign = -1.0 if side == "lower" else 1.0
+        if self.allow_degenerate_faces:
+            nonzero = measure > 0.0
+            safe_measure = jnp.where(nonzero, measure, jnp.ones_like(measure))
+            fallback = jnp.broadcast_to(
+                sign
+                * jax.nn.one_hot(axis, len(self.cell_shape), dtype=area_vector.dtype),
+                area_vector.shape,
+            )
+            return jnp.where(
+                nonzero[..., None],
+                sign * area_vector / safe_measure[..., None],
+                fallback,
+            )
         return sign * area_vector / measure[..., None]
+
+
+def _update_field_space_weights(
+    space: DiscreteFieldSpace, weights: Array, /
+) -> DiscreteFieldSpace:
+    vector_space = space.vector_space
+    if not isinstance(vector_space, ArraySpace) or not isinstance(
+        vector_space.pairing, DiagonalPairing
+    ):
+        raise RuntimeError("Mapped FV space requires ArraySpace with DiagonalPairing.")
+    pairing = eqx.tree_at(lambda item: item.weights, vector_space.pairing, weights)
+    updated_vs = eqx.tree_at(lambda item: item.pairing, vector_space, pairing)
+    return eqx.tree_at(lambda item: item.vector_space, space, updated_vs)
+
+
+def _update_discrete_measure(
+    measure: DiscreteMeasure,
+    weights: Array,
+    active_mask: Array | None,
+    /,
+) -> DiscreteMeasure:
+    flat_weights = weights.reshape((-1,))
+    mask = measure.active_mask if active_mask is None else active_mask.reshape((-1,))
+    total = jnp.sum(
+        jnp.where(mask, flat_weights, jnp.zeros((), dtype=flat_weights.dtype)),
+        dtype=measure.total_mass.dtype,
+    )
+    return eqx.tree_at(
+        lambda item: (item.weights, item.active_mask, item.total_mass),
+        measure,
+        (flat_weights, mask, total),
+    )
 
 
 __all__ = [
@@ -640,4 +882,5 @@ __all__ = [
     "MappedPeriodicSeam",
     "MappedPeriodicSeamPlan",
     "evaluate_mapped_finite_volume_geometry",
+    "evaluate_mapped_finite_volume_geometry_from_vertices",
 ]
