@@ -314,24 +314,39 @@ class _BlockedScalarWeakOperator3D(_AbstractCostedLinearOperator):
                     kernel_values,
                     backend="jax",
                 )
-                pair_matrix = jnp.where(active, pair_matrix, 0.0)
+                pair_matrix = jnp.where(
+                    active, pair_matrix, jnp.zeros((), dtype=pair_matrix.dtype)
+                )
+                zero_v = jnp.zeros((), dtype=vector.dtype)
                 if transpose:
                     contribution = ein.contract(
                         "ts,t->s",
                         pair_matrix,
-                        vector[safe_targets] * target_valid,
+                        jnp.where(target_valid, vector[safe_targets], zero_v),
                         backend="jax",
                     )
-                    output = output.at[safe_sources].add(contribution * source_valid)
+                    output = output.at[safe_sources].add(
+                        jnp.where(
+                            source_valid,
+                            contribution,
+                            jnp.zeros((), dtype=contribution.dtype),
+                        )
+                    )
                 else:
                     accumulator = accumulator + ein.contract(
                         "ts,s->t",
                         pair_matrix,
-                        vector[safe_sources] * source_valid,
+                        jnp.where(source_valid, vector[safe_sources], zero_v),
                         backend="jax",
                     )
             if not transpose:
-                output = output.at[safe_targets].add(accumulator * target_valid)
+                output = output.at[safe_targets].add(
+                    jnp.where(
+                        target_valid,
+                        accumulator,
+                        jnp.zeros((), dtype=accumulator.dtype),
+                    )
+                )
         return output
 
     def mv(self, vector: ArrayLike, /) -> Array:

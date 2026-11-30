@@ -3392,7 +3392,9 @@ def _dense_svd_least_squares_value(
     left, singular_values, right_adjoint, retained = jax.lax.stop_gradient(
         (state.u, state.singular_values, state.vh, state.retained)
     )
-    weighted_rhs = rhs if weights is None else weights[..., :, None] * rhs
+    weighted_rhs = (
+        rhs if weights is None else weights.astype(rhs.dtype)[..., :, None] * rhs
+    )
     padding = design.shape[-2] - weighted_rhs.shape[-2]
     if padding:
         weighted_rhs = jnp.concatenate(
@@ -3415,7 +3417,10 @@ def _dense_svd_least_squares_value(
         state.hermitian,
     )
     if state.source_inverse_square_root is not None:
-        solution = state.source_inverse_square_root[..., :, None] * solution
+        solution = (
+            state.source_inverse_square_root.astype(solution.dtype)[..., :, None]
+            * solution
+        )
     # The executed value is kept bit-for-bit; only its tangent comes from A_w^+.
     return jax.lax.stop_gradient(initial) + (solution - jax.lax.stop_gradient(solution))
 

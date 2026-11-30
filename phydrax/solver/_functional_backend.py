@@ -75,6 +75,7 @@ class _GradientBackend:
             resume=config.resume,
             accepted_update_hook=config.accepted_update_hook,
             target_policy=config.target_policy,
+            residual_linearization_policy=config.residual_linearization_policy,
         )
 
 
@@ -221,6 +222,13 @@ def solve(
     if config.target_policy is not None and not isinstance(backend, _GradientBackend):
         raise ValueError(
             "Target policies are supported only by functional gradient backends."
+        )
+    if config.residual_linearization_policy is not None and not isinstance(
+        backend, _GradientBackend
+    ):
+        raise ValueError(
+            "residual_linearization_policy is supported only by functional "
+            "least-squares backends."
         )
     if (config.training is not None or config.resume) and isinstance(
         backend, _EvolutionBackend

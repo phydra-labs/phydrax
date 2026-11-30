@@ -32,6 +32,16 @@ from ._core import (
     TrialSpaceCertificate,
     TrialValidityRegion,
 )
+from ._global_relation_tests import (
+    DispersionExponentialTestBasis,
+    evaluate_trefftz_traces,
+    ModifiedHelmholtzRadialBasis,
+    PolygonExponentialTestBasis,
+    SeparatedHarmonicTestBasis,
+    SpaceTimeDispersionBasis,
+    SpaceTimeHeatRadialBasis,
+    SupportsTraceEvaluation,
+)
 from ._helmholtz import HelmholtzPlaneWaveBasis, sample_unit_directions
 from ._holomorphic import HolomorphicPolynomialPotential
 from ._holomorphic_composition import (
@@ -96,6 +106,7 @@ __all__ = [
     "ConstrainedMeromorphicPotential",
     "DiskHolomorphicTraceLift",
     "DiskHolomorphicTracePlan",
+    "DispersionExponentialTestBasis",
     "DomainHolomorphicCertificate",
     "HarmonicPolynomialBasis",
     "HarmonicPotential2D",
@@ -133,6 +144,7 @@ __all__ = [
     "MeromorphicLinearFrameCertificate",
     "MeromorphicMapCertificate",
     "MeromorphicVariableProjectionPlan",
+    "ModifiedHelmholtzRadialBasis",
     "MonogenicPolynomialBasis",
     "MultiIndex",
     "MultivariableHolomorphicPotentialProvider",
@@ -142,10 +154,15 @@ __all__ = [
     "PluriharmonicPotential",
     "PoleClearanceReport",
     "PoleSet",
+    "PolygonExponentialTestBasis",
     "PolyharmonicAlmansiBasis",
     "PreparedHolomorphicConstraintOperator",
     "ProjectedHolomorphicPotential",
+    "SeparatedHarmonicTestBasis",
     "SimilarityNormalization",
+    "SpaceTimeDispersionBasis",
+    "SpaceTimeHeatRadialBasis",
+    "SupportsTraceEvaluation",
     "TrainablePoleSet",
     "TrefftzResourceBudget",
     "TrefftzResourceEvidence",
@@ -156,6 +173,7 @@ __all__ = [
     "biharmonic_normal_derivative_functional",
     "biharmonic_robin_functional",
     "biharmonic_value_functional",
+    "evaluate_trefftz_traces",
     "holomorphic_period_functional",
     "plane_elasticity_displacement_functional",
     "plane_elasticity_stress_functional",

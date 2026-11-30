@@ -4,7 +4,8 @@
 
 from __future__ import annotations
 
-from typing import Any, ClassVar, Literal, TypeAlias
+from collections.abc import Callable
+from typing import Any, ClassVar, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -19,6 +20,7 @@ from phydrax._differentiation import (
 from phydrax._fingerprint import canonical_fingerprint
 from phydrax._holomorphic import HolomorphicJet
 from phydrax._holomorphic_linear import HolomorphicLinearFrame
+from phydrax._strict import StrictModule
 from phydrax._trainable import NonTrainableState
 from phydrax.equations.trefftz._holomorphic_constraints import (
     HolomorphicAffineCoefficientMap,
@@ -291,7 +293,7 @@ class HolomorphicBasisTrunk(AbstractBasisTrunk, NonTrainableState):
             raise ValueError(
                 f"Holomorphic query coordinates must end with {2 * dimension} entries."
             )
-        return values[..., :dimension] + 1j * values[..., dimension:]
+        return jax.lax.complex(values[..., :dimension], values[..., dimension:])
 
     def _transform_basis(self, basis: Array, /) -> Array:
         if self.mode == "unconstrained":
@@ -327,6 +329,38 @@ class HolomorphicBasisTrunk(AbstractBasisTrunk, NonTrainableState):
         basis = self.frame.basis_derivative(coordinates, multi_index)
         return basis @ coefficient_map.particular_coefficients
 
+    def _evaluate_basis_coordinates(
+        self,
+        coordinates: Array,
+        leading_shape: tuple[int, ...],
+        /,
+    ) -> Array:
+        complex_coordinates = self._complex_coordinates(coordinates)
+        certificate = self.frame.linear_frame_certificate()
+        dimension = certificate.complex_input_size
+        flat = complex_coordinates.reshape((-1, dimension))
+        basis = jax.vmap(lambda value: self.basis_derivative(value, (0,) * dimension))(
+            flat
+        )
+        return basis.reshape(
+            leading_shape + (certificate.complex_output_size, self.latent_size)
+        )
+
+    def _evaluate_offset_coordinates(
+        self,
+        coordinates: Array,
+        leading_shape: tuple[int, ...],
+        /,
+    ) -> Array:
+        complex_coordinates = self._complex_coordinates(coordinates)
+        certificate = self.frame.linear_frame_certificate()
+        dimension = certificate.complex_input_size
+        flat = complex_coordinates.reshape((-1, dimension))
+        offset = jax.vmap(lambda value: self.offset_derivative(value, (0,) * dimension))(
+            flat
+        )
+        return offset.reshape(leading_shape + (certificate.complex_output_size,))
+
     def evaluate(
         self,
         query: FunctionSamples,
@@ -336,16 +370,13 @@ class HolomorphicBasisTrunk(AbstractBasisTrunk, NonTrainableState):
         key: EvalKey = None,
     ) -> Array:
         del key
+        if not query.geometry_case_shape:
+            coordinates = query.coordinates_array(case_shape=())
+            shared = self._evaluate_basis_coordinates(coordinates, query.sample_shape)
+            return jnp.broadcast_to(shared, case_shape + shared.shape)
         coordinates = query.coordinates_array(case_shape=case_shape)
-        complex_coordinates = self._complex_coordinates(coordinates)
-        dimension = self.frame.linear_frame_certificate().complex_input_size
-        flat = complex_coordinates.reshape((-1, dimension))
-        basis = jax.vmap(lambda value: self.basis_derivative(value, (0,) * dimension))(
-            flat
-        )
-        output_size = self.frame.linear_frame_certificate().complex_output_size
-        return basis.reshape(
-            case_shape + query.sample_shape + (output_size, self.latent_size)
+        return self._evaluate_basis_coordinates(
+            coordinates, case_shape + query.sample_shape
         )
 
     def evaluate_offset(
@@ -357,15 +388,14 @@ class HolomorphicBasisTrunk(AbstractBasisTrunk, NonTrainableState):
         key: EvalKey = None,
     ) -> Array:
         del key
+        if not query.geometry_case_shape:
+            coordinates = query.coordinates_array(case_shape=())
+            shared = self._evaluate_offset_coordinates(coordinates, query.sample_shape)
+            return jnp.broadcast_to(shared, case_shape + shared.shape)
         coordinates = query.coordinates_array(case_shape=case_shape)
-        complex_coordinates = self._complex_coordinates(coordinates)
-        dimension = self.frame.linear_frame_certificate().complex_input_size
-        flat = complex_coordinates.reshape((-1, dimension))
-        offset = jax.vmap(lambda value: self.offset_derivative(value, (0,) * dimension))(
-            flat
+        return self._evaluate_offset_coordinates(
+            coordinates, case_shape + query.sample_shape
         )
-        output_size = self.frame.linear_frame_certificate().complex_output_size
-        return offset.reshape(case_shape + query.sample_shape + (output_size,))
 
     def _value_regularity(self) -> DerivativeRegularity | None:
         # A holomorphic frame is real-analytic in the real query coordinates, and
@@ -453,6 +483,22 @@ class ConditionalHolomorphicDeepONet(AbstractOperatorModel):
     ) -> Array:
         return self.operator.__call_operator_batch__(batch, key=key)
 
+    def prepare_point_context(
+        self,
+        batch: OperatorBatch,
+        /,
+        *,
+        query_name: str,
+        field_name: str | None,
+        key: EvalKey,
+    ) -> Callable[[Array], Array]:
+        return self.operator.prepare_point_context(
+            batch,
+            query_name=query_name,
+            field_name=field_name,
+            key=key,
+        )
+
     def _value_regularity(self) -> DerivativeRegularity | None:
         return self.operator._value_regularity()
 
@@ -490,6 +536,19 @@ class ConditionalHolomorphicDeepONet(AbstractOperatorModel):
         return HolomorphicJet(value, derivatives)
 
 
+@final
+class _PreparedRealPointContext(StrictModule):
+    """Real-part wrapper around one prepared complex point-context evaluator."""
+
+    inner: Callable[[Array], Array]
+
+    def __init__(self, inner: Callable[[Array], Array], /) -> None:
+        self.inner = inner
+
+    def __call__(self, coordinates: Array, /) -> Array:
+        return jnp.real(self.inner(coordinates))
+
+
 class ConditionalHarmonicOperator2D(AbstractOperatorModel):
     """Real harmonic field operator from one query-holomorphic complex potential."""
 
@@ -522,6 +581,24 @@ class ConditionalHarmonicOperator2D(AbstractOperatorModel):
         key: EvalKey = None,
     ) -> Array:
         return jnp.real(self.potential.__call_operator_batch__(batch, key=key))
+
+    def prepare_point_context(
+        self,
+        batch: OperatorBatch,
+        /,
+        *,
+        query_name: str,
+        field_name: str | None,
+        key: EvalKey,
+    ) -> Callable[[Array], Array]:
+        return _PreparedRealPointContext(
+            self.potential.prepare_point_context(
+                batch,
+                query_name=query_name,
+                field_name=field_name,
+                key=key,
+            )
+        )
 
     def _value_regularity(self) -> DerivativeRegularity | None:
         return self.potential._value_regularity()

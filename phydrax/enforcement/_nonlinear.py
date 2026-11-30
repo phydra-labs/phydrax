@@ -12,7 +12,7 @@ from typing import Any, Literal, TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jax import Array
+from jax import Array, core as jax_core
 from jaxtyping import PyTree
 
 from .._fingerprint import canonical_fingerprint
@@ -34,7 +34,9 @@ from ..conditions._relations import (
     Inequality,
     NoisyObservation,
 )
-from ..nonlinear._newton import NewtonKrylov
+from ..linalg import GMRES, LinearSolvePolicy, PyTreeSpace, TolerancePolicy
+from ..nonlinear._implicit import implicit_root_result, ImplicitRootDerivativePolicy
+from ..nonlinear._newton import NewtonKrylov, NewtonTrustRegion
 from ..nonlinear._types import (
     AbstractNonlinearMethod,
     nonlinear_status_message,
@@ -67,6 +69,53 @@ from ._realization import (
 
 
 RetractionObjective: TypeAlias = Literal["local-root", "minimum-distance"]
+
+
+def _mask_uncertified_coordinates(
+    coordinates: PyTree[Array],
+    certified: Array,
+    initial_residual: PyTree[Array],
+    field_values: frozendict[str, Any],
+    dtype: jnp.dtype,
+    /,
+) -> PyTree[Array]:
+    """Mask uncertified coordinates to ``NaN`` on both primal and AD tangents.
+
+    Keeps the backward cotangent into ``coordinates`` at ``0.0`` when
+    ``~certified`` (avoiding non-finite right-hand sides inside
+    ``implicit_root_result``'s GMRES transpose solve) while gating parameter
+    tangents via ``initial_residual`` and ``field_values`` with zero impact
+    when ``certified`` holds.
+    """
+    cert_stopped = jax.lax.stop_gradient(certified)
+    anchor = jnp.asarray(0.0, dtype=dtype)
+    for leaf in (*jax.tree.leaves(initial_residual), *jax.tree.leaves(field_values)):
+        if eqx.is_inexact_array(leaf):
+            safe_leaf = jnp.where(
+                jnp.isfinite(jax.lax.stop_gradient(leaf)),
+                leaf,
+                jnp.zeros_like(leaf),
+            )
+            anchor = anchor + jnp.real(jnp.sum(safe_leaf)).astype(dtype)
+    nan_poison = (
+        jnp.where(
+            cert_stopped,
+            jnp.asarray(0.0, dtype=dtype),
+            jnp.asarray(jnp.nan, dtype=dtype),
+        )
+        * anchor
+    )
+    return jax.tree.map(
+        lambda value: (
+            jnp.where(cert_stopped, value, jnp.full_like(value, jnp.nan))
+            + nan_poison.astype(value.dtype)
+        ),
+        coordinates,
+    )
+
+
+def _is_traced(*values: Any) -> bool:
+    return any(isinstance(value, jax_core.Tracer) for value in values)
 
 
 class AbstractCorrectionChart(StrictModule):
@@ -333,6 +382,322 @@ class NonlinearFieldRetraction(AbstractFieldRealization):
             establishes=(condition.condition_id,),
         )
 
+    def _derivative_policy(self) -> ImplicitRootDerivativePolicy | None:
+        if isinstance(self.method, (NewtonKrylov, NewtonTrustRegion)):
+            return None
+        return ImplicitRootDerivativePolicy(
+            tangent_linear_policy=LinearSolvePolicy(
+                GMRES(restart=16),
+                tolerance=TolerancePolicy(relative=1e-10, absolute=1e-12, max_steps=64),
+            )
+        )
+
+    def _solve_retraction_system(
+        self,
+        problem: NonlinearSystemProblem,
+        initial: PyTree[Array],
+        initial_residual: PyTree[Array],
+        args: Any,
+        /,
+    ) -> NonlinearResult:
+        source_space = PyTreeSpace(initial)
+        target_space = PyTreeSpace(initial_residual)
+        if (
+            self.method.capabilities.implicit_differentiation
+            and source_space.size == target_space.size
+        ):
+            return implicit_root_result(
+                problem,
+                initial,
+                method=self.method,
+                termination=self.termination,
+                derivative_policy=self._derivative_policy(),
+                args=args,
+            )
+        return self.method.solve(
+            problem,
+            initial,
+            termination=self.termination,
+            args=args,
+        )
+
+    def _build_retraction_evidence(
+        self,
+        field_values: frozendict[str, Any],
+        residual_norm: Array,
+        correction_norm: Array,
+        stationarity: Array,
+        tolerance: Array,
+        finite: Array,
+        certified: Array,
+        exact: Array,
+        nonlinear_result: NonlinearResult,
+        ready: RealizationLifecycleState,
+        context: ConditionEvaluationContext,
+        traced: bool,
+        /,
+    ) -> tuple[ConditionRealizationStamp, ImplicitRetractionEvidence]:
+        stamp = ConditionRealizationStamp(
+            context.condition_id,
+            self._bound(context.condition, field_values).bound_id,
+            canonical_fingerprint(
+                {
+                    "condition": context.condition_id,
+                    "chart": self.chart.chart_id,
+                    "objective": self.objective,
+                    "accepted_step": context.accepted_step,
+                    "parameter_revision": context.parameter_revision,
+                    "generation": ready.generation,
+                }
+            ),
+            self.provider_id,
+            quantifier=context.quantifier,
+            exact=False if traced else bool(exact),
+        )
+        certificate = NonlinearRetractionCertificate(
+            stamp,
+            residual_norm,
+            tolerance,
+            certified,
+            certificate_id=f"{self.provider_id}/physical-residual",
+            iterations=0 if traced else int(nonlinear_result.diagnostics.iterations),
+        )
+        condition_evidence = ConditionEvidence(
+            stamp,
+            residual_norm,
+            certified,
+            evidence_id=f"{self.provider_id}/implicit-retraction",
+        )
+        evidence = ImplicitRetractionEvidence(
+            stamp=stamp,
+            condition=condition_evidence,
+            certificate=certificate,
+            nonlinear_result=nonlinear_result,
+            correction_norm=correction_norm,
+            stationarity_residual_norm=stationarity,
+            finite=finite,
+            certified=certified,
+            objective=self.objective,
+            chart_id=self.chart.chart_id,
+            optimality_claim=(
+                "constraint-root"
+                if self.objective == "local-root"
+                else "first-order-stationary-distance"
+            ),
+        )
+        return stamp, evidence
+
+    @staticmethod
+    def _classify_retraction_failure(
+        finite: Array,
+        nonlinear_result: NonlinearResult,
+        /,
+    ) -> tuple[RealizationStatus, str]:
+        if not bool(finite):
+            return (
+                RealizationStatus.NONFINITE,
+                "Nonlinear retraction produced non-finite numerical evidence.",
+            )
+        if not bool(nonlinear_result.successful):
+            return (
+                RealizationStatus.SOLVE_FAILED,
+                nonlinear_status_message(int(nonlinear_result.status)),
+            )
+        return (
+            RealizationStatus.VALIDATION_FAILED,
+            "Nonlinear retraction failed independent physical certification.",
+        )
+
+    def _finalize_realization(
+        self,
+        field_values: frozendict[str, Any],
+        origin: PyTree[Array],
+        initial_residual: PyTree[Array],
+        coordinates: PyTree[Array],
+        residual: PyTree[Array],
+        stationarity: Array,
+        nonlinear_result: NonlinearResult,
+        ready: RealizationLifecycleState,
+        context: ConditionEvaluationContext,
+        /,
+    ) -> FieldRealizationResult:
+        residual_norm = tree_norm(residual)
+        correction = jax.tree.map(lambda value, base: value - base, coordinates, origin)
+        correction_norm = tree_norm(correction)
+        finite = (
+            tree_allfinite(coordinates)
+            & tree_allfinite(residual)
+            & jnp.isfinite(stationarity)
+        )
+        tolerance = jnp.asarray(
+            0.0 if context.exact_required else self.certification_tolerance,
+            dtype=residual_norm.dtype,
+        )
+        certified = (
+            finite
+            & nonlinear_result.successful
+            & (residual_norm <= tolerance)
+            & (stationarity <= tolerance)
+        )
+        exact = finite & (residual_norm == 0.0) & (stationarity == 0.0)
+        traced = _is_traced(
+            certified,
+            finite,
+            exact,
+            correction_norm,
+            nonlinear_result.successful,
+            nonlinear_result.diagnostics.iterations,
+        )
+        stamp, evidence = self._build_retraction_evidence(
+            field_values,
+            residual_norm,
+            correction_norm,
+            stationarity,
+            tolerance,
+            finite,
+            certified,
+            exact,
+            nonlinear_result,
+            ready,
+            context,
+            traced,
+        )
+        if traced:
+            masked_coordinates = _mask_uncertified_coordinates(
+                coordinates,
+                certified,
+                initial_residual,
+                field_values,
+                residual_norm.dtype,
+            )
+            candidate = self.chart.retract(field_values, masked_coordinates)
+            committed = record_realization_stamp(ready, stamp)
+            return FieldRealizationResult.success(
+                candidate,
+                state=committed,
+                stamp=stamp,
+                evidence=evidence,
+                unchanged=False,
+            )
+        if not bool(certified):
+            status, message = self._classify_retraction_failure(finite, nonlinear_result)
+            failed = self._failed_state(ready, status, message, context, evidence)
+            return FieldRealizationResult.failure(
+                status, state=failed, message=message, evidence=evidence
+            )
+
+        candidate = self.chart.retract(field_values, coordinates)
+        committed = record_realization_stamp(ready, stamp)
+        return FieldRealizationResult.success(
+            candidate,
+            state=committed,
+            stamp=stamp,
+            evidence=evidence,
+            unchanged=bool(correction_norm == 0.0),
+        )
+
+    def _solve_local_root(
+        self,
+        evaluate_physical_residual: Callable[
+            [PyTree[Array], FieldMap, Mapping[str, Any], Condition], PyTree[Array]
+        ],
+        origin: PyTree[Array],
+        initial_residual: PyTree[Array],
+        field_values: frozendict[str, Any],
+        source_arguments: frozendict[str, Any],
+        context: ConditionEvaluationContext,
+        /,
+    ) -> tuple[PyTree[Array], PyTree[Array], Array, NonlinearResult]:
+        def local_residual(
+            coordinates: PyTree[Array],
+            args: tuple[FieldMap, Mapping[str, Any], Condition],
+        ) -> PyTree[Array]:
+            fields_arg, sources_arg, condition_arg = args
+            return evaluate_physical_residual(
+                coordinates, fields_arg, sources_arg, condition_arg
+            )
+
+        problem = NonlinearSystemProblem(
+            local_residual,
+            problem_id=f"{context.condition_id}/local-retraction/{self.chart.chart_id}",
+        )
+        nonlinear_result = self._solve_retraction_system(
+            problem,
+            origin,
+            initial_residual,
+            (field_values, source_arguments, context.condition),
+        )
+        coordinates = nonlinear_result.state
+        stationarity = jnp.asarray(0.0, dtype=tree_norm(initial_residual).dtype)
+        residual = evaluate_physical_residual(
+            coordinates, field_values, source_arguments, context.condition
+        )
+        return coordinates, residual, stationarity, nonlinear_result
+
+    def _solve_minimum_distance(
+        self,
+        evaluate_physical_residual: Callable[
+            [PyTree[Array], FieldMap, Mapping[str, Any], Condition], PyTree[Array]
+        ],
+        origin: PyTree[Array],
+        initial_residual: PyTree[Array],
+        field_values: frozendict[str, Any],
+        source_arguments: frozendict[str, Any],
+        context: ConditionEvaluationContext,
+        /,
+    ) -> tuple[PyTree[Array], PyTree[Array], Array, NonlinearResult]:
+        multiplier_origin = jax.tree.map(jnp.zeros_like, initial_residual)
+
+        def kkt_residual(
+            kkt_state: tuple[PyTree[Array], PyTree[Array]],
+            args: tuple[FieldMap, PyTree[Array], Mapping[str, Any], Condition],
+        ) -> tuple[PyTree[Array], PyTree[Array]]:
+            coordinates_, multipliers_ = kkt_state
+            fields_arg, origin_arg, sources_arg, condition_arg = args
+            residual_, pullback = jax.vjp(
+                lambda value: evaluate_physical_residual(
+                    value, fields_arg, sources_arg, condition_arg
+                ),
+                coordinates_,
+            )
+            adjoint = pullback(multipliers_)[0]
+            stationarity_ = jax.tree.map(
+                lambda value, base, dual: value - base + dual,
+                coordinates_,
+                origin_arg,
+                adjoint,
+            )
+            return stationarity_, residual_
+
+        problem = NonlinearSystemProblem(
+            kkt_residual,
+            problem_id=(
+                f"{context.condition_id}/minimum-distance-retraction/{self.chart.chart_id}"
+            ),
+        )
+        nonlinear_result = self._solve_retraction_system(
+            problem,
+            (origin, multiplier_origin),
+            (origin, initial_residual),
+            (field_values, origin, source_arguments, context.condition),
+        )
+        coordinates, multipliers = nonlinear_result.state
+        residual, pullback = jax.vjp(
+            lambda value: evaluate_physical_residual(
+                value, field_values, source_arguments, context.condition
+            ),
+            coordinates,
+        )
+        adjoint = pullback(multipliers)[0]
+        stationarity_tree = jax.tree.map(
+            lambda value, base, dual: value - base + dual,
+            coordinates,
+            origin,
+            adjoint,
+        )
+        stationarity = tree_norm(stationarity_tree)
+        return coordinates, residual, stationarity, nonlinear_result
+
     @checked
     def realize(
         self,
@@ -381,165 +746,54 @@ class NonlinearFieldRetraction(AbstractFieldRealization):
             )
 
         origin = self.chart.origin(field_values)
-        source_arguments = dict(ready.values)
+        source_arguments = frozendict(ready.values)
 
-        def physical_residual(coordinates: PyTree[Array], _args: object) -> PyTree[Array]:
-            candidate = self.chart.retract(field_values, coordinates)
-            bound = self._bound(context.condition, candidate)
-            value = bound.apply(key=context.prng_key, **source_arguments)
+        def evaluate_physical_residual(
+            coordinates: PyTree[Array],
+            fields_arg: FieldMap,
+            sources_arg: Mapping[str, Any],
+            condition_arg: Condition,
+        ) -> PyTree[Array]:
+            candidate = self.chart.retract(fields_arg, coordinates)
+            bound = self._bound(condition_arg, candidate)
+            value = bound.apply(key=context.prng_key, **sources_arg)
             return _relation_residual(bound, value)
 
-        initial_residual = physical_residual(origin, None)
+        initial_residual = evaluate_physical_residual(
+            origin, field_values, source_arguments, context.condition
+        )
         if self.objective == "local-root":
-            problem = NonlinearSystemProblem(
-                physical_residual,
-                problem_id=f"{context.condition_id}/local-retraction/{self.chart.chart_id}",
-            )
-            nonlinear_result = self.method.solve(
-                problem,
-                origin,
-                termination=self.termination,
-            )
-            coordinates = nonlinear_result.state
-            multipliers = None
-            stationarity = jnp.asarray(0.0, dtype=tree_norm(initial_residual).dtype)
-        else:
-            multiplier_origin = jax.tree.map(jnp.zeros_like, initial_residual)
-
-            def kkt_residual(
-                kkt_state: tuple[PyTree[Array], PyTree[Array]], _args: object
-            ) -> tuple[PyTree[Array], PyTree[Array]]:
-                coordinates_, multipliers_ = kkt_state
-                residual_, pullback = jax.vjp(
-                    lambda value: physical_residual(value, None), coordinates_
-                )
-                adjoint = pullback(multipliers_)[0]
-                stationarity_ = jax.tree.map(
-                    lambda value, base, dual: value - base + dual,
-                    coordinates_,
+            coordinates, residual, stationarity, nonlinear_result = (
+                self._solve_local_root(
+                    evaluate_physical_residual,
                     origin,
-                    adjoint,
+                    initial_residual,
+                    field_values,
+                    source_arguments,
+                    context,
                 )
-                return stationarity_, residual_
-
-            problem = NonlinearSystemProblem(
-                kkt_residual,
-                problem_id=(
-                    f"{context.condition_id}/minimum-distance-retraction/{self.chart.chart_id}"
-                ),
             )
-            nonlinear_result = self.method.solve(
-                problem,
-                (origin, multiplier_origin),
-                termination=self.termination,
-            )
-            coordinates, multipliers = nonlinear_result.state
-            residual_at_solution, pullback = jax.vjp(
-                lambda value: physical_residual(value, None), coordinates
-            )
-            adjoint = pullback(multipliers)[0]
-            stationarity_tree = jax.tree.map(
-                lambda value, base, dual: value - base + dual,
-                coordinates,
-                origin,
-                adjoint,
-            )
-            stationarity = tree_norm(stationarity_tree)
-            initial_residual = residual_at_solution
-
-        candidate = self.chart.retract(field_values, coordinates)
-        residual = physical_residual(coordinates, None)
-        residual_norm = tree_norm(residual)
-        correction = jax.tree.map(lambda value, base: value - base, coordinates, origin)
-        correction_norm = tree_norm(correction)
-        finite = (
-            tree_allfinite(coordinates)
-            & tree_allfinite(residual)
-            & jnp.isfinite(stationarity)
-        )
-        tolerance = jnp.asarray(
-            0.0 if context.exact_required else self.certification_tolerance,
-            dtype=residual_norm.dtype,
-        )
-        certified = (
-            finite
-            & nonlinear_result.successful
-            & (residual_norm <= tolerance)
-            & (stationarity <= tolerance)
-        )
-        exact = finite & (residual_norm == 0.0) & (stationarity == 0.0)
-        stamp = ConditionRealizationStamp(
-            context.condition_id,
-            self._bound(context.condition, field_values).bound_id,
-            canonical_fingerprint(
-                {
-                    "condition": context.condition_id,
-                    "chart": self.chart.chart_id,
-                    "objective": self.objective,
-                    "accepted_step": context.accepted_step,
-                    "parameter_revision": context.parameter_revision,
-                    "generation": ready.generation,
-                }
-            ),
-            self.provider_id,
-            quantifier=context.quantifier,
-            exact=bool(exact),
-        )
-        certificate = NonlinearRetractionCertificate(
-            stamp,
-            residual_norm,
-            tolerance,
-            certified,
-            certificate_id=f"{self.provider_id}/physical-residual",
-            iterations=int(nonlinear_result.diagnostics.iterations),
-        )
-        condition_evidence = ConditionEvidence(
-            stamp,
-            residual_norm,
-            certified,
-            evidence_id=f"{self.provider_id}/implicit-retraction",
-        )
-        evidence = ImplicitRetractionEvidence(
-            stamp=stamp,
-            condition=condition_evidence,
-            certificate=certificate,
-            nonlinear_result=nonlinear_result,
-            correction_norm=correction_norm,
-            stationarity_residual_norm=stationarity,
-            finite=finite,
-            certified=certified,
-            objective=self.objective,
-            chart_id=self.chart.chart_id,
-            optimality_claim=(
-                "constraint-root"
-                if self.objective == "local-root"
-                else "first-order-stationary-distance"
-            ),
-        )
-        if not bool(certified):
-            if not bool(finite):
-                status = RealizationStatus.NONFINITE
-                message = "Nonlinear retraction produced non-finite numerical evidence."
-            elif not bool(nonlinear_result.successful):
-                status = RealizationStatus.SOLVE_FAILED
-                message = nonlinear_status_message(int(nonlinear_result.status))
-            else:
-                status = RealizationStatus.VALIDATION_FAILED
-                message = (
-                    "Nonlinear retraction failed independent physical certification."
+        else:
+            coordinates, residual, stationarity, nonlinear_result = (
+                self._solve_minimum_distance(
+                    evaluate_physical_residual,
+                    origin,
+                    initial_residual,
+                    field_values,
+                    source_arguments,
+                    context,
                 )
-            failed = self._failed_state(ready, status, message, context, evidence)
-            return FieldRealizationResult.failure(
-                status, state=failed, message=message, evidence=evidence
             )
-
-        committed = record_realization_stamp(ready, stamp)
-        return FieldRealizationResult.success(
-            candidate,
-            state=committed,
-            stamp=stamp,
-            evidence=evidence,
-            unchanged=bool(correction_norm == 0.0),
+        return self._finalize_realization(
+            field_values,
+            origin,
+            initial_residual,
+            coordinates,
+            residual,
+            stationarity,
+            nonlinear_result,
+            ready,
+            context,
         )
 
 

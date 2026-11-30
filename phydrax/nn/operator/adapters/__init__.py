@@ -5,7 +5,12 @@ from ...._model import (
     register_operator_architecture_codec,
 )
 from ._conditional_affine import TrainedChemicalConditionalAffineTransition
-from ._context import bind_operator_context, OperatorContextModel
+from ._context import (
+    bind_operator_context,
+    OperatorContextModel,
+    prepare_operator_context,
+    SupportsPreparedOperatorContext,
+)
 from ._external import (
     checkpoint_sha256,
     ExternalOperatorAdapter,
@@ -45,7 +50,9 @@ __all__ = [
     "PairwiseExchangeFeatureSchema",
     "PairwiseExchangeKind",
     "PreparedPairwiseExchangeBinding",
+    "SupportsPreparedOperatorContext",
     "bind_operator_context",
+    "prepare_operator_context",
     "checkpoint_sha256",
     "load_external_operator_adapter",
     "load_operator_manifest",

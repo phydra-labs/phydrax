@@ -8,18 +8,19 @@ from abc import abstractmethod
 from collections.abc import Mapping
 from dataclasses import replace
 from math import prod
-from typing import Literal, TypeAlias
+from typing import final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
 
+import phydrax.ein as ein
 from phydrax._differentiation import DerivativeRegularity
 from phydrax._frozendict import frozendict
 from phydrax._model import AbstractArrayModel, register_artifact_value
 from phydrax._strict import StrictModule
-from phydrax._trainable import NonTrainableState
+from phydrax._trainable import fixed_field, NonTrainableState
 from phydrax.nn._contracts import (
     AFFINE,
     compose_regularity,
@@ -599,6 +600,271 @@ def _fused_branch_regularity(
     return compose_regularity(sum_regularity(encoded), model_regularity(branch_mixer))
 
 
+def _normalize_context_coordinates(coordinates: Array, /) -> Array:
+    coords = jnp.asarray(coordinates)
+    if jnp.issubdtype(coords.dtype, jnp.floating):
+        return coords
+    return coords.astype(jnp.float64)
+
+
+def _contract_shared_basis(
+    coefficients: Array,
+    shared_basis: Array,
+    case_shape: tuple[int, ...],
+    sample_shape: tuple[int, ...],
+    out_count: int,
+    latent_size: int,
+    /,
+) -> Array:
+    dtype = jnp.result_type(coefficients.dtype, shared_basis.dtype)
+    flat_coefficients = coefficients.astype(dtype).reshape((-1, latent_size))
+    flat_basis = shared_basis.astype(dtype).reshape((-1, out_count, latent_size))
+    contracted = ein.contract("cl,qol->cqo", flat_coefficients, flat_basis)
+    return contracted.reshape(case_shape + sample_shape + (out_count,))
+
+
+def _evaluate_array_trunk_points(
+    trunk: AbstractArrayModel,
+    coordinates: Array,
+    *,
+    coord_dim: int,
+    out_size: int | Literal["scalar"],
+    latent_size: int,
+    query_chunk_size: int | None,
+    key: EvalKey,
+) -> Array:
+    flat = coordinates.reshape((-1, coord_dim))
+    if query_chunk_size is None:
+        evaluated = jax.vmap(lambda point: trunk(point, key=key))(flat)
+    else:
+        chunks = []
+        for start in range(0, flat.shape[0], query_chunk_size):
+            chunk = flat[start : start + query_chunk_size]
+            chunks.append(jax.vmap(lambda point: trunk(point, key=key))(chunk))
+        evaluated = jnp.concatenate(chunks, axis=0)
+    return jnp.asarray(evaluated).reshape(
+        coordinates.shape[:-1] + (_get_size(out_size), latent_size)
+    )
+
+
+def _add_broadcast_bias(output: Array, bias: Array | None, /) -> Array:
+    if bias is None:
+        return output
+    target_dtype = jnp.result_type(output.dtype, bias.dtype)
+    return output.astype(target_dtype) + jnp.broadcast_to(
+        bias.astype(target_dtype),
+        output.shape,
+    )
+
+
+def _decode_shared_array_trunk(
+    trunk: AbstractArrayModel,
+    bias: Array | None,
+    coefficients: Array,
+    coordinates: Array,
+    case_shape: tuple[int, ...],
+    sample_shape: tuple[int, ...],
+    *,
+    coord_dim: int,
+    latent_size: int,
+    out_size: int | Literal["scalar"],
+    query_chunk_size: int | None,
+    key: EvalKey,
+) -> Array:
+    out_count = _get_size(out_size)
+    shared_basis = _evaluate_array_trunk_points(
+        trunk,
+        coordinates,
+        coord_dim=coord_dim,
+        out_size=out_size,
+        latent_size=latent_size,
+        query_chunk_size=query_chunk_size,
+        key=key,
+    )
+    output = _contract_shared_basis(
+        coefficients,
+        shared_basis,
+        case_shape,
+        sample_shape,
+        out_count,
+        latent_size,
+    )
+    output = _add_broadcast_bias(output, bias)
+    if out_size == "scalar":
+        return output[..., 0]
+    return output
+
+
+def _decode_with_trunk(
+    trunk: AbstractArrayModel | AbstractBasisTrunk,
+    bias: Array | None,
+    coefficients: Array,
+    query: FunctionSamples,
+    case_shape: tuple[int, ...],
+    *,
+    coord_dim: int,
+    latent_size: int,
+    out_size: int | Literal["scalar"],
+    query_chunk_size: int | None,
+    key: EvalKey,
+) -> Array:
+    cases = tuple(case_shape)
+    coeff = jnp.asarray(coefficients)
+    expected = cases + (latent_size,)
+    if tuple(coeff.shape) != expected:
+        raise ValueError(
+            f"Encoded branch coefficients must have shape {expected}; got {coeff.shape}."
+        )
+    out_count = _get_size(out_size)
+    if isinstance(trunk, PODBasis):
+        output = trunk.decode(coeff, query, case_shape=cases)
+    elif not query.geometry_case_shape:
+        if isinstance(trunk, AbstractBasisTrunk):
+            shared_basis = trunk.evaluate(query, case_shape=(), key=key)
+        else:
+            shared_basis = _evaluate_array_trunk_points(
+                trunk,
+                _query_coordinates(query, coord_dim, ()),
+                coord_dim=coord_dim,
+                out_size=out_size,
+                latent_size=latent_size,
+                query_chunk_size=query_chunk_size,
+                key=key,
+            )
+        output = _contract_shared_basis(
+            coeff,
+            shared_basis,
+            cases,
+            query.sample_shape,
+            out_count,
+            latent_size,
+        )
+    else:
+        if isinstance(trunk, AbstractBasisTrunk):
+            basis = trunk.evaluate(query, case_shape=cases, key=key)
+        else:
+            basis = _evaluate_array_trunk_points(
+                trunk,
+                _query_coordinates(query, coord_dim, cases),
+                coord_dim=coord_dim,
+                out_size=out_size,
+                latent_size=latent_size,
+                query_chunk_size=query_chunk_size,
+                key=key,
+            )
+        coefficient_shape = cases + (1,) * len(query.sample_shape) + (1, latent_size)
+        dtype = jnp.result_type(basis.dtype, coeff.dtype)
+        output = jnp.sum(
+            basis.astype(dtype)
+            * jnp.broadcast_to(
+                coeff.astype(dtype).reshape(coefficient_shape), basis.shape
+            ),
+            axis=-1,
+        )
+    if isinstance(trunk, AbstractBasisTrunk):
+        offset = trunk.evaluate_offset(
+            query,
+            case_shape=cases,
+            key=key,
+        )
+        target_dtype = jnp.result_type(output.dtype, offset.dtype)
+        output = output.astype(target_dtype) + jnp.broadcast_to(
+            offset.astype(target_dtype),
+            output.shape,
+        )
+    output = _add_broadcast_bias(output, bias)
+    mask = jnp.broadcast_to(
+        query.mask_array(case_shape=cases)[..., None],
+        output.shape,
+    )
+    output = jnp.where(mask, output, jnp.zeros_like(output))
+    if out_size == "scalar":
+        return output[..., 0]
+    return output
+
+
+@final
+class _PreparedDeepONetPointContext(StrictModule):
+    """Differentiable point evaluator bound to precomputed DeepONet encodings."""
+
+    trunk: AbstractArrayModel | AbstractBasisTrunk
+    bias: Array | None
+    coefficients: Array
+    coord_dim: int = eqx.field(static=True)
+    latent_size: int = eqx.field(static=True)
+    out_size: int | Literal["scalar"] = eqx.field(static=True)
+    query_chunk_size: int | None = eqx.field(static=True)
+    case_shape: tuple[int, ...] = eqx.field(static=True)
+    trunk_key: EvalKey = fixed_field()
+
+    def __init__(
+        self,
+        *,
+        trunk: AbstractArrayModel | AbstractBasisTrunk,
+        bias: Array | None,
+        coefficients: Array,
+        coord_dim: int,
+        latent_size: int,
+        out_size: int | Literal["scalar"],
+        query_chunk_size: int | None,
+        case_shape: tuple[int, ...],
+        trunk_key: EvalKey,
+    ) -> None:
+        self.trunk = trunk
+        self.bias = bias
+        self.coefficients = coefficients
+        self.coord_dim = coord_dim
+        self.latent_size = latent_size
+        self.out_size = out_size
+        self.query_chunk_size = query_chunk_size
+        self.case_shape = tuple(case_shape)
+        self.trunk_key = trunk_key
+
+    def __call__(self, coordinates: Array, /) -> Array:
+        coords = _normalize_context_coordinates(coordinates)
+        if coords.ndim < 1 or coords.shape[-1] != self.coord_dim:
+            raise ValueError(
+                f"Expected coordinates with trailing size {self.coord_dim}; "
+                f"got shape {coords.shape}."
+            )
+        point_shape = tuple(coords.shape[:-1])
+        flat_coords = coords.reshape((-1, self.coord_dim))
+        if not isinstance(self.trunk, AbstractBasisTrunk):
+            output = _decode_shared_array_trunk(
+                self.trunk,
+                self.bias,
+                self.coefficients,
+                flat_coords,
+                self.case_shape,
+                (flat_coords.shape[0],),
+                coord_dim=self.coord_dim,
+                latent_size=self.latent_size,
+                out_size=self.out_size,
+                query_chunk_size=self.query_chunk_size,
+                key=self.trunk_key,
+            )
+        else:
+            query = FunctionSamples(
+                values=None,
+                coordinates=flat_coords,
+                dtype=flat_coords.dtype,
+            )
+            output = _decode_with_trunk(
+                self.trunk,
+                self.bias,
+                self.coefficients,
+                query,
+                self.case_shape,
+                coord_dim=self.coord_dim,
+                latent_size=self.latent_size,
+                out_size=self.out_size,
+                query_chunk_size=self.query_chunk_size,
+                key=self.trunk_key,
+            )
+        channel_shape = () if self.out_size == "scalar" else (_get_size(self.out_size),)
+        return output.reshape(self.case_shape + point_shape + channel_shape)
+
+
 def _deeponet_contract(model: DeepONet) -> ConfiguredOperatorContract:
     from phydrax.nn.operator.catalog import operator_architecture_contract
 
@@ -763,7 +1029,7 @@ class DeepONet(AbstractOperatorModel):
             result = encoded[0]
             for value in encoded[1:]:
                 result = result + value
-            return result / jnp.sqrt(float(len(encoded)))
+            return result / jnp.sqrt(jnp.asarray(len(encoded), dtype=result.dtype))
         if self.fusion == "product":
             result = encoded[0]
             for value in encoded[1:]:
@@ -771,12 +1037,41 @@ class DeepONet(AbstractOperatorModel):
             return result
 
         branch_mixer = self.branch_mixer
-        assert branch_mixer is not None
+        if branch_mixer is None:
+            raise ValueError("concat fusion requires branch_mixer.")
         concatenated = jnp.concatenate(encoded, axis=-1)
         shape = concatenated.shape[:-1]
         flat = concatenated.reshape((-1, concatenated.shape[-1]))
         mixed = jax.vmap(lambda value: branch_mixer(value, key=keys[-1]))(flat)
         return jnp.asarray(mixed).reshape(shape + (self.latent_size,))
+
+    def _evaluate_trunk_points(
+        self,
+        coordinates: Array,
+        *,
+        key: EvalKey,
+    ) -> Array:
+        trunk = self.trunk
+        if isinstance(trunk, AbstractBasisTrunk):
+            raise TypeError("_evaluate_trunk_points requires an array trunk model.")
+        return _evaluate_array_trunk_points(
+            trunk,
+            coordinates,
+            coord_dim=self.coord_dim,
+            out_size=self.out_size,
+            latent_size=self.latent_size,
+            query_chunk_size=self.query_chunk_size,
+            key=key,
+        )
+
+    def _shared_trunk_basis(
+        self,
+        query: FunctionSamples,
+        *,
+        key: EvalKey,
+    ) -> Array:
+        coordinates = _query_coordinates(query, self.coord_dim, ())
+        return self._evaluate_trunk_points(coordinates, key=key)
 
     def _trunk_basis(
         self,
@@ -788,18 +1083,92 @@ class DeepONet(AbstractOperatorModel):
         trunk = self.trunk
         if isinstance(trunk, AbstractBasisTrunk):
             return trunk.evaluate(query, case_shape=case_shape, key=key)
+        if not query.geometry_case_shape:
+            shared = self._shared_trunk_basis(query, key=key)
+            return jnp.broadcast_to(shared, case_shape + shared.shape)
         coordinates = _query_coordinates(query, self.coord_dim, case_shape)
-        flat = coordinates.reshape((-1, self.coord_dim))
-        if self.query_chunk_size is None:
-            evaluated = jax.vmap(lambda point: trunk(point, key=key))(flat)
-        else:
-            chunks = []
-            for start in range(0, flat.shape[0], self.query_chunk_size):
-                chunk = flat[start : start + self.query_chunk_size]
-                chunks.append(jax.vmap(lambda point: trunk(point, key=key))(chunk))
-            evaluated = jnp.concatenate(chunks, axis=0)
-        return jnp.asarray(evaluated).reshape(
-            case_shape + query.sample_shape + (_get_size(self.out_size), self.latent_size)
+        return self._evaluate_trunk_points(coordinates, key=key)
+
+    def _decode_shared_coordinates(
+        self,
+        coefficients: Array,
+        coordinates: Array,
+        case_shape: tuple[int, ...],
+        sample_shape: tuple[int, ...],
+        *,
+        key: EvalKey,
+    ) -> Array:
+        trunk = self.trunk
+        if isinstance(trunk, AbstractBasisTrunk):
+            raise TypeError("_decode_shared_coordinates requires an array trunk model.")
+        return _decode_shared_array_trunk(
+            trunk,
+            self.bias,
+            coefficients,
+            coordinates,
+            case_shape,
+            sample_shape,
+            coord_dim=self.coord_dim,
+            latent_size=self.latent_size,
+            out_size=self.out_size,
+            query_chunk_size=self.query_chunk_size,
+            key=key,
+        )
+
+    def decode_encoded(
+        self,
+        coefficients: Array,
+        query: FunctionSamples,
+        case_shape: tuple[int, ...],
+        *,
+        key: EvalKey = None,
+    ) -> Array:
+        return _decode_with_trunk(
+            self.trunk,
+            self.bias,
+            coefficients,
+            query,
+            case_shape,
+            coord_dim=self.coord_dim,
+            latent_size=self.latent_size,
+            out_size=self.out_size,
+            query_chunk_size=self.query_chunk_size,
+            key=key,
+        )
+
+    def prepare_point_context(
+        self,
+        batch: OperatorBatch,
+        /,
+        *,
+        query_name: str,
+        field_name: str | None,
+        key: EvalKey,
+    ) -> _PreparedDeepONetPointContext:
+        if query_name not in batch.queries:
+            raise KeyError(
+                f"Unknown context query {query_name!r}; expected one of {tuple(batch.queries)!r}."
+            )
+        if len(batch.queries) != 1:
+            raise ValueError(
+                f"This operator requires exactly one query branch; got {tuple(batch.queries)}."
+            )
+        if field_name is not None and field_name not in self.operator_output_specs:
+            raise KeyError(
+                f"Unknown output field {field_name!r}; expected one of {tuple(self.operator_output_specs)!r}."
+            )
+        branch_key, trunk_key = split_eval_key(key, 2)
+        coefficients = self.encode_sources(batch, key=branch_key)
+        return _PreparedDeepONetPointContext(
+            trunk=self.trunk,
+            bias=self.bias,
+            coefficients=coefficients,
+            coord_dim=self.coord_dim,
+            latent_size=self.latent_size,
+            out_size=self.out_size,
+            query_chunk_size=self.query_chunk_size,
+            case_shape=batch.case_shape,
+            trunk_key=trunk_key,
         )
 
     def __call_operator_batch__(
@@ -812,32 +1181,12 @@ class DeepONet(AbstractOperatorModel):
         branch_key, trunk_key = split_eval_key(key, 2)
         coefficients = self.encode_sources(batch, key=branch_key)
         query = batch.require_single_query()
-        trunk = self.trunk
-        if isinstance(trunk, PODBasis):
-            output = trunk.decode(coefficients, query, case_shape=batch.case_shape)
-        else:
-            basis = self._trunk_basis(query, batch.case_shape, key=trunk_key)
-            coefficient_shape = (
-                batch.case_shape + (1,) * len(query.sample_shape) + (1, self.latent_size)
-            )
-            output = jnp.sum(basis * coefficients.reshape(coefficient_shape), axis=-1)
-        if isinstance(trunk, AbstractBasisTrunk):
-            output = output + trunk.evaluate_offset(
-                batch.require_single_query(),
-                case_shape=batch.case_shape,
-                key=trunk_key,
-            )
-        if self.bias is not None:
-            output = output + self.bias
-        output = (
-            output
-            * batch.require_single_query().mask_array(case_shape=batch.case_shape)[
-                ..., None
-            ]
+        return self.decode_encoded(
+            coefficients,
+            query,
+            batch.case_shape,
+            key=trunk_key,
         )
-        if self.out_size == "scalar":
-            return output[..., 0]
-        return output
 
     def __call__(
         self,

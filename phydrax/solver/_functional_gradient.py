@@ -41,6 +41,7 @@ from .._training import (
     TrainingProgress,
     TrainingSignalGuard as _TrainingSignalGuard,
 )
+from .._training_checkpoint import read_training_checkpoint_metadata
 from .._training_kernel import (
     AbstractKernelUpdateRule,
     KernelUpdateContext,
@@ -54,8 +55,18 @@ from .._training_kernel import (
 )
 from .._training_objective import _ObjectiveAccumulator, _ObjectiveContribution
 from .._tree_math import tree_negative, tree_where
+from ..enforcement import (
+    commit_enforcement_step,
+    EnforcementProgram,
+    EnforcementState,
+    RealizationLifecyclePhase,
+    RealizationLifecycleState,
+    RealizationSourceKind,
+    RealizationSourceStamp,
+)
 from ..nn.parameters import ParameterSubspace
 from ..nn.parameters._low_rank import validate_low_rank_subspace
+from ..operators.differential._runtime import derivative_runtime_context
 from ..optim._composite import CompositeLeastSquaresProblem
 from ..optim._gradient_composition import (
     conflict_free_gradient,
@@ -77,13 +88,17 @@ from ..optim._kernel_rules import (
     RiemannianUpdateRule,
     ScalarIterativeUpdateRule,
 )
-from ..optim._least_squares import LeastSquaresState
+from ..optim._least_squares import (
+    _require_residual_linearization_support,
+    LeastSquaresState,
+)
 from ..optim._mirror_descent import AbstractMirrorOptimizer
 from ..optim._riemannian import (
     AbstractRiemannianLineSearchOptimizer,
     AbstractRiemannianOptimizer,
 )
 from ..optim._scalar import ScalarIterativeState
+from ..optim._unconstrained import _AbstractScalarExtensionState
 from ..optim._update_alignment import (
     _alignment_conflicts,
     ConflictFreeUpdatePolicy,
@@ -92,6 +107,7 @@ from ..optim._update_alignment import (
     project_conflict_free_direction,
 )
 from ._functional_checkpoint import (
+    _FUNCTIONAL_CHECKPOINT_FORMAT,
     load_functional_training_checkpoint,
     save_functional_training_checkpoint,
 )
@@ -123,8 +139,10 @@ from ._functional_reporting import (
     write_tensorboard_scalars as _write_tensorboard_scalars,
 )
 from ._functional_residual import (
+    _blocks_to_vector,
+    _enforce_once,
+    _evaluate_prepared_residual_term_enforced,
     materialize_prepared_residual_terms,
-    prepared_term_residual_vector,
 )
 from ._functional_run import (
     expand_train_terms as _expanded_train_terms,
@@ -141,6 +159,10 @@ from ._functional_surrogate import (
 from ._functional_training import (
     FunctionalTrainingPlan,
     FunctionalTrainingState,
+)
+from ._jet_factored_linearization import (
+    functional_jet_factored_linearization_builder,
+    JetFactoredLinearizationPolicy,
 )
 from ._model_losses import function_model_loss_labels
 
@@ -244,9 +266,11 @@ def _resolve_functional_optimizer(
             "evaluation_parameters is supported only by Optax transformations: "
             "native least-squares and iterative methods own no evaluation view."
         )
-    if parameter_paths is not None and _opt_standard is None and _opt_linesearch is None:
+    if parameter_paths is not None and (
+        _opt_mirror is not None or _opt_riemannian is not None
+    ):
         raise ValueError(
-            "Explicit parameter subspaces are supported only by Optax transformations."
+            "Explicit parameter subspaces are unsupported by mirror and Riemannian optimizers."
         )
     if precision is not None and not isinstance(precision, FunctionalPrecisionPolicy):
         raise TypeError("precision must be a FunctionalPrecisionPolicy or None.")
@@ -291,6 +315,54 @@ def _with_line_search_route(
 
 
 # Functional objective over the legacy lanes --------------------------------------
+
+
+def _jit_stable_enforcement_state(
+    state: EnforcementState | None, /
+) -> EnforcementState | None:
+    """Strip step-varying static metadata so JIT-compiled attempts keep one cache key."""
+    if state is None:
+        return None
+    normalized: dict[str, RealizationLifecycleState] = {}
+    for condition_id, rstate in state.realizations.items():
+        if rstate.phase is RealizationLifecyclePhase.FAILED:
+            detail = (
+                "Realization lifecycle is in FAILED phase."
+                if rstate.last_failure is None
+                else rstate.last_failure.message
+            )
+            raise RuntimeError(
+                f"Cannot enter trial step with failed realization "
+                f"{condition_id!r}: {detail}"
+            )
+        normalized[condition_id] = RealizationLifecycleState(
+            phase=rstate.phase,
+            generation=0,
+            accepted_step=0,
+            parameter_revision=0,
+            values=rstate.values,
+            source_stamps=frozendict(
+                {
+                    name: RealizationSourceStamp(
+                        stamp.name,
+                        stamp.kind,
+                        accepted_step=0,
+                        parameter_revision=0,
+                        generation=0,
+                    )
+                    for name, stamp in rstate.source_stamps.items()
+                }
+            ),
+            realization_stamp=None,
+            last_failure=None,
+        )
+    return EnforcementState(
+        frozendict(),
+        normalized,
+        accepted_step=0,
+        generation=0,
+        last_failure=None,
+    )
 
 
 def _reconstruct_functions(trained: Any, held: Any, /) -> Any:
@@ -548,28 +620,62 @@ class _ConflictFreeOptaxRule(AbstractKernelUpdateRule):
         return candidate, next_state, rule_state, successful
 
 
-def _residual_builder(enforcement: Any, /) -> Any:
-    """Attempt-bound residual roots of a pure ResidualPenalty objective."""
+def _encode_surrogate_filter(
+    surrogate_filter: Any, /
+) -> tuple[Any, tuple[bool, ...]] | None:
+    if surrogate_filter is None:
+        return None
+    leaves, treedef = jax.tree.flatten(surrogate_filter)
+    return treedef, tuple(bool(leaf) for leaf in leaves)
 
-    def residual(model_state: Any, fixed: Any, prepared: Any, /) -> Any:
-        held = eqx.combine(model_state, fixed)
+
+def _decode_surrogate_filter(spec: tuple[Any, tuple[bool, ...]] | None, /) -> Any:
+    if spec is None:
+        return None
+    treedef, leaves = spec
+    return jax.tree.unflatten(treedef, leaves)
+
+
+@final
+class _FunctionalResidualBuilder(StrictModule):
+    """Static-hashable attempt residual builder for native least-squares rules."""
+
+    surrogate_filter_spec: tuple[Any, tuple[bool, ...]] | None = eqx.field(static=True)
+
+    def __init__(self, surrogate_filter: Any = None, /) -> None:
+        self.surrogate_filter_spec = _encode_surrogate_filter(surrogate_filter)
+
+    def __call__(self, model_state: Any, fixed: Any, prepared: Any, /) -> Any:
         physical = _physical_prepared(prepared)
         terms = materialize_prepared_residual_terms(physical, require_all=True)
+        enforcement = physical.enforcement
+        surrogate_filter = _decode_surrogate_filter(self.surrogate_filter_spec)
 
         def roots(parameters: Any) -> Array:
+            trained, held = functional_lanes(parameters, model_state, fixed)
             if isinstance(prepared, PreparedFunctionalUpdate):
                 if prepared.residual is None:
                     raise ValueError(
                         "Least-squares FunctionalSolver methods require residual roots."
                     )
-                return prepared.residual.roots(parameters)
+                surrogate_params = _surrogate_coordinates(
+                    trained, held, surrogate_filter
+                )[0]
+                return prepared.residual.roots(surrogate_params)
+            enforced = _enforce_once(
+                trained,
+                held,
+                enforcement,
+                enforcement_state=physical.enforcement_state,
+                key=physical.model_loss_key,
+            )
             pieces = tuple(
-                prepared_term_residual_vector(
-                    parameters,
-                    held,
-                    enforcement,
-                    term,
-                    iteration=physical.iteration,
+                _blocks_to_vector(
+                    _evaluate_prepared_residual_term_enforced(
+                        enforced,
+                        term,
+                        iteration=physical.iteration,
+                    )
                 )
                 for term in terms
             )
@@ -577,33 +683,62 @@ def _residual_builder(enforcement: Any, /) -> Any:
                 raise ValueError(
                     "Least-squares FunctionalSolver methods require at least one active ResidualPenalty."
                 )
-            return jnp.concatenate(pieces, axis=0)
+            return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=0)
 
         return roots
 
-    return residual
+
+def _residual_builder(enforcement: Any, /, *, surrogate_filter: Any = None) -> Any:
+    """Attempt-bound residual roots of a pure ResidualPenalty objective."""
+    del enforcement
+    return _FunctionalResidualBuilder(surrogate_filter)
 
 
-def _composite_problem_builder(enforcement: Any, /) -> Any:
-    """Attempt-bound residual-plus-scalar problem of a composite method."""
+@final
+class _CompositeProblemBuilder(StrictModule):
+    """Static-hashable attempt problem builder for composite least-squares rules."""
 
-    def problem(model_state: Any, fixed: Any, prepared: Any, /) -> Any:
-        held = eqx.combine(model_state, fixed)
+    surrogate_filter_spec: tuple[Any, tuple[bool, ...]] | None = eqx.field(static=True)
+    lin_builder: Any = eqx.field(static=True)
+
+    def __init__(self, surrogate_filter: Any = None, lin_builder: Any = None, /) -> None:
+        self.surrogate_filter_spec = _encode_surrogate_filter(surrogate_filter)
+        self.lin_builder = lin_builder
+
+    def __call__(self, model_state: Any, fixed: Any, prepared: Any, /) -> Any:
         physical = _physical_prepared(prepared)
         terms = materialize_prepared_residual_terms(physical)
+        enforcement = physical.enforcement
+        surrogate_filter = _decode_surrogate_filter(self.surrogate_filter_spec)
+        lin_fn = (
+            None
+            if self.lin_builder is None
+            else self.lin_builder(model_state, fixed, prepared)
+        )
 
         def residual(parameters: Any, _: Any) -> Array:
+            trained, held = functional_lanes(parameters, model_state, fixed)
             if isinstance(prepared, PreparedFunctionalUpdate):
                 if prepared.residual is None:
                     raise ValueError("GeneralizedGaussNewton requires residual roots.")
-                return prepared.residual.roots(parameters)
+                surrogate_params = _surrogate_coordinates(
+                    trained, held, surrogate_filter
+                )[0]
+                return prepared.residual.roots(surrogate_params)
+            enforced = _enforce_once(
+                trained,
+                held,
+                enforcement,
+                enforcement_state=physical.enforcement_state,
+                key=physical.model_loss_key,
+            )
             pieces = tuple(
-                prepared_term_residual_vector(
-                    parameters,
-                    held,
-                    enforcement,
-                    term,
-                    iteration=physical.iteration,
+                _blocks_to_vector(
+                    _evaluate_prepared_residual_term_enforced(
+                        enforced,
+                        term,
+                        iteration=physical.iteration,
+                    )
                 )
                 for term in terms
             )
@@ -611,18 +746,43 @@ def _composite_problem_builder(enforcement: Any, /) -> Any:
                 raise ValueError(
                     "GeneralizedGaussNewton requires at least one active ResidualPenalty."
                 )
-            return jnp.concatenate(pieces, axis=0)
+            return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces, axis=0)
 
         def scalar(parameters: Any, _: Any) -> Array:
+            trained, held = functional_lanes(parameters, model_state, fixed)
             return evaluate_prepared_scalar_remainder(
-                physical, eqx.combine(parameters, held)
+                physical, _reconstruct_functions(trained, held)
             )
 
+        residual_linearization = (
+            None if lin_fn is None else (lambda candidate, _args: lin_fn(candidate))
+        )
         return CompositeLeastSquaresProblem(
-            residual, scalar, problem_id="functional-solver-composite"
+            residual,
+            scalar,
+            problem_id="functional-solver-composite",
+            residual_linearization=residual_linearization,
         )
 
-    return problem
+
+def _composite_problem_builder(
+    enforcement: Any,
+    /,
+    *,
+    surrogate_filter: Any = None,
+    residual_linearization_policy: JetFactoredLinearizationPolicy | None = None,
+) -> Any:
+    """Attempt-bound residual-plus-scalar problem of a composite method."""
+    lin_builder = (
+        None
+        if residual_linearization_policy is None
+        else functional_jet_factored_linearization_builder(
+            enforcement,
+            policy=residual_linearization_policy,
+            require_all_terms=False,
+        )
+    )
+    return _CompositeProblemBuilder(surrogate_filter, lin_builder)
 
 
 def _functional_update_rule(
@@ -637,24 +797,40 @@ def _functional_update_rule(
     statistics_dtype: Any,
     prepared_state: Any,
     component_count: int,
+    surrogate_filter: Any = None,
+    residual_linearization_policy: JetFactoredLinearizationPolicy | None = None,
 ) -> AbstractKernelUpdateRule:
     """The one kernel update rule of a resolved FunctionalSolver optimizer route."""
     termination = OptimizationTermination(maximum_steps=num_iter)
     if route.composite is not None:
         return CompositeLeastSquaresUpdateRule(
             route.composite,
-            _composite_problem_builder(enforcement),
+            _composite_problem_builder(
+                enforcement,
+                surrogate_filter=surrogate_filter,
+                residual_linearization_policy=residual_linearization_policy,
+            ),
             termination=termination,
             rule_id="functional-solver",
             prepared_state=prepared_state,
         )
     if route.least_squares is not None:
+        lin_builder = (
+            None
+            if residual_linearization_policy is None
+            else functional_jet_factored_linearization_builder(
+                enforcement,
+                policy=residual_linearization_policy,
+                require_all_terms=True,
+            )
+        )
         return LeastSquaresUpdateRule(
             route.least_squares,
-            _residual_builder(enforcement),
+            _residual_builder(enforcement, surrogate_filter=surrogate_filter),
             termination=termination,
             rule_id="functional-solver",
             prepared_state=prepared_state,
+            residual_linearization=lin_builder,
         )
     if route.iterative is not None:
         return ScalarIterativeUpdateRule(
@@ -706,6 +882,59 @@ def _functional_update_rule(
     )
 
 
+@eqx.filter_jit
+def _compiled_prepare_least_squares_state(
+    rule: LeastSquaresUpdateRule,
+    model_state: Any,
+    fixed: Any,
+    payload: Any,
+    parameters: Any,
+    /,
+) -> Any:
+    residual = rule.residual(model_state, fixed, payload)
+    if rule.residual_linearization is None:
+        return rule.method.prepare_state(residual, parameters)
+    linearization = rule.residual_linearization(model_state, fixed, payload)
+    supported = _require_residual_linearization_support(rule.method)
+    return supported.prepare_state(
+        residual,
+        parameters,
+        residual_linearization=linearization,
+    )
+
+
+@eqx.filter_jit
+def _compiled_prepare_composite_state(
+    rule: CompositeLeastSquaresUpdateRule,
+    model_state: Any,
+    fixed: Any,
+    payload: Any,
+    parameters: Any,
+    /,
+) -> Any:
+    problem = rule.problem(model_state, fixed, payload)
+    return rule.method.prepare_state(problem, parameters, args=None)
+
+
+@eqx.filter_jit
+def _compiled_prepare_iterative_state(
+    method: AbstractScalarIterativeMethod,
+    model_state: Any,
+    fixed: Any,
+    payload: Any,
+    loss: _FunctionalGradientLoss,
+    parameters: Any,
+    /,
+) -> Any:
+    def value(parameters_: Any) -> Array:
+        trained, held = functional_lanes(parameters_, model_state, fixed)
+        return _objective_values(
+            trained, held, payload, loss.precision, loss.surrogate_filter
+        )[0]
+
+    return method.prepare_state(value, parameters)
+
+
 def _prepared_native_state(
     route: _FunctionalOptimizerRoute,
     kernel: PreparedTrainingKernel,
@@ -713,6 +942,8 @@ def _prepared_native_state(
     payload: Any,
     loss: _FunctionalGradientLoss,
     /,
+    *,
+    jit: bool = True,
 ) -> Any:
     """A native method's `prepare_state` on one representative attempt payload."""
     rule = kernel.rule
@@ -723,8 +954,22 @@ def _prepared_native_state(
             raise RuntimeError(
                 "Internal invariant failed: isinstance(rule, LeastSquaresUpdateRule)."
             )
+        if jit:
+            return _compiled_prepare_least_squares_state(
+                rule, state.model_state, kernel.fixed, payload, parameters
+            )
         residual = rule.residual(state.model_state, kernel.fixed, payload)
-        return eqx.filter_jit(route.least_squares.prepare_state)(residual, parameters)
+        if rule.residual_linearization is None:
+            return route.least_squares.prepare_state(residual, parameters)
+        linearization = rule.residual_linearization(
+            state.model_state, kernel.fixed, payload
+        )
+        supported = _require_residual_linearization_support(route.least_squares)
+        return supported.prepare_state(
+            residual,
+            parameters,
+            residual_linearization=linearization,
+        )
     composite = route.composite
     if composite is not None:
         # _functional_update_rule builds the kernel rule from this same route.
@@ -732,12 +977,23 @@ def _prepared_native_state(
             raise RuntimeError(
                 "Internal invariant failed: isinstance(rule, CompositeLeastSquaresUpdateRule)."
             )
+        if jit:
+            return _compiled_prepare_composite_state(
+                rule, state.model_state, kernel.fixed, payload, parameters
+            )
         problem = rule.problem(state.model_state, kernel.fixed, payload)
-        return eqx.filter_jit(
-            lambda parameters_: composite.prepare_state(problem, parameters_, args=None)
-        )(parameters)
+        return composite.prepare_state(problem, parameters, args=None)
     if route.iterative is None:
         raise RuntimeError("Only native methods prepare a method state.")
+    if jit:
+        return _compiled_prepare_iterative_state(
+            route.iterative,
+            state.model_state,
+            kernel.fixed,
+            payload,
+            loss,
+            parameters,
+        )
 
     def value(parameters_: Any) -> Array:
         trained, held = functional_lanes(parameters_, state.model_state, kernel.fixed)
@@ -745,7 +1001,7 @@ def _prepared_native_state(
             trained, held, payload, loss.precision, loss.surrogate_filter
         )[0]
 
-    return eqx.filter_jit(route.iterative.prepare_state)(value, parameters)
+    return route.iterative.prepare_state(value, parameters)
 
 
 def _objective_component_count(
@@ -1110,7 +1366,13 @@ def _final_optimizer_diagnostics(
                 ),
             }
         else:
-            assert isinstance(opt_state, ScalarIterativeState)
+            if not isinstance(
+                opt_state, (ScalarIterativeState, _AbstractScalarExtensionState)
+            ):
+                raise TypeError(
+                    "Scalar iterative optimizer state has unexpected type "
+                    f"{type(opt_state).__name__}."
+                )
             iterative_diagnostics |= {
                 "optimizer/iterative/iterations": opt_state.iteration,
                 "optimizer/iterative/accepted_steps": opt_state.accepted_steps,
@@ -1208,6 +1470,91 @@ def _explicit_subspace(
     return subspace, surrogate_filter
 
 
+_STEP_TRACKING_SOURCE_KINDS = frozenset(
+    {
+        RealizationSourceKind.PER_STEP,
+        RealizationSourceKind.ADAPTIVE,
+        RealizationSourceKind.RANDOMIZED,
+    }
+)
+
+
+def _checkpoint_enforcement_template(
+    enforcement: EnforcementProgram | None,
+    source_functions: Any,
+    checkpoint_path: str,
+    commit_key: Any,
+    /,
+) -> EnforcementState | None:
+    """Build a structure-matched `EnforcementState` template for checkpoint restore."""
+    if enforcement is None or not enforcement.realization_specs:
+        return None
+    metadata = read_training_checkpoint_metadata(
+        checkpoint_path,
+        format=_FUNCTIONAL_CHECKPOINT_FORMAT,
+    )
+    saved_generation = metadata.get("enforcement_generation")
+    saved_step = metadata.get("enforcement_accepted_step")
+    if saved_generation is None or saved_step is None:
+        return None
+    generation = int(saved_generation)
+    accepted_step = int(saved_step)
+    if generation == 0:
+        return EnforcementState(
+            source_functions,
+            accepted_step=accepted_step,
+            generation=0,
+        )
+    initial_state = EnforcementState(source_functions)
+    prepared_step = enforcement.prepare_step(
+        source_functions,
+        state=initial_state,
+        accepted_step=accepted_step,
+        key=commit_key,
+    )
+    if not prepared_step.successful:
+        raise RuntimeError(
+            "Failed to build checkpoint enforcement template for restore: "
+            f"{prepared_step.message}"
+        )
+    committed = commit_enforcement_step(initial_state, prepared_step)
+    realizations = {
+        condition_id: RealizationLifecycleState(
+            phase=rstate.phase,
+            generation=generation,
+            accepted_step=accepted_step,
+            parameter_revision=rstate.parameter_revision,
+            values=rstate.values,
+            source_stamps=frozendict(
+                {
+                    name: (
+                        RealizationSourceStamp(
+                            stamp.name,
+                            stamp.kind,
+                            accepted_step=accepted_step,
+                            parameter_revision=stamp.parameter_revision,
+                            generation=generation,
+                        )
+                        if stamp.kind in _STEP_TRACKING_SOURCE_KINDS
+                        else stamp
+                    )
+                    for name, stamp in rstate.source_stamps.items()
+                }
+            ),
+            realization_stamp=rstate.realization_stamp,
+            last_failure=None,
+        )
+        for condition_id, rstate in committed.realizations.items()
+    }
+    return EnforcementState(
+        committed.fields,
+        realizations,
+        accepted_step=accepted_step,
+        generation=generation,
+        last_failure=None,
+    )
+
+
 def solve_gradient(
     self: "FunctionalSolver",
     *,
@@ -1245,6 +1592,7 @@ def solve_gradient(
     target_policy: DelayedTargetPolicy
     | ExponentialMovingAverageTargetPolicy
     | None = None,
+    residual_linearization_policy: JetFactoredLinearizationPolicy | None = None,
 ) -> "FunctionalSolver":
     """Train a FunctionalSolver through the internal training kernel.
 
@@ -1268,6 +1616,21 @@ def solve_gradient(
     route = _resolve_functional_optimizer(
         optim, evaluation_parameters, parameter_paths, precision
     )
+    if residual_linearization_policy is not None and not isinstance(
+        residual_linearization_policy, JetFactoredLinearizationPolicy
+    ):
+        raise TypeError(
+            "residual_linearization_policy must be a JetFactoredLinearizationPolicy or None."
+        )
+    if (
+        residual_linearization_policy is not None
+        and route.least_squares is None
+        and route.composite is None
+    ):
+        raise ValueError(
+            "residual_linearization_policy is supported only by least-squares "
+            "and composite least-squares optimizers."
+        )
 
     tb_ctx = (
         _TensorBoardLogger(tensorboard_log_dir)
@@ -1427,6 +1790,8 @@ def solve_gradient(
                 statistics_dtype=accumulation_dtype,
                 prepared_state=prepared_state_,
                 component_count=component_count_,
+                surrogate_filter=surrogate_filter,
+                residual_linearization_policy=residual_linearization_policy,
             )
             spec_ = TrainingKernelSpec(
                 rule_,
@@ -1468,8 +1833,10 @@ def solve_gradient(
                 "target_functions": functional_tree_functions(kernel.target_tree(state_))
             }
 
-        def frontend_state(resume_state_: Any) -> tuple[Any, Any, Any, Any]:
-            """Pseudo-transient, term-balance, and diagnostic-gradient state."""
+        def frontend_state(
+            resume_state_: Any,
+        ) -> tuple[Any, Any, Any, Any, EnforcementState | None]:
+            """Pseudo-transient, term-balance, diagnostic-gradient, and enforcement state."""
             previous_functions_ = (
                 None
                 if training is None or not training.pseudo_transient
@@ -1496,11 +1863,19 @@ def solve_gradient(
             previous_gradient_ = (
                 None if resume_state_ is None else resume_state_.previous_gradient
             )
+            enforcement_state_ = (
+                resume_state_.enforcement_state
+                if resume_state_ is not None
+                else EnforcementState(source_functions)
+                if self.enforcement is not None and self.enforcement.realization_specs
+                else None
+            )
             return (
                 previous_functions_,
                 pseudo_inverse_steps_,
                 term_multipliers_,
                 previous_gradient_,
+                enforcement_state_,
             )
 
         (
@@ -1508,6 +1883,7 @@ def solve_gradient(
             pseudo_inverse_steps,
             term_multipliers,
             previous_gradient,
+            enforcement_state,
         ) = frontend_state(resume_state)
 
         def prepare_microstep(
@@ -1533,6 +1909,7 @@ def solve_gradient(
                 functions_snapshot_,
                 key=refresh_key,
                 iter_=int(iteration),
+                enforcement_state=enforcement_state,
             )
             refresh_elapsed = 0.0
             if profile_adaptive:
@@ -1543,14 +1920,55 @@ def solve_gradient(
                 sample_size=term_sample_size,
                 key=selection_key,
             )
+            needs_jit_bootstrap = (
+                attempt_jit
+                and enforcement_state is not None
+                and not enforcement_state.realizations
+            )
+            trial_enforcement_state: EnforcementState | None = (
+                None
+                if needs_jit_bootstrap
+                else _jit_stable_enforcement_state(enforcement_state)
+                if attempt_jit
+                else enforcement_state
+            )
             physical = refreshed.prepare_training(
                 active_indices,
                 scale=term_scale,
                 evaluation_key=evaluation_key,
                 sampling_key=sampling_key,
                 iteration=jnp.asarray(iteration, dtype=jnp.float64),
+                enforcement_state=trial_enforcement_state,
                 evaluation_kwargs=target_kwargs(state_),
             )
+            if needs_jit_bootstrap and enforcement_state is not None:
+                if self.enforcement is None:
+                    raise RuntimeError(
+                        "Internal invariant failed: self.enforcement is None."
+                    )
+                with derivative_runtime_context():
+                    prepared_init = self.enforcement.prepare_step(
+                        functions_snapshot_,
+                        state=enforcement_state,
+                        accepted_step=enforcement_state.accepted_step,
+                        key=physical.model_loss_key,
+                    )
+                if not prepared_init.successful:
+                    raise RuntimeError(prepared_init.message)
+                bootstrapped_state = _jit_stable_enforcement_state(
+                    EnforcementState(
+                        frozendict(),
+                        prepared_init.realizations or frozendict(),
+                        accepted_step=0,
+                        generation=0,
+                    )
+                )
+                physical = eqx.tree_at(
+                    lambda obj: obj.enforcement_state,
+                    physical,
+                    bootstrapped_state,
+                    is_leaf=lambda value: value is None,
+                )
             if sharding_policy is not None:
                 physical = sharding_policy.place_prepared(physical)
             if training is None:
@@ -1596,7 +2014,7 @@ def solve_gradient(
             probe_state = kernel.init(tree, jr.key(seed))
             probe_payload = prepare_microstep(self.objective, probe_state, 1)[1]
             prepared_state = _prepared_native_state(
-                route, kernel, probe_state, probe_payload, loss
+                route, kernel, probe_state, probe_payload, loss, jit=jit
             )
             kernel = build_kernel(tree, prepared_state, component_count)
 
@@ -1610,14 +2028,22 @@ def solve_gradient(
                 )
             )
         elif resume and training is not None and training.checkpoint is not None:
+            template_kernel_state = kernel.init(tree, jr.key(seed))
+            template_enforcement_state = _checkpoint_enforcement_template(
+                self.enforcement,
+                source_functions,
+                training.checkpoint.path,
+                functional_site_key(template_kernel_state, "enforcement-commit"),
+            )
             state_template = FunctionalTrainingState(
                 current_functions=source_functions,
                 best_functions=source_functions,
                 previous_functions=(
                     source_functions if training.pseudo_transient else None
                 ),
-                kernel_state=kernel.init(tree, jr.key(seed)),
+                kernel_state=template_kernel_state,
                 kernel_checkpoint_id=kernel.checkpoint_id,
+                enforcement_state=template_enforcement_state,
                 pseudo_inverse_steps=tuple(
                     policy.initial_inverse_step for policy in training.pseudo_transient
                 ),
@@ -1662,6 +2088,7 @@ def solve_gradient(
                 pseudo_inverse_steps,
                 term_multipliers,
                 previous_gradient,
+                enforcement_state,
             ) = frontend_state(resume_state)
             state = place_state(resume_state.kernel_state)
         else:
@@ -1703,6 +2130,7 @@ def solve_gradient(
             initial_selection = objective.prepare_evaluation(
                 key=functional_site_key(state, "initial-selection"),
                 iteration=jnp.asarray(0.0),
+                enforcement_state=enforcement_state,
                 evaluation_kwargs=target_kwargs(state),
             )
             initial_selection_value = evaluate_prepared_objective(
@@ -1740,6 +2168,7 @@ def solve_gradient(
                 previous_functions=previous_functions,
                 kernel_state=state_,
                 kernel_checkpoint_id=kernel.checkpoint_id,
+                enforcement_state=enforcement_state,
                 pseudo_inverse_steps=pseudo_inverse_steps,
                 term_multipliers=term_multipliers,
                 previous_gradient=previous_gradient,
@@ -2000,6 +2429,24 @@ def solve_gradient(
                 control.progress = replace(control.progress, epoch=attempt_step)
                 accepted_step = control.progress.update_step + int(accepted_update)
                 if accepted_update:
+                    if (
+                        self.enforcement is not None
+                        and self.enforcement.realization_specs
+                    ):
+                        if enforcement_state is None:
+                            enforcement_state = EnforcementState(source_functions)
+                        accepted_functions = _reconstruct_functions(params, non_trainable)
+                        prepared_enforcement = self.enforcement.prepare_step(
+                            accepted_functions,
+                            state=enforcement_state,
+                            accepted_step=accepted_step,
+                            key=functional_site_key(state, "enforcement-commit"),
+                        )
+                        if not prepared_enforcement.successful:
+                            raise RuntimeError(prepared_enforcement.message)
+                        enforcement_state = commit_enforcement_step(
+                            enforcement_state, prepared_enforcement
+                        )
                     control.complete_update(accepted_step)
                 current_evaluation_params = evaluation_view(state)
                 if accepted_update_hook is not None and accepted_update:
@@ -2011,6 +2458,7 @@ def solve_gradient(
                         selection_prepared = objective.prepare_evaluation(
                             key=functional_site_key(attempt_state, "selection"),
                             iteration=iter_,
+                            enforcement_state=enforcement_state,
                         )
                         evaluation_loss = evaluate_prepared_objective(
                             selection_prepared,
@@ -2098,6 +2546,7 @@ def solve_gradient(
                     prepared_evaluation = objective.prepare_evaluation(
                         key=functional_site_key(attempt_state, "report-evaluation"),
                         iteration=iter_,
+                        enforcement_state=enforcement_state,
                         evaluation_kwargs=target_kwargs(state),
                     )
                     with _precision_context(precision):
@@ -2220,6 +2669,7 @@ def solve_gradient(
                 functions,
                 key=functional_site_key(state, "settle"),
                 iter_=completed + 1,
+                enforcement_state=enforcement_state,
             )
         if profile_adaptive:
             jax.block_until_ready(objective)
