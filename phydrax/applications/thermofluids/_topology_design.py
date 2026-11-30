@@ -26,7 +26,11 @@ from ...equations._mac_scalar_buoyancy import (
     compile_mac_scalar_buoyancy,
     CompiledMACScalarBuoyancyDynamics,
 )
-from ...optim._density_transform import PreparedDensityTransform, threshold_density
+from ...optim._density_transform import (
+    ConicDensityFilterPlan,
+    PreparedDensityTransform,
+    threshold_density,
+)
 from ...optim._iterative._types import Bounds, OptimizationDiagnostics, OptimizationStatus
 from ...optim._pde_constrained import (
     AbstractStateSolver,
@@ -311,9 +315,13 @@ class ThermofluidTopologyDesign(StrictModule):
         filter_plan = transform.plan.filter
         coordinates = np.asarray(discretization.cell_centers).reshape((-1, 2))
         volumes = np.asarray(discretization.cell_volumes).reshape((-1,))
-        if (
+        coordinates_mismatch = isinstance(filter_plan, ConicDensityFilterPlan) and (
             filter_plan.coordinates.shape != coordinates.shape
             or not np.allclose(np.asarray(filter_plan.coordinates), coordinates)
+        )
+        if (
+            coordinates_mismatch
+            or filter_plan.measures.shape != volumes.shape
             or not np.allclose(np.asarray(filter_plan.measures), volumes)
         ):
             raise ValueError(

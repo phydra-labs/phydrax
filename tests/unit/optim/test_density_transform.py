@@ -169,3 +169,303 @@ def test_density_transform_scenario_3() -> None:
         rtol=2.0e-3,
         atol=2.0e-5,
     )
+
+
+def _rect_discretization(
+    nx: int = 5, ny: int = 5
+) -> phx.discretization.FiniteElementDiscretization:
+    xs = np.linspace(0.0, 1.0, nx)
+    ys = np.linspace(0.0, 1.0, ny)
+    grid_x, grid_y = np.meshgrid(xs, ys, indexing="ij")
+    vertices = np.stack((grid_x.ravel(), grid_y.ravel()), axis=-1)
+    triangles = []
+    for i in range(nx - 1):
+        for j in range(ny - 1):
+            v0 = i * ny + j
+            v1 = (i + 1) * ny + j
+            v2 = (i + 1) * ny + (j + 1)
+            v3 = i * ny + (j + 1)
+            triangles.append([v0, v1, v2])
+            triangles.append([v0, v2, v3])
+    mesh = phx.discretization.CellMesh.from_triangles(
+        jnp.asarray(vertices), jnp.asarray(triangles, dtype=jnp.int32)
+    )
+    element = phx.discretization.lagrange_element("triangle", 1)
+    return phx.discretization.FiniteElementPlan(
+        mesh, phx.discretization.FiniteElementFieldSpec("rho", element)
+    ).prepare()
+
+
+def _u_shaped_discretization() -> tuple[
+    phx.discretization.FiniteElementDiscretization, np.ndarray
+]:
+    xs = np.asarray([0.0, 0.2, 0.4, 0.5, 0.7, 0.9], dtype=np.float64)
+    ys = np.asarray([0.0, 0.2, 0.4, 0.6, 0.8, 1.0], dtype=np.float64)
+    nx, ny = xs.shape[0], ys.shape[0]
+    grid_x, grid_y = np.meshgrid(xs, ys, indexing="ij")
+    vertices = np.stack((grid_x.ravel(), grid_y.ravel()), axis=-1)
+    triangles = []
+    for i in range(nx - 1):
+        for j in range(ny - 1):
+            # Omit the gap between x=0.4 and x=0.5 above the bottom bridge y=0.2.
+            if i == 2 and j >= 1:
+                continue
+            v0 = i * ny + j
+            v1 = (i + 1) * ny + j
+            v2 = (i + 1) * ny + (j + 1)
+            v3 = i * ny + (j + 1)
+            triangles.append([v0, v1, v2])
+            triangles.append([v0, v2, v3])
+    mesh = phx.discretization.CellMesh.from_triangles(
+        jnp.asarray(vertices), jnp.asarray(triangles, dtype=jnp.int32)
+    )
+    element = phx.discretization.lagrange_element("triangle", 1)
+    discretization = phx.discretization.FiniteElementPlan(
+        mesh, phx.discretization.FiniteElementFieldSpec("rho", element)
+    ).prepare()
+    return discretization, vertices
+
+
+def test_helmholtz_filter_conservation_constants_and_zero_radius() -> None:
+    discretization = _rect_discretization(5, 5)
+    dof_count = discretization.dof_maps[0].global_dof_count
+    mask = jnp.ones((dof_count,), dtype=jnp.bool_)
+    radius = 0.6
+    plan = phx.optim.HelmholtzDensityFilterPlan(discretization, "rho", radius, mask)
+    prepared = plan.prepare()
+
+    assert isinstance(plan, phx.optim.AbstractDensityFilterPlan)
+    assert isinstance(prepared, phx.optim.AbstractPreparedDensityFilter)
+    assert plan.helmholtz_length == pytest.approx(radius / (2.0 * np.sqrt(3.0)))
+    assert float(jnp.sum(plan.measures)) == pytest.approx(1.0, abs=1.0e-12)
+    assert bool(jnp.all(plan.measures > 0.0))
+
+    constant = prepared.apply(jnp.full((dof_count,), 0.42))
+    np.testing.assert_allclose(constant, 0.42, rtol=1.0e-9, atol=1.0e-10)
+
+    raw = jnp.linspace(0.05, 0.95, dof_count)
+    filtered = prepared.apply(raw)
+    # Homogeneous Neumann BCs conserve exact FE integral: 1^T M rho_tilde == 1^T M rho.
+    np.testing.assert_allclose(
+        jnp.sum(plan.measures * filtered),
+        jnp.sum(plan.measures * raw),
+        rtol=1.0e-9,
+        atol=1.0e-10,
+    )
+
+    partial_mask = mask.at[:3].set(False)
+    fixed = jnp.zeros((dof_count,)).at[:3].set(jnp.asarray([1.0, 0.25, 0.0]))
+    zero_plan = phx.optim.HelmholtzDensityFilterPlan(
+        discretization, "rho", 0.0, partial_mask, fixed
+    )
+    zero_prepared = zero_plan.prepare()
+    candidate = jnp.full((dof_count,), 0.6)
+    expected_zero = jnp.where(partial_mask, candidate, fixed)
+    np.testing.assert_allclose(zero_prepared.apply(candidate), expected_zero)
+
+    masked_prepared = phx.optim.HelmholtzDensityFilterPlan(
+        discretization, "rho", radius, partial_mask, fixed
+    ).prepare()
+    first = masked_prepared.apply(candidate.at[:3].set(0.1))
+    second = masked_prepared.apply(candidate.at[:3].set(0.9))
+    np.testing.assert_allclose(first, second, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(first[:3], fixed[:3], rtol=0.0, atol=0.0)
+
+    with pytest.raises(ValueError, match="mathematical"):
+        phx.optim.HelmholtzDensityFilterPlan(
+            discretization,
+            "rho",
+            radius,
+            mask,
+            linear_policy=phx.linalg.LinearSolvePolicy(
+                phx.linalg.PCG(),
+                differentiation=phx.linalg.DifferentiationPolicy("none"),
+            ),
+        )
+    with pytest.raises(ValueError, match="radius"):
+        phx.optim.HelmholtzDensityFilterPlan(discretization, "rho", -0.1, mask)
+    with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="Design density"):
+        prepared.apply(jnp.full((dof_count,), 1.2))
+
+
+def test_helmholtz_filter_no_bleeding_across_u_gap_vs_conic() -> None:
+    discretization, vertices = _u_shaped_discretization()
+    dof_count = vertices.shape[0]
+    mask = jnp.ones((dof_count,), dtype=jnp.bool_)
+    radius = 0.35
+
+    left_tip = (vertices[:, 0] <= 0.4 + 1.0e-12) & (vertices[:, 1] >= 0.8 - 1.0e-12)
+    right_tip = (vertices[:, 0] >= 0.5 - 1.0e-12) & (vertices[:, 1] >= 0.8 - 1.0e-12)
+    raw = jnp.asarray(left_tip, dtype=jnp.float64)
+
+    helmholtz = phx.optim.HelmholtzDensityFilterPlan(
+        discretization, "rho", radius, mask
+    ).prepare()
+    conic = phx.optim.ConicDensityFilterPlan(
+        jnp.asarray(vertices),
+        radius,
+        mask,
+        None,
+        helmholtz.plan.measures,
+    ).prepare()
+
+    helmholtz_out = np.asarray(helmholtz.apply(raw))
+    conic_out = np.asarray(conic.apply(raw))
+
+    # Conic filter bleeds across the 0.1 Euclidean gap; Helmholtz respects domain topology.
+    conic_right_max = float(np.max(conic_out[right_tip]))
+    helmholtz_right_max = float(np.max(np.abs(helmholtz_out[right_tip])))
+    assert conic_right_max > 0.25
+    assert helmholtz_right_max < 1.0e-3
+    assert helmholtz_right_max < 0.01 * conic_right_max
+    # Helmholtz still diffuses smoothly down the left arm.
+    left_mid = (vertices[:, 0] <= 0.4 + 1.0e-12) & (
+        np.abs(vertices[:, 1] - 0.6) < 1.0e-12
+    )
+    assert float(np.max(helmholtz_out[left_mid])) > 0.05
+
+
+def test_helmholtz_filter_exact_vjp_and_jvp_vs_finite_differences() -> None:
+    discretization = _rect_discretization(4, 4)
+    dof_count = discretization.dof_maps[0].global_dof_count
+    mask = jnp.ones((dof_count,), dtype=jnp.bool_)
+    filter_plan = phx.optim.HelmholtzDensityFilterPlan(discretization, "rho", 0.7, mask)
+    prepared_filter = filter_plan.prepare()
+    prepared_transform = phx.optim.DensityTransformPlan(
+        filter_plan, phx.optim.TanhDensityProjectionPlan(jnp.asarray(0.45))
+    ).prepare()
+
+    density = jnp.linspace(0.2, 0.8, dof_count)
+    direction = jnp.cos(jnp.arange(dof_count, dtype=jnp.float64)) * 0.25
+    cotangent = jnp.sin(jnp.arange(dof_count, dtype=jnp.float64) + 0.5)
+    beta = jnp.asarray(3.0)
+    step = 1.0e-5
+
+    _, filter_pullback = jax.vjp(prepared_filter.apply, density)
+    (filter_grad,) = filter_pullback(cotangent)
+    _, filter_jvp = jax.jvp(prepared_filter.apply, (density,), (direction,))
+    filter_fd = (
+        jnp.vdot(cotangent, prepared_filter.apply(density + step * direction))
+        - jnp.vdot(cotangent, prepared_filter.apply(density - step * direction))
+    ) / (2.0 * step)
+    np.testing.assert_allclose(
+        jnp.vdot(filter_grad, direction), filter_fd, rtol=1.0e-5, atol=1.0e-7
+    )
+    np.testing.assert_allclose(
+        jnp.vdot(cotangent, filter_jvp), filter_fd, rtol=1.0e-5, atol=1.0e-7
+    )
+
+    _, transform_pullback = jax.vjp(
+        lambda value: prepared_transform.apply(value, beta), density
+    )
+    (transform_grad,) = transform_pullback(cotangent)
+    transform_fd = (
+        jnp.vdot(cotangent, prepared_transform.apply(density + step * direction, beta))
+        - jnp.vdot(cotangent, prepared_transform.apply(density - step * direction, beta))
+    ) / (2.0 * step)
+    np.testing.assert_allclose(
+        jnp.vdot(transform_grad, direction), transform_fd, rtol=1.0e-5, atol=1.0e-7
+    )
+
+    jitted_grad = eqx.filter_jit(
+        jax.grad(lambda value: jnp.vdot(cotangent, prepared_filter.apply(value)))
+    )
+    np.testing.assert_allclose(
+        jitted_grad(density), filter_grad, rtol=1.0e-9, atol=1.0e-10
+    )
+
+
+def test_helmholtz_filter_policy_fingerprint_and_unknown_field_error() -> None:
+    discretization = _rect_discretization(4, 4)
+    dof_count = discretization.dof_maps[0].global_dof_count
+    mask = jnp.ones((dof_count,), dtype=jnp.bool_)
+    radius = 0.5
+
+    base_plan = phx.optim.HelmholtzDensityFilterPlan(discretization, "rho", radius, mask)
+    same_plan = phx.optim.HelmholtzDensityFilterPlan(discretization, "rho", radius, mask)
+    assert base_plan.filter_id == same_plan.filter_id
+
+    tol_plan = phx.optim.HelmholtzDensityFilterPlan(
+        discretization,
+        "rho",
+        radius,
+        mask,
+        linear_policy=phx.linalg.LinearSolvePolicy(
+            phx.linalg.PCG(),
+            tolerance=phx.linalg.TolerancePolicy(relative=1.0e-6, absolute=1.0e-12),
+            preconditioning=phx.linalg.PreconditioningPolicy(
+                phx.linalg.JacobiPreconditionerBuilder()
+            ),
+            differentiation=phx.linalg.DifferentiationPolicy("mathematical"),
+            derivative_solve=phx.linalg.LinearDerivativeSolvePolicy(
+                relative_tolerance=1.0e-10,
+                absolute_tolerance=1.0e-12,
+            ),
+        ),
+    )
+    gmres16_plan = phx.optim.HelmholtzDensityFilterPlan(
+        discretization,
+        "rho",
+        radius,
+        mask,
+        linear_policy=phx.linalg.LinearSolvePolicy(
+            phx.linalg.GMRES(restart=16),
+            differentiation=phx.linalg.DifferentiationPolicy("mathematical"),
+        ),
+    )
+    gmres32_plan = phx.optim.HelmholtzDensityFilterPlan(
+        discretization,
+        "rho",
+        radius,
+        mask,
+        linear_policy=phx.linalg.LinearSolvePolicy(
+            phx.linalg.GMRES(restart=32),
+            differentiation=phx.linalg.DifferentiationPolicy("mathematical"),
+        ),
+    )
+    no_precond_plan = phx.optim.HelmholtzDensityFilterPlan(
+        discretization,
+        "rho",
+        radius,
+        mask,
+        linear_policy=phx.linalg.LinearSolvePolicy(
+            phx.linalg.PCG(),
+            tolerance=phx.linalg.TolerancePolicy(relative=1.0e-10, absolute=1.0e-12),
+            preconditioning=None,
+            differentiation=phx.linalg.DifferentiationPolicy("mathematical"),
+            derivative_solve=phx.linalg.LinearDerivativeSolvePolicy(
+                relative_tolerance=1.0e-10,
+                absolute_tolerance=1.0e-12,
+            ),
+        ),
+    )
+    deriv_tol_plan = phx.optim.HelmholtzDensityFilterPlan(
+        discretization,
+        "rho",
+        radius,
+        mask,
+        linear_policy=phx.linalg.LinearSolvePolicy(
+            phx.linalg.PCG(),
+            tolerance=phx.linalg.TolerancePolicy(relative=1.0e-10, absolute=1.0e-12),
+            preconditioning=phx.linalg.PreconditioningPolicy(
+                phx.linalg.JacobiPreconditionerBuilder()
+            ),
+            differentiation=phx.linalg.DifferentiationPolicy("mathematical"),
+            derivative_solve=phx.linalg.LinearDerivativeSolvePolicy(
+                relative_tolerance=1.0e-6,
+                absolute_tolerance=1.0e-12,
+            ),
+        ),
+    )
+    ids = {
+        base_plan.filter_id,
+        tol_plan.filter_id,
+        gmres16_plan.filter_id,
+        gmres32_plan.filter_id,
+        no_precond_plan.filter_id,
+        deriv_tol_plan.filter_id,
+    }
+    assert len(ids) == 6
+
+    with pytest.raises(ValueError, match="Unknown finite-element field"):
+        phx.optim.HelmholtzDensityFilterPlan(discretization, "missing", radius, mask)
