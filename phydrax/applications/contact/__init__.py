@@ -167,6 +167,12 @@ from ._impact import (
     RollingSpinningResistance,
     RollingSpinningResistancePlan,
 )
+from ._implicit_confinement import (
+    ConfinementContactLaw,
+    ImplicitConfinementContactPlan,
+    ImplicitConfinementReason,
+    ImplicitConfinementStepResult,
+)
 from ._implicit_participant import (
     AbstractImplicitContactParticipant,
     axisymmetric_radial_metric_weights,
@@ -428,6 +434,10 @@ __all__ = [
     "AnisotropicCoulombContactLaw",
     "BarrierNormalContactLaw",
     "CompliantNormalContactLaw",
+    "ConfinementContactLaw",
+    "ImplicitConfinementContactPlan",
+    "ImplicitConfinementReason",
+    "ImplicitConfinementStepResult",
     "ContactBlockPreconditionerPlan",
     "ContactClosureBatchResponse",
     "ContactClosureCapability",

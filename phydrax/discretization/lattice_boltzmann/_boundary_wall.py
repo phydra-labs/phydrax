@@ -115,7 +115,9 @@ def _ledger(
         (1,) * (incoming.ndim - 1) + velocities.shape
     )
     fluid_link_impulse = jnp.where(wall_mask[..., None], fluid_link_impulse, 0.0)
-    one_hot = body_index[..., None] == jnp.arange(body_count)
+    one_hot = body_index[..., None] == jnp.arange(
+        body_count, dtype=body_index.dtype
+    ).reshape((1,) * body_index.ndim + (body_count,))
     fluid_impulse = ein.contract(
         "...qb,...qd->bd", one_hot.astype(incoming.dtype), fluid_link_impulse
     )

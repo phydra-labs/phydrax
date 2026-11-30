@@ -46,6 +46,10 @@ _DEFERRED_EXPORTS = {
     "CompiledContactSearchEvidence": "._compiled_search",
     "CompiledContactSearchPlan": "._compiled_search",
     "CompiledContactSearchResult": "._compiled_search",
+    "ConfinementWitnessEvaluation": "._confinement_geometry",
+    "ConfinementWitnessReason": "._confinement_geometry",
+    "ContinuousSupportConfinementWitnessPlan": "._confinement_geometry",
+    "VesselConfinementGeometry": "._confinement_geometry",
     "LBVHContactSearchEvidence": "._compiled_search",
     "LBVHContactSearchPlan": "._compiled_search",
     "LBVHContactSearchResult": "._compiled_search",
@@ -200,6 +204,12 @@ if TYPE_CHECKING:
         LBVHContactSearchPlan,
         LBVHContactSearchResult,
         PreparedRouteCandidates,
+    )
+    from ._confinement_geometry import (
+        ConfinementWitnessEvaluation,
+        ConfinementWitnessReason,
+        ContinuousSupportConfinementWitnessPlan,
+        VesselConfinementGeometry,
     )
     from ._distance import (
         contact_tangent_basis,
@@ -381,6 +391,10 @@ __all__ = [
     "CompiledContactSearchEvidence",
     "CompiledContactSearchPlan",
     "CompiledContactSearchResult",
+    "ConfinementWitnessEvaluation",
+    "ConfinementWitnessReason",
+    "ContinuousSupportConfinementWitnessPlan",
+    "VesselConfinementGeometry",
     "LBVHContactSearchEvidence",
     "LBVHContactSearchPlan",
     "LBVHContactSearchResult",

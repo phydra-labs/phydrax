@@ -23,6 +23,7 @@ from ._boundary import (
     PreparedLatticeBoltzmannBoundary,
     PreparedStagedLatticeBoltzmannBoundary,
 )
+from ._boundary_wall import LatticeBoltzmannWallLedger
 from ._collision import (
     LatticeBoltzmannCollisionDiagnostics,
     macroscopic_raw_moments,
@@ -107,6 +108,7 @@ class LatticeBoltzmannStepResult(StrictModule):
     work: Array
     diagnostics: LatticeBoltzmannDiagnostics
     collision_diagnostics: LatticeBoltzmannCollisionDiagnostics
+    wall_ledger: LatticeBoltzmannWallLedger | None = None
 
 
 class _LatticeFields(StrictModule):
@@ -481,6 +483,7 @@ class PreparedLatticeBoltzmannDynamics(StrictModule, NonTrainableState):
             fluid[..., None], collision_result.candidate_populations, values
         )
         wall_velocity = self.scaling.lattice_velocity(parameters.moving_wall_velocities)
+        wall_ledger: LatticeBoltzmannWallLedger | None = None
         if isinstance(self.boundary, PreparedStagedLatticeBoltzmannBoundary):
             boundary_parameters = parameters.boundary_parameters
             if boundary_parameters is None:
@@ -524,6 +527,7 @@ class PreparedLatticeBoltzmannDynamics(StrictModule, NonTrainableState):
                 boundary_parameters,
             )
             candidate = boundary_result.populations
+            wall_ledger = boundary_result.ledger
         else:
             candidate = self.boundary.route(
                 self.discretization.precision.population(post_collision),
@@ -566,6 +570,7 @@ class PreparedLatticeBoltzmannDynamics(StrictModule, NonTrainableState):
             work,
             diagnostics,
             collision_result.diagnostics,
+            wall_ledger,
         )
 
 
