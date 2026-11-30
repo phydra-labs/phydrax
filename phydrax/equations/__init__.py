@@ -742,6 +742,7 @@ _DEFERRED_EXPORTS = {
     "SpalartAllmarasCompressibleSystem": "._spalart_allmaras",
     "SpalartAllmarasEvaluation": "._spalart_allmaras",
     "SpalartAllmarasNegativePlan": "._spalart_allmaras",
+    "SpalartAllmarasVariant": "._spalart_allmaras",
     "compile_sparse_flip_problem": "._sparse_flip",
     "CompiledSparseFLIPProblem": "._sparse_flip",
     "SparseFLIPDiagnostics": "._sparse_flip",
@@ -759,6 +760,7 @@ _DEFERRED_EXPORTS = {
     "SpectralResidualScope": "._spectral_residual",
     "SSTEvaluation": "._sst",
     "SSTTurbulencePlan": "._sst",
+    "SSTVariant": "._sst",
     "compile_stencil_dynamics": "._stencil_compile",
     "CompiledStencilDynamics": "._stencil_compile",
     "StencilStateLayout": "._stencil_compile",
@@ -1815,6 +1817,7 @@ if TYPE_CHECKING:
         SpalartAllmarasCompressibleSystem,
         SpalartAllmarasEvaluation,
         SpalartAllmarasNegativePlan,
+        SpalartAllmarasVariant,
     )
     from ._sparse_flip import (
         compile_sparse_flip_problem,
@@ -1837,7 +1840,7 @@ if TYPE_CHECKING:
         SpectralResidualDataLayout,
         SpectralResidualScope,
     )
-    from ._sst import SSTEvaluation, SSTTurbulencePlan
+    from ._sst import SSTEvaluation, SSTTurbulencePlan, SSTVariant
     from ._stencil_compile import (
         compile_stencil_dynamics,
         CompiledStencilDynamics,
@@ -2208,6 +2211,7 @@ __all__ = [
     "SpalartAllmarasCompressibleSystem",
     "SpalartAllmarasEvaluation",
     "SpalartAllmarasNegativePlan",
+    "SpalartAllmarasVariant",
     "VremanLESPlan",
     "WALELESPlan",
     "EulerSystem",
@@ -2826,6 +2830,7 @@ __all__ += [
     "ReactionTemperatureSpec",
     "SSTEvaluation",
     "SSTTurbulencePlan",
+    "SSTVariant",
     "SurfaceChemicalState",
     "SurfaceSpeciesSchema",
 ]
