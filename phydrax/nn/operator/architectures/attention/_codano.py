@@ -549,7 +549,7 @@ class CoDANO(AbstractEncodedOperatorModel):
                     and field.source_name is not None
                     and field.source_name in batch.inputs
                 ):
-                    bounds_source = batch.input(field.source_name)
+                    bounds_source = batch.function_input(field.source_name)
                     bounds_coordinates = bounds_source.coordinates_array(
                         case_shape=batch.case_shape, flatten=True
                     )
@@ -606,7 +606,7 @@ class CoDANO(AbstractEncodedOperatorModel):
                     else jnp.zeros((cases,), dtype=jnp.bool_)
                 )
                 continue
-            source = batch.input(field.source_name)
+            source = batch.function_input(field.source_name)
             values = _field_values(field, source, batch.case_shape)
             coordinates = source.coordinates_array(
                 case_shape=batch.case_shape, flatten=True

@@ -63,11 +63,11 @@ def test_operator_scalability_scenario_1() -> None:
     sharded_batch = phx.nn.operator.shard_operator_batch(scenario.train_batch, policy)
     sharded_model = phx.nn.operator.replicate_operator_model(model, policy)
 
-    values = sharded_batch.input("state").values
+    values = sharded_batch.function_input("state").values
     assert values is not None
     assert isinstance(values.sharding, NamedSharding)
     assert values.sharding.spec[0] == "data"
-    node_sharding = sharded_batch.input("state").axes[0].nodes.sharding
+    node_sharding = sharded_batch.function_input("state").axes[0].nodes.sharding
     assert isinstance(node_sharding, NamedSharding)
     assert tuple(node_sharding.spec) == ()
     leaves = jax.tree_util.tree_leaves(eqx.filter(sharded_model, eqx.is_array))

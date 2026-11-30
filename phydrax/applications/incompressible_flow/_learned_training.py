@@ -95,7 +95,7 @@ class FixedGridStressOperatorModel(AbstractArrayModel):
         target = str(target_name)
         if source not in template.inputs:
             raise KeyError("Fixed-grid operator source is absent from its template.")
-        samples = template.input(source)
+        samples = template.function_input(source)
         if samples.values is None:
             raise ValueError("Fixed-grid operator templates require source values.")
         if (
@@ -121,7 +121,7 @@ class FixedGridStressOperatorModel(AbstractArrayModel):
         self.out_size = prod(target_shape)
 
     def __call__(self, values: Array, /, *, key: Array | None = None) -> Array:
-        source = self.template.input(self.source_name)
+        source = self.template.function_input(self.source_name)
         reshaped = jnp.asarray(values).reshape(self.source_shape)
         inputs = dict(self.template.inputs)
         inputs[self.source_name] = FunctionSamples(

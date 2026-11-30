@@ -43,7 +43,7 @@ def test_operator_domain_views_scenario_1() -> None:
         quadrature={"state": jnp.full((2, 4), 0.25)},
         case_axes=(case_axis,),
     )
-    source = view.batch.input("source")
+    source = view.batch.function_input("source")
     assert source.values is not None
     values = 2.0 * source.values
     prediction = phx.nn.operator.OperatorPrediction.from_field(
@@ -293,7 +293,7 @@ def test_operator_domain_views_scenario_2() -> None:
     evaluated = domain.Model("series")(model)(sampled)
 
     assert view.kind == "ragged_series"
-    series = view.batch.input("series")
+    series = view.batch.function_input("series")
     assert series.values is not None
     assert series.values.shape == (3, 4, 2)
     assert jnp.array_equal(

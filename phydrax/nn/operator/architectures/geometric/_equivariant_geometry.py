@@ -124,12 +124,12 @@ class EquivariantGeometryOperator(AbstractEncodedOperatorModel):
 
     def _source(self, batch: OperatorBatch, /) -> FunctionSamples:
         if self.source_key is not None:
-            return batch.input(self.source_key)
+            return batch.function_input(self.source_key)
         if len(batch.inputs) != 1:
             raise ValueError(
                 "EquivariantGeometryOperator requires source_key for multiple inputs."
             )
-        return next(iter(batch.inputs.values()))
+        return batch.function_input(next(iter(batch.inputs)))
 
     def encode_inputs(
         self,

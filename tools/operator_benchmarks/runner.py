@@ -559,7 +559,7 @@ def _with_source_values(
     values: jax.Array,
     /,
 ) -> OperatorBatch:
-    source = batch.input(source_key)
+    source = batch.function_input(source_key)
     updated = FunctionSamples(
         values=values,
         axes=source.axes,
@@ -683,7 +683,7 @@ def transform_square_operator_batch(
     for name, samples in batch.inputs.items():
         if name in representations:
             inputs[name] = _transform_square_samples(
-                samples,
+                batch.function_input(name),
                 element,
                 group=symmetry.audit_group,
                 representation=representations[name],

@@ -1287,3 +1287,78 @@ def test_training_checkpoint_rejects_deep_manifest_before_state_read(
             model,
             optimizer_state,
         )
+
+
+def test_operator_task_supports_geometry_only_nurbs_source_round_trip() -> None:
+    task = phx.nn.operator.OperatorTask(
+        "cad-geometry-only-map",
+        revision="1",
+        dimension_basis=("length",),
+        fields=(
+            phx.nn.operator.OperatorFieldSpec(
+                "geometry",
+                channels=0,
+                role="source",
+                source_name="geometry",
+                representation="geometry",
+            ),
+            phx.nn.operator.OperatorFieldSpec(
+                "pressure",
+                channels="scalar",
+                role="target",
+                query_name="surface",
+                dimension=phx.units.DIMENSIONLESS,
+            ),
+        ),
+        queries=(
+            phx.nn.operator.OperatorQuerySpec(
+                "surface",
+                geometry_kind="point_cloud",
+                coordinate_components=("x", "y", "z"),
+                coordinate_dimensions=(
+                    phx.units.LENGTH,
+                    phx.units.LENGTH,
+                    phx.units.LENGTH,
+                ),
+            ),
+        ),
+    )
+    restored = phx.nn.operator.OperatorTask.from_dict(task.to_dict())
+    assert restored.fingerprint == task.fingerprint
+    assert restored.field_by_name["geometry"].channels == 0
+    assert restored.field_by_name["geometry"].representation == "geometry"
+
+    nurbs = phx.nn.operator.NURBSPatchSamples(
+        control_points=jnp.zeros((2, 3, 4, 3)),
+        control_weights=jnp.ones((2, 3, 4)),
+        control_param_coords=jnp.zeros((2, 3, 4, 2)),
+        control_mask=jnp.ones((2, 3, 4), dtype=jnp.bool_),
+        knot_vectors=(
+            jnp.broadcast_to(jnp.asarray([0.0, 0.0, 1.0, 1.0]), (2, 3, 4)),
+            jnp.broadcast_to(jnp.asarray([0.0, 0.0, 1.0, 1.0]), (2, 3, 4)),
+        ),
+        knot_masks=(
+            jnp.ones((2, 3, 4), dtype=jnp.bool_),
+            jnp.ones((2, 3, 4), dtype=jnp.bool_),
+        ),
+        degrees=jnp.ones((2, 3, 2), dtype=jnp.int32),
+        patch_mask=jnp.ones((2, 3), dtype=jnp.bool_),
+    )
+    query = phx.nn.operator.FunctionSamples(values=None, coordinates=jnp.zeros((2, 5, 3)))
+    batch = phx.nn.operator.OperatorBatch(
+        inputs={"geometry": nurbs}, queries={"surface": query}, case_axes=("case",)
+    )
+    task.validate_batch(batch)
+
+    # A geometry-only source refuses non-None FunctionSamples values.
+    bad_batch = phx.nn.operator.OperatorBatch(
+        inputs={
+            "geometry": phx.nn.operator.FunctionSamples(
+                values=jnp.ones((2, 5)), coordinates=jnp.zeros((2, 5, 3))
+            )
+        },
+        queries={"surface": query},
+        case_axes=("case",),
+    )
+    with pytest.raises(ValueError, match="cannot carry sampled values"):
+        task.validate_batch(bad_batch)

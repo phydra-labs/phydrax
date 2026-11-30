@@ -20,9 +20,11 @@ from ...._publication import publish_bytes
 from ...._trainable import NonTrainableState
 from ..data import (
     FunctionSamples,
+    NURBSPatchSamples,
     OperatorAxis,
     OperatorBatch,
     OperatorFieldBatch,
+    OperatorInputSamples,
     OperatorPrediction,
     OperatorTargetBatch,
 )
@@ -204,12 +206,20 @@ def _infer_channel_axis(array: Array, geometry_rank: int) -> int | None:
     )
 
 
+def _require_function_input(
+    samples: OperatorInputSamples, name: str, /
+) -> FunctionSamples:
+    if not isinstance(samples, FunctionSamples):
+        raise ValueError(f"Input {name!r} sample kinds are inconsistent across batches.")
+    return samples
+
+
 def _coordinate_samples(samples: FunctionSamples, case_shape: tuple[int, ...]) -> Array:
     return samples.coordinates_array(case_shape=case_shape, flatten=True)
 
 
 def _quadrature_fit_weights(
-    samples: FunctionSamples,
+    samples: OperatorInputSamples,
     case_shape: tuple[int, ...],
 ) -> Array:
     quadrature = np.asarray(samples.quadrature(case_shape=case_shape))
@@ -370,6 +380,102 @@ class OperatorNormalizationPolicy(NonTrainableState):
             case_shape=prediction.case_shape,
         )
 
+    def _nurbs_samples(
+        self,
+        samples: NURBSPatchSamples,
+        value_normalizer: AffineNormalizer | None,
+        coordinate_normalizer: AffineNormalizer | None,
+        case_shape: tuple[int, ...],
+        /,
+        *,
+        inverse: bool,
+    ) -> NURBSPatchSamples:
+        del case_shape
+        patch_features = samples.patch_features
+        if patch_features is not None and value_normalizer is not None:
+            operation = (
+                value_normalizer.denormalize if inverse else value_normalizer.normalize
+            )
+            patch_features = operation(patch_features)
+            patch_features = jnp.where(
+                samples.patch_mask[..., None],
+                patch_features,
+                jnp.asarray(0.0, dtype=patch_features.dtype),
+            )
+        control_points = samples.control_points
+        patch_centroids = samples.patch_centroids
+        patch_measure = samples.patch_measure
+        if coordinate_normalizer is not None:
+            operation = (
+                coordinate_normalizer.denormalize
+                if inverse
+                else coordinate_normalizer.normalize
+            )
+            active_ctrl = samples.control_mask & samples.patch_mask[..., None]
+            control_points = jnp.where(
+                active_ctrl[..., None],
+                operation(control_points).astype(control_points.dtype),
+                jnp.asarray(0.0, dtype=control_points.dtype),
+            )
+            if patch_centroids is not None:
+                patch_centroids = jnp.where(
+                    samples.patch_mask[..., None],
+                    operation(patch_centroids).astype(patch_centroids.dtype),
+                    jnp.asarray(0.0, dtype=patch_centroids.dtype),
+                )
+            if patch_measure is not None:
+                scale_factor = jnp.prod(coordinate_normalizer.scale) ** (
+                    float(samples.param_dim) / float(samples.coord_dim)
+                )
+                scale_factor = scale_factor.astype(patch_measure.dtype)
+                patch_measure = (
+                    patch_measure * scale_factor
+                    if inverse
+                    else patch_measure / scale_factor
+                )
+        return NURBSPatchSamples(
+            control_points=control_points,
+            control_weights=samples.control_weights,
+            control_param_coords=samples.control_param_coords,
+            control_mask=samples.control_mask,
+            knot_vectors=samples.knot_vectors,
+            knot_masks=samples.knot_masks,
+            degrees=samples.degrees,
+            patch_mask=samples.patch_mask,
+            patch_measure=patch_measure,
+            patch_centroids=patch_centroids,
+            patch_features=patch_features,
+            support_id=(samples.support_id if coordinate_normalizer is None else None),
+            measure_id=(samples.measure_id if coordinate_normalizer is None else None),
+            dtype=samples.geometry_dtype,
+        )
+
+    def _input_samples(
+        self,
+        samples: OperatorInputSamples,
+        value_normalizer: AffineNormalizer | None,
+        coordinate_normalizer: AffineNormalizer | None,
+        case_shape: tuple[int, ...],
+        /,
+        *,
+        inverse: bool,
+    ) -> OperatorInputSamples:
+        if isinstance(samples, NURBSPatchSamples):
+            return self._nurbs_samples(
+                samples,
+                value_normalizer,
+                coordinate_normalizer,
+                case_shape,
+                inverse=inverse,
+            )
+        return self._samples(
+            samples,
+            value_normalizer,
+            coordinate_normalizer,
+            case_shape,
+            inverse=inverse,
+        )
+
     def _samples(
         self,
         samples: FunctionSamples,
@@ -444,7 +550,7 @@ class OperatorNormalizationPolicy(NonTrainableState):
     def normalize_batch(self, batch: OperatorBatch, /) -> OperatorBatch:
         return OperatorBatch(
             inputs={
-                name: self._samples(
+                name: self._input_samples(
                     samples,
                     self.input_values.get(name),
                     self.input_coordinates.get(name),
@@ -470,7 +576,7 @@ class OperatorNormalizationPolicy(NonTrainableState):
     def denormalize_batch(self, batch: OperatorBatch, /) -> OperatorBatch:
         return OperatorBatch(
             inputs={
-                name: self._samples(
+                name: self._input_samples(
                     samples,
                     self.input_values.get(name),
                     self.input_coordinates.get(name),
@@ -614,12 +720,106 @@ def fit_operator_normalization(
     input_values: dict[str, AffineNormalizer] = {}
     input_coordinates: dict[str, AffineNormalizer] = {}
     for name in input_names:
+        first_input = batch_tuple[0].input(name)
+        source_field = source_fields.get(name)
+        if isinstance(first_input, NURBSPatchSamples):
+            nurbs_items: list[tuple[NURBSPatchSamples, tuple[int, ...]]] = []
+            for batch in batch_tuple:
+                sample = batch.input(name)
+                if not isinstance(sample, NURBSPatchSamples):
+                    raise ValueError(
+                        f"Input {name!r} sample kinds are inconsistent across batches."
+                    )
+                nurbs_items.append((sample, batch.case_shape))
+            has_features = tuple(
+                item.patch_features is not None for item, _ in nurbs_items
+            )
+            if any(has_features) and not all(has_features):
+                raise ValueError(
+                    f"NURBS input {name!r} patch_features must all be present or all be None."
+                )
+            if all(has_features):
+                nurbs_weights = (
+                    None
+                    if weighting == "uniform"
+                    else [
+                        _quadrature_fit_weights(item, case_shape)
+                        for item, case_shape in nurbs_items
+                    ]
+                )
+                input_values[name] = _fit_arrays(
+                    [
+                        jnp.broadcast_to(
+                            item.patch_features,
+                            case_shape
+                            + item.sample_shape
+                            + (item.patch_features.shape[-1],),
+                        )
+                        for item, case_shape in nurbs_items
+                        if item.patch_features is not None
+                    ],
+                    [
+                        item.mask_array(case_shape=case_shape)
+                        for item, case_shape in nurbs_items
+                    ],
+                    channel_axis=configured_input_axes.get(name, -1),
+                    epsilon=epsilon,
+                    weights=nurbs_weights,
+                )
+            if normalize_coordinates:
+                coord_arrays = []
+                coord_masks = []
+                for item, case_shape in nurbs_items:
+                    target_cases = item._target_case_shape(case_shape)
+                    cp_shape = target_cases + item.control_points.shape[-3:]
+                    cp = jnp.broadcast_to(item.control_points, cp_shape).reshape(
+                        target_cases + (-1, item.coord_dim)
+                    )
+                    active_ctrl = item.control_mask & item.patch_mask[..., None]
+                    cm = jnp.broadcast_to(active_ctrl, cp_shape[:-1]).reshape(
+                        target_cases + (-1,)
+                    )
+                    coord_arrays.append(cp)
+                    coord_masks.append(cm)
+                input_coordinates[name] = _fit_arrays(
+                    coord_arrays,
+                    coord_masks,
+                    channel_axis=-1,
+                    epsilon=epsilon,
+                )
+            continue
+
+        if (
+            source_field is not None
+            and source_field.representation == "geometry"
+            and source_field.channel_count == 0
+        ):
+            if normalize_coordinates:
+                input_coordinates[name] = _fit_arrays(
+                    [
+                        _coordinate_samples(
+                            _require_function_input(batch.input(name), name),
+                            batch.case_shape,
+                        )
+                        for batch in batch_tuple
+                    ],
+                    [
+                        batch.input(name)
+                        .mask_array(case_shape=batch.case_shape)
+                        .reshape(batch.case_shape + (-1,))
+                        for batch in batch_tuple
+                    ],
+                    channel_axis=-1,
+                    epsilon=epsilon,
+                )
+            continue
+
         arrays = []
         masks = []
         weights = []
         channel_axes: list[int | None] = []
         for batch in batch_tuple:
-            samples = batch.input(name)
+            samples = _require_function_input(batch.input(name), name)
             if samples.values is None:
                 raise ValueError(f"Input {name!r} has no values to normalize.")
             array = samples.values
@@ -637,7 +837,6 @@ def fit_operator_normalization(
         inferred_axis = channel_axes[0]
         if any(axis != inferred_axis for axis in channel_axes[1:]):
             raise ValueError(f"Input {name!r} channel layouts are inconsistent.")
-        source_field = source_fields.get(name)
         input_values[name] = _fit_arrays(
             arrays,
             masks,
@@ -657,7 +856,10 @@ def fit_operator_normalization(
         if normalize_coordinates:
             input_coordinates[name] = _fit_arrays(
                 [
-                    _coordinate_samples(batch.input(name), batch.case_shape)
+                    _coordinate_samples(
+                        _require_function_input(batch.input(name), name),
+                        batch.case_shape,
+                    )
                     for batch in batch_tuple
                 ],
                 [

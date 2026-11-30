@@ -342,7 +342,7 @@ def test_lazy_case_sampling_reads_only_selected_cases_and_preserves_metadata() -
     assert case_reads == [7, 2]
     assert dataset.batch.case_axes == ("scenario",)
     assert dataset.batch.case_shape == (2,)
-    input_u = dataset.batch.input("u")
+    input_u = dataset.batch.function_input("u")
     assert input_u.values is not None
     assert jnp.array_equal(
         input_u.values,

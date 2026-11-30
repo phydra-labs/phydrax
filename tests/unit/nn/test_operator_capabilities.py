@@ -335,3 +335,59 @@ def test_operator_capabilities_scenario_4() -> None:
         ),
     )
     assert trained.accepted
+
+
+def test_canto_nurbs_patches_and_geometry_representation_capabilities() -> None:
+    status = phx.nn.operator.operator_architecture_status(
+        "CAD-native transformer operator"
+    )
+    assert status.name == "CANTO"
+    assert status.tier == "research"
+    assert not status.recommendation_eligible
+    assert "nurbs_patches" in status.capabilities.source_geometries
+    assert "geometry" in status.capabilities.input_representations
+    assert status.capabilities.encode_once_decode_many
+    assert status.capabilities.multiple_queries
+
+    nurbs = phx.nn.operator.NURBSPatchSamples(
+        control_points=jnp.zeros((2, 4, 3)),
+        control_weights=jnp.ones((2, 4)),
+        control_param_coords=jnp.zeros((2, 4, 2)),
+        control_mask=jnp.ones((2, 4), dtype=jnp.bool_),
+        knot_vectors=(
+            jnp.asarray([[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]]),
+            jnp.asarray([[0.0, 0.0, 1.0, 1.0], [0.0, 0.0, 1.0, 1.0]]),
+        ),
+        knot_masks=(jnp.ones((2, 4), dtype=jnp.bool_), jnp.ones((2, 4), dtype=jnp.bool_)),
+        degrees=jnp.ones((2, 2), dtype=jnp.int32),
+        patch_mask=jnp.ones((2,), dtype=jnp.bool_),
+        patch_measure=jnp.ones((2,)),
+    )
+    query = phx.nn.operator.FunctionSamples(values=None, coordinates=jnp.zeros((5, 3)))
+    batch = phx.nn.operator.OperatorBatch(
+        inputs={"geometry": nurbs}, queries={"query": query}
+    )
+    fields = (
+        phx.nn.operator.OperatorFieldSpec(
+            "geometry",
+            channels=0,
+            role="source",
+            source_name="geometry",
+            representation="geometry",
+        ),
+        phx.nn.operator.OperatorFieldSpec(
+            "surface",
+            channels="scalar",
+            role="target",
+            query_name="query",
+        ),
+    )
+
+    canto_report = phx.nn.operator.validate_operator_architecture(
+        "CANTO", batch, fields=fields
+    )
+    assert canto_report.accepted
+
+    for other in ("UPT", "ABUPT", "FNO"):
+        report = phx.nn.operator.validate_operator_architecture(other, batch)
+        assert "UNSUPPORTED_GEOMETRY" in report.codes

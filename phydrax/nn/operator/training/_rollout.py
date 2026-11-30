@@ -195,7 +195,7 @@ def _validate_rollout_route(
             "Rollout prediction_name is not port-bound to the routed task field."
         )
     assert field.query_name is not None
-    source = batch.input(route.source_name)
+    source = batch.function_input(route.source_name)
     query = batch.query(field.query_name)
     if (
         source.support_id != query.support_id or source.sample_shape != query.sample_shape
@@ -235,7 +235,7 @@ def _feedback_physical_batch(
     /,
 ) -> OperatorBatch:
     inputs = dict(batch.inputs)
-    source = batch.input(route.source_name)
+    source = batch.function_input(route.source_name)
     values = prediction.field(route.task_field).values
     assert source.values is not None
     if route.transfer is not None:

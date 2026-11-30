@@ -34,6 +34,8 @@ from ..._keys import EvalKey, split_eval_key
 from ..capabilities import ConfiguredOperatorContract, OperatorTrainingEvidence
 from ..data import (
     function_samples_with_values,
+    FunctionSamples,
+    NURBSPatchSamples,
     OperatorBatch,
     OperatorFieldBatch,
     OperatorPrediction,
@@ -63,6 +65,35 @@ def nondimensionalize_batch(
         if field.source_name not in inputs:
             continue
         samples = inputs[field.source_name]
+        if isinstance(samples, NURBSPatchSamples):
+            if field.channel_count == 0 or samples.patch_features is None:
+                continue
+            values = field.nondimensionalize(jnp.asarray(samples.patch_features))
+            mask = samples.mask_array(case_shape=batch.case_shape)
+            values = jnp.where(
+                mask[..., None],
+                values,
+                jnp.zeros((), dtype=values.dtype),
+            )
+            inputs[field.source_name] = NURBSPatchSamples(
+                control_points=samples.control_points,
+                control_weights=samples.control_weights,
+                control_param_coords=samples.control_param_coords,
+                control_mask=samples.control_mask,
+                knot_vectors=samples.knot_vectors,
+                knot_masks=samples.knot_masks,
+                degrees=samples.degrees,
+                patch_mask=samples.patch_mask,
+                patch_measure=samples.patch_measure,
+                patch_centroids=samples.patch_centroids,
+                patch_features=values,
+                support_id=samples.support_id,
+                measure_id=samples.measure_id,
+                dtype=samples.geometry_dtype,
+            )
+            continue
+        if field.representation == "geometry" and field.channel_count == 0:
+            continue
         if samples.values is None:
             raise ValueError(f"Source {field.source_name!r} has no values.")
         values = field.nondimensionalize(jnp.asarray(samples.values))
@@ -732,6 +763,12 @@ class OperatorExecutionPlan(StrictModule):
         field = matches[0]
         physical_sample = prepared.physical_batch.input(source)
         execution_sample = prepared.execution_batch.input(source)
+        if not isinstance(physical_sample, FunctionSamples) or not isinstance(
+            execution_sample, FunctionSamples
+        ):
+            raise ValueError(
+                "Prepared source replacement requires FunctionSamples with values."
+            )
         if physical_sample.values is None or execution_sample.values is None:
             raise ValueError("Prepared source replacement requires source values.")
         values = jnp.asarray(physical_values)

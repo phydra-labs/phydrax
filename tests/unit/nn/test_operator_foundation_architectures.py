@@ -832,6 +832,7 @@ def test_pde_contracts() -> None:
     assert jnp.allclose(compiled, encoded_a)
     assert conditioned.case_axes == batch.case_axes
     assert conditioned.case_shape == batch.case_shape
+    assert isinstance(condition, phx.nn.operator.FunctionSamples)
     assert condition.values is not None
     assert conditioned.query("query") is batch.query("query")
     assert condition.values.shape == (2, 1, 4)
@@ -1166,3 +1167,274 @@ def _semantic_problem(
         nondimensionalization=nondimensionalization,
         metadata=metadata,
     )
+
+
+def test_abupt_processor_groups_rotary_adaln_chunking_and_geometry_only_branch() -> None:
+    graph = phx.nn.operator.OperatorBranchGraph(
+        (
+            phx.nn.operator.OperatorBranchSpec(
+                "surface",
+                role="both",
+                geometry_kind="surface",
+                source_name="surf_src",
+                query_name="surf_q",
+                output_spec=phx.nn.operator.OperatorOutputSpec("scalar"),
+                processor_group="shared_physics",
+            ),
+            phx.nn.operator.OperatorBranchSpec(
+                "volume",
+                role="both",
+                geometry_kind="volume",
+                source_name="vol_src",
+                query_name="vol_q",
+                output_spec=phx.nn.operator.OperatorOutputSpec(2),
+                processor_group="shared_physics",
+            ),
+        ),
+        interactions=phx.nn.operator.bidirectional_branch_interactions(
+            "surface", "volume", stage=0, parameter_group="surf_vol"
+        ),
+    )
+    base = phx.nn.operator.architectures.ABUPT(
+        graph,
+        input_channels={"surface": 0, "volume": "scalar"},
+        coord_dims={"surface": 2, "volume": 2},
+        anchor_counts={"surface": 3, "volume": 4},
+        width=8,
+        depth=2,
+        decoder_depth=2,
+        num_heads=2,
+        feed_forward_multiplier=2.0,
+        use_rotary=True,
+        condition_dim=2,
+        global_condition_key="params",
+        pre_processor_depths={"surface": 1},
+        query_chunk_size=None,
+        key=jr.key(91),
+    )
+    chunked = phx.nn.operator.architectures.ABUPT(
+        graph,
+        input_channels={"surface": 0, "volume": "scalar"},
+        coord_dims={"surface": 2, "volume": 2},
+        anchor_counts={"surface": 3, "volume": 4},
+        width=8,
+        depth=2,
+        decoder_depth=2,
+        num_heads=2,
+        feed_forward_multiplier=2.0,
+        use_rotary=True,
+        condition_dim=2,
+        global_condition_key="params",
+        pre_processor_depths={"surface": 1},
+        query_chunk_size=2,
+        key=jr.key(91),
+    )
+    # Branches sharing processor_group="shared_physics" share one block per stage.
+    assert base.processor_groups == ("shared_physics",)
+    assert all(len(stage) == 1 for stage in base.self_processors)
+    assert base.operator_contract.capabilities.global_condition_sources == ("params",)
+    assert "geometry" in base.operator_contract.capabilities.input_representations
+
+    batch = phx.nn.operator.OperatorBatch(
+        inputs={
+            "surf_src": phx.nn.operator.FunctionSamples(
+                values=None,
+                coordinates=jr.normal(jr.key(92), (2, 5, 2)),
+                mask=jnp.ones((2, 5), dtype=jnp.bool_).at[0, 4].set(False),
+            ),
+            "vol_src": phx.nn.operator.FunctionSamples(
+                values=jr.normal(jr.key(93), (2, 6)),
+                coordinates=jr.normal(jr.key(94), (2, 6, 2)),
+                mask=jnp.ones((2, 6), dtype=jnp.bool_),
+            ),
+            "params": phx.nn.operator.FunctionSamples(
+                values=jnp.asarray([[[0.5, -0.3]], [[1.2, 0.4]]]),
+                coordinates=jnp.zeros((1, 1)),
+            ),
+        },
+        queries={
+            "surf_q": phx.nn.operator.FunctionSamples(
+                values=None,
+                coordinates=jr.normal(jr.key(95), (2, 5, 2)),
+                mask=jnp.ones((2, 5), dtype=jnp.bool_).at[:, 2].set(False),
+            ),
+            "vol_q": phx.nn.operator.FunctionSamples(
+                values=None,
+                coordinates=jr.normal(jr.key(96), (2, 7, 2)),
+                mask=jnp.ones((2, 7), dtype=jnp.bool_).at[:, 3].set(False),
+            ),
+        },
+        case_axes=("case",),
+    )
+    pred = base.evaluate(batch)
+    pred_chunked = chunked.evaluate(batch)
+    assert pred.field("surface").values.shape == (2, 5)
+    assert pred.field("volume").values.shape == (2, 7, 2)
+    assert jnp.allclose(
+        pred.field("surface").values, pred_chunked.field("surface").values, atol=1e-10
+    )
+    assert jnp.allclose(
+        pred.field("volume").values, pred_chunked.field("volume").values, atol=1e-10
+    )
+    assert jnp.array_equal(pred.field("surface").values[:, 2], jnp.zeros((2,)))
+    assert jnp.array_equal(pred.field("volume").values[:, 3], jnp.zeros((2, 2)))
+    assert bool(jnp.any(pred.field("surface").values[:, -1] != 0.0))
+    assert bool(jnp.any(pred.field("volume").values[:, -1] != 0.0))
+
+    # Hoisted KV cache parity via ABUPT.project_decoder_context.
+    cond = jnp.asarray([[0.5, -0.3], [1.2, 0.4]])
+    state = base.encode_inputs(batch, condition=cond)
+    keys, vals = base.project_decoder_context(state, "surface")
+    cached = base.decode_branch(
+        state,
+        "surface",
+        batch.query("surf_q"),
+        condition=cond,
+        projected_keys=keys,
+        projected_values=vals,
+    )
+    assert jnp.allclose(cached, pred.field("surface").values, atol=1e-10)
+
+    def abupt_loss(item: Any) -> jax.Array:
+        result = item.evaluate(batch)
+        return jnp.sum(result.field("surface").values ** 2) + jnp.sum(
+            result.field("volume").values ** 2
+        )
+
+    _assert_finite_model_gradient(base, abupt_loss)
+    grad_base = eqx.filter_grad(abupt_loss)(base)
+    grad_chunked = eqx.filter_grad(abupt_loss)(chunked)
+    for left, right in zip(
+        jax.tree.leaves(eqx.filter(grad_base, eqx.is_inexact_array)),
+        jax.tree.leaves(eqx.filter(grad_chunked, eqx.is_inexact_array)),
+        strict=True,
+    ):
+        assert jnp.allclose(left, right, atol=1e-9, rtol=1e-9)
+
+
+def test_abupt_conditioned_encode_once_decode_many_and_masked_nan_ad() -> None:
+    graph = phx.nn.operator.OperatorBranchGraph(
+        (
+            phx.nn.operator.OperatorBranchSpec(
+                "surface",
+                role="both",
+                geometry_kind="surface",
+                source_name="surf_src",
+                query_name="surf_q",
+                output_spec=phx.nn.operator.OperatorOutputSpec("scalar"),
+            ),
+        )
+    )
+    model = phx.nn.operator.architectures.ABUPT(
+        graph,
+        input_channels={"surface": "scalar"},
+        coord_dims={"surface": 2},
+        anchor_counts={"surface": 3},
+        width=8,
+        depth=1,
+        decoder_depth=1,
+        num_heads=2,
+        feed_forward_multiplier=2.0,
+        use_rotary=True,
+        condition_dim=2,
+        global_condition_key="params",
+        key=jr.key(191),
+    )
+    src_vals = jr.normal(jr.key(192), (2, 5))
+    src_coords = jr.normal(jr.key(193), (2, 5, 2))
+    src_mask = jnp.ones((2, 5), dtype=jnp.bool_).at[:, 4].set(False)
+    q_coords = jr.normal(jr.key(194), (2, 4, 2))
+    q_mask = jnp.ones((2, 4), dtype=jnp.bool_).at[:, 2].set(False)
+    params = phx.nn.operator.FunctionSamples(
+        values=jnp.asarray([[[0.5, -0.3]], [[1.2, 0.4]]]),
+        coordinates=jnp.zeros((1, 1)),
+    )
+    clean_batch = phx.nn.operator.OperatorBatch(
+        inputs={
+            "surf_src": phx.nn.operator.FunctionSamples(
+                values=src_vals, coordinates=src_coords, mask=src_mask
+            ),
+            "params": params,
+        },
+        queries={
+            "surf_q": phx.nn.operator.FunctionSamples(
+                values=None, coordinates=q_coords, mask=q_mask
+            )
+        },
+        case_axes=("case",),
+    )
+    nan_batch = phx.nn.operator.OperatorBatch(
+        inputs={
+            "surf_src": phx.nn.operator.FunctionSamples(
+                values=src_vals.at[:, 4].set(jnp.nan),
+                coordinates=src_coords.at[:, 4].set(jnp.nan),
+                mask=src_mask,
+            ),
+            "params": params,
+        },
+        queries={
+            "surf_q": phx.nn.operator.FunctionSamples(
+                values=None,
+                coordinates=q_coords.at[:, 2].set(jnp.nan),
+                mask=q_mask,
+            )
+        },
+        case_axes=("case",),
+    )
+    clean_out = model(clean_batch)
+    state = model.encode_inputs(nan_batch)
+    assert state.condition is not None
+    # Conditioned encode_once_decode_many works without re-passing condition.
+    decoded_query = model.decode_query(state, nan_batch.query("surf_q"))
+    decoded_queries = model.decode_queries(state, {"surface": nan_batch.query("surf_q")})[
+        "surface"
+    ]
+    keys, vals = model.project_decoder_context(state, "surface")
+    decoded_cached = model.decode_branch(
+        state,
+        "surface",
+        nan_batch.query("surf_q"),
+        projected_keys=keys,
+        projected_values=vals,
+    )
+    for out in (decoded_query, decoded_queries, decoded_cached):
+        assert bool(jnp.all(jnp.isfinite(out)))
+        assert jnp.allclose(out, clean_out, atol=1e-10)
+    _assert_finite_model_gradient(model, lambda item: jnp.sum(item(nan_batch) ** 2))
+
+    # Constructor validates dimensions before attribute assignment.
+    with pytest.raises(ValueError, match="head_dim"):
+        phx.nn.operator.architectures.ABUPT(
+            graph,
+            input_channels={"surface": "scalar"},
+            coord_dims={"surface": 2},
+            width=8,
+            num_heads=2,
+            head_dim=0,
+        )
+    with pytest.raises(TypeError, match="width"):
+        phx.nn.operator.architectures.ABUPT(
+            graph,
+            input_channels={"surface": "scalar"},
+            coord_dims={"surface": 2},
+            width=True,
+            num_heads=2,
+        )
+    with pytest.raises(ValueError, match="feed_forward_multiplier"):
+        phx.nn.operator.architectures.ABUPT(
+            graph,
+            input_channels={"surface": "scalar"},
+            coord_dims={"surface": 2},
+            width=8,
+            num_heads=2,
+            feed_forward_multiplier=float("nan"),
+        )
+    with pytest.raises(TypeError, match="anchor_counts"):
+        phx.nn.operator.architectures.ABUPT(
+            graph,
+            input_channels={"surface": "scalar"},
+            coord_dims={"surface": 2},
+            anchor_counts=True,
+            width=8,
+            num_heads=2,
+        )
