@@ -20,6 +20,7 @@ from typing import (
 
 import equinox as eqx
 import jax
+import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -61,6 +62,7 @@ from ..discretization.fem import (
     FiniteElementRuntimeData,
     IntegrationDomain,
 )
+from ..discretization.fem._embedded import EmbeddedQuadrature
 from ..dynamics import (
     DAEStructure,
     DifferentialAlgebraicSystem,
@@ -68,30 +70,45 @@ from ..dynamics import (
 )
 from ..linalg import (
     AbstractLinearOperator,
+    AbstractSparseLinearOperator,
     AbstractVectorSpace,
     adjoint,
     ArraySpace,
     assemble_diagonal,
     assemble_sparse,
+    BandedLinearOperator,
+    BlockDiagonalLinearOperator,
     BlockLinearOperator,
     BlockSpace,
+    ComposedLinearOperator,
     ConstraintMap,
+    DiagonalLinearOperator,
     DualSpace,
     EuclideanPairing,
     FunctionLinearOperator,
     IdentityLinearOperator,
     KernelCertificate,
+    KroneckerLinearOperator,
+    KroneckerSumLinearOperator,
     LinearSolvePolicy,
     LinearSubspace,
     LinearSystem,
+    LocalBlockDiagonalLinearOperator,
     NullspacePolicy,
     OperatorProperties,
+    PermutationLinearOperator,
     plan_sparse_assembly,
     prepare_sparse_assembly,
     PreparedSparseAssembly,
+    ScaledLinearOperator,
     solve,
     SparseAssemblyPlan,
     SparseAssemblyPolicy,
+    SumLinearOperator,
+    TransposeLinearOperator,
+    TriangularLinearOperator,
+    TridiagonalLinearOperator,
+    TwoSidedScaledLinearOperator,
 )
 from ..linalg.eigen import GeneralizedEigenproblem
 from ..nonlinear import LaggedLinearSolveUpdate, NonlinearSystemProblem
@@ -110,6 +127,7 @@ from ..variational import (
     LocalIntegralTerm,
 )
 from ._variational import (
+    _CoefficientInput,
     _normalize_rules,
     _rule_id,
     BoundaryLoadAction,
@@ -144,8 +162,14 @@ if TYPE_CHECKING:
         FiniteElementDiagonalData,
         FiniteElementPreconditionerData,
     )
+    from .fem._exterior_nitsche import (
+        ExteriorNitscheAction,
+        GhostPenaltyFacetAction,
+    )
     from .fem._ir import LocalActionIR
     from .fem._kernels import KernelTable
+    from .fem._tangent_assembly import PreparedFiniteElementTangent
+    from .fem._volumetric import FiniteElementVolumetricStabilizationPlan
     from .fem._worksets import WorksetProgram
 
 
@@ -370,11 +394,16 @@ class CellResidualAction(StrictModule, NonTrainableState):
         self.input_fields = inputs
         self.kernel = kernel
         self.domain = domain
-        self.rules = _normalize_rules(rules)
+        self.rules = _normalize_rules(rules, allow_embedded=True)
         self.action_id = identifier
 
     @property
     def descriptor(self) -> VariationalActionDescriptor:
+        coefficients = (
+            (self.kernel.lame_lambda, self.kernel.shear_modulus)
+            if isinstance(self.kernel, LinearElasticityKernel)
+            else ()
+        )
         return VariationalActionDescriptor(
             "residual",
             "cell",
@@ -386,51 +415,260 @@ class CellResidualAction(StrictModule, NonTrainableState):
                 for item in ((field, "value"), (field, "grad"))
             ),
             provider_action_kind="cell-residual",
+            coefficient_values=coefficients,
             evaluator=self.kernel,
             provider_offers=("native", "prepared-local"),
         )
+
+
+def _coerce_elasticity_modulus(
+    value: _CoefficientInput,
+    name: str,
+    /,
+) -> VariationalCoefficient:
+    if isinstance(value, bool) or (
+        isinstance(value, (Array, np.ndarray)) and value.dtype == np.bool_
+    ):
+        raise TypeError(f"{name} must be a real scalar or VariationalCoefficient.")
+    coeff = value if isinstance(value, VariationalCoefficient) else coefficient(value)
+    if coeff.location not in ("point", "cell", "quadrature", "dof"):
+        raise ValueError(
+            f"{name} location must be 'point', 'cell', 'quadrature', or 'dof'; "
+            f"got {coeff.location!r}."
+        )
+    if coeff.evaluator is None:
+        if jnp.iscomplexobj(coeff.value) or not (
+            jnp.issubdtype(coeff.value.dtype, jnp.floating)
+            or jnp.issubdtype(coeff.value.dtype, jnp.integer)
+        ):
+            raise TypeError(f"{name} values must be real.")
+        expected_ndim = {
+            "point": 0,
+            "cell": 1,
+            "quadrature": 2,
+            "dof": 1,
+        }[coeff.location]
+        if coeff.value.ndim != expected_ndim:
+            raise ValueError(
+                f"{name} with location {coeff.location!r} must have scalar field "
+                f"rank {expected_ndim}; got shape {coeff.value.shape}."
+            )
+    return coeff
+
+
+def _broadcast_elasticity_modulus(
+    value: ArrayLike,
+    point_shape: tuple[int, int],
+    dtype: DTypeLike,
+    name: str,
+    /,
+) -> Array:
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a real scalar or cell/quadrature array.")
+    array = jnp.asarray(value)
+    if jnp.iscomplexobj(array) or not (
+        jnp.issubdtype(array.dtype, jnp.floating)
+        or jnp.issubdtype(array.dtype, jnp.integer)
+    ):
+        raise TypeError(f"{name} must be a real scalar or cell/quadrature array.")
+    array = array.astype(dtype)
+    if array.shape == ():
+        return jnp.broadcast_to(array, point_shape)
+    if array.shape == (point_shape[0],):
+        return jnp.broadcast_to(array[:, None], point_shape)
+    if array.shape == point_shape:
+        return array
+    raise ValueError(
+        f"{name} must evaluate to shape (), ({point_shape[0]},), or {point_shape}; "
+        f"got {array.shape}."
+    )
+
+
+def _validate_elasticity_moduli(
+    lam_q: Array,
+    mu_q: Array,
+    dimension: int,
+    /,
+    *,
+    valid: Array | None = None,
+) -> tuple[Array, Array]:
+    bulk_q = lam_q + (2.0 / dimension) * mu_q
+    invalid = ~jnp.isfinite(lam_q) | ~jnp.isfinite(mu_q) | (mu_q <= 0.0) | (bulk_q <= 0.0)
+    if valid is not None:
+        invalid = invalid & valid
+    any_invalid = jnp.any(invalid)
+    message = (
+        "Linear elasticity moduli must be finite with shear_modulus > 0 and "
+        "lame_lambda + (2 / d) * shear_modulus > 0."
+    )
+    return (
+        eqx.error_if(lam_q, any_invalid, message),
+        eqx.error_if(mu_q, any_invalid, message),
+    )
+
+
+def _hooke_stress(
+    gradient: Array,
+    lame_lambda: Array,
+    shear_modulus: Array,
+    /,
+) -> Array:
+    if gradient.shape[-1] != gradient.shape[-2]:
+        raise ValueError("Linear elasticity requires square displacement gradients.")
+    strain = 0.5 * (gradient + jnp.swapaxes(gradient, -1, -2))
+    trace = jnp.trace(strain, axis1=-2, axis2=-1)
+    leading = strain.shape[:-2]
+    lam = jnp.broadcast_to(lame_lambda.astype(strain.dtype), leading)
+    mu = jnp.broadcast_to(shear_modulus.astype(strain.dtype), leading)
+    identity = jnp.broadcast_to(
+        jnp.eye(strain.shape[-1], dtype=strain.dtype),
+        strain.shape,
+    )
+    return (lam * trace)[..., None, None] * identity + (2.0 * mu)[
+        ..., None, None
+    ] * strain
+
+
+def _hooke_cell_stiffness(
+    lame_lambda: Array,
+    shear_modulus: Array,
+    weights: Array,
+    gradients: Array,
+    /,
+) -> Array:
+    dimension = gradients.shape[-1]
+    eye = jnp.eye(dimension, dtype=gradients.dtype)
+    weighted_lam = weights * lame_lambda
+    weighted_mu = weights * shear_modulus
+    volumetric = ein.contract("cq,cqia,cqjb->ciajb", weighted_lam, gradients, gradients)
+    laplacian = ein.contract("cq,cqid,cqjd->cij", weighted_mu, gradients, gradients)
+    shear_isotropic = ein.contract("ab,cij->ciajb", eye, laplacian)
+    shear_cross = ein.contract("cq,cqib,cqja->ciajb", weighted_mu, gradients, gradients)
+    local = volumetric + shear_isotropic + shear_cross
+    width = local.shape[1] * dimension
+    return local.reshape((local.shape[0], width, width))
 
 
 @final
 class LinearElasticityKernel(StrictModule, NonTrainableState):
     """Isotropic Hooke cell residual ``sigma = lambda tr(eps) I + 2 mu eps``.
 
-    `stress` is the single constitutive definition. The residual program calls
-    the kernel, and the structural sparse lowering assembles `stiffness_tensor`,
-    which is `stress` applied to unit displacement gradients; the assembled
-    operator is therefore the residual's exact Jacobian. Displacement gradients
-    carry ``(..., coordinate, component)`` axes, the layout finite-element
-    residual programs pass to cell kernels.
+    Supports scalar constants, spatially varying ``VariationalCoefficient``
+    moduli (``point``, ``cell``, ``quadrature``, and ``dof`` locations), and
+    optional Hughes (1980) B-bar volumetric stabilization. The residual program
+    and structural sparse lowering share the same constitutive law and
+    stabilization, so the assembled sparse operator is the residual's exact
+    Jacobian. Displacement gradients carry ``(..., coordinate, component)``
+    axes, the layout finite-element residual programs pass to cell kernels.
     """
 
-    lame_lambda: Array
-    shear_modulus: Array
+    lame_lambda: VariationalCoefficient
+    shear_modulus: VariationalCoefficient
+    stabilization: FiniteElementVolumetricStabilizationPlan | None
+    kernel_id: str = eqx.field(static=True)
 
-    def __init__(self, lame_lambda: ArrayLike, shear_modulus: ArrayLike, /) -> None:
-        lambda_ = jnp.asarray(lame_lambda)
-        mu = jnp.asarray(shear_modulus)
-        if lambda_.shape != () or mu.shape != ():
-            raise ValueError("Linear elasticity Lame moduli must be scalars.")
+    def __init__(
+        self,
+        lame_lambda: _CoefficientInput,
+        shear_modulus: _CoefficientInput,
+        /,
+        *,
+        stabilization: FiniteElementVolumetricStabilizationPlan | None = None,
+    ) -> None:
+        from .fem._volumetric import FiniteElementVolumetricStabilizationPlan
+
+        lambda_ = _coerce_elasticity_modulus(lame_lambda, "lame_lambda")
+        mu = _coerce_elasticity_modulus(shear_modulus, "shear_modulus")
+        if stabilization is not None:
+            if not isinstance(stabilization, FiniteElementVolumetricStabilizationPlan):
+                raise TypeError(
+                    "stabilization must be FiniteElementVolumetricStabilizationPlan or None."
+                )
+            match stabilization.kind:
+                case "none" | "b_bar":
+                    pass
+                case "f_bar":
+                    raise ValueError(
+                        "F-bar volumetric stabilization applies to finite-strain "
+                        "hyperelasticity; use B-bar for linear elasticity."
+                    )
+                case _ as unreachable:
+                    assert_never(unreachable)
+        payload: dict[str, object] = {
+            "kind": "linear-elasticity-kernel",
+            "lame_lambda": lambda_.coefficient_id,
+            "shear_modulus": mu.coefficient_id,
+        }
+        if stabilization is not None and stabilization.kind != "none":
+            payload["stabilization_plan_id"] = stabilization.plan_id
         self.lame_lambda = lambda_
         self.shear_modulus = mu
+        self.stabilization = stabilization
+        self.kernel_id = canonical_fingerprint(payload)
 
     def stress(self, gradient: Array, /) -> Array:
         """Stress ``(..., component, coordinate)`` of a displacement gradient."""
-        if gradient.shape[-1] != gradient.shape[-2]:
-            raise ValueError("Linear elasticity requires square displacement gradients.")
-        strain = 0.5 * (gradient + jnp.swapaxes(gradient, -1, -2))
-        trace = jnp.trace(strain, axis1=-2, axis2=-1)
-        identity = jnp.eye(strain.shape[-1], dtype=strain.dtype)
-        return (
-            self.lame_lambda * trace[..., None, None] * identity
-            + 2.0 * self.shear_modulus * strain
-        )
+        if not (self.lame_lambda.constant and self.shear_modulus.constant):
+            raise ValueError(
+                "LinearElasticityKernel.stress requires constant scalar moduli; "
+                "spatially varying moduli require pointwise evaluation."
+            )
+        return _hooke_stress(gradient, self.lame_lambda.value, self.shear_modulus.value)
 
     def stiffness_tensor(self, dimension: int, dtype: DTypeLike, /) -> Array:
         """``C[a, d, e, b]``: stress ``(a, d)`` of the unit gradient ``(e, b)``."""
         size = int(dimension)
         unit = jnp.eye(size * size, dtype=dtype).reshape((size, size, size, size))
         return jnp.moveaxis(self.stress(unit), (0, 1), (2, 3))
+
+    def cell_residual_from_moduli(
+        self,
+        gradient: Array,
+        lame_lambda: ArrayLike,
+        shear_modulus: ArrayLike,
+        weights: Array,
+        test_gradients: Array,
+        /,
+        *,
+        valid: Array | None = None,
+    ) -> Array:
+        """Evaluate Hooke or B-bar cell residual given pointwise moduli."""
+        if gradient.ndim != 4 or gradient.shape[-1] != gradient.shape[-2]:
+            raise ValueError(
+                "Linear elasticity requires displacement gradients of shape "
+                "(cells, quadrature, d, d)."
+            )
+        dimension = gradient.shape[-1]
+        point_shape = (weights.shape[0], weights.shape[1])
+        lam_q = _broadcast_elasticity_modulus(
+            lame_lambda, point_shape, gradient.dtype, "lame_lambda"
+        )
+        mu_q = _broadcast_elasticity_modulus(
+            shear_modulus, point_shape, gradient.dtype, "shear_modulus"
+        )
+        lam_q, mu_q = _validate_elasticity_moduli(lam_q, mu_q, dimension, valid=valid)
+        if valid is not None:
+            one = jnp.asarray(1.0, dtype=gradient.dtype)
+            lam_q = jnp.where(valid, lam_q, one)
+            mu_q = jnp.where(valid, mu_q, one)
+        if self.stabilization is not None and self.stabilization.kind == "b_bar":
+            from .fem._volumetric import (
+                b_bar_elasticity_stress_and_residual,
+                cell_averaged_basis_gradients,
+            )
+
+            avg_gradients = cell_averaged_basis_gradients(test_gradients, weights)
+            _, residual = b_bar_elasticity_stress_and_residual(
+                gradient,
+                lam_q,
+                mu_q,
+                weights,
+                test_gradients,
+                avg_gradients,
+            )
+            return residual
+        stress = _hooke_stress(gradient, lam_q, mu_q)
+        return ein.contract("cq,cqid,cqad->cia", weights, test_gradients, stress)
 
     def __call__(
         self,
@@ -442,11 +680,17 @@ class LinearElasticityKernel(StrictModule, NonTrainableState):
         test_gradients: Array,
         context: FiniteElementExecutionContext,
     ) -> Array:
-        return ein.contract(
-            "cq,cqid,cqad->cia",
+        del values, test_basis
+        if len(gradients) != 1:
+            raise ValueError("LinearElasticityKernel expects exactly one input field.")
+        lam_values = self.lame_lambda.evaluate(points, context)
+        mu_values = self.shear_modulus.evaluate(points, context)
+        return self.cell_residual_from_moduli(
+            gradients[0],
+            lam_values,
+            mu_values,
             weights,
             test_gradients,
-            self.stress(gradients[0]),
         )
 
 
@@ -840,7 +1084,7 @@ class CellEnergyAction(StrictModule, NonTrainableState):
         self.field_name = field
         self.density = density
         self.domain = domain
-        self.rules = _normalize_rules(rules)
+        self.rules = _normalize_rules(rules, allow_embedded=True)
         self.action_id = identifier
 
     @property
@@ -919,7 +1163,10 @@ class LocalFunctionalAction(StrictModule, NonTrainableState):
         self.field_bindings = bindings
         self.variable_fields = variables
         self.domain = domain
-        self.rules = _normalize_rules(rules)
+        self.rules = _normalize_rules(
+            rules,
+            allow_embedded=(domain is None or domain.kind == "cell"),
+        )
         self.action_id = identifier
 
     @property
@@ -1054,7 +1301,7 @@ class PreparedOperatorAction(StrictModule, NonTrainableState):
         )
 
 
-FiniteElementAction = (
+type FiniteElementAction = (
     DiffusionAction
     | TensorDiffusionAction
     | MassAction
@@ -1064,6 +1311,8 @@ FiniteElementAction = (
     | PairwiseVolumeFluxAction
     | InteriorFacetAction
     | ExteriorFacetAction
+    | ExteriorNitscheAction
+    | GhostPenaltyFacetAction
     | SIPGFacetAction
     | CellEnergyAction
     | LocalFunctionalAction
@@ -1088,52 +1337,113 @@ def _action_input_fields(term: FiniteElementAction, /) -> tuple[str, ...]:
     return (term.field_name,)
 
 
+def _cell_action_kind_and_coefficient(
+    term: FiniteElementAction, /
+) -> tuple[str, str | None] | None:
+    from .fem._volumetric import FBarHyperelasticKernel
+
+    match term:
+        case TensorDiffusionAction():
+            return "tensor-diffusion", term.diffusivity.coefficient_id
+        case DiffusionAction():
+            return "diffusion", term.diffusivity.coefficient_id
+        case MassAction():
+            return "mass", term.coefficient.coefficient_id
+        case SourceAction():
+            return "source", term.source.coefficient_id
+        case BoundaryLoadAction():
+            return "boundary-load", term.load.coefficient_id
+        case CellResidualAction():
+            coeff_id = (
+                term.kernel.kernel_id
+                if isinstance(
+                    term.kernel, (LinearElasticityKernel, FBarHyperelasticKernel)
+                )
+                else None
+            )
+            return "cell-residual", coeff_id
+        case CellEnergyAction():
+            return "cell-energy", None
+        case LocalFunctionalAction():
+            return "functional", term.term.term_id
+        case CellBilinearAction():
+            return "cell-bilinear", None
+        case _:
+            return None
+
+
+def _facet_or_operator_kind_and_coefficient(
+    term: FiniteElementAction, /
+) -> tuple[str, str | None]:
+    from .fem._exterior_nitsche import (
+        ExteriorNitscheAction,
+        GhostPenaltyFacetAction,
+    )
+
+    match term:
+        case PairwiseVolumeFluxAction():
+            return "pairwise-volume-flux", None
+        case InteriorFacetAction():
+            return "interior-facet", None
+        case ExteriorFacetAction():
+            return "exterior-facet", None
+        case ExteriorNitscheAction():
+            return "exterior-nitsche", term.penalty.coefficient_id
+        case GhostPenaltyFacetAction():
+            return "ghost-penalty-facet", term.penalty.coefficient_id
+        case SIPGFacetAction():
+            return "sipg-facet", term.diffusivity.coefficient_id
+        case PreparedOperatorAction():
+            return "operator-action", term.operator.operator_id
+        case _:
+            raise TypeError("Unsupported finite-element action.")
+
+
+def _exterior_nitsche_action_payload(term: ExteriorNitscheAction, /) -> dict[str, object]:
+    from .fem._exterior_nitsche import NitscheNormalProjector
+
+    return {
+        "flux_id": term.flux_id,
+        "variant": term.variant,
+        "symmetry_tangent": term.symmetry_tangent,
+        "target_value": term.target_value.coefficient_id,
+        "projector": (
+            None
+            if term.projector is None
+            else (
+                term.projector.projector_id
+                if isinstance(term.projector, NitscheNormalProjector)
+                else term.projector.coefficient_id
+            )
+        ),
+        "surface_quadrature": (
+            None
+            if term.surface_quadrature is None
+            else term.surface_quadrature.quadrature_id
+        ),
+        "diffuse_plan": (
+            None if term.diffuse_plan is None else term.diffuse_plan.plan_id
+        ),
+        "diffuse_sdf": (
+            None if term.diffuse_sdf is None else array_tree_fingerprint(term.diffuse_sdf)
+        ),
+        "support_weight": (
+            None if term.support_weight is None else term.support_weight.coefficient_id
+        ),
+    }
+
+
 def _action_payload(term: FiniteElementAction, /) -> dict[str, object]:
-    if isinstance(term, TensorDiffusionAction):
-        coefficient_id = term.diffusivity.coefficient_id
-        kind = "tensor-diffusion"
-    elif isinstance(term, DiffusionAction):
-        coefficient_id = term.diffusivity.coefficient_id
-        kind = "diffusion"
-    elif isinstance(term, MassAction):
-        coefficient_id = term.coefficient.coefficient_id
-        kind = "mass"
-    elif isinstance(term, SourceAction):
-        coefficient_id = term.source.coefficient_id
-        kind = "source"
-    elif isinstance(term, BoundaryLoadAction):
-        coefficient_id = term.load.coefficient_id
-        kind = "boundary-load"
-    elif isinstance(term, CellResidualAction):
-        coefficient_id = None
-        kind = "cell-residual"
-    elif isinstance(term, PairwiseVolumeFluxAction):
-        coefficient_id = None
-        kind = "pairwise-volume-flux"
-    elif isinstance(term, InteriorFacetAction):
-        coefficient_id = None
-        kind = "interior-facet"
-    elif isinstance(term, ExteriorFacetAction):
-        coefficient_id = None
-        kind = "exterior-facet"
-    elif isinstance(term, SIPGFacetAction):
-        coefficient_id = term.diffusivity.coefficient_id
-        kind = "sipg-facet"
-    elif isinstance(term, CellEnergyAction):
-        coefficient_id = None
-        kind = "cell-energy"
-    elif isinstance(term, LocalFunctionalAction):
-        coefficient_id = term.term.term_id
-        kind = "functional"
-    elif isinstance(term, CellBilinearAction):
-        coefficient_id = None
-        kind = "cell-bilinear"
-    elif isinstance(term, PreparedOperatorAction):
-        coefficient_id = term.operator.operator_id
-        kind = "operator-action"
-    else:
-        raise TypeError("Unsupported finite-element action.")
-    payload = {
+    from .fem._exterior_nitsche import (
+        ExteriorNitscheAction,
+        GhostPenaltyFacetAction,
+    )
+
+    resolved = _cell_action_kind_and_coefficient(term)
+    kind, coefficient_id = (
+        _facet_or_operator_kind_and_coefficient(term) if resolved is None else resolved
+    )
+    payload: dict[str, object] = {
         "kind": kind,
         "action_id": term.action_id,
         "output_fields": list(_action_output_fields(term)),
@@ -1158,6 +1468,10 @@ def _action_payload(term: FiniteElementAction, /) -> dict[str, object]:
             "positive_semidefinite": term.properties.positive_semidefinite,
             "evidence": list(term.properties.evidence),
         }
+    elif isinstance(term, ExteriorNitscheAction):
+        payload.update(_exterior_nitsche_action_payload(term))
+    elif isinstance(term, GhostPenaltyFacetAction):
+        payload["order"] = term.order
     return payload
 
 
@@ -1207,6 +1521,11 @@ class FiniteElementForm(StrictModule, NonTrainableState):
             raise ValueError("Finite-element form field names must be unique.")
         if not action_values:
             raise ValueError("FiniteElementForm requires at least one action.")
+        from .fem._exterior_nitsche import (
+            ExteriorNitscheAction,
+            GhostPenaltyFacetAction,
+        )
+
         if not all(
             isinstance(
                 action,
@@ -1220,6 +1539,8 @@ class FiniteElementForm(StrictModule, NonTrainableState):
                     PairwiseVolumeFluxAction,
                     InteriorFacetAction,
                     ExteriorFacetAction,
+                    ExteriorNitscheAction,
+                    GhostPenaltyFacetAction,
                     SIPGFacetAction,
                     CellEnergyAction,
                     LocalFunctionalAction,
@@ -1305,8 +1626,17 @@ def _action_domain(
     discretization: AbstractPreparedLocalDiscretization,
     /,
 ) -> IntegrationDomain:
+    from .fem._exterior_nitsche import ExteriorNitscheAction
+
     if term.domain is not None:
         domain = term.domain
+    elif isinstance(term, ExteriorNitscheAction):
+        if term.surface_quadrature is not None:
+            domain = term.surface_quadrature.domain
+        elif term.diffuse_plan is not None:
+            domain = discretization.integration_domain("cell")
+        else:
+            domain = discretization.integration_domain("exterior_facet")
     elif isinstance(term, (BoundaryLoadAction, ExteriorFacetAction)):
         domain = discretization.integration_domain("exterior_facet")
     elif isinstance(term, InteriorFacetAction):
@@ -1326,6 +1656,8 @@ def _action_rule(
 ) -> ReferenceRule:
     rules = dict(term.rules)
     rule = rules[block_name] if block_name in rules else _default_rule(cell_kind)
+    if isinstance(rule, EmbeddedQuadrature):
+        return rule
     data = _reference_rule_data(rule)
     if data.cell != cell_kind:
         raise ValueError(
@@ -1680,6 +2012,9 @@ def _assemble_linear_elasticity_action(
             "Linear elasticity requires a vector field with one component per "
             "physical coordinate."
         )
+    domain = _action_domain(action, discretization)
+    active_cells = np.asarray(domain.entity_indices, dtype=np.int32)
+    use_b_bar = kernel.stabilization is not None and kernel.stabilization.kind == "b_bar"
 
     def local_tensor(
         block_index: int,
@@ -1689,15 +2024,52 @@ def _assemble_linear_elasticity_action(
         entity_indices: np.ndarray,
     ) -> Array:
         gradients = geometry.physical_gradients
-        local = ein.contract(
-            "cq,cqid,adeb,cqje->ciajb",
-            geometry.physical_weights,
-            gradients,
-            kernel.stiffness_tensor(dimension, gradients.dtype),
-            gradients,
+        weights = geometry.physical_weights
+        point_shape = (weights.shape[0], weights.shape[1])
+        lam_raw = _rule_coefficient_values(
+            kernel.lame_lambda,
+            discretization,
+            context,
+            block_index,
+            rule,
+            rule_data,
+            geometry.physical_points,
+            entity_indices,
         )
-        width = local.shape[1] * dimension
-        return local.reshape((local.shape[0], width, width))
+        mu_raw = _rule_coefficient_values(
+            kernel.shear_modulus,
+            discretization,
+            context,
+            block_index,
+            rule,
+            rule_data,
+            geometry.physical_points,
+            entity_indices,
+        )
+        lam_q = _broadcast_elasticity_modulus(
+            lam_raw, point_shape, gradients.dtype, "lame_lambda"
+        )
+        mu_q = _broadcast_elasticity_modulus(
+            mu_raw, point_shape, gradients.dtype, "shear_modulus"
+        )
+        active = jnp.asarray(np.isin(entity_indices, active_cells), dtype=jnp.bool_)
+        lam_q, mu_q = _validate_elasticity_moduli(
+            lam_q, mu_q, dimension, valid=active[:, None]
+        )
+        one = jnp.asarray(1.0, dtype=gradients.dtype)
+        lam_q = jnp.where(active[:, None], lam_q, one)
+        mu_q = jnp.where(active[:, None], mu_q, one)
+        if use_b_bar:
+            from .fem._volumetric import (
+                b_bar_elasticity_cell_stiffness,
+                cell_averaged_basis_gradients,
+            )
+
+            avg_gradients = cell_averaged_basis_gradients(gradients, weights)
+            return b_bar_elasticity_cell_stiffness(
+                lam_q, mu_q, weights, gradients, avg_gradients
+            )
+        return _hooke_cell_stiffness(lam_q, mu_q, weights, gradients)
 
     return _assemble_cell_action(
         action,
@@ -1705,7 +2077,7 @@ def _assemble_linear_elasticity_action(
         context,
         local_tensor,
         kind="finite-element-linear-elasticity",
-        coefficient_id=None,
+        coefficient_id=kernel.kernel_id,
         properties=OperatorProperties(
             self_adjoint=True,
             positive_semidefinite=True,
@@ -1716,6 +2088,117 @@ def _assemble_linear_elasticity_action(
         ),
         coupled_components=True,
     )
+
+
+_STRUCTURAL_SPARSE_LEAVES = (
+    AbstractSparseLinearOperator,
+    IdentityLinearOperator,
+    DiagonalLinearOperator,
+    PermutationLinearOperator,
+    TriangularLinearOperator,
+    TridiagonalLinearOperator,
+    BandedLinearOperator,
+    LocalBlockDiagonalLinearOperator,
+)
+
+
+def _is_structurally_sparse_operator(operator: AbstractLinearOperator, /) -> bool:
+    """Whether ``operator`` lowers to sparse storage without dense materialization."""
+    if operator.batch_shape:
+        return False
+    if isinstance(operator, _STRUCTURAL_SPARSE_LEAVES):
+        return True
+    if isinstance(
+        operator,
+        (
+            ScaledLinearOperator,
+            TwoSidedScaledLinearOperator,
+            TransposeLinearOperator,
+        ),
+    ):
+        return _is_structurally_sparse_operator(operator.operator)
+    if isinstance(operator, (SumLinearOperator, ComposedLinearOperator)):
+        return _is_structurally_sparse_operator(
+            operator.left
+        ) and _is_structurally_sparse_operator(operator.right)
+    if isinstance(operator, (KroneckerLinearOperator, KroneckerSumLinearOperator)):
+        return all(
+            _is_structurally_sparse_operator(factor) for factor in operator.factors
+        )
+    if isinstance(operator, BlockLinearOperator):
+        return all(
+            _is_structurally_sparse_operator(block)
+            for row in operator.blocks
+            for block in row
+            if block is not None
+        )
+    if isinstance(operator, BlockDiagonalLinearOperator):
+        return all(_is_structurally_sparse_operator(block) for block in operator.blocks)
+    return False
+
+
+def _action_supports_sparse_tangent(
+    action: FiniteElementAction,
+    discretization: FiniteElementDiscretization,
+    /,
+) -> bool:
+    from .fem._exterior_nitsche import (
+        ExteriorNitscheAction,
+        GhostPenaltyFacetAction,
+    )
+
+    if isinstance(action, MassAction):
+        field_index = discretization._field_index(action.field_name)
+        return all(
+            not element.value_shape for element in discretization.elements[field_index]
+        )
+    if isinstance(action, LocalFunctionalAction):
+        return _action_domain(action, discretization).kind == "cell"
+    if isinstance(action, CellResidualAction) and isinstance(
+        action.kernel, LinearElasticityKernel
+    ):
+        return action.input_fields == (action.field_name,)
+    return isinstance(
+        action,
+        (
+            SourceAction,
+            BoundaryLoadAction,
+            DiffusionAction,
+            TensorDiffusionAction,
+            CellBilinearAction,
+            CellEnergyAction,
+            CellResidualAction,
+            ExteriorNitscheAction,
+            GhostPenaltyFacetAction,
+        ),
+    )
+
+
+def _is_affine_tangent_action(action: FiniteElementAction, /) -> bool:
+    from .fem._exterior_nitsche import (
+        _DiffusionNitscheFlux,
+        _LinearElasticityNitscheFlux,
+        ExteriorNitscheAction,
+        GhostPenaltyFacetAction,
+    )
+
+    if isinstance(action, ExteriorNitscheAction):
+        return isinstance(
+            action.flux_evaluator,
+            (_DiffusionNitscheFlux, _LinearElasticityNitscheFlux),
+        )
+    return isinstance(
+        action,
+        (
+            DiffusionAction,
+            TensorDiffusionAction,
+            MassAction,
+            SourceAction,
+            BoundaryLoadAction,
+            CellBilinearAction,
+            GhostPenaltyFacetAction,
+        ),
+    ) or _is_structural_elasticity(action)
 
 
 def _merged_properties(
@@ -1780,10 +2263,12 @@ def _sipg_boundary_kind(boundary: SIPGBoundaryCondition, /) -> ImpositionKind:
 
 def _boundary_imposition_kind(action: FiniteElementAction, /) -> ImpositionKind | None:
     """Classify how one form action imposes a boundary law (None: no boundary law)."""
+    from .fem._exterior_nitsche import ExteriorNitscheAction, GhostPenaltyFacetAction
+
     match action:
         case BoundaryLoadAction():
             return "natural"
-        case ExteriorFacetAction():
+        case ExteriorFacetAction() | ExteriorNitscheAction():
             return "weak"
         case SIPGFacetAction():
             return (
@@ -1802,6 +2287,7 @@ def _boundary_imposition_kind(action: FiniteElementAction, /) -> ImpositionKind 
             | CellResidualAction()
             | PairwiseVolumeFluxAction()
             | InteriorFacetAction()
+            | GhostPenaltyFacetAction()
             | CellEnergyAction()
             | CellBilinearAction()
             | PreparedOperatorAction()
@@ -1891,11 +2377,18 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 "execution_policy must be FiniteElementExecutionPolicy or None."
             )
         if not isinstance(discretization, FiniteElementDiscretization):
+            from .fem._exterior_nitsche import (
+                ExteriorNitscheAction,
+                GhostPenaltyFacetAction,
+            )
+
             if any(
                 isinstance(
                     action,
                     (
                         ExteriorFacetAction,
+                        ExteriorNitscheAction,
+                        GhostPenaltyFacetAction,
                         InteriorFacetAction,
                         SIPGFacetAction,
                     ),
@@ -2916,36 +3409,68 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             tuple(workset.workset_id for workset in self._workset_program.worksets),
         )
 
+    def assemble_tangent(
+        self,
+        state: object,
+        args: object = None,
+        /,
+        *,
+        policy: SparseAssemblyPolicy | None = None,
+    ) -> AbstractSparseLinearOperator:
+        """Assemble the exact sparse CSR tangent ``dR/du`` at ``(state, args)``."""
+        from .fem._tangent_assembly import assemble_finite_element_tangent
+
+        return assemble_finite_element_tangent(self, state, args, policy=policy)
+
+    def plan_tangent_assembly(
+        self,
+        state: object,
+        args: object = None,
+        /,
+        *,
+        policy: SparseAssemblyPolicy | None = None,
+    ) -> PreparedFiniteElementTangent:
+        """Plan symbolic CSR tangent assembly and evaluate it at ``(state, args)``."""
+        from .fem._tangent_assembly import plan_finite_element_tangent
+
+        return plan_finite_element_tangent(self, state, args, policy=policy)
+
+    def refresh_tangent_assembly(
+        self,
+        prepared: PreparedFiniteElementTangent,
+        state: object,
+        args: object = None,
+        /,
+    ) -> PreparedFiniteElementTangent:
+        """Refresh numeric CSR tangent entries at a new ``state`` in O(nnz)."""
+        from .fem._tangent_assembly import refresh_finite_element_tangent
+
+        return refresh_finite_element_tangent(prepared, self, state, args)
+
+    def _supports_sparse_tangent_assembly(self, /) -> bool:
+        if self.execution_policy.realization != "sparse" or not isinstance(
+            self.discretization, FiniteElementDiscretization
+        ):
+            return False
+        if not all(
+            _action_supports_sparse_tangent(action, self.discretization)
+            for action in self.form.actions
+        ):
+            return False
+        if any(constraint is not None for constraint in self.constraints):
+            return self.constraint_map is not None and _is_structurally_sparse_operator(
+                self.constraint_map.prolongation
+            )
+        return True
+
     def operator_function(self, state: object, args: object) -> AbstractLinearOperator:
+        traced = any(
+            isinstance(leaf, jax_core.Tracer) for leaf in jax.tree.leaves((state, args))
+        )
+        if not traced and self._supports_sparse_tangent_assembly():
+            return self.assemble_tangent(state, args)
         if len(self.form.field_names) > 1:
             return self.block_linearization_operator(state, args)
-        if self.execution_policy.realization == "sparse":
-            try_affine = all(
-                (
-                    isinstance(term, TensorDiffusionAction)
-                    or _is_structural_elasticity(term)
-                    or (
-                        (
-                            (
-                                isinstance(term, DiffusionAction)
-                                and term.diffusivity.constant
-                                and term.diffusivity.value.shape == ()
-                            )
-                            or (
-                                isinstance(term, MassAction)
-                                and term.coefficient.constant
-                                and term.coefficient.value.shape == ()
-                            )
-                            or isinstance(term, (SourceAction, BoundaryLoadAction))
-                        )
-                        and term.domain is None
-                        and not term.rules
-                    )
-                )
-                for term in self.form.actions
-            )
-            if try_affine:
-                return self.affine_operator(args)
         return self.linearization_operator(state, args)
 
     def lagged_update(
@@ -3002,30 +3527,49 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             return None
         return self._structural_full_operator(args)
 
+    def _is_sparse_affine_tangent_form(self, /) -> bool:
+        return (
+            self.execution_policy.realization == "sparse"
+            and isinstance(self.discretization, FiniteElementDiscretization)
+            and len(self.form.field_names) == 1
+            and all(_is_affine_tangent_action(action) for action in self.form.actions)
+        )
+
     def _sparse_affine_operator(
         self, args: object = None, /
     ) -> SparseCoordinateOperator | None:
         """Exact sparse storage of the affine operator on the state space.
 
-        Strong coordinate-selection (Dirichlet) constraints are eliminated from
-        the structural full operator without densifying it; returns ``None``
-        when no structural sparse lowering or sparse elimination exists.
+        Both coordinate-selection (Dirichlet) constraints and general structurally
+        sparse prolongations (hanging nodes, periodic couplings, linear MPCs) are
+        reduced via ``ConstraintMap.reduce_sparse_operator`` without densifying.
+        Returns ``None`` when no structurally sparse lowering or reduction exists.
         """
         full = self._structural_full_operator(args)
-        if full is None:
-            return None
-        if self.constraint is None:
-            assembled = assemble_sparse(full)
-            if not isinstance(assembled, SparseCoordinateOperator):
-                raise TypeError("Sparse assembly did not produce coordinate storage.")
-            return assembled
-        if self.constraint.coordinate_selection() is None:
-            return None
-        return self.constraint.reduce_sparse_operator(full)
+        if full is not None:
+            if self.constraint is None:
+                assembled = assemble_sparse(full)
+                if not isinstance(assembled, SparseCoordinateOperator):
+                    raise TypeError("Sparse assembly did not produce coordinate storage.")
+                return assembled
+            if not _is_structurally_sparse_operator(self.constraint.prolongation):
+                return None
+            return self.constraint.reduce_sparse_operator(full)
+        if (
+            self._is_sparse_affine_tangent_form()
+            and self._supports_sparse_tangent_assembly()
+        ):
+            tangent = self.assemble_tangent(self.state_space.zeros(), args)
+            if not isinstance(tangent, SparseCoordinateOperator):
+                raise TypeError(
+                    "Sparse tangent assembly did not produce coordinate storage."
+                )
+            return tangent
+        return None
 
     def _assembly_operator(self, args: object = None, /) -> AbstractLinearOperator:
-        """Operator for explicit sparse assembly, eliminating selection constraints."""
-        if self.constraint is not None:
+        """Operator for explicit sparse assembly, including general sparse MPC reduction."""
+        if self.constraint is not None or self._structural_full_operator(args) is None:
             sparse = self._sparse_affine_operator(args)
             if sparse is not None:
                 return sparse
@@ -3048,6 +3592,8 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
         # structural operators the form uses.
         terms: list[tuple[bool, Array] | TensorDiffusionAction | CellResidualAction] = []
         for action in self.form.actions:
+            if any(isinstance(rule, EmbeddedQuadrature) for _, rule in action.rules):
+                return None
             if isinstance(action, TensorDiffusionAction) or _is_structural_elasticity(
                 action
             ):
@@ -3140,21 +3686,32 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
             else self.linearization_operator(zero, args)
         )
 
-    def to_scipy_csr(self, args: object = None, /) -> sp.csr_array:
+    def to_scipy_csr(
+        self,
+        args: object = None,
+        /,
+        *,
+        state: object | None = None,
+    ) -> sp.csr_array:
         """Assemble exact sparse coordinates and convert them directly to SciPy CSR.
 
-        Strong Dirichlet constraints are eliminated sparsely: the result is the
-        free-by-free block on the state space.
+        When ``state`` is supplied, assembles the exact sparse tangent ``dR/du``
+        at ``(state, args)``. Both strong Dirichlet constraints and general
+        structurally sparse MPC prolongations are reduced sparsely onto the
+        state space.
         """
         import scipy.sparse as sp
 
-        operator = self._assembly_operator(args)
-        plan = plan_sparse_assembly(operator)
-        if plan.uses_materialization:
-            raise ValueError(
-                "Direct SciPy CSR conversion requires a structurally sparse lowering."
-            )
-        sparse = prepare_sparse_assembly(plan, operator).operator
+        if state is not None:
+            sparse = self.assemble_tangent(state, args)
+        else:
+            operator = self._assembly_operator(args)
+            plan = plan_sparse_assembly(operator)
+            if plan.uses_materialization:
+                raise ValueError(
+                    "Direct SciPy CSR conversion requires a structurally sparse lowering."
+                )
+            sparse = prepare_sparse_assembly(plan, operator).operator
         if not isinstance(sparse, SparseCoordinateOperator):
             raise TypeError("Sparse assembly did not produce coordinate storage.")
         relation = sparse.relation
@@ -3343,7 +3900,7 @@ class CompiledFiniteElementProblem(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Sparse linear systems require sparse realization of one field "
                     "with structural sparse actions on the default runtime and, "
-                    "when constrained, a strong coordinate-selection constraint."
+                    "when constrained, a structurally sparse constraint."
                 )
             primal_operator = SparseCoordinateOperator(
                 sparse.relation,

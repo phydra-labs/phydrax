@@ -1089,6 +1089,32 @@ remains reconstructible; failed resetup never becomes a usable partial hierarchy
 AmgX initialization/finalization is reference counted inside the companion.
 The owned exit handler releases native state and finalizes loaded components.
 
+`AmgXPolicy` also exposes coupled-block and tolerance-caching controls:
+
+- `block_size` (default `1`, positive integer dividing the system dimension)
+  declares the nodal vector-DOF block size for component-aware residual checks
+  and noise guarding;
+- `noise_guard` (`AmgXNoiseGuardMode`: `"none"`, `"component-relative"`, or
+  `"block-zero-noise"`) and `component_noise_floor` (default `1e-12`) protect
+  multi-component solves whose nominally zero components carry floating-point
+  noise. Under `"component-relative"`, components whose RHS norm exceeds
+  `component_noise_floor * ||rhs||` (and is positive) are marked active, and
+  JAX-side convergence checks both the global relative residual and every
+  active component's relative residual against the configured tolerance. Under
+  `"block-zero-noise"`, inactive noise-only component blocks are additionally
+  zeroed in the RHS before invoking AmgX while retaining the same
+  active-component residual check. When residual verification accepts a solve
+  whose native status was nonzero, `provider_reasons` records
+  `"verified-under-noise-guard"`;
+- `quantize_tolerance_decade` (default `False`) rounds `solver.tolerance` down
+  to the nearest decade (`10**floor(log10(tolerance))`) for the effective AmgX
+  configuration and native setup-cache key, avoiding repeated hierarchy rebuilds
+  when outer forcing tolerances vary continuously while retaining the policy's
+  declared convergence tolerance.
+
+Default values preserve canonical `policy_id` fingerprints; non-default values
+participate in policy and plan identity.
+
 ```python
 if phx.backends.amgx_availability().available:
     plan = phx.backends.plan_amgx(system, phx.backends.AmgXPolicy())
@@ -1116,6 +1142,10 @@ if phx.backends.amgx_availability().available:
 ---
 
 ::: phydrax.backends.AmgXBackend
+
+---
+
+::: phydrax.backends.AmgXNoiseGuardMode
 
 ---
 

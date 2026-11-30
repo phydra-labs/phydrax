@@ -122,7 +122,11 @@ from ._constraint_operators import (
     PreparedConstraintOperator,
     refresh_constraint_operator,
 )
-from ._constraints import compose_constraint_maps, ConstraintMap
+from ._constraints import (
+    compose_constraint_maps,
+    ConstraintMap,
+    PreparedConstraintReduction,
+)
 from ._costs import (
     LinearCostEstimate,
     OperatorActionCostEstimate,
@@ -1171,6 +1175,7 @@ __all__ = [
     "PreparedAlgebraCoordinates",
     "PreparedAlgebraDerivations",
     "PreparedConstraintOperator",
+    "PreparedConstraintReduction",
     "PreparedDistributedLineSolve",
     "PreparedFactoredMatrixEquation",
     "PreparedFactorization",

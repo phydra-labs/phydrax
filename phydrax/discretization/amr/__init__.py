@@ -111,6 +111,7 @@ from ._fd_transfer import (
     AMREntityTransferReport,
 )
 from ._forest import (
+    adapt_forest_to_feature_anchors,
     AMRBalanceStencil,
     forest_common_refinement,
     forest_leaf_geometry,
@@ -120,12 +121,14 @@ from ._forest import (
     ForestBlockLowering,
     ForestCutComplex,
     ForestFaceKind,
+    ForestFeatureAnchorPolicy,
     ForestHierarchyTopology,
     ForestLeafGeometry,
     ForestLeafWorkset,
     ForestPlan,
     ForestTopologyCompiler,
     ForestWorksetSignature,
+    mark_forest_feature_anchors,
     prepare_forest_cut_complex,
 )
 from ._forest_distributed import (
@@ -346,6 +349,7 @@ __all__ = [
     "ForestCochainTransfer",
     "ForestCutComplex",
     "ForestFaceKind",
+    "ForestFeatureAnchorPolicy",
     "ForestFieldTransition",
     "ForestHierarchyTopology",
     "ForestLeafGeometry",
@@ -360,9 +364,11 @@ __all__ = [
     "ForestTransferRoutes",
     "ForestVertexLayout",
     "ForestWorksetSignature",
+    "adapt_forest_to_feature_anchors",
     "forest_common_refinement",
     "forest_leaf_geometry",
     "forest_vertex_interpolation",
+    "mark_forest_feature_anchors",
     "prepare_forest_cut_complex",
     "PreparedForestPartition",
 ]

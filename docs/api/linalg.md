@@ -1538,10 +1538,19 @@ routes. Dense construction is an explicit bounded fallback; a matrix-free route
 remains matrix-free at downstream levels.
 
 `SmoothedAggregationHierarchyBuilder` implements Vaněk–Mandel–Brezina smoothed
-aggregation for explicit dense or canonical sparse inputs. A connection is
-strong when `|a_ij| >= theta_l sqrt(|a_ii a_jj|)`, symmetrized, with
+aggregation for explicit dense or canonical sparse inputs. For scalar problems
+(`SmoothedAggregationPolicy(block_size=1)`), a connection is strong when
+`|a_ij| >= theta_l sqrt(|a_ii a_jj|)`, symmetrized, with
 `theta_l = strength_threshold * 2**-l` (default `0.08` on the finest level).
-Aggregation makes three deterministic passes in index order: free
+Setting `SmoothedAggregationPolicy(block_size=b)` with `b > 1` (for example,
+`block_size=3` for 3D vector elasticity) activates nodal-block amalgamation:
+each contiguous `b`-DOF node collapses into one supernode, strength is computed
+from off-diagonal block Frobenius norms
+`||A_IJ||_F >= theta_l sqrt(||A_II||_F ||A_JJ||_F)`, aggregation runs on the
+nodal supernode graph, and each supernode aggregate label is broadcast back to
+all constituent DOFs so vector components at a node stay co-aggregated; coarser
+levels automatically track each aggregate's retained candidate basis rank as
+its supernode block size. Aggregation makes three deterministic passes in index order: free
 neighbourhood roots, attachment to the most strongly connected first-pass
 aggregate, and new aggregates from the rest. Nodes with no strong connection,
 such as decoupled Dirichlet rows, stay unaggregated (`-1` in
@@ -2643,8 +2652,14 @@ matrices return invalid derivative evidence rather than an unbounded minor
 expansion.
 
 
-`EquilibrationPolicy` provides no scaling, explicit two-sided scaling, Ruiz
-scaling, or symmetric Ruiz scaling. `ResilientSolvePolicy` composes that
+`EquilibrationPolicy` (`EquilibrationMode`) provides `"none"`, `"explicit"`
+two-sided scaling, `"ruiz"`, `"symmetric-ruiz"`, and `"symmetric-jacobi"`
+scaling. `"symmetric-jacobi"` extracts the exact diagonal via
+`assemble_diagonal` without dense materialization, forms
+`D = diag(clip(|diag(A)|^(-1/2), minimum_scale, maximum_scale))` (with unit
+scale on zero diagonal entries), and constructs a congruence-preserving
+`TwoSidedScaledLinearOperator` (`D A D`) on real compatible spaces with
+diagonal pairings. `ResilientSolvePolicy` composes that
 transformation with an ordinary `LinearSolvePolicy` and bounded iterative
 refinement. `solve_resilient` verifies the residual in the original coordinates
 and reports the initial/final residual, backward error, refinement history,
@@ -2927,13 +2942,33 @@ operator built from a traced relation needs an explicit `operator_id`, and
 cost estimation and canonical storage refuse it with a `ValueError` unless it
 carries a storage plan prepared from concrete topology.
 `plan_sparse_assembly` recognizes sparse leaves and exact algebraic recipes for
-supported identity, diagonal, permutation, banded, local-block, scaled, summed,
+supported identity, diagonal, permutation, banded, local-block, scaled,
+two-sided-scaled (`"two-sided-scale"` for `TwoSidedScaledLinearOperator`,
+preserving the child sparsity pattern while scaling each entry by
+`left_scale[row] * value * right_scale[col]`), summed,
 composed, transpose, and adjoint operators. `SparseAssemblyPolicy` independently
 bounds nonzeros, resident bytes, contribution count, symbolic workspace, and
 any explicit fallback. `prepare_sparse_assembly` evaluates one immutable CSR
 operator while retaining its symbolic recipe; `refresh_sparse_assembly`
 accepts only the same operator identity, spaces, and structural pattern, then
 updates coefficients without rebuilding routes.
+
+`ConstraintMap` extends this sparse-assembly substrate to affine subspace and
+multipoint constraints `u = P z + g`. `ConstraintMap.reduce_sparse_operator(
+operator, policy=...)` assembles the reduced sparse operator `P^T A P` without
+densifying `A` or `P`: pure coordinate-selection prolongations (strong
+Dirichlet elimination) take an `O(nnz)` renumbering fast path, while general
+structurally sparse prolongations (hanging nodes, periodic couplings, and
+linear multipoint constraints) form `P^T A P` through exact symbolic sparse
+Galerkin products, preserving symmetry and positive semidefiniteness (and
+certifying positive definiteness when `P` has certified full column rank or
+independent unit-row pivots). For repeated numeric solves on fixed constraint
+topology, `ConstraintMap.plan_sparse_reduction`,
+`ConstraintMap.prepare_sparse_reduction`, and
+`ConstraintMap.refresh_sparse_reduction` manage a reusable
+`PreparedConstraintReduction` whose numeric refresh updates reduced entries in
+`O(nnz)` work and increments `numeric_version` without repeating symbolic
+analysis.
 
 
 `compile_sparse_jacobian` and `compile_sparse_hessian` return reusable derivative
@@ -3742,6 +3777,10 @@ runtime.
 
 ---
 
+::: phydrax.linalg.SmoothedAggregationPolicy
+
+---
+
 ::: phydrax.linalg.SmoothedAggregationHierarchyBuilder
 
 ---
@@ -3771,6 +3810,14 @@ runtime.
 ---
 
 ::: phydrax.linalg.refresh_sparse_assembly
+
+---
+
+::: phydrax.linalg.ConstraintMap
+
+---
+
+::: phydrax.linalg.PreparedConstraintReduction
 
 ---
 
@@ -4239,6 +4286,10 @@ or `"mgs2"`).
 ---
 
 ::: phydrax.linalg.evaluate_pfaffian
+
+---
+
+::: phydrax.linalg.EquilibrationMode
 
 ---
 

@@ -1370,3 +1370,398 @@ def test_mixed_precision_reserves_physical_certification_evaluations() -> None:
             args=jnp.asarray([2.0]),
         )
     assert calls == 0
+
+
+def test_mixed_precision_defect_correction_recovers_fp64_residual_from_fp32_solve() -> (
+    None
+):
+    problem = nl.NonlinearSystemProblem(
+        lambda state, target: state * state - target,
+        problem_id="fp32-to-fp64-defect-correction",
+    )
+    policy = nl.NonlinearPrecisionPolicy(
+        model_dtype="float32",
+        direction_dtype="float32",
+        certificate_dtype="float64",
+    )
+    termination = nl.NonlinearTermination(
+        absolute_residual=1e-12,
+        relative_residual=0.0,
+        maximum_steps=20,
+    )
+    initial = jnp.asarray([1.0, 1.0], dtype=jnp.float64)
+    target = jnp.asarray([2.0, 3.0], dtype=jnp.float64)
+
+    without_dc = nl.MixedPrecisionRootExecution(policy).solve(
+        problem,
+        initial,
+        nl.NewtonKrylov(),
+        termination,
+        args=target,
+    )
+    assert not bool(without_dc.successful)
+    assert "defect-correction-enabled" not in without_dc.component_evidence
+
+    execution = nl.MixedPrecisionRootExecution(policy, defect_correction_steps=3)
+    solve_jitted = eqx.filter_jit(
+        lambda start, rhs: execution.solve(
+            problem,
+            start,
+            nl.NewtonKrylov(),
+            termination,
+            args=rhs,
+        )
+    )
+    result = solve_jitted(initial, target)
+
+    assert bool(result.successful)
+    assert int(result.status) == int(nl.NonlinearStatus.SUCCESS)
+    assert result.state.dtype == jnp.float64
+    assert result.residual.dtype == jnp.float64
+    assert float(result.diagnostics.final_residual_norm) <= 1e-12
+    assert jnp.allclose(
+        result.state,
+        jnp.sqrt(target),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert "defect-correction-enabled" in result.component_evidence
+    assert result.precision_evidence is not None
+    assert "defect_correction_steps=3" in result.provenance.notes
+
+
+def test_mixed_precision_defect_correction_fails_closed_when_budget_insufficient() -> (
+    None
+):
+    # Rotated ill-conditioned nonlinear system (kappa ~ 1e5): each float32
+    # linearized defect solve recovers ~2-3 digits, so 1 sweep leaves residual
+    # above 1e-12 while 3 sweeps converge to float64 precision.
+    c = jnp.asarray(0.6, dtype=jnp.float64)
+    s = jnp.asarray(0.8, dtype=jnp.float64)
+    rotation = jnp.asarray([[c, -s], [s, c]], dtype=jnp.float64)
+    diag = jnp.diag(jnp.asarray([1.0, 1.0e-5], dtype=jnp.float64))
+    matrix = rotation @ diag @ rotation.T
+    solution = jnp.asarray([1.3, -0.7], dtype=jnp.float64)
+    rhs = matrix @ solution + 1.0e-6 * (solution**3)
+
+    def residual(state: jax.Array, target: jax.Array) -> jax.Array:
+        mat = matrix.astype(state.dtype)
+        cubic = jnp.asarray(1.0e-6, dtype=state.dtype) * (state**3)
+        return mat @ state + cubic - target.astype(state.dtype)
+
+    problem = nl.NonlinearSystemProblem(residual, problem_id="ill-conditioned-defect")
+    policy = nl.NonlinearPrecisionPolicy(
+        model_dtype="float32",
+        direction_dtype="float32",
+        certificate_dtype="float64",
+    )
+    termination = nl.NonlinearTermination(
+        absolute_residual=1e-12,
+        relative_residual=0.0,
+        maximum_steps=25,
+    )
+    initial = jnp.asarray([1.0, -0.5], dtype=jnp.float64)
+
+    insufficient = nl.MixedPrecisionRootExecution(
+        policy, defect_correction_steps=1
+    ).solve(
+        problem,
+        initial,
+        nl.NewtonKrylov(),
+        termination,
+        args=rhs,
+    )
+    assert not bool(insufficient.successful)
+    assert int(insufficient.status) == int(
+        nl.NonlinearStatus.TRANSFORMATION_CERTIFICATION_FAILED
+    )
+    assert float(insufficient.diagnostics.final_residual_norm) > 1e-12
+    assert "defect-correction-enabled" in insufficient.component_evidence
+
+    sufficient = nl.MixedPrecisionRootExecution(policy, defect_correction_steps=3).solve(
+        problem,
+        initial,
+        nl.NewtonKrylov(),
+        termination,
+        args=rhs,
+    )
+    assert bool(sufficient.successful)
+    assert int(sufficient.status) == int(nl.NonlinearStatus.SUCCESS)
+    assert float(sufficient.diagnostics.final_residual_norm) <= 1e-12
+    assert jnp.allclose(sufficient.state, solution, rtol=1e-8, atol=1e-8)
+    assert "defect-correction-enabled" in sufficient.component_evidence
+
+    with pytest.raises(ValueError, match="non-negative"):
+        nl.MixedPrecisionRootExecution(policy, defect_correction_steps=-1)
+    with pytest.raises(TypeError, match="int"):
+        nl.MixedPrecisionRootExecution(policy, defect_correction_steps=True)
+    with pytest.raises(TypeError, match="int"):
+        nl.MixedPrecisionRootExecution(policy, defect_correction_steps=1.5)  # ty: ignore[invalid-argument-type]
+
+
+def test_mixed_precision_defect_correction_enforces_maximum_evaluations() -> None:
+    policy = nl.NonlinearPrecisionPolicy(
+        model_dtype="float32",
+        direction_dtype="float32",
+        certificate_dtype="float64",
+    )
+    problem = nl.NonlinearSystemProblem(
+        lambda state, target: state * state - target,
+        problem_id="defect-eval-budget",
+    )
+    # Exact float32 representable start strictly below `boundary` in both fp32 and fp64,
+    # and already within 8 * eps_f32 (~9.5e-7) of sqrt(2), so the fp32 model solve
+    # takes 1 evaluation (0 iterations) and physical certification takes 2 evaluations.
+    initial_f32 = float(jnp.asarray(1.4142134, dtype=jnp.float32))
+    boundary = float(jnp.asarray(1.4142135, dtype=jnp.float32))
+    initial = jnp.asarray([initial_f32], dtype=jnp.float64)
+    target = jnp.asarray([2.0], dtype=jnp.float64)
+    execution = nl.MixedPrecisionRootExecution(policy, defect_correction_steps=3)
+
+    zero_remaining = execution.solve(
+        problem,
+        initial,
+        nl.NewtonKrylov(),
+        nl.NonlinearTermination(
+            absolute_residual=1e-12,
+            relative_residual=0.0,
+            maximum_steps=10,
+            maximum_evaluations=3,
+        ),
+        args=target,
+    )
+    assert not bool(zero_remaining.successful)
+    assert int(zero_remaining.diagnostics.residual_evaluations) == 3
+    assert int(zero_remaining.diagnostics.linear_solves) == 0
+
+    # Backtracking problem where alpha=1.0 fails validity and needs halving,
+    # while maximum_evaluations=4 leaves only 1 defect-correction evaluation.
+    constrained_problem = nl.NonlinearSystemProblem(
+        lambda state, target: state * state - target,
+        validity=lambda state, residual, aux, target: jnp.all(state < boundary),
+        problem_id="defect-backtrack-budget",
+    )
+    tight_backtrack = eqx.filter_jit(
+        lambda start, rhs: execution.solve(
+            constrained_problem,
+            start,
+            nl.NewtonKrylov(),
+            nl.NonlinearTermination(
+                absolute_residual=1e-12,
+                relative_residual=0.0,
+                maximum_steps=10,
+                maximum_evaluations=4,
+            ),
+            args=rhs,
+        )
+    )(initial, target)
+    assert not bool(tight_backtrack.successful)
+    assert int(tight_backtrack.diagnostics.residual_evaluations) == 4
+    assert int(tight_backtrack.diagnostics.domain_failures) == 1
+    assert int(tight_backtrack.diagnostics.accepted_steps) == 0
+
+    # Multi-sweep rotated ill-conditioned system capped below full 3-sweep cost.
+    c = jnp.asarray(0.6, dtype=jnp.float64)
+    s = jnp.asarray(0.8, dtype=jnp.float64)
+    rotation = jnp.asarray([[c, -s], [s, c]], dtype=jnp.float64)
+    matrix = (
+        rotation @ jnp.diag(jnp.asarray([1.0, 1.0e-5], dtype=jnp.float64)) @ rotation.T
+    )
+    solution = jnp.asarray([1.3, -0.7], dtype=jnp.float64)
+    rhs = matrix @ solution + 1.0e-6 * (solution**3)
+
+    def ill_residual(state: jax.Array, target_val: jax.Array) -> jax.Array:
+        mat = matrix.astype(state.dtype)
+        cubic = jnp.asarray(1.0e-6, dtype=state.dtype) * (state**3)
+        return mat @ state + cubic - target_val.astype(state.dtype)
+
+    ill_problem = nl.NonlinearSystemProblem(ill_residual, problem_id="ill-budget")
+    ill_init = jnp.asarray([1.0, -0.5], dtype=jnp.float64)
+    one_sweep = nl.MixedPrecisionRootExecution(policy, defect_correction_steps=1).solve(
+        ill_problem,
+        ill_init,
+        nl.NewtonKrylov(),
+        nl.NonlinearTermination(
+            absolute_residual=1e-12,
+            relative_residual=0.0,
+            maximum_steps=25,
+        ),
+        args=rhs,
+    )
+    assert not bool(one_sweep.successful)
+    budget_cap = int(one_sweep.diagnostics.residual_evaluations)
+    capped = eqx.filter_jit(
+        lambda start, target_val: execution.solve(
+            ill_problem,
+            start,
+            nl.NewtonKrylov(),
+            nl.NonlinearTermination(
+                absolute_residual=1e-12,
+                relative_residual=0.0,
+                maximum_steps=25,
+                maximum_evaluations=budget_cap,
+            ),
+            args=target_val,
+        )
+    )(ill_init, rhs)
+    assert not bool(capped.successful)
+    assert int(capped.diagnostics.residual_evaluations) <= budget_cap
+
+
+def test_mixed_precision_defect_correction_honors_step_limit() -> None:
+    # Keep state_dtype="float64" (required to preserve certified linear-path step_limit)
+    # and matching residual_dtype="float64" with a declared float32 model cast boundary.
+    model_contract = phx.ComponentPrecisionContract(
+        input_dtype="float64",
+        parameter_dtype="float32",
+        compute_dtype="float32",
+        accumulation_dtype="float32",
+        output_dtype="float64",
+        absolute_error_floor=1e-13,
+        cast_boundary_evidence=("input-downcast",),
+    )
+    policy = nl.NonlinearPrecisionPolicy(
+        state_dtype="float64",
+        residual_dtype="float64",
+        model_dtype="float32",
+        direction_dtype="float32",
+        certificate_dtype="float64",
+        components=(_component(phx.ComponentAuthority.MODEL, model_contract),),
+    )
+    initial_f32 = float(jnp.asarray(1.4142134, dtype=jnp.float32))
+    initial = jnp.asarray([initial_f32], dtype=jnp.float64)
+    target = jnp.asarray([2.0], dtype=jnp.float64)
+    full_delta = float(jnp.sqrt(2.0) - initial[0])
+    safe_ceiling = initial_f32 + 0.3 * full_delta
+
+    def guarded_residual(state: jax.Array, limit: jax.Array) -> jax.Array:
+        del limit
+        checked_state = eqx.error_if(
+            state,
+            jnp.any(state > safe_ceiling),
+            "defect correction exceeded certified step_limit",
+        )
+        return checked_state * checked_state - target.astype(checked_state.dtype)
+
+    def bound_from_args(
+        state: jax.Array, direction: jax.Array, limit: jax.Array
+    ) -> jax.Array:
+        del state, direction
+        return limit
+
+    problem = nl.NonlinearSystemProblem(
+        guarded_residual,
+        step_limit=bound_from_args,
+        step_limit_id="quarter-step-bound",
+        problem_id="defect-step-limit",
+    )
+    execution = nl.MixedPrecisionRootExecution(policy, defect_correction_steps=1)
+    termination = nl.NonlinearTermination(
+        absolute_residual=1e-12,
+        relative_residual=0.0,
+        maximum_steps=10,
+    )
+    solve_jitted = eqx.filter_jit(
+        lambda limit: execution.solve(
+            problem,
+            initial,
+            nl.NewtonKrylov(),
+            termination,
+            args=limit,
+        )
+    )
+
+    capped = solve_jitted(jnp.asarray(0.25, dtype=jnp.float64))
+    assert not bool(capped.successful)
+    assert int(capped.diagnostics.accepted_steps) == 1
+    assert int(capped.diagnostics.domain_failures) == 0
+    assert int(capped.diagnostics.nonfinite_trials) == 0
+    assert jnp.allclose(
+        capped.state,
+        initial + 0.25 * full_delta,
+        rtol=1e-5,
+        atol=1e-12,
+    )
+
+    # Zero, negative, or above-one step limits refuse the defect step without trials.
+    for bad_bound in (0.0, -0.2, 1.5):
+        refused = solve_jitted(jnp.asarray(bad_bound, dtype=jnp.float64))
+        assert not bool(refused.successful)
+        assert jnp.array_equal(refused.state, initial)
+        assert int(refused.diagnostics.accepted_steps) == 0
+        assert int(refused.diagnostics.domain_failures) == 1
+        assert int(refused.diagnostics.nonfinite_trials) == 0
+
+    # Non-finite step limit refuses the defect step and records a non-finite trial.
+    nan_refused = solve_jitted(jnp.asarray(jnp.nan, dtype=jnp.float64))
+    assert not bool(nan_refused.successful)
+    assert jnp.array_equal(nan_refused.state, initial)
+    assert int(nan_refused.diagnostics.accepted_steps) == 0
+    assert int(nan_refused.diagnostics.domain_failures) == 0
+    assert int(nan_refused.diagnostics.nonfinite_trials) == 1
+
+
+def test_mixed_precision_defect_correction_accumulates_domain_and_nonfinite_failures() -> (
+    None
+):
+    policy = nl.NonlinearPrecisionPolicy(
+        model_dtype="float32",
+        direction_dtype="float32",
+        certificate_dtype="float64",
+    )
+    initial_f32 = float(jnp.asarray(1.4142134, dtype=jnp.float32))
+    boundary = float(jnp.asarray(1.4142135, dtype=jnp.float32))
+    initial = jnp.asarray([initial_f32], dtype=jnp.float64)
+    target = jnp.asarray([2.0], dtype=jnp.float64)
+    execution = nl.MixedPrecisionRootExecution(policy, defect_correction_steps=1)
+    termination = nl.NonlinearTermination(
+        absolute_residual=1e-12,
+        relative_residual=0.0,
+        maximum_steps=10,
+    )
+
+    # Full defect step (alpha=1.0 -> ~1.41421356) violates domain validity;
+    # halved step (alpha=0.5 -> ~1.41421349) is valid and accepted.
+    domain_problem = nl.NonlinearSystemProblem(
+        lambda state, rhs: state * state - rhs,
+        validity=lambda state, residual, aux, rhs: jnp.all(state < boundary),
+        problem_id="defect-domain-failure",
+    )
+    domain_result = eqx.filter_jit(
+        lambda start, rhs: execution.solve(
+            domain_problem,
+            start,
+            nl.NewtonKrylov(),
+            termination,
+            args=rhs,
+        )
+    )(initial, target)
+    assert int(domain_result.diagnostics.domain_failures) == 1
+    assert int(domain_result.diagnostics.nonfinite_trials) == 0
+    assert int(domain_result.diagnostics.accepted_steps) == 1
+    assert float(domain_result.state[0]) < boundary
+    assert float(domain_result.state[0]) > initial_f32
+
+    # Full defect step returns NaN; halved step returns finite residual and accepts.
+    def nan_past_threshold(state: jax.Array, rhs: jax.Array) -> jax.Array:
+        res = state * state - rhs
+        return jnp.where(state >= boundary, jnp.nan, res)
+
+    nonfinite_problem = nl.NonlinearSystemProblem(
+        nan_past_threshold,
+        problem_id="defect-nonfinite-trial",
+    )
+    nonfinite_result = eqx.filter_jit(
+        lambda start, rhs: execution.solve(
+            nonfinite_problem,
+            start,
+            nl.NewtonKrylov(),
+            termination,
+            args=rhs,
+        )
+    )(initial, target)
+    assert int(nonfinite_result.diagnostics.nonfinite_trials) == 1
+    assert int(nonfinite_result.diagnostics.domain_failures) == 0
+    assert int(nonfinite_result.diagnostics.accepted_steps) == 1
+    assert float(nonfinite_result.state[0]) < boundary
+    assert float(nonfinite_result.state[0]) > initial_f32
