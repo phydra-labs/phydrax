@@ -332,6 +332,215 @@ solve occur after the smooth latent optimization and outside every derivative.
 Thresholding is never smuggled into the decoder VJP, and successful relaxed
 mechanics cannot stand in for acceptance of the extracted design.
 
+## Differentiable CAD-native surrogate inverse design
+
+When a CAD body is lowered to a watertight multi-patch `UntrimmedBRepAtlas` via
+`phydrax.geometry.brep.untrim_brep_model`, shape optimization can differentiate
+end to end from CAD control points and rational weights through surface
+quadrature, a frozen neural operator surrogate, and physical surface functionals
+without remeshing or voxelization inside the design loop.
+
+### Watertight shared homogeneous pool parameterization
+
+`UntrimmedAtlasParameterMap(atlas, *, active_faces=None, weight_lower_bound=1.0e-6, feature_id="untrimmed_atlas")`
+exposes the shared `(num_pool_points, 4)` homogeneous control pool
+`(w*x, w*y, w*z, w)` as trainable `DesignState` parameters
+(`homogeneous_coordinates` and strictly positive `rational_weights >= weight_lower_bound`).
+Because adjacent patches gather their shared edge and corner control points from
+identical pool rows, every continuous design move remains structurally
+watertight across seams without requiring seam-penalty constraints. Passing
+`active_faces=(...)` restricts design freedom to a chosen subset of parent CAD
+faces while keeping all other pool rows fixed.
+
+Bind the untrimmed `BRepModel` (`atlas.to_brep_model()`), `UntrimmedAtlasParameterMap`,
+and `NURBSQuadraturePlan` into `FixedTopologyBRepSource` and collect the active
+coordinates into a `DesignParameterization(compiled.state)`. This source-only
+realization advertises exact interior and boundary measures without building a
+triangle tessellation.
+
+### Smooth NURBS surface constraints
+
+Attach geometric feasibility guards directly to the same `NURBSQuadraturePlan`:
+
+- `SurfaceVolumeLowerBound(minimum_volume, quadrature, *, scale=1.0)` bounds
+  the divergence-theorem enclosed volume `V(state) >= minimum_volume`.
+- `SurfaceRegularityLowerBound(minimum_jacobian, quadrature, *, scale=1.0)`
+  bounds every active quadrature node's surface Jacobian `J_q(state) >= minimum_jacobian`.
+- `SurfaceCurvatureUpperBound(maximum_curvature, quadrature, *, kind="principal", scale=1.0)`
+  bounds `"principal"`, `"mean"`, or `"gaussian"` surface curvature magnitude
+  with finite reverse-mode gradients even at planar or umbilic points.
+
+Constraints sharing the evaluator's `quadrature.plan_id` reuse its evaluated
+`NURBSQuadratureState` directly rather than repeating surface evaluation.
+
+### Frozen surrogate evaluator and aerodynamic surface functional
+
+`CADSurrogateDesignEvaluator` couples:
+
+1. a frozen `TrainedOperator` or `CANTO` surrogate (stored under
+   `ExplicitFreeze` and passed through `jax.lax.stop_gradient`, so design
+   gradients never propagate into surrogate weights);
+2. the compiled CAD geometry, `DesignParameterization`, `NURBSQuadraturePlan`,
+   and optional `PreparedNURBSPatchSplit` (which feeds subdivided
+   `NURBSPatchSamples` to the operator differentiably);
+3. a callable `StrictModule` functional mapping
+   `(quadrature_state, prediction, design_state)` to `(objective, equalities, inequalities)`;
+   and
+4. optional geometric constraints.
+
+For aerodynamic shape optimization, `AerodynamicCADSurfaceFunctional` from
+`phydrax.applications.compressible_flow` integrates predicted surface pressure
+and optional viscous wall shear (`viscous_field_name=None` for inviscid
+pressure, a separate field name, or `viscous_field_name == pressure_field_name`
+for a packed `(1 + D)`-channel surface prediction) against a
+`CompressibleAerodynamicReference` via `integrate_aerodynamic_surface_loads`,
+returning drag coefficient `C_D` as objective and optional lift upper-bound
+inequality `C_L - maximum_lift <= 0`.
+
+Call `evaluator.minimization_problem()` to obtain a smooth bounded constrained
+`MinimizationProblem` for gradient-based optimization.
+
+### Trust-region multifidelity anchoring (`AnchoredTargetProblem`)
+
+A trained neural operator is a fast surrogate, not an independent physical
+authority. To drive the design toward verified high-fidelity responses, call
+`evaluator.anchored_response_model(response_extractor=..., correction="additive")`
+(or `"multiplicative"` with `minimum_denominator`) to wrap the frozen CAD
+surrogate evaluator as an `AnchoredResponseModel`, and pair it with a
+deterministic high-fidelity physical evaluator in
+`phydrax.optim.AnchoredTargetProblem` solved via `phydrax.optim.solve_anchored_target`
+with `AnchoredTargetMethod`. Outer box-trust-region steps accept progress only
+against actual high-fidelity evaluations while using the anchored differentiable
+CAD surrogate for inner bounded subproblems.
+
+### Post-optimization CAD certification (`certify_cad_design`)
+
+Smooth quadrature constraints guard iterations during optimization, but they are
+sampled node checks—never a continuous proof. After optimization finishes,
+reconstruct the final concrete `BRepModel` at the optimal `DesignState` and
+verify it on the host with `certify_cad_design(final_model, volume_relative_tolerance=1e-6, check_embedding=True, embedding_max_depth=7)`:
+
+- `mass_properties`: interval-enclosed solid volume from `brep_mass_properties`;
+- `regularity_certified` and `min_certified_jacobian`: continuous per-patch
+  Jacobian lower bounds from `certify_surface_regularity`;
+- `embedding_certified` and `self_intersection_confirmed`: global per-patch and
+  pairwise (both adjacent and non-adjacent) non-self-intersection using
+  rational Bernstein tile subdivision and cone separation;
+- `qualification`: `DesignQualificationEvidence` (`DerivativeTier.Q0`) plus
+  `accepted` and explicit `reasons` if any check fails or remains unresolved.
+
+```python
+import jax.numpy as jnp
+import jax.random as jr
+import phydrax as phx
+from phydrax.applications.compressible_flow import (
+    AerodynamicCADSurfaceFunctional,
+    CompressibleAerodynamicReference,
+)
+from phydrax.geometry.brep import (
+    FixedTopologyBRepSource,
+    UntrimmedAtlasParameterMap,
+    brep_box,
+    prepare_nurbs_patch_split,
+    prepare_nurbs_quadrature,
+    untrim_brep_model,
+)
+from phydrax.geometry.design import (
+    CADSurrogateDesignEvaluator,
+    DesignParameterization,
+    SurfaceCurvatureUpperBound,
+    SurfaceRegularityLowerBound,
+    SurfaceVolumeLowerBound,
+    certify_cad_design,
+)
+from phydrax.nn.operator import CANTO
+
+si = phx.SpatialCoordinateContract.si()
+atlas = untrim_brep_model(brep_box((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), coordinate_contract=si))
+untrimmed_model = atlas.to_brep_model()
+
+quad_plan = prepare_nurbs_quadrature(atlas, rule="gauss_legendre", order=3)
+split_plan = prepare_nurbs_patch_split(atlas, strategy="uniform", splits_u=2, splits_v=1)
+param_map = UntrimmedAtlasParameterMap(atlas, weight_lower_bound=1.0e-4)
+compiled = FixedTopologyBRepSource(
+    untrimmed_model,
+    parameter_map=param_map,
+    quadrature_plan=quad_plan,
+).compile()
+parameterization = DesignParameterization(compiled.state)
+
+# Frozen CAD-native surrogate predicting packed [pressure, tau_x, tau_y, tau_z].
+surrogate = CANTO(
+    coord_dim=3,
+    param_dim=2,
+    surface_out_channels=4,
+    surface_query_key="surface",
+    width=16,
+    geometry_depth=1,
+    physics_depth=1,
+    decoder_depth=1,
+    num_heads=2,
+    control_latents=2,
+    knot_latents=1,
+    key=jr.key(0),
+)
+aero_ref = CompressibleAerodynamicReference(
+    101325.0, 1.225, 30.0, 1.0, 1.0, (0.5, 0.5, 0.5), jnp.eye(3, dtype=jnp.float64)
+)
+functional = AerodynamicCADSurfaceFunctional(
+    aero_ref,
+    drag_axis=0,
+    lift_axis=2,
+    maximum_lift=0.5,
+    pressure_field_name="surface",
+    viscous_field_name="surface",
+)
+evaluator = CADSurrogateDesignEvaluator(
+    surrogate,
+    compiled,
+    parameterization,
+    quad_plan,
+    functional,
+    surface_split=split_plan,
+    surface_anchor_input_name=None,
+    geometric_constraints=(
+        SurfaceVolumeLowerBound(0.8, quad_plan, scale=1.0),
+        SurfaceRegularityLowerBound(1.0e-3, quad_plan, scale=1.0),
+        SurfaceCurvatureUpperBound(10.0, quad_plan, kind="principal", scale=1.0),
+    ),
+)
+
+# 1. Direct constrained minimization problem or trust-region anchored model.
+problem = evaluator.minimization_problem(problem_id="cad-drag-min")
+anchored_model = evaluator.anchored_response_model(correction="additive")
+
+
+def high_fidelity_evaluator(design, args, /):
+    """Replace with your deterministic host CFD/FEA solver returning (values, valid, evidence)."""
+    del args
+    ev = evaluator.evaluate(design)
+    return (
+        jnp.atleast_1d(ev.objective),
+        ev.valid,
+        {"surface_area": ev.quadrature_state.surface_area},
+    )
+
+
+anchored_problem = phx.optim.AnchoredTargetProblem(
+    high_fidelity_evaluator,
+    anchored_model,
+    targets=jnp.asarray([0.05], dtype=jnp.float64),
+    response_names=("drag_coeff",),
+    scales=jnp.asarray([0.05], dtype=jnp.float64),
+    bounds=problem.bounds,
+    problem_id="cad-drag-multifidelity",
+)
+
+# 2. Independent post-optimization host certification on the final NURBS B-Rep.
+certification = certify_cad_design(untrimmed_model, volume_relative_tolerance=1.0e-6)
+assert certification.accepted
+```
+
 ## Choosing another geometry route
 
 Use fixed-topology B-Rep realization when stable CAD charts and source-face

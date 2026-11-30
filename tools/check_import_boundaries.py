@@ -97,6 +97,12 @@ _ISOLATED_COMPILER_PROBES: Final = {
     ): {
         'with {upstream}.transfer_guard_device_to_host("disallow"):': 1,
     },
+    (
+        "tests/integration/test_windows_cuda_import_contract.py",
+        "test_installed_runtime_registers_before_callbacks_and_executes",
+    ): {
+        'with {upstream}.transfer_guard("disallow"):': 1,
+    },
 }
 
 # One name's binding in a scope: a JAX origin, a non-JAX value (`None`), or an

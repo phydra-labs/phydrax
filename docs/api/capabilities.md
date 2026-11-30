@@ -4,7 +4,7 @@ This page is generated from `phydrax.qualification` declarations. It is an
 inventory, not a release index. Only a trusted signed release index can
 authorize a released support tuple.
 
-Catalog ID: `a2f166364c63514f19871aa1bcb7c98f58f74b467b1f7df06e6005e4625f99cd`
+Catalog ID: `02ec097214fc721505cc72684e99d0a104918c453c0c32153ce2997d41f3c3f6`
 
 ## Dispositions
 
@@ -12,7 +12,7 @@ Catalog ID: `a2f166364c63514f19871aa1bcb7c98f58f74b467b1f7df06e6005e4625f99cd`
 | --- | ---: |
 | released | 0 |
 | candidate | 354 |
-| research | 172 |
+| research | 173 |
 | internal | 5 |
 | retired | 0 |
 
@@ -341,6 +341,7 @@ Catalog ID: `a2f166364c63514f19871aa1bcb7c98f58f74b467b1f7df06e6005e4625f99cd`
 | `nn.operator.abupt` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.axialfactorizedfno` | `phydrax.nn.operator` | research | experimental | 0 |
 | `nn.operator.axialoperatorattention` | `phydrax.nn.operator` | research | experimental | 0 |
+| `nn.operator.canto` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.chemicalconditionalaffineoperator` | `phydrax.nn.operator` | research | research | 0 |
 | `nn.operator.cno` | `phydrax.nn.operator` | research | experimental | 0 |
 | `nn.operator.cochainneuraloperator` | `phydrax.nn.operator` | research | research | 0 |
