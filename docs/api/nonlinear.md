@@ -861,3 +861,18 @@ two-result `(root, diagnostics)` interface.
 ---
 
 ::: phydrax.nonlinear.VectorLocalRootPlan
+
+---
+
+## Pseudo-transient continuation extensions
+
+`PseudoTransient` supports local/state-dependent mass operators, defect-correction
+linearization residuals, step relaxation hooks, stall detection, acceptance rules
+(`PseudoTransientAcceptance`: `"monotone"` or `"linear-reduction"`), residual norm
+references (`PseudoTransientNormReference`: `"initial"` or `"peak"`), and early
+observable-settled termination via `ObservableSettledPolicy`. Enabling
+`observable_settled` sets `capabilities().implicit_differentiation = False` because
+stopping before residual convergence does not satisfy the implicit-function root
+contract.
+
+::: phydrax.nonlinear.ObservableSettledPolicy

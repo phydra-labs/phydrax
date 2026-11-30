@@ -3778,6 +3778,52 @@ runtime.
 
 ---
 
+## Factored block-tridiagonal lines and stencil-colored line preconditioning
+
+`factor_block_tridiagonal`, `solve_factored_block_tridiagonal`, and
+`solve_block_tridiagonal_lines` factor and solve batched block-tridiagonal systems along
+a chosen line axis using `TridiagonalLineMethod` (`"cyclic-reduction"` for O(log L)
+depth LDU cyclic reduction or `"thomas"` for sequential LDU Thomas). The factored LDU
+representation applies both the primal solve and its exact transpose/adjoint without
+re-factorization. `ProbedBlockTridiagonalPreconditionerBuilder` extracts tridiagonal
+line blocks from matrix-free operators via stencil coloring (`LineProbingStencil`:
+`"isolated-1d"`, `"star-1"`, `"moore-1"`, or `"diamond-2"`) and constructs a
+`BlockTridiagonalLinePreconditioner` (implementing `LinearSolvePreconditioner`).
+`GMRES` and `FGMRES` accept `orthogonalization` (`KrylovOrthogonalization`: `"cgs2"`
+or `"mgs2"`).
+
+::: phydrax.linalg.LinearSolvePreconditioner
+
+---
+
+::: phydrax.linalg.BlockTridiagonalFactor
+
+---
+
+::: phydrax.linalg.BlockTridiagonalLineSolveResult
+
+---
+
+::: phydrax.linalg.factor_block_tridiagonal
+
+---
+
+::: phydrax.linalg.solve_factored_block_tridiagonal
+
+---
+
+::: phydrax.linalg.solve_block_tridiagonal_lines
+
+---
+
+::: phydrax.linalg.BlockTridiagonalLinePreconditioner
+
+---
+
+::: phydrax.linalg.ProbedBlockTridiagonalPreconditionerBuilder
+
+---
+
 ::: phydrax.linalg.FactorizationPolicy
 
 ---

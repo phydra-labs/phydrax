@@ -224,6 +224,10 @@ constructed outside the already-compiled native solve.
         - LearnedMeshProposer
         - project_mesh_proposal
         - prepare_mesh_proposal
+        - AbstractStretchingPlan
+        - GeometricStretchingPlan
+        - TanhStretchingPlan
+        - VinokurStretchingPlan
 
 ::: phydrax.discretization.CellGeometrySpec
 
