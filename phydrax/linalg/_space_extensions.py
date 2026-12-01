@@ -48,7 +48,9 @@ class TensorProductSpace(AbstractVectorSpace):
         dtypes = {_coordinate_dtype(factor) for factor in factors_}
         if len(dtypes) != 1:
             raise TypeError("Tensor-product factors must share one coordinate dtype.")
-        metric = jnp.asarray([1.0], dtype=next(iter(dtypes)).type)
+        coord_dtype = next(iter(dtypes))
+        real_dtype = jnp.empty((), dtype=coord_dtype).real.dtype
+        metric = jnp.asarray([1.0], dtype=real_dtype)
         for factor in factors_:
             if not (
                 _has_diagonal_pairing(factor) or isinstance(factor, TensorProductSpace)
@@ -56,13 +58,13 @@ class TensorProductSpace(AbstractVectorSpace):
                 raise TypeError(
                     "TensorProductSpace requires coordinate-diagonal factor pairings."
                 )
-            ones = jnp.ones((factor.size,), dtype=_coordinate_dtype(factor))
+            ones = jnp.ones((factor.size,), dtype=coord_dtype)
             factor_metric = jnp.real(factor.flatten(factor.riesz(factor.unflatten(ones))))
             metric = jnp.kron(metric, factor_metric)
         shape = tuple(factor.size for factor in factors_)
         delegate = ArraySpace(
             shape,
-            dtype=next(iter(dtypes)),
+            dtype=coord_dtype,
             pairing=DiagonalPairing(metric.reshape(shape)),
         )
         self.factors = factors_

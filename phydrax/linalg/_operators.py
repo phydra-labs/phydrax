@@ -547,7 +547,7 @@ class DenseLinearOperator(AbstractLinearOperator):
             if isinstance(target_pairing, DiagonalPairing):
                 weights = jnp.asarray(target_pairing.weights).reshape((self.target.size,))
                 target_shape = (1,) * len(self.batch_shape) + (1, self.target.size)
-                matrix = matrix * weights.reshape(target_shape)
+                matrix = matrix * weights.astype(matrix.dtype).reshape(target_shape)
             elif not isinstance(target_pairing, EuclideanPairing):
                 if self.batch_shape:
                     raise ValueError("Custom pairings do not support batched adjoints.")
@@ -555,7 +555,7 @@ class DenseLinearOperator(AbstractLinearOperator):
             if isinstance(source_pairing, DiagonalPairing):
                 weights = jnp.asarray(source_pairing.weights).reshape((self.source.size,))
                 source_shape = (1,) * len(self.batch_shape) + (self.source.size, 1)
-                matrix = matrix / weights.reshape(source_shape)
+                matrix = matrix / weights.astype(matrix.dtype).reshape(source_shape)
             elif not isinstance(source_pairing, EuclideanPairing):
                 if self.batch_shape:
                     raise ValueError("Custom pairings do not support batched adjoints.")
