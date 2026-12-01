@@ -324,6 +324,14 @@ composition rules, and qualified profiles.
       show_root_heading: false
       members_order: source
 
+### Articulated-link and deformable attachment ports
+
+::: phydrax.applications.robotics.DeformableAttachmentFrameBinding
+
+---
+
+::: phydrax.applications.robotics.PreparedArticulatedLinkPlantPort
+
 ## FEM and MPM soft plants
 
 ::: phydrax.applications.robotics
@@ -369,6 +377,110 @@ composition rules, and qualified profiles.
         - MPMSoftPlant
       show_root_heading: false
       members_order: source
+
+### Opt-in coupled contact profile descriptors
+
+::: phydrax.applications.robotics.FEMCoupledContactProfileDescriptor
+
+---
+
+::: phydrax.applications.robotics.MPMCoupledContactProfileDescriptor
+
+## XPBD soft plants and hybrid deformable ports
+
+::: phydrax.applications.robotics.XPBDSoftPlant
+
+---
+
+::: phydrax.applications.robotics.PreparedXPBDDeformablePlantPort
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftCapabilityManifest
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftCommand
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftObservation
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftParameters
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftProfileKind
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftResetEvidence
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftState
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftStatus
+
+---
+
+::: phydrax.applications.robotics.XPBDSoftStepEvidence
+
+---
+
+::: phydrax.applications.robotics.XPBDAttachmentSide
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_BACKEND_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_TETRAHEDRAL_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_SHELL_CLOTH_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_NODAL_FORCE_ACTUATION_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_SKINNING_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_ELEMENT_FILTER_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_UNIFIED_ATTACHMENT_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_SDF_CONTACT_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_ATOMIC_ROLLBACK_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SOFT_DIFFERENTIABLE_CAPABILITY_ID
+
+---
+
+::: phydrax.applications.robotics.XPBD_SDF_CONTACT_SWITCH
+
+---
+
+::: phydrax.applications.robotics.XPBD_SDF_FRICTION_SWITCH
 
 ## Hard-magnetic soft elastomers (HMSE)
 

@@ -1066,3 +1066,110 @@ One-dimensional boundary-layer stretching plans are documented in the
 ::: phydrax.applications.compressible_flow.kulfan_cst_coordinates
 
 ::: phydrax.applications.compressible_flow.closest_distance_to_loop
+
+## Sparse halo-block MAC flow and plume surrogate
+
+Halo-padded 3-D sparse MAC operators execute clamped semi-Lagrangian,
+MacCormack, and BFECC advection (`SparseMACAdvectionPlan`), vorticity
+confinement (`SparseVorticityConfinementPlan`), and native `phydrax.linalg`
+multigrid Poisson projection (`SparseMultigridPoissonPlan`) directly over
+active blocks of a `HaloSparseBlockTopologyState`.
+`PhenomenologicalPlumeCombustionPlan` provides a reduced-order 4-channel
+`(T, fuel, burn, smoke)` visual/plume surrogate explicitly scoped separately
+from detailed variable-density chemical kinetics in
+`phydrax.applications.reacting_flow.LowMachReactingFlowPlan`. See the
+[sparse Eulerian flow and surface meshing guide](../../guides_sparse_eulerian_and_meshing.md).
+
+::: phydrax.discretization.finite_volume.SparseAdvectionScheme
+
+---
+
+::: phydrax.discretization.finite_volume.SparseAdvectionSamplingMode
+
+---
+
+::: phydrax.discretization.finite_volume.SparseVelocityLayout
+
+---
+
+::: phydrax.discretization.finite_volume.SparseMACAdvectionPlan
+
+---
+
+::: phydrax.discretization.finite_volume.PreparedSparseMACAdvection
+
+---
+
+::: phydrax.discretization.finite_volume.SparseMACAdvectionResult
+
+---
+
+::: phydrax.discretization.finite_volume.SparseVorticityConfinementPlan
+
+---
+
+::: phydrax.discretization.finite_volume.VorticityConfinementResult
+
+---
+
+::: phydrax.discretization.finite_volume.SparseMultigridSmoother
+
+---
+
+::: phydrax.discretization.finite_volume.SparseCoarseSolveMethod
+
+---
+
+::: phydrax.discretization.finite_volume.SparsePoissonOuterSolver
+
+---
+
+::: phydrax.discretization.finite_volume.SparseMultigridPoissonPlan
+
+---
+
+::: phydrax.discretization.finite_volume.PreparedSparseMultigridPoisson
+
+---
+
+::: phydrax.discretization.finite_volume.SparsePoissonResult
+
+---
+
+::: phydrax.discretization.finite_volume.compute_velocity_divergence
+
+---
+
+::: phydrax.discretization.finite_volume.compute_pressure_gradient
+
+---
+
+::: phydrax.discretization.finite_volume.PlumeModelFidelity
+
+---
+
+::: phydrax.discretization.finite_volume.PhenomenologicalPlumeCombustionPlan
+
+---
+
+::: phydrax.discretization.finite_volume.PlumeCombustionState
+
+---
+
+::: phydrax.discretization.finite_volume.PlumeCombustionStepResult
+
+---
+
+::: phydrax.discretization.finite_volume.ADVECTION_CLAMP_SWITCH
+
+---
+
+::: phydrax.discretization.finite_volume.VORTICITY_NORM_SWITCH
+
+---
+
+::: phydrax.discretization.finite_volume.VORTICITY_MODULATION_SWITCH
+
+---
+
+::: phydrax.discretization.finite_volume.PLUME_IGNITION_SWITCH

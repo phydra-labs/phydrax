@@ -26,8 +26,12 @@ their zero-configuration reference with named `RobotFramePlan` frames and
 optional `ScalarJointMotorPlan`, `ScalarJointDampingPlan`,
 `ReducedJointStopPlan`, `RobotCollisionGeometryPlan`, `MimicJointCouplingPlan`,
 `JointArmaturePlan`, `ImplicitJointDrivePlan`, `JointFrictionPlan`,
-`JointVelocityLimitPlan`, and closed-loop `loop_joints` components; absent
-components are `None`, never inferred from source bounds.
+`JointVelocityLimitPlan`, multi-DOF joint laws (`MultiDOFLimitPlan`,
+`MultiDOFJointDrivePlan`, `MultiDOFJointDampingPlan`,
+`MultiDOFJointFrictionPlan`, `MultiDOFVelocityLimitPlan`), articulated tendons
+(`FixedTendonPlan`, `SpatialTendonPlan`), electromechanical motors
+(`ElectromechanicalJointMotorPlan`), and closed-loop `loop_joints` components;
+absent components are `None`, never inferred from source bounds.
 `lower_native_robot_tree` builds one from COM-centered bodies and
 `NativeTreeJoint` edges (`NativeTreeJointKind = Literal["fixed", "hinge",
 "prismatic", "ball", "d6"]`). Supported topologies include three-dimensional
@@ -35,34 +39,40 @@ fixed-base trees (`root_motion="fixed"`), floating-base trees
 (`root_motion="free"`), multi-root forests (`root_body_names`, `root_motions`),
 and closed kinematic loops (`loop_joints`), with every root declared as a
 physical body of strictly positive mass (`nq != nv` whenever floating roots,
-`ball` joints, or spherical `d6` joints are present). Tendons and stateful
+`ball` joints, or spherical `d6` joints are present). Arbitrary custom stateful
 actuators remain outside this profile and are refused. `model.prepare()` returns
 `PreparedNativeRobotModel`, binding every owner (including optional
-`prepared_armature` from `model.armature`) and the lifted-coordinate winding
+`prepared_armature` from `model.armature`, multi-DOF laws, tendons, and
+`prepared_electromechanical_motors`) and the lifted-coordinate winding
 owner to the same reference. `graft_rigid_payload` merges a rigid tool or
 magnet payload onto an existing body frame by exact parallel-axis composition,
 and `mount_spinner_rotor` attaches a dynamic continuous-hinge spinning rotor
 (such as a rotating permanent magnet) with rotating centrifugal imbalance checks
-(when `max_spin_rate_rad_s > 0`). For standalone RL + back-EMF electromechanical
+(when `max_spin_rate_rad_s > 0`). For RL + back-EMF electromechanical
 joint actuation, `ElectromechanicalJointMotorPlan` binds a
 `phydrax.circuit.CoupledInductancePlan` or `PreparedCoupledInductance` to
 selected articulation joints and prepares `PreparedElectromechanicalJointMotors`
 with both dynamic implicit-Euler stepping (`step_dynamic`, returning
 `ElectromechanicalMotorStepResult`) and quasistatic evaluation
-(`evaluate_quasistatic`). `RobotNameIDMap` assigns deterministic signed 64-bit
-sorted-name IDs; `NativeRobotModelManifest` records counts (including
-`root_count`, `ball_count`, `d6_count`, `loop_joint_count`, `mimic_count`,
-`armature_count`, `drive_count`, `friction_joint_count`, and
-`velocity_limit_count`), executed capabilities, and component identities of
-`model.model_id`.
+(`evaluate_quasistatic`), and executes inside `PreparedArticulatedPlant` with
+`ArticulatedPlantState.motor_currents` and atomic rollback. `RobotNameIDMap`
+assigns deterministic signed 64-bit sorted-name IDs; `NativeRobotModelManifest`
+records counts (including `root_count`, `ball_count`, `d6_count`,
+`loop_joint_count`, `mimic_count`, `armature_count`, `drive_count`,
+`friction_joint_count`, and `velocity_limit_count`), executed capabilities, and
+component identities of `model.model_id`.
 
-`RobotCollisionGeometryPlan` declares body-attached positive-radius spheres and
-capsules (endpoint order defines the capsule axis) and static planes
-`n·x = offset` with free space on `n·x > offset`; at least one body primitive is
-required. Every material pair that can meet needs an explicit
-`RobotContactMaterialTable` entry with `0 <= dynamic <= static`; there is no
-mixing rule. `RobotContactLaw` is exactly `"inelastic-coulomb-hard-contact"`:
-the native position-level law, not a provider's regularized contact.
+`RobotCollisionGeometryPlan` declares body-attached spheres, capsules (endpoint
+order defines the capsule axis), Minkowski-rounded convex cores
+(`ConvexCorePack`: `BOX`, `CYLINDER`, `CONE`, `ELLIPSOID`, `CONVEX_POLYTOPE`),
+quantized narrow-band subgrid SDFs (`PreparedQuantizedSubgridSDF`), static
+planes `n·x = offset` with free space on `n·x > offset`, and static heightfields
+(`HeightFieldGeometrySpec`) with full SE(3) `local_orientations`; at least one
+body primitive is required. Every material pair that can meet needs an explicit
+`RobotContactMaterialTable` entry with `0 <= dynamic <= static` and optional
+`torsional_friction` and `rolling_friction`; there is no mixing rule.
+`RobotContactLaw` is `"inelastic-coulomb-hard-contact"`: the native hard-contact
+law, not a provider's regularized contact.
 
 ### Source adaptation
 
@@ -87,16 +97,18 @@ properties are removed:
 `parse_urdf_text`/`parse_urdf_file` return `RobotAdaptation[URDFFormatEvidence]`.
 URDF supplies no contact law, actuator or physical stop: callers declare
 `URDFCollisionPolicy` (materials, link materials, `URDFStaticPlane` planes,
-exclusions), explicit `URDFJointMotor` mappings,
+exclusions, `mesh_collision: URDFMeshCollisionPolicy`, `mesh_root`,
+`mesh_sources`, `subgrid_sdf_plan`), explicit `URDFJointMotor` mappings,
 `transmissions="parse"` (`URDFTransmissionPolicy = Literal["drop", "parse"]`;
 default `"drop"`) with optional `actuator_rotor_inertias` to parse
 `<transmission>` mechanical reductions into `URDFTransmissionEvidence` and
 reflected rotor inertia `N² I_rotor` lowered into `JointArmaturePlan`
 (`model.armature`), and
 `joint_stops="native-unilateral-stops"` (`URDFJointStopPolicy`; the default
-`"evidence-only"` records bounds without stops). Only URDF `<sphere>` collisions
-are lowered (`URDFCollisionEvidence`); boxes, cylinders and meshes are
-unwaivable losses when collision is requested, and no URDF capsule is invented.
+`"evidence-only"` records bounds without stops). `<sphere>`, `<box>`, and
+`<cylinder>` collisions lower directly with full SE(3) `<origin>` poses
+(`URDFCollisionEvidence`); `<mesh>` lowering follows `URDFMeshCollisionPolicy`
+(`"reject"`, `"convex-hull"`, or `"subgrid-sdf"`).
 
 `adapt_mujoco_model(model, contact=..., joint_stops=...)` adapts one already
 compiled public `mujoco.MjModel` on the host (`mujoco_host_availability()`
@@ -114,23 +126,33 @@ profile is:
   native gear `gain · gear`, effort limit `|gear| · F`) and affine
   position/velocity servo actuators lowered to `ImplicitJointDrivePlan`;
 - executed linear DOF damping (`dof_damping`), reflected rotor inertia
-  (`dof_armature` lowered to `JointArmaturePlan`), and dry friction loss
-  (`dof_frictionloss` lowered to `JointFrictionPlan`);
+  (`dof_armature` lowered to `JointArmaturePlan`), dry friction loss
+  (`dof_frictionloss` lowered to `JointFrictionPlan`), and spherical `ball`
+  joint limits/damping/friction lowered to `SwingConeLimitPlan`,
+  `MultiDOFJointDampingPlan`, and `MultiDOFJointFrictionPlan`;
+- fixed and spatial tendons lowered to `FixedTendonPlan` and `SpatialTendonPlan`;
 - closed-loop `mjEQ_CONNECT` and `mjEQ_WELD` equalities lowered to native ball
   and fixed loop joints, and linear 1:1 `mjEQ_JOINT` equalities lowered to
-  `MimicJointCouplingPlan`;
+  `MimicJointCouplingPlan`, lowering custom `solref`/`solimp` compliance to
+  inertia-invariant `(omega_n, zeta)` (recording an explicit `AdapterLoss` when
+  `solimp` is non-constant);
 - body-origin and site frames; joint position/velocity, clock and
   world-referenced frame position/quaternion/linear/angular-velocity sensors
   without noise, cutoff, delay, interval or history;
-- with an explicit contact policy, colliding spheres, capsules and world planes.
+- with an explicit contact policy (`MujocoNativeContactTransformation`),
+  colliding spheres, capsules, boxes, cylinders, ellipsoids, meshes
+  (`MujocoMeshCollisionPolicy = Literal["auto", "convex-hull", "subgrid-sdf"]`),
+  world planes, and heightfields (`HeightFieldGeometrySpec`), with optional
+  `extract_condim_friction=True` forwarding `condim` 4/6 torsional/rolling
+  friction into `RobotContactMaterialTable`.
 
-Multi-joint bodies, flex, tendons, unsupported equality types, mocap, plugins,
+Multi-joint bodies, flex, unsupported equality types, mocap, plugins,
 activation state, history buffers, gravity compensation, fluid options,
 passive joint stiffness, actuator damping/delay, nonjoint transmissions,
 other geoms and sensors, and nonzero limit margins are refused with
 `MujocoModelAdaptationError`. The evidence retains timestep, integrator, gravity
-and option flags; the adapter does not map MuJoCo integrators, `solref`/`solimp`,
-`condim`, margins/gaps or friction mixing.
+and option flags; the adapter does not map MuJoCo integrators or contact
+regularization.
 
 `MujocoModelEvidence` separates two kinds of result. Smooth-mechanics mapping —
 bodies, inertias, joint frames and `qpos0`, motors, implicit drives, damping,
@@ -158,18 +180,20 @@ native model keeps only sparse excluded body pairs.
 
 `prepare_articulated_plant(model, NativeArticulatedPlantPlan(step_policy,
 gravity=..., actuation_mode=..., case_ndim=..., ...))` returns
-`PreparedArticulatedPlant`, an `AbstractDiscretePlant` over either the certified
-position-level step (`ArticulatedContactStepPolicy`) or the opt-in single-pass
-velocity-level step (`VelocityLevelArticulatedStepPolicy`); the union types are
+`PreparedArticulatedPlant`, an `AbstractDiscretePlant` over the certified
+position-level step (`ArticulatedContactStepPolicy`), the opt-in single-pass
+velocity-level step (`VelocityLevelArticulatedStepPolicy`), or the opt-in
+Temporal Gauss–Seidel step (`TemporalGaussSeidelPolicy`); the union types are
 `ArticulatedPlantStepPolicy`, `PreparedPlantContactStep`, and
 `ArticulatedPlantStepResult`. Optional plan flags enable fill-free sparse
 Cholesky mass (`use_sparse_mass=True`), bilateral Schur pre-elimination
-(`bilateral_policy`), and per-case dynamic parameter overrides
-(`enable_parameter_overrides=True`, `parameter_case_ndim`). Its
-`ArticulatedPlantState` payload is the complete mechanical history: principal
-configuration and integer winding, velocity, contact manifold, stop impulses and
-branches, last command, transition and sensor epochs, sensor samples
-(`ArticulatedPlantSensors`), and the geometry/material revisions. The runtime
+(`bilateral_policy`), initial RL winding currents (`initial_motor_currents`),
+and per-case dynamic parameter overrides (`enable_parameter_overrides=True`,
+`parameter_case_ndim`). Its `ArticulatedPlantState` payload is the complete
+mechanical (and optional electromechanical) history: principal configuration and
+integer winding, velocity, contact manifold, stop impulses and branches, last
+command, transition and sensor epochs, sensor samples (`ArticulatedPlantSensors`),
+geometry/material revisions, and optional `motor_currents`. The runtime
 envelope owns clock, step index and typed PRNG key. Reset admits the initial
 payload with the step's static admissibility. A step commits a case's whole
 payload, clock and key only when the native step covered the full requested
@@ -266,6 +290,74 @@ rollout stability/capacity/slip, and empirical timestep-refinement diagnostics.
 ---
 
 ::: phydrax.applications.robotics.diagnose_timestep_scaling
+
+### Multi-DOF limits, mesh collision policies, and optional `ovphysx` oracle
+
+`MultiDOFLimitPlan`, `URDFMeshCollisionPolicy`, and `MujocoMeshCollisionPolicy`
+type the multi-DOF joint limit union and explicit URDF/MuJoCo mesh collision
+lowering policies. `ovphysx_availability`, `OVPHYSX_BACKEND_CAPABILITIES`,
+`OVPHYSX_ORACLE_PROFILE`, `OVPhysXOracleAdapter`, and
+`compare_aligned_trajectories` define the optional, capability-gated,
+non-differentiable (`differentiability="none"`) DLPack qualification oracle
+boundary.
+
+::: phydrax.applications.robotics.MultiDOFLimitPlan
+
+---
+
+::: phydrax.applications.robotics.URDFMeshCollisionPolicy
+
+---
+
+::: phydrax.applications.robotics.MujocoMeshCollisionPolicy
+
+---
+
+::: phydrax.applications.robotics.OVPHYSX_BACKEND_CAPABILITIES
+
+---
+
+::: phydrax.applications.robotics.OVPHYSX_ORACLE_PROFILE
+
+---
+
+::: phydrax.applications.robotics.OVPhysXComparisonStatus
+
+---
+
+::: phydrax.applications.robotics.OVPhysXDLPackTransferPolicy
+
+---
+
+::: phydrax.applications.robotics.OVPhysXDeviceKind
+
+---
+
+::: phydrax.applications.robotics.OVPhysXDivergenceReason
+
+---
+
+::: phydrax.applications.robotics.OVPhysXFirstDivergence
+
+---
+
+::: phydrax.applications.robotics.OVPhysXOracleAdapter
+
+---
+
+::: phydrax.applications.robotics.OVPhysXStepEvidence
+
+---
+
+::: phydrax.applications.robotics.OVPhysXTrajectoryComparison
+
+---
+
+::: phydrax.applications.robotics.compare_aligned_trajectories
+
+---
+
+::: phydrax.applications.robotics.ovphysx_availability
 
 ## Reduced articulation
 

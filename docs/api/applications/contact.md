@@ -384,6 +384,22 @@ route keys and branch decisions are discrete.
 
 ---
 
+::: phydrax.applications.contact.ConstrainedMassWhitenedContactResponse
+
+---
+
+::: phydrax.applications.contact.TongeActiveSlabPolicy
+
+---
+
+::: phydrax.applications.contact.PGSStageSchedule
+
+---
+
+::: phydrax.applications.contact.compute_active_slab_scales
+
+---
+
 ::: phydrax.applications.contact.solve_contact_pgs
 
 ---
@@ -521,6 +537,18 @@ the rod transition exposes the generic transition as `.manifold`.
 ---
 
 ::: phydrax.applications.contact.build_coplanar_friction_patches
+
+---
+
+::: phydrax.applications.contact.GeometricPCMReductionPolicy
+
+---
+
+::: phydrax.applications.contact.GeometricPCMUpdateResult
+
+---
+
+::: phydrax.applications.contact.update_geometric_pcm_manifold
 
 ---
 
@@ -782,6 +810,48 @@ back atomically to `source`.
 ---
 
 ::: phydrax.applications.contact.PreparedVelocityArticulatedStep
+
+## Temporal Gauss--Seidel articulated contact step
+
+`PreparedTGSArticulatedStep(articulation, coordinates, policy, ...)` implements
+an opt-in Temporal Gauss--Seidel (TGS) articulated contact step governed by
+`TemporalGaussSeidelPolicy`. It factors the augmented sparse joint inertia
+$\tilde{M}_0 = M(q_0) + \operatorname{diag}(d)$ and any bilateral Schur loop
+constraints once per macro-step, collects speculative CCD contacts with per-body
+linear and angular sweep inflation, advances `substeps` micro-steps with
+zero-initialized accumulated impulses, nonlinearly rotated body-local anchors,
+bounce lookahead, open-gap damper gating, optional Hertzian `CONDIM4` torsional
+friction, `TongeActiveSlabPolicy` active-slab mass splitting, and selectable
+`ArticulatedPassOrder` (`"contacts-first"` or `"articulation-contact-last"`),
+and concludes with unbiased post-substep `velocity_iterations` while freezing
+spring/drive/tendon rows so springs never double-integrate. Setting
+`checkpoint_substeps=True` routes the substep scan through `checkpointed_scan`
+for bounded reverse-mode AD memory. Every failure status
+(`TGSArticulatedStepStatus`) rolls back atomically to `source`, with full
+`ContactConeCertificate`, `ValidityReport`, and `peak_watermarks` evidence in
+`TGSStepEvidence`. See [the TGS and tendons guide](../../guides_tgs_and_tendons.md).
+
+::: phydrax.applications.contact.ArticulatedPassOrder
+
+---
+
+::: phydrax.applications.contact.TemporalGaussSeidelPolicy
+
+---
+
+::: phydrax.applications.contact.PreparedTGSArticulatedStep
+
+---
+
+::: phydrax.applications.contact.TGSArticulatedStepResult
+
+---
+
+::: phydrax.applications.contact.TGSArticulatedStepStatus
+
+---
+
+::: phydrax.applications.contact.TGSStepEvidence
 
 ## Shared residual participants and affine bodies
 

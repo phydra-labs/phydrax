@@ -189,6 +189,16 @@ benchmarks/*
 !benchmarks/transonic_airfoil_steady_adjoint.py
 # CAD-native transformer operator scaling benchmark driver.
 !benchmarks/canto_operator_scaling.py
+# Unified contact geometry, TGS articulation, deformable, sparse flow, fracture, and vehicle benchmarks.
+!benchmarks/convex_core_narrowphase.py
+!benchmarks/sdf_subgrid_narrowphase.py
+!benchmarks/scene_query_scaling.py
+!benchmarks/articulated_tgs_and_whitened_pgs.py
+!benchmarks/xpbd_deformable_scaling.py
+!benchmarks/sparse_mac_multigrid_scaling.py
+!benchmarks/particle_isosurface_extraction.py
+!benchmarks/bond_stress_and_island_splitting.py
+!benchmarks/ground_vehicle_rollout.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

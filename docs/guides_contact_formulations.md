@@ -121,6 +121,41 @@ Phydrax exposes two distinct articulated contact step formulations so callers ne
 
 `PreparedVelocityArticulatedStep` never claims full-path non-penetration certificates or dyadic subdivision; its fixed-iteration single-pass schedule and `pgs_whitened_sweep` primitive are explicitly opt-in for high-throughput, differentiable multi-world rollouts, while `PreparedArticulatedContactStep` remains the certified position-level authority.
 
+## Convex cores, TGS stepping, speculative CCD, and whitened Schur PGS
+
+Two companion guides detail the rounded convex/SDF geometry substrate and the
+Temporal Gauss–Seidel (TGS) and multi-DOF articulated constraint extensions:
+
+- **Minkowski convex cores, GJK/EPA, 3-D face clipping, and subgrid SDFs**
+  ([Convex cores, quantized subgrid SDFs, and scene queries](guides_convex_and_sdf_contact.md)):
+  covers `ConvexCoreParameters` / `ConvexCoreGeometry` / `ConvexCorePack`,
+  fixed-budget differentiable GJK/EPA proximity and linear sweeps
+  (`gjk_distance`, `epa_penetration`, `convex_core_proximity`,
+  `gjk_raycast_sweep`), 3-D polygon and segment face clipping with 4-point
+  manifold reduction (`convex_core_contact_manifold`,
+  `reduce_contact_manifold_4pt`), triangle active-edge Voronoi filtering
+  (`validate_triangle_adjacency_contact`), SE(3)-anchored geometric persistent
+  contact manifolds (`GeometricPCMReductionPolicy`,
+  `update_geometric_pcm_manifold`), and analytic-simplex narrowphase against
+  two-level quantized narrow-band SDFs (`SubgridSDFContactGeometry`).
+- **Temporal Gauss–Seidel stepping, speculative CCD, `CONDIM4` torsional
+  friction, and Woodbury Schur whitened PGS**
+  ([Temporal Gauss–Seidel stepping, whitened Schur PGS, multi-DOF joint laws, and tendons](guides_tgs_and_tendons.md)):
+  covers `TemporalGaussSeidelPolicy` and `PreparedTGSArticulatedStep` (frozen
+  $t_0$ sparse Cholesky mass factorization, micro-stepped accumulated impulses
+  with nonlinearly rotated body-local anchors, bounce lookahead, unbiased
+  post-substep velocity iterations without spring double-integration, atomic
+  rollback, and `checkpoint_substeps=True` reverse-mode AD), per-body linear
+  plus angular speculative CCD sweep inflation with unscaled separated
+  $\text{sep}/\Delta t$ bias and open-gap damper gating, Hertzian `CONDIM4`
+  torsional friction (`ContactPairParameters.torsional_friction`,
+  `min_torsional_patch_radius`), `ConstrainedMassWhitenedContactResponse` for
+  exact $O(\text{depth} + r_B)$ Woodbury bilateral Schur loop elimination,
+  `TongeActiveSlabPolicy` (`compute_active_slab_scales`) dynamic mass splitting,
+  `PGSStageSchedule` (`PGSStageSchedule.articulation_contact_last`), and
+  generalized multi-law `pgs_whitened_sweep`, alongside multi-DOF joint laws,
+  motor performance envelopes, compliant mimics, and fixed/spatial tendons.
+
 ## Mortar and Nitsche
 
 `ContactInterfacePlan` is a fixed quadrature map between nonmatching plus/minus

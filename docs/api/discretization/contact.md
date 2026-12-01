@@ -429,3 +429,165 @@ net orientation change is zero.
 ---
 
 ::: phydrax.discretization.ContactHaloExchangePlan
+
+## Face clipping, 4-point manifold reduction, and active-edge filtering
+
+3-D contact manifold generation for Minkowski-rounded convex cores combines
+supporting face extraction, fixed-capacity Sutherland--Hodgman polygon and
+segment tangent-plane clipping, deepest plus maximal-area 4-point manifold
+reduction, and triangle mesh active-edge Voronoi filtering. See
+[Convex cores, quantized subgrid SDFs, and scene queries](../../guides_convex_and_sdf_contact.md).
+
+::: phydrax.discretization.contact.ContactManifoldClipPolicy
+
+---
+
+::: phydrax.discretization.contact.ClippedContactManifold
+
+---
+
+::: phydrax.discretization.contact.clip_polygon_polygon_2d
+
+---
+
+::: phydrax.discretization.contact.clip_segment_segment_2d
+
+---
+
+::: phydrax.discretization.contact.reduce_contact_manifold_4pt
+
+---
+
+::: phydrax.discretization.contact.convex_core_contact_manifold
+
+---
+
+::: phydrax.discretization.contact.TriangleAdjacencyContactResult
+
+---
+
+::: phydrax.discretization.contact.build_triangle_mesh_edge_adjacency
+
+---
+
+::: phydrax.discretization.contact.validate_triangle_adjacency_contact
+
+## Analytic-simplex subgrid SDF narrowphase
+
+`SubgridSDFContactGeometry` wraps a `PreparedQuantizedSubgridSDF` as a posed
+implicit contact geometry carrying explicit quantization proxy-error bounds.
+Fixed-budget pure-JAX narrowphase kernels evaluate vertex, segment, triangle,
+tetrahedron, and two-pass triangle-mesh witnesses against any `SDFTarget` with
+documented switch admissibility declarations. See
+[Convex cores, quantized subgrid SDFs, and scene queries](../../guides_convex_and_sdf_contact.md).
+
+::: phydrax.discretization.contact.ContactBatchDims
+
+---
+
+::: phydrax.discretization.contact.SDFTarget
+
+---
+
+::: phydrax.discretization.contact.SDFNarrowphaseReason
+
+---
+
+::: phydrax.discretization.contact.SDFNarrowphasePolicy
+
+---
+
+::: phydrax.discretization.contact.SDFContactWitnessResult
+
+---
+
+::: phydrax.discretization.contact.SubgridSDFContactGeometry
+
+---
+
+::: phydrax.discretization.contact.vertex_sdf_contact
+
+---
+
+::: phydrax.discretization.contact.segment_sdf_contact
+
+---
+
+::: phydrax.discretization.contact.triangle_sdf_contact
+
+---
+
+::: phydrax.discretization.contact.tetrahedron_sdf_contact
+
+---
+
+::: phydrax.discretization.contact.mesh_sdf_contact
+
+---
+
+::: phydrax.discretization.contact.SDF_MEDIAL_AXIS_SWITCH
+
+---
+
+::: phydrax.discretization.contact.SDF_GOLDEN_SECTION_SWITCH
+
+---
+
+::: phydrax.discretization.contact.SDF_SPHERICAL_CULL_SWITCH
+
+---
+
+::: phydrax.discretization.contact.SDF_PGD_ACCEPT_SWITCH
+
+## Deformable element collision exclusion filters
+
+`DeformableElementFilterPlan` and `PreparedDeformableElementFilter` pack
+canonical element-vs-body and element-vs-element exclusion rules into sorted
+64-bit device filter keys for $O(\log R)$ pure-JAX binary-search culling of
+deformable attachment and self-contact regions without host synchronization.
+
+::: phydrax.discretization.contact.ANY_BODY_ID
+
+---
+
+::: phydrax.discretization.contact.FilterPairDim
+
+---
+
+::: phydrax.discretization.contact.RulePairDim
+
+---
+
+::: phydrax.discretization.contact.ElementFilterKeyKind
+
+---
+
+::: phydrax.discretization.contact.ElementFilterTargetKind
+
+---
+
+::: phydrax.discretization.contact.ElementFilterFeatureKind
+
+---
+
+::: phydrax.discretization.contact.ElementExclusionRule
+
+---
+
+::: phydrax.discretization.contact.DeformableElementFilterPlan
+
+---
+
+::: phydrax.discretization.contact.PreparedDeformableElementFilter
+
+---
+
+::: phydrax.discretization.contact.pack_element_filter_key
+
+---
+
+::: phydrax.discretization.contact.pack_element_filter_keys
+
+---
+
+::: phydrax.discretization.contact.unpack_element_filter_key

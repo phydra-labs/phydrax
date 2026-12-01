@@ -17,6 +17,53 @@ root/contact/safety/acceptance evidence. This bounded example is not a release
 qualification, mixed MPM/FEM benchmark, friction validation, or general stack
 claim. Rejection preserves all accepted coordinates and histories.
 
+## Unified contact, robotics, XPBD deformables, sparse Eulerian, fracture, and vehicles
+
+```text
+python examples/articulated_convex_sdf_grasping.py
+python examples/soft_xpbd_grasping.py
+python examples/sparse_plume_and_isosurface.py
+python examples/rigid_bond_collapse.py
+python examples/usd_physics_and_vehicle.py
+```
+
+- `articulated_convex_sdf_grasping.py` parses a URDF gripper with `<box>`,
+  `<cylinder>`, and concave `<mesh>` (`mesh_collision="subgrid-sdf"`) collision
+  primitives and full SE(3) `<origin>` poses, attaches a symmetric
+  `FixedTendonPlan`, performance-envelope drives, and RL + back-EMF
+  `ElectromechanicalJointMotorPlan`, advances `PreparedArticulatedPlant` under
+  `TemporalGaussSeidelPolicy` (`pass_order="articulation-contact-last"`,
+  speculative CCD, and torsional friction) with atomic rollback verification,
+  and executes posed `SceneQueryPlan` `raycast` and `sweep` queries. See
+  [Native robotics](../guides_robotics.md),
+  [Convex cores, quantized subgrid SDFs, and scene queries](../guides_convex_and_sdf_contact.md),
+  and [TGS stepping, whitened Schur PGS, multi-DOF laws, and tendons](../guides_tgs_and_tendons.md).
+- `soft_xpbd_grasping.py` couples a Neo-Hookean volumetric `XPBDSoftPlant`
+  (with barycentric tetrahedral skinning, element filtering, and quantized
+  subgrid SDF support contact) to an articulated prismatic gripper via
+  `PreparedArticulatedLinkPlantPort`, `DeformableAttachmentFrameBinding`,
+  `PreparedXPBDDeformablePlantPort`, and `HybridRigidSoftPlant`, and verifies
+  atomic rollback on invalid nodal forces. See
+  [XPBD deformables](../guides_xpbd_deformables.md).
+- `sparse_plume_and_isosurface.py` constructs a 3-D halo-padded sparse block
+  topology (`HaloSparseBlockTopologyPlan`), advances a phenomenological buoyant
+  combustion plume with MacCormack advection, vorticity confinement, and sparse
+  multigrid Poisson projection, extracts a Yu–Turk anisotropic isosurface mesh
+  via sparse marching cubes, and encodes verified NanoVDB buffers. See
+  [Sparse Eulerian flows, anisotropic meshing, and NanoVDB](../guides_sparse_eulerian_and_meshing.md).
+- `rigid_bond_collapse.py` authors a Voronoi-fragmented concrete column, solves
+  6-DOF quasi-static bond stresses, fractures overloaded bonds, splits
+  disconnected rigid islands through the hierarchical support graph, and commits
+  the split into a preallocated topology pool with exact mass and momentum
+  conservation evidence. See
+  [Constrained rigid-body dynamics](../guides_constrained_rigid_bodies.md) and
+  [DEM bonds and fracture](../guides_dem_bonds_and_fracture.md).
+- `usd_physics_and_vehicle.py` ingests an OpenUSD (`UsdPhysics` /
+  `PhysxSchema`) scene through the bounded host interchange boundary and steps
+  a multi-wheel ground vehicle with suspension, Ackermann steering, drivetrain,
+  and tire forces. See [OpenUSD physics interchange](../guides_usd_physics.md)
+  and [Ground vehicles](../guides_ground_vehicles.md).
+
 
 ## T-spline CAD-to-IGA analysis
 

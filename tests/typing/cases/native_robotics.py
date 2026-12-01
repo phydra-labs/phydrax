@@ -1,8 +1,8 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 """Native robotics contracts: models, plant/control state, contact and rank evidence."""
 
-from collections.abc import Callable
-from typing import assert_type
+from collections.abc import Callable, Mapping
+from typing import Any, assert_type
 
 from jax import Array
 
@@ -18,6 +18,7 @@ from phydrax.applications.contact import (
     ArticulatedContactStepPolicy,
     ArticulatedContactStepResult,
     ArticulatedContactStepVJP,
+    ArticulatedPassOrder,
     build_coplanar_friction_patches,
     certify_contact_cone_impulse,
     classify_contact_cone_branches,
@@ -52,6 +53,7 @@ from phydrax.applications.contact import (
     prepare_contact_cone_sensitivity,
     PreparedArticulatedContactStep,
     PreparedContactConeSensitivity,
+    PreparedTGSArticulatedStep,
     PreparedVelocityArticulatedStep,
     SAPContactSolverPlan,
     SAPRestartMode,
@@ -63,6 +65,8 @@ from phydrax.applications.contact import (
     solve_coulomb_2d_disk_subproblem,
     solve_coulomb_3d_block_subproblem,
     solve_elliptic_cone_block_subproblem,
+    TemporalGaussSeidelPolicy,
+    TGSArticulatedStepResult,
     update_contact_manifold,
     VelocityArticulatedStepResult,
     VelocityLevelArticulatedStepPolicy,
@@ -78,8 +82,11 @@ from phydrax.applications.robotics import (
     ArticulatedPlantObservation,
     ArticulatedPlantParameters,
     ArticulatedPlantRefreshResult,
+    ArticulatedPlantState,
     ArticulatedPlantStepPolicy,
     ArticulatedPlantStepResult,
+    compare_aligned_trajectories,
+    DeformableAttachmentFrameBinding,
     diagnose_initial_model_health,
     diagnose_timestep_scaling,
     ElectromechanicalJointMotorPlan,
@@ -93,28 +100,44 @@ from phydrax.applications.robotics import (
     InitialModelHealthReport,
     mount_spinner_rotor,
     MujocoJointStopTransformation,
+    MujocoMeshCollisionPolicy,
     MujocoModelEvidence,
     MujocoNativeContactTransformation,
+    MultiDOFLimitPlan,
     NativeArticulatedPlantPlan,
     NativeRobotModel,
+    ovphysx_availability,
+    OVPhysXDeviceKind,
+    OVPhysXDLPackTransferPolicy,
+    OVPhysXOracleAdapter,
+    OVPhysXStepEvidence,
+    OVPhysXTrajectoryComparison,
     parse_urdf_text,
     pool_execution_signature,
     prepare_articulated_plant,
+    PreparedArticulatedLinkPlantPort,
     PreparedArticulatedPlant,
     PreparedElectromechanicalJointMotors,
     PreparedHeterogeneousArticulatedWorkset,
     PreparedNativeRobotModel,
     PreparedPlantContactStep,
     PreparedRobotEnvironment,
+    PreparedXPBDDeformablePlantPort,
     RobotAdaptation,
     RobotContactMaterialTable,
     RolloutHealthPolicy,
     RolloutHealthReport,
+    SynchronizedStepPolicy,
     TimestepScalingReport,
+    URDFCollisionPolicy,
     URDFFormatEvidence,
+    URDFMeshCollisionPolicy,
     URDFTransmissionEvidence,
     URDFTransmissionPolicy,
+    XPBDSoftPlant,
 )
+from phydrax.applications.solid_mechanics import PreparedXPBDTetrahedral
+from phydrax.backends import BackendAvailability
 from phydrax.circuit import CoupledInductancePlan, PreparedCoupledInductance
 from phydrax.control import (
     AbstractControlParameterization,
@@ -139,6 +162,7 @@ from phydrax.discretization.contact import (
     ContactStencilKind,
     ContactStencilLayout,
 )
+from phydrax.discretization.fem import DeformableAttachmentAnchorSpec
 from phydrax.discretization.particle import (
     ActiveBodyMobilityResult,
     ArticulatedInverseMassOperator,
@@ -190,6 +214,7 @@ from phydrax.discretization.particle import (
     RigidConstraintRankAudit,
     RigidConstraintRankEvidence,
     SparseArticulatedInverseMassOperator,
+    SwingConeLimitPlan,
     whiten_constraint_rows,
 )
 from phydrax.dynamics import (
@@ -1026,3 +1051,139 @@ def wave3_manifold_patches_velocity_workset_health(
     assert_type(scaling, TimestepScalingReport)
     assert_type(scaling.estimated_order, Array)
     diagnose_timestep_scaling(plant, runtime_state, command_fn, parameters, duration=0.02)  # ty: ignore[missing-argument]
+
+
+def unified_contact_tgs_xpbd_and_ovphysx(
+    model: NativeRobotModel,
+    articulation: PreparedReducedArticulation,
+    coordinates: PreparedLiftedJointCoordinates,
+    source: ArticulatedContactSource,
+    plant: PreparedArticulatedPlant,
+    plant_state: ArticulatedPlantState,
+    xpbd_solver: PreparedXPBDTetrahedral,
+    anchor: DeformableAttachmentAnchorSpec,
+    sync_policy: SynchronizedStepPolicy,
+    joint_ids: Array,
+    values: Array,
+    pairs: Array,
+    rest_positions: Array,
+    step_runner: Callable[[float, Mapping[str, Array] | None], Mapping[str, Any]],
+    read_runner: Callable[[], Mapping[str, Any]],
+    traj: Mapping[str, Array],
+) -> None:
+    materials = RobotContactMaterialTable(
+        pairs,
+        values,
+        values,
+        torsional_friction=values,
+        rolling_friction=values,
+    )
+    assert_type(materials, RobotContactMaterialTable)
+    RobotContactMaterialTable(pairs, values, values, spinning_friction=values)  # ty: ignore[unknown-argument]
+
+    urdf_mesh_policy: URDFMeshCollisionPolicy = "subgrid-sdf"
+    urdf_collision = URDFCollisionPolicy(
+        materials, {"base": 0}, mesh_collision=urdf_mesh_policy
+    )
+    assert_type(urdf_collision.mesh_collision, URDFMeshCollisionPolicy)
+    URDFCollisionPolicy(materials, {"base": 0}, mesh_collision="triangle-soup")  # ty: ignore[invalid-argument-type]
+
+    mj_mesh_policy: MujocoMeshCollisionPolicy = "convex-hull"
+    mj_contact = MujocoNativeContactTransformation(
+        materials,
+        "declared native hard contact",
+        default_material_id=0,
+        mesh_collision=mj_mesh_policy,
+    )
+    assert_type(mj_contact.mesh_collision, MujocoMeshCollisionPolicy)
+    MujocoNativeContactTransformation(
+        materials,
+        "declared native hard contact",
+        mesh_collision="triangle-soup",  # ty: ignore[invalid-argument-type]
+    )
+
+    cone_limit = SwingConeLimitPlan(joint_ids, values, values)
+    multidof_limit: MultiDOFLimitPlan = cone_limit
+    assert_type(multidof_limit, SwingConeLimitPlan)
+    assert_type(model.multidof_limits, MultiDOFLimitPlan | None)
+    bad_multidof_limit: MultiDOFLimitPlan = materials  # ty: ignore[invalid-assignment]
+    del bad_multidof_limit
+
+    pass_order: ArticulatedPassOrder = "articulation-contact-last"
+    tgs_policy = TemporalGaussSeidelPolicy(
+        substeps=4,
+        velocity_iterations=2,
+        enable_speculative_ccd=True,
+        enable_torsional_friction=True,
+        pass_order=pass_order,
+    )
+    assert_type(tgs_policy, TemporalGaussSeidelPolicy)
+    assert_type(tgs_policy.pass_order, ArticulatedPassOrder)
+    TemporalGaussSeidelPolicy(pass_order="contacts-middle")  # ty: ignore[invalid-argument-type]
+
+    tgs_plant_policy: ArticulatedPlantStepPolicy = tgs_policy
+    del tgs_plant_policy
+    tgs_plan = NativeArticulatedPlantPlan(
+        tgs_policy,
+        gravity=values,
+        actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+    )
+    assert_type(tgs_plan, NativeArticulatedPlantPlan)
+    tgs_step = PreparedTGSArticulatedStep(articulation, coordinates, tgs_policy)
+    tgs_result = tgs_step.step(source, values, values, values)
+    assert_type(tgs_result, TGSArticulatedStepResult)
+    assert_type(plant_state.motor_currents, Array | None)
+
+    xpbd_plant = XPBDSoftPlant(xpbd_solver, contact_friction=0.4)
+    assert_type(xpbd_plant, XPBDSoftPlant)
+    XPBDSoftPlant(plant)  # ty: ignore[invalid-argument-type]
+
+    frame_binding = DeformableAttachmentFrameBinding("tip", anchor, rest_positions)
+    assert_type(frame_binding, DeformableAttachmentFrameBinding)
+    DeformableAttachmentFrameBinding("tip", values, rest_positions)  # ty: ignore[invalid-argument-type]
+
+    xpbd_port = PreparedXPBDDeformablePlantPort(xpbd_plant, sync_policy, (frame_binding,))
+    assert_type(xpbd_port, PreparedXPBDDeformablePlantPort)
+    PreparedXPBDDeformablePlantPort(plant, sync_policy, (frame_binding,))  # ty: ignore[invalid-argument-type]
+
+    link_port = PreparedArticulatedLinkPlantPort(plant, sync_policy, {"ee": 0})
+    assert_type(link_port, PreparedArticulatedLinkPlantPort)
+    PreparedArticulatedLinkPlantPort(xpbd_plant, sync_policy, {"ee": 0})  # ty: ignore[invalid-argument-type]
+
+    avail = ovphysx_availability()
+    assert_type(avail, BackendAvailability)
+    dev_kind: OVPhysXDeviceKind = "cpu"
+    transfer_policy = OVPhysXDLPackTransferPolicy(device=dev_kind)
+    assert_type(transfer_policy, OVPhysXDLPackTransferPolicy)
+    OVPhysXDLPackTransferPolicy(device="tpu")  # ty: ignore[invalid-argument-type]
+
+    oracle = OVPhysXOracleAdapter(
+        step_runner=step_runner,
+        read_runner=read_runner,
+        field_shapes={"positions": (2, 3)},
+        object_names=("finger_a", "finger_b"),
+        stage_id="grasp-stage",
+        provider_version="0.1.0",
+        transfer_policy=transfer_policy,
+    )
+    assert_type(oracle, OVPhysXOracleAdapter)
+    step_out = oracle.step(dt=0.01)
+    assert_type(step_out, tuple[dict[str, Array], OVPhysXStepEvidence])
+    OVPhysXOracleAdapter(
+        step_runner=step_runner,
+        read_runner=read_runner,
+        field_shapes={"positions": (2, 3)},
+        object_names=("finger_a",),
+        stage_id="grasp-stage",
+        provider_version="0.1.0",
+        transfer_policy="dlpack",  # ty: ignore[invalid-argument-type]
+    )
+
+    comparison = compare_aligned_trajectories(
+        traj,
+        traj,
+        law_equivalent=True,
+        abs_tol=1.0e-4,
+        rel_tol=1.0e-3,
+    )
+    assert_type(comparison, OVPhysXTrajectoryComparison)

@@ -165,6 +165,86 @@ Timings compare JIT native forward dynamics with host `mj_forward` on the same
 state. They measure different work on different devices and are not a speed
 claim.
 
+## Optional `ovphysx` DLPack qualification oracle
+
+Phydrax also provides a strictly optional, capability-gated `ovphysx`
+qualification oracle in `phydrax.applications.robotics` and the CLI runner
+`tools/qualify_ovphysx.py`. Importing `phydrax.applications.robotics` never
+imports `ovphysx`:
+
+- **Availability and declared capability boundary**: `ovphysx_availability()`
+  probes the optional `ovphysx` distribution without eager import.
+  `OVPHYSX_BACKEND_CAPABILITIES` declares `backend="ovphysx"`,
+  `problem_kinds=("robotics.step", "robotics.sensors", "robotics.qualification-oracle")`,
+  `coordinate_dtypes=("float32",)`, `requires_explicit_release=True`,
+  `platforms=("cpu", "cuda")`, and `transformations=()`.
+  `OVPHYSX_ORACLE_PROFILE` declares `differentiability="none"` across all
+  operations: `step` (solvers `tgs`, `pgs`; `float32` on `cpu`/`gpu`;
+  contact features `box-box`, `box-capsule`, `capsule-capsule`, `mesh-sdf`,
+  `plane-box`, `plane-capsule`, `plane-sphere`, `sphere-box`,
+  `sphere-capsule`, `sphere-sphere`) and `sensors`
+  (`OVPhysXOracleAdapter.read_state`) are supported, whereas `jvp`, `vjp`,
+  `jit`, `vmap`, `forward-kinematics`, `smooth-dynamics`, standalone `contact`,
+  and `model-batching` are explicitly unsupported. Any invocation inside a JAX
+  transformation or with traced arrays raises `TypeError` before touching
+  external buffers. `OVPhysXOracleAdapter.derivative_support` exposes
+  `ExternalDerivativeSupport("none", ...)` with derivative-free alternatives
+  that are never auto-selected.
+- **Zero-copy DLPack transfer policy**: `OVPhysXDLPackTransferPolicy` enforces
+  `transport="dlpack"`, `allow_copy=False`, `dtype=np.float32`,
+  `device="cpu"` or `"cuda"`, and `require_finite=True`. It borrows DLPack
+  buffers with `copy=False`, refuses `transport="copy"`, `allow_copy=True`,
+  `float64` coordinates, mismatched DLPack device types or shapes, and
+  non-finite entries, and records `BackendTransferEvidence` with zero copy
+  bytes and zero synchronizations. `OVPhysXOracleAdapter` (including
+  `OVPhysXOracleAdapter.from_usd_file(..., expected_sha256=...)`) executes
+  eager `read_state()`, `step(...)` (emitting `OVPhysXStepEvidence`), and
+  `rollout(...)`, and requires explicit `release()`.
+- **Aligned trajectory comparison and law-equivalence gating**:
+  `compare_aligned_trajectories(native_traj, oracle_traj, *, law_equivalent, abs_tol, rel_tol, object_names=None)`
+  returns `OVPhysXTrajectoryComparison` (`status` in `{"matched", "diverged",
+  "refused"}`). When `law_equivalent=True`, it deterministically scans aligned
+  steps and reports exact `OVPhysXFirstDivergence` (step index, object name,
+  field name, component index, native/oracle values, absolute/relative errors,
+  threshold, and `reason` in `{"tolerance-exceeded", "nonfinite-value"}`). When
+  `law_equivalent=False`, it refuses trajectory parity (`status="refused"`,
+  `compared_steps=0`, `first_divergence=None`) and populates `not_compared`
+  with `("trajectories", "contact-forces", "impulses", *fields)` so differing
+  solver or contact laws can never be misread as a trajectory-parity check.
+
+### Pinned USD Physics manifest and qualification tiers
+
+`tools/qualify_ovphysx.py` reads the pinned manifest
+`tests/fixtures/usd_physics/manifest.json` (`coordinate_dtype="float32"`,
+pinned `float32` tolerances, USD Physics fixture `pendulum_freefall.usda` with
+its exact UTF-8 byte `source_sha256`, initial conditions, gravity, timestep,
+and `invalid_requests`). A source hash mismatch fails the run with
+`source-hash-mismatch`.
+
+| Tier | Valid claim | Never claimed |
+| --- | --- | --- |
+| `smooth-kinematics-parity` | Step-by-step aligned `position` and `linearVelocity` agreement with exact first-divergence detection only for declared smooth law-equivalent objects (`smooth_kinematics_law_equivalent=True`, such as `/World/FreefallBall` against analytical free-fall under matched gravity and timestep), plus zero-copy DLPack transfer evidence | Contact, constraint, or non-equivalent-law trajectory parity |
+| `different-law-invariants-only` | Explicit refusal of trajectory parity via `compare_aligned_trajectories(..., law_equivalent=False)` emitting `not_compared` (`trajectories`, `contact-forces`, `impulses`, and trajectory field names) and `reason_not_compared`, paired with physical invariant checks (step success and finiteness, zero-copy DLPack transfer, gravity-aligned free-fall descent, pendulum tether-length bound, and pendulum energy-drift bound) | Equal trajectories, contact forces, or impulses across different solver/contact laws |
+
+In addition, `invalid_requests` explicitly exercises and requires refusal of
+mismatched-law `trajectory-parity` (`law_equivalent=False`),
+`automatic-differentiation` (`jvp` and `vjp`), and `float64-coordinates`
+(`float64`). Any unexpected admission fails qualification.
+
+```bash
+python -m tools.qualify_ovphysx --output ovphysx-qualification.json
+```
+
+Useful flags include `--manifest`, `--smoke`, `--tier {all,smooth-kinematics-parity,different-law-invariants-only}`,
+and `--device {cpu,cuda}`. Reports record `QualificationRuntimeIdentity`
+provenance and are written atomically. When `ovphysx` is not installed, the
+runner still verifies every fixture `source_sha256` and every invalid-request
+refusal, records `status="provider-unavailable"` (or `"failed"` if a hash or
+invalid request fails), writes any requested `--output` report, and exits with
+**exit code 2** (`provider-unavailable`) so a missing provider never silently
+passes. Exit code **1** indicates `status="failed"` and exit code **0**
+indicates `status="qualified-evaluated-tiers"`.
+
 ## Native-only evidence
 
 Native correctness does not depend on a provider. The owning suites are:
@@ -187,7 +267,8 @@ Native correctness does not depend on a provider. The owning suites are:
   `test_heterogeneous_workset.py`, `test_rollout_diagnostics.py`,
   `tests/integration/test_native_articulated_contact.py`;
 - model and adapters: `tests/unit/applications/test_native_robot_model.py`,
-  `test_robot_urdf.py`, `tests/integration/test_native_mujoco_model.py`,
+  `test_robot_urdf.py`, `tests/unit/applications/test_ovphysx_contract.py`,
+  `tests/integration/test_native_mujoco_model.py`,
   `tests/integration/test_native_mujoco_qualification.py`;
 - control: `tests/unit/control/test_plant_control_dynamics.py`;
 - rank evidence: `tests/unit/linalg/test_forest_bounds.py`,

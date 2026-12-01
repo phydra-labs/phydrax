@@ -549,6 +549,10 @@ inside one mapped owner region. Completeness over translations is the caller's
 
 ---
 
+::: phydrax.discretization.particle.ConvexContactMethod
+
+---
+
 ::: phydrax.discretization.ImplicitRigidShapePlan
 
 ---
@@ -777,6 +781,170 @@ recovers certified multipliers and post-impulse velocities.
 ---
 
 ::: phydrax.discretization.recover_bilateral_impulses
+
+---
+
+::: phydrax.discretization.particle.ConstrainedMassWhitenedRows
+
+---
+
+::: phydrax.discretization.particle.whiten_bilateral_schur_rows
+
+---
+
+::: phydrax.discretization.particle.whitened_schur_update
+
+---
+
+::: phydrax.discretization.particle.MimicCouplingBoxRows
+
+---
+
+::: phydrax.discretization.particle.prepare_mimic_coupling_rows
+
+#### Multi-DOF joint laws and actuator performance envelopes
+
+Analytical swing-cone and swing-pyramid limits in tan-quarter-angle coordinates,
+unified `D6JointLimitPlan`, SLERP / swing-twist / axis-independent
+`MultiDOFJointDrivePlan`, closed-form velocity-effort and back-EMF
+`JointDrivePerformanceEnvelope`, and multi-DOF damping, dry/load-dependent
+friction, and spherical velocity limits. See
+[the TGS and tendons guide](../../guides_tgs_and_tendons.md).
+
+::: phydrax.discretization.particle.AngularLimitKind
+
+---
+
+::: phydrax.discretization.particle.MultiDOFDriveKind
+
+---
+
+::: phydrax.discretization.particle.MultiDOFJointLimitRows
+
+---
+
+::: phydrax.discretization.particle.SwingConeLimitPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedSwingConeLimits
+
+---
+
+::: phydrax.discretization.particle.SwingPyramidLimitPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedSwingPyramidLimits
+
+---
+
+::: phydrax.discretization.particle.D6JointLimitPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedD6JointLimits
+
+---
+
+::: phydrax.discretization.particle.swing_twist_decomposition
+
+---
+
+::: phydrax.discretization.particle.swing_twist_velocity_jacobian
+
+---
+
+::: phydrax.discretization.particle.ellipse_clamp
+
+---
+
+::: phydrax.discretization.particle.swing_cone_limit_geometry
+
+---
+
+::: phydrax.discretization.particle.JointDrivePerformanceEnvelope
+
+---
+
+::: phydrax.discretization.particle.DriveEnvelopeClampResult
+
+---
+
+::: phydrax.discretization.particle.clamp_drive_impulse_envelope
+
+---
+
+::: phydrax.discretization.particle.MultiDOFDriveBoxRows
+
+---
+
+::: phydrax.discretization.particle.MultiDOFJointDrivePlan
+
+---
+
+::: phydrax.discretization.particle.PreparedMultiDOFJointDrives
+
+---
+
+::: phydrax.discretization.particle.MultiDOFJointDampingEvaluation
+
+---
+
+::: phydrax.discretization.particle.MultiDOFJointDampingPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedMultiDOFJointDamping
+
+---
+
+::: phydrax.discretization.particle.MultiDOFJointFrictionPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedMultiDOFJointFriction
+
+---
+
+::: phydrax.discretization.particle.MultiDOFVelocityLimitPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedMultiDOFVelocityLimits
+
+#### Fixed and spatial articulated tendons
+
+Affine scalar-joint fixed tendons with exact `MassWhitenedRows` coupling and
+body-routed spatial tendons with exact manifold length Jacobians, intermediate
+pulley wrenches, and analytical sphere/cylinder obstacle wraps. See
+[the TGS and tendons guide](../../guides_tgs_and_tendons.md).
+
+::: phydrax.discretization.particle.TendonConstraintRows
+
+---
+
+::: phydrax.discretization.particle.FixedTendonPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedFixedTendon
+
+---
+
+::: phydrax.discretization.particle.TendonWrapKind
+
+---
+
+::: phydrax.discretization.particle.TendonWrapPlan
+
+---
+
+::: phydrax.discretization.particle.SpatialTendonPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedSpatialTendon
 
 #### Rigid-constraint rank routes
 
@@ -1277,3 +1445,170 @@ for mass-property evidence, source enclosures, history, and atomic refusal.
 ::: phydrax.applications.contact.MPMLevelSetGrainContactParticipant
 
 ::: phydrax.applications.contact.MPMLevelSetGrainContactEvaluation
+
+## Particle surface extraction, Yu--Turk anisotropy, and diffuse fluid particles
+
+Anisotropic Yu--Turk covariance kernels, sparse-grid Marching Cubes and Surface
+Nets isosurface extraction with SDF filtering, and Lagrangian diffuse fluid
+particles (spray, foam, bubbles) driven by fluid velocity fields. See
+[the sparse Eulerian and meshing guide](../../guides_sparse_eulerian_and_meshing.md).
+
+::: phydrax.discretization.particle.IsosurfaceAlgorithm
+
+---
+
+::: phydrax.discretization.particle.SDFFilterOp
+
+---
+
+::: phydrax.discretization.particle.ExtractedSurfaceMesh
+
+---
+
+::: phydrax.discretization.particle.YuTurkAnisotropyPlan
+
+---
+
+::: phydrax.discretization.particle.YuTurkAnisotropyState
+
+---
+
+::: phydrax.discretization.particle.SparseIsosurfaceExtractionPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedSparseIsosurfaceExtraction
+
+---
+
+::: phydrax.discretization.particle.DiffuseParticleKind
+
+---
+
+::: phydrax.discretization.particle.DiffuseParticleRegime
+
+---
+
+::: phydrax.discretization.particle.DiffuseFluidParticlePlan
+
+---
+
+::: phydrax.discretization.particle.DiffuseFluidParticleState
+
+## Bond stress equilibrium, support-graph island splitting, and convex fracture authoring
+
+Quasi-static matrix-free rigid bond stress equilibrium solves, hierarchical
+support-graph connectivity and island splitting into dynamic rigid-body
+topology pools, impact damage propagation, and deterministic Voronoi and
+noisy-plane convex fracture authoring. See
+[the DEM bonds and fracture guide](../../guides_dem_bonds_and_fracture.md).
+
+::: phydrax.discretization.particle.BondStressLinearSolver
+
+---
+
+::: phydrax.discretization.particle.BondStressMaterialPlan
+
+---
+
+::: phydrax.discretization.particle.BondStressSolverPolicy
+
+---
+
+::: phydrax.discretization.particle.BondStressGraphPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedBondStressGraph
+
+---
+
+::: phydrax.discretization.particle.BondEquilibriumOperator
+
+---
+
+::: phydrax.discretization.particle.BondStressResult
+
+---
+
+::: phydrax.discretization.particle.solve_bond_stress
+
+---
+
+::: phydrax.discretization.particle.bond_stress_centrifugal_acceleration
+
+---
+
+::: phydrax.discretization.particle.equivalent_sphere_diameter
+
+---
+
+::: phydrax.discretization.particle.SupportGraphHierarchyPlan
+
+---
+
+::: phydrax.discretization.particle.PreparedSupportGraph
+
+---
+
+::: phydrax.discretization.particle.SupportGraphState
+
+---
+
+::: phydrax.discretization.particle.IslandSplitResult
+
+---
+
+::: phydrax.discretization.particle.IslandTopologySplitResult
+
+---
+
+::: phydrax.discretization.particle.GraphImpactDamageResult
+
+---
+
+::: phydrax.discretization.particle.split_support_graph_islands
+
+---
+
+::: phydrax.discretization.particle.build_rigid_topology_split_proposal
+
+---
+
+::: phydrax.discretization.particle.commit_island_split_to_topology_pool
+
+---
+
+::: phydrax.discretization.particle.compute_graph_impact_damage
+
+---
+
+::: phydrax.discretization.particle.VoronoiSitePattern
+
+---
+
+::: phydrax.discretization.particle.FractureAuthoringResult
+
+---
+
+::: phydrax.discretization.particle.VoronoiFractureAuthoringPlan
+
+---
+
+::: phydrax.discretization.particle.NoisyPlaneSliceAuthoringPlan
+
+---
+
+::: phydrax.discretization.particle.author_voronoi_fracture
+
+---
+
+::: phydrax.discretization.particle.author_noisy_plane_fracture
+
+---
+
+::: phydrax.discretization.particle.box_convex_shape
+
+---
+
+::: phydrax.discretization.particle.value_noise_3d_with_gradient
