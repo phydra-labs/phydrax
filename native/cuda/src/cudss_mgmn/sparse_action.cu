@@ -7,9 +7,14 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <limits>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace ffi = xla::ffi;
@@ -45,6 +50,13 @@ class StreamCompletion final {
   bool completed_ = false;
 };
 
+void require_not_capturing(cudaStream_t stream) {
+  cudaStreamCaptureStatus capture_status = cudaStreamCaptureStatusNone;
+  cuda_check(cudaStreamIsCapturing(stream, &capture_status));
+  if (capture_status != cudaStreamCaptureStatusNone)
+    throw std::invalid_argument("distributed CSR coordinate exchange does not support CUDA graph capture");
+}
+
 template <class T>
 class DeviceBuffer final {
  public:
@@ -54,8 +66,19 @@ class DeviceBuffer final {
   ~DeviceBuffer() { if (data_) cudaFree(data_); }
   void allocate(size_t count) {
     // A valid buffer for zero-count MPI calls avoids vendor-specific null handling.
-    cuda_check(cudaMalloc(reinterpret_cast<void**>(&data_), std::max(size_t{1}, count) * sizeof(T)));
+    const size_t elements = std::max(size_t{1}, count);
+    if (elements > std::numeric_limits<size_t>::max() / sizeof(T))
+      throw std::invalid_argument("device buffer allocation exceeds size_t capacity");
+    release();
+    cuda_check(cudaMalloc(reinterpret_cast<void**>(&data_), elements * sizeof(T)));
   }
+  cudaError_t release_noexcept() {
+    if (!data_) return cudaSuccess;
+    T* pointer = data_;
+    data_ = nullptr;
+    return cudaFree(pointer);
+  }
+  void release() { cuda_check(release_noexcept()); }
   T* data() const { return data_; }
  private:
   T* data_ = nullptr;
@@ -81,6 +104,109 @@ struct Pattern {
   int incoming_size = 0;
 };
 
+struct CachedExchangeEntry final {
+  int device_id = -1;
+  std::vector<int64_t> row_starts;
+  int partition = -1;
+  int64_t rows = 0;
+  int64_t nnz = 0;
+  int64_t requested = 0;
+  int64_t incoming_size = 0;
+  // Base (rhs_count = 1) counts and displacements for MPI_Alltoallv.
+  std::vector<int> request_counts, request_offsets, incoming_counts, incoming_offsets;
+  // Persistent device index maps for gather/scatter_add kernels.
+  DeviceBuffer<int32_t> nnz_positions, owned_positions;
+  // Monotonically grown reusable scratch byte buffers (cudaMalloc-aligned for f32/f64).
+  DeviceBuffer<unsigned char> requested_bytes, incoming_bytes;
+  size_t requested_capacity = 0, incoming_capacity = 0;
+
+  cudaError_t release_device_buffers_noexcept() {
+    cudaError_t first_error = cudaSuccess;
+    const cudaError_t statuses[4] = {
+      requested_bytes.release_noexcept(),
+      incoming_bytes.release_noexcept(),
+      owned_positions.release_noexcept(),
+      nnz_positions.release_noexcept(),
+    };
+    requested_capacity = 0;
+    incoming_capacity = 0;
+    for (cudaError_t status : statuses) {
+      if (first_error == cudaSuccess && status != cudaSuccess) first_error = status;
+    }
+    return first_error;
+  }
+};
+
+struct DeviceRestorer final {
+  int prev_device = -1;
+  int active_device = -1;
+  bool have_prev = false;
+
+  DeviceRestorer() = default;
+  DeviceRestorer(const DeviceRestorer&) = delete;
+  DeviceRestorer& operator=(const DeviceRestorer&) = delete;
+
+  ~DeviceRestorer() {
+    if (have_prev && active_device != prev_device) {
+      cudaSetDevice(prev_device);
+    }
+  }
+
+  cudaError_t switch_to_noexcept(int target_device) {
+    if (target_device < 0) return cudaSuccess;
+    if (!have_prev) {
+      const cudaError_t get_status = cudaGetDevice(&prev_device);
+      if (get_status != cudaSuccess) return get_status;
+      have_prev = true;
+      active_device = prev_device;
+    }
+    if (active_device == target_device) return cudaSuccess;
+    const cudaError_t set_status = cudaSetDevice(target_device);
+    if (set_status == cudaSuccess) active_device = target_device;
+    return set_status;
+  }
+
+  cudaError_t restore_noexcept() {
+    if (!have_prev || active_device == prev_device) return cudaSuccess;
+    const cudaError_t status = cudaSetDevice(prev_device);
+    if (status == cudaSuccess) active_device = prev_device;
+    return status;
+  }
+};
+
+struct LeaseExchangeCache final {
+  std::map<std::string, std::shared_ptr<CachedExchangeEntry>> entries;
+};
+
+std::mutex& exchange_cache_mutex() { static auto* mutex = new std::mutex; return *mutex; }
+std::map<int64_t, std::shared_ptr<LeaseExchangeCache>>& exchange_cache() {
+  static auto* cache = new std::map<int64_t, std::shared_ptr<LeaseExchangeCache>>;
+  return *cache;
+}
+
+void fnv1a_u64(uint64_t& hash, uint64_t value) {
+  for (int shift = 0; shift < 64; shift += 8) {
+    hash ^= (value >> shift) & 255ULL;
+    hash *= 1099511628211ULL;
+  }
+}
+
+// Layout/structure identities must agree independently of rank-local capacities.
+uint64_t pattern_hash(ffi::Span<const int64_t> starts, std::string_view identity,
+                      int64_t rhs_count, int64_t array_rank) {
+  uint64_t hash = 14695981039346656037ULL;
+  fnv1a_u64(hash, static_cast<uint64_t>(starts.size()));
+  for (int64_t start : starts) fnv1a_u64(hash, static_cast<uint64_t>(start));
+  fnv1a_u64(hash, static_cast<uint64_t>(rhs_count));
+  fnv1a_u64(hash, static_cast<uint64_t>(array_rank));
+  fnv1a_u64(hash, static_cast<uint64_t>(identity.size()));
+  for (unsigned char byte : identity) {
+    hash ^= byte;
+    hash *= 1099511628211ULL;
+  }
+  return hash;
+}
+
 int displacements(const std::vector<int>& counts, std::vector<int>* offsets) {
   int64_t size = 0;
   offsets->resize(counts.size());
@@ -93,10 +219,9 @@ int displacements(const std::vector<int>& counts, std::vector<int>* offsets) {
   return static_cast<int>(size);
 }
 
-void prepare_local(cudaStream_t stream, ffi::BufferR1<ffi::S32> indices,
-                   ffi::BufferR1<ffi::S32> indptr, ffi::Span<const int64_t> starts,
-                   int64_t partition, int ranks, int rank, int64_t input_size,
-                   int64_t output_size, bool transpose, Pattern* pattern) {
+void validate_local_shapes(ffi::Span<const int64_t> starts, int64_t partition,
+                           int ranks, int rank, int64_t nnz, int64_t indptr_count,
+                           int64_t input_size, int64_t output_size, bool transpose) {
   if (starts.size() != static_cast<size_t>(ranks + 1) || partition != rank ||
       starts[0] != 0 || starts[ranks] > INT_MAX)
     throw std::invalid_argument("CSR row ownership must match the ordered lease communicator");
@@ -104,17 +229,56 @@ void prepare_local(cudaStream_t stream, ffi::BufferR1<ffi::S32> indices,
     if (starts[i + 1] <= starts[i])
       throw std::invalid_argument("CSR owned ranges must form an exact positive partition");
   const int64_t rows = starts[rank + 1] - starts[rank];
-  const int64_t nnz = indices.element_count();
-  if (nnz > INT_MAX || indptr.element_count() != rows + 1 ||
+  if (nnz > INT_MAX || indptr_count != rows + 1 ||
       input_size != (transpose ? nnz : rows) || output_size != (transpose ? rows : nnz))
     throw std::invalid_argument("coordinate exchange buffers must be unpadded rank-local CSR shapes");
-  pattern->columns.resize(nnz);
-  pattern->pointers.resize(rows + 1);
-  if (nnz) cuda_check(cudaMemcpyAsync(pattern->columns.data(), indices.typed_data(),
-      nnz * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-  cuda_check(cudaMemcpyAsync(pattern->pointers.data(), indptr.typed_data(),
-      (rows + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
-  cuda_check(cudaStreamSynchronize(stream));
+}
+
+void validate_cached_entry(const CachedExchangeEntry& entry, ffi::Span<const int64_t> starts,
+                           int64_t partition, int ranks, int rank, int64_t nnz,
+                           int64_t indptr_count, int64_t input_size, int64_t output_size,
+                           bool transpose, int current_device) {
+  if (starts.size() != static_cast<size_t>(ranks + 1) || partition != rank ||
+      partition != entry.partition || starts.size() != entry.row_starts.size() ||
+      !std::equal(starts.begin(), starts.end(), entry.row_starts.begin()))
+    throw std::invalid_argument("CSR row ownership differs from cached lease exchange entry");
+  if (current_device != entry.device_id)
+    throw std::invalid_argument("CSR coordinate exchange device differs from cached lease entry");
+  const int64_t rows = starts[rank + 1] - starts[rank];
+  if (rows != entry.rows || nnz != entry.nnz || indptr_count != entry.rows + 1 ||
+      input_size != (transpose ? entry.nnz : entry.rows) ||
+      output_size != (transpose ? entry.rows : entry.nnz))
+    throw std::invalid_argument("CSR local dimensions differ from cached lease exchange entry");
+}
+
+void ensure_byte_buffer(cudaStream_t stream, DeviceBuffer<unsigned char>& buffer,
+                        size_t& capacity, size_t needed_bytes) {
+  const size_t target = std::max(size_t{1}, needed_bytes);
+  if (target <= capacity && buffer.data() != nullptr) return;
+  require_not_capturing(stream);
+  capacity = 0;
+  buffer.allocate(target);
+  capacity = target;
+}
+
+void prepare_local(cudaStream_t stream, ffi::BufferR1<ffi::S32> indices,
+                   ffi::BufferR1<ffi::S32> indptr, ffi::Span<const int64_t> starts,
+                   int64_t partition, int ranks, int rank, int64_t input_size,
+                   int64_t output_size, bool transpose, Pattern* pattern) {
+  const int64_t nnz = indices.element_count();
+  validate_local_shapes(starts, partition, ranks, rank, nnz, indptr.element_count(),
+                        input_size, output_size, transpose);
+  const int64_t rows = starts[rank + 1] - starts[rank];
+  pattern->columns.resize(static_cast<size_t>(nnz));
+  pattern->pointers.resize(static_cast<size_t>(rows + 1));
+  {
+    StreamCompletion copy_completion(stream);
+    if (nnz > 0) cuda_check(cudaMemcpyAsync(pattern->columns.data(), indices.typed_data(),
+        static_cast<size_t>(nnz) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    cuda_check(cudaMemcpyAsync(pattern->pointers.data(), indptr.typed_data(),
+        static_cast<size_t>(rows + 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, stream));
+    copy_completion.finish();
+  }
   if (pattern->pointers[0] != 0 || pattern->pointers.back() != nnz)
     throw std::invalid_argument("CSR indptr must begin at zero and end at local nnz");
   for (int64_t row = 0; row < rows; ++row) {
@@ -131,36 +295,130 @@ void prepare_local(cudaStream_t stream, ffi::BufferR1<ffi::S32> indices,
   pattern->requests.erase(std::unique(pattern->requests.begin(), pattern->requests.end()), pattern->requests.end());
   pattern->request_counts.assign(ranks, 0);
   for (int32_t column : pattern->requests) {
-    const int owner = std::upper_bound(starts.begin(), starts.end(), column) - starts.begin() - 1;
+    const int owner = static_cast<int>(
+        std::upper_bound(starts.begin(), starts.end(), column) - starts.begin() - 1);
     ++pattern->request_counts[owner];
   }
   displacements(pattern->request_counts, &pattern->request_offsets);
   pattern->incoming_counts.resize(ranks);
-  pattern->nnz_positions.resize(nnz);
+  pattern->nnz_positions.resize(static_cast<size_t>(nnz));
   for (int64_t i = 0; i < nnz; ++i)
-    pattern->nnz_positions[i] = std::lower_bound(pattern->requests.begin(), pattern->requests.end(),
-        pattern->columns[i]) - pattern->requests.begin();
+    pattern->nnz_positions[i] = static_cast<int32_t>(
+        std::lower_bound(pattern->requests.begin(), pattern->requests.end(),
+                         pattern->columns[i]) - pattern->requests.begin());
 }
 
-// Layout/structure identities must agree independently of rank-local capacities.
-void agree_pattern(MPI_Comm comm, ffi::Span<const int64_t> starts, std::string_view identity,
-                   int64_t rhs_count, int64_t array_rank) {
-  uint64_t hash = 14695981039346656037ULL;
-  for (int64_t start : starts)
-    for (int shift = 0; shift < 64; shift += 8) {
-      hash ^= static_cast<uint64_t>(start) >> shift & 255U;
-      hash *= 1099511628211ULL;
+std::shared_ptr<CachedExchangeEntry> build_cached_entry(
+    phx::collective::CallGuard& guard, MPI_Comm comm, cudaStream_t stream,
+    int64_t lease_id, const std::string& structure_key, int current_device,
+    ffi::BufferR1<ffi::S32> indices, ffi::BufferR1<ffi::S32> indptr,
+    ffi::Span<const int64_t> starts, int64_t partition, int ranks, int rank,
+    int64_t input_rows, int64_t output_rows, bool transpose) {
+  Pattern pattern;
+  phase(comm, "CSR coordinate preparation", [&] {
+    require_not_capturing(stream);
+    prepare_local(stream, indices, indptr, starts, partition, ranks, rank,
+                  input_rows, output_rows, transpose, &pattern);
+  });
+  mpi_check(MPI_Alltoall(pattern.request_counts.data(), 1, MPI_INT,
+                         pattern.incoming_counts.data(), 1, MPI_INT, comm));
+  phase(comm, "CSR request allocation", [&] {
+    pattern.incoming_size = displacements(pattern.incoming_counts, &pattern.incoming_offsets);
+    pattern.incoming.resize(static_cast<size_t>(pattern.incoming_size));
+  });
+  int32_t dummy_coord = 0;
+  const int32_t* send_requests = pattern.requests.empty() ? &dummy_coord : pattern.requests.data();
+  int32_t* recv_incoming = pattern.incoming.empty() ? &dummy_coord : pattern.incoming.data();
+  mpi_check(MPI_Alltoallv(send_requests, pattern.request_counts.data(),
+      pattern.request_offsets.data(), MPI_INT32_T, recv_incoming,
+      pattern.incoming_counts.data(), pattern.incoming_offsets.data(), MPI_INT32_T, comm));
+
+  auto entry = std::make_shared<CachedExchangeEntry>();
+  phase(comm, "CSR cache population", [&] {
+    require_not_capturing(stream);
+    for (auto& column : pattern.incoming) {
+      if (column < starts[rank] || column >= starts[rank + 1])
+        throw std::invalid_argument("peer requested a coordinate outside this rank's owned interval");
+      column -= static_cast<int32_t>(starts[rank]);
     }
-  for (int64_t extent : {rhs_count, array_rank})
-    for (int shift = 0; shift < 64; shift += 8) {
-      hash ^= static_cast<uint64_t>(extent) >> shift & 255U;
-      hash *= 1099511628211ULL;
+    entry->device_id = current_device;
+    entry->row_starts.assign(starts.begin(), starts.end());
+    entry->partition = rank;
+    entry->rows = starts[rank + 1] - starts[rank];
+    entry->nnz = indices.element_count();
+    entry->requested = static_cast<int64_t>(pattern.requests.size());
+    entry->incoming_size = static_cast<int64_t>(pattern.incoming_size);
+    entry->request_counts = std::move(pattern.request_counts);
+    entry->request_offsets = std::move(pattern.request_offsets);
+    entry->incoming_counts = std::move(pattern.incoming_counts);
+    entry->incoming_offsets = std::move(pattern.incoming_offsets);
+
+    entry->nnz_positions.allocate(static_cast<size_t>(entry->nnz));
+    entry->owned_positions.allocate(static_cast<size_t>(entry->incoming_size));
+    StreamCompletion upload_completion(stream);
+    if (entry->nnz > 0) {
+      cuda_check(cudaMemcpyAsync(entry->nnz_positions.data(), pattern.nnz_positions.data(),
+          static_cast<size_t>(entry->nnz) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
     }
-  for (unsigned char byte : identity) { hash ^= byte; hash *= 1099511628211ULL; }
-  uint64_t low = 0, high = 0;
-  mpi_check(MPI_Allreduce(&hash, &low, 1, MPI_UINT64_T, MPI_MIN, comm));
-  mpi_check(MPI_Allreduce(&hash, &high, 1, MPI_UINT64_T, MPI_MAX, comm));
-  if (low != high) throw std::invalid_argument("CSR global structure, row ownership, or true RHS shape differs across ranks");
+    if (entry->incoming_size > 0) {
+      cuda_check(cudaMemcpyAsync(entry->owned_positions.data(), pattern.incoming.data(),
+          static_cast<size_t>(entry->incoming_size) * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+    }
+    upload_completion.finish();
+  });
+
+  std::shared_ptr<LeaseExchangeCache> lease_cache;
+  bool is_new_lease = false;
+  {
+    std::lock_guard<std::mutex> lock(exchange_cache_mutex());
+    const auto found = exchange_cache().find(lease_id);
+    if (found != exchange_cache().end()) {
+      lease_cache = found->second;
+    }
+  }
+  if (!lease_cache) {
+    lease_cache = std::make_shared<LeaseExchangeCache>();
+    is_new_lease = true;
+    guard.on_retire(
+        "csr_exchange",
+        [lease_id, lease_cache](MPI_Comm retire_comm) {
+          std::map<std::string, std::shared_ptr<CachedExchangeEntry>> entries;
+          {
+            std::lock_guard<std::mutex> lock(exchange_cache_mutex());
+            exchange_cache().erase(lease_id);
+            entries.swap(lease_cache->entries);
+          }
+          phase(retire_comm, "CSR exchange cache retirement", [&] {
+            DeviceRestorer restorer;
+            cudaError_t first_error = cudaSuccess;
+            auto record_error = [&](cudaError_t status) {
+              if (first_error == cudaSuccess && status != cudaSuccess) {
+                first_error = status;
+              }
+            };
+            for (const auto& item : entries) {
+              const auto& cached = item.second;
+              const cudaError_t switch_status =
+                  restorer.switch_to_noexcept(cached->device_id);
+              if (switch_status != cudaSuccess) {
+                record_error(switch_status);
+                continue;
+              }
+              record_error(cached->release_device_buffers_noexcept());
+            }
+            record_error(restorer.restore_noexcept());
+            cuda_check(first_error);
+          });
+        });
+  }
+  {
+    std::lock_guard<std::mutex> lock(exchange_cache_mutex());
+    if (is_new_lease) {
+      exchange_cache().emplace(lease_id, lease_cache);
+    }
+    lease_cache->entries.emplace(structure_key, entry);
+  }
+  return entry;
 }
 
 template <ffi::DataType Type>
@@ -174,19 +432,26 @@ ffi::Error exchange(cudaStream_t stream, ffi::Token,
   using T = ffi::NativeType<Type>;
   try {
     int64_t lease_id = 0, invocation = 0;
-    StreamCompletion scalar_completion(stream);
-    cuda_check(cudaMemcpyAsync(&lease_id, lease.typed_data(), sizeof(lease_id), cudaMemcpyDeviceToHost, stream));
-    cuda_check(cudaMemcpyAsync(&invocation, ticket.typed_data(), sizeof(invocation), cudaMemcpyDeviceToHost, stream));
-    scalar_completion.finish();
+    {
+      StreamCompletion scalar_completion(stream);
+      cuda_check(cudaMemcpyAsync(&lease_id, lease.typed_data(), sizeof(lease_id), cudaMemcpyDeviceToHost, stream));
+      cuda_check(cudaMemcpyAsync(&invocation, ticket.typed_data(), sizeof(invocation), cudaMemcpyDeviceToHost, stream));
+      scalar_completion.finish();
+    }
     phx::collective::CallGuard guard(lease_id, configuration_id, call_id, invocation);
     StreamCompletion completion(stream);
     MPI_Comm comm = guard.communicator();
     int rank = -1, ranks = 0;
     mpi_check(MPI_Comm_rank(comm, &rank));
     mpi_check(MPI_Comm_size(comm, &ranks));
-    Pattern pattern;
+
     int rhs_count = 1;
-    phase(comm, "CSR coordinate preparation", [&] {
+    int current_device = -1;
+    std::shared_ptr<CachedExchangeEntry> entry;
+    std::string structure_key;
+    uint64_t call_hash = 0;
+    std::string admission_error;
+    try {
       if ((transpose != 0 && transpose != 1) || structure_id.empty())
         throw std::invalid_argument("coordinate exchange requires explicit operation and structure identities");
       const auto input_shape = input.dimensions(), output_shape = output->dimensions();
@@ -196,75 +461,127 @@ ffi::Error exchange(cudaStream_t stream, ffi::Token,
                                       input_shape[1] != output_shape[1])))
         throw std::invalid_argument("coordinate exchange requires matching vector or true RHS-block buffers");
       rhs_count = input_shape.size() == 2 ? static_cast<int>(input_shape[1]) : 1;
-      prepare_local(stream, indices, indptr, starts, partition, ranks, rank,
-                    input_shape[0], output_shape[0], transpose != 0, &pattern);
-    });
-    agree_pattern(comm, starts, structure_id, rhs_count, input.dimensions().size());
-    mpi_check(MPI_Alltoall(pattern.request_counts.data(), 1, MPI_INT,
-                          pattern.incoming_counts.data(), 1, MPI_INT, comm));
-    phase(comm, "CSR request allocation", [&] {
-      pattern.incoming_size = displacements(pattern.incoming_counts, &pattern.incoming_offsets);
-      pattern.incoming.resize(pattern.incoming_size);
-    });
-    mpi_check(MPI_Alltoallv(pattern.requests.data(), pattern.request_counts.data(),
-        pattern.request_offsets.data(), MPI_INT32_T, pattern.incoming.data(),
-        pattern.incoming_counts.data(), pattern.incoming_offsets.data(), MPI_INT32_T, comm));
-    DeviceBuffer<int32_t> nnz_positions, owned_positions;
-    DeviceBuffer<T> requested_values, incoming_values;
-    const int nnz = static_cast<int>(indices.element_count());
-    const int requested = static_cast<int>(pattern.requests.size());
+      cuda_check(cudaGetDevice(&current_device));
+      structure_key.assign(structure_id.data(), structure_id.size());
+      {
+        std::lock_guard<std::mutex> lock(exchange_cache_mutex());
+        const auto found_lease = exchange_cache().find(lease_id);
+        if (found_lease != exchange_cache().end()) {
+          const auto found_entry = found_lease->second->entries.find(structure_key);
+          if (found_entry != found_lease->second->entries.end()) {
+            entry = found_entry->second;
+          }
+        }
+      }
+      if (entry) {
+        validate_cached_entry(*entry, starts, partition, ranks, rank,
+                              indices.element_count(), indptr.element_count(),
+                              input_shape[0], output_shape[0], transpose != 0,
+                              current_device);
+      } else {
+        require_not_capturing(stream);
+        validate_local_shapes(starts, partition, ranks, rank,
+                              indices.element_count(), indptr.element_count(),
+                              input_shape[0], output_shape[0], transpose != 0);
+      }
+      call_hash = pattern_hash(starts, structure_id, rhs_count,
+                               static_cast<int64_t>(input_shape.size()));
+    } catch (const std::exception& error) {
+      admission_error = error.what();
+    }
+    const uint64_t local_state[5] = {
+      admission_error.empty() ? 0ULL : 1ULL,
+      entry ? 0ULL : 1ULL,
+      entry ? 1ULL : 0ULL,
+      call_hash,
+      ~call_hash,
+    };
+    uint64_t global_state[5] = {};
+    mpi_check(MPI_Allreduce(local_state, global_state, 5, MPI_UINT64_T, MPI_MAX, comm));
+    if (global_state[0] != 0ULL) {
+      throw std::runtime_error(std::string("CSR coordinate preparation: ") +
+          (admission_error.empty() ? "failed on a peer" : admission_error));
+    }
+    if (global_state[3] != ~global_state[4]) {
+      throw std::invalid_argument("CSR global structure, row ownership, or true RHS shape differs across ranks");
+    }
+    if (global_state[1] != 0ULL && global_state[2] != 0ULL) {
+      throw std::runtime_error("CSR exchange cache membership differs across ranks");
+    }
+
+    if (!entry) {
+      entry = build_cached_entry(guard, comm, stream, lease_id, structure_key,
+                                 current_device, indices, indptr, starts,
+                                 partition, ranks, rank, input.dimensions()[0],
+                                 output->dimensions()[0], transpose != 0);
+    }
+
+    const size_t world_size = entry->request_counts.size();
+    std::vector<int> request_counts(world_size);
+    std::vector<int> request_offsets(world_size);
+    std::vector<int> incoming_counts(world_size);
+    std::vector<int> incoming_offsets(world_size);
+    T* requested_values = nullptr;
+    T* incoming_values = nullptr;
     phase(comm, "CSR GPU packing", [&] {
-      if (static_cast<int64_t>(pattern.incoming_size) * rhs_count > INT_MAX ||
-          static_cast<int64_t>(requested) * rhs_count > INT_MAX)
+      if (entry->incoming_size * rhs_count > INT_MAX ||
+          entry->requested * rhs_count > INT_MAX)
         throw std::invalid_argument("true RHS coordinate messages exceed MPI int32 capacity");
-      for (size_t peer = 0; peer < pattern.request_counts.size(); ++peer) {
-        pattern.request_counts[peer] *= rhs_count;
-        pattern.request_offsets[peer] *= rhs_count;
-        pattern.incoming_counts[peer] *= rhs_count;
-        pattern.incoming_offsets[peer] *= rhs_count;
+      for (size_t peer = 0; peer < world_size; ++peer) {
+        request_counts[peer] = entry->request_counts[peer] * rhs_count;
+        request_offsets[peer] = entry->request_offsets[peer] * rhs_count;
+        incoming_counts[peer] = entry->incoming_counts[peer] * rhs_count;
+        incoming_offsets[peer] = entry->incoming_offsets[peer] * rhs_count;
       }
-      for (auto& column : pattern.incoming) {
-        if (column < starts[rank] || column >= starts[rank + 1])
-          throw std::invalid_argument("peer requested a coordinate outside this rank's owned interval");
-        column -= starts[rank];
-      }
-      nnz_positions.allocate(nnz);
-      owned_positions.allocate(pattern.incoming_size);
-      requested_values.allocate(static_cast<size_t>(requested) * rhs_count);
-      incoming_values.allocate(static_cast<size_t>(pattern.incoming_size) * rhs_count);
-      if (nnz) cuda_check(cudaMemcpyAsync(nnz_positions.data(), pattern.nnz_positions.data(),
-          nnz * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
-      if (pattern.incoming_size) cuda_check(cudaMemcpyAsync(owned_positions.data(), pattern.incoming.data(),
-          pattern.incoming_size * sizeof(int32_t), cudaMemcpyHostToDevice, stream));
+      const size_t requested_nbytes =
+          static_cast<size_t>(entry->requested) * static_cast<size_t>(rhs_count) * sizeof(T);
+      const size_t incoming_nbytes =
+          static_cast<size_t>(entry->incoming_size) * static_cast<size_t>(rhs_count) * sizeof(T);
+      ensure_byte_buffer(stream, entry->requested_bytes, entry->requested_capacity, requested_nbytes);
+      ensure_byte_buffer(stream, entry->incoming_bytes, entry->incoming_capacity, incoming_nbytes);
+      requested_values = reinterpret_cast<T*>(entry->requested_bytes.data());
+      incoming_values = reinterpret_cast<T*>(entry->incoming_bytes.data());
+
       if (transpose) {
-        cuda_check(cudaMemsetAsync(requested_values.data(), 0, static_cast<size_t>(requested) * rhs_count * sizeof(T), stream));
-        if (nnz) scatter_add<<<blocks(nnz * rhs_count), 256, 0, stream>>>(input.typed_data(),
-            nnz_positions.data(), requested_values.data(), nnz * rhs_count, rhs_count);
-      } else if (pattern.incoming_size) {
-        gather<<<blocks(pattern.incoming_size * rhs_count), 256, 0, stream>>>(input.typed_data(),
-            owned_positions.data(), incoming_values.data(), pattern.incoming_size * rhs_count, rhs_count);
+        if (requested_nbytes > 0)
+          cuda_check(cudaMemsetAsync(requested_values, 0, requested_nbytes, stream));
+        if (entry->nnz > 0) {
+          const int count = static_cast<int>(entry->nnz * rhs_count);
+          scatter_add<<<blocks(count), 256, 0, stream>>>(
+              input.typed_data(), entry->nnz_positions.data(), requested_values, count, rhs_count);
+        }
+      } else if (entry->incoming_size > 0) {
+        const int count = static_cast<int>(entry->incoming_size * rhs_count);
+        gather<<<blocks(count), 256, 0, stream>>>(
+            input.typed_data(), entry->owned_positions.data(), incoming_values, count, rhs_count);
       }
       cuda_check(cudaGetLastError());
       cuda_check(cudaStreamSynchronize(stream));
     });
     const MPI_Datatype datatype = Type == ffi::F32 ? MPI_FLOAT : MPI_DOUBLE;
     if (transpose) {
-      mpi_check(MPI_Alltoallv(requested_values.data(), pattern.request_counts.data(),
-          pattern.request_offsets.data(), datatype, incoming_values.data(),
-          pattern.incoming_counts.data(), pattern.incoming_offsets.data(), datatype, comm));
+      mpi_check(MPI_Alltoallv(requested_values, request_counts.data(),
+          request_offsets.data(), datatype, incoming_values,
+          incoming_counts.data(), incoming_offsets.data(), datatype, comm));
     } else {
-      mpi_check(MPI_Alltoallv(incoming_values.data(), pattern.incoming_counts.data(),
-          pattern.incoming_offsets.data(), datatype, requested_values.data(),
-          pattern.request_counts.data(), pattern.request_offsets.data(), datatype, comm));
+      mpi_check(MPI_Alltoallv(incoming_values, incoming_counts.data(),
+          incoming_offsets.data(), datatype, requested_values,
+          request_counts.data(), request_offsets.data(), datatype, comm));
     }
     phase(comm, "CSR GPU unpacking", [&] {
       if (transpose) {
-        cuda_check(cudaMemsetAsync(output->typed_data(), 0, output->element_count() * sizeof(T), stream));
-        if (pattern.incoming_size) scatter_add<<<blocks(pattern.incoming_size * rhs_count), 256, 0, stream>>>(
-            incoming_values.data(), owned_positions.data(), output->typed_data(), pattern.incoming_size * rhs_count, rhs_count);
-      } else if (nnz) {
-        gather<<<blocks(nnz * rhs_count), 256, 0, stream>>>(requested_values.data(),
-            nnz_positions.data(), output->typed_data(), nnz * rhs_count, rhs_count);
+        const size_t output_nbytes = static_cast<size_t>(output->element_count()) * sizeof(T);
+        if (output_nbytes > 0)
+          cuda_check(cudaMemsetAsync(output->typed_data(), 0, output_nbytes, stream));
+        if (entry->incoming_size > 0) {
+          const int count = static_cast<int>(entry->incoming_size * rhs_count);
+          scatter_add<<<blocks(count), 256, 0, stream>>>(
+              incoming_values, entry->owned_positions.data(), output->typed_data(), count, rhs_count);
+        }
+      } else if (entry->nnz > 0) {
+        const int count = static_cast<int>(entry->nnz * rhs_count);
+        gather<<<blocks(count), 256, 0, stream>>>(
+            requested_values, entry->nnz_positions.data(), output->typed_data(), count, rhs_count);
       }
       cuda_check(cudaGetLastError());
       completion.finish();

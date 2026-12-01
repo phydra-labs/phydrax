@@ -6,7 +6,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from typing import Any
 
 import equinox as eqx
 import jax
@@ -14,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax import Array
+from jax.interpreters import mlir
 from jax.typing import DTypeLike
 
 from phydrax import config as pxconfig
@@ -135,15 +138,25 @@ def test_unequal_owned_rows_are_not_padded(partition: int, rows: int, nnz: int) 
     storage = _storage(partition=partition, unequal=True)
     assert storage.local_row_count == rows
     assert storage.indptr.shape == (rows + 1,)
-    assert storage.values.shape == storage.indices.shape == (nnz,)
+    assert (
+        storage.values.shape
+        == storage.indices.shape
+        == storage.row_indices.shape
+        == (nnz,)
+    )
+    assert storage.row_indices.dtype == np.dtype(np.int32)
     assert storage.global_shape == (3, 3)
     leaves = jax.tree.leaves(storage)
-    assert len(leaves) == 3
+    assert len(leaves) == 4
     assert leaves[0] is storage.values
     assert leaves[1] is storage.indices
     assert leaves[2] is storage.indptr
+    assert leaves[3] is storage.row_indices
     np.testing.assert_array_equal(
         storage.indices, [0, 2] if partition == 0 else [0, 1, 1, 2]
+    )
+    np.testing.assert_array_equal(
+        storage.row_indices, [0, 0] if partition == 0 else [0, 0, 1, 1]
     )
 
 
@@ -171,6 +184,8 @@ def test_empty_owned_rows_preserve_exact_topology() -> None:
     )
     assert storage.local_row_count == 2
     assert storage.nnz == 0
+    assert storage.row_indices.shape == (0,)
+    assert storage.row_indices.dtype == np.dtype(np.int32)
     np.testing.assert_array_equal(storage.indptr, [0, 0, 0])
 
 
@@ -489,3 +504,324 @@ def test_vmap_and_rematerialization_are_refused(binding: CollectiveBinding) -> N
         jax.make_jaxpr(jax.grad(lambda x: jnp.sum(jax.checkpoint(action)(x))))(
             jax.ShapeDtypeStruct((3,), np.float64),
         )
+
+
+@contextmanager
+def _single_partition_observer(
+    monkeypatch: pytest.MonkeyPatch, size: int
+) -> Iterator[list[bool]]:
+    observed: list[bool] = []
+
+    def exchange(
+        lease: Array,
+        ticket: Array,
+        indices: Array,
+        indptr: Array,
+        vector: Array,
+        *,
+        lease_key: CollectiveLeaseSpec,
+        row_starts: tuple[int, ...],
+        partition_index: int,
+        structure_id: str,
+        transpose: bool,
+    ) -> tuple[Array, ...]:
+        del lease, ticket, indptr, lease_key, partition_index, structure_id
+        if row_starts != (0, size):
+            raise ValueError("CPU coordinate observer is single-partition only")
+        observed.append(transpose)
+        if transpose:
+            return (
+                jnp.zeros((size, *vector.shape[1:]), dtype=vector.dtype)
+                .at[indices]
+                .add(vector),
+            )
+        return (vector[indices],)
+
+    lower_pure = mlir.lower_fun(exchange, multiple_results=True)
+
+    def cpu_lowering(
+        ctx: mlir.LoweringRuleContext, *operands: Any, **params: Any
+    ) -> Sequence[Any]:
+        pure_ctx = ctx.replace(tokens_in=mlir.TokenSet())
+        outputs = lower_pure(pure_ctx, *operands, **params)
+        ctx.set_tokens_out(ctx.tokens_in)
+        return outputs
+
+    monkeypatch.setattr(sparse._exchange_p, "impl", exchange)
+    previous = mlir._platform_specific_lowerings["cpu"].get(sparse._exchange_p)
+    mlir.register_lowering(sparse._exchange_p, cpu_lowering, platform="cpu")
+    try:
+        yield observed
+    finally:
+        if previous is None:
+            mlir._platform_specific_lowerings["cpu"].pop(sparse._exchange_p, None)
+        else:
+            mlir._platform_specific_lowerings["cpu"][sparse._exchange_p] = previous
+
+
+@pytest.mark.parametrize(
+    "global_size,ranges,partition,columns,pointers,value_dtype",
+    (
+        pytest.param(
+            3,
+            ((0, 3),),
+            0,
+            [0, 2, 0, 1, 1, 2],
+            [0, 2, 4, 6],
+            np.float64,
+            id="normal-rows-f64",
+        ),
+        pytest.param(
+            5,
+            ((0, 5),),
+            0,
+            [1, 4, 0, 2, 3],
+            [0, 0, 2, 2, 5, 5],
+            np.float64,
+            id="empty-leading-middle-trailing-rows",
+        ),
+        pytest.param(
+            4,
+            ((0, 1), (1, 4)),
+            0,
+            [0, 2, 3],
+            [0, 3],
+            np.float32,
+            id="single-row-partition-f32",
+        ),
+        pytest.param(
+            4,
+            ((0, 1), (1, 4)),
+            1,
+            [],
+            [0, 0, 0, 0],
+            np.float64,
+            id="zero-nnz-partition",
+        ),
+        pytest.param(
+            6,
+            ((0, 2), (2, 3), (3, 6)),
+            2,
+            [0, 5, 2],
+            [0, 0, 2, 3],
+            np.float64,
+            id="multi-partition-trailing-with-empty-row",
+        ),
+    ),
+)
+def test_precomputed_row_indices_match_repeat_across_layouts(
+    global_size: int,
+    ranges: tuple[tuple[int, int], ...],
+    partition: int,
+    columns: list[int],
+    pointers: list[int],
+    value_dtype: DTypeLike,
+) -> None:
+    layout = DistributedCoordinateLayout(global_size, ranges)
+    start, stop = ranges[partition]
+    pointers_array = np.asarray(pointers, dtype=np.int32)
+    columns_array = np.asarray(columns, dtype=np.int32)
+    values_array = np.arange(1, len(columns) + 1, dtype=value_dtype)
+    storage = sparse.DistributedCSRStorage(
+        values_array,
+        columns_array,
+        pointers_array,
+        global_shape=(global_size, global_size),
+        row_layout=layout,
+        partition_index=partition,
+        structure_id=f"layout-{global_size}-part-{partition}",
+        self_adjoint=False,
+    )
+    expected = np.repeat(np.arange(stop - start, dtype=np.int32), np.diff(pointers_array))
+    assert storage.row_indices.dtype == np.dtype(np.int32)
+    assert storage.row_indices.shape == (len(columns),)
+    assert storage.row_indices.devices() == storage.indptr.devices()
+    np.testing.assert_array_equal(storage.row_indices, expected)
+
+
+def test_precomputed_row_indices_cover_all_partitions_independently() -> None:
+    # 5x5 sparse matrix split across 3 unequal partitions, including empty rows and
+    # a single-row partition.
+    dense = np.asarray(
+        [
+            [2.0, 0.0, -1.0, 0.0, 3.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [0.0, 4.0, 5.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 0.0, 0.0],
+            [-2.0, 0.0, 0.0, 7.0, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    ranges = ((0, 2), (2, 3), (3, 5))
+    layout = DistributedCoordinateLayout(5, ranges)
+    vector = np.asarray([3.0, -2.0, 5.0, 1.0, -4.0], dtype=np.float64)
+    assembled_forward = np.zeros(5, dtype=np.float64)
+    assembled_transpose = np.zeros(5, dtype=np.float64)
+    for part, (start, stop) in enumerate(ranges):
+        sub = dense[start:stop]
+        cols_list: list[int] = []
+        vals_list: list[float] = []
+        ptrs_list = [0]
+        for row_idx in range(stop - start):
+            nz = np.flatnonzero(sub[row_idx])
+            cols_list.extend(int(c) for c in nz)
+            vals_list.extend(float(sub[row_idx, c]) for c in nz)
+            ptrs_list.append(len(cols_list))
+        storage = sparse.DistributedCSRStorage(
+            np.asarray(vals_list, dtype=np.float64),
+            np.asarray(cols_list, dtype=np.int32),
+            np.asarray(ptrs_list, dtype=np.int32),
+            global_shape=(5, 5),
+            row_layout=layout,
+            partition_index=part,
+            structure_id="multi-partition-5x5",
+            self_adjoint=False,
+        )
+        expected_rows = np.repeat(
+            np.arange(stop - start, dtype=np.int32),
+            np.diff(np.asarray(ptrs_list, dtype=np.int32)),
+        )
+        np.testing.assert_array_equal(storage.row_indices, expected_rows)
+        local_out = np.zeros(stop - start, dtype=np.float64)
+        np.add.at(
+            local_out,
+            np.asarray(storage.row_indices),
+            np.asarray(storage.values) * vector[np.asarray(storage.indices)],
+        )
+        assembled_forward[start:stop] = local_out
+        np.add.at(
+            assembled_transpose,
+            np.asarray(storage.indices),
+            np.asarray(storage.values) * vector[start + np.asarray(storage.row_indices)],
+        )
+    np.testing.assert_array_equal(assembled_forward, dense @ vector)
+    np.testing.assert_array_equal(assembled_transpose, dense.T @ vector)
+
+
+@pytest.mark.parametrize(
+    "case_name,size,values,columns,pointers",
+    (
+        pytest.param(
+            "normal-rows",
+            3,
+            [4.0, 2.0, -1.0, 3.0, 5.0, 6.0],
+            [0, 2, 0, 1, 1, 2],
+            [0, 2, 4, 6],
+            id="normal-rows",
+        ),
+        pytest.param(
+            "empty-rows",
+            5,
+            [2.0, -3.0, 4.0, 1.0, -5.0],
+            [1, 4, 0, 2, 3],
+            [0, 0, 2, 2, 5, 5],
+            id="empty-rows",
+        ),
+        pytest.param(
+            "zero-nnz",
+            3,
+            [],
+            [],
+            [0, 0, 0, 0],
+            id="zero-nnz",
+        ),
+        pytest.param(
+            "single-row",
+            1,
+            [7.0],
+            [0],
+            [0, 1],
+            id="single-row",
+        ),
+    ),
+)
+@pytest.mark.parametrize("block", (False, True), ids=("single-rhs", "multi-rhs"))
+@pytest.mark.parametrize("transpose", (False, True), ids=("forward", "transpose"))
+def test_sparse_action_precomputed_row_indices_matches_dense_jit_grad_jvp(
+    binding: CollectiveBinding,
+    monkeypatch: pytest.MonkeyPatch,
+    case_name: str,
+    size: int,
+    values: list[float],
+    columns: list[int],
+    pointers: list[int],
+    block: bool,
+    transpose: bool,
+) -> None:
+    del case_name
+    with _single_partition_observer(monkeypatch, size) as observed:
+        storage = sparse.DistributedCSRStorage(
+            np.asarray(values, dtype=np.float64),
+            np.asarray(columns, dtype=np.int32),
+            np.asarray(pointers, dtype=np.int32),
+            global_shape=(size, size),
+            row_layout=DistributedCoordinateLayout(size, ((0, size),)),
+            partition_index=0,
+            structure_id=f"dense-match-{size}-{len(values)}",
+            self_adjoint=False,
+        )
+        base_vec = jnp.arange(1, size + 1, dtype=jnp.float64) - 2.0
+        vector = (
+            jnp.stack((base_vec, -2.0 * base_vec + 1.0, 0.5 * base_vec), axis=1)
+            if block
+            else base_vec
+        )
+        dense = (
+            jnp.zeros((size, size), dtype=jnp.float64)
+            .at[storage.row_indices, storage.indices]
+            .set(storage.values)
+        )
+        expected = (dense.T if transpose else dense) @ vector
+
+        def action(vals: Array, arg: Array) -> Array:
+            current = eqx.tree_at(lambda item: item.values, storage, vals)
+            return sparse.distributed_sparse_action(
+                current, binding, arg, transpose=transpose
+            )
+
+        def reference(vals: Array, arg: Array) -> Array:
+            matrix = (
+                jnp.zeros((size, size), dtype=vals.dtype)
+                .at[storage.row_indices, storage.indices]
+                .set(vals)
+            )
+            return (matrix.T if transpose else matrix) @ arg
+
+        eager_out = action(storage.values, vector)
+        jitted_out = jax.jit(action)(storage.values, vector)
+        np.testing.assert_array_equal(eager_out, expected)
+        np.testing.assert_array_equal(jitted_out, expected)
+
+        dvalues = jnp.arange(1, storage.nnz + 1, dtype=jnp.float64) * 0.25
+        dvector = jnp.ones_like(vector) * 0.5
+        primal, tangent = jax.jit(lambda v, x, dv, dx: jax.jvp(action, (v, x), (dv, dx)))(
+            storage.values, vector, dvalues, dvector
+        )
+        ref_primal, ref_tangent = jax.jvp(
+            reference, (storage.values, vector), (dvalues, dvector)
+        )
+        np.testing.assert_array_equal(primal, ref_primal)
+        np.testing.assert_allclose(tangent, ref_tangent, rtol=1e-12, atol=1e-12)
+
+        weights = jnp.arange(1, vector.size + 1, dtype=jnp.float64).reshape(vector.shape)
+        grad_vals, grad_vec = jax.jit(
+            jax.grad(lambda v, x: jnp.sum(action(v, x) * weights), argnums=(0, 1))
+        )(storage.values, vector)
+        ref_grad_vals, ref_grad_vec = jax.grad(
+            lambda v, x: jnp.sum(reference(v, x) * weights), argnums=(0, 1)
+        )(storage.values, vector)
+        np.testing.assert_allclose(grad_vals, ref_grad_vals, rtol=1e-12, atol=1e-12)
+        np.testing.assert_allclose(grad_vec, ref_grad_vec, rtol=1e-12, atol=1e-12)
+        assert transpose in observed
+
+
+def test_structure_id_is_deterministic_and_preserved() -> None:
+    first = _storage(partition=1, unequal=True)
+    second = _storage(partition=1, unequal=True)
+    assert first.structure_id == "explicit-global-pattern"
+    assert first.structure_id == second.structure_id
+    assert first.partition_id == second.partition_id
+    updated = eqx.tree_at(lambda item: item.values, first, first.values + 1.0)
+    assert updated.structure_id == first.structure_id
+    assert updated.partition_id == first.partition_id
+    np.testing.assert_array_equal(updated.row_indices, first.row_indices)

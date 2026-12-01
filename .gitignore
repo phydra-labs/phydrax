@@ -191,6 +191,9 @@ benchmarks/*
 !benchmarks/transonic_airfoil_steady_adjoint.py
 # CAD-native transformer operator scaling benchmark driver.
 !benchmarks/canto_operator_scaling.py
+# Pairwise aggregation multigrid and collocated unstructured FV/SIMPLE scaling drivers.
+!benchmarks/linalg_pairwise_multigrid.py
+!benchmarks/unstructured_fv_assembly_and_simple.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

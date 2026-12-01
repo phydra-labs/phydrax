@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from math import prod
-from typing import Any, NamedTuple, TypeVar
+from typing import Any, assert_never, NamedTuple, TypeVar
 
 import equinox as eqx
 import jax
@@ -41,7 +41,14 @@ from ._distributed_sparse import (
 )
 from ._gcrodr import initialize_recycling, refresh_recycling, solve_recycled
 from ._initial_guess import _select_proposal, AbstractInitialGuessProvider
-from ._norm import scaled_norm
+from ._norm import (
+    _l1_norm_floor,
+    convergence_threshold as _convergence_threshold,
+    coordinate_l1_norm,
+    l1_mean_shifted_norm_factor,
+    residual_measure,
+    scaled_norm,
+)
 from ._operators import AbstractLinearOperator, adjoint, transpose
 from ._plans import (
     _derivative_restart,
@@ -61,6 +68,7 @@ from ._policies import (
     LinearSolvePolicy,
     LSMR,
     MixedPrecisionPolicy,
+    ResidualScalingKind,
 )
 from ._preconditioners import (
     _AdjointPreconditioner,
@@ -757,11 +765,28 @@ def _solve_prepared(
             control.relative_tolerance,
             control.absolute_tolerance,
             control.maximum_steps,
+            control.minimum_steps,
         )
     )
     if has_runtime_overrides and prepared.plan.backend != "native-krylov":
         raise ValueError(
             "LinearSolveControl overrides require the native-krylov backend."
+        )
+    if (
+        control is not None
+        and control.minimum_steps is not None
+        and isinstance(prepared.problem, (LeastSquaresProblem, MinimumNormProblem))
+    ):
+        raise ValueError(
+            "LinearSolveControl.minimum_steps is only supported for LinearSystem solves."
+        )
+    if (
+        control is not None
+        and control.minimum_steps is not None
+        and prepared.plan.policy.recycling is not None
+    ):
+        raise ValueError(
+            "LinearSolveControl.minimum_steps is not supported with RecyclingPolicy."
         )
     declared_layout = _execution_rhs_layout(prepared, rhs_layout)
 
@@ -918,8 +943,6 @@ def _solve_prepared(
 
     status = backend.status
     normal_residual = jnp.full_like(residual_norm, jnp.nan)
-    convergence_measure = residual_norm
-    convergence_threshold = threshold
     if isinstance(problem, LeastSquaresProblem):
         normal_residual, normal_reference = _normal_residual(
             prepared,
@@ -940,6 +963,28 @@ def _solve_prepared(
                 convergence_threshold,
                 _rhs_broadcast(backend.normal_residual_floor, residual_norm.shape),
             )
+    elif isinstance(problem, LinearSystem):
+        cert_action, cert_guess = _certification_action_and_guess(
+            prepared, problem, canonical_guess
+        )
+        convergence_measure, convergence_threshold = _linear_system_certification(
+            prepared.plan.policy.tolerance.residual_scaling,
+            action=cert_action,
+            norm_fn=lambda cols: _solve_coordinate_norm(
+                prepared, problem.operator.target, cols
+            ),
+            canonical_rhs=canonical_rhs,
+            canonical_residual=canonical_residual,
+            residual_norm=residual_norm,
+            rhs_norm=rhs_norm,
+            canonical_guess=cert_guess,
+            absolute_tolerance=absolute_tolerance,
+            relative_tolerance=effective_relative,
+            source_size=problem.operator.source.size,
+        )
+    else:
+        convergence_measure = residual_norm
+        convergence_threshold = threshold
     status = jnp.where(
         (status == int(LinearSolveStatus.SUCCESS))
         & (convergence_measure > convergence_threshold),
@@ -1621,6 +1666,256 @@ def solve_adjoint(
     )
 
 
+def _policy_residual_scaling(
+    problem_or_prepared: LinearSystem | PreparedLinearSolve,
+    policy: LinearSolvePolicy | LinearSolvePlan | None,
+    /,
+) -> ResidualScalingKind:
+    if isinstance(problem_or_prepared, PreparedLinearSolve):
+        return problem_or_prepared.plan.policy.tolerance.residual_scaling
+    if isinstance(policy, LinearSolvePlan):
+        return policy.policy.tolerance.residual_scaling
+    if isinstance(policy, LinearSolvePolicy):
+        return policy.tolerance.residual_scaling
+    return "rhs-norm"
+
+
+def _certification_action_and_guess(
+    prepared: PreparedLinearSolve,
+    problem: LinearSystem,
+    canonical_guess: Array | None,
+    /,
+) -> tuple[Callable[[Array], Array], Array | None]:
+    base_action: Callable[[Array], Array] = lambda value: _canonical_action(
+        prepared, problem, value
+    )
+    if (
+        prepared.plan.method != "projected-pcg"
+        or problem.nullspace_policy is None
+        or problem.nullspace_policy.right is None
+    ):
+        return base_action, canonical_guess
+    right_nullspace = problem.nullspace_policy.right
+    complement = lambda cols: cols - _project_coordinate_columns(right_nullspace, cols)
+    projected_guess = None if canonical_guess is None else complement(canonical_guess)
+    return (
+        lambda value: complement(base_action(complement(value))),
+        projected_guess,
+    )
+
+
+def _l1_mean_shifted_certification(
+    *,
+    action: Callable[[Array], Array],
+    canonical_rhs: Array,
+    canonical_residual: Array,
+    effective_guess: Array,
+    initial_residual: Array,
+    rhs_norm: Array,
+    absolute_tolerance: Array,
+    relative_tolerance: Array,
+) -> tuple[Array, Array]:
+    batch_shape = canonical_rhs.shape[:-2]
+    rhs_count = canonical_rhs.shape[-1]
+    if not batch_shape:
+
+        def column_action(vector: Array) -> Array:
+            return action(vector[:, None])[:, 0]
+
+        def certify_column(
+            rhs_col: Array,
+            res_col: Array,
+            guess_col: Array,
+            init_res_col: Array,
+            rhs_norm_col: Array,
+        ) -> tuple[Array, Array]:
+            norm_factor = l1_mean_shifted_norm_factor(
+                column_action, rhs_col, guess_col, init_res_col
+            )
+            init_measure = residual_measure(
+                "l1-mean-shifted", init_res_col, norm_factor=norm_factor
+            )
+            final_measure = residual_measure(
+                "l1-mean-shifted", -res_col, norm_factor=norm_factor
+            )
+            threshold = _convergence_threshold(
+                "l1-mean-shifted",
+                atol=absolute_tolerance,
+                rtol=relative_tolerance,
+                rhs_norm=rhs_norm_col,
+                init_measure=init_measure,
+                norm_factor=norm_factor,
+            )
+            return final_measure, threshold
+
+        return jax.vmap(
+            certify_column,
+            in_axes=(-1, -1, -1, -1, -1),
+            out_axes=(-1, -1),
+        )(
+            canonical_rhs,
+            canonical_residual,
+            effective_guess,
+            initial_residual,
+            rhs_norm,
+        )
+    source_size = effective_guess.shape[-2]
+    if source_size == 0:
+        x_bar = jnp.zeros_like(effective_guess)
+    else:
+        mean_guess = jnp.sum(
+            effective_guess, axis=-2, keepdims=True, dtype=effective_guess.dtype
+        ) / jnp.asarray(source_size, dtype=effective_guess.dtype)
+        x_bar = jnp.broadcast_to(mean_guess, effective_guess.shape)
+    a_xbar = action(x_bar)
+    b_minus = canonical_rhs - a_xbar
+    ax_minus = b_minus - initial_residual
+    target_size = canonical_rhs.shape[-2]
+    flat_b_minus = jnp.moveaxis(b_minus, -2, -1).reshape((-1, target_size))
+    flat_ax_minus = jnp.moveaxis(ax_minus, -2, -1).reshape((-1, target_size))
+    flat_init = jnp.moveaxis(initial_residual, -2, -1).reshape((-1, target_size))
+    flat_res = jnp.moveaxis(-canonical_residual, -2, -1).reshape((-1, target_size))
+    flat_rhs_norm = rhs_norm.reshape((-1,))
+    floor = _l1_norm_floor(canonical_rhs.real.dtype)
+    norm_factors = (
+        jax.vmap(coordinate_l1_norm)(flat_ax_minus)
+        + jax.vmap(coordinate_l1_norm)(flat_b_minus)
+        + floor
+    )
+    init_measures = jax.vmap(
+        lambda vec, nf: residual_measure("l1-mean-shifted", vec, norm_factor=nf)
+    )(flat_init, norm_factors)
+    final_measures = jax.vmap(
+        lambda vec, nf: residual_measure("l1-mean-shifted", vec, norm_factor=nf)
+    )(flat_res, norm_factors)
+    thresholds = jax.vmap(
+        lambda rn, im, nf: _convergence_threshold(
+            "l1-mean-shifted",
+            atol=absolute_tolerance,
+            rtol=relative_tolerance,
+            rhs_norm=rn,
+            init_measure=im,
+            norm_factor=nf,
+        )
+    )(flat_rhs_norm, init_measures, norm_factors)
+    output_shape = batch_shape + (rhs_count,)
+    return final_measures.reshape(output_shape), thresholds.reshape(output_shape)
+
+
+def _linear_system_certification(
+    residual_scaling: ResidualScalingKind,
+    *,
+    action: Callable[[Array], Array],
+    norm_fn: Callable[[Array], Array],
+    canonical_rhs: Array,
+    canonical_residual: Array,
+    residual_norm: Array,
+    rhs_norm: Array,
+    canonical_guess: Array | None,
+    absolute_tolerance: Array,
+    relative_tolerance: Array,
+    source_size: int,
+) -> tuple[Array, Array]:
+    """Compute ``(convergence_measure, convergence_threshold)`` for a linear system."""
+    match residual_scaling:
+        case "rhs-norm":
+            threshold = _convergence_threshold(
+                "rhs-norm",
+                atol=absolute_tolerance,
+                rtol=relative_tolerance,
+                rhs_norm=rhs_norm,
+                init_measure=rhs_norm,
+            )
+            return residual_norm, threshold
+        case "initial-residual":
+            if canonical_guess is None:
+                init_norm = rhs_norm
+            else:
+                initial_residual = canonical_rhs - action(canonical_guess)
+                init_norm = norm_fn(initial_residual)
+            threshold = _convergence_threshold(
+                "initial-residual",
+                atol=absolute_tolerance,
+                rtol=relative_tolerance,
+                rhs_norm=rhs_norm,
+                init_measure=init_norm,
+            )
+            return residual_norm, threshold
+        case "l1-mean-shifted":
+            if canonical_guess is None:
+                effective_guess = jnp.zeros(
+                    (*canonical_rhs.shape[:-2], source_size, canonical_rhs.shape[-1]),
+                    dtype=canonical_rhs.dtype,
+                )
+                initial_residual = canonical_rhs
+            else:
+                effective_guess = canonical_guess
+                initial_residual = canonical_rhs - action(effective_guess)
+            return _l1_mean_shifted_certification(
+                action=action,
+                canonical_rhs=canonical_rhs,
+                canonical_residual=canonical_residual,
+                effective_guess=effective_guess,
+                initial_residual=initial_residual,
+                rhs_norm=rhs_norm,
+                absolute_tolerance=absolute_tolerance,
+                relative_tolerance=relative_tolerance,
+            )
+        case _:
+            assert_never(residual_scaling)
+
+
+def _assessed_action_and_guess(
+    problem: LinearSystem,
+    canonical_rhs: Array,
+    declared_layout: RHSLayout | None,
+    initial_guess: PyTree[Any] | AbstractInitialGuessProvider | None,
+    result: LinearSolveResult,
+    /,
+) -> tuple[Callable[[Array], Array], Array | None]:
+    operator = problem.operator
+    canonical_guess: Array | None
+    if initial_guess is None:
+        canonical_guess = None
+    elif isinstance(initial_guess, AbstractInitialGuessProvider):
+        source = operator.source
+        target = operator.target
+        baseline_state = source.zeros()
+
+        def propose(column: Array) -> Array:
+            proposal = initial_guess.propose(target.unflatten(column), baseline_state)
+            return source.flatten(source.validate(proposal))
+
+        proposal = jax.lax.stop_gradient(
+            jax.vmap(propose, in_axes=-1, out_axes=-1)(canonical_rhs)
+        )
+        if result.initial_guess is None:
+            canonical_guess = None
+        else:
+            accepted = jnp.asarray(
+                result.initial_guess.accepted, dtype=jnp.bool_
+            ).reshape((*canonical_rhs.shape[:-2], 1, canonical_rhs.shape[-1]))
+            canonical_guess = jnp.where(accepted, proposal, jnp.zeros_like(proposal))
+    else:
+        canonical_guess, _ = _pack_rhs(
+            operator.source,
+            operator.batch_shape,
+            initial_guess,
+            declared_layout,
+        )
+    base_action: Callable[[Array], Array] = operator.mv_block
+    if (
+        result.provenance.method != "projected-pcg"
+        or problem.nullspace_policy is None
+        or problem.nullspace_policy.right is None
+    ):
+        return base_action, canonical_guess
+    right_nullspace = problem.nullspace_policy.right
+    complement = lambda cols: cols - _project_coordinate_columns(right_nullspace, cols)
+    projected_guess = None if canonical_guess is None else complement(canonical_guess)
+    return lambda value: complement(base_action(complement(value))), projected_guess
+
+
 def solve_checked(
     problem_or_prepared: LinearSystem | PreparedLinearSolve,
     rhs: PyTree[Any],
@@ -1655,6 +1950,8 @@ def solve_checked(
         kind="primal",
         stability_operator=problem.operator,
         primal_valid=True,
+        residual_scaling=_policy_residual_scaling(problem_or_prepared, policy),
+        initial_guess=initial_guess,
     )
     return result, evidence
 
@@ -1700,6 +1997,7 @@ def solve_adjoint_checked(
         kind="adjoint",
         stability_operator=problem.operator,
         primal_valid=jnp.all(primal_evidence.valid),
+        residual_scaling=_policy_residual_scaling(problem_or_prepared, policy),
     )
     return result, evidence
 
@@ -1724,6 +2022,8 @@ def _assess_linear_system_result(
     kind: LinearSolveCheckKind,
     stability_operator: AbstractLinearOperator,
     primal_valid: Any,
+    residual_scaling: ResidualScalingKind = "rhs-norm",
+    initial_guess: PyTree[Any] | AbstractInitialGuessProvider | None = None,
 ) -> LinearSolveCheckEvidence:
     operator = problem.operator
     canonical_rhs, layout = _pack_rhs(
@@ -1748,15 +2048,28 @@ def _assess_linear_system_result(
     else:
         relative = check_policy.relative_tolerance
         absolute = check_policy.absolute_tolerance
-    threshold = (
-        jnp.asarray(absolute, dtype=rhs_norm.dtype)
-        + jnp.asarray(relative, dtype=rhs_norm.dtype) * rhs_norm
+    assessed_action, assessed_guess = _assessed_action_and_guess(
+        problem, canonical_rhs, declared_layout, initial_guess, result
+    )
+    assessed_measure, threshold = _linear_system_certification(
+        residual_scaling,
+        action=assessed_action,
+        norm_fn=lambda cols: _coordinate_norm(operator.target, cols),
+        canonical_rhs=canonical_rhs,
+        canonical_residual=residual,
+        residual_norm=residual_norm,
+        rhs_norm=rhs_norm,
+        canonical_guess=assessed_guess,
+        absolute_tolerance=jnp.asarray(absolute, dtype=rhs_norm.dtype),
+        relative_tolerance=jnp.asarray(relative, dtype=rhs_norm.dtype),
+        source_size=operator.source.size,
     )
     finite = (
         jnp.all(jnp.isfinite(canonical_rhs), axis=-2)
         & jnp.all(jnp.isfinite(canonical_value), axis=-2)
         & jnp.all(jnp.isfinite(residual), axis=-2)
         & jnp.isfinite(residual_norm)
+        & jnp.isfinite(assessed_measure)
         & jnp.isfinite(rhs_norm)
         & jnp.isfinite(threshold)
         & _operator_arrays_finite(operator)
@@ -1797,7 +2110,7 @@ def _assess_linear_system_result(
         kind=kind,
         operator_id=operator.operator_id,
         status=result.status,
-        true_residual_norm=_restore_rhs_axes(residual_norm, layout),
+        true_residual_norm=_restore_rhs_axes(assessed_measure, layout),
         rhs_norm=_restore_rhs_axes(rhs_norm, layout),
         residual_threshold=_restore_rhs_axes(threshold, layout),
         finite=finite_out,
@@ -1987,12 +2300,26 @@ def _solve_prepared_transformed(
         jnp.asarray(prepared.plan.policy.tolerance.relative, dtype=rhs_norm.dtype),
         roundoff_relative,
     )
-    threshold = (
-        jnp.asarray(prepared.plan.policy.tolerance.absolute, dtype=rhs_norm.dtype)
-        + effective_relative * rhs_norm
+    convergence_measure, threshold = _linear_system_certification(
+        prepared.plan.policy.tolerance.residual_scaling,
+        action=transformed_operator.mv_block,
+        norm_fn=lambda cols: _solve_coordinate_norm(
+            prepared, transformed_operator.target, cols
+        ),
+        canonical_rhs=canonical_rhs,
+        canonical_residual=residual,
+        residual_norm=residual_norm,
+        rhs_norm=rhs_norm,
+        canonical_guess=None,
+        absolute_tolerance=jnp.asarray(
+            prepared.plan.policy.tolerance.absolute, dtype=rhs_norm.dtype
+        ),
+        relative_tolerance=effective_relative,
+        source_size=transformed_operator.source.size,
     )
     status = jnp.where(
-        (backend.status == int(LinearSolveStatus.SUCCESS)) & (residual_norm > threshold),
+        (backend.status == int(LinearSolveStatus.SUCCESS))
+        & (convergence_measure > threshold),
         int(LinearSolveStatus.RESIDUAL_TOO_LARGE),
         backend.status,
     )
@@ -2000,6 +2327,7 @@ def _solve_prepared_transformed(
     value_finite = (
         jnp.all(jnp.isfinite(canonical_value), axis=-2)
         & jnp.isfinite(residual_norm)
+        & jnp.isfinite(convergence_measure)
         & jnp.isfinite(rhs_norm)
         & jnp.isfinite(threshold)
     )

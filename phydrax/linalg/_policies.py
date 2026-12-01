@@ -12,7 +12,7 @@ from typing import Any, Literal, TypeAlias
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array, core as jax_core
-from jax.typing import DTypeLike
+from jax.typing import ArrayLike, DTypeLike
 
 from .._dtype_names import precision_dtype_name
 from .._execution_resources import ExecutionGroupSpec
@@ -40,6 +40,11 @@ DifferentiationMode: TypeAlias = Literal[
 ]
 DerivativeSolveRoute: TypeAlias = Literal["krylov", "primal-factors"]
 KrylovOrthogonalization: TypeAlias = Literal["cgs2", "mgs2"]
+ResidualScalingKind: TypeAlias = Literal[
+    "rhs-norm",
+    "initial-residual",
+    "l1-mean-shifted",
+]
 PrecisionDType: TypeAlias = Literal[
     "float16",
     "bfloat16",
@@ -578,10 +583,29 @@ class GeneralizedLSMR(AbstractLinearMethod):
         return "generalized-lsmr"
 
 
+def _validate_int_bound(
+    value: int,
+    name: str,
+    /,
+    *,
+    minimum: int,
+    kind_description: str,
+    bound_description: str,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a {kind_description} integer.")
+    if value < minimum:
+        raise ValueError(f"{name} must be {bound_description}.")
+    return value
+
+
 class TolerancePolicy(StrictModule):
     relative: float = eqx.field(static=True)
     absolute: float = eqx.field(static=True)
     max_steps: int | None = eqx.field(static=True)
+    residual_scaling: ResidualScalingKind = eqx.field(static=True)
+    min_steps: int = eqx.field(static=True)
+    check_frequency: int = eqx.field(static=True)
 
     def __init__(
         self,
@@ -589,6 +613,9 @@ class TolerancePolicy(StrictModule):
         relative: float = 1e-8,
         absolute: float = 1e-10,
         max_steps: int | None = None,
+        residual_scaling: ResidualScalingKind = "rhs-norm",
+        min_steps: int = 0,
+        check_frequency: int = 1,
     ) -> None:
         relative_ = float(relative)
         absolute_ = float(absolute)
@@ -602,9 +629,29 @@ class TolerancePolicy(StrictModule):
             raise ValueError("Tolerances must be finite and non-negative.")
         if steps is not None and steps < 1:
             raise ValueError("max_steps must be positive or None.")
+        scaling = parse(residual_scaling, ResidualScalingKind, "residual_scaling")
+        min_steps_ = _validate_int_bound(
+            min_steps,
+            "min_steps",
+            minimum=0,
+            kind_description="non-negative",
+            bound_description="non-negative",
+        )
+        check_frequency_ = _validate_int_bound(
+            check_frequency,
+            "check_frequency",
+            minimum=1,
+            kind_description="positive",
+            bound_description="positive",
+        )
+        if steps is not None and min_steps_ > steps:
+            raise ValueError("min_steps cannot exceed max_steps.")
         self.relative = relative_
         self.absolute = absolute_
         self.max_steps = steps
+        self.residual_scaling = scaling
+        self.min_steps = min_steps_
+        self.check_frequency = check_frequency_
 
 
 class LinearSolveControl(StrictModule):
@@ -613,6 +660,7 @@ class LinearSolveControl(StrictModule):
     relative_tolerance: Array | None
     absolute_tolerance: Array | None
     maximum_steps: Array | None
+    minimum_steps: Array | None
 
     def __init__(
         self,
@@ -620,6 +668,7 @@ class LinearSolveControl(StrictModule):
         relative_tolerance: Any | None = None,
         absolute_tolerance: Any | None = None,
         maximum_steps: Any | None = None,
+        minimum_steps: ArrayLike | None = None,
     ) -> None:
         self.relative_tolerance = _runtime_tolerance(
             relative_tolerance,
@@ -629,7 +678,20 @@ class LinearSolveControl(StrictModule):
             absolute_tolerance,
             "absolute_tolerance",
         )
-        self.maximum_steps = _runtime_maximum_steps(maximum_steps)
+        maximum = _runtime_maximum_steps(maximum_steps)
+        minimum = _runtime_minimum_steps(minimum_steps)
+        if minimum is not None and maximum is not None:
+            invalid = minimum > maximum
+            if isinstance(invalid, jax_core.Tracer):
+                minimum = eqx.error_if(
+                    minimum,
+                    invalid,
+                    "minimum_steps cannot exceed maximum_steps.",
+                )
+            elif bool(invalid):
+                raise ValueError("minimum_steps cannot exceed maximum_steps.")
+        self.maximum_steps = maximum
+        self.minimum_steps = minimum
 
 
 def _runtime_tolerance(value: Any | None, name: str, /) -> Array | None:
@@ -669,6 +731,22 @@ def _runtime_maximum_steps(value: Any | None, /) -> Array | None:
         return eqx.error_if(scalar, invalid, "maximum_steps must be positive.")
     if bool(invalid):
         raise ValueError("maximum_steps must be positive.")
+    return scalar
+
+
+def _runtime_minimum_steps(value: ArrayLike | None, /) -> Array | None:
+    if value is None:
+        return None
+    scalar = jnp.asarray(value)
+    if scalar.ndim != 0:
+        raise ValueError("minimum_steps must be scalar or None.")
+    if not jnp.issubdtype(scalar.dtype, jnp.integer):
+        raise TypeError("minimum_steps must have an integer dtype.")
+    invalid = scalar < 0
+    if isinstance(invalid, jax_core.Tracer):
+        return eqx.error_if(scalar, invalid, "minimum_steps must be non-negative.")
+    if bool(invalid):
+        raise ValueError("minimum_steps must be non-negative.")
     return scalar
 
 
@@ -1093,6 +1171,7 @@ __all__ = [
     "RecyclingExtraction",
     "RecyclingPolicy",
     "RecyclingRefresh",
+    "ResidualScalingKind",
     "SolveResourcePolicy",
     "SparseCholesky",
     "SparseLDLT",

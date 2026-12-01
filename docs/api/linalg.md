@@ -703,7 +703,29 @@ The control values may be traced scalars. They cannot increase
 `TolerancePolicy.max_steps`, alter a plan, rebuild prepared state, or change
 provenance identity. Nonempty controls are capability-rejected for providers whose
 compiled loop cannot honor them. This is the solver-facing contract used by adaptive
-inexact Newton methods.
+inexact Newton methods and segregated outer sweeps (`LinearSolveControl.minimum_steps`
+can dynamically enforce a lower iteration bound up to `maximum_steps` without
+recompilation).
+
+`TolerancePolicy` also supports three residual scaling modes via
+`ResidualScalingKind`:
+
+- `"rhs-norm"` (default): Hilbert pairing norm `||r||_H <= atol + rtol * ||b||_H`.
+- `"initial-residual"`: relative reduction from the warm-started initial residual
+  `||r||_H <= atol + rtol * ||b - A x_0||_H`.
+- `"l1-mean-shifted"`: shift-invariant coordinate L1 scaling
+  `||r||_1 / norm_factor <= max(atol, rtol * init_scaled)` where
+  `norm_factor = ||(b - A x_bar) - r_0||_1 + ||b - A x_bar||_1 + floor` (requiring
+  one extra SpMV `A x_bar` on the constant mean vector `x_bar` before the Krylov
+  loop).
+
+Static `min_steps >= 0` and `check_frequency >= 1` control the earliest eligible
+stopping step and how frequently convergence is checked inside native Krylov loops.
+Post-solve runtime certification stays in exact lockstep with the active
+`residual_scaling` mode. Non-default `residual_scaling`, `min_steps > 0`, and
+`check_frequency > 1` are admitted for `"native-krylov"` linear-system plans and
+refused fail-closed for direct providers, external backends, recycling plans, and
+least-squares/minimum-norm problems.
 
 ### Mixed precision and refinement
 
@@ -1587,6 +1609,27 @@ it. Symbolic sparse-product reuse requires the retained route map; a mode name
 never licenses stale coarse values.
 
 
+`PairwiseAggregationHierarchyBuilder` builds unsmoothed piecewise-constant
+injection hierarchies by multi-pass merged pairwise matching
+(`PairwiseAggregationPolicy(merge_levels=2, matching_strategy="heavy-edge" | "notay-double")`).
+Each coarsening level composes `merge_levels` deterministic heavy-edge pairwise
+matching passes purely by integer index composition on host (zero intermediate
+`P_1 P_2` sparse matrix products), yielding near-1.0 operator complexity and
+low memory overhead on 3D anisotropic elliptic and pressure-Poisson matrices.
+It supports all four `MultigridRefreshMode` policies, nodal `block_size > 1`,
+and cumulative complexity/storage refusal bounds, recording
+`prolongation_spectral_radii=()`.
+
+`MultigridCyclePolicy("v", coarse_correction_scaling="rayleigh-jacobi")`
+activates Rayleigh–Jacobi coarse-correction scaling: each prolonged coarse
+correction `d = P e_c` is scaled by `sf = <d, r> / <d, A d>` and fused with one
+Jacobi correction on the remaining defect `r - sf A d` using the per-level
+`coarse_scale_inv_diagonal`. Because `sf` depends nonlinearly on the incoming
+residual `r`, `MultigridPreconditioner` certifies
+`PreconditionerProperties(linear=False, stationary=False, self_adjoint=False, positive_definite=False)`
+so planning automatically admits `FGMRES` and standalone multigrid while
+refusing rigid `PCG`, `MINRES`, `GMRES`, and `BiCGStab`.
+
 `multigrid_hierarchy_from_pyamg` is an optional host-only converter. It consumes
 a supplied PyAMG multilevel solver, converts its SciPy level and transfer
 matrices into canonical Phydrax sparse operators, prepares JAX Jacobi smoothers
@@ -1803,7 +1846,11 @@ memory mode:
   Local rows form disjoint contiguous nonempty intervals from the existing
   `DistributedCoordinateLayout`; columns are global int32 coordinates.
   Unequal row counts are unpadded. Global JAX row-sharded arrays are not
-  reinterpreted as rank-local storage.
+  reinterpreted as rank-local storage. `DistributedCSRStorage` precomputes
+  local `row_indices` once at construction, and the native distributed CSR
+  exchange caches off-diagonal MPI exchange patterns and reusable scratch
+  buffers per `(lease_id, structure_id)` for the lifetime of the collective
+  lease, releasing them deterministically on lease retirement.
 
 ```python
 mg_method = phx.linalg.SparseLDLT(
@@ -3477,6 +3524,10 @@ runtime.
 
 ---
 
+::: phydrax.linalg.ResidualScalingKind
+
+---
+
 ::: phydrax.linalg.RankPolicy
 
 ---
@@ -3782,6 +3833,22 @@ runtime.
 ---
 
 ::: phydrax.linalg.SmoothedAggregationHierarchyBuilder
+
+---
+
+::: phydrax.linalg.CoarseCorrectionScalingKind
+
+---
+
+::: phydrax.linalg.PairwiseMatchingKind
+
+---
+
+::: phydrax.linalg.PairwiseAggregationPolicy
+
+---
+
+::: phydrax.linalg.PairwiseAggregationHierarchyBuilder
 
 ---
 

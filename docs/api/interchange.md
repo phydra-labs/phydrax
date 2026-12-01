@@ -930,3 +930,18 @@ for lifecycle, capabilities, unsupported features, and ownership.
 ::: phydrax.interchange.helics
     options:
       members: true
+
+## OpenFOAM polyMesh finite-volume bridge
+
+`unstructured_fv_plan_from_openfoam` translates a validated `OpenFoamImportResult`
+into an `OpenFoamFiniteVolumeBridge`, mapping OpenFOAM global face IDs to local
+polyhedral/tetrahedral facet rows, aligning `OpenFoamBoundaryPatch` metadata with
+`UnstructuredFiniteVolumePlan.patch_names` (including zero-face patches), and
+retaining mutual-inverse cell permutations for lossless `volScalarField` and
+`volVectorField` conversion.
+
+::: phydrax.interchange.OpenFoamFiniteVolumeBridge
+
+---
+
+::: phydrax.interchange.unstructured_fv_plan_from_openfoam

@@ -63,6 +63,10 @@ def solve_recycled(
     """Solve one right-hand side and return an updated GCRO-DR space."""
     if control is not None and not isinstance(control, LinearSolveControl):
         raise TypeError("control must be a LinearSolveControl or None.")
+    if control is not None and control.minimum_steps is not None:
+        raise ValueError(
+            "LinearSolveControl.minimum_steps is not supported with RecyclingPolicy."
+        )
     from ._runtime import _attach_terminal_linear_iteration, prepare
 
     if isinstance(prepared_or_problem, PreparedLinearSolve):
@@ -163,7 +167,10 @@ def _solve_recycled(
     refresh: RecyclingRefresh,
     control: LinearSolveControl | None = None,
 ) -> RecycledLinearSolveResult:
-
+    if control is not None and control.minimum_steps is not None:
+        raise ValueError(
+            "LinearSolveControl.minimum_steps is not supported with RecyclingPolicy."
+        )
     extraction_ = _validate_extraction(extraction)
     refresh_ = _validate_refresh(refresh)
     _validate_prepared(prepared)

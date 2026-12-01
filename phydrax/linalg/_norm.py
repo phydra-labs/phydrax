@@ -5,11 +5,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import final
+from typing import assert_never, final
 
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.typing import DTypeLike
+
+from ._policies import ResidualScalingKind
 
 
 @final
@@ -96,3 +99,121 @@ def _safe_sqrt(value: Array, /) -> Array:
     positive = value > zero
     clamped = jnp.where(jnp.isnan(value), value, zero)
     return jnp.where(positive, jnp.sqrt(jnp.where(positive, value, one)), clamped)
+
+
+def _safe_abs(value: Array, /) -> Array:
+    """Elementwise magnitude ``|value|`` with finite zero derivative at zero."""
+    zero_in = jnp.asarray(0, dtype=value.dtype)
+    one_in = jnp.asarray(1, dtype=value.dtype)
+    zero_out = jnp.asarray(0, dtype=value.real.dtype)
+    nonzero = value != zero_in
+    return jnp.where(nonzero, jnp.abs(jnp.where(nonzero, value, one_in)), zero_out)
+
+
+def _l1_norm_floor(dtype: DTypeLike, /) -> Array:
+    """Precision-appropriate positive denominator floor for L1 residual scaling."""
+    real_dtype = jnp.empty((), dtype=dtype).real.dtype
+    if real_dtype == jnp.dtype(jnp.float64):
+        value = 1e-20
+    elif real_dtype == jnp.dtype(jnp.float32):
+        value = 1e-12
+    else:
+        value = 1e-6
+    return jnp.asarray(value, dtype=real_dtype)
+
+
+def coordinate_l1_norm(
+    vector: Array,
+    *,
+    collective_sum: Callable[[Array], Array] | None = None,
+) -> Array:
+    """Compute the AD-safe coordinate L1 norm ``sum_i |vector_i|``."""
+    total = jnp.sum(_safe_abs(vector), dtype=vector.real.dtype)
+    if collective_sum is not None:
+        total = collective_sum(total)
+    return total
+
+
+def l1_mean_shifted_norm_factor(
+    action: Callable[[Array], Array],
+    rhs: Array,
+    initial_guess: Array,
+    initial_residual: Array,
+    *,
+    collective_sum: Callable[[Array], Array] | None = None,
+    global_size: int | None = None,
+) -> Array:
+    """Compute the shift-invariant L1 normalization factor with one operator action.
+
+    For ``x_bar = mean(initial_guess) * 1`` and ``r_0 = rhs - A x_0``, uses the
+    identity ``A x_0 - A x_bar = (rhs - A x_bar) - r_0`` to evaluate
+    ``||A x_0 - A x_bar||_1 + ||rhs - A x_bar||_1 + floor`` without a second SpMV.
+    """
+    size = initial_guess.size if global_size is None else global_size
+    if size == 0:
+        mean_value = jnp.asarray(0, dtype=initial_guess.dtype)
+    else:
+        local_sum = jnp.sum(initial_guess, dtype=initial_guess.dtype)
+        total_sum = local_sum if collective_sum is None else collective_sum(local_sum)
+        mean_value = total_sum / jnp.asarray(size, dtype=initial_guess.dtype)
+    x_bar = jnp.full_like(initial_guess, mean_value)
+    a_xbar = action(x_bar)
+    b_minus = rhs - a_xbar
+    ax_minus = b_minus - initial_residual
+    floor = _l1_norm_floor(rhs.real.dtype)
+    return (
+        coordinate_l1_norm(ax_minus, collective_sum=collective_sum)
+        + coordinate_l1_norm(b_minus, collective_sum=collective_sum)
+        + floor
+    )
+
+
+def residual_measure(
+    scaling: ResidualScalingKind,
+    residual: Array,
+    *,
+    inner: Callable[[Array, Array], Array] | None = None,
+    norm_factor: Array | None = None,
+    collective_sum: Callable[[Array], Array] | None = None,
+) -> Array:
+    """Compute the scalar residual convergence quantity for ``scaling``."""
+    match scaling:
+        case "rhs-norm" | "initial-residual":
+            return scaled_norm(residual, inner)
+        case "l1-mean-shifted":
+            if norm_factor is None:
+                raise ValueError("l1-mean-shifted residual measure requires norm_factor.")
+            l1_norm = coordinate_l1_norm(residual, collective_sum=collective_sum)
+            zero = jnp.asarray(0, dtype=l1_norm.dtype)
+            one = jnp.asarray(1, dtype=l1_norm.dtype)
+            valid_factor = jnp.isfinite(norm_factor) & (norm_factor > zero)
+            safe_factor = jnp.where(valid_factor, norm_factor, one)
+            nan = jnp.asarray(jnp.nan, dtype=l1_norm.dtype)
+            return jnp.where(valid_factor, l1_norm / safe_factor, nan)
+        case _:
+            assert_never(scaling)
+
+
+def convergence_threshold(
+    scaling: ResidualScalingKind,
+    *,
+    atol: Array,
+    rtol: Array,
+    rhs_norm: Array,
+    init_measure: Array,
+    norm_factor: Array | None = None,
+) -> Array:
+    """Compute the scalar convergence threshold for ``scaling``."""
+    match scaling:
+        case "rhs-norm":
+            return atol + rtol * rhs_norm
+        case "initial-residual":
+            return atol + rtol * init_measure
+        case "l1-mean-shifted":
+            threshold = jnp.maximum(atol, rtol * init_measure)
+            if norm_factor is None:
+                return threshold
+            nan = jnp.asarray(jnp.nan, dtype=threshold.dtype)
+            return jnp.where(jnp.isfinite(norm_factor), threshold, nan)
+        case _:
+            assert_never(scaling)

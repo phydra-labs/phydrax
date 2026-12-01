@@ -28,7 +28,17 @@ from ..._strict import StrictModule
 from ...ein import contract
 from ...typing import parse
 from .._certificates import KernelCertificate
-from .._norm import _safe_sqrt, scaled_norm
+from .._norm import (
+    _l1_norm_floor,
+    _safe_abs,
+    _safe_sqrt,
+    CollectiveInner,
+    convergence_threshold,
+    coordinate_l1_norm,
+    l1_mean_shifted_norm_factor,
+    residual_measure,
+    scaled_norm,
+)
 from .._operators import AbstractLinearOperator
 from .._plans import _certified_rank, LinearSolvePlan
 from .._policies import (
@@ -44,6 +54,7 @@ from .._policies import (
     PCG,
     PrecisionDType,
     ProjectedPCG,
+    ResidualScalingKind,
 )
 from .._preconditioners import AbstractPreconditioner
 from .._problems import AbstractLinearProblem, LeastSquaresProblem, MinimumNormProblem
@@ -439,13 +450,358 @@ def prepare_native_krylov(
     return NativeKrylovState(problem, preconditioner)
 
 
+class _ConvergenceContext(NamedTuple):
+    rhs_norm: Array
+    init_measure: Array
+    threshold: Array
+    norm_factor: Array | None
+    norm_factor_actions: int
+
+
+def _check_eligible(
+    completed: Array,
+    min_steps: Array,
+    check_frequency: int,
+    step_limit: Array,
+    /,
+) -> Array:
+    """Whether 1-based iteration ``completed`` may test and accept convergence."""
+    after_min = completed >= min_steps
+    if check_frequency == 1:
+        return after_min
+    cadence = jnp.asarray(check_frequency, dtype=jnp.int32)
+    on_cadence = (completed % cadence) == jnp.asarray(0, dtype=jnp.int32)
+    return after_min & (on_cadence | (completed >= step_limit))
+
+
+def _prepare_convergence(
+    action: _Action,
+    rhs: Array,
+    initial: Array,
+    initial_residual: Array,
+    inner: _Inner,
+    relative: Array,
+    absolute: Array,
+    residual_scaling: ResidualScalingKind,
+    /,
+) -> _ConvergenceContext:
+    rhs_norm = scaled_norm(rhs, inner)
+    match residual_scaling:
+        case "rhs-norm" | "initial-residual":
+            init_measure = scaled_norm(initial_residual, inner)
+            norm_factor: Array | None = None
+            norm_factor_actions = 0
+        case "l1-mean-shifted":
+            if isinstance(inner, CollectiveInner):
+                raise ValueError(
+                    "l1-mean-shifted residual scaling requires explicit collective_sum "
+                    "and global_size for CollectiveInner."
+                )
+            norm_factor = l1_mean_shifted_norm_factor(
+                action, rhs, initial, initial_residual
+            )
+            init_measure = residual_measure(
+                residual_scaling,
+                initial_residual,
+                inner=inner,
+                norm_factor=norm_factor,
+            )
+            norm_factor_actions = 1
+        case _:
+            assert_never(residual_scaling)
+    threshold = convergence_threshold(
+        residual_scaling,
+        atol=absolute,
+        rtol=relative,
+        rhs_norm=rhs_norm,
+        init_measure=init_measure,
+        norm_factor=norm_factor,
+    )
+    return _ConvergenceContext(
+        rhs_norm=rhs_norm,
+        init_measure=init_measure,
+        threshold=threshold,
+        norm_factor=norm_factor,
+        norm_factor_actions=norm_factor_actions,
+    )
+
+
+def _batched_residual_measure(
+    residual_scaling: ResidualScalingKind,
+    residual: Array,
+    batched_norm: Callable[[Array], Array],
+    norm_factor: Array | None,
+    /,
+) -> Array:
+    match residual_scaling:
+        case "rhs-norm" | "initial-residual":
+            return batched_norm(residual)
+        case "l1-mean-shifted":
+            if norm_factor is None:
+                raise ValueError("l1-mean-shifted residual measure requires norm_factor.")
+            return jax.vmap(
+                lambda col, nf: residual_measure(residual_scaling, col, norm_factor=nf),
+                in_axes=(1, 0),
+            )(residual, norm_factor)
+        case _:
+            assert_never(residual_scaling)
+
+
+def _prepare_batched_convergence(
+    batched_action: Callable[[Array], Array],
+    rhs: Array,
+    initial: Array,
+    initial_residual: Array,
+    batched_norm: Callable[[Array], Array],
+    relative: Array,
+    absolute: Array,
+    residual_scaling: ResidualScalingKind,
+    /,
+    *,
+    inner: _Inner | None = None,
+) -> _ConvergenceContext:
+    rhs_norm = batched_norm(rhs)
+    match residual_scaling:
+        case "rhs-norm" | "initial-residual":
+            init_measure = batched_norm(initial_residual)
+            norm_factor: Array | None = None
+            norm_factor_actions = 0
+        case "l1-mean-shifted":
+            if isinstance(inner, CollectiveInner):
+                raise ValueError(
+                    "l1-mean-shifted residual scaling requires explicit collective_sum "
+                    "and global_size for CollectiveInner."
+                )
+            if initial.shape[0] == 0:
+                x_bar = jnp.zeros_like(initial)
+            else:
+                column_mean = jnp.sum(initial, axis=0, dtype=initial.dtype) / jnp.asarray(
+                    initial.shape[0], dtype=initial.dtype
+                )
+                x_bar = jnp.broadcast_to(column_mean[None, :], initial.shape)
+            a_xbar = batched_action(x_bar)
+            b_minus = rhs - a_xbar
+            ax_minus = b_minus - initial_residual
+            floor = _l1_norm_floor(rhs.real.dtype)
+            norm_factor = (
+                jax.vmap(coordinate_l1_norm, in_axes=1)(ax_minus)
+                + jax.vmap(coordinate_l1_norm, in_axes=1)(b_minus)
+                + floor
+            )
+            init_measure = _batched_residual_measure(
+                residual_scaling, initial_residual, batched_norm, norm_factor
+            )
+            norm_factor_actions = 1
+        case _:
+            assert_never(residual_scaling)
+    threshold = jax.vmap(
+        lambda rn, im, nf: convergence_threshold(
+            residual_scaling,
+            atol=absolute,
+            rtol=relative,
+            rhs_norm=rn,
+            init_measure=im,
+            norm_factor=nf,
+        ),
+        in_axes=(0, 0, None if norm_factor is None else 0),
+    )(rhs_norm, init_measure, norm_factor)
+    return _ConvergenceContext(
+        rhs_norm=rhs_norm,
+        init_measure=init_measure,
+        threshold=threshold,
+        norm_factor=norm_factor,
+        norm_factor_actions=norm_factor_actions,
+    )
+
+
+def _step_convergence_flags(
+    eligible: Array,
+    invalid: Array,
+    measure: Array,
+    threshold: Array,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Classify step convergence vs lucky no-op vs hard breakdown."""
+    raw_converged = (eligible | invalid) & (measure <= threshold)
+    converged = eligible & raw_converged
+    lucky_noop = invalid & raw_converged & ~eligible
+    hard_breakdown = invalid & ~raw_converged
+    return converged, lucky_noop, hard_breakdown
+
+
+def _finalize_breakdown(
+    breakdown: Array,
+    final_measure: Array,
+    threshold: Array,
+    residual_scaling: ResidualScalingKind,
+    /,
+) -> Array:
+    """Record true-residual convergence in breakdown status for scaled solvers."""
+    match residual_scaling:
+        case "rhs-norm":
+            return breakdown
+        case "initial-residual" | "l1-mean-shifted":
+            converged = (
+                jnp.isfinite(final_measure)
+                & jnp.isfinite(threshold)
+                & (final_measure <= threshold)
+            )
+            non_blocking = (breakdown == int(KrylovBreakdownStatus.NONE)) | (
+                breakdown == int(KrylovBreakdownStatus.HAPPY)
+            )
+            return jnp.where(
+                non_blocking,
+                jnp.where(
+                    converged,
+                    int(KrylovBreakdownStatus.HAPPY),
+                    int(KrylovBreakdownStatus.NONE),
+                ),
+                breakdown,
+            ).astype(jnp.int32)
+        case _:
+            assert_never(residual_scaling)
+
+
+def _safe_hypot(left: Array, right: Array, /) -> Array:
+    """AD-safe Euclidean hypotenuse with zero derivative at ``(0, 0)``."""
+    zero = jnp.asarray(0, dtype=left.dtype)
+    one = jnp.asarray(1, dtype=left.dtype)
+    nonzero = (left != zero) | (right != zero)
+    return jnp.where(
+        nonzero,
+        jnp.hypot(jnp.where(nonzero, left, one), jnp.where(nonzero, right, zero)),
+        zero,
+    )
+
+
+def _arnoldi_residual_vector(
+    basis: Array,
+    cosines: Array,
+    sines: Array,
+    reduced_rhs: Array,
+    local_index: Array,
+    *,
+    restart: int,
+    fixed_trip: bool,
+) -> Array:
+    """Reconstruct ``r_j = V_{j+1} Q_j^H (g_{j+1} e_{j+1})`` without an SpMV."""
+    dtype = reduced_rhs.dtype
+    coefficients = jnp.zeros((restart + 1,), dtype=dtype)
+    coefficients = coefficients.at[local_index + 1].set(reduced_rhs[local_index + 1])
+
+    def apply_inverse_rotation(step_index: Array, coeffs: Array) -> Array:
+        if fixed_trip:
+            rotation_index = (restart - 1) - step_index
+            active = rotation_index <= local_index
+        else:
+            rotation_index = local_index - step_index
+            active = jnp.asarray(True)
+        upper = coeffs[rotation_index]
+        lower = coeffs[rotation_index + 1]
+        cosine = cosines[rotation_index].astype(dtype)
+        sine = sines[rotation_index]
+        updated = coeffs.at[rotation_index].set(cosine * upper - sine * lower)
+        updated = updated.at[rotation_index + 1].set(
+            jnp.conj(sine) * upper + cosine * lower
+        )
+        if fixed_trip:
+            return jnp.where(active, updated, coeffs)
+        return updated
+
+    coefficients = jax.lax.fori_loop(
+        0,
+        restart if fixed_trip else local_index + 1,
+        apply_inverse_rotation,
+        coefficients,
+    )
+    return contract("k,kn->n", coefficients, basis.astype(dtype))
+
+
+def _fgmres_step_measure(
+    residual_scaling: ResidualScalingKind,
+    estimated_norm: Array,
+    eligible: Array,
+    basis: Array,
+    cosines: Array,
+    sines: Array,
+    reduced_rhs: Array,
+    local_index: Array,
+    context: _ConvergenceContext,
+    inner: _Inner,
+    *,
+    restart: int,
+    fixed_trip: bool,
+    check_frequency: int,
+) -> Array:
+    match residual_scaling:
+        case "rhs-norm" | "initial-residual":
+            return estimated_norm
+        case "l1-mean-shifted":
+
+            def compute_l1() -> Array:
+                arnoldi_r = _arnoldi_residual_vector(
+                    basis,
+                    cosines,
+                    sines,
+                    reduced_rhs,
+                    local_index,
+                    restart=restart,
+                    fixed_trip=fixed_trip,
+                )
+                return residual_measure(
+                    residual_scaling,
+                    arnoldi_r,
+                    inner=inner,
+                    norm_factor=context.norm_factor,
+                )
+
+            if check_frequency == 1:
+                return compute_l1()
+            return jax.lax.cond(
+                eligible,
+                compute_l1,
+                lambda: jnp.asarray(jnp.inf, dtype=estimated_norm.dtype),
+            )
+        case _:
+            assert_never(residual_scaling)
+
+
+def _minres_estimate_nominated(
+    residual_scaling: ResidualScalingKind,
+    residual_estimate: Array,
+    context: _ConvergenceContext,
+    absolute: Array,
+    relative: Array,
+    beta_one: Array,
+    completed: Array,
+    step_limit: Array,
+    /,
+) -> Array:
+    match residual_scaling:
+        case "rhs-norm" | "initial-residual":
+            return residual_estimate <= context.threshold
+        case "l1-mean-shifted":
+            if context.norm_factor is None:
+                raise ValueError(
+                    "l1-mean-shifted MINRES nomination requires norm_factor."
+                )
+            norm_factor = context.norm_factor
+            return (
+                (residual_estimate <= context.threshold * norm_factor)
+                | (residual_estimate <= jnp.maximum(absolute, relative) * beta_one)
+                | (completed >= step_limit)
+            )
+        case _:
+            assert_never(residual_scaling)
+
+
 def _runtime_controls(
     problem: Any,
     plan: LinearSolvePlan,
     control: LinearSolveControl | None,
     dtype: Any,
     /,
-) -> tuple[Array, Array, Array, int]:
+) -> tuple[Array, Array, Array, int, Array, int, ResidualScalingKind]:
     # The planned bound fixes loop/basis structure; each invocation may only
     # tighten it.
     tolerance = plan.policy.tolerance
@@ -488,7 +844,27 @@ def _runtime_controls(
         max_steps > structural_max_steps,
         "Runtime maximum_steps cannot exceed the prepared structural limit.",
     ).astype(jnp.int32)
-    return relative, absolute, max_steps, structural_max_steps
+    min_steps = jnp.asarray(
+        (
+            tolerance.min_steps
+            if control is None or control.minimum_steps is None
+            else control.minimum_steps
+        ),
+    )
+    min_steps = eqx.error_if(
+        min_steps,
+        min_steps > max_steps,
+        "Runtime minimum_steps cannot exceed maximum_steps.",
+    ).astype(jnp.int32)
+    return (
+        relative,
+        absolute,
+        max_steps,
+        structural_max_steps,
+        min_steps,
+        tolerance.check_frequency,
+        tolerance.residual_scaling,
+    )
 
 
 def solve_native_krylov(
@@ -507,6 +883,22 @@ def solve_native_krylov(
     if control is not None and not isinstance(control, LinearSolveControl):
         raise TypeError("control must be a LinearSolveControl or None.")
     problem = state.problem
+    if (
+        control is not None
+        and control.minimum_steps is not None
+        and isinstance(problem, (LeastSquaresProblem, MinimumNormProblem))
+    ):
+        raise ValueError(
+            "LinearSolveControl.minimum_steps is only supported for LinearSystem solves."
+        )
+    if (
+        control is not None
+        and control.minimum_steps is not None
+        and plan.policy.recycling is not None
+    ):
+        raise ValueError(
+            "LinearSolveControl.minimum_steps is not supported with RecyclingPolicy."
+        )
     if plan.policy.differentiation.mode == "rhs-only":
         problem = jax.tree.map(
             lambda value: jax.lax.stop_gradient(value) if eqx.is_array(value) else value,
@@ -519,6 +911,9 @@ def solve_native_krylov(
         absolute_tolerance,
         maximum_steps,
         structural_maximum_steps,
+        minimum_steps,
+        check_frequency,
+        residual_scaling,
     ) = _runtime_controls(problem, plan, control, rhs.real.dtype)
     guesses = (
         jnp.zeros((problem.operator.source.size, rhs.shape[1]), dtype=rhs.dtype)
@@ -550,6 +945,9 @@ def solve_native_krylov(
                 absolute=absolute_tolerance,
                 max_steps=maximum_steps,
                 structural_max_steps=structural_maximum_steps,
+                min_steps=minimum_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 iteration=inner_plan,
                 iteration_state=observed_state,
             )
@@ -565,6 +963,9 @@ def solve_native_krylov(
                 absolute=absolute_tolerance,
                 max_steps=maximum_steps,
                 structural_max_steps=structural_maximum_steps,
+                min_steps=minimum_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 iteration=inner_plan,
                 iteration_state=observed_state,
             )
@@ -580,6 +981,9 @@ def solve_native_krylov(
                 absolute=absolute_tolerance,
                 max_steps=maximum_steps,
                 structural_max_steps=structural_maximum_steps,
+                min_steps=minimum_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 iteration=inner_plan,
                 iteration_state=observed_state,
             )
@@ -595,6 +999,9 @@ def solve_native_krylov(
                 absolute=absolute_tolerance,
                 max_steps=maximum_steps,
                 structural_max_steps=structural_maximum_steps,
+                min_steps=minimum_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 iteration=inner_plan,
                 iteration_state=observed_state,
             )
@@ -610,6 +1017,9 @@ def solve_native_krylov(
                 absolute=absolute_tolerance,
                 max_steps=maximum_steps,
                 structural_max_steps=structural_maximum_steps,
+                min_steps=minimum_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 iteration=inner_plan,
                 iteration_state=observed_state,
             )
@@ -625,6 +1035,9 @@ def solve_native_krylov(
                 absolute=absolute_tolerance,
                 max_steps=maximum_steps,
                 structural_max_steps=structural_maximum_steps,
+                min_steps=minimum_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 iteration=inner_plan,
                 iteration_state=observed_state,
             )
@@ -673,6 +1086,9 @@ def solve_native_krylov(
             absolute=absolute_tolerance,
             max_steps=maximum_steps,
             structural_max_steps=structural_maximum_steps,
+            min_steps=minimum_steps,
+            check_frequency=check_frequency,
+            residual_scaling=residual_scaling,
             driver=_loop_driver(plan),
         )
         updated_iteration_state = iteration_state
@@ -702,11 +1118,18 @@ def solve_native_krylov(
     rhs_norms = jax.vmap(
         lambda column: _space_norm(problem.operator.target, column), in_axes=1
     )(rhs)
-    converged = residual <= tolerance[1] + tolerance[0] * rhs_norms
     if isinstance(problem, LeastSquaresProblem):
         # LSMR reports HAPPY only after its true stationarity residual met
         # absolute + relative ||A* b|| or its roundoff floor at the returned point.
         converged = breakdown == int(KrylovBreakdownStatus.HAPPY)
+    else:
+        match residual_scaling:
+            case "rhs-norm":
+                converged = residual <= tolerance[1] + tolerance[0] * rhs_norms
+            case "initial-residual" | "l1-mean-shifted":
+                converged = breakdown == int(KrylovBreakdownStatus.HAPPY)
+            case _:
+                assert_never(residual_scaling)
     status = jnp.full(rhs_norms.shape, int(LinearSolveStatus.SUCCESS), dtype=jnp.int32)
     status = jnp.where(
         ~converged,
@@ -840,6 +1263,9 @@ def _square_solve(
     absolute: Array,
     max_steps: Array,
     structural_max_steps: int,
+    min_steps: Array,
+    check_frequency: int,
+    residual_scaling: ResidualScalingKind,
     iteration: IterationPlan | None = None,
     iteration_state: IterationRuntimeState | None = None,
 ) -> _SolveResult:
@@ -871,6 +1297,8 @@ def _square_solve(
         )
         method = "pcg"
 
+    extra_actions = 1 if residual_scaling == "l1-mean-shifted" else 0
+
     def run(selected_action: _Action, target: Array) -> _SolveResult:
         if method == "pcg":
             value, pcg_auxiliary, next_iteration_state = _pcg_raw(
@@ -883,12 +1311,15 @@ def _square_solve(
                 tolerance[0],
                 tolerance[1],
                 step_limit=max_steps,
+                min_steps=min_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 driver=driver,
                 iteration=iteration,
                 iteration_state=iteration_state,
             )
             auxiliary = pcg_auxiliary[:5]
-            matvec_count = auxiliary[0] + pcg_auxiliary[5] + 2
+            matvec_count = auxiliary[0] + pcg_auxiliary[5] + 2 + extra_actions
         elif method == "bicgstab":
             value, bicgstab_auxiliary, next_iteration_state = _bicgstab_raw(
                 selected_action,
@@ -900,6 +1331,9 @@ def _square_solve(
                 tolerance[0],
                 tolerance[1],
                 step_limit=max_steps,
+                min_steps=min_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 driver=driver,
                 iteration=iteration,
                 iteration_state=iteration_state,
@@ -917,12 +1351,15 @@ def _square_solve(
                 tolerance[0],
                 tolerance[1],
                 step_limit=max_steps,
+                min_steps=min_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 driver=driver,
                 iteration=iteration,
                 iteration_state=iteration_state,
             )
             auxiliary = minres_auxiliary[:5]
-            matvec_count = auxiliary[0] + minres_auxiliary[5] + 2
+            matvec_count = auxiliary[0] + minres_auxiliary[5] + 2 + extra_actions
         else:
             if method == "gmres":
                 selected_method = (
@@ -955,6 +1392,9 @@ def _square_solve(
                 tolerance[0],
                 tolerance[1],
                 step_limit=max_steps,
+                min_steps=min_steps,
+                check_frequency=check_frequency,
+                residual_scaling=residual_scaling,
                 driver=driver,
                 identity_preconditioner=preconditioner is None,
                 orthogonalization=selected_method.orthogonalization,
@@ -968,7 +1408,7 @@ def _square_solve(
             )
             auxiliary = cycle_auxiliary[:5]
             executed_cycles = cycle_auxiliary[5]
-            matvec_count = auxiliary[0] + executed_cycles + 1
+            matvec_count = auxiliary[0] + executed_cycles + 1 + extra_actions
         return (
             value,
             (
@@ -999,6 +1439,9 @@ def _square_pcg_batched(
     absolute: Array,
     max_steps: Array,
     structural_max_steps: int,
+    min_steps: Array,
+    check_frequency: int,
+    residual_scaling: ResidualScalingKind,
     driver: KrylovLoopDriver,
 ) -> _SolveResult:
     """Solve independent PCG lanes with one explicitly batched operator action."""
@@ -1036,6 +1479,9 @@ def _square_pcg_batched(
         relative,
         absolute,
         step_limit=max_steps,
+        min_steps=min_steps,
+        check_frequency=check_frequency,
+        residual_scaling=residual_scaling,
         driver=driver,
     )
     iterations, residual, normal_residual, condition, breakdown, action_count = (
@@ -1069,9 +1515,13 @@ def _pcg_batched_raw(
     absolute: Array,
     *,
     step_limit: Array,
+    min_steps: Array | None = None,
+    check_frequency: int = 1,
+    residual_scaling: ResidualScalingKind = "rhs-norm",
     driver: KrylovLoopDriver,
 ) -> _PCGBatchedResult:
     """Run independent PCG lanes while gating confirmation as one batch."""
+    min_steps_ = jnp.asarray(0, dtype=jnp.int32) if min_steps is None else min_steps
     batched_action = jax.vmap(action, in_axes=1, out_axes=1)
     batched_inner = jax.vmap(inner, in_axes=(1, 1), out_axes=0)
     batched_norm = jax.vmap(lambda column: scaled_norm(column, inner), in_axes=1)
@@ -1079,10 +1529,36 @@ def _pcg_batched_raw(
     residual = rhs - batched_action(initial)
     transformed = batched_precondition(residual, jnp.asarray(0, dtype=jnp.int32))
     rho = jnp.real(batched_inner(residual, transformed))
-    rhs_norm = batched_norm(rhs)
-    threshold = absolute + relative * rhs_norm
-    residual_norm = batched_norm(residual)
+    context = _prepare_batched_convergence(
+        batched_action,
+        rhs,
+        initial,
+        residual,
+        batched_norm,
+        relative,
+        absolute,
+        residual_scaling,
+        inner=inner,
+    )
+    measure_fn = lambda r_mat: _batched_residual_measure(
+        residual_scaling, r_mat, batched_norm, context.norm_factor
+    )
     lane_count = rhs.shape[1]
+    real_dtype = rhs.real.dtype
+    initial_finite = (
+        jnp.all(jnp.isfinite(initial), axis=0)
+        & jnp.isfinite(context.init_measure)
+        & jnp.isfinite(context.threshold)
+    )
+    initial_active = initial_finite & (
+        (context.init_measure > context.threshold)
+        | (min_steps_ > jnp.asarray(0, dtype=jnp.int32))
+    )
+    initial_breakdown = jnp.where(
+        initial_finite,
+        int(KrylovBreakdownStatus.NONE),
+        int(KrylovBreakdownStatus.NONFINITE_ACTION),
+    ).astype(jnp.int32)
     state: _PCGBatchedCarry = (
         initial,
         residual,
@@ -1090,15 +1566,11 @@ def _pcg_batched_raw(
         transformed,
         rho,
         jnp.zeros((lane_count,), dtype=jnp.int32),
-        residual_norm > threshold,
-        jnp.full(
-            (lane_count,),
-            int(KrylovBreakdownStatus.NONE),
-            dtype=jnp.int32,
-        ),
-        jnp.asarray(1, dtype=jnp.int32),
+        initial_active,
+        initial_breakdown,
+        jnp.asarray(1 + context.norm_factor_actions, dtype=jnp.int32),
     )
-    epsilon = jnp.finfo(rhs.real.dtype).eps
+    epsilon = jnp.finfo(real_dtype).eps
 
     def step(index: Array, current: _PCGBatchedCarry) -> _PCGBatchedCarry:
         executing = current[6] & (index < step_limit)
@@ -1120,13 +1592,24 @@ def _pcg_batched_raw(
             alpha = jnp.where(invalid, 0.0, rho_ / safe_denominator)
             candidate_x = x + alpha.astype(p.dtype)[None, :] * p
             recursive_r = r - alpha.astype(image.dtype)[None, :] * image
-            recursive_norm = batched_norm(recursive_r)
-            nominated = executing & (recursive_norm <= threshold)
+            completed = jnp.asarray(index + 1, dtype=jnp.int32)
+            eligible = _check_eligible(completed, min_steps_, check_frequency, step_limit)
+            if check_frequency == 1:
+                recursive_norm = measure_fn(recursive_r)
+            else:
+                recursive_norm = jax.lax.cond(
+                    eligible | jnp.any(invalid),
+                    lambda: measure_fn(recursive_r),
+                    lambda: jnp.zeros((lane_count,), dtype=real_dtype),
+                )
+            nominated = (
+                executing & (eligible | invalid) & (recursive_norm <= context.threshold)
+            )
             any_nominated = jnp.any(nominated)
 
             def confirm(_: None) -> tuple[Array, Array]:
                 true_residual = rhs - batched_action(candidate_x)
-                return true_residual, batched_norm(true_residual)
+                return true_residual, measure_fn(true_residual)
 
             confirmed_r, confirmed_norm = jax.lax.cond(
                 any_nominated,
@@ -1136,11 +1619,14 @@ def _pcg_batched_raw(
             )
             candidate_r = jnp.where(nominated[None, :], confirmed_r, recursive_r)
             norm = jnp.where(nominated, confirmed_norm, recursive_norm)
-            converged = executing & (norm <= threshold)
-            replaced = nominated & ~converged
-            candidate_z = batched_precondition(
-                candidate_r, jnp.asarray(index + 1, dtype=jnp.int32)
+            converged, lucky_noop, hard_breakdown = _step_convergence_flags(
+                eligible, invalid, norm, context.threshold
             )
+            converged = executing & converged
+            lucky_noop = executing & lucky_noop
+            hard_breakdown = executing & hard_breakdown
+            replaced = (nominated & ~converged) | lucky_noop
+            candidate_z = batched_precondition(candidate_r, completed)
             next_rho = jnp.real(batched_inner(candidate_r, candidate_z))
             beta = jnp.where(
                 replaced,
@@ -1148,11 +1634,15 @@ def _pcg_batched_raw(
                 next_rho / jnp.where(rho_ == 0.0, 1.0, rho_),
             )
             candidate_p = candidate_z + beta.astype(p.dtype)[None, :] * p
-            finite = jnp.all(jnp.isfinite(candidate_x), axis=0) & jnp.isfinite(norm)
+            finite = (
+                jnp.all(jnp.isfinite(candidate_x), axis=0)
+                & jnp.all(jnp.isfinite(candidate_r), axis=0)
+                & jnp.isfinite(norm)
+            )
             candidate_breakdown = jnp.where(
                 finite,
                 jnp.where(
-                    invalid & ~converged,
+                    hard_breakdown,
                     int(KrylovBreakdownStatus.NEAR_BREAKDOWN),
                     jnp.where(
                         converged,
@@ -1162,7 +1652,7 @@ def _pcg_batched_raw(
                 ),
                 int(KrylovBreakdownStatus.NONFINITE_ACTION),
             ).astype(jnp.int32)
-            next_active = finite & ~invalid & ~converged
+            next_active = finite & ~hard_breakdown & ~converged
             select_vector = lambda candidate, previous: jnp.where(
                 executing[None, :], candidate, previous
             )
@@ -1175,7 +1665,7 @@ def _pcg_batched_raw(
                 select_vector(candidate_z, z),
                 select_vector(candidate_p, p),
                 select_lane(next_rho, rho_),
-                select_lane(index + 1, iterations),
+                select_lane(completed, iterations),
                 select_lane(next_active, active),
                 select_lane(candidate_breakdown, breakdown),
                 action_count
@@ -1206,7 +1696,10 @@ def _pcg_batched_raw(
         )
     x, _, _, _, _, iterations, _, breakdown, action_count = final
     true_residual = rhs - batched_action(x)
-    residual_norm = batched_norm(true_residual)
+    residual_norm = measure_fn(true_residual)
+    breakdown = _finalize_breakdown(
+        breakdown, residual_norm, context.threshold, residual_scaling
+    )
     action_count = action_count + jnp.asarray(1, dtype=jnp.int32)
     action_counts = jnp.full((lane_count,), action_count, dtype=jnp.int32)
     auxiliary = (
@@ -1232,31 +1725,63 @@ def _pcg_raw(
     *,
     finite_all: Callable[[Array], Array] | None = None,
     step_limit: Array | None = None,
+    min_steps: Array | None = None,
+    check_frequency: int = 1,
+    residual_scaling: ResidualScalingKind = "rhs-norm",
     driver: KrylovLoopDriver = "early-exit",
     iteration: IterationPlan | None = None,
     iteration_state: IterationRuntimeState | None = None,
 ) -> _PCGResult:
     """Preconditioned CG whose stop test is the certified true residual.
 
-    The recurrence residual only nominates convergence: when its norm meets
-    ``absolute + relative * ||rhs||`` the true residual ``rhs - A x`` is
-    evaluated (one extra action), and the iteration stops only if that meets
-    the same threshold.  Otherwise the recurrence is restarted from the true
+    The recurrence residual only nominates convergence: when its measure meets
+    the declared threshold on an eligible step, the true residual ``rhs - A x``
+    is evaluated (one extra action), and the iteration stops only if that meets
+    the same threshold. Otherwise the recurrence is restarted from the true
     residual (residual replacement, van der Vorst & Ye 2000, SIAM J. Sci.
-    Comput. 22:1035) and continues.  Stopping and acceptance therefore apply
+    Comput. 22:1035) and continues. Stopping and acceptance therefore apply
     one test to one quantity; rounding drift of the recurrence can cost
     iterations but never a stop that the final certification rejects.
     """
-
     if step_limit is None:
         step_limit = jnp.asarray(max_steps, dtype=jnp.int32)
+    min_steps_ = jnp.asarray(0, dtype=jnp.int32) if min_steps is None else min_steps
     residual = rhs - action(initial)
     transformed = precondition(residual, jnp.asarray(0, dtype=jnp.int32))
     direction = transformed
     rho = jnp.real(inner(residual, transformed))
-    rhs_norm = scaled_norm(rhs, inner)
-    threshold = absolute + relative * rhs_norm
-    residual_norm = scaled_norm(residual, inner)
+    context = _prepare_convergence(
+        action,
+        rhs,
+        initial,
+        residual,
+        inner,
+        relative,
+        absolute,
+        residual_scaling,
+    )
+    measure_fn = lambda vec: residual_measure(
+        residual_scaling, vec, inner=inner, norm_factor=context.norm_factor
+    )
+    real_dtype = rhs.real.dtype
+    initial_finite = (
+        jnp.all(jnp.isfinite(initial))
+        & jnp.isfinite(context.init_measure)
+        & jnp.isfinite(context.threshold)
+    )
+    initial_active = (
+        initial_finite
+        & (
+            (context.init_measure > context.threshold)
+            | (min_steps_ > jnp.asarray(0, dtype=jnp.int32))
+        )
+        & ~_iteration_stop(iteration_state)
+    )
+    initial_breakdown = jnp.where(
+        initial_finite,
+        int(KrylovBreakdownStatus.NONE),
+        int(KrylovBreakdownStatus.NONFINITE_ACTION),
+    ).astype(jnp.int32)
     state: _PCGCarry = (
         initial,
         residual,
@@ -1264,12 +1789,12 @@ def _pcg_raw(
         direction,
         rho,
         jnp.asarray(0, dtype=jnp.int32),
-        (residual_norm > threshold) & ~_iteration_stop(iteration_state),
-        jnp.asarray(int(KrylovBreakdownStatus.NONE), dtype=jnp.int32),
+        initial_active,
+        initial_breakdown,
         jnp.asarray(0, dtype=jnp.int32),
         iteration_state,
     )
-    epsilon = jnp.finfo(rhs.real.dtype).eps
+    epsilon = jnp.finfo(real_dtype).eps
 
     def step(index: Array, current: _PCGCarry) -> _PCGCarry:
         (
@@ -1302,30 +1827,50 @@ def _pcg_raw(
             alpha = jnp.where(invalid, 0.0, rho_i / safe_denominator)
             candidate_x = x_ + alpha.astype(p_.dtype) * p_
             recursive_r = r_ - alpha.astype(image.dtype) * image
-            recursive_norm = scaled_norm(recursive_r, inner)
-            nominated = recursive_norm <= threshold
+            completed = jnp.asarray(index + 1, dtype=jnp.int32)
+            eligible = _check_eligible(completed, min_steps_, check_frequency, step_limit)
+            if check_frequency == 1 or iteration is not None:
+                recursive_norm = measure_fn(recursive_r)
+            else:
+                recursive_norm = jax.lax.cond(
+                    eligible | invalid,
+                    lambda: measure_fn(recursive_r),
+                    lambda: jnp.asarray(0.0, dtype=real_dtype),
+                )
+            nominated = (eligible | invalid) & (recursive_norm <= context.threshold)
             candidate_r, norm = jax.lax.cond(
                 nominated,
-                lambda: _confirmed_residual(action, inner, rhs, candidate_x),
+                lambda: _confirmed_residual(
+                    action,
+                    inner,
+                    rhs,
+                    candidate_x,
+                    residual_scaling=residual_scaling,
+                    norm_factor=context.norm_factor,
+                ),
                 lambda: (recursive_r, recursive_norm),
             )
-            converged = norm <= threshold
-            replaced = nominated & ~converged
-            next_confirmations = confirmations_i + nominated.astype(jnp.int32)
-            candidate_z = precondition(
-                candidate_r, jnp.asarray(index + 1, dtype=jnp.int32)
+            converged, lucky_noop, hard_breakdown = _step_convergence_flags(
+                eligible, invalid, norm, context.threshold
             )
+            replaced = (nominated & ~converged) | lucky_noop
+            next_confirmations = confirmations_i + nominated.astype(jnp.int32)
+            candidate_z = precondition(candidate_r, completed)
             next_rho = jnp.real(inner(candidate_r, candidate_z))
             beta = jnp.where(
                 replaced, 0.0, next_rho / jnp.where(rho_i == 0.0, 1.0, rho_i)
             )
             candidate_p = candidate_z + beta.astype(p_.dtype) * p_
-            finite_local = jnp.all(jnp.isfinite(candidate_x)) & jnp.isfinite(norm)
+            finite_local = (
+                jnp.all(jnp.isfinite(candidate_x))
+                & jnp.all(jnp.isfinite(candidate_r))
+                & jnp.isfinite(norm)
+            )
             finite = finite_local if finite_all is None else finite_all(finite_local)
             breakdown_i = jnp.where(
                 finite,
                 jnp.where(
-                    invalid & ~converged,
+                    hard_breakdown,
                     int(KrylovBreakdownStatus.NEAR_BREAKDOWN),
                     jnp.where(
                         converged,
@@ -1338,11 +1883,11 @@ def _pcg_raw(
             next_iteration = _update_krylov_iteration(
                 iteration,
                 observed_i,
-                index + 1,
+                completed,
                 norm,
-                rhs_norm,
+                context.rhs_norm,
                 breakdown_i,
-                matvec_count=index + 2 + next_confirmations,
+                matvec_count=index + 2 + context.norm_factor_actions + next_confirmations,
             )
             return (
                 candidate_x,
@@ -1350,8 +1895,8 @@ def _pcg_raw(
                 candidate_z,
                 candidate_p,
                 next_rho,
-                jnp.asarray(index + 1, dtype=jnp.int32),
-                finite & ~invalid & ~converged & ~_iteration_stop(next_iteration),
+                completed,
+                finite & ~hard_breakdown & ~converged & ~_iteration_stop(next_iteration),
                 breakdown_i,
                 next_confirmations,
                 next_iteration,
@@ -1385,7 +1930,10 @@ def _pcg_raw(
             driver,
         )
     x, residual, _, _, _, iterations, _, breakdown, confirmations, iteration_state = final
-    residual_norm = scaled_norm(rhs - action(x), inner)
+    residual_norm = measure_fn(rhs - action(x))
+    breakdown = _finalize_breakdown(
+        breakdown, residual_norm, context.threshold, residual_scaling
+    )
     auxiliary = (
         iterations,
         residual_norm,
@@ -1398,10 +1946,19 @@ def _pcg_raw(
 
 
 def _confirmed_residual(
-    action: _Action, inner: _Inner, rhs: Array, value: Array, /
+    action: _Action,
+    inner: _Inner,
+    rhs: Array,
+    value: Array,
+    /,
+    *,
+    residual_scaling: ResidualScalingKind = "rhs-norm",
+    norm_factor: Array | None = None,
 ) -> tuple[Array, Array]:
     residual = rhs - action(value)
-    return residual, scaled_norm(residual, inner)
+    return residual, residual_measure(
+        residual_scaling, residual, inner=inner, norm_factor=norm_factor
+    )
 
 
 def _bicgstab_candidate(
@@ -1411,17 +1968,42 @@ def _bicgstab_candidate(
     rhs: Array,
     half_value: Array,
     half_residual: Array,
-    threshold: Array,
+    context: _ConvergenceContext,
     index: Array,
     invalid: Array,
     nonfinite: Array,
+    *,
+    eligible: Array,
+    residual_scaling: ResidualScalingKind,
+    check_frequency: int,
+    observe: bool,
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
     """Confirm a nominated alpha half-step before attempting stabilization."""
     half_norm = scaled_norm(half_residual, inner)
-    epsilon = jnp.finfo(rhs.real.dtype).eps
+    real_dtype = rhs.real.dtype
+    zero_real = jnp.asarray(0.0, dtype=real_dtype)
+    epsilon = jnp.finfo(real_dtype).eps
+    measure_fn = lambda vec: residual_measure(
+        residual_scaling, vec, inner=inner, norm_factor=context.norm_factor
+    )
+    if residual_scaling != "l1-mean-shifted":
+        half_measure = half_norm
+    elif check_frequency == 1:
+        half_measure = measure_fn(half_residual)
+    else:
+        half_measure = jax.lax.cond(
+            eligible, lambda: measure_fn(half_residual), lambda: zero_real
+        )
 
     def confirm_half() -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
-        residual, norm = _confirmed_residual(action, inner, rhs, half_value)
+        residual, norm = _confirmed_residual(
+            action,
+            inner,
+            rhs,
+            half_value,
+            residual_scaling=residual_scaling,
+            norm_factor=context.norm_factor,
+        )
         return (
             half_value,
             residual,
@@ -1429,7 +2011,7 @@ def _bicgstab_candidate(
             jnp.asarray(1.0, dtype=rhs.dtype),
             invalid,
             nonfinite,
-            (norm > threshold) & ~invalid,
+            eligible & (norm > context.threshold) & ~invalid,
             jnp.asarray(1, dtype=jnp.int32),
         )
 
@@ -1454,11 +2036,25 @@ def _bicgstab_candidate(
         ).astype(rhs.dtype)
         value = jnp.where(nonfinite_action, half_value, half_value + omega * transformed)
         recursive = half_residual - omega * image
-        recursive_norm = scaled_norm(recursive, inner)
-        nominated = (recursive_norm <= threshold) | invalid_omega
+        if check_frequency == 1 or observe:
+            recursive_norm = measure_fn(recursive)
+        else:
+            recursive_norm = jax.lax.cond(
+                eligible | invalid_omega,
+                lambda: measure_fn(recursive),
+                lambda: zero_real,
+            )
+        nominated = (eligible & (recursive_norm <= context.threshold)) | invalid_omega
         residual, norm = jax.lax.cond(
             nominated,
-            lambda: _confirmed_residual(action, inner, rhs, value),
+            lambda: _confirmed_residual(
+                action,
+                inner,
+                rhs,
+                value,
+                residual_scaling=residual_scaling,
+                norm_factor=context.norm_factor,
+            ),
             lambda: (recursive, recursive_norm),
         )
         return (
@@ -1468,11 +2064,17 @@ def _bicgstab_candidate(
             omega,
             invalid_omega,
             nonfinite_action,
-            nominated & (norm > threshold) & ~invalid_omega,
+            nominated & eligible & (norm > context.threshold) & ~invalid_omega,
             jnp.asarray(1, dtype=jnp.int32) + nominated.astype(jnp.int32),
         )
 
-    return jax.lax.cond((half_norm <= threshold) | invalid, confirm_half, stabilize)
+    return jax.lax.cond(
+        (eligible & (half_measure <= context.threshold))
+        | (half_norm == zero_real)
+        | invalid,
+        confirm_half,
+        stabilize,
+    )
 
 
 def _bicgstab_raw(
@@ -1486,6 +2088,9 @@ def _bicgstab_raw(
     absolute: Array,
     *,
     step_limit: Array | None = None,
+    min_steps: Array | None = None,
+    check_frequency: int = 1,
+    residual_scaling: ResidualScalingKind = "rhs-norm",
     driver: KrylovLoopDriver = "early-exit",
     iteration: IterationPlan | None = None,
     iteration_state: IterationRuntimeState | None = None,
@@ -1499,10 +2104,23 @@ def _bicgstab_raw(
     """
     if step_limit is None:
         step_limit = jnp.asarray(max_steps, dtype=jnp.int32)
-    residual, norm = _confirmed_residual(action, inner, rhs, initial)
-    rhs_norm = scaled_norm(rhs, inner)
-    threshold = absolute + relative * rhs_norm
-    finite = jnp.all(jnp.isfinite(initial)) & jnp.isfinite(norm)
+    min_steps_ = jnp.asarray(0, dtype=jnp.int32) if min_steps is None else min_steps
+    residual = rhs - action(initial)
+    context = _prepare_convergence(
+        action,
+        rhs,
+        initial,
+        residual,
+        inner,
+        relative,
+        absolute,
+        residual_scaling,
+    )
+    finite = (
+        jnp.all(jnp.isfinite(initial))
+        & jnp.isfinite(context.init_measure)
+        & jnp.isfinite(context.threshold)
+    )
     one = jnp.asarray(1.0, dtype=rhs.dtype)
     zero = jnp.asarray(0, dtype=jnp.int32)
     state = _BiCGStabState(
@@ -1515,13 +2133,18 @@ def _bicgstab_raw(
         one,
         one,
         zero,
-        finite & (norm > threshold) & ~_iteration_stop(iteration_state),
+        finite
+        & (
+            (context.init_measure > context.threshold)
+            | (min_steps_ > jnp.asarray(0, dtype=jnp.int32))
+        )
+        & ~_iteration_stop(iteration_state),
         jnp.where(
             finite,
             int(KrylovBreakdownStatus.NONE),
             int(KrylovBreakdownStatus.NONFINITE_ACTION),
         ).astype(jnp.int32),
-        jnp.asarray(1, dtype=jnp.int32),
+        jnp.asarray(1 + context.norm_factor_actions, dtype=jnp.int32),
         iteration_state,
     )
     epsilon = jnp.finfo(rhs.real.dtype).eps
@@ -1561,6 +2184,8 @@ def _bicgstab_raw(
             half_residual = jnp.where(
                 invalid, previous.residual, previous.residual - alpha * image
             )
+            completed = jnp.asarray(index + 1, dtype=jnp.int32)
+            eligible = _check_eligible(completed, min_steps_, check_frequency, step_limit)
             value, residual, norm, omega, invalid, nonfinite, replaced, actions = (
                 _bicgstab_candidate(
                     action,
@@ -1569,21 +2194,33 @@ def _bicgstab_raw(
                     rhs,
                     half_value,
                     half_residual,
-                    threshold,
+                    context,
                     index,
                     invalid,
                     nonfinite,
+                    eligible=eligible,
+                    residual_scaling=residual_scaling,
+                    check_frequency=check_frequency,
+                    observe=iteration is not None,
                 )
             )
-            finite = ~nonfinite & jnp.all(jnp.isfinite(value)) & jnp.isfinite(norm)
-            converged = norm <= threshold
+            finite = (
+                ~nonfinite
+                & jnp.all(jnp.isfinite(value))
+                & jnp.all(jnp.isfinite(residual))
+                & jnp.isfinite(norm)
+            )
+            converged, lucky_noop, hard_breakdown = _step_convergence_flags(
+                eligible, invalid, norm, context.threshold
+            )
+            replaced = replaced | lucky_noop
             breakdown = jnp.where(
                 finite,
                 jnp.where(
                     converged,
                     int(KrylovBreakdownStatus.HAPPY),
                     jnp.where(
-                        invalid,
+                        hard_breakdown,
                         int(KrylovBreakdownStatus.NEAR_BREAKDOWN),
                         int(KrylovBreakdownStatus.NONE),
                     ),
@@ -1597,9 +2234,9 @@ def _bicgstab_raw(
             next_iteration = _update_krylov_iteration(
                 iteration,
                 previous.iteration_state,
-                index + 1,
+                completed,
                 norm,
-                rhs_norm,
+                context.rhs_norm,
                 breakdown,
                 matvec_count=action_count,
             )
@@ -1612,8 +2249,8 @@ def _bicgstab_raw(
                 jnp.where(replaced, one, rho),
                 jnp.where(replaced, one, alpha),
                 jnp.where(replaced, one, omega),
-                jnp.asarray(index + 1, dtype=jnp.int32),
-                finite & ~invalid & ~converged & ~_iteration_stop(next_iteration),
+                completed,
+                finite & ~hard_breakdown & ~converged & ~_iteration_stop(next_iteration),
                 breakdown,
                 action_count,
                 next_iteration,
@@ -1633,7 +2270,17 @@ def _bicgstab_raw(
         lambda index, current: current.active & (index < step_limit),
         driver,
     )
-    _, residual_norm = _confirmed_residual(action, inner, rhs, final.x)
+    _, residual_norm = _confirmed_residual(
+        action,
+        inner,
+        rhs,
+        final.x,
+        residual_scaling=residual_scaling,
+        norm_factor=context.norm_factor,
+    )
+    final_breakdown = _finalize_breakdown(
+        final.breakdown, residual_norm, context.threshold, residual_scaling
+    )
     return (
         final.x,
         (
@@ -1641,7 +2288,7 @@ def _bicgstab_raw(
             residual_norm,
             jnp.asarray(jnp.nan, dtype=residual_norm.dtype),
             jnp.asarray(jnp.nan, dtype=residual_norm.dtype),
-            final.breakdown,
+            final_breakdown,
             final.action_count + 1,
         ),
         final.iteration_state,
@@ -1659,6 +2306,9 @@ def _minres_raw(
     absolute: Array,
     *,
     step_limit: Array | None = None,
+    min_steps: Array | None = None,
+    check_frequency: int = 1,
+    residual_scaling: ResidualScalingKind = "rhs-norm",
     driver: KrylovLoopDriver = "early-exit",
     iteration: IterationPlan | None = None,
     iteration_state: IterationRuntimeState | None = None,
@@ -1666,9 +2316,9 @@ def _minres_raw(
 ) -> _PCGResult:
     """Preconditioned MINRES whose stops are confirmed with true quantities.
 
-    A recurrence residual estimate within ``absolute + relative ||rhs||``
-    nominates convergence; the true residual ``rhs - A x`` (one action) must meet
-    the same threshold, otherwise the iteration continues.
+    A recurrence residual estimate within the declared threshold nominates
+    convergence on an eligible step; the true residual ``rhs - A x`` (one
+    action) must meet the same threshold, otherwise the iteration continues.
 
     ``row_gram_stop`` declares ``A = B B*`` (Craig's multiplier system for
     ``B z = b``) and also stops, consistent or not, at a weighted least-squares
@@ -1692,17 +2342,53 @@ def _minres_raw(
     """
     if step_limit is None:
         step_limit = jnp.asarray(max_steps, dtype=jnp.int32)
+    min_steps_ = jnp.asarray(0, dtype=jnp.int32) if min_steps is None else min_steps
     residual = rhs - action(initial)
     y = precondition(residual, jnp.asarray(0, dtype=jnp.int32))
     beta_one_squared = jnp.real(inner(residual, y))
     beta_one = _safe_sqrt(beta_one_squared)
-    rhs_norm = scaled_norm(rhs, inner)
-    threshold = absolute + relative * rhs_norm
+    context = _prepare_convergence(
+        action,
+        rhs,
+        initial,
+        residual,
+        inner,
+        relative,
+        absolute,
+        residual_scaling,
+    )
+    measure_fn = lambda vec: residual_measure(
+        residual_scaling, vec, inner=inner, norm_factor=context.norm_factor
+    )
     real_dtype = rhs.real.dtype
     epsilon = jnp.finfo(real_dtype).eps
     stationarity_tolerance = jnp.maximum(
         relative, jnp.sqrt(4.0 * jnp.sqrt(float(rhs.size)) * epsilon)
     )
+    initial_finite = (
+        jnp.all(jnp.isfinite(initial))
+        & jnp.isfinite(context.init_measure)
+        & jnp.isfinite(context.threshold)
+        & jnp.isfinite(beta_one_squared)
+    )
+    initial_active = (
+        initial_finite
+        & (beta_one_squared >= 0.0)
+        & (
+            (context.init_measure > context.threshold)
+            | (min_steps_ > jnp.asarray(0, dtype=jnp.int32))
+        )
+        & ~_iteration_stop(iteration_state)
+    )
+    initial_breakdown = jnp.where(
+        initial_finite,
+        jnp.where(
+            beta_one_squared >= 0.0,
+            int(KrylovBreakdownStatus.NONE),
+            int(KrylovBreakdownStatus.NEAR_BREAKDOWN),
+        ),
+        int(KrylovBreakdownStatus.NONFINITE_ACTION),
+    ).astype(jnp.int32)
     state: _MINRESCarry = (
         initial,
         residual,
@@ -1720,12 +2406,8 @@ def _minres_raw(
         jnp.asarray(0.0, dtype=real_dtype),
         jnp.asarray(0, dtype=jnp.int32),
         jnp.asarray(0, dtype=jnp.int32),
-        (scaled_norm(residual, inner) > threshold) & ~_iteration_stop(iteration_state),
-        jnp.where(
-            beta_one_squared >= 0.0,
-            int(KrylovBreakdownStatus.NONE),
-            int(KrylovBreakdownStatus.NEAR_BREAKDOWN),
-        ).astype(jnp.int32),
+        initial_active,
+        initial_breakdown,
         iteration_state,
     )
 
@@ -1804,9 +2486,8 @@ def _minres_raw(
             next_y = next_y - (alpha / safe_beta).astype(r2_.dtype) * r2_
             next_r1 = r2_
             next_r2 = next_y
-            preconditioned = precondition(
-                next_r2, jnp.asarray(index + 1, dtype=jnp.int32)
-            )
+            completed_step = jnp.asarray(index + 1, dtype=jnp.int32)
+            preconditioned = precondition(next_r2, completed_step)
             beta_squared = jnp.real(inner(next_r2, preconditioned))
             next_beta = _safe_sqrt(beta_squared)
             old_epsilon = epsln_i
@@ -1833,14 +2514,30 @@ def _minres_raw(
             next_tnorm2 = tnorm2_i + alpha * alpha + operator_beta**2 + next_beta**2
             anorm = _safe_sqrt(next_tnorm2)
             residual_estimate = jnp.abs(next_phibar)
-            nominated = residual_estimate <= threshold
+            invariant = next_beta <= epsilon * anorm
+            eligible = _check_eligible(
+                completed_step, min_steps_, check_frequency, step_limit
+            )
+            estimate_nominated = _minres_estimate_nominated(
+                residual_scaling,
+                residual_estimate,
+                context,
+                absolute,
+                relative,
+                beta_one,
+                completed_step,
+                step_limit,
+            )
+            nominated = (eligible & estimate_nominated) | invariant
             infinity = jnp.asarray(jnp.inf, dtype=real_dtype)
             true_norm = jax.lax.cond(
                 nominated,
-                lambda: scaled_norm(rhs - action(next_x), inner),
+                lambda: measure_fn(rhs - action(next_x)),
                 lambda: infinity,
             )
-            converged = nominated & (true_norm <= threshold)
+            raw_converged = nominated & (true_norm <= context.threshold)
+            converged = eligible & raw_converged
+            hard_invariant = invariant & ~raw_converged
             confirmation_actions = jnp.where(nominated, 1, 0)
             if row_gram_stop:
                 stationary_nominated = ~converged & (
@@ -1862,7 +2559,6 @@ def _minres_raw(
             else:
                 stationary = jnp.asarray(False)
             next_confirmations = confirmations_i + confirmation_actions.astype(jnp.int32)
-            invariant = next_beta <= epsilon * anorm
             output_x = jnp.where(stationary, x_, next_x)
             invalid = ~stationary & (
                 (beta_squared < 0.0)
@@ -1879,22 +2575,22 @@ def _minres_raw(
                         invalid,
                         int(KrylovBreakdownStatus.NONFINITE_ACTION),
                         jnp.where(
-                            invariant,
+                            hard_invariant,
                             int(KrylovBreakdownStatus.NEAR_BREAKDOWN),
                             int(KrylovBreakdownStatus.NONE),
                         ),
                     ),
                 ),
             ).astype(jnp.int32)
-            completed = jnp.where(stationary, index, index + 1).astype(jnp.int32)
+            completed = jnp.where(stationary, index, completed_step).astype(jnp.int32)
             next_iteration = _update_krylov_iteration(
                 iteration,
                 observed_i,
                 completed,
                 residual_estimate,
-                rhs_norm,
+                context.rhs_norm,
                 status,
-                matvec_count=index + 2 + next_confirmations,
+                matvec_count=index + 2 + context.norm_factor_actions + next_confirmations,
             )
             return (
                 output_x,
@@ -1916,7 +2612,7 @@ def _minres_raw(
                 ~invalid
                 & ~converged
                 & ~stationary
-                & ~invariant
+                & ~hard_invariant
                 & ~_iteration_stop(next_iteration),
                 status,
                 next_iteration,
@@ -1937,7 +2633,10 @@ def _minres_raw(
         driver,
     )
     x, *_, confirmations, iterations, _, breakdown, iteration_state = result
-    residual_norm = scaled_norm(rhs - action(x), inner)
+    residual_norm = measure_fn(rhs - action(x))
+    breakdown = _finalize_breakdown(
+        breakdown, residual_norm, context.threshold, residual_scaling
+    )
     return (
         x,
         (
@@ -1965,6 +2664,9 @@ def _fgmres_raw(
     absolute: Array,
     *,
     step_limit: Array | None = None,
+    min_steps: Array | None = None,
+    check_frequency: int = 1,
+    residual_scaling: ResidualScalingKind = "rhs-norm",
     driver: KrylovLoopDriver = "early-exit",
     identity_preconditioner: bool = False,
     orthogonalization: KrylovOrthogonalization = "cgs2",
@@ -1985,20 +2687,42 @@ def _fgmres_raw(
     )
     if step_limit is None:
         step_limit = jnp.asarray(max_steps, dtype=jnp.int32)
+    min_steps_ = jnp.asarray(0, dtype=jnp.int32) if min_steps is None else min_steps
     fixed_trip = _fixed_trip(driver)
     if fixed_trip:
         # Lazy: phydrax._numerics imports sampling, which imports linalg.
         from ..._numerics._checkpointed_scan import checkpointed_scan
-    rhs_norm = scaled_norm(rhs, inner)
-    threshold = absolute + relative * rhs_norm
     residual = rhs - action(initial)
-    residual_norm = scaled_norm(residual, inner)
+    context = _prepare_convergence(
+        action,
+        rhs,
+        initial,
+        residual,
+        inner,
+        relative,
+        absolute,
+        residual_scaling,
+    )
+    residual_norm = (
+        context.init_measure
+        if residual_scaling != "l1-mean-shifted"
+        else scaled_norm(residual, inner)
+    )
     finite = (
-        jnp.isfinite(rhs_norm)
+        jnp.isfinite(context.rhs_norm)
         & jnp.isfinite(residual_norm)
+        & jnp.isfinite(context.init_measure)
+        & jnp.isfinite(context.threshold)
         & jnp.all(jnp.isfinite(initial))
     )
-    active = finite & (residual_norm > threshold) & ~_iteration_stop(iteration_state)
+    active = (
+        finite
+        & (
+            (context.init_measure > context.threshold)
+            | (min_steps_ > jnp.asarray(0, dtype=jnp.int32))
+        )
+        & ~_iteration_stop(iteration_state)
+    )
     initial_breakdown = jnp.where(
         finite,
         int(KrylovBreakdownStatus.NONE),
@@ -2205,7 +2929,7 @@ def _fgmres_raw(
                     upper = column[local_index]
                     lower = column[local_index + 1]
                     upper_abs = _safe_abs(upper)
-                    rotation_scale = jnp.hypot(upper_abs, _safe_abs(lower))
+                    rotation_scale = _safe_hypot(upper_abs, _safe_abs(lower))
                     safe_scale = jnp.where(rotation_scale > 0.0, rotation_scale, 1.0)
                     safe_upper_abs = jnp.where(upper_abs > 0.0, upper_abs, 1.0)
                     phase = upper / safe_upper_abs.astype(upper.dtype)
@@ -2254,7 +2978,30 @@ def _fgmres_raw(
                     # particular, the identity rotation of a zero column leaves
                     # a zero trailing RHS but has not solved the current row.
                     projected_rank_loss = column[local_index] == 0
-                    converged = (estimated_norm <= threshold) & ~projected_rank_loss
+                    completed_step = iteration_i + 1
+                    eligible = _check_eligible(
+                        completed_step, min_steps_, check_frequency, step_limit
+                    )
+                    step_measure = _fgmres_step_measure(
+                        residual_scaling,
+                        estimated_norm,
+                        eligible,
+                        basis_i,
+                        cosines_i,
+                        sines_i,
+                        reduced_rhs_i,
+                        local_index,
+                        context,
+                        inner,
+                        restart=restart,
+                        fixed_trip=fixed_trip,
+                        check_frequency=check_frequency,
+                    )
+                    converged = (
+                        eligible
+                        & (step_measure <= context.threshold)
+                        & ~projected_rank_loss
+                    )
                     improvement = estimated_norm < best_i * (
                         1.0 - jnp.sqrt(jnp.finfo(rhs.real.dtype).eps)
                     )
@@ -2289,9 +3036,9 @@ def _fgmres_raw(
                     next_iteration = _update_krylov_iteration(
                         iteration,
                         observed_i,
-                        iteration_i + 1,
+                        completed_step,
                         estimated_norm,
-                        rhs_norm,
+                        context.rhs_norm,
                         # A near-invariant step is a restart, not yet a failure;
                         # the cycle reports genuine breakdown from true residuals.
                         jnp.where(
@@ -2299,7 +3046,7 @@ def _fgmres_raw(
                             int(KrylovBreakdownStatus.NONE),
                             step_breakdown,
                         ),
-                        matvec_count=iteration_i + 2,
+                        matvec_count=iteration_i + 2 + context.norm_factor_actions,
                     )
                     return (
                         basis_i,
@@ -2398,12 +3145,28 @@ def _fgmres_raw(
                 )
                 candidate_residual = rhs - action(candidate)
                 candidate_norm = scaled_norm(candidate_residual, inner)
+                candidate_measure = (
+                    candidate_norm
+                    if residual_scaling != "l1-mean-shifted"
+                    else residual_measure(
+                        residual_scaling,
+                        candidate_residual,
+                        inner=inner,
+                        norm_factor=context.norm_factor,
+                    )
+                )
                 finite_candidate = (
                     jnp.isfinite(candidate_norm)
+                    & jnp.isfinite(candidate_measure)
                     & jnp.all(jnp.isfinite(candidate))
                     & jnp.all(jnp.isfinite(coefficients))
                 )
-                converged = candidate_norm <= threshold
+                cycle_eligible = _check_eligible(
+                    final_iterations, min_steps_, check_frequency, step_limit
+                )
+                raw_converged = candidate_measure <= context.threshold
+                converged = cycle_eligible & raw_converged
+                lucky_noop = raw_converged & ~cycle_eligible
                 next_best = jnp.minimum(inner_best, candidate_norm)
                 next_stagnant = inner_stagnant
                 stagnated = next_stagnant >= stagnation_iterations
@@ -2422,14 +3185,18 @@ def _fgmres_raw(
                         converged,
                         int(KrylovBreakdownStatus.HAPPY),
                         jnp.where(
-                            (inner_breakdown != int(KrylovBreakdownStatus.NONE))
-                            & (inner_breakdown != int(KrylovBreakdownStatus.HAPPY))
-                            & ~progressing_restart,
-                            inner_breakdown,
+                            lucky_noop,
+                            int(KrylovBreakdownStatus.NONE),
                             jnp.where(
-                                stagnated,
-                                int(KrylovBreakdownStatus.STAGNATION),
-                                int(KrylovBreakdownStatus.NONE),
+                                (inner_breakdown != int(KrylovBreakdownStatus.NONE))
+                                & (inner_breakdown != int(KrylovBreakdownStatus.HAPPY))
+                                & ~progressing_restart,
+                                inner_breakdown,
+                                jnp.where(
+                                    stagnated,
+                                    int(KrylovBreakdownStatus.STAGNATION),
+                                    int(KrylovBreakdownStatus.NONE),
+                                ),
                             ),
                         ),
                     ),
@@ -2509,7 +3276,7 @@ def _fgmres_raw(
         )
     (
         x,
-        _,
+        final_residual,
         residual_norm,
         iterations,
         breakdown,
@@ -2519,13 +3286,26 @@ def _fgmres_raw(
         executed_cycles,
         iteration_state,
     ) = final_state
+    final_measure = (
+        residual_norm
+        if residual_scaling != "l1-mean-shifted"
+        else residual_measure(
+            residual_scaling,
+            final_residual,
+            inner=inner,
+            norm_factor=context.norm_factor,
+        )
+    )
+    breakdown = _finalize_breakdown(
+        breakdown, final_measure, context.threshold, residual_scaling
+    )
     return (
         x,
         (
             iterations,
-            residual_norm,
-            jnp.asarray(jnp.nan, dtype=residual_norm.dtype),
-            jnp.asarray(jnp.nan, dtype=residual_norm.dtype),
+            final_measure,
+            jnp.asarray(jnp.nan, dtype=final_measure.dtype),
+            jnp.asarray(jnp.nan, dtype=final_measure.dtype),
             breakdown,
             executed_cycles,
         ),
@@ -3279,12 +4059,6 @@ def _arnoldi_orthogonalize(
             assert_never(orthogonalization)
 
 
-def _safe_abs(value: Array) -> Array:
-    # Value-identical to |z|; complex |z| otherwise has no derivative at zero.
-    nonzero = value != 0
-    return jnp.where(nonzero, jnp.abs(jnp.where(nonzero, value, 1)), 0)
-
-
 def _target_norm(value: _TargetPair, inner: _TargetInner) -> Array:
     return _safe_sqrt(jnp.real(inner(value, value)))
 
@@ -3301,7 +4075,7 @@ def _target_scale(value: _TargetPair, scalar: Array) -> _TargetPair:
 
 
 def _symmetric_orthogonalization(left: Array, right: Array) -> tuple[Array, Array, Array]:
-    radius = jnp.hypot(left, right)
+    radius = _safe_hypot(left, right)
     safe = jnp.where(radius == 0.0, 1.0, radius)
     return left / safe, right / safe, radius
 
