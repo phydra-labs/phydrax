@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, Protocol, runtime_checkable
 
 import equinox as eqx
 import jax
@@ -18,34 +18,85 @@ import phydrax.axes as cx
 
 from .._frozendict import frozendict
 from .._strict import StrictModule
-from ..enforcement import EnforcementProgram
+from .._term import AbstractScalarTerm
+from ..enforcement import EnforcementProgram, EnforcementState
 from ..integration import IntegrationRealization
+from ..nn.parameters import ParameterSubspace
 from ..operators.differential._runtime import derivative_runtime_context
 from ..terms import ResidualPenalty
 from ..typing import checked
-from ._functional_objective import _PreparedObjective
+from ._functional_objective import (
+    _PreparedObjective,
+    _SupportsQuadraticResidualData,
+)
+
+
+@runtime_checkable
+class _SupportsResidualBlocks(Protocol):
+    blocks: Any
+
+
+def _reconstruct_functions(params: PyTree[Any], non_trainable: PyTree[Any], /) -> Any:
+    if isinstance(non_trainable, ParameterSubspace):
+        return non_trainable.reconstruct(params)
+    return eqx.combine(params, non_trainable)
+
+
+def _enforce_once(
+    params: PyTree[Any],
+    non_trainable: PyTree[Any],
+    enforcement: EnforcementProgram | None,
+    /,
+    *,
+    enforcement_state: EnforcementState | None = None,
+    key: Any = None,
+) -> Any:
+    functions = _reconstruct_functions(params, non_trainable)
+    if enforcement is None:
+        return functions
+    with derivative_runtime_context():
+        if key is None:
+            return enforcement.apply(functions, state=enforcement_state)
+        return enforcement.apply(functions, state=enforcement_state, key=key)
 
 
 class PreparedResidualTerm(StrictModule):
-    """One residual penalty bound to an immutable same-update realization."""
+    """One quadratic residual term bound to an immutable same-update realization."""
 
-    term: ResidualPenalty
-    realization: IntegrationRealization
+    term: Any
+    realization: Any
     index: int = eqx.field(static=True)
     selection_scale: Array
+    key: Any
 
     def __init__(
         self,
-        term: ResidualPenalty,
-        realization: IntegrationRealization,
+        term: AbstractScalarTerm,
+        realization: IntegrationRealization | None,
         index: int,
         selection_scale: Any = 1.0,
         /,
+        *,
+        key: Any = None,
     ) -> None:
+        if not isinstance(term, AbstractScalarTerm) or not isinstance(
+            term, _SupportsQuadraticResidualData
+        ):
+            raise TypeError(
+                "PreparedResidualTerm requires an AbstractScalarTerm implementing "
+                "_quadratic_residual_data."
+            )
+        if realization is not None and not isinstance(
+            realization, IntegrationRealization
+        ):
+            raise TypeError(
+                "PreparedResidualTerm realization must be IntegrationRealization or None."
+            )
         self.term = term
         self.realization = realization
         self.index = int(index)
         self.selection_scale = jnp.asarray(selection_scale)
+        self.key = key
 
     @property
     def label(self) -> str:
@@ -211,26 +262,41 @@ def materialize_prepared_residual_terms(
     *,
     require_all: bool = False,
 ) -> tuple[PreparedResidualTerm, ...]:
-    """Bind selected residual penalties to their same-update realizations."""
+    """Bind selected quadratic residual terms to their same-update realizations."""
     terms: list[PreparedResidualTerm] = []
     for prepared_term in prepared.terms:
         term = prepared_term.term
-        if not isinstance(term, ResidualPenalty):
+        if not isinstance(term, _SupportsQuadraticResidualData):
             if require_all:
                 raise TypeError(
                     f"ResidualPenalty training terms only; got {type(term).__name__}."
                 )
             continue
-        if prepared_term.payload_kind != "realization" or not isinstance(
-            prepared_term.payload, IntegrationRealization
-        ):
+        if isinstance(term, ResidualPenalty):
+            if prepared_term.payload_kind != "realization" or not isinstance(
+                prepared_term.payload, IntegrationRealization
+            ):
+                raise TypeError(
+                    "Residual terms require a prepared IntegrationRealization."
+                )
+            realization: IntegrationRealization | None = prepared_term.payload
+        elif prepared_term.payload_kind == "realization":
+            if not isinstance(prepared_term.payload, IntegrationRealization):
+                raise TypeError(
+                    "Residual terms require a prepared IntegrationRealization."
+                )
+            realization = prepared_term.payload
+        elif prepared_term.payload_kind == "none":
+            realization = None
+        else:
             raise TypeError("Residual terms require a prepared IntegrationRealization.")
         terms.append(
             PreparedResidualTerm(
                 term,
-                prepared_term.payload,
+                realization,
                 prepared_term.index,
                 jnp.asarray(prepared.selection.scale),
+                key=prepared_term.key,
             )
         )
     return tuple(terms)
@@ -250,19 +316,18 @@ def _root_blocks_from_data(
     /,
 ) -> tuple[ResidualRootBlock, ...]:
     blocks: list[ResidualRootBlock] = []
+    term_blocks = (
+        prepared.term.blocks
+        if isinstance(prepared.term, _SupportsResidualBlocks)
+        else None
+    )
     for source_index, (residual, coefficient) in enumerate(
         zip(data.residuals, data.coefficients, strict=True)
     ):
         residual_blocks = (
-            (residual,)
-            if prepared.term.blocks is None
-            else prepared.term.blocks.split(residual)
+            (residual,) if term_blocks is None else term_blocks.split(residual)
         )
-        names = (
-            (prepared.label,)
-            if prepared.term.blocks is None
-            else prepared.term.blocks.names
-        )
+        names = (prepared.label,) if term_blocks is None else term_blocks.names
         root = cx.AxisArray(
             jnp.sqrt(
                 jnp.asarray(prepared.selection_scale) * jnp.asarray(coefficient.data)
@@ -299,6 +364,37 @@ def _root_blocks_from_data(
     return tuple(blocks)
 
 
+def _blocks_to_vector(blocks: Sequence[ResidualRootBlock], /) -> Array:
+    pieces = tuple(block.values for block in blocks)
+    if not pieces:
+        return jnp.zeros((0,), dtype=jnp.float64)
+    return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces)
+
+
+def _evaluate_prepared_residual_term_enforced(
+    enforced: Any,
+    prepared: PreparedResidualTerm,
+    /,
+    *,
+    iteration: Array | int | None,
+    residual_override: Any = None,
+) -> tuple[ResidualRootBlock, ...]:
+    """Evaluate one prepared term against already-enforced functions."""
+    kwargs: dict[str, Any] = {
+        "realization": prepared.realization,
+        "iter_": iteration,
+    }
+    if prepared.key is not None:
+        kwargs["key"] = prepared.key
+    with derivative_runtime_context():
+        data = prepared.term._quadratic_residual_data(
+            enforced,
+            residual_override,
+            **kwargs,
+        )
+    return _root_blocks_from_data(prepared, data)
+
+
 def evaluate_prepared_residual_term(
     params: PyTree[Any],
     non_trainable: PyTree[Any],
@@ -308,18 +404,23 @@ def evaluate_prepared_residual_term(
     *,
     iteration: Array | int | None,
     residual_override: Any = None,
+    enforcement_state: EnforcementState | None = None,
+    key: Any = None,
 ) -> tuple[ResidualRootBlock, ...]:
     """Evaluate one prepared term as canonical real residual-root blocks."""
-    functions = eqx.combine(params, non_trainable)
-    enforced = functions if enforcement is None else enforcement.apply(functions)
-    with derivative_runtime_context():
-        data = prepared.term._quadratic_residual_data(
-            enforced,
-            residual_override,
-            realization=prepared.realization,
-            iter_=iteration,
-        )
-    return _root_blocks_from_data(prepared, data)
+    enforced = _enforce_once(
+        params,
+        non_trainable,
+        enforcement,
+        enforcement_state=enforcement_state,
+        key=key,
+    )
+    return _evaluate_prepared_residual_term_enforced(
+        enforced,
+        prepared,
+        iteration=iteration,
+        residual_override=residual_override,
+    )
 
 
 def prepared_term_residual_vector(
@@ -330,6 +431,8 @@ def prepared_term_residual_vector(
     /,
     *,
     iteration: Array | int | None,
+    enforcement_state: EnforcementState | None = None,
+    key: Any = None,
 ) -> Array:
     """Evaluate one prepared term as one canonical real root vector."""
     blocks = evaluate_prepared_residual_term(
@@ -338,11 +441,10 @@ def prepared_term_residual_vector(
         enforcement,
         prepared,
         iteration=iteration,
+        enforcement_state=enforcement_state,
+        key=key,
     )
-    pieces = tuple(block.values for block in blocks)
-    if not pieces:
-        return jnp.zeros((0,), dtype=jnp.float64)
-    return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces)
+    return _blocks_to_vector(blocks)
 
 
 def prepared_residual_terms_loss(
@@ -353,16 +455,25 @@ def prepared_residual_terms_loss(
     /,
     *,
     iteration: Array | int | None,
+    enforcement_state: EnforcementState | None = None,
+    key: Any = None,
 ) -> Array:
     """Evaluate one pure prepared residual objective from its exact roots."""
+    enforced = _enforce_once(
+        params,
+        non_trainable,
+        enforcement,
+        enforcement_state=enforcement_state,
+        key=key,
+    )
     total = jnp.asarray(0.0, dtype=jnp.float64)
     for term in terms:
-        roots = prepared_term_residual_vector(
-            params,
-            non_trainable,
-            enforcement,
-            term,
-            iteration=iteration,
+        roots = _blocks_to_vector(
+            _evaluate_prepared_residual_term_enforced(
+                enforced,
+                term,
+                iteration=iteration,
+            )
         )
         total = total + jnp.real(jnp.vdot(roots, roots))
     return total
@@ -376,6 +487,8 @@ def prepared_residual_loss_and_flat_gradient(
     /,
     *,
     iteration: Array | int | None,
+    enforcement_state: EnforcementState | None = None,
+    key: Any = None,
 ) -> tuple[Array, Array, Any]:
     """Return a pure residual loss and gradient in shared flat coordinates."""
     from jax.flatten_util import ravel_pytree
@@ -389,6 +502,8 @@ def prepared_residual_loss_and_flat_gradient(
             enforcement,
             terms,
             iteration=iteration,
+            enforcement_state=enforcement_state,
+            key=key,
         )
 
     loss, gradient = jax.value_and_grad(loss_from_flat)(flat_params)
@@ -404,6 +519,8 @@ class PreparedFunctionalResidual(StrictModule):
     transform: Any
     layout: FunctionalResidualLayout
     iteration: Any
+    enforcement_state: EnforcementState | None
+    enforcement_key: Any
 
     @checked
     def __init__(
@@ -415,6 +532,9 @@ class PreparedFunctionalResidual(StrictModule):
         iteration: Any,
         transform: Any = None,
         /,
+        *,
+        enforcement_state: EnforcementState | None = None,
+        enforcement_key: Any = None,
     ) -> None:
         values = tuple(terms)
         if not values:
@@ -427,6 +547,8 @@ class PreparedFunctionalResidual(StrictModule):
         self.layout = layout
         self.iteration = iteration
         self.transform = transform
+        self.enforcement_state = enforcement_state
+        self.enforcement_key = enforcement_key
 
     def blocks_for(
         self,
@@ -443,6 +565,8 @@ class PreparedFunctionalResidual(StrictModule):
                 self.enforcement,
                 term,
                 iteration=self.iteration,
+                enforcement_state=self.enforcement_state,
+                key=self.enforcement_key,
             )
             if self.transform is None
             else self.transform.term_blocks(params, self, term)
@@ -453,7 +577,25 @@ class PreparedFunctionalResidual(StrictModule):
         params: PyTree[Any],
         /,
     ) -> tuple[tuple[ResidualRootBlock, ...], ...]:
-        return tuple(self.blocks_for(params, term) for term in self.terms)
+        if self.transform is not None:
+            return tuple(
+                self.transform.term_blocks(params, self, term) for term in self.terms
+            )
+        enforced = _enforce_once(
+            params,
+            self.non_trainable,
+            self.enforcement,
+            enforcement_state=self.enforcement_state,
+            key=self.enforcement_key,
+        )
+        return tuple(
+            _evaluate_prepared_residual_term_enforced(
+                enforced,
+                term,
+                iteration=self.iteration,
+            )
+            for term in self.terms
+        )
 
     def blocks(self, params: PyTree[Any], /) -> tuple[ResidualRootBlock, ...]:
         return tuple(block for term in self.term_blocks(params) for block in term)
@@ -474,16 +616,25 @@ def prepare_functional_residual(
     /,
     *,
     require_all: bool = False,
+    enforcement_state: EnforcementState | None = None,
 ) -> PreparedFunctionalResidual:
     """Prepare a stable residual-root map from one prepared objective."""
     terms = materialize_prepared_residual_terms(prepared, require_all=require_all)
+    resolved_state = (
+        prepared.enforcement_state if enforcement_state is None else enforcement_state
+    )
+    enforced = _enforce_once(
+        params,
+        non_trainable,
+        enforcement,
+        enforcement_state=resolved_state,
+        key=prepared.model_loss_key,
+    )
     blocks = tuple(
         block
         for term in terms
-        for block in evaluate_prepared_residual_term(
-            params,
-            non_trainable,
-            enforcement,
+        for block in _evaluate_prepared_residual_term_enforced(
+            enforced,
             term,
             iteration=prepared.iteration,
         )
@@ -496,6 +647,8 @@ def prepare_functional_residual(
         enforcement,
         FunctionalResidualLayout(blocks),
         prepared.iteration,
+        enforcement_state=resolved_state,
+        enforcement_key=prepared.model_loss_key,
     )
 
 
@@ -508,23 +661,25 @@ def prepared_residual_jacobians(
     from jax.flatten_util import ravel_pytree
 
     flat_params, unravel = ravel_pytree(params)
+
+    def all_roots(flat: Array) -> Array:
+        return residual.roots(unravel(flat))
+
+    full_jacobian = jnp.asarray(jax.jacrev(all_roots)(flat_params)).reshape(
+        (residual.layout.total_size, flat_params.size)
+    )
     jacobians: list[Array] = []
     for term in residual.terms:
-
-        def term_roots(flat: Array, _term: PreparedResidualTerm = term) -> Array:
-            blocks = residual.blocks_for(unravel(flat), _term)
-            term_entries = tuple(
-                entry
-                for entry in residual.layout.entries
-                if entry.term_index == _term.index
-            )
-            pieces = tuple(block.values for block in blocks)
-            if len(pieces) != len(term_entries):
-                raise ValueError("Prepared term residual layout changed.")
-            return pieces[0] if len(pieces) == 1 else jnp.concatenate(pieces)
-
-        jacobian = jax.jacrev(term_roots)(flat_params)
-        jacobians.append(jnp.asarray(jacobian).reshape((-1, flat_params.size)))
+        term_entries = tuple(
+            entry for entry in residual.layout.entries if entry.term_index == term.index
+        )
+        if not term_entries:
+            raise ValueError("Prepared term residual layout changed.")
+        slices = tuple(
+            full_jacobian[entry.start : entry.stop, :] for entry in term_entries
+        )
+        jacobian = slices[0] if len(slices) == 1 else jnp.concatenate(slices, axis=0)
+        jacobians.append(jacobian.reshape((-1, flat_params.size)))
     return flat_params, tuple(jacobians), unravel
 
 

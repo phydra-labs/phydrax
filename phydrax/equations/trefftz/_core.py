@@ -31,10 +31,16 @@ TrialEquationFamily: TypeAlias = Literal[
     "laplace",
     "polyharmonic",
     "helmholtz",
+    "modified-helmholtz",
+    "shifted-laplace",
+    "constant-coefficient-ode-1d",
+    "adjoint-heat",
+    "adjoint-dispersion-1d",
     "linear-elasticity",
     "stokes",
     "dirac",
 ]
+type TrialEquationParameterValue = int | float | tuple[float, ...]
 TrialExactness: TypeAlias = Literal["algebraic"]
 TrialCoverage: TypeAlias = Literal["finite-subspace", "finite-parametric-family"]
 TrialValidityRegion: TypeAlias = Literal["all-space", "off-singular-support"]
@@ -177,6 +183,79 @@ class TrefftzResourceEvidence(StrictModule, NonTrainableState):
         )
 
 
+def _normalize_equation_parameters(
+    equation_parameters: Mapping[str, TrialEquationParameterValue]
+    | Sequence[tuple[str, TrialEquationParameterValue]],
+    /,
+) -> tuple[tuple[str, TrialEquationParameterValue], ...]:
+    items = sorted(dict(equation_parameters).items(), key=lambda item: item[0])
+    normalized: list[tuple[str, TrialEquationParameterValue]] = []
+    for name, value in items:
+        if not name:
+            raise ValueError("Trefftz equation-parameter names must be nonempty.")
+        if isinstance(value, tuple):
+            normalized.append((name, tuple(float(entry) for entry in value)))
+        else:
+            normalized.append((name, value))
+    return tuple(normalized)
+
+
+def _validate_certificate_domain(
+    equation_family: TrialEquationFamily,
+    ambient_dimension: int,
+    field_shape: Sequence[int],
+    coverage: TrialCoverage,
+    linear_in_coefficients: bool,
+    validity_region: TrialValidityRegion,
+    singular_support_id: str | None,
+    /,
+) -> tuple[int, tuple[int, ...], TrialCoverage, TrialValidityRegion, str | None]:
+    dimension = int(ambient_dimension)
+    shape = tuple(field_shape)
+    coverage_ = parse(coverage, TrialCoverage, "coverage")
+    if coverage_ == "finite-subspace" and not linear_in_coefficients:
+        raise ValueError(
+            "A finite-subspace certificate must be linear in its coefficients."
+        )
+    validity = parse(validity_region, TrialValidityRegion, "validity_region")
+    singular_support = None if singular_support_id is None else str(singular_support_id)
+    if validity == "all-space" and singular_support is not None:
+        raise ValueError("All-space trial fields cannot declare singular support.")
+    if validity == "off-singular-support" and not singular_support:
+        raise ValueError(
+            "Off-singular-support trial fields require a singular support ID."
+        )
+    if equation_family == "constant-coefficient-ode-1d":
+        if dimension != 1:
+            raise ValueError(
+                "constant-coefficient-ode-1d Trefftz certificates require ambient_dimension == 1."
+            )
+    elif dimension < 2:
+        raise ValueError("Trefftz certificates require ambient_dimension >= 2.")
+    if any(value <= 0 for value in shape):
+        raise ValueError("Trial-space field dimensions must be positive.")
+    return dimension, shape, coverage_, validity, singular_support
+
+
+def _validate_certificate_residual(
+    construction_residual: ArrayLike,
+    construction_tolerance: float,
+    /,
+) -> tuple[Array, float]:
+    tolerance = float(construction_tolerance)
+    residual = jnp.asarray(construction_residual, dtype=jnp.float64).reshape(())
+    if not math.isfinite(tolerance) or tolerance < 0.0:
+        raise ValueError("Trefftz construction tolerance must be finite and nonnegative.")
+    residual_host = float(residual)
+    if not math.isfinite(residual_host) or residual_host < 0.0:
+        raise ValueError("Trefftz construction residual must be finite and nonnegative.")
+    if residual_host > tolerance:
+        raise ValueError(
+            f"Trefftz construction residual exceeds tolerance: {residual_host:.3e} > {tolerance:.3e}."
+        )
+    return residual, tolerance
+
+
 class TrialSpaceCertificate(AbstractConstructionCertificate):
     """Construction claim for a finite PDE-satisfying trial space."""
 
@@ -185,7 +264,9 @@ class TrialSpaceCertificate(AbstractConstructionCertificate):
     ambient_dimension: int = eqx.field(static=True)
     field_shape: tuple[int, ...] = eqx.field(static=True)
     construction: str = eqx.field(static=True)
-    equation_parameters: tuple[tuple[str, int | float], ...] = eqx.field(static=True)
+    equation_parameters: tuple[tuple[str, TrialEquationParameterValue], ...] = eqx.field(
+        static=True
+    )
     exactness: TrialExactness = eqx.field(static=True)
     coverage: TrialCoverage = eqx.field(static=True)
     linear_in_coefficients: bool = eqx.field(static=True)
@@ -208,8 +289,8 @@ class TrialSpaceCertificate(AbstractConstructionCertificate):
         ambient_dimension: int,
         field_shape: Sequence[int] = (),
         construction: str,
-        equation_parameters: Mapping[str, int | float]
-        | Sequence[tuple[str, int | float]] = (),
+        equation_parameters: Mapping[str, TrialEquationParameterValue]
+        | Sequence[tuple[str, TrialEquationParameterValue]] = (),
         normalization_id: str,
         basis_id: str,
         rank: int,
@@ -223,60 +304,31 @@ class TrialSpaceCertificate(AbstractConstructionCertificate):
         singular_support_id: str | None = None,
     ) -> None:
         equation_family = parse(equation_family, TrialEquationFamily, "equation_family")
-        dimension = int(ambient_dimension)
+        dimension, shape, coverage_, validity, singular_support = (
+            _validate_certificate_domain(
+                equation_family,
+                ambient_dimension,
+                field_shape,
+                coverage,
+                linear_in_coefficients,
+                validity_region,
+                singular_support_id,
+            )
+        )
         rank_ = int(rank)
-        shape = tuple(field_shape)
-        tolerance = float(construction_tolerance)
-        residual = jnp.asarray(construction_residual, dtype=jnp.float64).reshape(())
-        parameters = tuple(
-            sorted(
-                dict(equation_parameters).items(),
-                key=lambda item: item[0],
-            )
-        )
-        assumptions_ = tuple(str(value) for value in assumptions)
-        coverage = parse(coverage, TrialCoverage, "coverage")
-        if coverage == "finite-subspace" and not linear_in_coefficients:
-            raise ValueError(
-                "A finite-subspace certificate must be linear in its coefficients."
-            )
-        validity_region = parse(validity_region, TrialValidityRegion, "validity_region")
-        singular_support = (
-            None if singular_support_id is None else str(singular_support_id)
-        )
-        if validity_region == "all-space" and singular_support is not None:
-            raise ValueError("All-space trial fields cannot declare singular support.")
-        if validity_region == "off-singular-support" and not singular_support:
-            raise ValueError(
-                "Off-singular-support trial fields require a singular support ID."
-            )
-        if dimension < 2:
-            raise ValueError("Trefftz certificates require ambient_dimension >= 2.")
         if rank_ <= 0:
             raise ValueError("Trefftz certificates require positive rank.")
-        if any(value <= 0 for value in shape):
-            raise ValueError("Trial-space field dimensions must be positive.")
         if not construction or not normalization_id or not basis_id:
             raise ValueError(
                 "Trefftz construction, normalization, and basis IDs are required."
             )
-        if any(not name for name, _ in parameters):
-            raise ValueError("Trefftz equation-parameter names must be nonempty.")
+        parameters = _normalize_equation_parameters(equation_parameters)
+        assumptions_ = tuple(str(value) for value in assumptions)
         if not assumptions_ or any(not value for value in assumptions_):
             raise ValueError("Trefftz certificates require nonempty assumptions.")
-        if not math.isfinite(tolerance) or tolerance < 0.0:
-            raise ValueError(
-                "Trefftz construction tolerance must be finite and nonnegative."
-            )
-        residual_host = float(residual)
-        if not math.isfinite(residual_host) or residual_host < 0.0:
-            raise ValueError(
-                "Trefftz construction residual must be finite and nonnegative."
-            )
-        if residual_host > tolerance:
-            raise ValueError(
-                f"Trefftz construction residual exceeds tolerance: {residual_host:.3e} > {tolerance:.3e}."
-            )
+        residual, tolerance = _validate_certificate_residual(
+            construction_residual, construction_tolerance
+        )
         representation = None if representation_id is None else str(representation_id)
         if representation_id is not None and not representation:
             raise ValueError("Trefftz representation_id must be non-empty when supplied.")
@@ -286,10 +338,10 @@ class TrialSpaceCertificate(AbstractConstructionCertificate):
         self.construction = str(construction)
         self.equation_parameters = parameters
         self.exactness = "algebraic"
-        self.coverage = coverage
+        self.coverage = coverage_
         self.linear_in_coefficients = bool(linear_in_coefficients)
         self.homogeneous_equation = True
-        self.validity_region = validity_region
+        self.validity_region = validity
         self.singular_support_id = singular_support
         self.normalization_id = str(normalization_id)
         self.basis_id = str(basis_id)
@@ -305,7 +357,10 @@ class TrialSpaceCertificate(AbstractConstructionCertificate):
                 "ambient_dimension": dimension,
                 "field_shape": list(shape),
                 "construction": construction,
-                "equation_parameters": list(parameters),
+                "equation_parameters": [
+                    [name, list(val) if isinstance(val, tuple) else val]
+                    for name, val in parameters
+                ],
                 "normalization_id": normalization_id,
                 "basis_id": basis_id,
                 "representation_id": self.representation_id,
@@ -314,7 +369,7 @@ class TrialSpaceCertificate(AbstractConstructionCertificate):
                 "exactness": self.exactness,
                 "coverage": self.coverage,
                 "linear_in_coefficients": self.linear_in_coefficients,
-                "validity_region": validity_region,
+                "validity_region": validity,
                 "singular_support_id": singular_support,
             }
         )

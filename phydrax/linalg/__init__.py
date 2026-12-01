@@ -373,6 +373,7 @@ from ._matrix_functions import (
     TransformDiagonalRepresentation,
 )
 from ._multigrid import (
+    CoarseCorrectionScalingKind,
     multigrid_hierarchy_from_pyamg,
     MultigridCycleKind,
     MultigridCyclePolicy,
@@ -386,6 +387,9 @@ from ._multigrid import (
 from ._multigrid_setup import (
     GalerkinHierarchyBuilder,
     MultigridRefreshMode,
+    PairwiseAggregationHierarchyBuilder,
+    PairwiseAggregationPolicy,
+    PairwiseMatchingKind,
     SmoothedAggregationHierarchyBuilder,
     SmoothedAggregationPolicy,
 )
@@ -486,6 +490,7 @@ from ._policies import (
     RecyclingExtraction,
     RecyclingPolicy,
     RecyclingRefresh,
+    ResidualScalingKind,
     SolveResourcePolicy,
     SparseCholesky,
     SparseLDLT,
@@ -927,6 +932,7 @@ __all__ = [
     "ChebyshevPreconditioner",
     "ChebyshevPreconditionerBuilder",
     "ChebyshevScaling",
+    "CoarseCorrectionScalingKind",
     "CompatibilityPolicy",
     "CompiledStructure",
     "CompilerFallback",
@@ -1163,6 +1169,9 @@ __all__ = [
     "OrthogonalTransformKind",
     "OrthonormalFrameResult",
     "PCG",
+    "PairwiseAggregationHierarchyBuilder",
+    "PairwiseAggregationPolicy",
+    "PairwiseMatchingKind",
     "PartialFractionRationalFunction",
     "PermutationLinearOperator",
     "PfaffianPlan",
@@ -1256,6 +1265,7 @@ __all__ = [
     "ResilientSolveProvenance",
     "ResilientSolveResult",
     "ResilientSolveStatus",
+    "ResidualScalingKind",
     "RowGramLinearOperator",
     "SPARSE_PROVIDER_CATALOG",
     "ScaledLinearOperator",

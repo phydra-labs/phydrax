@@ -168,6 +168,210 @@ with a linearization at a supplied state and no transpose.
 
 ::: phydrax.solver.UnstructuredPressureCorrectionPlan
 
+## Collocated schemes, boundaries, and pure-gather CSR assembly
+
+::: phydrax.discretization.FaceNormalGradientKind
+
+---
+
+::: phydrax.discretization.ConvectionSchemeKind
+
+---
+
+::: phydrax.discretization.GradientSchemeKind
+
+---
+
+::: phydrax.discretization.GradientLimiterKind
+
+---
+
+::: phydrax.discretization.TemporalSchemeKind
+
+---
+
+::: phydrax.discretization.compute_collocated_face_metrics
+
+---
+
+::: phydrax.discretization.prepare_cell_face_gather_table
+
+---
+
+::: phydrax.discretization.prepare_reconstruct_gram_factors
+
+---
+
+::: phydrax.discretization.interpolate_cell_to_face
+
+---
+
+::: phydrax.discretization.gauss_green_gradient
+
+---
+
+::: phydrax.discretization.cell_limited_gradient
+
+---
+
+::: phydrax.discretization.evaluate_face_normal_gradient
+
+---
+
+::: phydrax.discretization.evaluate_convection_face_weights
+
+---
+
+::: phydrax.discretization.reconstruct_cell_vector
+
+---
+
+::: phydrax.discretization.ddt_flux_correction
+
+---
+
+::: phydrax.discretization.face_flux_courant_number
+
+---
+
+::: phydrax.discretization.BoundaryFaceDim
+
+---
+
+::: phydrax.discretization.SlipDampingMode
+
+---
+
+::: phydrax.discretization.EvaluatedFVBoundaryData
+
+---
+
+::: phydrax.discretization.FVBoundaryContext
+
+---
+
+::: phydrax.discretization.AbstractCollocatedFVBoundary
+
+---
+
+::: phydrax.discretization.FixedValueFVBoundary
+
+---
+
+::: phydrax.discretization.FixedGradientFVBoundary
+
+---
+
+::: phydrax.discretization.ZeroGradientFVBoundary
+
+---
+
+::: phydrax.discretization.RobinFVBoundary
+
+---
+
+::: phydrax.discretization.InletOutletFVBoundary
+
+---
+
+::: phydrax.discretization.TotalPressureFVBoundary
+
+---
+
+::: phydrax.discretization.FixedFluxPressureFVBoundary
+
+---
+
+::: phydrax.discretization.SlipFVBoundary
+
+---
+
+::: phydrax.discretization.SymmetryFVBoundary
+
+---
+
+::: phydrax.discretization.EmptyFVBoundary
+
+---
+
+::: phydrax.discretization.CollocatedFVBoundarySet
+
+---
+
+::: phydrax.discretization.LinearSourceMode
+
+---
+
+::: phydrax.discretization.PreparedFaceCSRAssemblyPlan
+
+---
+
+::: phydrax.discretization.MomentumCouplingData
+
+---
+
+::: phydrax.discretization.AssembledFVSystem
+
+---
+
+::: phydrax.discretization.FVTemporalTerm
+
+---
+
+::: phydrax.discretization.FVConvectionTerm
+
+---
+
+::: phydrax.discretization.FVDiffusionTerm
+
+---
+
+::: phydrax.discretization.FVLinearSourceTerm
+
+---
+
+::: phydrax.discretization.FVExplicitSourceTerm
+
+---
+
+::: phydrax.discretization.UnstructuredFVTerm
+
+---
+
+::: phydrax.discretization.assemble_fv_system
+
+---
+
+::: phydrax.discretization.to_sparse_operator
+
+---
+
+::: phydrax.discretization.to_component_sparse_operator
+
+---
+
+::: phydrax.discretization.relax_matrix
+
+---
+
+::: phydrax.discretization.relax_field
+
+---
+
+::: phydrax.discretization.pin_reference_cell
+
+---
+
+::: phydrax.discretization.pin_cells
+
+---
+
+::: phydrax.discretization.extract_momentum_coupling
+
+---
+
+::: phydrax.discretization.reconstruct_pressure_face_flux
+
 ## Persistence and output
 
 ::: phydrax.discretization.write_unstructured_fv_archive

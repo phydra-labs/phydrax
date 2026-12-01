@@ -207,12 +207,6 @@ kind = "per-call-compile"
 rationale = "Run-scoped program: built once per evolution run around its prepared objective and reused by every generation."
 
 [[site]]
-file = "phydrax/solver/_functional_gradient.py"
-function = "_prepared_native_state"
-kind = "per-call-compile"
-rationale = "Prepare-time: native method state is prepared once per training run on one representative attempt."
-
-[[site]]
 file = "phydrax/solver/_production_resources.py"
 function = "PreparedCompilationService.compile"
 kind = "per-call-compile"

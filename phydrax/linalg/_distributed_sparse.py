@@ -19,6 +19,7 @@ from functools import partial
 from typing import Any, final, NoReturn
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array, ShapeDtypeStruct
@@ -42,11 +43,20 @@ from .._execution_collectives import (
 )
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
+from ..typing import Dim, Float32, Float64, Int32
 from ._distributed import DistributedCoordinateLayout
 from ._operators import AbstractLinearOperator
 from ._pairings import EuclideanPairing
 from ._properties import LinearCapabilityError, OperatorCapabilities, OperatorProperties
 from ._spaces import ArraySpace
+
+
+class _LocalNnzDim(Dim):
+    """Rank-local CSR nonzero entry count."""
+
+
+class _RowPointerDim(Dim, minimum=2):
+    """Rank-local CSR row pointer count (owned rows plus one)."""
 
 
 @final
@@ -58,9 +68,12 @@ class DistributedCSRStorage(StrictModule):
     is an explicit scientific certification, not a numerical inference.
     """
 
-    values: Array
-    indices: Array
-    indptr: Array
+    __strict_contract__ = True
+
+    values: Float32[_LocalNnzDim] | Float64[_LocalNnzDim]
+    indices: Int32[_LocalNnzDim]
+    indptr: Int32[_RowPointerDim]
+    row_indices: Int32[_LocalNnzDim]
     global_shape: tuple[int, int] = eqx.field(static=True)
     row_layout: DistributedCoordinateLayout = eqx.field(static=True)
     partition_index: int = eqx.field(static=True)
@@ -150,9 +163,14 @@ class DistributedCSRStorage(StrictModule):
                 raise ValueError(
                     "CSR columns must be sorted and unique within each owned row"
                 )
+        row_indices_host = np.repeat(
+            np.arange(stop - start, dtype=np.int32), np.diff(pointers)
+        )
+        row_indices_ = jax.device_put(row_indices_host, next(iter(indptr_.devices())))
         self.values = values_
         self.indices = indices_
         self.indptr = indptr_
+        self.row_indices = row_indices_
         self.global_shape = (shape[0], shape[1])
         self.row_layout = row_layout
         self.partition_index = partition_index
@@ -506,9 +524,7 @@ def distributed_sparse_action(
     if value.ndim == 2 and value.shape[1] == 0:
         return jnp.zeros_like(value)
     coefficients = storage.values.reshape((storage.nnz, *(1 for _ in value.shape[1:])))
-    rows = jnp.searchsorted(
-        storage.indptr[1:], jnp.arange(storage.nnz, dtype=jnp.int32), side="right"
-    )
+    rows = storage.row_indices
     starts = tuple(start for start, _ in storage.row_layout.owned_ranges) + (
         storage.global_shape[0],
     )

@@ -1206,3 +1206,70 @@ time and coupled resolution of one realization in the same partition.
 ::: phydrax.applications.incompressible_flow.PeriodicFlowDatasetField
 
 ::: phydrax.applications.incompressible_flow.periodic_flow_operator_dataset
+
+## Unstructured segregated incompressible solvers
+
+Collocated unstructured finite-volume meshes (2-D polygons, 3-D tetrahedra, and
+arbitrary 3-D polyhedra including `unstructured_fv_plan_from_openfoam` bridges)
+support assembled-CSR segregated incompressible flow and scalar transport:
+
+- `UnstructuredScalarTransportPlan` prepares a reusable `SparseCoordinateOperator`
+  solve for steady or transient advection-diffusion-reaction with boundedness,
+  `SuSp` source splitting, matrix relaxation, and symmetric row+column cell
+  pinning.
+- `UnstructuredSIMPLEPlan` solves steady incompressible flow (including spatially
+  varying viscosity, Darcy porous drag, body forces, non-orthogonal pressure
+  correctors, and automatic reference-cell gauge pinning on pure-Neumann domains)
+  using `PairwiseAggregationHierarchyBuilder` with Rayleigh–Jacobi scaling and
+  shift-invariant `"l1-mean-shifted"` Krylov tolerances by default.
+  `solve_differentiable` attaches exact discrete tangent and adjoint derivatives
+  at the converged fixed point via `phydrax.nonlinear.implicit_root_output`
+  without unrolling SIMPLE iterations (use `gradient_limiter="venkatakrishnan"`
+  or `"none"` for smooth adjoints on aligned flows).
+- `UnstructuredPIMPLEPlan` unifies transient PISO (`outer_correctors=1`) and
+  PIMPLE (`outer_correctors>=2`) with BDF1/BDF2 temporal integration, transient
+  Rhie–Chow `ddt_flux_correction`, immutable `UnstructuredSegregatedStepState`
+  history rotation, Courant reporting, fail-closed rollback on linear failure,
+  and `checkpointed_scan` multi-step `integrate`.
+
+::: phydrax.solver.SegregatedTemporalScheme
+
+---
+
+::: phydrax.solver.SegregatedCheckpointingKind
+
+---
+
+::: phydrax.solver.UnstructuredSegregatedStatus
+
+---
+
+::: phydrax.solver.constrain_pressure_normal_gradient
+
+---
+
+::: phydrax.solver.UnstructuredScalarTransportResult
+
+---
+
+::: phydrax.solver.UnstructuredScalarTransportPlan
+
+---
+
+::: phydrax.solver.UnstructuredSIMPLEResult
+
+---
+
+::: phydrax.solver.UnstructuredSIMPLEPlan
+
+---
+
+::: phydrax.solver.UnstructuredSegregatedStepState
+
+---
+
+::: phydrax.solver.UnstructuredPIMPLEStepResult
+
+---
+
+::: phydrax.solver.UnstructuredPIMPLEPlan

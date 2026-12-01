@@ -817,6 +817,50 @@ exposes its status and evidence, and a failed refinement fails the event with
 `FAILED_RESOURCE_LIMIT` or `FAILED_COVERAGE`. A committed event advances the epoch
 journal atomically.
 
+## Collocated face schemes, boundaries, pure-gather CSR assembly, and segregated CFD
+
+`PreparedUnstructuredCollocatedOperators` precomputes periodic-aware inverse-normal-distance
+interpolation weights `w_f`, clamped over-relaxed orthogonal delta coefficients `delta_f`,
+non-orthogonal correction vectors `k_f`, face skewness vectors `m_f`, fixed-width cell-face
+gather tables, and regularized symmetric Gram pseudoinverses for `reconstruct_cell_vector`.
+The collocated scheme substrate exposes:
+
+- **Gradients & limiters**: `gauss_green_gradient` (with optional skewness correction) and
+  `cell_limited_gradient` (`"barth-jespersen"` and smooth `"venkatakrishnan"` limiters over
+  `"wlsq"` or `"gauss-green"` base gradients).
+- **Non-orthogonal face normal gradients**: `evaluate_face_normal_gradient` supporting
+  `"uncorrected"`, `"corrected"`, and `"limited-corrected"` modes.
+- **Convection face weights**: `evaluate_convection_face_weights` supporting `"upwind"`,
+  `"linear"`, `"linear-upwind"`, `"linear-upwind-v"`, and TVD `"limited-linear"` with
+  M-matrix-preserving implicit upwind weights plus deferred corrections.
+- **Transient Rhie–Chow & Courant evidence**: `ddt_flux_correction` (BDF1/BDF2 flux-mismatch
+  damping) and `face_flux_courant_number`.
+- **Flat Robin/mixed boundaries**: `CollocatedFVBoundarySet` evaluates `FixedValueFVBoundary`,
+  `FixedGradientFVBoundary`, `ZeroGradientFVBoundary`, `RobinFVBoundary`,
+  `InletOutletFVBoundary`, `TotalPressureFVBoundary`, `FixedFluxPressureFVBoundary`,
+  `SlipFVBoundary`, `SymmetryFVBoundary` (`"implicit"` oblique-wall `n_c^2` + off-diagonal
+  split or `"deferred"`), and `EmptyFVBoundary` into a single contiguous device-resident
+  `EvaluatedFVBoundaryData` bundle using functional `FVBoundaryContext`.
+- **Pure-gather CSR assembly & system algebra**: `PreparedFaceCSRAssemblyPlan` maps
+  `(diag, upper, lower)` directly to a canonical CSR `SparseCoordinateOperator` via a single
+  zero-atomic gather permutation (with exact coalescing fallback for periodic multi-edges) so
+  `phydrax.linalg.refresh(...)` reuses symbolic structure across iterations. `assemble_fv_system`
+  combines `FVTemporalTerm`, `FVConvectionTerm` (with M-matrix `bounded=True`),
+  `FVDiffusionTerm` (persisting `face_flux_correction` for exact discrete mass conservation),
+  `FVLinearSourceTerm` (`"implicit"`, `"explicit"`, and linear `"sign-split"` `SuSp`), and
+  `FVExplicitSourceTerm` into an immutable `AssembledFVSystem` supporting `relax_matrix`,
+  `relax_field`, `pin_reference_cell`, `pin_cells` (full symmetric row+column cut),
+  `extract_momentum_coupling`, and `reconstruct_pressure_face_flux`.
+- **OpenFOAM `polyMesh` bridge**: `phydrax.interchange.unstructured_fv_plan_from_openfoam`
+  translates `read_openfoam_polymesh` imports (inverting `face_global_ids` to local facets and
+  retaining lossless cell permutation maps and `OpenFoamBoundaryPatch` metadata) into an
+  `OpenFoamFiniteVolumeBridge` owning the `UnstructuredFiniteVolumePlan`.
+- **Segregated CFD & exact discrete implicit adjoints**: `phydrax.solver` provides
+  `UnstructuredScalarTransportPlan`, `UnstructuredSIMPLEPlan` (including
+  `solve_differentiable` via `phydrax.nonlinear.implicit_root_output` without unrolling
+  SIMPLE iterations), and unified `UnstructuredPIMPLEPlan` (`outer_correctors=1` for PISO,
+  `outer_correctors>=2` for PIMPLE, with immutable history rotation and `checkpointed_scan`).
+
 ## Scope
 
 The general unstructured runtime remains single-device: graph partitioning and

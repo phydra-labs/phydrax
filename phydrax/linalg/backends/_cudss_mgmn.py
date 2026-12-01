@@ -43,6 +43,7 @@ from ..._execution_collectives import (
     require_collective_lease,
 )
 from ..._strict import StrictModule
+from ...typing import validate
 from .._distributed_sparse import (
     distributed_sparse_action,
     DistributedCSRLinearOperator,
@@ -242,13 +243,17 @@ def _restore_storage(
     configuration: _Configuration, values: Array, offsets: Array, columns: Array, /
 ) -> DistributedCSRStorage:
     # PyTree metadata is reconstructible static structure, not captured arrays.
+    row_indices = jnp.searchsorted(
+        offsets[1:], jnp.arange(columns.shape[0], dtype=jnp.int32), side="right"
+    ).astype(jnp.int32)
     storage = jax.tree.unflatten(
-        configuration.storage_treedef, (values, columns, offsets)
+        configuration.storage_treedef, (values, columns, offsets, row_indices)
     )
     if not isinstance(storage, DistributedCSRStorage):
         raise TypeError(
             "MGMN storage reconstruction requires its exact registered CSR type"
         )
+    validate(storage)
     return storage
 
 

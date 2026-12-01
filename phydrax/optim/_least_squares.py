@@ -259,6 +259,42 @@ def _prepare_residual_model(
     )
 
 
+type _ResidualLinearization = Callable[[PyTree[Any]], PreparedLinearization]
+
+
+def _prepare_point_residual_model(
+    residual_function: Callable[[PyTree[Any]], PyTree[Any]],
+    parameters: PyTree[Any],
+    residual_linearization: _ResidualLinearization | None,
+    /,
+) -> _ResidualModel:
+    if not callable(residual_function):
+        raise TypeError("residual_function must be callable.")
+    if residual_linearization is None:
+        return _prepare_residual_model(residual_function, parameters)
+    if not callable(residual_linearization):
+        raise TypeError("residual_linearization must be callable or None.")
+    linearization = residual_linearization(parameters)
+    if not isinstance(linearization, PreparedLinearization):
+        raise TypeError("residual_linearization must return PreparedLinearization.")
+    return _prepare_residual_model(linearization, parameters)
+
+
+def _bind_residual_linearization(
+    problem: NonlinearLeastSquaresProblem,
+    args: Any,
+    /,
+) -> _ResidualLinearization | None:
+    provider = problem.residual_linearization
+    if provider is None:
+        return None
+
+    def bound(candidate: PyTree[Any]) -> PreparedLinearization:
+        return provider(candidate, args)
+
+    return bound
+
+
 def _linear_least_squares_problem(
     model: _ResidualModel,
     damping: Any | None = None,
@@ -350,9 +386,15 @@ class GaussNewton(AbstractLeastSquaresMethod):
         residual_function: Callable[[PyTree[Any]], PyTree[Any]],
         parameters: PyTree[Any],
         /,
+        *,
+        residual_linearization: _ResidualLinearization | None = None,
     ) -> LeastSquaresState:
         parameters = _validate_real_inexact_tree(parameters, name="parameters")
-        model = _prepare_residual_model(residual_function, parameters)
+        model = _prepare_point_residual_model(
+            residual_function,
+            parameters,
+            residual_linearization,
+        )
         metric_nan = jnp.asarray(jnp.nan, dtype=model.objective.dtype)
         _, refresh_state = prepare_refresh_state(
             _linear_least_squares_problem(model),
@@ -377,8 +419,13 @@ class GaussNewton(AbstractLeastSquaresMethod):
         /,
         *,
         termination: OptimizationTermination | None,
+        residual_linearization: _ResidualLinearization | None = None,
     ) -> tuple[PyTree[Any], LeastSquaresState, Array]:
-        model = _prepare_residual_model(residual_function, parameters)
+        model = _prepare_point_residual_model(
+            residual_function,
+            parameters,
+            residual_linearization,
+        )
         linear_problem = _linear_least_squares_problem(model)
         if state.linear_refresh_state is None:
             prepared, refresh_state = prepare_refresh_state(
@@ -690,9 +737,15 @@ class LevenbergMarquardt(AbstractLeastSquaresMethod):
         residual_function: Callable[[PyTree[Any]], PyTree[Any]],
         parameters: PyTree[Any],
         /,
+        *,
+        residual_linearization: _ResidualLinearization | None = None,
     ) -> LeastSquaresState:
         parameters = _validate_real_inexact_tree(parameters, name="parameters")
-        model = _prepare_residual_model(residual_function, parameters)
+        model = _prepare_point_residual_model(
+            residual_function,
+            parameters,
+            residual_linearization,
+        )
         metric_nan = jnp.asarray(jnp.nan, dtype=model.objective.dtype)
         damping = jnp.asarray(self.initial_damping, dtype=model.objective.dtype)
         _, refresh_state = prepare_refresh_state(
@@ -719,8 +772,13 @@ class LevenbergMarquardt(AbstractLeastSquaresMethod):
         /,
         *,
         termination: OptimizationTermination | None,
+        residual_linearization: _ResidualLinearization | None = None,
     ) -> tuple[PyTree[Any], LeastSquaresState, Array]:
-        model = _prepare_residual_model(residual_function, parameters)
+        model = _prepare_point_residual_model(
+            residual_function,
+            parameters,
+            residual_linearization,
+        )
         if state.linear_refresh_state is None:
             _, refresh_state = prepare_refresh_state(
                 _linear_least_squares_problem(model, state.damping),
@@ -1242,9 +1300,13 @@ class AbstractBoundedLeastSquaresMethod(AbstractLeastSquaresMethod):
         residual_function: Callable[[PyTree[Any]], PyTree[Any]],
         parameters: PyTree[Any],
         /,
+        *,
+        residual_linearization: _ResidualLinearization | None = None,
     ) -> LeastSquaresState:
         if not isinstance(residual_function, BoundedResidualFunction):
             raise TypeError("Bounded methods require BoundedResidualFunction context.")
+        if residual_linearization is not None and not callable(residual_linearization):
+            raise TypeError("residual_linearization must be callable or None.")
         return self.init(parameters)
 
     @checked
@@ -1256,6 +1318,7 @@ class AbstractBoundedLeastSquaresMethod(AbstractLeastSquaresMethod):
         /,
         *,
         termination: OptimizationTermination | None,
+        residual_linearization: _ResidualLinearization | None = None,
     ) -> tuple[PyTree[Array], LeastSquaresState, Array]:
         if not isinstance(residual_function, BoundedResidualFunction):
             raise TypeError("residual_function must be BoundedResidualFunction.")
@@ -1269,10 +1332,16 @@ class AbstractBoundedLeastSquaresMethod(AbstractLeastSquaresMethod):
             maximum_steps=1,
             maximum_evaluations=termination.maximum_evaluations,
         )
+        bound_linearization = (
+            None
+            if residual_linearization is None
+            else lambda value, _args: residual_linearization(value)
+        )
         problem = NonlinearLeastSquaresProblem(
             lambda value, args: residual_function(value),
             bounds=residual_function.bounds,
             problem_id=f"{self.method_id}/step-context",
+            residual_linearization=bound_linearization,
         )
         result = _solve_bounded_least_squares(
             self,
@@ -1448,6 +1517,7 @@ def _solve_bounded_least_squares(
         residual, _ = problem.value(candidate, args)
         return residual
 
+    residual_linearization = _bind_residual_linearization(problem, args)
     state = method.init(parameters) if initial_state is None else initial_state
     iteration_limit = state.iteration + termination.maximum_steps
     initial_status = jnp.where(
@@ -1470,7 +1540,11 @@ def _solve_bounded_least_squares(
         )
 
     def body(current: _LeastSquaresRun) -> _LeastSquaresRun:
-        model = _prepare_residual_model(residual_function, current.parameters)
+        model = _prepare_point_residual_model(
+            residual_function,
+            current.parameters,
+            residual_linearization,
+        )
         projected_gradient = bounds.projected_gradient(
             current.parameters,
             model.gradient,
@@ -1776,6 +1850,65 @@ def _solve_bounded_least_squares(
     )
 
 
+def _require_residual_linearization_support(
+    method: AbstractLeastSquaresMethod, /
+) -> GaussNewton | LevenbergMarquardt | AbstractBoundedLeastSquaresMethod:
+    """Narrow ``method`` to native least-squares owners supporting linearization hooks."""
+    if not isinstance(
+        method,
+        (GaussNewton, LevenbergMarquardt, AbstractBoundedLeastSquaresMethod),
+    ):
+        raise ValueError(
+            f"Least-squares method {method.method_id!r} does not "
+            "support residual_linearization."
+        )
+    return method
+
+
+def _prepare_method_state(
+    method: AbstractLeastSquaresMethod,
+    residual_function: Callable[[PyTree[Any]], PyTree[Any]],
+    parameters: PyTree[Any],
+    residual_linearization: _ResidualLinearization | None,
+    /,
+) -> Any:
+    if residual_linearization is None:
+        return method.prepare_state(residual_function, parameters)
+    supported = _require_residual_linearization_support(method)
+    return supported.prepare_state(
+        residual_function,
+        parameters,
+        residual_linearization=residual_linearization,
+    )
+
+
+def _step_method(
+    method: AbstractLeastSquaresMethod,
+    residual_function: Callable[[PyTree[Any]], PyTree[Any]],
+    parameters: PyTree[Any],
+    state: Any,
+    /,
+    *,
+    termination: OptimizationTermination | None,
+    residual_linearization: _ResidualLinearization | None,
+) -> tuple[PyTree[Any], Any, Any]:
+    if residual_linearization is None:
+        return method.step(
+            residual_function,
+            parameters,
+            state,
+            termination=termination,
+        )
+    supported = _require_residual_linearization_support(method)
+    return supported.step(
+        residual_function,
+        parameters,
+        state,
+        termination=termination,
+        residual_linearization=residual_linearization,
+    )
+
+
 def _run_least_squares_iterations(
     method: AbstractLeastSquaresMethod,
     residual_function: Callable[[PyTree[Any]], PyTree[Any]],
@@ -1783,13 +1916,20 @@ def _run_least_squares_iterations(
     termination: OptimizationTermination,
     iteration: IterationPlan | None = None,
     /,
+    *,
+    residual_linearization: _ResidualLinearization | None = None,
 ) -> tuple[
     _LeastSquaresRun,
     IterationScope | None,
     IterationCapabilities | None,
     IterationRuntimeState | None,
 ]:
-    state = method.prepare_state(residual_function, initial_parameters)
+    state = _prepare_method_state(
+        method,
+        residual_function,
+        initial_parameters,
+        residual_linearization,
+    )
     state, static_state = eqx.partition(state, eqx.is_array)
     initial_status = jnp.where(
         _tree_allfinite(initial_parameters),
@@ -1839,11 +1979,13 @@ def _run_least_squares_iterations(
     ) -> tuple[PyTree[Array], LeastSquaresState, Array]:
         current_parameters, dynamic_state, _ = carry
         current_state = eqx.combine(dynamic_state, static_state)
-        next_parameters, next_state, _ = method.step(
+        next_parameters, next_state, _ = _step_method(
+            method,
             residual_function,
             current_parameters,
             current_state,
             termination=termination,
+            residual_linearization=residual_linearization,
         )
         next_status = method.step_metrics(next_state).status
         if termination.maximum_evaluations is not None:
@@ -1959,7 +2101,11 @@ def _package_least_squares_result(
     /,
 ) -> LeastSquaresResult:
     parameters, state, status = run.parameters, run.state, run.status
-    final_model = _prepare_residual_model(residual_function, parameters)
+    final_model = _prepare_point_residual_model(
+        residual_function,
+        parameters,
+        _bind_residual_linearization(problem, args),
+    )
     residual_evaluations = state.residual_evaluations + 1
     auxiliary = None
     if problem.has_aux:
@@ -2051,6 +2197,7 @@ def _solve_least_squares(
         residual, _ = problem.value(candidate, args)
         return residual
 
+    residual_linearization = _bind_residual_linearization(problem, args)
     (
         run,
         iteration_scope,
@@ -2062,6 +2209,7 @@ def _solve_least_squares(
         parameters,
         termination,
         iteration,
+        residual_linearization=residual_linearization,
     )
     result = _package_least_squares_result(
         method,
@@ -2123,6 +2271,8 @@ def least_squares(
         raise TypeError("method must be an AbstractLeastSquaresMethod or None.")
     if iteration is not None and not isinstance(iteration, IterationPlan):
         raise TypeError("iteration must be IterationPlan or None.")
+    if problem.residual_linearization is not None:
+        _require_residual_linearization_support(method_)
     if isinstance(method_, (GaussNewton, LevenbergMarquardt)):
         return method_.solve(
             problem,

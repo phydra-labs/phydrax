@@ -21,6 +21,7 @@ from .._strict import StrictModule
 from .._trainable import partition_parameters, require_parameter_roles
 from .._training import TrainingProgress
 from ..domain import DomainFunction
+from ..enforcement import EnforcementState
 from ..optim._update_alignment import ConflictFreeUpdateStatistics
 from ..sampling.collocation import CausalTimeSlabSchedule
 from ._functional_gradient import ConflictFreeOptaxState
@@ -65,6 +66,38 @@ class FunctionalWindowAdapter(StrictModule):
         /,
     ) -> Mapping[str, Array]:
         raise NotImplementedError
+
+    def build_window(
+        self,
+        previous_solver: Any,
+        window_index: int,
+        bounds: tuple[Array, Array],
+        previous_terminal: Mapping[str, DomainFunction] | None,
+        /,
+    ) -> tuple[Any, Any]:
+        """Build the next window solver and optional stack-local window context."""
+        return (
+            self.build_solver(previous_solver, window_index, bounds, previous_terminal),
+            None,
+        )
+
+    def seam_metrics_with_context(
+        self,
+        previous_terminal: Mapping[str, DomainFunction],
+        current_solver: Any,
+        window_index: int,
+        bounds: tuple[Array, Array],
+        window_context: Any,
+        /,
+    ) -> Mapping[str, Array]:
+        """Compute seam metrics using optional stack-local context from `build_window`."""
+        del window_context
+        return self.seam_metrics(
+            previous_terminal,
+            current_solver,
+            window_index,
+            bounds,
+        )
 
 
 class FunctionalTimeWindowPlan(StrictModule):
@@ -211,8 +244,9 @@ def _transfer_training_state(
     """Carry the source window's kernel state into the next window's solver.
 
     The next window trains the functions its adapter built (parameters and
-    model state), resuming the source's update-rule state, target parameters,
-    and enforcement state; per-run alignment evidence restarts. Its root key is
+    model state), resuming the source's update-rule state and target parameters;
+    per-run alignment evidence and enforcement state restart for the new window.
+    Its root key is
     the source key addressed by window index and its cursors restart, so every
     window draws distinct realizations. When the functions' PARAMETER or
     MODEL_STATE lanes are not congruent with the source's, the window starts a
@@ -259,13 +293,18 @@ def _transfer_training_state(
         nonfinite_rejections=zero,
         accepted_boundary=jnp.asarray(True),
     )
+    enforcement_state = (
+        EnforcementState(target.functions)
+        if target.enforcement is not None and target.enforcement.realization_specs
+        else None
+    )
     transferred = FunctionalTrainingState(
         current_functions=target.functions,
         best_functions=target.functions,
         previous_functions=None,
         kernel_state=transferred_kernel_state,
         kernel_checkpoint_id=state.kernel_checkpoint_id,
-        enforcement_state=state.enforcement_state,
+        enforcement_state=enforcement_state,
         pseudo_inverse_steps=(),
         term_multipliers=(),
         previous_gradient=None,
@@ -301,7 +340,7 @@ def train_functional_time_windows(
     seams = []
     for index in range(plan.schedule.slab_count):
         bounds = plan.schedule.bounds(index)
-        built = plan.adapter.build_solver(
+        built, window_context = plan.adapter.build_window(
             current,
             index,
             bounds,
@@ -341,11 +380,12 @@ def train_functional_time_windows(
         if previous_terminal is not None:
             seams.append(
                 frozendict(
-                    plan.adapter.seam_metrics(
+                    plan.adapter.seam_metrics_with_context(
                         previous_terminal,
                         current,
                         index,
                         bounds,
+                        window_context,
                     )
                 )
             )

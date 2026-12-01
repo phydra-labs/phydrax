@@ -531,6 +531,7 @@ nav:
         - Solvers and training: "guides_solver.md"
         - Functional training runtime: "guides_functional_training.md"
         - Functional domain decomposition: "guides_functional_domain_decomposition.md"
+        - Global relation boundary completion: "guides_global_relation_completion.md"
         - Uncertainty quantification: "guides_uncertainty.md"
         - Multi-fidelity SciML: "guides_multifidelity.md"
         - Reduced-order modeling: "guides_reduced_order_modeling.md"

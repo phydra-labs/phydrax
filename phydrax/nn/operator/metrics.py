@@ -239,6 +239,7 @@ def operator_spectral_loss(
     *,
     frequency_power: float = 0.0,
     relative: bool = False,
+    squared: bool = False,
     eps: float = 1e-12,
     reduction: OperatorReduction = "mean",
 ) -> Array:
@@ -248,27 +249,40 @@ def operator_spectral_loss(
     pred_ft = jnp.fft.fftn(pred, axes=axes, norm="ortho")
     truth_ft = jnp.fft.fftn(truth, axes=axes, norm="ortho")
 
-    frequency_factors = []
-    for size in query.sample_shape:
-        frequency_factors.append(jnp.fft.fftfreq(size) * float(size))
+    real_dtype = pred_ft.real.dtype
+    frequency_factors = [
+        jnp.fft.fftfreq(size).astype(real_dtype) * jnp.asarray(size, dtype=real_dtype)
+        for size in query.sample_shape
+    ]
     grids = jnp.meshgrid(*frequency_factors, indexing="ij")
-    frequency_squared = jnp.zeros(query.sample_shape, dtype=jnp.float64)
+    frequency_squared = jnp.zeros(query.sample_shape, dtype=real_dtype)
     for grid in grids:
         frequency_squared = frequency_squared + grid**2
-    spectral_weight = (1.0 + frequency_squared) ** float(frequency_power)
+    spectral_weight = (
+        jnp.asarray(1.0, dtype=real_dtype) + frequency_squared
+    ) ** jnp.asarray(frequency_power, dtype=real_dtype)
     weight_shape = (1,) * start + query.sample_shape
     if has_channels:
         weight_shape = weight_shape + (1,)
     spectral_weight = spectral_weight.reshape(weight_shape)
 
-    error = jnp.abs(pred_ft - truth_ft) ** 2 * spectral_weight
-    target_energy = jnp.abs(truth_ft) ** 2 * spectral_weight
+    error_sq = jnp.abs(pred_ft - truth_ft) ** 2
+    target_sq = jnp.abs(truth_ft) ** 2
+    weight_bcast = jnp.broadcast_to(spectral_weight, error_sq.shape)
+    error = error_sq * weight_bcast
+    target_energy = target_sq * weight_bcast
     reduction_axes = axes + ((pred.ndim - 1,) if has_channels else ())
     per_case = jnp.sum(error, axis=reduction_axes)
     if relative:
         denominator = jnp.sum(target_energy, axis=reduction_axes)
-        per_case = per_case / jnp.maximum(denominator, float(eps))
-    values = jnp.sqrt(jnp.maximum(per_case, 0.0))
+        per_case = per_case / jnp.maximum(
+            denominator, jnp.asarray(eps, dtype=denominator.dtype)
+        )
+    values = (
+        per_case
+        if squared
+        else jnp.sqrt(jnp.maximum(per_case, jnp.asarray(0.0, dtype=per_case.dtype)))
+    )
     return _reduce_cases(values, reduction)
 
 

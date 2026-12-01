@@ -16,7 +16,7 @@ from jax.typing import ArrayLike, DTypeLike
 
 from .. import ein
 from .._fingerprint import canonical_fingerprint
-from .._strict import StrictModule
+from .._strict import reconstruct_strict, register_strict_reconstruction, StrictModule
 from ..linalg import (
     AbstractVectorSpace,
     ArraySpace,
@@ -504,6 +504,88 @@ class SparseCoordinateOperator(AbstractSparseLinearOperator):
             (1, 1) if self.block_shape is None else self.block_shape,
             indices_resident=self._storage_plan is not None,
         )
+
+    def with_coefficients(
+        self,
+        coefficients: ArrayLike,
+        /,
+        *,
+        source: AbstractVectorSpace | None = None,
+        target: AbstractVectorSpace | None = None,
+        properties: OperatorProperties | None = None,
+        operator_id: str | None = None,
+        accumulation_dtype: DTypeLike | None = None,
+    ) -> SparseCoordinateOperator:
+        """Rebind coefficients and optional metadata while reusing prepared routes."""
+        source_ = self.source if source is None else source
+        target_ = self.target if target is None else target
+        if not isinstance(source_, AbstractVectorSpace) or not isinstance(
+            target_, AbstractVectorSpace
+        ):
+            raise TypeError("source and target must be AbstractVectorSpace values.")
+        if source_.size != self.source.size or target_.size != self.target.size:
+            raise ValueError(
+                "Vector-space sizes must match sparse relation sizes including fibers."
+            )
+        values = _coefficient_values(coefficients)
+        if values.shape != self.coefficients.shape:
+            raise ValueError(
+                f"Sparse coefficients must have shape {self.coefficients.shape}; got {values.shape}."
+            )
+        if not jnp.issubdtype(values.dtype, jnp.inexact):
+            values = values.astype(jnp.float64)
+        accumulation_dtype_ = jnp.dtype(
+            jnp.result_type(
+                values.dtype, _coordinate_dtype(source_), _coordinate_dtype(target_)
+            )
+            if accumulation_dtype is None
+            else accumulation_dtype
+        )
+        if not jnp.issubdtype(accumulation_dtype_, jnp.inexact):
+            raise TypeError("Sparse accumulation dtype must be inexact.")
+        properties_ = self.properties if properties is None else properties
+        if not isinstance(properties_, OperatorProperties):
+            raise TypeError("properties must be OperatorProperties.")
+        _validate_properties(properties_, source_, target_)
+        identifier = self.operator_id if operator_id is None else str(operator_id)
+        if not identifier:
+            raise ValueError("operator_id must be non-empty.")
+        if (
+            source_ == self.source
+            and target_ == self.target
+            and properties_ == self.properties
+            and identifier == self.operator_id
+            and accumulation_dtype_ == self.accumulation_dtype
+        ):
+            return eqx.tree_at(lambda op: op.coefficients, self, values)
+        capabilities = OperatorCapabilities(
+            transpose=True,
+            adjoint=True,
+            materialize=True,
+            diagonal_assembly=source_.compatible(target_),
+        )
+        return reconstruct_strict(
+            SparseCoordinateOperator,
+            {
+                "source": source_,
+                "target": target_,
+                "properties": properties_,
+                "capabilities": capabilities,
+                "batch_shape": self.batch_shape,
+                "operator_id": identifier,
+                "relation": self.relation,
+                "coefficients": values,
+                "accumulation_dtype": accumulation_dtype_,
+                "block_shape": self.block_shape,
+                "_storage_plan": self._storage_plan,
+                "_canonical_nnz": self._canonical_nnz,
+                "_target_gather": self._target_gather,
+                "_source_gather": self._source_gather,
+            },
+        )
+
+
+register_strict_reconstruction(SparseCoordinateOperator)
 
 
 def _canonical_storage_bytes(

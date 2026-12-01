@@ -5,9 +5,9 @@
 """Exact condition transforms and their typed staged compiler."""
 
 from importlib import import_module
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-from .._jax_config import process_numerics
+from .._deferred_exports import deferred_exports
 from ._affine import (
     AbstractLinearCorrectionProvider,
     AffineBlockAssembly,
@@ -183,20 +183,84 @@ from ._trajectory import (
 
 _FACADE_EXPORT_MODULES = ("._polynomial_representation",)
 
+_DEFERRED_EXPORTS = {
+    "AuxDim": "._global_relation",
+    "BatchExecutionMode": "._global_relation",
+    "BoundaryPatchQuadrature": "._global_relation",
+    "BoundaryQuadDim": "._global_relation",
+    "CompletionRule": "._global_relation",
+    "GlobalRelationAuditReport": "._global_relation",
+    "GlobalRelationBatchSolution": "._global_relation",
+    "GlobalRelationCompletion": "._global_relation",
+    "GlobalRelationEvidence": "._global_relation",
+    "GlobalRelationPlan": "._global_relation",
+    "GlobalRelationSolution": "._global_relation",
+    "GlobalRelationSolverConfig": "._global_relation",
+    "LinearFastPathPolicy": "._global_relation",
+    "PreparedGlobalRelation": "._global_relation",
+    "ReducedDim": "._global_relation",
+    "RhsEvaluator": "._global_relation",
+    "TestDim": "._global_relation",
+    "UnknownDim": "._global_relation",
+    "VolumeQuadDim": "._global_relation",
+    "VolumeQuadrature": "._global_relation",
+    "complete_global_relation_batch": "._global_relation",
+    "prepare_global_relation": "._global_relation",
+    "prepare_stage_global_relation": "._global_relation",
+    "solve_global_relation": "._global_relation",
+}
 
-def __getattr__(name: str) -> Any:
-    with process_numerics():
-        for module_name in reversed(_FACADE_EXPORT_MODULES):
-            module = import_module(module_name, __package__)
-            if name in module.__all__:
-                value = getattr(module, name)
-                globals()[name] = value
-                return value
-        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def _facade_getattr(name: str) -> Any:
+    for module_name in reversed(_FACADE_EXPORT_MODULES):
+        module = import_module(module_name, __package__)
+        if name in module.__all__:
+            value = getattr(module, name)
+            globals()[name] = value
+            return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def __dir__() -> list[str]:
+def _facade_dir() -> list[str]:
     return sorted(set(globals()) | set(__all__))
+
+
+__getattr__, __dir__ = deferred_exports(
+    __name__,
+    globals(),
+    _DEFERRED_EXPORTS,
+    fallback=_facade_getattr,
+    listing=_facade_dir,
+)
+
+
+if TYPE_CHECKING:
+    from ._global_relation import (
+        AuxDim,
+        BatchExecutionMode,
+        BoundaryPatchQuadrature,
+        BoundaryQuadDim,
+        complete_global_relation_batch,
+        CompletionRule,
+        GlobalRelationAuditReport,
+        GlobalRelationBatchSolution,
+        GlobalRelationCompletion,
+        GlobalRelationEvidence,
+        GlobalRelationPlan,
+        GlobalRelationSolution,
+        GlobalRelationSolverConfig,
+        LinearFastPathPolicy,
+        prepare_global_relation,
+        prepare_stage_global_relation,
+        PreparedGlobalRelation,
+        ReducedDim,
+        RhsEvaluator,
+        solve_global_relation,
+        TestDim,
+        UnknownDim,
+        VolumeQuadDim,
+        VolumeQuadrature,
+    )
 
 
 __all__ = [
@@ -236,10 +300,14 @@ __all__ = [
     "AffineProjectionPolicy",
     "AffineProjectorEvidence",
     "AnalyticFiberProjectionUnit",
+    "AuxDim",
+    "BatchExecutionMode",
     "BatchedFiberFactor",
     "BoundaryCover",
     "BoundaryJunction",
     "BoundaryPatch",
+    "BoundaryPatchQuadrature",
+    "BoundaryQuadDim",
     "BoundarySupportEvidence",
     "BoxProjection",
     "CallableCorrectionChart",
@@ -253,6 +321,7 @@ __all__ = [
     "CoefficientElimination",
     "CallableLinearRepresentation",
     "CompactCardinalCorrectionProvider",
+    "CompletionRule",
     "ConditionEvaluationContext",
     "ConeProjection",
     "ConstraintLinearCorrectionProvider",
@@ -268,6 +337,13 @@ __all__ = [
     "FiniteFeatureKernelCorrectionPlan",
     "FiniteFeatureKernelCorrectionProvider",
     "FixedRealizationSource",
+    "GlobalRelationAuditReport",
+    "GlobalRelationBatchSolution",
+    "GlobalRelationCompletion",
+    "GlobalRelationEvidence",
+    "GlobalRelationPlan",
+    "GlobalRelationSolution",
+    "GlobalRelationSolverConfig",
     "IDWCardinalCorrectionProvider",
     "ImplicitRetractionEvidence",
     "IntegralKernelRepresenter",
@@ -279,6 +355,7 @@ __all__ = [
     "LinearAssemblyEvidence",
     "LinearConditionAssembly",
     "LinearCorrectionEvidence",
+    "LinearFastPathPolicy",
     "LinearRepresentationCertificate",
     "LocalNonlinearRetraction",
     "MatrixFreeKernelCorrectionPlan",
@@ -303,6 +380,7 @@ __all__ = [
     "PositiveSemidefiniteProjection",
     "PositivityProvider",
     "PreparedAffineProjector",
+    "PreparedGlobalRelation",
     "PreparedPeriodicProjection",
     "PreparedEnforcementStep",
     "PreparedLinearCorrection",
@@ -317,25 +395,35 @@ __all__ = [
     "RealizationSourceStamp",
     "RealizationStatus",
     "RealizedFiberProjectionUnit",
+    "ReducedDim",
     "RefreshProposal",
     "RefreshProposalStatus",
     "RefreshValidation",
     "RetractionObjective",
+    "RhsEvaluator",
     "SecondOrderConeProjection",
     "SectionKernelCorrectionPlan",
     "SectionKernelCorrectionProvider",
     "SeparableFiberProjectionUnit",
     "SimplexProjection",
     "StrictSecondOrderConeParameterization",
+    "TestDim",
+    "UnknownDim",
+    "VolumeQuadDim",
+    "VolumeQuadrature",
     "address_accepted_step_key",
     "commit_enforcement_step",
     "commit_refresh",
+    "complete_global_relation_batch",
     "prepare_affine_projector",
+    "prepare_global_relation",
     "prepare_periodic_projection",
+    "prepare_stage_global_relation",
     "prepare_boundary_cover",
     "propose_refresh",
     "realized_fiber_functions",
     "record_realization_stamp",
+    "solve_global_relation",
     "finite_element_linear_representation",
     "finite_feature_linear_representation",
     "iga_linear_representation",

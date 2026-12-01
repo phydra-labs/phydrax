@@ -31,6 +31,26 @@ def _facade_dir() -> list[str]:
 # Re-exports load on first use, so importing one owner never imports the
 # whole package and its import cycles.
 _DEFERRED_EXPORTS = {
+    "AbstractAffineTraceLift": "._affine_trace_lift",
+    "CauchyTraceLift": "._affine_trace_lift",
+    "CoonsEdge": "._affine_trace_lift",
+    "CoonsEdgeBasisKind": "._affine_trace_lift",
+    "CornerCompatibilityReport": "._affine_trace_lift",
+    "EndpointHermiteLift": "._affine_trace_lift",
+    "EndpointSide": "._affine_trace_lift",
+    "GateOrder": "._affine_trace_lift",
+    "HarmonicBallLift": "._affine_trace_lift",
+    "HarmonicDiskLift": "._affine_trace_lift",
+    "HermiteOrder": "._affine_trace_lift",
+    "PointDim": "._affine_trace_lift",
+    "PreparedTraceExtension": "._trace_extension",
+    "SpatialDim": "._affine_trace_lift",
+    "TraceExtensionLiftAdapter": "._trace_extension_lift",
+    "TraceKind": "._affine_trace_lift",
+    "TransfiniteCoonsLift": "._affine_trace_lift",
+    "UnknownDim": "._affine_trace_lift",
+    "SpaceTimeIncrementalLift": "._spacetime_lift",
+    "TimeModeDim": "._spacetime_lift",
     "MeshingDomain": "._meshing_domain",
     "ParametricCurveBoundarySource": "._curve_boundary",
     "EulerianVolumeOverlapChain": "._volume_material_map",
@@ -690,6 +710,24 @@ if TYPE_CHECKING:
         reconstruction,
         simplicial,
     )
+    from ._affine_trace_lift import (
+        AbstractAffineTraceLift,
+        CauchyTraceLift,
+        CoonsEdge,
+        CoonsEdgeBasisKind,
+        CornerCompatibilityReport,
+        EndpointHermiteLift,
+        EndpointSide,
+        GateOrder,
+        HarmonicBallLift,
+        HarmonicDiskLift,
+        HermiteOrder,
+        PointDim,
+        SpatialDim,
+        TraceKind,
+        TransfiniteCoonsLift,
+        UnknownDim,
+    )
     from ._atlas import (
         BoundaryAtlas,
         BoundaryFrame,
@@ -898,6 +936,7 @@ if TYPE_CHECKING:
         SourceProjectionStatus,
     )
     from ._source_identity import source_entity_id
+    from ._spacetime_lift import SpaceTimeIncrementalLift, TimeModeDim
     from ._supermesh import (
         CommonRefinementCoverage,
         CommonRefinementEvidence,
@@ -929,6 +968,8 @@ if TYPE_CHECKING:
         TetraIntersectionStatus,
         TetraIntersectionTolerance,
     )
+    from ._trace_extension import PreparedTraceExtension
+    from ._trace_extension_lift import TraceExtensionLiftAdapter
     from ._triangle_ray import (
         intersect_triangle_rays,
         prepare_triangle_ray_query,
@@ -1357,6 +1398,25 @@ if TYPE_CHECKING:
 
 
 __all__ = [
+    "AbstractAffineTraceLift",
+    "CauchyTraceLift",
+    "CoonsEdge",
+    "CoonsEdgeBasisKind",
+    "CornerCompatibilityReport",
+    "EndpointHermiteLift",
+    "EndpointSide",
+    "GateOrder",
+    "HarmonicBallLift",
+    "HarmonicDiskLift",
+    "HermiteOrder",
+    "PointDim",
+    "SpaceTimeIncrementalLift",
+    "SpatialDim",
+    "TimeModeDim",
+    "TraceExtensionLiftAdapter",
+    "TraceKind",
+    "TransfiniteCoonsLift",
+    "UnknownDim",
     "MeshingDomain",
     "ParametricCurveBoundarySource",
     "CommonRootVolumeWitness",
@@ -1691,6 +1751,7 @@ __all__ = [
     "PreparedFrameTransformTimeline",
     "PreparedSimplicialSurfels",
     "PreparedSurfaceDiscretization",
+    "PreparedTraceExtension",
     "PreparedTriangleRayQuery",
     "PreparedVoxelGeometrySamples",
     "ProcessStack",

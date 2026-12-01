@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal, NamedTuple, TypeAlias
+from typing import Any, assert_never, final, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -12,6 +12,7 @@ import numpy as np
 import scipy.linalg as spla
 import scipy.sparse as sp
 from jax import Array, core as jax_core
+from jax.typing import DTypeLike
 from jaxtyping import PyTree
 
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -19,6 +20,7 @@ from .._strict import StrictModule
 from .._trainable import fixed_field
 from ..typing import checked, parse
 from ._assembly import (
+    assemble_diagonal,
     plan_sparse_assembly,
     prepare_sparse_assembly,
     PreparedSparseAssembly,
@@ -28,8 +30,13 @@ from ._assembly import (
 from ._costs import _array_tree_storage_bytes, PreconditionerCostEstimate
 from ._materialization import MaterializationPolicy, materialize
 from ._multigrid import (
+    _coarse_scaling_diagonal_cost,
     _composition_properties,
+    _nonstationary_nonlinear_properties,
+    _safe_inverse_diagonal,
     _source_properties,
+    _validate_scaling_properties,
+    CoarseCorrectionScalingKind,
     MultigridCyclePolicy,
     MultigridHierarchy,
     MultigridLevel,
@@ -52,6 +59,7 @@ from ._preconditioning import (
     _sparse_assembly_policy_payload,
     AbstractPreconditionerBuilder,
     PlannedPreconditionerSetup,
+    PreconditionerRefreshPolicy,
     PreconditionerSource,
 )
 from ._properties import LinearCapabilityError, OperatorCapabilities, OperatorProperties
@@ -67,6 +75,7 @@ MultigridRefreshMode: TypeAlias = Literal[
     "reuse-transfers",
     "reuse-symbolic-sparse-products",
 ]
+PairwiseMatchingKind: TypeAlias = Literal["heavy-edge", "notay-double"]
 
 # Arnoldi steps of the deterministic spectral-radius estimate of D^-1 A that
 # scales prolongator smoothing; Ritz moduli approach the radius from inside.
@@ -230,6 +239,7 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
         cycle_policy_ = MultigridCyclePolicy() if cycle_policy is None else cycle_policy
         if not isinstance(cycle_policy_, MultigridCyclePolicy):
             raise TypeError("cycle_policy must be a MultigridCyclePolicy.")
+        _validate_scaling_properties(properties, cycle_policy_.coarse_correction_scaling)
         if assembly is not None and not isinstance(assembly, SparseAssemblyPolicy):
             raise TypeError("assembly must be a SparseAssemblyPolicy or None.")
         self.transfers = transfers_
@@ -285,6 +295,8 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
                 (*self.smoothers, self.coarse_solver), operators, strict=True
             )
         )
+        if self.cycle_policy.coarse_correction_scaling == "rayleigh-jacobi":
+            return _nonstationary_nonlinear_properties()
         return _composition_properties(
             components,
             self.properties if self._properties_supplied else None,
@@ -307,6 +319,7 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
         materialization: MaterializationPolicy | None = None,
     ) -> PlannedPreconditionerSetup:
         sources = (*self.smoothers, self.coarse_solver)
+        scaling = self.cycle_policy.coarse_correction_scaling
         plan = _plan_galerkin_hierarchy(
             setup_operator,
             self.transfers,
@@ -314,6 +327,7 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
             materialization,
             role_prefix="galerkin-coarse",
             assembly=self.assembly,
+            coarse_correction_scaling=scaling,
         )
         itemsize = _coordinate_dtype(setup_operator.source).itemsize
         dimensions = (
@@ -334,17 +348,22 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
                     plan.operators[1:],
                     plan.sparse_assemblies if self._retains_sparse_products else (),
                 )
+                + _coarse_scaling_storage_bytes(plan.operators, scaling)
                 + sum(estimate.storage_bytes for estimate in plan.estimates)
             ),
             preparation_workspace_bytes=preparation_workspace,
             apply_workspace_bytes_per_rhs=(
-                sum(4 * size * itemsize for size in dimensions[:-1])
+                sum(
+                    (6 if scaling == "rayleigh-jacobi" else 4) * size * itemsize
+                    for size in dimensions[:-1]
+                )
                 + sum(
                     estimate.apply_workspace_bytes_per_rhs for estimate in plan.estimates
                 )
             ),
-            setup_matvec_count=sum(
-                estimate.setup_matvec_count for estimate in plan.estimates
+            setup_matvec_count=(
+                sum(estimate.setup_matvec_count for estimate in plan.estimates)
+                + plan.scaling_matvec_count
             ),
             accepted=plan.accepted,
             reason=plan.reason,
@@ -397,6 +416,7 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
             retain_sparse_assemblies=self._retains_sparse_products,
             reuse_decisions=decisions,
             plan=plan,
+            coarse_correction_scaling=self.cycle_policy.coarse_correction_scaling,
         )
 
     def prepare(
@@ -530,6 +550,7 @@ class GalerkinHierarchyBuilder(AbstractPreconditionerBuilder):
             previous_workspace_bytes=(
                 old.diagnostics.setup_workspace_bytes if reuse else 0
             ),
+            coarse_correction_scaling=self.cycle_policy.coarse_correction_scaling,
         )
         return MultigridPreconditioner(hierarchy, cycle_policy=self.cycle_policy)
 
@@ -710,6 +731,7 @@ class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
         cycle_policy_ = MultigridCyclePolicy() if cycle_policy is None else cycle_policy
         if not isinstance(cycle_policy_, MultigridCyclePolicy):
             raise TypeError("cycle_policy must be a MultigridCyclePolicy.")
+        _validate_scaling_properties(properties, cycle_policy_.coarse_correction_scaling)
         if assembly is not None and not isinstance(assembly, SparseAssemblyPolicy):
             raise TypeError("assembly must be a SparseAssemblyPolicy or None.")
         mode = _refresh_mode(refresh_mode)
@@ -783,6 +805,8 @@ class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
             _source_properties(self.smoother, setup_operator),
             _source_properties(self.coarse_solver, setup_operator),
         )
+        if self.cycle_policy.coarse_correction_scaling == "rayleigh-jacobi":
+            return _nonstationary_nonlinear_properties()
         return _composition_properties(
             components,
             self.properties if self._properties_supplied else None,
@@ -1005,6 +1029,7 @@ class SmoothedAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
                 if old_hierarchy is not None and reusable_levels
                 else ()
             ),
+            coarse_correction_scaling=self.cycle_policy.coarse_correction_scaling,
         )
 
 
@@ -1462,12 +1487,16 @@ def _smoothed_aggregation_cost(
     /,
 ) -> PreconditionerCostEstimate:
     estimates = () if levels.estimates is None else levels.estimates
-    itemsize = _coordinate_dtype(setup_operator.source).itemsize
-    hierarchy_storage = _galerkin_stored_state_bytes(
-        levels.transfers,
-        levels.operators[1:],
-        levels.sparse_assemblies,
-    ) + 8 * sum(len(assignment) for assignment in levels.assignments)
+    scaling = builder.cycle_policy.coarse_correction_scaling
+    hierarchy_storage = (
+        _galerkin_stored_state_bytes(
+            levels.transfers,
+            levels.operators[1:],
+            levels.sparse_assemblies,
+        )
+        + _coarse_scaling_storage_bytes(levels.operators, scaling)
+        + 8 * sum(len(assignment) for assignment in levels.assignments)
+    )
     planning_reason = ";".join((f"stop:{levels.stop_reason}", *levels.fallback_reasons))
     downstream_reason = ";".join(
         f"level-{index}:{estimate.reason}" for index, estimate in enumerate(estimates)
@@ -1481,7 +1510,7 @@ def _smoothed_aggregation_cost(
             *(estimate.preparation_workspace_bytes for estimate in estimates),
         ),
         apply_workspace_bytes_per_rhs=(
-            sum(4 * operator.source.size * itemsize for operator in levels.operators[:-1])
+            _coarse_scaling_apply_workspace_bytes(levels.operators, scaling)
             + sum(estimate.apply_workspace_bytes_per_rhs for estimate in estimates)
         ),
         setup_matvec_count=sum(estimate.setup_matvec_count for estimate in estimates),
@@ -1658,6 +1687,21 @@ class _GalerkinPlan(NamedTuple):
     sparse_assemblies: tuple[PreparedSparseAssembly | None, ...]
     accepted: bool
     reason: str
+    scaling_matvec_count: int = 0
+
+
+def _galerkin_level_route_label(
+    modes: list[str],
+    route_descriptions: list[str],
+    /,
+) -> str:
+    route = modes[-1] if modes else "input-operator"
+    fallback = (
+        f" ({route_descriptions[-1]})"
+        if modes and route_descriptions[-1] != route
+        else ""
+    )
+    return f"{route}{fallback}"
 
 
 def _plan_galerkin_hierarchy(
@@ -1671,6 +1715,7 @@ def _plan_galerkin_hierarchy(
     assembly: SparseAssemblyPolicy | None,
     previous_sparse_assemblies: tuple[PreparedSparseAssembly | None, ...] = (),
     estimate_levels: bool = True,
+    coarse_correction_scaling: CoarseCorrectionScalingKind = "none",
 ) -> _GalerkinPlan:
     if len(sources) != len(transfers) + 1:
         raise ValueError("Generated hierarchy source counts are inconsistent.")
@@ -1689,6 +1734,7 @@ def _plan_galerkin_hierarchy(
     sparse_assemblies: list[PreparedSparseAssembly | None] = []
     route_descriptions: list[str] = []
     workspace = 0
+    scaling_matvecs = 0
     for source_index, source in enumerate(sources):
         operator = operators[-1]
         if isinstance(source, AbstractPreconditioner) and not (
@@ -1703,6 +1749,7 @@ def _plan_galerkin_hierarchy(
                 False,
                 f"level-{source_index} {modes[-1] if modes else 'input-operator'} "
                 "requires a supplied action on the generated level space",
+                scaling_matvecs,
             )
         if estimate_levels:
             estimate = _source_cost(
@@ -1712,12 +1759,7 @@ def _plan_galerkin_hierarchy(
             )
             estimates.append(estimate)
             if not estimate.accepted:
-                route = modes[-1] if modes else "input-operator"
-                fallback = (
-                    f" ({route_descriptions[-1]})"
-                    if modes and route_descriptions[-1] != route
-                    else ""
-                )
+                label = _galerkin_level_route_label(modes, route_descriptions)
                 return _GalerkinPlan(
                     tuple(operators),
                     tuple(modes),
@@ -1725,8 +1767,30 @@ def _plan_galerkin_hierarchy(
                     workspace,
                     tuple(sparse_assemblies),
                     False,
-                    f"level-{source_index} {route}{fallback} rejected setup: {estimate.reason}",
+                    f"level-{source_index} {label} rejected setup: {estimate.reason}",
+                    scaling_matvecs,
                 )
+            if coarse_correction_scaling == "rayleigh-jacobi" and source_index < len(
+                transfers
+            ):
+                diag_accepted, diag_reason, diag_workspace, diag_matvecs = (
+                    _coarse_scaling_diagonal_cost(operator, materialization)
+                )
+                workspace = max(workspace, diag_workspace)
+                scaling_matvecs += diag_matvecs
+                if not diag_accepted:
+                    label = _galerkin_level_route_label(modes, route_descriptions)
+                    return _GalerkinPlan(
+                        tuple(operators),
+                        tuple(modes),
+                        tuple(estimates),
+                        workspace,
+                        tuple(sparse_assemblies),
+                        False,
+                        f"level-{source_index} {label} rayleigh-jacobi diagonal "
+                        f"rejected setup: {diag_reason}",
+                        scaling_matvecs,
+                    )
         if source_index == len(transfers):
             break
         restriction, prolongation = transfers[source_index]
@@ -1780,6 +1844,7 @@ def _plan_galerkin_hierarchy(
         tuple(sparse_assemblies),
         True,
         f"generated Galerkin hierarchy via {routes}",
+        scaling_matvecs,
     )
 
 
@@ -1803,6 +1868,7 @@ def _prepare_galerkin_hierarchy(
     plan: _GalerkinPlan | None = None,
     estimate_levels: bool = True,
     previous_workspace_bytes: int = 0,
+    coarse_correction_scaling: CoarseCorrectionScalingKind = "none",
 ) -> MultigridHierarchy:
     plan_ = (
         _plan_galerkin_hierarchy(
@@ -1814,6 +1880,7 @@ def _prepare_galerkin_hierarchy(
             assembly=assembly,
             previous_sparse_assemblies=previous_sparse_assemblies,
             estimate_levels=estimate_levels,
+            coarse_correction_scaling=coarse_correction_scaling,
         )
         if plan is None
         else plan
@@ -1845,7 +1912,25 @@ def _prepare_galerkin_hierarchy(
         ),
         estimates=plan_.estimates if estimate_levels else None,
         previous_levels=previous_levels,
+        coarse_correction_scaling=coarse_correction_scaling,
     )
+
+
+def _level_coarse_scale_inv_diagonal(
+    operator: AbstractLinearOperator,
+    scaling: CoarseCorrectionScalingKind,
+    materialization: MaterializationPolicy,
+    /,
+) -> Array | None:
+    match scaling:
+        case "none":
+            return None
+        case "rayleigh-jacobi":
+            return _safe_inverse_diagonal(
+                assemble_diagonal(operator, materialization=materialization)
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 def _prepare_levels_from_operators(
@@ -1870,6 +1955,7 @@ def _prepare_levels_from_operators(
     aggregate_candidate_ranks: tuple[tuple[int, ...], ...] = (),
     prolongation_spectral_radii: tuple[float, ...] = (),
     previous_levels: tuple[MultigridLevel, ...] = (),
+    coarse_correction_scaling: CoarseCorrectionScalingKind = "none",
 ) -> MultigridHierarchy:
     """Prepare level actions from accepted level estimates.
 
@@ -1925,6 +2011,11 @@ def _prepare_levels_from_operators(
         component_properties.append(prepared.properties)
         if index < len(transfers):
             restriction, prolongation = transfers[index]
+            inv_diagonal = _level_coarse_scale_inv_diagonal(
+                operator,
+                coarse_correction_scaling,
+                materialization,
+            )
             prepared_levels.append(
                 MultigridLevel(
                     operator,
@@ -1933,6 +2024,7 @@ def _prepare_levels_from_operators(
                     prolongation=prolongation,
                     pre_smoothing=pre_smoothing,
                     post_smoothing=post_smoothing,
+                    coarse_scale_inv_diagonal=inv_diagonal,
                 )
             )
         else:
@@ -2879,11 +2971,13 @@ def _operator_storage_bytes(operator: AbstractLinearOperator, /) -> int:
 
 
 def _hierarchy_limit_rejection(
-    policy: SmoothedAggregationPolicy,
+    policy: SmoothedAggregationPolicy | PairwiseAggregationPolicy,
     operators: list[AbstractLinearOperator],
     /,
 ) -> str | None:
     dimensions = tuple(operator.source.size for operator in operators)
+    if not dimensions or dimensions[0] == 0:
+        return None
     grid_complexity = sum(dimensions) / dimensions[0]
     if (
         policy.maximum_grid_complexity is not None
@@ -2990,9 +3084,1211 @@ def _csr_bytes(matrix: sp.csr_matrix, /) -> int:
     return matrix.data.nbytes + matrix.indices.nbytes + matrix.indptr.nbytes
 
 
+def _coarse_scaling_storage_bytes(
+    operators: tuple[AbstractLinearOperator, ...],
+    scaling: CoarseCorrectionScalingKind,
+    /,
+) -> int:
+    match scaling:
+        case "none":
+            return 0
+        case "rayleigh-jacobi":
+            return sum(
+                operator.source.size * _coordinate_dtype(operator.source).itemsize
+                for operator in operators[:-1]
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _coarse_scaling_apply_workspace_bytes(
+    operators: tuple[AbstractLinearOperator, ...],
+    scaling: CoarseCorrectionScalingKind,
+    /,
+) -> int:
+    match scaling:
+        case "none":
+            vectors = 4
+        case "rayleigh-jacobi":
+            vectors = 6
+        case _ as unreachable:
+            assert_never(unreachable)
+    return sum(
+        vectors * operator.source.size * _coordinate_dtype(operator.source).itemsize
+        for operator in operators[:-1]
+    )
+
+
+def _validate_int_bound(value: int, name: str, /, *, minimum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer.")
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}.")
+    return value
+
+
+def _validate_optional_complexity_limit(
+    value: float | None, name: str, /
+) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise TypeError(f"{name} must be a real number or None, not bool.")
+    limit = float(value)
+    if not np.isfinite(limit) or limit < 1.0:
+        raise ValueError(f"{name} must be finite and at least one.")
+    return limit
+
+
+def _validate_optional_positive_int(value: int | None, name: str, /) -> int | None:
+    if value is None:
+        return None
+    return _validate_int_bound(value, name, minimum=1)
+
+
+@final
+class PairwiseAggregationPolicy(StrictModule):
+    """Deterministic multi-pass merged pairwise-aggregation controls."""
+
+    merge_levels: int = eqx.field(static=True)
+    strength_threshold: float = eqx.field(static=True)
+    matching_strategy: PairwiseMatchingKind = eqx.field(static=True)
+    max_levels: int = eqx.field(static=True)
+    minimum_coarse_size: int = eqx.field(static=True)
+    pre_smoothing: int = eqx.field(static=True)
+    post_smoothing: int = eqx.field(static=True)
+    maximum_grid_complexity: float | None = eqx.field(static=True)
+    maximum_operator_complexity: float | None = eqx.field(static=True)
+    maximum_level_storage_bytes: int | None = eqx.field(static=True)
+    block_size: int = eqx.field(static=True)
+    policy_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        merge_levels: int = 2,
+        strength_threshold: float = 0.25,
+        matching_strategy: PairwiseMatchingKind = "heavy-edge",
+        max_levels: int = 10,
+        minimum_coarse_size: int = 8,
+        pre_smoothing: int = 1,
+        post_smoothing: int = 1,
+        maximum_grid_complexity: float | None = None,
+        maximum_operator_complexity: float | None = None,
+        maximum_level_storage_bytes: int | None = None,
+        block_size: int = 1,
+    ) -> None:
+        merges = _validate_int_bound(merge_levels, "merge_levels", minimum=1)
+        if isinstance(strength_threshold, bool):
+            raise TypeError("strength_threshold must be a real number, not bool.")
+        threshold = float(strength_threshold)
+        if not np.isfinite(threshold) or threshold < 0.0 or threshold > 1.0:
+            raise ValueError("strength_threshold must lie in [0, 1].")
+        strategy = parse(matching_strategy, PairwiseMatchingKind, "matching_strategy")
+        levels = _validate_int_bound(max_levels, "max_levels", minimum=2)
+        coarse_size = _validate_int_bound(
+            minimum_coarse_size, "minimum_coarse_size", minimum=1
+        )
+        pre = _validate_int_bound(pre_smoothing, "pre_smoothing", minimum=0)
+        post = _validate_int_bound(post_smoothing, "post_smoothing", minimum=0)
+        grid_limit = _validate_optional_complexity_limit(
+            maximum_grid_complexity, "maximum_grid_complexity"
+        )
+        operator_limit = _validate_optional_complexity_limit(
+            maximum_operator_complexity, "maximum_operator_complexity"
+        )
+        level_byte_limit = _validate_optional_positive_int(
+            maximum_level_storage_bytes, "maximum_level_storage_bytes"
+        )
+        block = _validate_int_bound(block_size, "block_size", minimum=1)
+        payload: dict[str, object] = {
+            "kind": "pairwise-aggregation-policy",
+            "merge_levels": merges,
+            "strength_threshold": threshold,
+            "matching_strategy": strategy,
+            "max_levels": levels,
+            "minimum_coarse_size": coarse_size,
+            "pre_smoothing": pre,
+            "post_smoothing": post,
+            "maximum_grid_complexity": grid_limit,
+            "maximum_operator_complexity": operator_limit,
+            "maximum_level_storage_bytes": level_byte_limit,
+        }
+        if block != 1:
+            payload["block_size"] = block
+        self.merge_levels = merges
+        self.strength_threshold = threshold
+        self.matching_strategy = strategy
+        self.max_levels = levels
+        self.minimum_coarse_size = coarse_size
+        self.pre_smoothing = pre
+        self.post_smoothing = post
+        self.maximum_grid_complexity = grid_limit
+        self.maximum_operator_complexity = operator_limit
+        self.maximum_level_storage_bytes = level_byte_limit
+        self.block_size = block
+        self.policy_id = canonical_fingerprint(payload)
+
+
+def _filter_strength_matrix(
+    matrix: sp.csr_matrix,
+    threshold: float,
+    strategy: PairwiseMatchingKind,
+    /,
+) -> tuple[sp.csr_matrix, np.ndarray | None]:
+    canonical = matrix.tocsr(copy=True)
+    canonical.sum_duplicates()
+    canonical.sort_indices()
+    dimension = canonical.shape[0]
+    coo = canonical.tocoo()
+    off_diagonal = coo.row != coo.col
+    rows = coo.row[off_diagonal]
+    columns = coo.col[off_diagonal]
+    magnitudes = np.abs(coo.data[off_diagonal]).astype(np.float64, copy=False)
+    nonzero = magnitudes > 0.0
+    rows = rows[nonzero]
+    columns = columns[nonzero]
+    magnitudes = magnitudes[nonzero]
+    if rows.size == 0:
+        return sp.csr_matrix((dimension, dimension), dtype=np.float64), None
+    raw_abs = sp.coo_matrix(
+        (magnitudes, (rows, columns)), shape=(dimension, dimension)
+    ).tocsr()
+    sym_weights = (raw_abs + raw_abs.transpose()).tocsr()
+    sym_weights.sum_duplicates()
+    sym_weights.sort_indices()
+    match strategy:
+        case "heavy-edge":
+            sym_coo = sym_weights.tocoo()
+            row_max = np.zeros((dimension,), dtype=np.float64)
+            np.maximum.at(row_max, sym_coo.row, sym_coo.data)
+            scales = np.sqrt(row_max[sym_coo.row]) * np.sqrt(row_max[sym_coo.col])
+            keep = (sym_coo.data >= threshold * scales) & (sym_coo.data > 0.0)
+            strength = sp.coo_matrix(
+                (sym_coo.data[keep], (sym_coo.row[keep], sym_coo.col[keep])),
+                shape=(dimension, dimension),
+            ).tocsr()
+            strength.sort_indices()
+            return strength, None
+        case "notay-double":
+            row_max = np.zeros((dimension,), dtype=np.float64)
+            np.maximum.at(row_max, rows, magnitudes)
+            strong = magnitudes >= threshold * row_max[rows]
+            strong_count = np.count_nonzero(strong)
+            directed = sp.coo_matrix(
+                (
+                    np.ones((strong_count,), dtype=np.float64),
+                    (rows[strong], columns[strong]),
+                ),
+                shape=(dimension, dimension),
+            ).tocsr()
+            in_degree = np.asarray(directed.sum(axis=0)).reshape((-1,)).astype(np.int64)
+            mask = (directed + directed.transpose()).tocsr()
+            mask.data[:] = 1.0
+            strength = sym_weights.multiply(mask).tocsr()
+            strength.eliminate_zeros()
+            strength.sort_indices()
+            return strength, in_degree
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _pairwise_strength_and_priority(
+    matrix: sp.csr_matrix,
+    threshold: float,
+    strategy: PairwiseMatchingKind,
+    block_size: int = 1,
+    /,
+) -> tuple[sp.csr_matrix, np.ndarray | None]:
+    if block_size > 1:
+        if matrix.shape[0] % block_size != 0:
+            raise LinearCapabilityError(
+                f"Level dimension {matrix.shape[0]} must be divisible by "
+                f"block_size {block_size}."
+            )
+        block_offsets = np.arange(0, matrix.shape[0] + 1, block_size, dtype=np.int64)
+        amalgamated = _amalgamate_block_strength_graph(matrix, block_offsets, 0.0)
+        if amalgamated.data.size and not np.all(np.isfinite(amalgamated.data)):
+            finite_mask = np.isfinite(amalgamated.data)
+            peak = (
+                float(np.max(amalgamated.data[finite_mask]))
+                if np.any(finite_mask)
+                else 1.0
+            )
+            replacement = peak * 1.0e6 if peak > 0.0 else 1.0
+            amalgamated.data = np.where(finite_mask, amalgamated.data, replacement)
+        return _filter_strength_matrix(amalgamated, threshold, strategy)
+    return _filter_strength_matrix(matrix, threshold, strategy)
+
+
+def _pairwise_strength_graph(
+    matrix: sp.csr_matrix,
+    threshold: float,
+    strategy: PairwiseMatchingKind,
+    block_size: int = 1,
+    /,
+) -> sp.csr_matrix:
+    """Symmetrized strong-coupling graph for deterministic pairwise matching."""
+    strength, _ = _pairwise_strength_and_priority(matrix, threshold, strategy, block_size)
+    return strength
+
+
+def _pairwise_match_pass(
+    strength_csr: sp.csr_matrix,
+    /,
+    *,
+    drop_isolated: bool = True,
+    node_priority: np.ndarray | None = None,
+) -> tuple[np.ndarray, int]:
+    """Deterministic greedy heavy-edge matching ordered by ascending strong degree."""
+    strength = strength_csr.tocsr(copy=True)
+    strength.setdiag(0.0)
+    strength.eliminate_zeros()
+    strength.sort_indices()
+    dimension = strength.shape[0]
+    if dimension == 0:
+        return np.empty((0,), dtype=np.int64), 0
+    indptr = strength.indptr.tolist()
+    indices = strength.indices.tolist()
+    weights = strength.data.tolist()
+    degrees = [indptr[node + 1] - indptr[node] for node in range(dimension)]
+    order = (
+        [node for node in range(dimension) if degrees[node] > 0]
+        if drop_isolated
+        else list(range(dimension))
+    )
+    if node_priority is not None:
+        priority = node_priority.tolist()
+        order.sort(key=lambda node: (priority[node], degrees[node], node))
+    else:
+        order.sort(key=lambda node: (degrees[node], node))
+    aggregate = [-1] * dimension
+    count = 0
+    for node in order:
+        if aggregate[node] >= 0:
+            continue
+        best_neighbor = -1
+        best_weight = -1.0
+        for position in range(indptr[node], indptr[node + 1]):
+            neighbor = indices[position]
+            if aggregate[neighbor] < 0 and weights[position] > best_weight:
+                best_neighbor = neighbor
+                best_weight = weights[position]
+        aggregate[node] = count
+        if best_neighbor >= 0:
+            aggregate[best_neighbor] = count
+        count += 1
+    return np.asarray(aggregate, dtype=np.int64), count
+
+
+def _contract_strength_graph(
+    strength_csr: sp.csr_matrix,
+    aggregate: np.ndarray,
+    n_coarse: int,
+    /,
+) -> sp.csr_matrix:
+    """Contract a scalar strength graph via lightweight boolean restriction."""
+    active = aggregate >= 0
+    columns = np.nonzero(active)[0]
+    rows = aggregate[active]
+    restrict = sp.csr_matrix(
+        (np.ones((rows.size,), dtype=np.float64), (rows, columns)),
+        shape=(n_coarse, strength_csr.shape[0]),
+    )
+    contracted = (restrict @ strength_csr @ restrict.T).tocsr()
+    contracted.setdiag(0.0)
+    contracted.eliminate_zeros()
+    contracted.sum_duplicates()
+    contracted.sort_indices()
+    return contracted
+
+
+def _merged_pairwise_aggregates(
+    matrix: sp.csr_matrix,
+    *,
+    merge_levels: int,
+    threshold: float,
+    strategy: PairwiseMatchingKind,
+    block_size: int = 1,
+    minimum_coarse_size: int = 1,
+) -> tuple[np.ndarray, int]:
+    """Compose up to ``merge_levels`` pairwise passes by pure index composition."""
+    strength, priority = _pairwise_strength_and_priority(
+        matrix, threshold, strategy, block_size
+    )
+    step_agg, n_coarse = _pairwise_match_pass(
+        strength,
+        drop_isolated=True,
+        node_priority=priority,
+    )
+    merged = step_agg
+    current_graph = strength
+    n_nodes = strength.shape[0]
+    if 0 < n_coarse < n_nodes:
+        for _ in range(1, merge_levels):
+            if n_coarse * block_size <= minimum_coarse_size:
+                break
+            contracted = _contract_strength_graph(current_graph, step_agg, n_coarse)
+            next_agg, n_next = _pairwise_match_pass(contracted, drop_isolated=False)
+            if n_next == 0 or n_next >= n_coarse:
+                break
+            merged = np.where(merged >= 0, next_agg[np.maximum(merged, 0)], -1)
+            step_agg = next_agg
+            current_graph = contracted
+            n_coarse = n_next
+    dof_aggregate = np.repeat(merged, block_size) if block_size > 1 else merged
+    return dof_aggregate, n_coarse
+
+
+def _injection_prolongator(
+    aggregate: np.ndarray,
+    *,
+    block_size: int = 1,
+    dtype: DTypeLike = np.float64,
+) -> sp.csr_matrix:
+    """Exact piecewise-constant boolean injection CSR prolongator."""
+    labels = np.asarray(aggregate, dtype=np.int64)
+    if labels.ndim != 1 or labels.size % block_size != 0:
+        raise ValueError(
+            "Aggregate assignment must be 1D with length divisible by block_size."
+        )
+    if block_size > 1:
+        grouped = labels.reshape((-1, block_size))
+        super_agg = grouped[:, 0]
+        if not np.all(grouped == super_agg[:, None]):
+            raise ValueError(
+                "Block aggregate assignment must be uniform across each nodal block."
+            )
+    else:
+        super_agg = labels
+    active_nodes = np.nonzero(super_agg >= 0)[0]
+    n_coarse_nodes = int(super_agg.max()) + 1 if active_nodes.size > 0 else 0
+    offsets = np.arange(block_size, dtype=np.int64)
+    rows = (active_nodes[:, None] * block_size + offsets[None, :]).reshape((-1,))
+    columns = (super_agg[active_nodes, None] * block_size + offsets[None, :]).reshape(
+        (-1,)
+    )
+    data = np.ones((rows.size,), dtype=np.dtype(dtype))
+    prolongator = sp.csr_matrix(
+        (data, (rows, columns)),
+        shape=(labels.size, n_coarse_nodes * block_size),
+    )
+    prolongator.sum_duplicates()
+    prolongator.sort_indices()
+    return prolongator
+
+
+@final
+class PairwiseAggregationHierarchyBuilder(AbstractPreconditionerBuilder):
+    """Host-setup deterministic merged pairwise aggregation for explicit operators."""
+
+    policy: PairwiseAggregationPolicy = fixed_field()
+    smoother: PreconditionerSource
+    coarse_solver: PreconditionerSource
+    properties: PreconditionerProperties = fixed_field()
+    cycle_policy: MultigridCyclePolicy = fixed_field()
+    refresh_mode: MultigridRefreshMode = eqx.field(static=True)
+    assembly: SparseAssemblyPolicy | None
+    _properties_supplied: bool = eqx.field(static=True)
+    _builder_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        policy: PairwiseAggregationPolicy,
+        smoother: PreconditionerSource,
+        coarse_solver: PreconditionerSource,
+        /,
+        *,
+        properties: PreconditionerProperties | None = None,
+        cycle_policy: MultigridCyclePolicy | None = None,
+        refresh_mode: MultigridRefreshMode = "rebuild-all",
+        assembly: SparseAssemblyPolicy | None = None,
+    ) -> None:
+        _validate_preconditioner_source(smoother)
+        _validate_preconditioner_source(coarse_solver)
+        properties_ = PreconditionerProperties() if properties is None else properties
+        cycle_policy_ = MultigridCyclePolicy() if cycle_policy is None else cycle_policy
+        _validate_scaling_properties(properties, cycle_policy_.coarse_correction_scaling)
+        mode = _refresh_mode(refresh_mode)
+        self.policy = policy
+        self.smoother = smoother
+        self.coarse_solver = coarse_solver
+        self.properties = properties_
+        self.cycle_policy = cycle_policy_
+        self.refresh_mode = mode
+        self.assembly = assembly
+        self._properties_supplied = properties is not None
+        self._builder_id = canonical_fingerprint(
+            {
+                "kind": "pairwise-aggregation-hierarchy-builder",
+                "policy": policy.policy_id,
+                "smoother": _source_identifier(smoother),
+                "coarse_solver": _source_identifier(coarse_solver),
+                "properties": _preconditioner_properties_payload(properties_),
+                "properties_supplied": properties is not None,
+                "refresh_mode": mode,
+                "cycle": cycle_policy_.cycle_id,
+                "assembly": _sparse_assembly_policy_payload(assembly),
+            }
+        )
+
+    @property
+    def builder_id(self) -> str:
+        return self._builder_id
+
+    @property
+    def default_refresh(self) -> PreconditionerRefreshPolicy:
+        return "numeric"
+
+    def properties_for(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+    ) -> PreconditionerProperties:
+        _validate_pairwise_operator(setup_operator)
+        components = (
+            _source_properties(self.smoother, setup_operator),
+            _source_properties(self.coarse_solver, setup_operator),
+        )
+        match self.cycle_policy.coarse_correction_scaling:
+            case "rayleigh-jacobi":
+                return _nonstationary_nonlinear_properties()
+            case "none":
+                return _composition_properties(
+                    components,
+                    self.properties if self._properties_supplied else None,
+                )
+            case _ as unreachable:
+                assert_never(unreachable)
+
+    def cost_for(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PreconditionerCostEstimate:
+        return self.plan_setup(setup_operator, materialization=materialization).cost
+
+    def plan_setup(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy | None = None,
+    ) -> PlannedPreconditionerSetup:
+        _validate_endomorphism(setup_operator)
+        if materialization is not None and not isinstance(
+            materialization, MaterializationPolicy
+        ):
+            raise TypeError("materialization must be a MaterializationPolicy or None.")
+        ineligible = _pairwise_operator_ineligibility(self.policy, setup_operator)
+        if ineligible is not None:
+            return PlannedPreconditionerSetup(
+                PreconditionerCostEstimate(
+                    component=self.builder_id,
+                    accepted=False,
+                    reason=ineligible,
+                )
+            )
+        reuse = _pairwise_aggregation_reuse(self, setup_operator, None)
+        try:
+            levels = _build_pairwise_aggregation_levels(
+                self,
+                setup_operator,
+                materialization,
+                invalidation=reuse.invalidation,
+            )
+        except LinearCapabilityError as error:
+            # A refused construction is this estimate's declared rejection.
+            return PlannedPreconditionerSetup(
+                PreconditionerCostEstimate(
+                    component=self.builder_id,
+                    accepted=False,
+                    reason=str(error),
+                )
+            )
+        cost = _pairwise_aggregation_cost(self, levels)
+        content_id = _planned_setup_key(self.builder_id, setup_operator, materialization)
+        if content_id is None:
+            return PlannedPreconditionerSetup(cost)
+        return PlannedPreconditionerSetup(
+            cost, construction=levels, content_id=content_id
+        )
+
+    def prepare_hierarchy(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+    ) -> MultigridHierarchy:
+        self.properties_for(setup_operator)
+        return self._prepare_hierarchy(
+            setup_operator,
+            materialization=materialization,
+            old_hierarchy=None,
+        )
+
+    def prepare(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+    ) -> AbstractPreconditioner:
+        return MultigridPreconditioner(
+            self.prepare_hierarchy(setup_operator, materialization=materialization),
+            cycle_policy=self.cycle_policy,
+        )
+
+    def prepare_planned(
+        self,
+        planned: PlannedPreconditionerSetup,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+    ) -> AbstractPreconditioner:
+        self.properties_for(setup_operator)
+        construction = planned.construction_for(
+            _planned_setup_key(self.builder_id, setup_operator, materialization)
+        )
+        return MultigridPreconditioner(
+            self._prepare_hierarchy(
+                setup_operator,
+                materialization=materialization,
+                old_hierarchy=None,
+                planned_levels=(
+                    construction
+                    if isinstance(construction, _PairwiseAggregationLevels)
+                    else None
+                ),
+            ),
+            cycle_policy=self.cycle_policy,
+        )
+
+    def refresh(
+        self,
+        preconditioner: AbstractPreconditioner,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+    ) -> AbstractPreconditioner:
+        if not isinstance(preconditioner, MultigridPreconditioner):
+            raise TypeError(
+                "Pairwise-aggregation refresh requires a MultigridPreconditioner."
+            )
+        self.properties_for(setup_operator)
+        hierarchy = self._prepare_hierarchy(
+            setup_operator,
+            materialization=materialization,
+            old_hierarchy=preconditioner.hierarchy,
+        )
+        return MultigridPreconditioner(hierarchy, cycle_policy=self.cycle_policy)
+
+    def _prepare_hierarchy(
+        self,
+        setup_operator: AbstractLinearOperator,
+        /,
+        *,
+        materialization: MaterializationPolicy,
+        old_hierarchy: MultigridHierarchy | None,
+        planned_levels: _PairwiseAggregationLevels | None = None,
+    ) -> MultigridHierarchy:
+        reuse = _pairwise_aggregation_reuse(self, setup_operator, old_hierarchy)
+        levels = planned_levels
+        discarded: tuple[str, ...] = ()
+        if reuse.mode in ("reuse-transfers", "reuse-symbolic-sparse-products"):
+            refreshed = _refresh_pairwise_aggregation_levels(
+                self, setup_operator, materialization, reuse
+            )
+            if isinstance(refreshed, _PairwiseAggregationLevels):
+                levels = refreshed
+            else:
+                discarded = refreshed
+                reuse = _PairwiseAggregationReuse(
+                    "rebuild-all", "reuse-invalidated-dependent-pattern-change;"
+                )
+        if levels is None:
+            levels = _build_pairwise_aggregation_levels(
+                self,
+                setup_operator,
+                materialization,
+                reused_assignments=(
+                    reuse.assignments if reuse.mode == "reuse-aggregates" else ()
+                ),
+                reused_patterns=reuse.patterns,
+                invalidation=reuse.invalidation,
+                prior_decisions=discarded,
+            )
+        reusable_levels = (
+            old_hierarchy is not None
+            and self.refresh_mode != "rebuild-all"
+            and tuple(_operator_pattern_fingerprint(value) for value in levels.operators)
+            == old_hierarchy.diagnostics.operator_pattern_fingerprints
+        )
+        return _prepare_levels_from_operators(
+            levels.operators,
+            levels.transfers,
+            (self.smoother,) * len(levels.transfers),
+            self.coarse_solver,
+            materialization=materialization,
+            supplied_properties=(self.properties if self._properties_supplied else None),
+            pre_smoothing=self.policy.pre_smoothing,
+            post_smoothing=self.policy.post_smoothing,
+            builder_id=self.builder_id,
+            construction_modes=levels.construction_modes,
+            reuse_decisions=levels.decisions,
+            setup_workspace_bytes=levels.workspace_bytes,
+            aggregate_assignments=levels.assignments,
+            sparse_assemblies=levels.sparse_assemblies,
+            estimates=levels.estimates,
+            prolongation_spectral_radii=(),
+            previous_levels=(
+                old_hierarchy.levels
+                if old_hierarchy is not None and reusable_levels
+                else ()
+            ),
+            coarse_correction_scaling=self.cycle_policy.coarse_correction_scaling,
+        )
+
+
+class _PairwiseAggregationReuse(NamedTuple):
+    mode: MultigridRefreshMode
+    invalidation: str
+    patterns: tuple[str, ...] = ()
+    assignments: tuple[tuple[int, ...], ...] = ()
+    transfers: tuple[tuple[AbstractLinearOperator, AbstractLinearOperator], ...] = ()
+    sparse_assemblies: tuple[PreparedSparseAssembly | None, ...] = ()
+    workspace_bytes: int = 0
+
+
+class _PairwiseAggregationLevels(NamedTuple):
+    operators: tuple[AbstractLinearOperator, ...]
+    transfers: tuple[tuple[AbstractLinearOperator, AbstractLinearOperator], ...]
+    assignments: tuple[tuple[int, ...], ...]
+    construction_modes: tuple[str, ...]
+    sparse_assemblies: tuple[PreparedSparseAssembly | None, ...]
+    estimates: tuple[PreconditionerCostEstimate, ...] | None
+    decisions: tuple[str, ...]
+    workspace_bytes: int
+    stop_reason: str
+    fallback_reasons: tuple[str, ...]
+
+
+def _validate_pairwise_operator(operator: AbstractLinearOperator, /) -> None:
+    _validate_endomorphism(operator)
+    if not (
+        isinstance(operator, (DenseLinearOperator, AbstractSparseLinearOperator))
+        or _is_scaled_sparse_operator(operator)
+    ):
+        raise LinearCapabilityError(
+            "Pairwise aggregation requires an explicit dense or canonical sparse "
+            "operator; matrix-free setup is not supported."
+        )
+    if not isinstance(operator.source, ArraySpace):
+        raise LinearCapabilityError(
+            "Pairwise aggregation requires an ArraySpace coordinate layout."
+        )
+    if isinstance(operator, AbstractSparseLinearOperator):
+        storage = operator.sparse_storage()
+        if not storage.canonical or not storage.sorted_indices:
+            raise LinearCapabilityError(
+                "Pairwise aggregation requires canonical sorted CSR storage."
+            )
+
+
+def _pairwise_operator_ineligibility(
+    policy: PairwiseAggregationPolicy,
+    operator: AbstractLinearOperator,
+    /,
+) -> str | None:
+    explicit = isinstance(
+        operator, (DenseLinearOperator, AbstractSparseLinearOperator)
+    ) or _is_scaled_sparse_operator(operator)
+    canonical_sparse = (
+        _is_canonical_sparse(operator)
+        if isinstance(operator, AbstractSparseLinearOperator)
+        else True
+    )
+    if (
+        not explicit
+        or not isinstance(operator.source, ArraySpace)
+        or not canonical_sparse
+    ):
+        return (
+            "pairwise aggregation requires an explicit dense/canonical-CSR "
+            "ArraySpace operator"
+        )
+    if operator.source.size <= policy.minimum_coarse_size:
+        return (
+            "pairwise aggregation requires a fine dimension above "
+            f"minimum_coarse_size ({policy.minimum_coarse_size}; "
+            "stop:minimum-coarse-size)"
+        )
+    return None
+
+
+def _pairwise_aggregation_reuse(
+    builder: PairwiseAggregationHierarchyBuilder,
+    setup_operator: AbstractLinearOperator,
+    old_hierarchy: MultigridHierarchy | None,
+    /,
+) -> _PairwiseAggregationReuse:
+    requested = builder.refresh_mode
+    if requested == "rebuild-all":
+        return _PairwiseAggregationReuse(requested, "")
+    if old_hierarchy is None:
+        return _PairwiseAggregationReuse(
+            "rebuild-all", "initial-prepare-no-reusable-state;"
+        )
+    diagnostics = old_hierarchy.diagnostics
+    if diagnostics.reuse_dependency_fingerprint != builder.builder_id:
+        return _PairwiseAggregationReuse(
+            "rebuild-all", "reuse-invalidated-builder-dependency-change;"
+        )
+    patterns = diagnostics.operator_pattern_fingerprints
+    if not patterns or patterns[0] != _operator_pattern_fingerprint(setup_operator):
+        return _PairwiseAggregationReuse(
+            "rebuild-all", "reuse-invalidated-pattern-change;"
+        )
+    assignments = diagnostics.aggregate_assignments
+    if requested == "reuse-aggregates":
+        if not assignments:
+            return _PairwiseAggregationReuse(
+                "rebuild-all", "reuse-invalidated-missing-aggregate-state;"
+            )
+        return _PairwiseAggregationReuse(
+            requested, "", patterns=patterns, assignments=assignments
+        )
+    transfers = tuple(
+        (level.restriction, level.prolongation)
+        for level in old_hierarchy.levels[:-1]
+        if level.restriction is not None and level.prolongation is not None
+    )
+    if (
+        len(transfers) != len(old_hierarchy.levels) - 1
+        or len(assignments) != len(transfers)
+        or len(patterns) != len(transfers) + 1
+    ):
+        return _PairwiseAggregationReuse(
+            "rebuild-all", "reuse-invalidated-missing-transfer-dependencies;"
+        )
+    return _PairwiseAggregationReuse(
+        requested,
+        "",
+        patterns=patterns,
+        assignments=assignments,
+        transfers=transfers,
+        sparse_assemblies=old_hierarchy.sparse_assemblies,
+        workspace_bytes=diagnostics.setup_workspace_bytes,
+    )
+
+
+def _refresh_pairwise_aggregation_levels(
+    builder: PairwiseAggregationHierarchyBuilder,
+    setup_operator: AbstractLinearOperator,
+    materialization: MaterializationPolicy,
+    reuse: _PairwiseAggregationReuse,
+    /,
+) -> _PairwiseAggregationLevels | tuple[str, ...]:
+    """Recompute coarse values over reused transfers without host value reads."""
+    symbolic = reuse.mode == "reuse-symbolic-sparse-products"
+    operators: list[AbstractLinearOperator] = [setup_operator]
+    modes: list[str] = []
+    assemblies: list[PreparedSparseAssembly | None] = []
+    decisions: list[str] = []
+    workspace = reuse.workspace_bytes
+    final = len(reuse.transfers) - 1
+    for index, (restriction, prolongation) in enumerate(reuse.transfers):
+        current = operators[-1]
+        _validate_transfer_pair(current, restriction, prolongation, index)
+        previous = reuse.sparse_assemblies[index] if symbolic else None
+        if previous is None:
+            construction = _construct_galerkin_operator(
+                current,
+                restriction,
+                prolongation,
+                materialization,
+                role=f"pairwise-coarse-{index}",
+                assembly=builder.assembly,
+                resident_operators=(
+                    *operators,
+                    *(value for pair in reuse.transfers[: index + 1] for value in pair),
+                ),
+                allow_matrix_free=index == final,
+            )
+            if construction.mode == "matrix-free-composition" and index != final:
+                raise LinearCapabilityError(
+                    "Generated Galerkin setup requires an explicit coarse operator "
+                    f"before the next setup level: {construction.fallback_reason}"
+                )
+            product = "coarse-values-recomputed"
+        else:
+            construction = _refresh_galerkin_operator(
+                current, restriction, prolongation, previous
+            )
+            product = "sparse-route-reused;coarse-values-refreshed"
+        operators.append(construction.operator)
+        rejection = _hierarchy_limit_rejection(builder.policy, operators)
+        if rejection is not None:
+            raise LinearCapabilityError(rejection)
+        modes.append(construction.mode)
+        assemblies.append(construction.sparse_assembly if symbolic else None)
+        decisions.append(
+            f"level-{index}:{reuse.invalidation}aggregates-reused;transfers-reused;{product}"
+        )
+        workspace = max(workspace, construction.workspace_bytes)
+    if tuple(_operator_pattern_fingerprint(value) for value in operators) != (
+        reuse.patterns
+    ):
+        return (*decisions, "reuse-transfers:discarded-after-dependent-pattern-change")
+    return _PairwiseAggregationLevels(
+        operators=tuple(operators),
+        transfers=reuse.transfers,
+        assignments=reuse.assignments,
+        construction_modes=tuple(modes),
+        sparse_assemblies=tuple(assemblies),
+        estimates=None,
+        decisions=(*decisions, "stop:reused-transfer-depth"),
+        workspace_bytes=workspace,
+        stop_reason="reused-transfer-depth",
+        fallback_reasons=(),
+    )
+
+
+def _resolve_pairwise_level_aggregates(
+    policy: PairwiseAggregationPolicy,
+    current_operator: AbstractLinearOperator,
+    current_matrix: sp.csr_matrix,
+    index: int,
+    reuse_aggregates: bool,
+    reused_assignments: tuple[tuple[int, ...], ...],
+    reused_patterns: tuple[str, ...],
+    invalidation: str,
+    /,
+) -> tuple[np.ndarray, int, bool, str, str]:
+    dimension = current_operator.source.size
+    if reuse_aggregates and (
+        index >= len(reused_patterns)
+        or _operator_pattern_fingerprint(current_operator) != reused_patterns[index]
+    ):
+        reuse_aggregates = False
+        invalidation = f"reuse-invalidated-level-{index}-pattern-change;"
+    if reuse_aggregates:
+        aggregate = np.asarray(reused_assignments[index], dtype=np.int64)
+        _validate_aggregate_assignment(aggregate, dimension)
+        return (
+            aggregate,
+            aggregate.nbytes,
+            reuse_aggregates,
+            invalidation,
+            "aggregates-reused",
+        )
+    aggregate, _ = _merged_pairwise_aggregates(
+        current_matrix,
+        merge_levels=policy.merge_levels,
+        threshold=policy.strength_threshold,
+        strategy=policy.matching_strategy,
+        block_size=policy.block_size,
+        minimum_coarse_size=policy.minimum_coarse_size,
+    )
+    return (
+        aggregate,
+        _csr_bytes(current_matrix) + aggregate.nbytes,
+        reuse_aggregates,
+        invalidation,
+        "aggregates-rebuilt",
+    )
+
+
+def _pairwise_aggregation_transition(
+    builder: PairwiseAggregationHierarchyBuilder,
+    operator: AbstractLinearOperator,
+    aggregate: np.ndarray,
+    index: int,
+    materialization: MaterializationPolicy | None,
+    /,
+) -> tuple[AbstractLinearOperator, AbstractLinearOperator, int] | None:
+    policy = builder.policy
+    prolongator = _injection_prolongator(
+        aggregate,
+        block_size=policy.block_size,
+        dtype=_coordinate_dtype(operator.source),
+    )
+    if prolongator.shape[1] <= 0 or prolongator.shape[1] >= operator.source.size:
+        return None
+    identity: dict[str, object] = {
+        "builder": builder.builder_id,
+        "fine_space": operator.source.space_id,
+        "aggregate": aggregate.tolist(),
+        "block_size": policy.block_size,
+    }
+    coarse_space = ArraySpace(
+        (prolongator.shape[1],),
+        dtype=_coordinate_dtype(operator.source),
+        space_id=canonical_fingerprint(
+            {"kind": "pairwise-coarse-space", **identity, "level": index + 1}
+        ),
+    )
+    restriction, prolongation, transfer_workspace = _pairing_aware_transfers(
+        prolongator,
+        coarse_space,
+        operator.source,
+        materialization,
+        transfer_id_payload={**identity, "level": index},
+        level=index,
+    )
+    return restriction, prolongation, max(transfer_workspace, _csr_bytes(prolongator))
+
+
+def _construct_pairwise_coarse_level(
+    builder: PairwiseAggregationHierarchyBuilder,
+    current_operator: AbstractLinearOperator,
+    restriction: AbstractLinearOperator,
+    prolongation: AbstractLinearOperator,
+    operators: list[AbstractLinearOperator],
+    transfers: list[tuple[AbstractLinearOperator, AbstractLinearOperator]],
+    index: int,
+    terminal: bool,
+    materialization: MaterializationPolicy | None,
+    /,
+) -> _GalerkinConstruction:
+    construction = _construct_galerkin_operator(
+        current_operator,
+        restriction,
+        prolongation,
+        materialization,
+        role=f"pairwise-coarse-{index}",
+        assembly=builder.assembly,
+        resident_operators=(
+            *operators,
+            *(value for pair in transfers for value in pair),
+            restriction,
+            prolongation,
+        ),
+        allow_matrix_free=terminal,
+    )
+    if construction.mode == "matrix-free-composition" and not terminal:
+        raise LinearCapabilityError(
+            f"level-{index} requires an explicit coarse operator for the next "
+            f"pairwise setup level: {construction.fallback_reason}"
+        )
+    rejection = _hierarchy_limit_rejection(
+        builder.policy, [*operators, construction.operator]
+    )
+    if rejection is not None:
+        raise LinearCapabilityError(rejection)
+    return construction
+
+
+def _build_pairwise_aggregation_levels(
+    builder: PairwiseAggregationHierarchyBuilder,
+    setup_operator: AbstractLinearOperator,
+    materialization: MaterializationPolicy | None,
+    /,
+    *,
+    reused_assignments: tuple[tuple[int, ...], ...] = (),
+    reused_patterns: tuple[str, ...] = (),
+    invalidation: str = "",
+    prior_decisions: tuple[str, ...] = (),
+) -> _PairwiseAggregationLevels:
+    policy = builder.policy
+    ineligible = _pairwise_operator_ineligibility(policy, setup_operator)
+    if ineligible is not None:
+        raise LinearCapabilityError(ineligible)
+    rejection = _hierarchy_limit_rejection(policy, [setup_operator])
+    if rejection is not None:
+        raise LinearCapabilityError(rejection)
+    reuse_aggregates = bool(reused_assignments)
+    retain_products = builder.refresh_mode == "reuse-symbolic-sparse-products"
+    current_operator = setup_operator
+    current_matrix = _explicit_host_matrix(setup_operator, builder.assembly)
+    operators: list[AbstractLinearOperator] = [setup_operator]
+    transfers: list[tuple[AbstractLinearOperator, AbstractLinearOperator]] = []
+    assignments: list[tuple[int, ...]] = []
+    modes: list[str] = []
+    assemblies: list[PreparedSparseAssembly | None] = []
+    fallback_reasons: list[str] = []
+    decisions = list(prior_decisions)
+    workspace = _csr_bytes(current_matrix)
+    stop_reason = "maximum-levels"
+    transition_limit = policy.max_levels - 1
+    for index in range(transition_limit):
+        if current_operator.source.size <= policy.minimum_coarse_size:
+            stop_reason = "minimum-coarse-size"
+            break
+        if reuse_aggregates and index >= len(reused_assignments):
+            stop_reason = "reused-aggregate-depth"
+            break
+        (
+            aggregate,
+            aggregate_workspace,
+            reuse_aggregates,
+            invalidation,
+            aggregate_decision,
+        ) = _resolve_pairwise_level_aggregates(
+            policy,
+            current_operator,
+            current_matrix,
+            index,
+            reuse_aggregates,
+            reused_assignments,
+            reused_patterns,
+            invalidation,
+        )
+        transition = _pairwise_aggregation_transition(
+            builder, current_operator, aggregate, index, materialization
+        )
+        if transition is None:
+            stop_reason = "no-coarsening"
+            break
+        restriction, prolongation, transfer_workspace = transition
+        terminal = (
+            prolongation.source.size <= policy.minimum_coarse_size
+            or index == transition_limit - 1
+        )
+        construction = _construct_pairwise_coarse_level(
+            builder,
+            current_operator,
+            restriction,
+            prolongation,
+            operators,
+            transfers,
+            index,
+            terminal,
+            materialization,
+        )
+        operators.append(construction.operator)
+        transfers.append((restriction, prolongation))
+        assignments.append(tuple(aggregate.tolist()))
+        modes.append(construction.mode)
+        assemblies.append(construction.sparse_assembly if retain_products else None)
+        if construction.fallback_reason is not None:
+            fallback_reasons.append(f"level-{index}:{construction.fallback_reason}")
+        decisions.append(
+            f"level-{index}:{invalidation}{aggregate_decision};transfers-rebuilt;coarse-values-recomputed"
+        )
+        workspace = max(
+            workspace,
+            aggregate_workspace,
+            transfer_workspace,
+            construction.workspace_bytes,
+        )
+        current_operator = construction.operator
+        if terminal:
+            stop_reason = (
+                "minimum-coarse-size"
+                if current_operator.source.size <= policy.minimum_coarse_size
+                else "maximum-levels"
+            )
+            break
+        current_matrix = _explicit_host_matrix(current_operator)
+    if len(operators) == 1:
+        raise LinearCapabilityError(
+            "Pairwise aggregation could not produce a smaller coarse level under "
+            f"the configured stopping policy (stop:{stop_reason})."
+        )
+    estimates = _pairwise_aggregation_estimates(
+        builder, tuple(operators), tuple(modes), materialization, stop_reason
+    )
+    decisions.append(f"stop:{stop_reason}")
+    return _PairwiseAggregationLevels(
+        operators=tuple(operators),
+        transfers=tuple(transfers),
+        assignments=tuple(assignments),
+        construction_modes=tuple(modes),
+        sparse_assemblies=tuple(assemblies),
+        estimates=estimates,
+        decisions=tuple(decisions),
+        workspace_bytes=workspace,
+        stop_reason=stop_reason,
+        fallback_reasons=tuple(fallback_reasons),
+    )
+
+
+def _pairwise_aggregation_estimates(
+    builder: PairwiseAggregationHierarchyBuilder,
+    operators: tuple[AbstractLinearOperator, ...],
+    modes: tuple[str, ...],
+    materialization: MaterializationPolicy | None,
+    stop_reason: str,
+    /,
+) -> tuple[PreconditionerCostEstimate, ...]:
+    estimates: list[PreconditionerCostEstimate] = []
+    for index, operator in enumerate(operators):
+        coarse = index == len(operators) - 1
+        source = builder.coarse_solver if coarse else builder.smoother
+        role = "coarse solver" if coarse else "smoother"
+        route = "input-operator" if index == 0 else modes[index - 1]
+        if isinstance(source, AbstractPreconditioner) and not (
+            source.space.compatible(operator.source)
+        ):
+            raise LinearCapabilityError(
+                f"level-{index} {role} on {route} requires a supplied action on "
+                "the generated level space"
+            )
+        estimate = _source_cost(source, operator, materialization=materialization)
+        if not estimate.accepted:
+            raise LinearCapabilityError(
+                f"level-{index} {role} on {route} rejected setup: "
+                f"{estimate.reason}; stop:{stop_reason}"
+            )
+        estimates.append(estimate)
+    return tuple(estimates)
+
+
+def _pairwise_aggregation_cost(
+    builder: PairwiseAggregationHierarchyBuilder,
+    levels: _PairwiseAggregationLevels,
+    /,
+) -> PreconditionerCostEstimate:
+    estimates = () if levels.estimates is None else levels.estimates
+    scaling = builder.cycle_policy.coarse_correction_scaling
+    hierarchy_storage = (
+        _galerkin_stored_state_bytes(
+            levels.transfers,
+            levels.operators[1:],
+            levels.sparse_assemblies,
+        )
+        + _coarse_scaling_storage_bytes(levels.operators, scaling)
+        + 8 * sum(len(assignment) for assignment in levels.assignments)
+    )
+    planning_reason = ";".join((f"stop:{levels.stop_reason}", *levels.fallback_reasons))
+    downstream_reason = ";".join(
+        f"level-{index}:{estimate.reason}" for index, estimate in enumerate(estimates)
+    )
+    return PreconditionerCostEstimate(
+        component=builder.builder_id,
+        storage_bytes=hierarchy_storage
+        + sum(estimate.storage_bytes for estimate in estimates),
+        preparation_workspace_bytes=max(
+            levels.workspace_bytes,
+            *(estimate.preparation_workspace_bytes for estimate in estimates),
+        ),
+        apply_workspace_bytes_per_rhs=(
+            _coarse_scaling_apply_workspace_bytes(levels.operators, scaling)
+            + sum(estimate.apply_workspace_bytes_per_rhs for estimate in estimates)
+        ),
+        setup_matvec_count=sum(estimate.setup_matvec_count for estimate in estimates),
+        accepted=True,
+        reason=(
+            "deterministic pairwise-aggregation plan "
+            f"({','.join(levels.construction_modes)});{planning_reason};"
+            f"{downstream_reason}"
+        ),
+    )
+
+
 __all__ = [
     "GalerkinHierarchyBuilder",
     "MultigridRefreshMode",
+    "PairwiseAggregationHierarchyBuilder",
+    "PairwiseAggregationPolicy",
+    "PairwiseMatchingKind",
     "SmoothedAggregationHierarchyBuilder",
     "SmoothedAggregationPolicy",
 ]

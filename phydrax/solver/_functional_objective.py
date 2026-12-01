@@ -15,7 +15,7 @@ from .._frozendict import frozendict
 from .._sampling._addressing import derive_key, SampleAddress
 from .._strict import StrictModule
 from .._term import AbstractSamplingTerm, AbstractScalarTerm, evaluate
-from ..enforcement import EnforcementProgram
+from ..enforcement import EnforcementProgram, EnforcementState
 from ..integration import AdaptiveIntegration
 from ..integration._adaptive_signed import AdaptiveSignedEstimator
 from ..integration._execution import resolve_integration
@@ -70,6 +70,21 @@ class _SupportsObjectiveComponents(Protocol):
         iter_: Any,
         **kwargs: Any,
     ) -> tuple[Any, ...]: ...
+
+
+@runtime_checkable
+class _SupportsQuadraticResidualData(Protocol):
+    def _quadratic_residual_data(
+        self,
+        functions: Any,
+        residual_override: Any = None,
+        /,
+        *,
+        key: Any = ...,
+        iter_: Any = None,
+        realization: Any = None,
+        **kwargs: Any,
+    ) -> Any: ...
 
 
 _ObjectiveTermMode = Literal["plain", "sampled", "adaptive_population"]
@@ -209,6 +224,7 @@ class _PreparedObjective(StrictModule):
     model_loss_key: Any
     iteration: Any
     enforcement: EnforcementProgram | None
+    enforcement_state: EnforcementState | None
 
     def __init__(
         self,
@@ -218,12 +234,19 @@ class _PreparedObjective(StrictModule):
         iteration: Any,
         enforcement: EnforcementProgram | None,
         /,
+        *,
+        enforcement_state: EnforcementState | None = None,
     ) -> None:
+        if enforcement_state is not None and not isinstance(
+            enforcement_state, EnforcementState
+        ):
+            raise TypeError("enforcement_state must be EnforcementState or None.")
         self.terms = tuple(terms)
         self.selection = selection
         self.model_loss_key = model_loss_key
         self.iteration = iteration
         self.enforcement = enforcement
+        self.enforcement_state = enforcement_state
 
 
 class _ObjectiveValues(StrictModule):
@@ -279,6 +302,7 @@ def _prepare_slots(
     sampling_key: Any,
     iteration: Any,
     enforcement: EnforcementProgram | None,
+    enforcement_state: EnforcementState | None = None,
     evaluation_kwargs: Mapping[str, Any] | None = None,
 ) -> _PreparedObjective:
     # Each term's keys are addressed by its original objective index, so a term
@@ -334,6 +358,7 @@ def _prepare_slots(
         objective_key,
         iteration,
         enforcement,
+        enforcement_state=enforcement_state,
     )
 
 
@@ -347,6 +372,7 @@ def _apply_prepared_enforcement(
     with derivative_runtime_context():
         return prepared.enforcement.apply(
             functions,
+            state=prepared.enforcement_state,
             key=prepared.model_loss_key,
         )
 
@@ -430,22 +456,25 @@ def evaluate_prepared_scalar_remainder(
     /,
 ) -> Any:
     """Evaluate non-residual terms and model losses on one frozen realization."""
-
-    enforced = _apply_prepared_enforcement(prepared, functions)
+    remainder_terms = tuple(
+        prepared_term
+        for prepared_term in prepared.terms
+        if not isinstance(prepared_term.term, _SupportsQuadraticResidualData)
+    )
     total = jnp.asarray(0.0, dtype=jnp.float64)
     scale = jnp.asarray(prepared.selection.scale, dtype=jnp.float64).reshape(())
     with derivative_runtime_context():
-        for prepared_term in prepared.terms:
-            if isinstance(prepared_term.term, ResidualPenalty):
-                continue
-            value = evaluate(
-                prepared_term.term,
-                enforced,
-                key=prepared_term.key,
-                step=prepared.iteration,
-                **prepared_term.kwargs,
-            ).value
-            total = total + scale * jnp.asarray(value, dtype=jnp.float64).reshape(())
+        if remainder_terms:
+            enforced = _apply_prepared_enforcement(prepared, functions)
+            for prepared_term in remainder_terms:
+                value = evaluate(
+                    prepared_term.term,
+                    enforced,
+                    key=prepared_term.key,
+                    step=prepared.iteration,
+                    **prepared_term.kwargs,
+                ).value
+                total = total + scale * jnp.asarray(value, dtype=jnp.float64).reshape(())
         for value in function_model_loss_values(
             functions,
             key=prepared.model_loss_key,
@@ -546,6 +575,7 @@ class _FunctionalObjective(StrictModule):
         evaluation_key: Any,
         sampling_key: Any,
         iteration: Any,
+        enforcement_state: EnforcementState | None = None,
         evaluation_kwargs: Mapping[str, Any] | None = None,
     ) -> _PreparedObjective:
         selection = _TermSelection(indices, scale)
@@ -556,6 +586,7 @@ class _FunctionalObjective(StrictModule):
             sampling_key=sampling_key,
             iteration=iteration,
             enforcement=self.enforcement,
+            enforcement_state=enforcement_state,
             evaluation_kwargs=evaluation_kwargs,
         )
 
@@ -565,6 +596,7 @@ class _FunctionalObjective(StrictModule):
         *,
         key: Any,
         iteration: Any,
+        enforcement_state: EnforcementState | None = None,
         evaluation_kwargs: Mapping[str, Any] | None = None,
     ) -> _PreparedObjective:
         selection = _TermSelection(range(len(self.evaluation)), 1.0)
@@ -575,6 +607,7 @@ class _FunctionalObjective(StrictModule):
             sampling_key=derive_key(key, _OBJECTIVE_SAMPLING_ADDRESS),
             iteration=iteration,
             enforcement=self.enforcement,
+            enforcement_state=enforcement_state,
             evaluation_kwargs=evaluation_kwargs,
         )
 
@@ -646,30 +679,36 @@ class _FunctionalObjective(StrictModule):
         *,
         key: Any,
         iter_: Any,
+        enforcement_state: EnforcementState | None = None,
     ) -> "_FunctionalObjective":
+        due_indices = frozenset(
+            slot.index
+            for slot in self.training
+            if slot.mode == "adaptive_population"
+            and bool(_adaptive_policy(slot.term).should_refresh(slot.population, iter_))
+        )
+        if not due_indices:
+            return self
         enforced = (
             functions
             if self.enforcement is None
-            else self.enforcement.apply(functions, key=key)
+            else self.enforcement.apply(functions, state=enforcement_state, key=key)
         )
         updated = []
         for slot in self.training:
-            if slot.mode != "adaptive_population":
+            if slot.index not in due_indices:
                 updated.append(slot)
                 continue
             term_key = derive_key(key, _TERM_REFRESH_ADDRESS, slot.index)
             policy = _adaptive_policy(slot.term)
-            population = slot.population
-            if bool(policy.should_refresh(population, iter_)):
-                population = policy.refresh(
-                    slot.term,
-                    enforced,
-                    population,
-                    key=term_key,
-                    iter_=iter_,
-                )
-                slot = slot.with_population(population)
-            updated.append(slot)
+            population = policy.refresh(
+                slot.term,
+                enforced,
+                slot.population,
+                key=term_key,
+                iter_=iter_,
+            )
+            updated.append(slot.with_population(population))
         return eqx.tree_at(lambda objective: objective.training, self, tuple(updated))
 
     def settle(
@@ -679,11 +718,19 @@ class _FunctionalObjective(StrictModule):
         *,
         key: Any,
         iter_: Any,
+        enforcement_state: EnforcementState | None = None,
     ) -> "_FunctionalObjective":
+        has_controlled = any(
+            slot.mode == "adaptive_population"
+            and isinstance(_adaptive_policy(slot.term), ControlledCollocationPolicy)
+            for slot in self.training
+        )
+        if not has_controlled:
+            return self
         enforced = (
             functions
             if self.enforcement is None
-            else self.enforcement.apply(functions, key=key)
+            else self.enforcement.apply(functions, state=enforcement_state, key=key)
         )
         updated = []
         for slot in self.training:
@@ -754,5 +801,6 @@ __all__ = [
     "evaluate_prepared_scalar_remainder",
     "evaluate_prepared_objective",
     "_SupportsDataMetrics",
+    "_SupportsQuadraticResidualData",
     "prepared_data_metrics",
 ]
