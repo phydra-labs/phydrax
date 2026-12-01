@@ -811,3 +811,43 @@ def test_arbitrary_wrapped_callable_stays_opaque_after_frontend_patch() -> None:
     assert wrapper.__wrapped__ is _square
     with pytest.raises(TypeError, match="explicit semantic_id and numeric_id"):
         callable_payload(wrapper)
+
+
+def test_callable_frozen_dataclass_rejected_while_data_frozen_dataclass_accepted() -> (
+    None
+):
+    """Callable frozen dataclasses are rejected as opaque callables; pure data frozen dataclasses succeed."""
+
+    import dataclasses
+
+    @dataclasses.dataclass(frozen=True)
+    class _DataCertificate:
+        kind: str
+        tolerance: float
+
+    @dataclasses.dataclass(frozen=True)
+    class _CallableFrozen:
+        scale: float
+
+        def __call__(self, x: float) -> float:
+            return self.scale * x
+
+    @final
+    class _ModuleWithCert(StrictModule):
+        cert: _DataCertificate = eqx.field(static=True)
+
+    @final
+    class _ModuleWithCallable(StrictModule):
+        fn: _CallableFrozen = eqx.field(static=True)
+
+    cert_a = _ModuleWithCert(_DataCertificate("sdf-enclosure", 1.0e-6))
+    cert_b = _ModuleWithCert(_DataCertificate("sdf-enclosure", 1.0e-4))
+    payload_a = strict_module_payload(cert_a)
+    payload_b = strict_module_payload(cert_b)
+    assert payload_a == strict_module_payload(
+        _ModuleWithCert(_DataCertificate("sdf-enclosure", 1.0e-6))
+    )
+    assert payload_a != payload_b
+
+    with pytest.raises(TypeError, match="Opaque callable"):
+        strict_module_payload(_ModuleWithCallable(_CallableFrozen(2.0)))

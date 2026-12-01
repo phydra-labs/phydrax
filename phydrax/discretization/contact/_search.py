@@ -9,7 +9,7 @@ import time
 from collections.abc import Sequence
 from enum import IntEnum
 from math import isfinite
-from typing import final
+from typing import assert_never, final
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -41,6 +41,15 @@ type ContactSearchScene = PreparedCollisionScene | ContactParticipantScene
 # Host route family: (kind, left scene features, right scene features, slots).
 type ContactRouteFamily = tuple[ContactStencilKind, np.ndarray, np.ndarray, int]
 
+BASE_ROUTE_KIND_ORDER = (
+    ContactStencilKind.VERTEX_VERTEX,
+    ContactStencilKind.EDGE_VERTEX,
+    ContactStencilKind.EDGE_EDGE,
+    ContactStencilKind.FACE_VERTEX,
+    ContactStencilKind.VERTEX_PLANE,
+    ContactStencilKind.EDGE_PLANE,
+)
+
 ROUTE_KIND_ORDER = (
     ContactStencilKind.VERTEX_VERTEX,
     ContactStencilKind.EDGE_VERTEX,
@@ -48,6 +57,11 @@ ROUTE_KIND_ORDER = (
     ContactStencilKind.FACE_VERTEX,
     ContactStencilKind.VERTEX_PLANE,
     ContactStencilKind.EDGE_PLANE,
+    ContactStencilKind.CONVEX_CONVEX,
+    ContactStencilKind.CONVEX_PLANE,
+    ContactStencilKind.CONVEX_TRIANGLE,
+    ContactStencilKind.PRIMITIVE_SDF,
+    ContactStencilKind.TRIANGLE_SDF,
 )
 
 
@@ -97,7 +111,13 @@ class ContactRouteLayouts(StrictModule, NonTrainableState):
     face_vertex: ContactStencilLayout
     vertex_plane: ContactStencilLayout
     edge_plane: ContactStencilLayout
+    convex_convex: ContactStencilLayout
+    convex_plane: ContactStencilLayout
+    convex_triangle: ContactStencilLayout
+    primitive_sdf: ContactStencilLayout
+    triangle_sdf: ContactStencilLayout
     profile: ContactPrimitiveProfile = eqx.field(static=True)
+    has_extended_routes: bool = eqx.field(static=True)
     layouts_id: str = eqx.field(static=True)
 
     def __init__(
@@ -105,14 +125,24 @@ class ContactRouteLayouts(StrictModule, NonTrainableState):
         scene: ContactSearchScene,
         /,
         *,
-        capacities: tuple[int, int, int, int, int, int],
+        capacities: Sequence[int],
         profile: ContactPrimitiveProfile,
     ) -> None:
         if not isinstance(profile, ContactPrimitiveProfile):
             raise TypeError("profile must be ContactPrimitiveProfile.")
+        caps_raw = tuple(int(value) for value in capacities)
+        if len(caps_raw) == len(BASE_ROUTE_KIND_ORDER):
+            caps_full = (*caps_raw, 0, 0, 0, 0, 0)
+        elif len(caps_raw) == len(ROUTE_KIND_ORDER):
+            caps_full = caps_raw
+        else:
+            raise ValueError(
+                f"capacities must have length {len(BASE_ROUTE_KIND_ORDER)} or "
+                f"{len(ROUTE_KIND_ORDER)}; got {len(caps_raw)}."
+            )
         schema = ContactRouteKeySchema(scene.feature_catalogue)
         capsule = profile == ContactPrimitiveProfile.SPHERE_CAPSULE
-        layouts = tuple(
+        all_layouts = tuple(
             ContactStencilLayout(
                 schema,
                 kind,
@@ -124,7 +154,7 @@ class ContactRouteLayouts(StrictModule, NonTrainableState):
                     else 1
                 ),
             )
-            for kind, capacity in zip(ROUTE_KIND_ORDER, capacities, strict=True)
+            for kind, capacity in zip(ROUTE_KIND_ORDER, caps_full, strict=True)
         )
         (
             self.vertex_vertex,
@@ -133,18 +163,51 @@ class ContactRouteLayouts(StrictModule, NonTrainableState):
             self.face_vertex,
             self.vertex_plane,
             self.edge_plane,
-        ) = layouts
+            self.convex_convex,
+            self.convex_plane,
+            self.convex_triangle,
+            self.primitive_sdf,
+            self.triangle_sdf,
+        ) = all_layouts
+        extended = (profile == ContactPrimitiveProfile.CONVEX_CORE) or any(
+            value > 0 for value in caps_full[len(BASE_ROUTE_KIND_ORDER) :]
+        )
         self.profile = profile
+        self.has_extended_routes = extended
+        active_layouts = (
+            all_layouts if extended else all_layouts[: len(BASE_ROUTE_KIND_ORDER)]
+        )
         self.layouts_id = canonical_fingerprint(
             {
                 "kind": "contact-route-layouts",
                 "profile": int(profile),
-                "batches": [layout.batch_id for layout in layouts],
+                "batches": [layout.batch_id for layout in active_layouts],
             }
         )
 
     @property
     def layouts(self) -> tuple[ContactStencilLayout, ...]:
+        base = (
+            self.vertex_vertex,
+            self.edge_vertex,
+            self.edge_edge,
+            self.face_vertex,
+            self.vertex_plane,
+            self.edge_plane,
+        )
+        if not self.has_extended_routes:
+            return base
+        return (
+            *base,
+            self.convex_convex,
+            self.convex_plane,
+            self.convex_triangle,
+            self.primitive_sdf,
+            self.triangle_sdf,
+        )
+
+    @property
+    def all_layouts(self) -> tuple[ContactStencilLayout, ...]:
         return (
             self.vertex_vertex,
             self.edge_vertex,
@@ -152,6 +215,11 @@ class ContactRouteLayouts(StrictModule, NonTrainableState):
             self.face_vertex,
             self.vertex_plane,
             self.edge_plane,
+            self.convex_convex,
+            self.convex_plane,
+            self.convex_triangle,
+            self.primitive_sdf,
+            self.triangle_sdf,
         )
 
     @property
@@ -201,6 +269,11 @@ class ContactCandidateEpoch(StrictModule, NonTrainableState):
     routing_id: str = eqx.field(static=True)
     trajectory_id: str = eqx.field(static=True)
     epoch_id: str = eqx.field(static=True)
+    convex_convex: ContactStencilBatch | None = None
+    convex_plane: ContactStencilBatch | None = None
+    convex_triangle: ContactStencilBatch | None = None
+    primitive_sdf: ContactStencilBatch | None = None
+    triangle_sdf: ContactStencilBatch | None = None
 
     @property
     def successful(self) -> Array:
@@ -208,13 +281,29 @@ class ContactCandidateEpoch(StrictModule, NonTrainableState):
 
     @property
     def batches(self) -> tuple[ContactStencilBatch, ...]:
-        return (
+        base = (
             self.vertex_vertex,
             self.edge_vertex,
             self.edge_edge,
             self.face_vertex,
             self.vertex_plane,
             self.edge_plane,
+        )
+        if (
+            self.convex_convex is None
+            or self.convex_plane is None
+            or self.convex_triangle is None
+            or self.primitive_sdf is None
+            or self.triangle_sdf is None
+        ):
+            return base
+        return (
+            *base,
+            self.convex_convex,
+            self.convex_plane,
+            self.convex_triangle,
+            self.primitive_sdf,
+            self.triangle_sdf,
         )
 
     @property
@@ -325,25 +414,34 @@ type RouteBatches = tuple[
     ContactStencilBatch,
     ContactStencilBatch,
     ContactStencilBatch,
+    ContactStencilBatch | None,
+    ContactStencilBatch | None,
+    ContactStencilBatch | None,
+    ContactStencilBatch | None,
+    ContactStencilBatch | None,
 ]
 
 
 def route_batch_tuple(values: Sequence[ContactStencilBatch], /) -> RouteBatches:
-    """Return batches in ``ROUTE_KIND_ORDER`` as the fixed epoch tuple."""
+    """Return batches in canonical order as the fixed epoch tuple (6 base + 5 optional)."""
     batches = tuple(values)
-    if len(batches) != len(ROUTE_KIND_ORDER) or any(
-        batch.kind != kind for batch, kind in zip(batches, ROUTE_KIND_ORDER, strict=True)
-    ):
-        raise ValueError("Epoch batches must follow the canonical route kind order.")
-    vertex_vertex, edge_vertex, edge_edge, face_vertex, vertex_plane, edge_plane = batches
-    return (
-        vertex_vertex,
-        edge_vertex,
-        edge_edge,
-        face_vertex,
-        vertex_plane,
-        edge_plane,
-    )
+    if len(batches) == len(BASE_ROUTE_KIND_ORDER):
+        if any(
+            batch.kind != kind
+            for batch, kind in zip(batches, BASE_ROUTE_KIND_ORDER, strict=True)
+        ):
+            raise ValueError("Epoch batches must follow the canonical route kind order.")
+        vv, ev, ee, fv, vp, ep = batches
+        return (vv, ev, ee, fv, vp, ep, None, None, None, None, None)
+    if len(batches) == len(ROUTE_KIND_ORDER):
+        if any(
+            batch.kind != kind
+            for batch, kind in zip(batches, ROUTE_KIND_ORDER, strict=True)
+        ):
+            raise ValueError("Epoch batches must follow the canonical route kind order.")
+        vv, ev, ee, fv, vp, ep, cc, cp, ct, ps, ts = batches
+        return (vv, ev, ee, fv, vp, ep, cc, cp, ct, ps, ts)
+    raise ValueError("Epoch batches must follow the canonical route kind order.")
 
 
 def contact_epoch_identity(
@@ -384,7 +482,7 @@ class ContactCapacityWatermarks(StrictModule, NonTrainableState):
     peak_traversal_visits: Array
     any_overflow: Array
     traversal_exhausted: Array
-    allocated_per_kind: tuple[int, int, int, int, int, int] = eqx.field(static=True)
+    allocated_per_kind: tuple[int, ...] = eqx.field(static=True)
     maximum_traversal_visits: int = eqx.field(static=True)
 
     @property
@@ -409,30 +507,26 @@ class ContactCapacityWatermarks(StrictModule, NonTrainableState):
         maximum_traversal_visits: int = 0,
     ) -> ContactCapacityWatermarks:
         values = tuple(int(value) for value in allocated_per_kind)
-        if len(values) != 6 or any(value < 0 for value in values):
+        if len(values) not in (
+            len(BASE_ROUTE_KIND_ORDER),
+            len(ROUTE_KIND_ORDER),
+        ) or any(value < 0 for value in values):
             raise ValueError(
-                "allocated_per_kind must contain six nonnegative route capacities."
+                "allocated_per_kind must contain six or eleven nonnegative route capacities."
             )
         visits_limit = int(maximum_traversal_visits)
         if visits_limit < 0:
             raise ValueError("maximum_traversal_visits must be nonnegative.")
-        allocated = (
-            values[0],
-            values[1],
-            values[2],
-            values[3],
-            values[4],
-            values[5],
-        )
+        kind_count = len(values)
         util_dtype = jnp.result_type(1.0)
         return cls(
-            requested_per_kind=jnp.zeros((6,), dtype=jnp.int32),
-            overflow_per_kind=jnp.zeros((6,), dtype=jnp.int32),
-            utilization_per_kind=jnp.zeros((6,), dtype=util_dtype),
+            requested_per_kind=jnp.zeros((kind_count,), dtype=jnp.int32),
+            overflow_per_kind=jnp.zeros((kind_count,), dtype=jnp.int32),
+            utilization_per_kind=jnp.zeros((kind_count,), dtype=util_dtype),
             peak_traversal_visits=jnp.asarray(0, dtype=jnp.int32),
             any_overflow=jnp.asarray(False, dtype=jnp.bool_),
             traversal_exhausted=jnp.asarray(False, dtype=jnp.bool_),
-            allocated_per_kind=allocated,
+            allocated_per_kind=values,
             maximum_traversal_visits=visits_limit,
         )
 
@@ -451,14 +545,7 @@ class ContactCapacityWatermarks(StrictModule, NonTrainableState):
         if visits_limit < 0:
             raise ValueError("maximum_traversal_visits must be nonnegative.")
         batches = epoch.batches
-        allocated = (
-            batches[0].capacity,
-            batches[1].capacity,
-            batches[2].capacity,
-            batches[3].capacity,
-            batches[4].capacity,
-            batches[5].capacity,
-        )
+        allocated = tuple(batch.capacity for batch in batches)
         requested = jnp.stack(
             tuple(batch.actual_count.astype(jnp.int32) for batch in batches)
         )
@@ -569,28 +656,38 @@ def contact_route_families(
         dtype=np.int64,
     )
     families: list[ContactRouteFamily] = []
-    if profile == ContactPrimitiveProfile.SPHERE_CAPSULE:
-        if face_count:
-            raise ValueError("The sphere-capsule primitive profile is face-free.")
-        spheres = _isolated_vertices(scene)
-        families.extend(
-            (
-                (ContactStencilKind.VERTEX_VERTEX, spheres, spheres, 1),
-                (ContactStencilKind.EDGE_VERTEX, spheres, edges, 1),
-                (ContactStencilKind.EDGE_EDGE, edges, edges, 2),
-                (ContactStencilKind.VERTEX_PLANE, spheres, planes, 1),
-                (ContactStencilKind.EDGE_PLANE, edges, planes, 2),
+    match profile:
+        case ContactPrimitiveProfile.SPHERE_CAPSULE:
+            if face_count:
+                raise ValueError("The sphere-capsule primitive profile is face-free.")
+            spheres = _isolated_vertices(scene)
+            families.extend(
+                (
+                    (ContactStencilKind.VERTEX_VERTEX, spheres, spheres, 1),
+                    (ContactStencilKind.EDGE_VERTEX, spheres, edges, 1),
+                    (ContactStencilKind.EDGE_EDGE, edges, edges, 2),
+                    (ContactStencilKind.VERTEX_PLANE, spheres, planes, 1),
+                    (ContactStencilKind.EDGE_PLANE, edges, planes, 2),
+                )
             )
-        )
-    elif profile == ContactPrimitiveProfile.MESH:
-        if scene.ambient_dimension == 2 or face_count == 0:
-            families.append((ContactStencilKind.EDGE_VERTEX, all_vertices, edges, 1))
-        else:
-            families.append((ContactStencilKind.FACE_VERTEX, all_vertices, faces, 1))
-            families.append((ContactStencilKind.EDGE_EDGE, edges, edges, 1))
-        families.append((ContactStencilKind.VERTEX_PLANE, all_vertices, planes, 1))
-    else:
-        raise TypeError("Unsupported contact primitive profile.")
+        case ContactPrimitiveProfile.MESH:
+            if scene.ambient_dimension == 2 or face_count == 0:
+                families.append((ContactStencilKind.EDGE_VERTEX, all_vertices, edges, 1))
+            else:
+                families.append((ContactStencilKind.FACE_VERTEX, all_vertices, faces, 1))
+                families.append((ContactStencilKind.EDGE_EDGE, edges, edges, 1))
+            families.append((ContactStencilKind.VERTEX_PLANE, all_vertices, planes, 1))
+        case ContactPrimitiveProfile.CONVEX_CORE:
+            cores = _isolated_vertices(scene)
+            families.extend(
+                (
+                    (ContactStencilKind.CONVEX_CONVEX, cores, cores, 1),
+                    (ContactStencilKind.CONVEX_PLANE, cores, planes, 1),
+                    (ContactStencilKind.CONVEX_TRIANGLE, cores, faces, 1),
+                )
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
     return tuple(family for family in families if family[1].size and family[2].size)
 
 
@@ -598,16 +695,14 @@ def contact_route_capacity_bounds(
     scene: ContactSearchScene,
     profile: ContactPrimitiveProfile,
     /,
-) -> tuple[int, int, int, int, int, int]:
+) -> tuple[int, ...]:
     """Exact upper bounds on witness rows per route kind, without pair tables.
 
-    Returned in ``ContactRouteLayouts`` order (vertex-vertex, edge-vertex,
-    edge-edge, face-vertex, vertex-plane, edge-plane). Each bound counts every
-    oriented feature pair a family could ever emit (unordered pairs for
-    symmetric kinds) times its witness slots, before geometry or legality, in
-    O(features) host work. Capacities at these bounds can never overflow; any
-    smaller fixed budget is a declared resource choice whose overflow fails
-    closed at runtime.
+    Returned in ``ROUTE_KIND_ORDER``. Each bound counts every oriented feature
+    pair a family could ever emit (unordered pairs for symmetric kinds) times
+    its witness slots, before geometry or legality, in O(features) host work.
+    Capacities at these bounds can never overflow; any smaller fixed budget is
+    a declared resource choice whose overflow fails closed at runtime.
     """
     bounds = dict.fromkeys(ROUTE_KIND_ORDER, 0)
     for kind, left, right, slots in contact_route_families(scene, profile):
@@ -616,14 +711,7 @@ def contact_route_capacity_bounds(
         else:
             pairs = left.size * right.size
         bounds[kind] = pairs * slots
-    return (
-        bounds[ContactStencilKind.VERTEX_VERTEX],
-        bounds[ContactStencilKind.EDGE_VERTEX],
-        bounds[ContactStencilKind.EDGE_EDGE],
-        bounds[ContactStencilKind.FACE_VERTEX],
-        bounds[ContactStencilKind.VERTEX_PLANE],
-        bounds[ContactStencilKind.EDGE_PLANE],
-    )
+    return tuple(bounds[kind] for kind in ROUTE_KIND_ORDER)
 
 
 def scene_excluded_vertex_pairs(scene: ContactSearchScene, /) -> np.ndarray:
@@ -782,7 +870,13 @@ def contact_search_capacities(
     vertex_plane_capacity: int,
     edge_plane_capacity: int,
     /,
-) -> tuple[int, int, int, int, int, int]:
+    *,
+    convex_convex_capacity: int = 0,
+    convex_plane_capacity: int = 0,
+    convex_triangle_capacity: int = 0,
+    primitive_sdf_capacity: int = 0,
+    triangle_sdf_capacity: int = 0,
+) -> tuple[int, int, int, int, int, int, int, int, int, int, int]:
     capacities = (
         int(vertex_vertex_capacity),
         int(edge_vertex_capacity),
@@ -790,6 +884,11 @@ def contact_search_capacities(
         int(face_vertex_capacity),
         int(vertex_plane_capacity),
         int(edge_plane_capacity),
+        int(convex_convex_capacity),
+        int(convex_plane_capacity),
+        int(convex_triangle_capacity),
+        int(primitive_sdf_capacity),
+        int(triangle_sdf_capacity),
     )
     # Zero capacity is a legal declaration for scenes with no possible routes;
     # any discovered candidate under it overflows and fails closed at runtime.
@@ -805,6 +904,11 @@ class _AbstractContactSearchPlan(StrictModule, NonTrainableState):
     face_vertex_capacity: int = eqx.field(static=True)
     vertex_plane_capacity: int = eqx.field(static=True)
     edge_plane_capacity: int = eqx.field(static=True)
+    convex_convex_capacity: int = eqx.field(static=True)
+    convex_plane_capacity: int = eqx.field(static=True)
+    convex_triangle_capacity: int = eqx.field(static=True)
+    primitive_sdf_capacity: int = eqx.field(static=True)
+    triangle_sdf_capacity: int = eqx.field(static=True)
     activation_distance: float = eqx.field(static=True)
     envelope_radius: float = eqx.field(static=True)
     primitive_profile: ContactPrimitiveProfile = eqx.field(static=True)
@@ -827,6 +931,11 @@ class _AbstractContactSearchPlan(StrictModule, NonTrainableState):
         vertex_vertex_capacity: int = 0,
         vertex_plane_capacity: int = 0,
         edge_plane_capacity: int = 0,
+        convex_convex_capacity: int = 0,
+        convex_plane_capacity: int = 0,
+        convex_triangle_capacity: int = 0,
+        primitive_sdf_capacity: int = 0,
+        triangle_sdf_capacity: int = 0,
         primitive_profile: ContactPrimitiveProfile = ContactPrimitiveProfile.MESH,
         limits: ContactSearchLimits | None = None,
         method: str,
@@ -838,6 +947,11 @@ class _AbstractContactSearchPlan(StrictModule, NonTrainableState):
             face_vertex_capacity,
             vertex_plane_capacity,
             edge_plane_capacity,
+            convex_convex_capacity=convex_convex_capacity,
+            convex_plane_capacity=convex_plane_capacity,
+            convex_triangle_capacity=convex_triangle_capacity,
+            primitive_sdf_capacity=primitive_sdf_capacity,
+            triangle_sdf_capacity=triangle_sdf_capacity,
         )
         activation = float(activation_distance)
         envelope = float(envelope_radius)
@@ -860,17 +974,27 @@ class _AbstractContactSearchPlan(StrictModule, NonTrainableState):
             self.face_vertex_capacity,
             self.vertex_plane_capacity,
             self.edge_plane_capacity,
+            self.convex_convex_capacity,
+            self.convex_plane_capacity,
+            self.convex_triangle_capacity,
+            self.primitive_sdf_capacity,
+            self.triangle_sdf_capacity,
         ) = capacities
         self.activation_distance = activation
         self.envelope_radius = envelope
         self.primitive_profile = primitive_profile
         self.limits = limits_
         self.method = method_
+        extended = (primitive_profile == ContactPrimitiveProfile.CONVEX_CORE) or any(
+            value > 0 for value in capacities[len(BASE_ROUTE_KIND_ORDER) :]
+        )
         self.plan_id = canonical_fingerprint(
             {
                 "kind": "contact-search-plan",
                 "method": method_,
-                "capacities": capacities,
+                "capacities": (
+                    capacities if extended else capacities[: len(BASE_ROUTE_KIND_ORDER)]
+                ),
                 "activation_distance": activation.hex(),
                 "envelope_radius": envelope.hex(),
                 "primitive_profile": int(primitive_profile),
@@ -883,7 +1007,7 @@ class _AbstractContactSearchPlan(StrictModule, NonTrainableState):
         )
 
     @property
-    def capacities(self) -> tuple[int, int, int, int, int, int]:
+    def capacities(self) -> tuple[int, ...]:
         return (
             self.vertex_vertex_capacity,
             self.edge_vertex_capacity,
@@ -891,6 +1015,11 @@ class _AbstractContactSearchPlan(StrictModule, NonTrainableState):
             self.face_vertex_capacity,
             self.vertex_plane_capacity,
             self.edge_plane_capacity,
+            self.convex_convex_capacity,
+            self.convex_plane_capacity,
+            self.convex_triangle_capacity,
+            self.primitive_sdf_capacity,
+            self.triangle_sdf_capacity,
         )
 
     def layouts(self, scene: ContactSearchScene, /) -> ContactRouteLayouts:
@@ -941,14 +1070,19 @@ class DenseContactSearchPlan(_AbstractContactSearchPlan):
     def __init__(
         self,
         *,
-        edge_vertex_capacity: int,
-        edge_edge_capacity: int,
-        face_vertex_capacity: int,
+        edge_vertex_capacity: int = 0,
+        edge_edge_capacity: int = 0,
+        face_vertex_capacity: int = 0,
         activation_distance: float,
         envelope_radius: float = 0.0,
         vertex_vertex_capacity: int = 0,
         vertex_plane_capacity: int = 0,
         edge_plane_capacity: int = 0,
+        convex_convex_capacity: int = 0,
+        convex_plane_capacity: int = 0,
+        convex_triangle_capacity: int = 0,
+        primitive_sdf_capacity: int = 0,
+        triangle_sdf_capacity: int = 0,
         primitive_profile: ContactPrimitiveProfile = ContactPrimitiveProfile.MESH,
         limits: ContactSearchLimits | None = None,
     ) -> None:
@@ -961,6 +1095,11 @@ class DenseContactSearchPlan(_AbstractContactSearchPlan):
             vertex_vertex_capacity=vertex_vertex_capacity,
             vertex_plane_capacity=vertex_plane_capacity,
             edge_plane_capacity=edge_plane_capacity,
+            convex_convex_capacity=convex_convex_capacity,
+            convex_plane_capacity=convex_plane_capacity,
+            convex_triangle_capacity=convex_triangle_capacity,
+            primitive_sdf_capacity=primitive_sdf_capacity,
+            triangle_sdf_capacity=triangle_sdf_capacity,
             primitive_profile=primitive_profile,
             limits=limits,
             method="dense",
@@ -976,14 +1115,19 @@ class SweepAndPruneContactSearchPlan(_AbstractContactSearchPlan):
     def __init__(
         self,
         *,
-        edge_vertex_capacity: int,
-        edge_edge_capacity: int,
-        face_vertex_capacity: int,
+        edge_vertex_capacity: int = 0,
+        edge_edge_capacity: int = 0,
+        face_vertex_capacity: int = 0,
         activation_distance: float,
         envelope_radius: float = 0.0,
         vertex_vertex_capacity: int = 0,
         vertex_plane_capacity: int = 0,
         edge_plane_capacity: int = 0,
+        convex_convex_capacity: int = 0,
+        convex_plane_capacity: int = 0,
+        convex_triangle_capacity: int = 0,
+        primitive_sdf_capacity: int = 0,
+        triangle_sdf_capacity: int = 0,
         primitive_profile: ContactPrimitiveProfile = ContactPrimitiveProfile.MESH,
         limits: ContactSearchLimits | None = None,
     ) -> None:
@@ -996,6 +1140,11 @@ class SweepAndPruneContactSearchPlan(_AbstractContactSearchPlan):
             vertex_vertex_capacity=vertex_vertex_capacity,
             vertex_plane_capacity=vertex_plane_capacity,
             edge_plane_capacity=edge_plane_capacity,
+            convex_convex_capacity=convex_convex_capacity,
+            convex_plane_capacity=convex_plane_capacity,
+            convex_triangle_capacity=convex_triangle_capacity,
+            primitive_sdf_capacity=primitive_sdf_capacity,
+            triangle_sdf_capacity=triangle_sdf_capacity,
             primitive_profile=primitive_profile,
             limits=limits,
             method="sweep-and-prune",
@@ -1133,7 +1282,11 @@ def _host_route_records(
     """Return oriented ``(left, right, slots, minimum_separation)`` records."""
     kind, left_set, right_set, slots = family
     extent = np.asarray(scene.feature_contact_extent, dtype=np.float64)
-    plane = kind in (ContactStencilKind.VERTEX_PLANE, ContactStencilKind.EDGE_PLANE)
+    plane = kind in (
+        ContactStencilKind.VERTEX_PLANE,
+        ContactStencilKind.EDGE_PLANE,
+        ContactStencilKind.CONVEX_PLANE,
+    )
     if plane:
         left = np.repeat(left_set, right_set.size)
         right = np.tile(right_set, left_set.size)
@@ -1346,9 +1499,19 @@ def _build_epoch(
         else _limit_status(plan, candidate_count, elapsed)
     )
     complete = status == ContactSearchStatus.SUCCESS
-    vertex_vertex, edge_vertex, edge_edge, face_vertex, vertex_plane, edge_plane = (
-        route_batch_tuple(batches)
-    )
+    (
+        vertex_vertex,
+        edge_vertex,
+        edge_edge,
+        face_vertex,
+        vertex_plane,
+        edge_plane,
+        convex_convex,
+        convex_plane,
+        convex_triangle,
+        primitive_sdf,
+        triangle_sdf,
+    ) = route_batch_tuple(batches)
     epoch = ContactCandidateEpoch(
         vertex_vertex=vertex_vertex,
         edge_vertex=edge_vertex,
@@ -1375,6 +1538,11 @@ def _build_epoch(
         routing_id=scene.routing_id,
         trajectory_id=trajectory_id,
         epoch_id=contact_epoch_identity(plan.plan_id, scene, layouts),
+        convex_convex=convex_convex,
+        convex_plane=convex_plane,
+        convex_triangle=convex_triangle,
+        primitive_sdf=primitive_sdf,
+        triangle_sdf=triangle_sdf,
     )
     evidence = HostContactSearchEvidence(
         jnp.asarray(elapsed),
@@ -1387,6 +1555,7 @@ def _build_epoch(
 
 
 __all__ = [
+    "BASE_ROUTE_KIND_ORDER",
     "ContactCandidateEpoch",
     "ContactCapacityWatermarks",
     "ContactRouteLayouts",
@@ -1395,6 +1564,7 @@ __all__ = [
     "DenseContactSearchPlan",
     "HostContactSearchEvidence",
     "HostContactSearchResult",
+    "ROUTE_KIND_ORDER",
     "SweepAndPruneContactSearchPlan",
     "contact_epoch_identity",
     "scene_route_geometry",

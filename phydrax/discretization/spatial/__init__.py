@@ -4,6 +4,10 @@
 
 """Canonical sparse spatial addressing, point hierarchies, and voxel grids."""
 
+from typing import TYPE_CHECKING
+
+from phydrax._deferred_exports import deferred_exports
+
 from ._block_sparse import (
     BlockKeyOrdering,
     SparseBlockBuildEvidence,
@@ -44,6 +48,16 @@ from ._dyadic_transfer import (
     DyadicCellTransferPlan,
     DyadicFieldTransferResult,
 )
+from ._halo_sparse_blocks import (
+    BlockActivitySummary,
+    compute_neighbor_block_lut,
+    evaluate_block_activity_summary,
+    HaloBoundaryMode,
+    HaloSparseBlockTopologyPlan,
+    HaloSparseBlockTopologyState,
+    HaloSparseBlockTransition,
+    sync_block_halos,
+)
 from ._hilbert_cornerstone import (
     AnisotropicHilbertAddressPlan,
     CornerstoneMultipoles,
@@ -72,12 +86,17 @@ from ._level_octree import (
 )
 from ._morton import (
     canonical_morton_order,
+    decode_ordered_float32,
+    encode_ordered_aabb_bounds,
+    encode_ordered_float32,
     hilbert_encode_integer,
     morton_decode_integer,
     morton_encode_integer,
     MortonAddressPlan,
     MortonCellGeometry,
     MortonEncoding,
+    pack_env_morton_keys,
+    pack_env_ordered_bounds,
 )
 from ._neighbor_query import (
     MortonNeighborQueryEvidence,
@@ -130,6 +149,63 @@ from ._voxel import (
     SparseVoxelLookup,
     SparseVoxelQueryResult,
 )
+
+
+_DEFERRED_EXPORTS = {
+    "CoarseNodeXDim": "._sdf_subgrid",
+    "CoarseNodeYDim": "._sdf_subgrid",
+    "CoarseNodeZDim": "._sdf_subgrid",
+    "CoarseXDim": "._sdf_subgrid",
+    "CoarseYDim": "._sdf_subgrid",
+    "CoarseZDim": "._sdf_subgrid",
+    "PreparedQuantizedSubgridSDF": "._sdf_subgrid",
+    "QuantizedSDFQueryResult": "._sdf_subgrid",
+    "QuantizedSubgridSDFEvidence": "._sdf_subgrid",
+    "QuantizedSubgridSDFPlan": "._sdf_subgrid",
+    "SDFHoleRepairMode": "._sdf_subgrid",
+    "SDFHoleRepairPolicy": "._sdf_subgrid",
+    "SDFQueryDim": "._sdf_subgrid",
+    "SDFQueryDims": "._sdf_subgrid",
+    "SDFSubgridQuantization": "._sdf_subgrid",
+    "SDFSubgridReason": "._sdf_subgrid",
+    "SDF_SUBGRID_CLAMP_SWITCH": "._sdf_subgrid",
+    "SDF_SUBGRID_GRADIENT_FLOOR_SWITCH": "._sdf_subgrid",
+    "SDF_SUBGRID_LEVEL_SELECT_SWITCH": "._sdf_subgrid",
+    "SubgridBlockDim": "._sdf_subgrid",
+    "SubgridLocalDim": "._sdf_subgrid",
+    "build_quantized_subgrid_sdf": "._sdf_subgrid",
+    "sample_quantized_subgrid_sdf": "._sdf_subgrid",
+}
+
+__getattr__, __dir__ = deferred_exports(__name__, globals(), _DEFERRED_EXPORTS)
+
+
+if TYPE_CHECKING:
+    from ._sdf_subgrid import (
+        build_quantized_subgrid_sdf,
+        CoarseNodeXDim,
+        CoarseNodeYDim,
+        CoarseNodeZDim,
+        CoarseXDim,
+        CoarseYDim,
+        CoarseZDim,
+        PreparedQuantizedSubgridSDF,
+        QuantizedSDFQueryResult,
+        QuantizedSubgridSDFEvidence,
+        QuantizedSubgridSDFPlan,
+        sample_quantized_subgrid_sdf,
+        SDF_SUBGRID_CLAMP_SWITCH,
+        SDF_SUBGRID_GRADIENT_FLOOR_SWITCH,
+        SDF_SUBGRID_LEVEL_SELECT_SWITCH,
+        SDFHoleRepairMode,
+        SDFHoleRepairPolicy,
+        SDFQueryDim,
+        SDFQueryDims,
+        SDFSubgridQuantization,
+        SDFSubgridReason,
+        SubgridBlockDim,
+        SubgridLocalDim,
+    )
 
 
 __all__ = [
@@ -229,4 +305,40 @@ __all__ = [
     "hilbert_encode_integer",
     "morton_decode_integer",
     "morton_encode_integer",
+    "BlockActivitySummary",
+    "CoarseNodeXDim",
+    "CoarseNodeYDim",
+    "CoarseNodeZDim",
+    "CoarseXDim",
+    "CoarseYDim",
+    "CoarseZDim",
+    "HaloBoundaryMode",
+    "HaloSparseBlockTopologyPlan",
+    "HaloSparseBlockTopologyState",
+    "HaloSparseBlockTransition",
+    "PreparedQuantizedSubgridSDF",
+    "QuantizedSDFQueryResult",
+    "QuantizedSubgridSDFEvidence",
+    "QuantizedSubgridSDFPlan",
+    "SDFHoleRepairMode",
+    "SDFHoleRepairPolicy",
+    "SDFQueryDim",
+    "SDFQueryDims",
+    "SDFSubgridQuantization",
+    "SDFSubgridReason",
+    "SDF_SUBGRID_CLAMP_SWITCH",
+    "SDF_SUBGRID_GRADIENT_FLOOR_SWITCH",
+    "SDF_SUBGRID_LEVEL_SELECT_SWITCH",
+    "SubgridBlockDim",
+    "SubgridLocalDim",
+    "build_quantized_subgrid_sdf",
+    "compute_neighbor_block_lut",
+    "decode_ordered_float32",
+    "encode_ordered_aabb_bounds",
+    "encode_ordered_float32",
+    "evaluate_block_activity_summary",
+    "pack_env_morton_keys",
+    "pack_env_ordered_bounds",
+    "sample_quantized_subgrid_sdf",
+    "sync_block_halos",
 ]

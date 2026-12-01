@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from math import isfinite
+from typing import final
 
 import equinox as eqx
 import jax
@@ -17,6 +18,7 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..spatial import morton_encode_integer
+from ..spatial._morton import pack_env_morton_keys
 from ._participant import ContactParticipantScene
 from ._search import (
     box_distance_squared,
@@ -55,13 +57,22 @@ from ._stencils import (
     route_endpoints,
     scene_feature_endpoints,
 )
-from ._surface import CollisionFeatureKind, PreparedCollisionScene
+from ._surface import (
+    CollisionFeatureKind,
+    ContactFeatureCatalogue,
+    PreparedCollisionScene,
+)
 from ._trajectory import ContactPathEnclosure
 
 
-_PLANE_KINDS = (ContactStencilKind.VERTEX_PLANE, ContactStencilKind.EDGE_PLANE)
+_PLANE_KINDS = (
+    ContactStencilKind.VERTEX_PLANE,
+    ContactStencilKind.EDGE_PLANE,
+    ContactStencilKind.CONVEX_PLANE,
+)
 
 
+@final
 class PreparedRouteCandidates(StrictModule, NonTrainableState):
     """Every legal oriented witness row of one route family (topology only).
 
@@ -213,9 +224,22 @@ def _assemble_epoch(
         path_enclosure, revision, start.dtype
     )
     candidate_count = sum(
-        (batch.actual_count for batch in batches), jnp.asarray(0, dtype=jnp.int32)
+        (batch.actual_count for batch in batches if batch is not None),
+        jnp.asarray(0, dtype=jnp.int32),
     )
-    vertex_vertex, edge_vertex, edge_edge, face_vertex, vertex_plane, edge_plane = batches
+    (
+        vertex_vertex,
+        edge_vertex,
+        edge_edge,
+        face_vertex,
+        vertex_plane,
+        edge_plane,
+        convex_convex,
+        convex_plane,
+        convex_triangle,
+        primitive_sdf,
+        triangle_sdf,
+    ) = batches
     contact_extents, plane_normals, plane_offsets = geometry
     return ContactCandidateEpoch(
         vertex_vertex=vertex_vertex,
@@ -243,6 +267,11 @@ def _assemble_epoch(
         routing_id=scene.routing_id,
         trajectory_id=trajectory_id,
         epoch_id=epoch_id,
+        convex_convex=convex_convex,
+        convex_plane=convex_plane,
+        convex_triangle=convex_triangle,
+        primitive_sdf=primitive_sdf,
+        triangle_sdf=triangle_sdf,
     )
 
 
@@ -276,6 +305,7 @@ def _validated_search_scalars(
     return activation, envelope
 
 
+@final
 class CompiledContactSearchEvidence(StrictModule):
     candidate_count: Array
     overflow_count: Array
@@ -285,12 +315,14 @@ class CompiledContactSearchEvidence(StrictModule):
     plan_id: str = eqx.field(static=True)
 
 
+@final
 class CompiledContactSearchResult(StrictModule):
     epoch: ContactCandidateEpoch
     evidence: CompiledContactSearchEvidence
     watermarks: ContactCapacityWatermarks
 
 
+@final
 class CompiledContactSearchPlan(StrictModule, NonTrainableState):
     """Fixed-shape device search over predeclared legal oriented route rows.
 
@@ -315,14 +347,19 @@ class CompiledContactSearchPlan(StrictModule, NonTrainableState):
         scene: ContactSearchScene,
         /,
         *,
-        edge_vertex_capacity: int,
-        edge_edge_capacity: int,
-        face_vertex_capacity: int,
+        edge_vertex_capacity: int = 0,
+        edge_edge_capacity: int = 0,
+        face_vertex_capacity: int = 0,
         activation_distance: float,
         envelope_radius: float = 0.0,
         vertex_vertex_capacity: int = 0,
         vertex_plane_capacity: int = 0,
         edge_plane_capacity: int = 0,
+        convex_convex_capacity: int = 0,
+        convex_plane_capacity: int = 0,
+        convex_triangle_capacity: int = 0,
+        primitive_sdf_capacity: int = 0,
+        triangle_sdf_capacity: int = 0,
         primitive_profile: ContactPrimitiveProfile = ContactPrimitiveProfile.MESH,
     ) -> None:
         _check_device_plan_inputs(scene, scene.scene_id)
@@ -333,6 +370,11 @@ class CompiledContactSearchPlan(StrictModule, NonTrainableState):
             face_vertex_capacity,
             vertex_plane_capacity,
             edge_plane_capacity,
+            convex_convex_capacity=convex_convex_capacity,
+            convex_plane_capacity=convex_plane_capacity,
+            convex_triangle_capacity=convex_triangle_capacity,
+            primitive_sdf_capacity=primitive_sdf_capacity,
+            triangle_sdf_capacity=triangle_sdf_capacity,
         )
         activation, envelope = _validated_search_scalars(
             activation_distance, envelope_radius, primitive_profile
@@ -486,6 +528,7 @@ class CompiledContactSearchPlan(StrictModule, NonTrainableState):
         ).epoch
 
 
+@final
 class LBVHContactSearchEvidence(StrictModule):
     """LBVH backend evidence.
 
@@ -509,6 +552,7 @@ class LBVHContactSearchEvidence(StrictModule):
     plan_id: str = eqx.field(static=True)
 
 
+@final
 class LBVHContactSearchResult(StrictModule):
     epoch: ContactCandidateEpoch
     evidence: LBVHContactSearchEvidence
@@ -519,6 +563,7 @@ type _FamilyBuffer = tuple[Array, Array, Array, Array, Array]
 type _TraversalState = tuple[Array, Array, Array, Array, Array, tuple[_FamilyBuffer, ...]]
 
 
+@final
 class _TreeFamily(StrictModule, NonTrainableState):
     """One tree-traversed route family: feature classes and witness slots."""
 
@@ -540,17 +585,148 @@ _TREE_FEATURE_KINDS = {
     ContactStencilKind.EDGE_VERTEX: (0, 1),
     ContactStencilKind.EDGE_EDGE: (1, 1),
     ContactStencilKind.FACE_VERTEX: (0, 2),
+    ContactStencilKind.CONVEX_CONVEX: (0, 0),
+    ContactStencilKind.CONVEX_TRIANGLE: (0, 2),
 }
 
 
+def _validate_lbvh_env_ids(
+    scene: ContactSearchScene,
+    primitive_count: int,
+    env_ids: ArrayLike | None,
+    shared_env_id: int,
+    env_bits: int,
+    morton_bits: int,
+    /,
+) -> tuple[np.ndarray | None, int, int]:
+    if isinstance(shared_env_id, bool) or not isinstance(shared_env_id, int):
+        raise TypeError("shared_env_id must be an integer.")
+    if isinstance(env_bits, bool) or not isinstance(env_bits, int):
+        raise TypeError("env_bits must be an integer.")
+    code_bits = morton_bits * scene.ambient_dimension
+    max_env_bits = 64 - code_bits
+    if env_bits < 1 or env_bits > max_env_bits:
+        raise ValueError(
+            f"env_bits must lie in [1, {max_env_bits}] for morton_bits={morton_bits} "
+            f"in {scene.ambient_dimension}D."
+        )
+    if env_ids is None:
+        return None, shared_env_id, env_bits
+    raw = np.asarray(env_ids)
+    if raw.ndim != 1 or raw.dtype == np.bool_ or not np.issubdtype(raw.dtype, np.integer):
+        raise TypeError("env_ids must be a 1-D integer array.")
+    if raw.shape[0] == primitive_count:
+        padded = np.full((scene.feature_count,), shared_env_id, dtype=np.int64)
+        padded[:primitive_count] = raw.astype(np.int64, copy=False)
+        env_i64 = padded
+    elif raw.shape[0] == scene.feature_count:
+        env_i64 = raw.astype(np.int64, copy=False)
+    else:
+        raise ValueError(
+            f"env_ids length ({raw.shape[0]}) must equal primitive_count "
+            f"({primitive_count}) or feature_count ({scene.feature_count})."
+        )
+    int32_info = np.iinfo(np.int32)
+    if shared_env_id < int32_info.min or shared_env_id > int32_info.max:
+        raise ValueError("shared_env_id must fit in int32.")
+    max_nonshared = min((1 << env_bits) - 2, int(int32_info.max) - 1)
+    nonshared = env_i64[env_i64 != shared_env_id]
+    if nonshared.size and (np.any(nonshared < 0) or np.any(nonshared > max_nonshared)):
+        raise ValueError(
+            f"Non-shared env_ids must lie in [0, {max_nonshared}] for env_bits={env_bits}."
+        )
+    return env_i64.astype(np.int32), shared_env_id, env_bits
+
+
+def _validate_lbvh_budgets(
+    morton_bits: int, maximum_tree_depth: int, maximum_traversal_visits: int, /
+) -> tuple[int, int, int]:
+    """Validate LBVH Morton bit-width, stack depth, and traversal visit budgets."""
+    bits = int(morton_bits)
+    depth = int(maximum_tree_depth)
+    visits = int(maximum_traversal_visits)
+    if bits <= 0 or bits > 10:
+        raise ValueError("morton_bits must lie in [1, 10] for uint32 codes.")
+    if depth <= 0 or visits <= 0:
+        raise ValueError("LBVH depth and traversal visit budgets must be positive.")
+    if visits > np.iinfo(np.int32).max:
+        raise ValueError("LBVH traversal visit budget exceeds int32 evidence capacity.")
+    return bits, depth, visits
+
+
+def _validate_lbvh_discovery_bounds(
+    scene: ContactSearchScene,
+    primitive_profile: ContactPrimitiveProfile,
+    families: dict[ContactStencilKind, ContactRouteFamily],
+    visits: int,
+    /,
+) -> int:
+    """Prove int32 discovery counters and plane-work counters cannot wrap."""
+    bounds = contact_route_capacity_bounds(scene, primitive_profile)
+    count_limit = int(np.iinfo(np.int32).max)
+    total = 0
+    for kind, bound in zip(ROUTE_KIND_ORDER, bounds, strict=True):
+        slots = families[kind][3] if kind in families else 1
+        discovered = bound if kind in _PLANE_KINDS else min(bound, slots * visits)
+        total += discovered
+        if discovered > count_limit or total > count_limit:
+            raise ValueError(
+                f"LBVH {kind.name} discovery counts may exceed int32 evidence; "
+                "reduce the traversal budget or partition the scene."
+            )
+    plane_work = sum(
+        families[kind][1].size * scene.plane_count
+        for kind in _PLANE_KINDS
+        if kind in families
+    )
+    work_dtype = np.dtype(jax.dtypes.canonicalize_dtype(jnp.int64))
+    if plane_work > int(np.iinfo(work_dtype).max):
+        raise ValueError("LBVH plane-route work exceeds the device integer range.")
+    return plane_work
+
+
+def _prepare_lbvh_tree_families(
+    scene: ContactSearchScene,
+    primitive_count: int,
+    layouts: ContactRouteLayouts,
+    families: dict[ContactStencilKind, ContactRouteFamily],
+    /,
+) -> tuple[np.ndarray, np.ndarray, tuple[_TreeFamily, ...]]:
+    """Build per-primitive feature classes, admitted vertex mask, and tree families."""
+    kinds = np.asarray(scene.feature_catalogue.feature_kinds)[:primitive_count]
+    feature_class = np.asarray(
+        [_FEATURE_CLASS[CollisionFeatureKind(int(kind))] for kind in kinds],
+        dtype=np.int32,
+    )
+    admitted = np.zeros((scene.vertex_count,), dtype=np.bool_)
+    tree_families: list[_TreeFamily] = []
+    for index, layout in enumerate(layouts.layouts):
+        family = families.get(layout.kind)
+        if family is None or layout.kind in _PLANE_KINDS:
+            continue
+        left_class, right_class = _TREE_FEATURE_KINDS[layout.kind]
+        for feature_set, feature_class_ in (
+            (family[1], left_class),
+            (family[2], right_class),
+        ):
+            if feature_class_ == 0:
+                admitted[feature_set] = True
+        tree_families.append(
+            _TreeFamily(index, layout.kind, left_class, right_class, family[3])
+        )
+    return feature_class, admitted, tuple(tree_families)
+
+
+@final
 class LBVHContactSearchPlan(StrictModule, NonTrainableState):
     """Deterministic fixed-budget device broad phase over Morton-ordered AABBs.
 
     Finite primitive full-path boxes (inflated per axis by contact extent and
-    envelope) are ordered by Morton code and assembled into a balanced binary
-    hierarchy. A depth-first node-pair traversal applies the exact pair
-    activation and legality at leaves and emits oriented witness rows into
-    fixed buffers, which are then canonicalized on device into the shared
+    envelope) are ordered by Morton code (optionally prefixed in the MSBs by
+    environment ID via :func:`pack_env_morton_keys`) and assembled into a
+    balanced binary hierarchy. A depth-first node-pair traversal applies the
+    exact pair activation and legality at leaves and emits oriented witness rows
+    into fixed buffers, which are then canonicalized on device into the shared
     epoch. Static planes use the bounded analytic plane route, never a box:
     planes are streamed one at a time against the prepared primitive set into
     the fixed output capacity, so no primitive x plane table is stored.
@@ -558,7 +734,7 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
     """
 
     layouts: ContactRouteLayouts
-    plane_left_sets: tuple[Array, Array]
+    plane_left_sets: tuple[Array, ...]
     tree_left: Array
     tree_right: Array
     node_leaf_count: Array
@@ -569,6 +745,7 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
     feature_static_mask: Array
     allowed_participant_pairs: Array
     excluded_vertex_pairs: Array
+    feature_env_ids: Array | None
     tree_families: tuple[_TreeFamily, ...]
     unrestricted_pairs: bool = eqx.field(static=True)
     primitive_count: int = eqx.field(static=True)
@@ -581,6 +758,8 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
     maximum_tree_depth: int = eqx.field(static=True)
     maximum_traversal_visits: int = eqx.field(static=True)
     plane_pair_work: int = eqx.field(static=True)
+    shared_env_id: int = eqx.field(static=True)
+    env_bits: int = eqx.field(static=True)
     scene_id: str = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
     epoch_id: str = eqx.field(static=True)
@@ -590,18 +769,26 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
         scene: ContactSearchScene,
         /,
         *,
-        edge_vertex_capacity: int,
-        edge_edge_capacity: int,
-        face_vertex_capacity: int,
+        edge_vertex_capacity: int = 0,
+        edge_edge_capacity: int = 0,
+        face_vertex_capacity: int = 0,
         activation_distance: float,
         maximum_traversal_visits: int,
         envelope_radius: float = 0.0,
         vertex_vertex_capacity: int = 0,
         vertex_plane_capacity: int = 0,
         edge_plane_capacity: int = 0,
+        convex_convex_capacity: int = 0,
+        convex_plane_capacity: int = 0,
+        convex_triangle_capacity: int = 0,
+        primitive_sdf_capacity: int = 0,
+        triangle_sdf_capacity: int = 0,
         primitive_profile: ContactPrimitiveProfile = ContactPrimitiveProfile.MESH,
         morton_bits: int = 10,
         maximum_tree_depth: int = 64,
+        env_ids: ArrayLike | None = None,
+        shared_env_id: int = -1,
+        env_bits: int = 16,
     ) -> None:
         _check_device_plan_inputs(scene, scene.scene_id)
         capacities = contact_search_capacities(
@@ -611,21 +798,22 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             face_vertex_capacity,
             vertex_plane_capacity,
             edge_plane_capacity,
+            convex_convex_capacity=convex_convex_capacity,
+            convex_plane_capacity=convex_plane_capacity,
+            convex_triangle_capacity=convex_triangle_capacity,
+            primitive_sdf_capacity=primitive_sdf_capacity,
+            triangle_sdf_capacity=triangle_sdf_capacity,
         )
         activation, envelope = _validated_search_scalars(
             activation_distance, envelope_radius, primitive_profile
         )
-        bits = int(morton_bits)
-        depth = int(maximum_tree_depth)
-        visits = int(maximum_traversal_visits)
-        if bits <= 0 or bits > 10:
-            raise ValueError("morton_bits must lie in [1, 10] for uint32 codes.")
-        if depth <= 0 or visits <= 0:
-            raise ValueError("LBVH depth and traversal visit budgets must be positive.")
-        if visits > np.iinfo(np.int32).max:
-            raise ValueError(
-                "LBVH traversal visit budget exceeds int32 evidence capacity."
-            )
+        bits, depth, visits = _validate_lbvh_budgets(
+            morton_bits, maximum_tree_depth, maximum_traversal_visits
+        )
+        primitive_count = scene.feature_count - scene.plane_count
+        env_array, shared_env, env_w = _validate_lbvh_env_ids(
+            scene, primitive_count, env_ids, shared_env_id, env_bits, bits
+        )
         layouts = ContactRouteLayouts(
             scene, capacities=capacities, profile=primitive_profile
         )
@@ -633,67 +821,26 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             family[0]: family
             for family in contact_route_families(scene, primitive_profile)
         }
-        # Exact host proof that discovered-row counters (int32 evidence) and
-        # the streamed plane work counter cannot wrap: tree families discover
-        # at most one pair per traversal visit, plane families at most every
-        # primitive x plane row.
-        bounds = contact_route_capacity_bounds(scene, primitive_profile)
-        count_limit = int(np.iinfo(np.int32).max)
-        total = 0
-        for kind, bound in zip(ROUTE_KIND_ORDER, bounds, strict=True):
-            slots = families[kind][3] if kind in families else 1
-            discovered = bound if kind in _PLANE_KINDS else min(bound, slots * visits)
-            total += discovered
-            if discovered > count_limit or total > count_limit:
-                raise ValueError(
-                    f"LBVH {kind.name} discovery counts may exceed int32 evidence; "
-                    "reduce the traversal budget or partition the scene."
-                )
-        plane_work = sum(
-            families[kind][1].size * scene.plane_count
-            for kind in _PLANE_KINDS
-            if kind in families
+        plane_work = _validate_lbvh_discovery_bounds(
+            scene, primitive_profile, families, visits
         )
-        work_dtype = np.dtype(jax.dtypes.canonicalize_dtype(jnp.int64))
-        if plane_work > int(np.iinfo(work_dtype).max):
-            raise ValueError("LBVH plane-route work exceeds the device integer range.")
         table = scene_feature_endpoints(scene)
         excluded = scene_excluded_vertex_pairs(scene)
-        primitive_count = scene.feature_count - scene.plane_count
-        kinds = np.asarray(scene.feature_catalogue.feature_kinds)[:primitive_count]
-        feature_class = np.asarray(
-            [_FEATURE_CLASS[CollisionFeatureKind(int(kind))] for kind in kinds],
-            dtype=np.int32,
+        feature_class, admitted, tree_families = _prepare_lbvh_tree_families(
+            scene, primitive_count, layouts, families
         )
-        admitted = np.zeros((scene.vertex_count,), dtype=np.bool_)
-        tree_families: list[_TreeFamily] = []
-        for index, layout in enumerate(layouts.layouts):
-            family = families.get(layout.kind)
-            if family is None or layout.kind in _PLANE_KINDS:
-                continue
-            left_class, right_class = _TREE_FEATURE_KINDS[layout.kind]
-            for feature_set, feature_class_ in (
-                (family[1], left_class),
-                (family[2], right_class),
-            ):
-                if feature_class_ == 0:
-                    admitted[feature_set] = True
-            tree_families.append(
-                _TreeFamily(index, layout.kind, left_class, right_class, family[3])
-            )
         left, right, leaf_count, root, hierarchy_depth = _balanced_morton_hierarchy(
             primitive_count
         )
         policy = scene.pair_policy
         self.layouts = layouts
-        vertex_planes, edge_planes = (
+        self.plane_left_sets = tuple(
             jnp.asarray(
                 families[kind][1] if kind in families else np.zeros((0,)),
                 dtype=jnp.int32,
             )
             for kind in _PLANE_KINDS
         )
-        self.plane_left_sets = (vertex_planes, edge_planes)
         self.tree_left = jnp.asarray(left, dtype=jnp.int32)
         self.tree_right = jnp.asarray(right, dtype=jnp.int32)
         self.node_leaf_count = jnp.asarray(leaf_count, dtype=jnp.int32)
@@ -710,7 +857,10 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
         self.excluded_vertex_pairs = jnp.asarray(excluded, dtype=jnp.int32).reshape(
             (-1, 2)
         )
-        self.tree_families = tuple(tree_families)
+        self.feature_env_ids = (
+            None if env_array is None else jnp.asarray(env_array, dtype=jnp.int32)
+        )
+        self.tree_families = tree_families
         self.unrestricted_pairs = policy.unrestricted
         self.primitive_count = primitive_count
         self.hierarchy_root = root
@@ -722,19 +872,24 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
         self.maximum_tree_depth = depth
         self.maximum_traversal_visits = visits
         self.plane_pair_work = plane_work
+        self.shared_env_id = shared_env
+        self.env_bits = env_w
         self.scene_id = scene.scene_id
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "lbvh-contact-search-plan",
-                "scene": scene.scene_id,
-                "layouts": layouts.layouts_id,
-                "activation_distance": float(activation).hex(),
-                "envelope_radius": float(envelope).hex(),
-                "morton_bits": bits,
-                "maximum_tree_depth": depth,
-                "maximum_traversal_visits": visits,
-            }
-        )
+        plan_payload: dict[str, object] = {
+            "kind": "lbvh-contact-search-plan",
+            "scene": scene.scene_id,
+            "layouts": layouts.layouts_id,
+            "activation_distance": float(activation).hex(),
+            "envelope_radius": float(envelope).hex(),
+            "morton_bits": bits,
+            "maximum_tree_depth": depth,
+            "maximum_traversal_visits": visits,
+        }
+        if env_array is not None:
+            plan_payload["env_ids"] = array_tree_fingerprint(env_array)
+            plan_payload["shared_env_id"] = shared_env
+            plan_payload["env_bits"] = env_w
+        self.plan_id = canonical_fingerprint(plan_payload)
         self.epoch_id = contact_epoch_identity(self.plan_id, scene, layouts)
 
     def _pair_legal(self, left: Array, right: Array, /) -> Array:
@@ -764,47 +919,28 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
                 axis=-1,
             )
         )
-        return nonstatic & participant_allowed & ~shared & ~excluded
+        legal = nonstatic & participant_allowed & ~shared & ~excluded
+        if self.feature_env_ids is not None:
+            shared_env = jnp.asarray(self.shared_env_id, dtype=jnp.int32)
+            left_env = self.feature_env_ids[left]
+            right_env = self.feature_env_ids[right]
+            env_ok = (
+                (left_env == right_env)
+                | (left_env == shared_env)
+                | (right_env == shared_env)
+            )
+            legal = legal & env_ok
+        return legal
 
-    def evaluate(
+    def _morton_sort_primitives(
         self,
         scene: ContactSearchScene,
-        positions: ArrayLike,
+        primitive_min: Array,
+        primitive_max: Array,
         /,
-        *,
-        end_positions: ArrayLike | None = None,
-        path_enclosure: ContactPathEnclosure | None = None,
-        revision: ArrayLike | None = None,
-    ) -> LBVHContactSearchResult:
-        _check_device_plan_inputs(scene, self.scene_id)
-        start, lower, upper = vertex_path_boxes(
-            scene, positions, end_positions, path_enclosure
-        )
-        end = (
-            start
-            if end_positions is None
-            else jnp.asarray(end_positions, dtype=start.dtype)
-        )
-        dtype = start.dtype
-        extents, normals, offsets, geometry_valid = scene_route_geometry(scene, dtype)
-        admitted = geometry_valid & enclosure_admits(
-            path_enclosure, start, end, lower, upper
-        )
-        feature_lower, feature_upper = feature_boxes(self.feature_endpoints, lower, upper)
-        geometry = (extents, normals, offsets)
-        catalogue = scene.feature_catalogue
-        ranks = catalogue.canonical_ranks
+    ) -> tuple[Array, Array]:
+        """Compute Morton (and optional uint64 env-prefixed) order and duplicate count."""
         count = self.primitive_count
-        raw_lower = feature_lower[:count]
-        raw_upper = feature_upper[:count]
-        inflation = (extents[:count] + self.envelope_radius)[:, None]
-        primitive_min = raw_lower - inflation
-        primitive_max = raw_upper + inflation
-        finite_bounds = (
-            admitted
-            & jnp.all(jnp.isfinite(primitive_min))
-            & jnp.all(jnp.isfinite(primitive_max))
-        )
         centroid = 0.5 * primitive_min + 0.5 * primitive_max
         global_min = jnp.min(primitive_min, axis=0)
         global_max = jnp.max(primitive_max, axis=0)
@@ -818,15 +954,111 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
         ).astype(jnp.uint32)
         codes = morton_encode_integer(quantized, self.morton_bits)
         stable_id = jnp.arange(count, dtype=jnp.int32)
-        order = jnp.lexsort((stable_id, self.feature_class, codes)).astype(jnp.int32)
-        sorted_codes = codes[order]
-        duplicate_codes = jnp.sum(sorted_codes[1:] == sorted_codes[:-1], dtype=jnp.int32)
+        if self.feature_env_ids is not None:
+            prim_env = self.feature_env_ids[:count]
+            shared = prim_env == jnp.asarray(self.shared_env_id, dtype=jnp.int32)
+            shared_bucket = jnp.uint64((1 << self.env_bits) - 1)
+            env_prefix = jnp.where(shared, shared_bucket, prim_env.astype(jnp.uint64))
+            code_bits = self.morton_bits * scene.ambient_dimension
+            sort_keys = pack_env_morton_keys(
+                env_prefix, codes, env_bits=self.env_bits, code_bits=code_bits
+            )
+        else:
+            sort_keys = codes
+        order = jnp.lexsort((stable_id, self.feature_class, sort_keys)).astype(jnp.int32)
+        sorted_keys = sort_keys[order]
+        duplicate_codes = jnp.sum(sorted_keys[1:] == sorted_keys[:-1], dtype=jnp.int32)
+        return order, duplicate_codes
+
+    def _build_hierarchy_bounds(
+        self,
+        scene: ContactSearchScene,
+        primitive_min: Array,
+        primitive_max: Array,
+        order: Array,
+        dtype: jnp.dtype,
+        refit_internal: bool,
+        /,
+    ) -> tuple[Array, Array, tuple[Array, Array, Array] | None]:
+        """Populate leaf bounds (and optional env-interval bounds) and refit internals."""
+        count = self.primitive_count
         node_count = 2 * count - 1
         node_min = jnp.zeros((node_count, scene.ambient_dimension), dtype=dtype)
         node_max = jnp.zeros((node_count, scene.ambient_dimension), dtype=dtype)
         node_min = node_min.at[:count].set(primitive_min[order])
         node_max = node_max.at[:count].set(primitive_max[order])
-        buffers = tuple(
+        env_bounds: tuple[Array, Array, Array] | None = None
+        if self.feature_env_ids is not None:
+            int32_max = jnp.asarray(np.iinfo(np.int32).max, dtype=jnp.int32)
+            int32_min = jnp.asarray(np.iinfo(np.int32).min, dtype=jnp.int32)
+            leaf_env = self.feature_env_ids[:count][order]
+            leaf_shared = leaf_env == jnp.asarray(self.shared_env_id, dtype=jnp.int32)
+            node_env_min = jnp.full((node_count,), int32_max, dtype=jnp.int32)
+            node_env_max = jnp.full((node_count,), int32_min, dtype=jnp.int32)
+            node_has_shared = jnp.zeros((node_count,), dtype=jnp.bool_)
+            node_env_min = node_env_min.at[:count].set(
+                jnp.where(leaf_shared, int32_max, leaf_env)
+            )
+            node_env_max = node_env_max.at[:count].set(
+                jnp.where(leaf_shared, int32_min, leaf_env)
+            )
+            node_has_shared = node_has_shared.at[:count].set(leaf_shared)
+            env_bounds = (node_env_min, node_env_max, node_has_shared)
+        if not refit_internal:
+            return node_min, node_max, env_bounds
+        if env_bounds is not None:
+
+            def combine_bounds_with_env(
+                index: Array,
+                bounds: tuple[Array, Array, Array, Array, Array],
+            ) -> tuple[Array, Array, Array, Array, Array]:
+                low, high, e_min, e_max, e_shared = bounds
+                left_child = self.tree_left[index]
+                right_child = self.tree_right[index]
+                parent = count + index
+                low = low.at[parent].set(jnp.minimum(low[left_child], low[right_child]))
+                high = high.at[parent].set(
+                    jnp.maximum(high[left_child], high[right_child])
+                )
+                e_min = e_min.at[parent].set(
+                    jnp.minimum(e_min[left_child], e_min[right_child])
+                )
+                e_max = e_max.at[parent].set(
+                    jnp.maximum(e_max[left_child], e_max[right_child])
+                )
+                e_shared = e_shared.at[parent].set(
+                    e_shared[left_child] | e_shared[right_child]
+                )
+                return low, high, e_min, e_max, e_shared
+
+            node_min, node_max, node_env_min, node_env_max, node_has_shared = (
+                jax.lax.fori_loop(
+                    0,
+                    count - 1,
+                    combine_bounds_with_env,
+                    (node_min, node_max, env_bounds[0], env_bounds[1], env_bounds[2]),
+                )
+            )
+            return node_min, node_max, (node_env_min, node_env_max, node_has_shared)
+
+        def combine_bounds(
+            index: Array, bounds: tuple[Array, Array]
+        ) -> tuple[Array, Array]:
+            low, high = bounds
+            left_child = self.tree_left[index]
+            right_child = self.tree_right[index]
+            parent = count + index
+            low = low.at[parent].set(jnp.minimum(low[left_child], low[right_child]))
+            high = high.at[parent].set(jnp.maximum(high[left_child], high[right_child]))
+            return low, high
+
+        node_min, node_max = jax.lax.fori_loop(
+            0, count - 1, combine_bounds, (node_min, node_max)
+        )
+        return node_min, node_max, None
+
+    def _empty_family_buffers(self) -> tuple[_FamilyBuffer, ...]:
+        return tuple(
             (
                 jnp.full(
                     (self.layouts.layouts[family.layout_index].capacity, 4),
@@ -846,38 +1078,22 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             )
             for family in self.tree_families
         )
-        exhausted_depth = self.hierarchy_depth > self.maximum_tree_depth
-        stack_overflow = jnp.asarray(exhausted_depth)
-        visit_overflow = jnp.asarray(False)
-        traversal_visits = jnp.asarray(0, dtype=jnp.int32)
-        if count > 1 and not exhausted_depth:
 
-            def combine_bounds(
-                index: Array, bounds: tuple[Array, Array]
-            ) -> tuple[Array, Array]:
-                low, high = bounds
-                left_child = self.tree_left[index]
-                right_child = self.tree_right[index]
-                parent = count + index
-                low = low.at[parent].set(jnp.minimum(low[left_child], low[right_child]))
-                high = high.at[parent].set(
-                    jnp.maximum(high[left_child], high[right_child])
-                )
-                return low, high
-
-            node_min, node_max = jax.lax.fori_loop(
-                0, count - 1, combine_bounds, (node_min, node_max)
-            )
-            buffers, traversal_visits, stack_overflow, visit_overflow = self._traverse(
-                node_min,
-                node_max,
-                order,
-                raw_lower,
-                raw_upper,
-                extents,
-                ranks,
-                buffers,
-            )
+    def _pack_evaluated_batches(
+        self,
+        scene: ContactSearchScene,
+        catalogue: ContactFeatureCatalogue,
+        feature_lower: Array,
+        feature_upper: Array,
+        extents: Array,
+        normals: Array,
+        offsets: Array,
+        admitted: Array,
+        buffers: tuple[_FamilyBuffer, ...],
+        dtype: jnp.dtype,
+        /,
+    ) -> tuple[tuple[ContactStencilBatch, ...], Array, Array]:
+        """Pack discovered tree buffers and streamed plane routes into canonical batches."""
         tree_batches: dict[int, ContactStencilBatch] = {}
         duplicates = jnp.asarray(0, dtype=jnp.int32)
         addresses = jnp.asarray(0, dtype=jnp.int32)
@@ -901,9 +1117,13 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             tree_batches[family.layout_index] = packing.batch
             duplicates = duplicates + packing.duplicate_count
             addresses = addresses + packing.invalid_address_count
-        plane_work = jnp.asarray(self.plane_pair_work, dtype=jnp.int64)
+        layout_index_by_kind = {
+            layout.kind: idx for idx, layout in enumerate(self.layouts.layouts)
+        }
         for kind, left_set in zip(_PLANE_KINDS, self.plane_left_sets, strict=True):
-            index = ROUTE_KIND_ORDER.index(kind)
+            index = layout_index_by_kind.get(kind)
+            if index is None:
+                continue
             layout = self.layouts.layouts[index]
             endpoints, left, right, slots, discovered = self._stream_plane_rows(
                 scene,
@@ -948,6 +1168,82 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             ).batch
             for index, layout in enumerate(self.layouts.layouts)
         )
+        return batches, duplicates, addresses
+
+    def evaluate(
+        self,
+        scene: ContactSearchScene,
+        positions: ArrayLike,
+        /,
+        *,
+        end_positions: ArrayLike | None = None,
+        path_enclosure: ContactPathEnclosure | None = None,
+        revision: ArrayLike | None = None,
+    ) -> LBVHContactSearchResult:
+        _check_device_plan_inputs(scene, self.scene_id)
+        start, lower, upper = vertex_path_boxes(
+            scene, positions, end_positions, path_enclosure
+        )
+        end = (
+            start
+            if end_positions is None
+            else jnp.asarray(end_positions, dtype=start.dtype)
+        )
+        dtype = start.dtype
+        extents, normals, offsets, geometry_valid = scene_route_geometry(scene, dtype)
+        admitted = geometry_valid & enclosure_admits(
+            path_enclosure, start, end, lower, upper
+        )
+        feature_lower, feature_upper = feature_boxes(self.feature_endpoints, lower, upper)
+        geometry = (extents, normals, offsets)
+        catalogue = scene.feature_catalogue
+        count = self.primitive_count
+        raw_lower = feature_lower[:count]
+        raw_upper = feature_upper[:count]
+        inflation = (extents[:count] + self.envelope_radius)[:, None]
+        primitive_min = raw_lower - inflation
+        primitive_max = raw_upper + inflation
+        finite_bounds = (
+            admitted
+            & jnp.all(jnp.isfinite(primitive_min))
+            & jnp.all(jnp.isfinite(primitive_max))
+        )
+        order, duplicate_codes = self._morton_sort_primitives(
+            scene, primitive_min, primitive_max
+        )
+        exhausted_depth = self.hierarchy_depth > self.maximum_tree_depth
+        run_traversal = count > 1 and not exhausted_depth
+        node_min, node_max, env_bounds = self._build_hierarchy_bounds(
+            scene, primitive_min, primitive_max, order, dtype, run_traversal
+        )
+        buffers = self._empty_family_buffers()
+        stack_overflow = jnp.asarray(exhausted_depth)
+        visit_overflow = jnp.asarray(False)
+        traversal_visits = jnp.asarray(0, dtype=jnp.int32)
+        if run_traversal:
+            buffers, traversal_visits, stack_overflow, visit_overflow = self._traverse(
+                node_min,
+                node_max,
+                order,
+                raw_lower,
+                raw_upper,
+                extents,
+                catalogue.canonical_ranks,
+                buffers,
+                env_bounds=env_bounds,
+            )
+        batches, duplicates, addresses = self._pack_evaluated_batches(
+            scene,
+            catalogue,
+            feature_lower,
+            feature_upper,
+            extents,
+            normals,
+            offsets,
+            admitted,
+            buffers,
+            dtype,
+        )
         output_overflow = sum(
             (batch.overflow_count for batch in batches), jnp.asarray(0, dtype=jnp.int32)
         )
@@ -972,6 +1268,7 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             geometry,
             status,
         )
+        node_count = 2 * count - 1
         evidence = LBVHContactSearchEvidence(
             epoch.candidate_count,
             jnp.asarray(node_count, dtype=jnp.int32),
@@ -982,7 +1279,7 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
             visit_overflow,
             output_overflow,
             duplicates,
-            plane_work,
+            jnp.asarray(self.plane_pair_work, dtype=jnp.int64),
             finite_bounds,
             epoch.complete,
             self.plan_id,
@@ -1087,6 +1384,16 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
                 & allowed
                 & ~(left_static & self.feature_static_mask[feature])
             )
+            if self.feature_env_ids is not None:
+                shared_env = jnp.asarray(self.shared_env_id, dtype=jnp.int32)
+                left_env = self.feature_env_ids[left_set]
+                plane_env = self.feature_env_ids[feature]
+                env_ok = (
+                    (left_env == plane_env)
+                    | (left_env == shared_env)
+                    | (plane_env == shared_env)
+                )
+                accepted = accepted & env_ok
             order = jnp.cumsum(accepted.astype(jnp.int32)) - 1
             plane_feature = jnp.full(left_set.shape, feature, dtype=jnp.int32)
             rows = route_endpoints(
@@ -1194,6 +1501,8 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
         ranks: Array,
         buffers: tuple[_FamilyBuffer, ...],
         /,
+        *,
+        env_bounds: tuple[Array, Array, Array] | None = None,
     ) -> tuple[tuple[_FamilyBuffer, ...], Array, Array, Array]:
         count = self.primitive_count
         stack_capacity = 4 * self.hierarchy_depth
@@ -1226,6 +1535,17 @@ class LBVHContactSearchPlan(StrictModule, NonTrainableState):
                 ),
             )
             overlap = jnp.sum(delta * delta) <= self.activation_distance**2
+            if env_bounds is not None:
+                node_env_min, node_env_max, node_has_shared = env_bounds
+                env_compatible = (
+                    (
+                        (node_env_min[first] <= node_env_max[second])
+                        & (node_env_min[second] <= node_env_max[first])
+                    )
+                    | node_has_shared[first]
+                    | node_has_shared[second]
+                )
+                overlap = overlap & env_compatible
             first_leaf = first < count
             second_leaf = second < count
             leaves = overlap & first_leaf & second_leaf

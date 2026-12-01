@@ -2,20 +2,23 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Body-attached analytic collision geometry and articulated trajectories.
+"""Body-attached collision geometry and articulated trajectories.
 
-Admits positive-radius spheres and capsules attached to the bodies of one
-prepared reduced articulation (fixed-base trees, floating-base trees,
+Admits positive-radius spheres and capsules (zero-overhead fast path), rotated
+Minkowski-rounded ``ConvexCore`` primitives (box, cylinder, cone, ellipsoid,
+convex polytope), and quantized narrow-band subgrid SDFs attached to the bodies
+of one prepared reduced articulation (fixed-base trees, floating-base trees,
 multi-root forests, and scalar/ball/D6 joints), plus static planes. Geometry
 positions are exact native forward kinematics evaluated on the binding path.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import IntEnum
 from math import pi
 from numbers import Integral
-from typing import assert_never, NamedTuple
+from typing import assert_never, final, NamedTuple
 
 import equinox as eqx
 import jax
@@ -24,14 +27,21 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
-from ..._fingerprint import canonical_fingerprint
+from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...geometry._convex_core import (
+    convex_core_kind_from_code,
+    ConvexCoreKindCode,
+    ConvexCorePack,
+    ConvexCoreParameters,
+)
 from ...typing import ConvertibleToArray
 from ..particle._articulated_kinematics import _d6_translation_shift
 from ..particle._reduced_articulation import PreparedReducedArticulation
 from ..particle._rigid_body import _quaternion_retract, quaternion_rotation_matrix
 from ..particle._rigid_joints import D6RotationMode, RigidJointKind
+from ..spatial._sdf_subgrid import PreparedQuantizedSubgridSDF
 from ._guarantee import ContactGuaranteeLevel
 from ._implicit_geometry import PlaneContactGeometry
 from ._surface import (
@@ -50,10 +60,37 @@ from ._trajectory import (
 
 
 class ArticulatedPrimitiveKind(IntEnum):
-    """Admitted body-attached analytic primitive kinds."""
+    """Admitted body-attached collision primitive kinds."""
 
     SPHERE = 0
     CAPSULE = 1
+    BOX = 2
+    CYLINDER = 3
+    CONE = 4
+    ELLIPSOID = 5
+    CONVEX_POLYTOPE = 6
+    SUBGRID_SDF = 7
+
+
+_CONVEX_CORE_PRIMITIVE_KINDS = frozenset(
+    {
+        ArticulatedPrimitiveKind.BOX,
+        ArticulatedPrimitiveKind.CYLINDER,
+        ArticulatedPrimitiveKind.CONE,
+        ArticulatedPrimitiveKind.ELLIPSOID,
+        ArticulatedPrimitiveKind.CONVEX_POLYTOPE,
+    }
+)
+
+_EXPECTED_CORE_KIND_CODE: dict[ArticulatedPrimitiveKind, ConvexCoreKindCode] = {
+    ArticulatedPrimitiveKind.SPHERE: ConvexCoreKindCode.POINT,
+    ArticulatedPrimitiveKind.CAPSULE: ConvexCoreKindCode.SEGMENT,
+    ArticulatedPrimitiveKind.BOX: ConvexCoreKindCode.BOX,
+    ArticulatedPrimitiveKind.CYLINDER: ConvexCoreKindCode.CYLINDER,
+    ArticulatedPrimitiveKind.CONE: ConvexCoreKindCode.CONE,
+    ArticulatedPrimitiveKind.ELLIPSOID: ConvexCoreKindCode.ELLIPSOID,
+    ArticulatedPrimitiveKind.CONVEX_POLYTOPE: ConvexCoreKindCode.POLYTOPE,
+}
 
 
 # Scene feature IDs are ``3 * primitive_id + role`` with role 0 (sphere center
@@ -209,10 +246,11 @@ def _declared_primitives(
         raise ValueError("Primitive radii must be positive.")
     kinds = np.asarray([int(kind) for kind in kinds_raw], dtype=np.int32)
     sphere = kinds == int(ArticulatedPrimitiveKind.SPHERE)
+    capsule = kinds == int(ArticulatedPrimitiveKind.CAPSULE)
     if np.any(sphere & np.any(first != second, axis=-1)):
         raise ValueError("Sphere primitives require local_second equal to local_first.")
     lengths = np.linalg.norm(second - first, axis=-1)
-    if np.any(~sphere & ~(lengths > 0.0)):
+    if np.any(capsule & ~(lengths > 0.0)):
         raise ValueError("Capsule primitives require distinct axis endpoints.")
     materials = _feature_labels(primitive_material_ids, count, "primitive_material_ids")
     return _HostPrimitives(
@@ -224,6 +262,320 @@ def _declared_primitives(
         radius,
         materials,
     )
+
+
+def _validated_local_orientations(
+    local_orientations: ConvertibleToArray | None,
+    count: int,
+    order: np.ndarray,
+    /,
+) -> np.ndarray | None:
+    if local_orientations is None:
+        return None
+    quats = _real_matrix(local_orientations, (count, 4), "local_orientations")
+    norms = np.linalg.norm(quats, axis=-1)
+    if np.any(~(norms > 0.0)) or np.any(np.abs(norms - 1.0) > 1.0e-5):
+        raise ValueError("local_orientations must contain unit quaternions.")
+    quats = quats / norms[:, None]
+    return quats[order]
+
+
+def _reorder_convex_core_pack(
+    pack: ConvexCorePack, indices: np.ndarray, /
+) -> ConvexCorePack:
+    idx = jnp.asarray(indices, dtype=jnp.int32)
+    return ConvexCorePack(
+        pack.kind_codes[idx],
+        pack.half_extents[idx],
+        pack.margins[idx],
+        pack.vertex_offsets[idx],
+        pack.vertex_counts[idx],
+        pack.face_offsets[idx],
+        pack.face_counts[idx],
+        pack.vertex_pool,
+        pack.face_pool,
+        max_vertices_per_polytope=pack.max_vertices_per_polytope,
+        max_faces_per_polytope=pack.max_faces_per_polytope,
+    )
+
+
+def _prepare_cores_from_pack(
+    needs_core: np.ndarray,
+    is_sdf: np.ndarray,
+    order: np.ndarray,
+    pack: ConvexCorePack,
+    /,
+) -> tuple[ConvexCorePack, tuple[int, ...]]:
+    count = needs_core.size
+    if pack.count == count:
+        reordered = (
+            pack
+            if np.array_equal(order, np.arange(count, dtype=order.dtype))
+            else _reorder_convex_core_pack(pack, order)
+        )
+        ordered_sdf = is_sdf[order]
+        core_indices = tuple(-1 if bool(ordered_sdf[i]) else i for i in range(count))
+        return reordered, core_indices
+    needed_count = int(np.sum(needs_core))
+    if needed_count > 0 and pack.count == needed_count:
+        declared_map = np.full((count,), -1, dtype=np.int64)
+        declared_map[needs_core] = np.arange(needed_count, dtype=np.int64)
+        ordered_map = declared_map[order]
+        return pack, tuple(int(v) for v in ordered_map)
+    raise ValueError(
+        "convex_cores pack count must equal either primitive count or the number "
+        "of convex-core primitives."
+    )
+
+
+def _prepare_cores_from_sequence(
+    needs_core: np.ndarray,
+    is_sdf: np.ndarray,
+    order: np.ndarray,
+    seq: tuple[ConvexCoreParameters | None, ...],
+    /,
+) -> tuple[ConvexCorePack | None, tuple[int, ...]]:
+    count = needs_core.size
+    if len(seq) != count:
+        raise ValueError(
+            f"convex_cores sequence length ({len(seq)}) must equal primitive count ({count})."
+        )
+    ordered_seq = [seq[int(i)] for i in order]
+    ordered_needs = needs_core[order]
+    ordered_sdf = is_sdf[order]
+    packed_list: list[ConvexCoreParameters] = []
+    indices_list: list[int] = []
+    for i, item in enumerate(ordered_seq):
+        if item is None:
+            if bool(ordered_needs[i]):
+                raise ValueError(
+                    "Every BOX/CYLINDER/CONE/ELLIPSOID/CONVEX_POLYTOPE primitive "
+                    "requires a ConvexCoreParameters entry."
+                )
+            indices_list.append(-1)
+        elif isinstance(item, ConvexCoreParameters):
+            if bool(ordered_sdf[i]):
+                raise ValueError("SUBGRID_SDF primitives cannot bind a convex core.")
+            indices_list.append(len(packed_list))
+            packed_list.append(item)
+        else:
+            raise TypeError(
+                "convex_cores sequence entries must be ConvexCoreParameters or None."
+            )
+    if not packed_list:
+        return None, (-1,) * count
+    return ConvexCorePack.from_cores(packed_list, dtype=jnp.float64), tuple(indices_list)
+
+
+def _prepare_articulated_convex_cores(
+    declared_kinds: np.ndarray,
+    order: np.ndarray,
+    convex_cores: ConvexCorePack | Sequence[ConvexCoreParameters | None] | None,
+    /,
+) -> tuple[ConvexCorePack | None, tuple[int, ...]]:
+    count = declared_kinds.size
+    needs_core = np.asarray(
+        [
+            ArticulatedPrimitiveKind(int(k)) in _CONVEX_CORE_PRIMITIVE_KINDS
+            for k in declared_kinds
+        ],
+        dtype=np.bool_,
+    )
+    is_sdf = declared_kinds == int(ArticulatedPrimitiveKind.SUBGRID_SDF)
+    if convex_cores is None:
+        if np.any(needs_core):
+            raise ValueError("Non-sphere/capsule convex primitives require convex_cores.")
+        return None, (-1,) * count
+    if isinstance(convex_cores, ConvexCorePack):
+        return _prepare_cores_from_pack(needs_core, is_sdf, order, convex_cores)
+    if isinstance(convex_cores, (str, bytes)) or not isinstance(convex_cores, Sequence):
+        raise TypeError(
+            "convex_cores must be a ConvexCorePack, a sequence of ConvexCoreParameters | None, or None."
+        )
+    return _prepare_cores_from_sequence(needs_core, is_sdf, order, tuple(convex_cores))
+
+
+def _convex_core_enclosing_radius(pack: ConvexCorePack, index: int, /) -> float:
+    """Exact minimal enclosing sphere radius around local origin for one packed core."""
+    code = ConvexCoreKindCode(int(np.asarray(jax.device_get(pack.kind_codes[index]))))
+    he = np.asarray(jax.device_get(pack.half_extents[index]), dtype=np.float64)
+    margin = float(np.asarray(jax.device_get(pack.margins[index]), dtype=np.float64))
+    match code:
+        case ConvexCoreKindCode.POINT | ConvexCoreKindCode.SEGMENT:
+            return margin
+        case ConvexCoreKindCode.BOX:
+            return float(np.linalg.norm(he)) + margin
+        case ConvexCoreKindCode.CYLINDER | ConvexCoreKindCode.CONE:
+            return float(np.hypot(he[0], he[2])) + margin
+        case ConvexCoreKindCode.ELLIPSOID:
+            return float(np.max(he)) + margin
+        case ConvexCoreKindCode.POLYTOPE:
+            v_off = int(np.asarray(jax.device_get(pack.vertex_offsets[index])))
+            v_cnt = int(np.asarray(jax.device_get(pack.vertex_counts[index])))
+            if v_cnt <= 0:
+                return margin
+            verts = np.asarray(
+                jax.device_get(pack.vertex_pool[v_off : v_off + v_cnt]),
+                dtype=np.float64,
+            )
+            return float(np.max(np.linalg.norm(verts, axis=-1))) + margin
+        case unknown:
+            assert_never(unknown)
+
+
+def _subgrid_sdf_min_enclosing_radius(sdf: PreparedQuantizedSubgridSDF, /) -> float:
+    """Rigorous 1-Lipschitz lower bound on the enclosing radius of ``{x : sdf(x) <= 0}``."""
+    lo = np.asarray(jax.device_get(sdf.lower_bound), dtype=np.float64)
+    hi = np.asarray(jax.device_get(sdf.upper_bound), dtype=np.float64)
+    coarse = np.asarray(jax.device_get(sdf.coarse_sdf), dtype=np.float64)
+    nx, ny, nz = coarse.shape
+    xs = np.linspace(lo[0], hi[0], nx)
+    ys = np.linspace(lo[1], hi[1], ny)
+    zs = np.linspace(lo[2], hi[2], nz)
+    grid = np.stack(np.meshgrid(xs, ys, zs, indexing="ij"), axis=-1)
+    norms = np.linalg.norm(grid, axis=-1)
+    coarse_err = 1.0e-5 * max(1.0, float(np.max(norms)))
+    upper_coarse = coarse + coarse_err
+    coarse_in = upper_coarse <= 0.0
+    bound = (
+        float(np.max(norms[coarse_in] - upper_coarse[coarse_in]))
+        if np.any(coarse_in)
+        else 0.0
+    )
+    ind = np.asarray(jax.device_get(sdf.indirection_table), dtype=np.int32)
+    active_cells = np.argwhere(ind >= 0)
+    if active_cells.size == 0:
+        return bound
+    atlas = np.asarray(jax.device_get(sdf.subgrid_atlas), dtype=np.float64)
+    match sdf.quantization:
+        case "float32":
+            vals = atlas
+        case "uint8" | "uint16":
+            vals = float(jax.device_get(sdf.subgrid_min_value)) + atlas * float(
+                jax.device_get(sdf.subgrid_scale)
+            )
+        case unknown:
+            assert_never(unknown)
+    sub_n = sdf.subgrid_size + 1
+    c_sp = np.asarray(jax.device_get(sdf.coarse_spacing), dtype=np.float64)
+    f_sp = np.asarray(jax.device_get(sdf.fine_spacing), dtype=np.float64)
+    local_idx = np.stack(
+        np.meshgrid(
+            np.arange(sub_n, dtype=np.float64),
+            np.arange(sub_n, dtype=np.float64),
+            np.arange(sub_n, dtype=np.float64),
+            indexing="ij",
+        ),
+        axis=-1,
+    )
+    local_offsets = local_idx * f_sp
+    q_err = float(sdf.quantization_error_bound) + coarse_err
+    for cell in active_cells:
+        cx, cy, cz = int(cell[0]), int(cell[1]), int(cell[2])
+        block = int(ind[cx, cy, cz])
+        origin = lo + np.asarray((cx, cy, cz), dtype=np.float64) * c_sp
+        fnorms = np.linalg.norm(origin + local_offsets, axis=-1)
+        fupper = vals[block] + q_err
+        fin = fupper <= 0.0
+        if np.any(fin):
+            bound = max(bound, float(np.max(fnorms[fin] - fupper[fin])))
+    return bound
+
+
+def _validate_primitive_cores_and_radii(
+    ordered_kinds: np.ndarray,
+    ordered_radii: np.ndarray,
+    core_pack: ConvexCorePack | None,
+    core_indices: tuple[int, ...],
+    sdfs: tuple[PreparedQuantizedSubgridSDF, ...],
+    sdf_indices: tuple[int, ...],
+    /,
+) -> None:
+    """Validate kind agreement and conservative enclosing radii for cores and SDFs."""
+    pack_codes = (
+        None
+        if core_pack is None
+        else np.asarray(jax.device_get(core_pack.kind_codes), dtype=np.int32)
+    )
+    for i in range(ordered_kinds.size):
+        prim_kind = ArticulatedPrimitiveKind(int(ordered_kinds[i]))
+        radius = float(ordered_radii[i])
+        core_idx = core_indices[i]
+        if core_pack is not None and pack_codes is not None and core_idx >= 0:
+            if prim_kind == ArticulatedPrimitiveKind.SUBGRID_SDF:
+                raise ValueError("SUBGRID_SDF primitives cannot bind a convex core.")
+            expected_code = _EXPECTED_CORE_KIND_CODE[prim_kind]
+            actual_code = ConvexCoreKindCode(int(pack_codes[core_idx]))
+            if actual_code != expected_code:
+                expected_name = convex_core_kind_from_code(expected_code)
+                actual_name = convex_core_kind_from_code(actual_code)
+                raise ValueError(
+                    f"Primitive {i} has kind {prim_kind.name}, which requires convex core "
+                    f"kind {expected_name!r}, got {actual_name!r}."
+                )
+            min_radius = _convex_core_enclosing_radius(core_pack, core_idx)
+            tol = 1.0e-9 * max(1.0, min_radius)
+            if radius < min_radius - tol:
+                raise ValueError(
+                    f"Primitive {i} ({prim_kind.name}) radius {radius} is smaller than "
+                    f"its convex core enclosing radius {min_radius}."
+                )
+        if prim_kind == ArticulatedPrimitiveKind.SUBGRID_SDF:
+            sdf_min_radius = _subgrid_sdf_min_enclosing_radius(sdfs[sdf_indices[i]])
+            tol = 1.0e-9 * max(1.0, sdf_min_radius)
+            if radius < sdf_min_radius - tol:
+                raise ValueError(
+                    f"Primitive {i} (SUBGRID_SDF) radius {radius} is smaller than "
+                    f"its subgrid SDF enclosing radius lower bound {sdf_min_radius}."
+                )
+
+
+def _prepare_articulated_subgrid_sdfs(
+    declared_kinds: np.ndarray,
+    order: np.ndarray,
+    subgrid_sdfs: Sequence[PreparedQuantizedSubgridSDF],
+    primitive_sdf_indices: ConvertibleToArray | None,
+    /,
+) -> tuple[tuple[PreparedQuantizedSubgridSDF, ...], tuple[int, ...]]:
+    count = declared_kinds.size
+    sdfs = tuple(subgrid_sdfs)
+    if any(not isinstance(sdf, PreparedQuantizedSubgridSDF) for sdf in sdfs):
+        raise TypeError("subgrid_sdfs must contain PreparedQuantizedSubgridSDF values.")
+    is_sdf = declared_kinds == int(ArticulatedPrimitiveKind.SUBGRID_SDF)
+    sdf_count = int(np.sum(is_sdf))
+    if primitive_sdf_indices is None:
+        declared_idx = np.full((count,), -1, dtype=np.int64)
+        if sdf_count > 0:
+            if len(sdfs) == sdf_count:
+                declared_idx[is_sdf] = np.arange(sdf_count, dtype=np.int64)
+            elif len(sdfs) == 1:
+                declared_idx[is_sdf] = 0
+            else:
+                raise ValueError(
+                    "SUBGRID_SDF primitives require one shared subgrid SDF, one per "
+                    "SUBGRID_SDF primitive, or explicit primitive_sdf_indices."
+                )
+    else:
+        raw = np.asarray(primitive_sdf_indices)
+        if (
+            raw.shape != (count,)
+            or raw.dtype == np.bool_
+            or not np.issubdtype(raw.dtype, np.integer)
+        ):
+            raise TypeError(
+                "primitive_sdf_indices must be an integer vector of primitive count."
+            )
+        declared_idx = raw.astype(np.int64, copy=False)
+        if np.any(is_sdf & ((declared_idx < 0) | (declared_idx >= len(sdfs)))):
+            raise ValueError(
+                "SUBGRID_SDF primitives require valid indices into subgrid_sdfs."
+            )
+        if np.any(~is_sdf & (declared_idx != -1)):
+            raise ValueError(
+                "Non-SUBGRID_SDF primitives must have primitive_sdf_indices == -1."
+            )
+    ordered_idx = tuple(int(declared_idx[int(i)]) for i in order)
+    return sdfs, ordered_idx
 
 
 def _static_plane_body_id(
@@ -321,14 +673,8 @@ def _excluded_body_pairs(
     return tuple(sorted({(int(left), int(right)) for left, right in pairs}))
 
 
-def _canonical_primitives(declared: _HostPrimitives, /) -> _HostPrimitives:
-    """Order primitives by scientific primitive ID (stable)."""
-    order = np.argsort(declared.ids, kind="stable")
-    return _HostPrimitives(*(values[order] for values in declared))
-
-
 def _scene_layout(primitives: _HostPrimitives, body_index: np.ndarray, /) -> _HostLayout:
-    """One vertex per sphere; two vertices and one axis edge per capsule."""
+    """One vertex per sphere/convex/SDF center; two vertices and one axis edge per capsule."""
     vertex_primitives: list[int] = []
     vertex_roles: list[int] = []
     edges: list[tuple[int, int]] = []
@@ -462,17 +808,54 @@ def _articulation_topology(articulation: PreparedReducedArticulation, /) -> _Hos
     )
 
 
+def _geometry_fingerprint(
+    articulation: PreparedReducedArticulation,
+    surface_plan: CollisionSurfacePlan,
+    planes_declared: _HostPlanes,
+    planes: tuple[PlaneContactGeometry, ...],
+    excluded: tuple[tuple[int, int], ...],
+    core_pack: ConvexCorePack | None,
+    core_indices: tuple[int, ...],
+    orientations_host: np.ndarray | None,
+    sdf_tuple: tuple[PreparedQuantizedSubgridSDF, ...],
+    sdf_indices: tuple[int, ...],
+    /,
+) -> str:
+    payload: dict[str, object] = {
+        "kind": "articulated-collision-geometry",
+        "articulation": articulation.prepared_id,
+        "surface": surface_plan.topology_id,
+        "plane_ids": planes_declared.ids.tolist(),
+        "plane_geometry": [plane.geometry_id for plane in planes],
+        "excluded_body_pairs": [list(pair) for pair in excluded],
+    }
+    if core_pack is not None:
+        payload["convex_cores"] = core_pack.pack_id
+        payload["primitive_core_indices"] = list(core_indices)
+    if orientations_host is not None:
+        payload["local_orientations"] = array_tree_fingerprint(orientations_host)
+    if sdf_tuple:
+        payload["subgrid_sdfs"] = [sdf.sdf_id for sdf in sdf_tuple]
+        payload["primitive_sdf_indices"] = list(sdf_indices)
+    return canonical_fingerprint(payload)
+
+
+@final
 class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
-    """Spheres/capsules attached to articulation bodies and static world planes.
+    """Collision primitives attached to articulation bodies and static world planes.
 
     Primitives are canonically ordered by scientific primitive ID. The contact
-    scene layout is: one vertex per sphere center; two vertices (first, second
-    endpoint in body-attached order) and one edge per capsule. Physical radii are
-    feature physical radii. Primitives attached to the fixed articulation root
-    are static. Same-body pairs and declared excluded body pairs are excluded
-    through vertex-pair exclusions; static-static pairs are excluded by the
-    shared static rule. Numerical local points are dynamic leaves; IDs, kinds,
-    body attachment and articulation topology form the static identity.
+    scene layout is: one vertex per sphere, convex-core, or subgrid-SDF center;
+    two vertices (first, second endpoint in body-attached order) and one edge
+    per capsule. ``radii`` are stored as feature physical radii and are
+    validated at construction to enclose every bound convex core or subgrid SDF
+    around its local center, so broadphase search and CCD apply primitive radii
+    once on top of vertex-center enclosures without double-counting. Primitives
+    attached to the fixed articulation root are static. Same-body pairs and
+    declared excluded body pairs are excluded through vertex-pair exclusions;
+    static-static pairs are excluded by the shared static rule. When all
+    primitives are spheres or capsules, the zero-overhead analytic fast path is
+    preserved with identical layout and identity.
     """
 
     surface_plan: CollisionSurfacePlan
@@ -480,9 +863,14 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
     primitive_body_indices: Array
     local_first: Array
     local_second: Array
+    convex_cores: ConvexCorePack | None
+    local_orientations: Array | None
+    subgrid_sdfs: tuple[PreparedQuantizedSubgridSDF, ...]
     primitive_ids: tuple[int, ...] = eqx.field(static=True)
     primitive_body_ids: tuple[int, ...] = eqx.field(static=True)
     primitive_kinds: tuple[ArticulatedPrimitiveKind, ...] = eqx.field(static=True)
+    primitive_core_indices: tuple[int, ...] = eqx.field(static=True)
+    primitive_sdf_indices: tuple[int, ...] = eqx.field(static=True)
     plane_ids: tuple[int, ...] = eqx.field(static=True)
     vertex_primitives: tuple[int, ...] = eqx.field(static=True)
     vertex_roles: tuple[int, ...] = eqx.field(static=True)
@@ -514,6 +902,12 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
         primitive_material_ids: ConvertibleToArray | None = None,
         plane_material_ids: ConvertibleToArray | None = None,
         participant_id: int = 0,
+        convex_cores: (
+            ConvexCorePack | Sequence[ConvexCoreParameters | None] | None
+        ) = None,
+        local_orientations: ConvertibleToArray | None = None,
+        subgrid_sdfs: Sequence[PreparedQuantizedSubgridSDF] = (),
+        primitive_sdf_indices: ConvertibleToArray | None = None,
     ) -> None:
         if not isinstance(articulation, PreparedReducedArticulation):
             raise TypeError("articulation must be a PreparedReducedArticulation.")
@@ -536,7 +930,25 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
         participant = int(participant_id)
         if participant < 0:
             raise ValueError("participant_id must be nonnegative.")
-        primitives = _canonical_primitives(declared)
+        order = np.argsort(declared.ids, kind="stable")
+        primitives = _HostPrimitives(*(values[order] for values in declared))
+        orientations_host = _validated_local_orientations(
+            local_orientations, declared.ids.size, order
+        )
+        core_pack, core_indices = _prepare_articulated_convex_cores(
+            declared.kinds, order, convex_cores
+        )
+        sdf_tuple, sdf_indices = _prepare_articulated_subgrid_sdfs(
+            declared.kinds, order, subgrid_sdfs, primitive_sdf_indices
+        )
+        _validate_primitive_cores_and_radii(
+            primitives.kinds,
+            primitives.radii,
+            core_pack,
+            core_indices,
+            sdf_tuple,
+            sdf_indices,
+        )
         body_index = np.asarray(
             [bodies.index_by_body[int(body)] for body in primitives.body_ids],
             dtype=np.int64,
@@ -559,11 +971,20 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
         self.primitive_body_indices = jnp.asarray(body_index, dtype=jnp.int32)
         self.local_first = jnp.asarray(primitives.first)
         self.local_second = jnp.asarray(primitives.second)
+        self.convex_cores = core_pack
+        self.local_orientations = (
+            None
+            if orientations_host is None
+            else jnp.asarray(orientations_host, dtype=jnp.float64)
+        )
+        self.subgrid_sdfs = sdf_tuple
         self.primitive_ids = tuple(int(value) for value in primitives.ids)
         self.primitive_body_ids = tuple(int(value) for value in primitives.body_ids)
         self.primitive_kinds = tuple(
             ArticulatedPrimitiveKind(int(value)) for value in primitives.kinds
         )
+        self.primitive_core_indices = core_indices
+        self.primitive_sdf_indices = sdf_indices
         self.plane_ids = tuple(int(value) for value in planes_declared.ids)
         self.vertex_primitives = tuple(int(value) for value in layout.vertex_primitives)
         self.vertex_roles = tuple(int(value) for value in layout.vertex_roles)
@@ -575,15 +996,24 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
         self.edge_dofs = topology.dofs
         self.participant_id = participant
         self.articulation_id = articulation.prepared_id
-        self.geometry_id = canonical_fingerprint(
-            {
-                "kind": "articulated-collision-geometry",
-                "articulation": articulation.prepared_id,
-                "surface": surface_plan.topology_id,
-                "plane_ids": planes_declared.ids.tolist(),
-                "plane_geometry": [plane.geometry_id for plane in planes],
-                "excluded_body_pairs": [list(pair) for pair in excluded],
-            }
+        self.geometry_id = _geometry_fingerprint(
+            articulation,
+            surface_plan,
+            planes_declared,
+            planes,
+            excluded,
+            core_pack,
+            core_indices,
+            orientations_host,
+            sdf_tuple,
+            sdf_indices,
+        )
+
+    @property
+    def is_sphere_capsule_only(self) -> bool:
+        return all(
+            kind in (ArticulatedPrimitiveKind.SPHERE, ArticulatedPrimitiveKind.CAPSULE)
+            for kind in self.primitive_kinds
         )
 
     @property
@@ -617,6 +1047,33 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
             or articulation.prepared_id != self.articulation_id
         ):
             raise ValueError("Articulation does not match the collision geometry.")
+
+    def primitive_world_poses(
+        self, articulation: PreparedReducedArticulation, configuration: ArrayLike, /
+    ) -> tuple[Array, Array]:
+        """World-frame ``(positions, rotations)`` of shape ``((P, 3), (P, 3, 3))``."""
+        self._check(articulation)
+        transforms = articulation.body_transforms(configuration)
+        dtype = transforms.dtype
+        bodies = self.primitive_body_indices
+        body_pos = transforms[bodies, :3, 3]
+        body_rot = transforms[bodies, :3, :3]
+        is_capsule = jnp.asarray(
+            [kind == ArticulatedPrimitiveKind.CAPSULE for kind in self.primitive_kinds],
+            dtype=jnp.bool_,
+        )
+        local_origin = jnp.where(
+            is_capsule[:, None],
+            0.5 * (self.local_first + self.local_second),
+            self.local_first,
+        ).astype(dtype)
+        world_pos = body_pos + (body_rot @ local_origin[..., None])[..., 0]
+        if self.local_orientations is None:
+            world_rot = body_rot
+        else:
+            local_rot = quaternion_rotation_matrix(self.local_orientations.astype(dtype))
+            world_rot = body_rot @ local_rot
+        return world_pos, world_rot
 
     def vertex_positions(
         self, articulation: PreparedReducedArticulation, configuration: ArrayLike, /
@@ -719,6 +1176,7 @@ class ArticulatedCollisionGeometry(StrictModule, NonTrainableState):
         )
 
 
+@final
 class ArticulatedLiftedPath(StrictModule):
     """The binding segment path ``q(s) = q0 + s h v`` in lifted scalar coordinates.
 
@@ -951,6 +1409,7 @@ def _edge_motion_bounds(
     raise ValueError(f"Unsupported articulation edge joint kind: {kind}.")
 
 
+@final
 class ArticulatedPathFrames(StrictModule):
     """Interval enclosures of articulated body frames over a path interval.
 
@@ -968,20 +1427,28 @@ class ArticulatedPathFrames(StrictModule):
     anchor_radius: Array
 
 
+@final
 class ArticulatedContactTrajectory(AbstractContactTrajectory):
     """Scene-vertex trajectory of articulated primitives along a lifted path.
 
-    ``evaluate(s)`` is exact native FK of ``q(s)``. Interval bounds intersect
-    (1) an interval forward-kinematics box built from sine/cosine enclosures of
-    every ancestor hinge (including interior extrema and full turns) and
-    prismatic offsets, and (2) a midpoint ball whose radius bounds the
-    Jacobian-column speed ``sum |h v_j| |a_j| dist(x, anchor_j)`` over the
-    interval. Both contract with the interval. For a vertex whose ancestor hinges
-    all have exactly zero increment, every ancestor rotation is constant and the
-    world path is exactly affine in ``s``; its bounds are additionally
-    intersected with the endpoint hull, which keeps cancellation between
-    prismatic ancestors (zero net angular velocity of moving hinges is not
-    sufficient and keeps the generic bounds). The declared guarantee is
+    ``evaluate(s)`` is exact native FK of ``q(s)`` for every primitive center
+    (sphere, convex core, or subgrid SDF) and capsule endpoint. Interval bounds
+    and midpoint displacements uniformly enclose these **vertex-center**
+    trajectories without pre-inflating by primitive radii; broadphase search
+    and CCD apply ``surface_plan.physical_radius`` (validated to enclose every
+    convex core and subgrid SDF around its center) exactly once to obtain
+    conservative surface separation bounds without double-counting.
+
+    Interval bounds intersect (1) an interval forward-kinematics box built from
+    sine/cosine enclosures of every ancestor hinge (including interior extrema
+    and full turns) and prismatic offsets, and (2) a midpoint ball whose radius
+    bounds the Jacobian-column speed ``sum |h v_j| |a_j| dist(x, anchor_j)``
+    over the interval. Both contract with the interval. For a vertex whose
+    ancestor hinges all have exactly zero increment, every ancestor rotation is
+    constant and the world path is exactly affine in ``s``; its bounds are
+    additionally intersected with the endpoint hull, which keeps cancellation
+    between prismatic ancestors (zero net angular velocity of moving hinges is
+    not sufficient and keeps the generic bounds). The declared guarantee is
     ``ENCLOSURE_CONSERVATIVE``: analytic enclosures with a modeled, not
     directed-rounding, floating-point allowance.
     """

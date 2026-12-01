@@ -22,6 +22,7 @@ from enum import IntEnum
 from typing import assert_never, final, NamedTuple
 
 import equinox as eqx
+import jax
 import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
@@ -30,8 +31,13 @@ from jax.typing import DTypeLike
 
 from phydrax.ein import contract
 
+from ..._admissibility import safe_norm
+from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ..._validation import finite_real_scalar, positive_finite_float, positive_integer
+from ...discretization.contact._distance import contact_tangent_basis
+from ...discretization.contact._face_clipping import reduce_contact_manifold_4pt
 from ...discretization.particle._rigid_body import (
     _normalize_quaternion,
     _quaternion_conjugate,
@@ -1413,13 +1419,716 @@ def record_contact_response(
     )
 
 
+@final
+class GeometricPCMReductionPolicy(StrictModule, NonTrainableState):
+    """Policy for SE(3)-anchored geometric persistent contact manifold (PCM) reduction.
+
+    Controls normal-separation and tangential-drift eviction of retained anchor
+    points, normal-cone clustering (``n1 · n2 >= normal_cluster_cos``),
+    spatial warm-start matching, and per-cluster 4-point reduction via
+    :func:`reduce_contact_manifold_4pt`.
+    """
+
+    drift_eviction_factor: float = eqx.field(static=True)
+    normal_eviction_factor: float = eqx.field(static=True)
+    breaking_threshold: float = eqx.field(static=True)
+    normal_cluster_cos: float = eqx.field(static=True)
+    match_distance_factor: float = eqx.field(static=True)
+    max_clusters: int = eqx.field(static=True)
+    max_points_per_cluster: int = eqx.field(static=True)
+    policy_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        drift_eviction_factor: float = 1.0,
+        normal_eviction_factor: float = 1.0,
+        breaking_threshold: float = 0.0,
+        normal_cluster_cos: float = 0.95,
+        match_distance_factor: float = 1.0,
+        max_clusters: int = 4,
+        max_points_per_cluster: int = 4,
+    ) -> None:
+        drift = positive_finite_float(drift_eviction_factor, "drift_eviction_factor")
+        normal_fac = finite_real_scalar(normal_eviction_factor, "normal_eviction_factor")
+        if normal_fac < 0.0:
+            raise ValueError("normal_eviction_factor must be nonnegative.")
+        breaking = finite_real_scalar(breaking_threshold, "breaking_threshold")
+        if breaking < 0.0:
+            raise ValueError("breaking_threshold must be nonnegative.")
+        cluster_cos = finite_real_scalar(normal_cluster_cos, "normal_cluster_cos")
+        if not 0.0 <= cluster_cos <= 1.0:
+            raise ValueError("normal_cluster_cos must lie in [0, 1].")
+        match_fac = positive_finite_float(match_distance_factor, "match_distance_factor")
+        clusters = positive_integer(max_clusters, "max_clusters")
+        pts_per_cluster = positive_integer(
+            max_points_per_cluster, "max_points_per_cluster"
+        )
+        if pts_per_cluster != 4:
+            raise ValueError(
+                "max_points_per_cluster must be 4 for 4-point PCM reduction."
+            )
+        self.drift_eviction_factor = drift
+        self.normal_eviction_factor = normal_fac
+        self.breaking_threshold = breaking
+        self.normal_cluster_cos = cluster_cos
+        self.match_distance_factor = match_fac
+        self.max_clusters = clusters
+        self.max_points_per_cluster = pts_per_cluster
+        self.policy_id = canonical_fingerprint(
+            {
+                "kind": "geometric-pcm-reduction-policy",
+                "drift_eviction_factor": drift,
+                "normal_eviction_factor": normal_fac,
+                "breaking_threshold": breaking,
+                "normal_cluster_cos": cluster_cos,
+                "match_distance_factor": match_fac,
+                "max_clusters": clusters,
+                "max_points_per_cluster": pts_per_cluster,
+            }
+        )
+
+
+@final
+class GeometricPCMUpdateResult(StrictModule):
+    """Result and eviction/reduction evidence of one geometric PCM update."""
+
+    state: ContactManifoldState
+    warm_start: Array
+    signed_distances: Array
+    retained_count: Array
+    evicted_normal_count: Array
+    evicted_drift_count: Array
+    matched_warm_start_count: Array
+    active_count: Array
+    cluster_count: Array
+    overflow: Array
+    finite: Array
+    successful: Array
+
+
+class _RetainedPriorPool(NamedTuple):
+    retained: Array
+    evicted_normal: Array
+    evicted_drift: Array
+    world_left: Array
+    world_right: Array
+    midpoint: Array
+    local_left: Array
+    local_right: Array
+    normal: Array
+    tangent_basis: Array
+    signed_distance: Array
+    impulse: Array
+    slip: Array
+    branch: Array
+    age: Array
+    route_key: Array
+    material_revision: Array
+
+
+class _MergedPCMPool(NamedTuple):
+    valid: Array
+    world_left: Array
+    world_right: Array
+    midpoint: Array
+    local_left: Array
+    local_right: Array
+    normal: Array
+    tangent_basis: Array
+    signed_distance: Array
+    impulse: Array
+    slip: Array
+    branch: Array
+    age: Array
+    route_key: Array
+    material_revision: Array
+
+
+def _safe_unit_normal(vectors: Array, /) -> Array:
+    dtype = vectors.dtype
+    one = jnp.asarray(1.0, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    norms = safe_norm(vectors, axis=-1)
+    ok = norms > zero
+    safe_n = jnp.where(ok, norms, one)
+    fallback = jnp.broadcast_to(jnp.asarray((0.0, 0.0, 1.0), dtype=dtype), vectors.shape)
+    return jnp.where(ok[..., None], vectors / safe_n[..., None], fallback)
+
+
+def _world_to_local_anchor(pose: Array, world_points: Array, /) -> Array:
+    pos = pose[:3]
+    quat = _normalize_quaternion(pose[3:7])
+    rot = quaternion_rotation_matrix(quat)
+    return contract("ji,mj->mi", rot, world_points - pos[None, :])
+
+
+def _validate_and_unpack_pcm_anchors(
+    state: ContactManifoldState, dtype: DTypeLike, /
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Validate SE(3)-anchored prior state and return anchors, poses, and occupied mask."""
+    cap = state.capacity
+    st_left_a = state.left_local_anchor
+    st_right_a = state.right_local_anchor
+    st_left_p = state.left_pose
+    st_right_p = state.right_pose
+    present = sum(
+        field is not None for field in (st_left_a, st_right_a, st_left_p, st_right_p)
+    )
+    if 0 < present < 4:
+        raise ValueError(
+            "ContactManifoldState has incomplete anchored pose/anchor fields."
+        )
+    occupied = state.occupied
+    if st_left_a is None or st_right_a is None or st_left_p is None or st_right_p is None:
+        message = (
+            "Geometric PCM requires SE(3)-anchored state history for occupied slots."
+        )
+        if isinstance(occupied, jax_core.Tracer):
+            occupied = eqx.error_if(occupied, jnp.any(occupied), message)
+        elif bool(np.any(np.asarray(jax.device_get(occupied)))):
+            raise ValueError(message)
+        return (
+            jnp.zeros((cap, 3), dtype=dtype),
+            jnp.zeros((cap, 3), dtype=dtype),
+            _identity_poses((cap,), dtype),
+            _identity_poses((cap,), dtype),
+            occupied,
+        )
+    return (
+        st_left_a.astype(dtype),
+        st_right_a.astype(dtype),
+        st_left_p.astype(dtype),
+        st_right_p.astype(dtype),
+        occupied,
+    )
+
+
+def _evaluate_prior_pcm_points(
+    state: ContactManifoldState,
+    left_pose: Array,
+    right_pose: Array,
+    min_margin: Array,
+    policy: GeometricPCMReductionPolicy,
+    /,
+) -> _RetainedPriorPool:
+    """Transform prior SE(3)-anchored contacts to current poses and apply drift/normal eviction."""
+    cap = state.capacity
+    dtype = state.impulse.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    st_left_a, st_right_a, st_left_p, st_right_p, occupied = (
+        _validate_and_unpack_pcm_anchors(state, dtype)
+    )
+    curr_left_b = jnp.broadcast_to(left_pose[None, :], (cap, 7))
+    curr_right_b = jnp.broadcast_to(right_pose[None, :], (cap, 7))
+
+    w_left = _anchored_world_points(curr_left_b, st_left_a, occupied)
+    w_right = _anchored_world_points(curr_right_b, st_right_a, occupied)
+    carrier = _carrier_rotation(
+        st_left_p, st_right_p, curr_left_b, curr_right_b, occupied
+    )
+    n_curr = _safe_unit_normal(contract("cij,cj->ci", carrier, state.normal))
+    b_curr = jax.vmap(contact_tangent_basis)(n_curr)
+
+    old_world_imp = state.normal * state.impulse[:, :1] + contract(
+        "cij,cj->ci", state.tangent_basis, state.impulse[:, 1:]
+    )
+    old_world_slip = contract("cij,cj->ci", state.tangent_basis, state.slip)
+    rot_imp = contract("cij,cj->ci", carrier, old_world_imp)
+    rot_slip = contract("cij,cj->ci", carrier, old_world_slip)
+    imp_curr = _project_world_impulse(rot_imp, n_curr, b_curr)
+    slip_curr = contract("cij,ci->cj", b_curr, rot_slip)
+
+    delta = w_left - w_right
+    normal_sep = jnp.sum(delta * n_curr, axis=-1)
+    tangent_delta = delta - normal_sep[:, None] * n_curr
+    drift_sq = jnp.sum(tangent_delta * tangent_delta, axis=-1)
+
+    normal_thresh = jnp.maximum(
+        jnp.asarray(policy.normal_eviction_factor, dtype=dtype) * min_margin,
+        jnp.asarray(policy.breaking_threshold, dtype=dtype),
+    )
+    drift_lim = jnp.asarray(policy.drift_eviction_factor, dtype=dtype) * min_margin
+    drift_thresh_sq = drift_lim * drift_lim
+
+    evicted_normal = occupied & (normal_sep > normal_thresh)
+    evicted_drift = occupied & ~evicted_normal & (drift_sq > drift_thresh_sq)
+    retained = occupied & ~evicted_normal & ~evicted_drift
+    midpoint = 0.5 * (w_left + w_right)
+
+    return _RetainedPriorPool(
+        retained=retained,
+        evicted_normal=evicted_normal,
+        evicted_drift=evicted_drift,
+        world_left=jnp.where(retained[:, None], w_left, zero),
+        world_right=jnp.where(retained[:, None], w_right, zero),
+        midpoint=jnp.where(retained[:, None], midpoint, zero),
+        local_left=jnp.where(retained[:, None], st_left_a, zero),
+        local_right=jnp.where(retained[:, None], st_right_a, zero),
+        normal=jnp.where(retained[:, None], n_curr, zero),
+        tangent_basis=jnp.where(retained[:, None, None], b_curr, zero),
+        signed_distance=jnp.where(retained, normal_sep, zero),
+        impulse=jnp.where(retained[:, None], imp_curr, zero),
+        slip=jnp.where(retained[:, None], slip_curr, zero),
+        branch=jnp.where(
+            retained,
+            state.branch,
+            jnp.asarray(int(ContactConeBranch.UNCLASSIFIED), dtype=jnp.int8),
+        ),
+        age=jnp.where(
+            retained,
+            state.age + jnp.asarray(1, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+        ).astype(jnp.int32),
+        route_key=jnp.where(
+            retained,
+            state.route_keys,
+            jnp.asarray(0, dtype=state.route_keys.dtype),
+        ).astype(state.route_keys.dtype),
+        material_revision=jnp.where(
+            retained,
+            state.material_revision,
+            jnp.asarray(0, dtype=jnp.int64),
+        ).astype(jnp.int64),
+    )
+
+
+def _match_and_merge_pcm_pool(
+    state: ContactManifoldState,
+    prior: _RetainedPriorPool,
+    cand_left: Array,
+    cand_right: Array,
+    cand_normal: Array,
+    cand_sd: Array,
+    cand_valid: Array,
+    cand_keys: Array,
+    cand_mat_rev: Array,
+    left_pose: Array,
+    right_pose: Array,
+    min_margin: Array,
+    policy: GeometricPCMReductionPolicy,
+    /,
+) -> tuple[_MergedPCMPool, Array]:
+    """Match new candidates to retained prior points for warm-start transfer and merge."""
+    dtype = cand_left.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    inf = jnp.asarray(jnp.inf, dtype=dtype)
+    m = cand_left.shape[0]
+    cap = state.capacity
+
+    if m == 0:
+        return (
+            _MergedPCMPool(
+                valid=prior.retained,
+                world_left=prior.world_left,
+                world_right=prior.world_right,
+                midpoint=prior.midpoint,
+                local_left=prior.local_left,
+                local_right=prior.local_right,
+                normal=prior.normal,
+                tangent_basis=prior.tangent_basis,
+                signed_distance=prior.signed_distance,
+                impulse=prior.impulse,
+                slip=prior.slip,
+                branch=prior.branch,
+                age=prior.age,
+                route_key=prior.route_key,
+                material_revision=prior.material_revision,
+            ),
+            jnp.asarray(0, dtype=jnp.int32),
+        )
+
+    cand_n = _safe_unit_normal(cand_normal)
+    cand_b = jax.vmap(contact_tangent_basis)(cand_n)
+    cand_mid = 0.5 * (cand_left + cand_right)
+    cand_local_l = _world_to_local_anchor(left_pose, cand_left)
+    cand_local_r = _world_to_local_anchor(right_pose, cand_right)
+
+    diff = cand_mid[:, None, :] - prior.midpoint[None, :, :]
+    dist_sq = jnp.sum(diff * diff, axis=-1)
+    cos_n = contract("mi,ci->mc", cand_n, prior.normal)
+    match_lim = jnp.asarray(policy.match_distance_factor, dtype=dtype) * min_margin
+    eligible = (
+        cand_valid[:, None]
+        & prior.retained[None, :]
+        & (dist_sq <= match_lim * match_lim)
+        & (cos_n >= jnp.asarray(policy.normal_cluster_cos, dtype=dtype))
+    )
+    masked_d2 = jnp.where(eligible, dist_sq, inf)
+    best_prior_for_cand = jnp.argmin(masked_d2, axis=1).astype(jnp.int32)
+    cand_has_match = jnp.any(eligible, axis=1)
+    best_cand_for_prior = jnp.argmin(masked_d2, axis=0).astype(jnp.int32)
+    cand_indices = jnp.arange(m, dtype=jnp.int32)
+    matched = cand_has_match & (best_cand_for_prior[best_prior_for_cand] == cand_indices)
+
+    prior_superseded = (
+        jnp.zeros((cap,), dtype=jnp.bool_)
+        .at[jnp.where(matched, best_prior_for_cand, jnp.asarray(cap, dtype=jnp.int32))]
+        .set(jnp.asarray(True, dtype=jnp.bool_), mode="drop")
+    )
+
+    matched_imp, matched_slip, defined = _normal_parallel_transport(
+        prior.normal[best_prior_for_cand],
+        prior.tangent_basis[best_prior_for_cand],
+        prior.impulse[best_prior_for_cand],
+        prior.slip[best_prior_for_cand],
+        cand_n,
+        cand_b,
+    )
+    material_changed = matched & (
+        cand_mat_rev != prior.material_revision[best_prior_for_cand]
+    )
+    inherit = matched & ~material_changed & defined
+    cand_imp = jnp.where(inherit[:, None], matched_imp, zero)
+    cand_slip = jnp.where(inherit[:, None], matched_slip, zero)
+    cand_branch = jnp.where(
+        inherit,
+        prior.branch[best_prior_for_cand],
+        jnp.asarray(int(ContactConeBranch.UNCLASSIFIED), dtype=jnp.int8),
+    ).astype(jnp.int8)
+    cand_age = jnp.where(
+        matched,
+        prior.age[best_prior_for_cand],
+        jnp.asarray(0, dtype=jnp.int32),
+    ).astype(jnp.int32)
+    cand_key = jnp.where(matched, prior.route_key[best_prior_for_cand], cand_keys).astype(
+        state.route_keys.dtype
+    )
+
+    prior_keep = prior.retained & ~prior_superseded
+    pool = _MergedPCMPool(
+        valid=jnp.concatenate((prior_keep, cand_valid), axis=0),
+        world_left=jnp.concatenate((prior.world_left, cand_left), axis=0),
+        world_right=jnp.concatenate((prior.world_right, cand_right), axis=0),
+        midpoint=jnp.concatenate((prior.midpoint, cand_mid), axis=0),
+        local_left=jnp.concatenate((prior.local_left, cand_local_l), axis=0),
+        local_right=jnp.concatenate((prior.local_right, cand_local_r), axis=0),
+        normal=jnp.concatenate((prior.normal, cand_n), axis=0),
+        tangent_basis=jnp.concatenate((prior.tangent_basis, cand_b), axis=0),
+        signed_distance=jnp.concatenate((prior.signed_distance, cand_sd), axis=0),
+        impulse=jnp.concatenate((prior.impulse, cand_imp), axis=0),
+        slip=jnp.concatenate((prior.slip, cand_slip), axis=0),
+        branch=jnp.concatenate((prior.branch, cand_branch), axis=0),
+        age=jnp.concatenate((prior.age, cand_age), axis=0),
+        route_key=jnp.concatenate((prior.route_key, cand_key), axis=0),
+        material_revision=jnp.concatenate(
+            (prior.material_revision, cand_mat_rev), axis=0
+        ),
+    )
+    return pool, jnp.sum(inherit, dtype=jnp.int32)
+
+
+def _cluster_and_reduce_pcm_pool(
+    pool: _MergedPCMPool,
+    capacity: int,
+    policy: GeometricPCMReductionPolicy,
+    /,
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Cluster pool points by normal alignment and reduce each cluster to 4 points."""
+    dtype = pool.midpoint.dtype
+    neg_inf = jnp.asarray(-jnp.inf, dtype=dtype)
+    cos_thresh = jnp.asarray(policy.normal_cluster_cos, dtype=dtype)
+    depths = -pool.signed_distance
+
+    type _ClusterCarry = tuple[Array, Array, Array, Array, Array]
+
+    init_carry: _ClusterCarry = (
+        pool.valid,
+        jnp.zeros((capacity,), dtype=jnp.int32),
+        jnp.zeros((capacity,), dtype=jnp.bool_),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+    )
+
+    def body(_: int, carry: _ClusterCarry) -> _ClusterCarry:
+        unassigned, out_idx, out_occ, total_sel, clusters = carry
+        has_seed = jnp.any(unassigned)
+        seed = jnp.argmax(jnp.where(unassigned, depths, neg_inf)).astype(jnp.int32)
+        seed_n = pool.normal[seed]
+        in_cluster = unassigned & has_seed & ((pool.normal @ seed_n) >= cos_thresh)
+        sel_idx, sel_mask, sel_count = reduce_contact_manifold_4pt(
+            pool.midpoint, depths, in_cluster, seed_n
+        )
+        sel_mask = sel_mask & has_seed
+        sel_count = jnp.where(has_seed, sel_count, jnp.asarray(0, dtype=jnp.int32))
+        offsets = total_sel + jnp.arange(4, dtype=jnp.int32)
+        cap_i32 = jnp.asarray(capacity, dtype=jnp.int32)
+        fits = sel_mask & (offsets < cap_i32)
+        target = jnp.where(fits, offsets, cap_i32)
+        out_idx = out_idx.at[target].set(sel_idx, mode="drop")
+        out_occ = out_occ.at[target].set(jnp.asarray(True, dtype=jnp.bool_), mode="drop")
+        unassigned = unassigned & ~in_cluster
+        return (
+            unassigned,
+            out_idx,
+            out_occ,
+            total_sel + sel_count,
+            clusters + has_seed.astype(jnp.int32),
+        )
+
+    rem_unassigned, out_idx, out_occ, total_sel, cluster_count = jax.lax.fori_loop(
+        0, policy.max_clusters, body, init_carry
+    )
+    overflow = (total_sel > capacity) | jnp.any(rem_unassigned)
+    return out_idx, out_occ, total_sel, cluster_count, overflow
+
+
+def _prepare_pcm_candidates(
+    state: ContactManifoldState,
+    candidate_points_left: ConvertibleToArray,
+    candidate_points_right: ConvertibleToArray,
+    candidate_normals: ConvertibleToArray,
+    candidate_valid: ConvertibleToArray,
+    left_pose: ConvertibleToArray,
+    right_pose: ConvertibleToArray,
+    min_margin: ConvertibleToArray,
+    candidate_signed_distances: ConvertibleToArray | None,
+    candidate_route_keys: ConvertibleToArray | None,
+    material_revision: ConvertibleToArray,
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array, Array]:
+    """Validate and canonicalize geometric PCM candidate inputs and auto-generated keys."""
+    dtype = state.impulse.dtype
+    cand_l = jnp.asarray(candidate_points_left, dtype=dtype)
+    cand_r = jnp.asarray(candidate_points_right, dtype=dtype)
+    cand_n = jnp.asarray(candidate_normals, dtype=dtype)
+    cand_v = jnp.asarray(candidate_valid, dtype=jnp.bool_)
+    pose_l = jnp.asarray(left_pose, dtype=dtype)
+    pose_r = jnp.asarray(right_pose, dtype=dtype)
+    margin = jnp.asarray(min_margin, dtype=dtype).reshape(())
+    if cand_l.ndim != 2 or cand_l.shape[1] != 3:
+        raise ValueError("candidate_points_left must have shape (M, 3).")
+    m = cand_l.shape[0]
+    if cand_r.shape != (m, 3) or cand_n.shape != (m, 3) or cand_v.shape != (m,):
+        raise ValueError("Candidate points, normals, and valid mask shapes disagree.")
+    if pose_l.shape != (7,) or pose_r.shape != (7,):
+        raise ValueError("left_pose and right_pose must have shape (7,).")
+    cand_sd = (
+        jnp.sum((cand_l - cand_r) * _safe_unit_normal(cand_n), axis=-1)
+        if candidate_signed_distances is None
+        else jnp.asarray(candidate_signed_distances, dtype=dtype)
+    )
+    if cand_sd.shape != (m,):
+        raise ValueError("candidate_signed_distances must have shape (M,).")
+    if candidate_route_keys is None:
+        key_dtype = state.route_keys.dtype
+        zero_key = jnp.asarray(0, dtype=key_dtype)
+        one_key = jnp.asarray(1, dtype=key_dtype)
+        max_retained = jnp.max(
+            jnp.where(state.occupied, state.route_keys, zero_key),
+            initial=zero_key,
+        )
+        base_id = jnp.maximum(
+            max_retained + one_key,
+            state.transaction_revision.astype(key_dtype) + one_key,
+        )
+        cand_keys = base_id + jnp.arange(m, dtype=key_dtype)
+    else:
+        cand_keys = jnp.asarray(candidate_route_keys, dtype=state.route_keys.dtype)
+        if cand_keys.shape != (m,):
+            raise ValueError("candidate_route_keys must have shape (M,).")
+    mat_rev_arr = jnp.asarray(material_revision, dtype=jnp.int64)
+    if mat_rev_arr.shape == ():
+        cand_mat_rev = jnp.full((m,), mat_rev_arr, dtype=jnp.int64)
+    elif mat_rev_arr.shape == (m,):
+        cand_mat_rev = mat_rev_arr
+    else:
+        raise ValueError("material_revision must be scalar or candidate-shaped (M,).")
+    return (
+        cand_l,
+        cand_r,
+        cand_n,
+        cand_v,
+        cand_sd,
+        cand_keys,
+        cand_mat_rev,
+        pose_l,
+        pose_r,
+        margin,
+    )
+
+
+def update_geometric_pcm_manifold(
+    state: ContactManifoldState,
+    candidate_points_left: ConvertibleToArray,
+    candidate_points_right: ConvertibleToArray,
+    candidate_normals: ConvertibleToArray,
+    candidate_valid: ConvertibleToArray,
+    left_pose: ConvertibleToArray,
+    right_pose: ConvertibleToArray,
+    min_margin: ConvertibleToArray,
+    /,
+    *,
+    policy: GeometricPCMReductionPolicy = GeometricPCMReductionPolicy(),
+    candidate_signed_distances: ConvertibleToArray | None = None,
+    candidate_route_keys: ConvertibleToArray | None = None,
+    material_revision: ConvertibleToArray = 0,
+    geometry_revision: ConvertibleToArray = 0,
+) -> GeometricPCMUpdateResult:
+    """Update an SE(3)-anchored persistent contact manifold by geometric 4-pt PCM.
+
+    Conventions match :class:`ContactManifoldState`: ``candidate_normals`` point
+    from the right body toward the left body so signed separation is
+    ``(p_left - p_right) · normal`` (negative in penetration).  Prior local
+    anchors are transformed into the current body poses, points exceeding
+    normal separation or tangential drift² ``> (drift_eviction_factor *
+    min_margin)^2`` are evicted, new candidates inherit transported warm-start
+    impulses and slip from matched retained points, and normal clusters
+    (``n1 · n2 >= normal_cluster_cos``) are each reduced via
+    :func:`reduce_contact_manifold_4pt`.
+    """
+    if not isinstance(state, ContactManifoldState):
+        raise TypeError("state must be ContactManifoldState.")
+    if not isinstance(policy, GeometricPCMReductionPolicy):
+        raise TypeError("policy must be GeometricPCMReductionPolicy.")
+    if state.ambient_dimension != 3 or state.witness_count < 2:
+        raise ValueError(
+            "Geometric PCM requires a 3-D ContactManifoldState with witness_count >= 2."
+        )
+    dtype = state.impulse.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    (
+        cand_l,
+        cand_r,
+        cand_n,
+        cand_v,
+        cand_sd,
+        cand_keys,
+        cand_mat_rev,
+        pose_l,
+        pose_r,
+        margin,
+    ) = _prepare_pcm_candidates(
+        state,
+        candidate_points_left,
+        candidate_points_right,
+        candidate_normals,
+        candidate_valid,
+        left_pose,
+        right_pose,
+        min_margin,
+        candidate_signed_distances,
+        candidate_route_keys,
+        material_revision,
+    )
+    geom_rev = jnp.asarray(geometry_revision, dtype=jnp.int64).reshape(())
+
+    prior = _evaluate_prior_pcm_points(state, pose_l, pose_r, margin, policy)
+    pool, matched_count = _match_and_merge_pcm_pool(
+        state,
+        prior,
+        cand_l,
+        cand_r,
+        cand_n,
+        cand_sd,
+        cand_v,
+        cand_keys,
+        cand_mat_rev,
+        pose_l,
+        pose_r,
+        margin,
+        policy,
+    )
+    sel_idx, sel_occ, total_sel, cluster_count, overflow = _cluster_and_reduce_pcm_pool(
+        pool, state.capacity, policy
+    )
+
+    # Sort selected slots by canonical route_key with unoccupied slots last.
+    sel_keys_raw = jnp.where(
+        sel_occ, pool.route_key[sel_idx], jnp.asarray(0, dtype=pool.route_key.dtype)
+    )
+    sort_order = jnp.lexsort((sel_keys_raw, ~sel_occ))
+    final_idx = sel_idx[sort_order]
+    occupied = sel_occ[sort_order]
+
+    def masked(arr: Array) -> Array:
+        vals = arr[final_idx]
+        mask = occupied.reshape(occupied.shape + (1,) * (vals.ndim - 1))
+        return jnp.where(mask, vals, jnp.zeros_like(vals))
+
+    w_l_out = masked(pool.world_left)
+    w_r_out = masked(pool.world_right)
+    witness_out = jnp.zeros((state.capacity, state.witness_count, 3), dtype=dtype)
+    witness_out = witness_out.at[:, 0, :].set(w_l_out).at[:, 1, :].set(w_r_out)
+    out_keys = masked(pool.route_key)
+    out_normal = masked(pool.normal)
+    out_basis = masked(pool.tangent_basis)
+    out_impulse = masked(pool.impulse)
+    out_slip = masked(pool.slip)
+    out_branch = jnp.where(
+        occupied,
+        pool.branch[final_idx],
+        jnp.asarray(int(ContactConeBranch.UNCLASSIFIED), dtype=jnp.int8),
+    ).astype(jnp.int8)
+    out_age = masked(pool.age).astype(jnp.int32)
+    out_mat_rev = masked(pool.material_revision).astype(jnp.int64)
+    out_sd = masked(pool.signed_distance)
+    out_local_l = masked(pool.local_left)
+    out_local_r = masked(pool.local_right)
+    ident_poses = _identity_poses((state.capacity,), dtype)
+    out_pose_l = jnp.where(occupied[:, None], pose_l[None, :], ident_poses)
+    out_pose_r = jnp.where(occupied[:, None], pose_r[None, :], ident_poses)
+    out_retention = jnp.where(
+        occupied, jnp.asarray(1, dtype=jnp.int32), jnp.asarray(0, dtype=jnp.int32)
+    )
+
+    next_state = ContactManifoldState(
+        out_keys,
+        occupied,
+        occupied,
+        witness_out,
+        out_normal,
+        out_basis,
+        out_impulse,
+        out_branch,
+        out_slip,
+        out_age,
+        out_retention,
+        out_mat_rev,
+        geom_rev,
+        state.transaction_revision + jnp.asarray(1, dtype=jnp.int64),
+        catalogue_id=state.catalogue_id,
+        left_local_anchor=out_local_l,
+        right_local_anchor=out_local_r,
+        left_pose=out_pose_l,
+        right_pose=out_pose_r,
+    )
+    stale_geometry = geom_rev < state.geometry_revision
+    finite = (
+        _manifold_finite(next_state, out_impulse, zero)
+        & jnp.isfinite(margin)
+        & (margin > zero)
+        & jnp.all(jnp.isfinite(pose_l))
+        & jnp.all(jnp.isfinite(pose_r))
+        & jnp.all(jnp.isfinite(out_sd))
+    )
+    successful = finite & ~overflow & ~stale_geometry
+    return GeometricPCMUpdateResult(
+        state=next_state,
+        warm_start=out_impulse,
+        signed_distances=out_sd,
+        retained_count=jnp.sum(prior.retained, dtype=jnp.int32),
+        evicted_normal_count=jnp.sum(prior.evicted_normal, dtype=jnp.int32),
+        evicted_drift_count=jnp.sum(prior.evicted_drift, dtype=jnp.int32),
+        matched_warm_start_count=matched_count,
+        active_count=jnp.minimum(total_sel, jnp.asarray(state.capacity, dtype=jnp.int32)),
+        cluster_count=cluster_count,
+        overflow=overflow,
+        finite=finite,
+        successful=successful,
+    )
+
+
 __all__ = [
     "ContactFrameTransport",
     "ContactManifoldObservation",
     "ContactManifoldPolicy",
     "ContactManifoldState",
     "ContactManifoldTransition",
+    "GeometricPCMReductionPolicy",
+    "GeometricPCMUpdateResult",
     "record_contact_response",
     "se3_midpoint_relative_displacement",
     "update_contact_manifold",
+    "update_geometric_pcm_manifold",
 ]

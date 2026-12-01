@@ -850,20 +850,96 @@ def reduce_packed_bvh_nodes(
     return nodes
 
 
+def _validate_host_refit_bounds(
+    item_bbox_min: ArrayLike,
+    item_bbox_max: ArrayLike,
+    expected: tuple[int, ...],
+    /,
+) -> None:
+    """Validate host-resident refit bounds without synchronizing device arrays."""
+    lower = np.asarray(item_bbox_min)
+    upper = np.asarray(item_bbox_max)
+    if (
+        lower.dtype == np.bool_
+        or upper.dtype == np.bool_
+        or np.issubdtype(lower.dtype, np.complexfloating)
+        or np.issubdtype(upper.dtype, np.complexfloating)
+    ):
+        raise TypeError("item_bbox_min/max must contain real numeric values.")
+    lower_f = lower.astype(np.float64, copy=False)
+    upper_f = upper.astype(np.float64, copy=False)
+    if lower_f.shape != expected or upper_f.shape != expected:
+        raise ValueError(f"item_bbox_min/max must have shape {expected}.")
+    if not (np.all(np.isfinite(lower_f)) and np.all(np.isfinite(upper_f))):
+        raise ValueError("item bounds must be finite.")
+    if np.any(lower_f > upper_f):
+        raise ValueError("every item_bbox_min component must be <= item_bbox_max.")
+
+
+def _outward_cast_jax(
+    lower: Array, upper: Array, target_dtype: jnp.dtype, /
+) -> tuple[Array, Array]:
+    """Cast device bounds to ``target_dtype``, rounding outward while preserving JVP."""
+    cast_lower = lower.astype(target_dtype)
+    cast_upper = upper.astype(target_dtype)
+    zero = jnp.asarray(0.0, dtype=target_dtype)
+    if lower.dtype.itemsize > target_dtype.itemsize:
+        neg_inf = jnp.asarray(-jnp.inf, dtype=target_dtype)
+        too_high = jnp.isfinite(lower) & (cast_lower.astype(lower.dtype) > lower)
+        step_down = jnp.nextafter(cast_lower, neg_inf) - cast_lower
+        cast_lower = cast_lower + jax.lax.stop_gradient(
+            jnp.where(too_high, step_down, zero)
+        )
+    if upper.dtype.itemsize > target_dtype.itemsize:
+        pos_inf = jnp.asarray(jnp.inf, dtype=target_dtype)
+        too_low = jnp.isfinite(upper) & (cast_upper.astype(upper.dtype) < upper)
+        step_up = jnp.nextafter(cast_upper, pos_inf) - cast_upper
+        cast_upper = cast_upper + jax.lax.stop_gradient(jnp.where(too_low, step_up, zero))
+    valid = jnp.isfinite(lower) & jnp.isfinite(upper) & (lower <= upper)
+    nan = jnp.asarray(jnp.nan, dtype=target_dtype)
+    return jnp.where(valid, cast_lower, nan), jnp.where(valid, cast_upper, nan)
+
+
 def refit_packed_bvh_bounds(
     bvh: PackedBVH,
     item_bbox_min: ArrayLike,
     item_bbox_max: ArrayLike,
     /,
 ) -> PackedBVH:
-    """Refit fixed BVH topology to differentiable current item bounds."""
+    """Refit fixed BVH topology to differentiable current item bounds.
+
+    Bounds narrower than the input floating dtype are rounded outward so stored
+    boxes remain conservative enclosures matching :func:`prepare_bvh`.
+    """
     if not isinstance(bvh, PackedBVH):
         raise TypeError("bvh must be a PackedBVH.")
-    item_min = jnp.asarray(item_bbox_min, dtype=bvh.bbox_min.dtype)
-    item_max = jnp.asarray(item_bbox_max, dtype=bvh.bbox_min.dtype)
     expected = bvh.item_bbox_min.shape
-    if item_min.shape != expected or item_max.shape != expected:
+    if not isinstance(item_bbox_min, jax.Array) and not isinstance(
+        item_bbox_max, jax.Array
+    ):
+        _validate_host_refit_bounds(item_bbox_min, item_bbox_max, expected)
+    raw_min = jnp.asarray(item_bbox_min)
+    raw_max = jnp.asarray(item_bbox_max)
+    if (
+        raw_min.dtype == jnp.bool_
+        or raw_max.dtype == jnp.bool_
+        or jnp.issubdtype(raw_min.dtype, jnp.complexfloating)
+        or jnp.issubdtype(raw_max.dtype, jnp.complexfloating)
+    ):
+        raise TypeError("item_bbox_min/max must contain real numeric values.")
+    if raw_min.shape != expected or raw_max.shape != expected:
         raise ValueError(f"item_bbox_min/max must have shape {expected}.")
+    target_dtype = bvh.bbox_min.dtype
+    default_float = jnp.dtype(jnp.float64 if x64_enabled() else target_dtype)
+    if not jnp.issubdtype(raw_min.dtype, jnp.floating):
+        raw_min = raw_min.astype(default_float)
+    if not jnp.issubdtype(raw_max.dtype, jnp.floating):
+        raw_max = raw_max.astype(default_float)
+    if raw_min.dtype != raw_max.dtype:
+        common = jnp.result_type(raw_min.dtype, raw_max.dtype)
+        raw_min = raw_min.astype(common)
+        raw_max = raw_max.astype(common)
+    item_min, item_max = _outward_cast_jax(raw_min, raw_max, target_dtype)
     return eqx.tree_at(
         lambda tree: (
             tree.bbox_min,

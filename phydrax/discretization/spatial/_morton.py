@@ -6,16 +6,19 @@ from __future__ import annotations
 
 import operator
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import core as jax_core
+from jax.typing import ArrayLike
 
 from phydrax._fingerprint import canonical_fingerprint
 from phydrax._strict import StrictModule
 from phydrax._trainable import NonTrainableState
+from phydrax.typing import AnyShape, Float32, UInt32, UInt64
 
 
 if TYPE_CHECKING:
@@ -25,6 +28,7 @@ if TYPE_CHECKING:
 _MAX_CODE_BITS = 63
 
 
+@final
 class MortonEncoding(NonTrainableState, StrictModule):
     """Morton codes and explicit domain evidence for a point batch."""
 
@@ -36,6 +40,7 @@ class MortonEncoding(NonTrainableState, StrictModule):
     successful: jax.Array
 
 
+@final
 class MortonCellGeometry(NonTrainableState, StrictModule):
     """Physical geometry of Morton prefix cells."""
 
@@ -45,6 +50,7 @@ class MortonCellGeometry(NonTrainableState, StrictModule):
     half_width: jax.Array
 
 
+@final
 class MortonAddressPlan(StrictModule):
     """Canonical dyadic addressing over a finite Cartesian box.
 
@@ -510,12 +516,220 @@ def _domain_point_coordinates(
     return tuple(axes), tuple(lower), tuple(upper)
 
 
+def _validate_bit_width(value: object, name: str, *, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer.")
+    if value < minimum or value > maximum:
+        raise ValueError(f"{name} must lie in [{minimum}, {maximum}]; got {value}.")
+    return value
+
+
+def encode_ordered_float32(values: ArrayLike) -> UInt32[AnyShape]:
+    """Map IEEE-754 float32 values monotonically onto unsigned uint32 keys.
+
+    Preserves strict total order across negative values, subnormals, zero, and
+    positive values while canonicalizing ``-0.0`` and ``+0.0`` to the same key.
+    """
+    raw = jnp.asarray(values)
+    if raw.dtype == jnp.bool_ or jnp.issubdtype(raw.dtype, jnp.complexfloating):
+        raise TypeError("encode_ordered_float32 requires real numeric values.")
+    values_f32 = raw.astype(jnp.float32)
+    sign_mask = jnp.uint32(0x80000000)
+    zero = jnp.uint32(0)
+    bits = jax.lax.bitcast_convert_type(values_f32, jnp.uint32)
+    bits = jnp.where(bits == sign_mask, zero, bits)
+    is_negative = (bits & sign_mask) != zero
+    encoded = jnp.where(is_negative, ~bits, bits | sign_mask)
+    return jax.lax.stop_gradient(encoded)
+
+
+def decode_ordered_float32(encoded: ArrayLike) -> Float32[AnyShape]:
+    """Invert ``encode_ordered_float32`` back to IEEE-754 float32 values."""
+    bits = jnp.asarray(encoded)
+    if bits.dtype == jnp.bool_ or not jnp.issubdtype(bits.dtype, jnp.integer):
+        raise TypeError("decode_ordered_float32 requires integer values.")
+    bits_u32 = bits.astype(jnp.uint32)
+    sign_mask = jnp.uint32(0x80000000)
+    zero = jnp.uint32(0)
+    is_nonnegative = (bits_u32 & sign_mask) != zero
+    raw = jnp.where(is_nonnegative, bits_u32 & (~sign_mask), ~bits_u32)
+    return jax.lax.bitcast_convert_type(raw, jnp.float32)
+
+
+def encode_ordered_aabb_bounds(
+    lower: ArrayLike,
+    upper: ArrayLike,
+    *,
+    snap_bits: int = 4,
+) -> tuple[UInt32[AnyShape], UInt32[AnyShape]]:
+    """Encode float32 AABB bounds as conservative even-min / odd-max uint32 keys.
+
+    Snapping outward by ``snap_bits`` provides grid-snap hysteresis against
+    small pose jitter while guaranteeing ``lower_out <= encode(lower)`` (even)
+    and ``upper_out >= encode(upper)`` (odd).
+    """
+    snap = _validate_bit_width(snap_bits, "snap_bits", minimum=0, maximum=30)
+    lower_enc = encode_ordered_float32(lower)
+    upper_enc = encode_ordered_float32(upper)
+    if lower_enc.shape != upper_enc.shape:
+        raise ValueError("lower and upper bounds must share a shape.")
+    zero = jnp.uint32(0)
+    one = jnp.uint32(1)
+    max_u32 = jnp.uint32(0xFFFFFFFF)
+    if snap == 0:
+        lower_out = lower_enc & (~one)
+        upper_out = upper_enc | one
+    else:
+        shift = jnp.uint32(snap)
+        q_min = lower_enc >> shift
+        lower_out = jnp.where(q_min > zero, (q_min - one) << shift, zero) & (~one)
+        q_max = upper_enc >> shift
+        max_q = max_u32 >> shift
+        upper_out = jnp.where(
+            q_max < max_q,
+            ((q_max + one) << shift) | one,
+            max_u32,
+        )
+    return jax.lax.stop_gradient(lower_out), jax.lax.stop_gradient(upper_out)
+
+
+def _validate_env_id_range(
+    value: jax.Array, invalid: jax.Array, message: str, /
+) -> jax.Array:
+    """Refuse out-of-range environment IDs on host or under JAX tracing."""
+    if isinstance(invalid, jax_core.Tracer):
+        return eqx.error_if(value, invalid, message)
+    if bool(np.asarray(jax.device_get(invalid))):
+        raise ValueError(message)
+    return value
+
+
+def pack_env_morton_keys(
+    env_ids: ArrayLike,
+    morton_codes: ArrayLike,
+    *,
+    env_bits: int = 16,
+    code_bits: int = 30,
+) -> UInt64[AnyShape]:
+    """Pack environment IDs in the MSBs above Morton codes in uint64 keys.
+
+    Requires every entry of ``env_ids`` to lie in ``[0, (1 << env_bits) - 1]``;
+    negative or out-of-range environment IDs are refused rather than wrapped.
+    """
+    env_w = _validate_bit_width(env_bits, "env_bits", minimum=1, maximum=63)
+    code_w = _validate_bit_width(code_bits, "code_bits", minimum=1, maximum=63)
+    if env_w + code_w > 64:
+        raise ValueError("env_bits + code_bits must not exceed 64.")
+    env_arr = jnp.asarray(env_ids)
+    code_arr = jnp.asarray(morton_codes)
+    if env_arr.dtype == jnp.bool_ or not jnp.issubdtype(env_arr.dtype, jnp.integer):
+        raise TypeError("env_ids must be an integer array.")
+    if code_arr.dtype == jnp.bool_ or not jnp.issubdtype(code_arr.dtype, jnp.integer):
+        raise TypeError("morton_codes must be an integer array.")
+    if env_arr.shape != code_arr.shape:
+        raise ValueError("env_ids and morton_codes must share a shape.")
+    max_env = (1 << env_w) - 1
+    if jnp.issubdtype(env_arr.dtype, jnp.unsignedinteger):
+        env_u64 = env_arr.astype(jnp.uint64)
+        invalid = jnp.any(env_u64 > jnp.uint64(max_env))
+    else:
+        env_i64 = env_arr.astype(jnp.int64)
+        invalid = jnp.any((env_i64 < jnp.int64(0)) | (env_i64 > jnp.int64(max_env)))
+        env_u64 = env_i64.astype(jnp.uint64)
+    env_mask = jnp.uint64(max_env)
+    code_mask = jnp.uint64((1 << code_w) - 1)
+    packed = ((env_u64 & env_mask) << jnp.uint64(code_w)) | (
+        code_arr.astype(jnp.uint64) & code_mask
+    )
+    packed = _validate_env_id_range(
+        packed,
+        invalid,
+        f"env_ids must lie in [0, {max_env}] for env_bits={env_w}.",
+    )
+    return jax.lax.stop_gradient(packed)
+
+
+def pack_env_ordered_bounds(
+    env_ids: ArrayLike,
+    lower: ArrayLike,
+    upper: ArrayLike,
+    *,
+    env_bits: int = 10,
+    shift_bits: int = 10,
+    shared_env_id: int = -1,
+) -> tuple[UInt32[AnyShape], UInt32[AnyShape]]:
+    """Pack environment IDs into ordered AABB keys with full-span shared bounds.
+
+    Non-shared actors occupy disjoint MSB partitions determined by ``env_ids``,
+    preventing cross-environment broadphase overlaps. Shared actors
+    (``env_ids == shared_env_id``) span ``[0x00000000, 0xFFFFFFFF]`` so they
+    conservatively overlap every environment. Non-shared IDs outside
+    ``[0, (1 << env_bits) - 1]`` are refused rather than masked or wrapped.
+    """
+    env_w = _validate_bit_width(env_bits, "env_bits", minimum=1, maximum=30)
+    shift_w = _validate_bit_width(shift_bits, "shift_bits", minimum=env_w, maximum=30)
+    if isinstance(shared_env_id, bool) or not isinstance(shared_env_id, int):
+        raise TypeError("shared_env_id must be an integer.")
+    int64_info = np.iinfo(np.int64)
+    if shared_env_id < int(int64_info.min) or shared_env_id > int(int64_info.max):
+        raise ValueError("shared_env_id must fit in int64.")
+    lower_enc = encode_ordered_float32(lower)
+    upper_enc = encode_ordered_float32(upper)
+    if lower_enc.shape != upper_enc.shape:
+        raise ValueError("lower and upper bounds must share a shape.")
+    env_arr = jnp.asarray(env_ids)
+    if env_arr.dtype == jnp.bool_ or not jnp.issubdtype(env_arr.dtype, jnp.integer):
+        raise TypeError("env_ids must be an integer array.")
+    if env_arr.shape == lower_enc.shape:
+        env_broad = env_arr
+    elif lower_enc.ndim >= 1 and env_arr.shape == lower_enc.shape[:-1]:
+        env_broad = jnp.broadcast_to(env_arr[..., None], lower_enc.shape)
+    else:
+        raise ValueError(
+            "env_ids must match lower/upper shape or their leading batch shape."
+        )
+    max_env = (1 << env_w) - 1
+    if jnp.issubdtype(env_arr.dtype, jnp.unsignedinteger):
+        env_u64 = env_broad.astype(jnp.uint64)
+        is_shared = (
+            (env_u64 == jnp.uint64(shared_env_id))
+            if shared_env_id >= 0
+            else jnp.zeros(env_u64.shape, dtype=jnp.bool_)
+        )
+        invalid = jnp.any((~is_shared) & (env_u64 > jnp.uint64(max_env)))
+        safe_env = jnp.where(is_shared, jnp.uint32(0), env_u64.astype(jnp.uint32))
+    else:
+        env_i64 = env_broad.astype(jnp.int64)
+        is_shared = env_i64 == jnp.int64(shared_env_id)
+        invalid = jnp.any(
+            (~is_shared) & ((env_i64 < jnp.int64(0)) | (env_i64 > jnp.int64(max_env)))
+        )
+        safe_env = jnp.where(is_shared, jnp.uint32(0), env_i64.astype(jnp.uint32))
+    shift = jnp.uint32(shift_w)
+    one = jnp.uint32(1)
+    lower_body = (lower_enc >> shift) & (~one)
+    upper_body = (upper_enc >> shift) | one
+    env_shift = jnp.uint32(32 - env_w)
+    env_prefix = safe_env << env_shift
+    packed_lower = jnp.where(is_shared, jnp.uint32(0x00000000), env_prefix | lower_body)
+    packed_upper = jnp.where(is_shared, jnp.uint32(0xFFFFFFFF), env_prefix | upper_body)
+    message = f"Non-shared env_ids must lie in [0, {max_env}] for env_bits={env_w}."
+    packed_lower = _validate_env_id_range(packed_lower, invalid, message)
+    packed_upper = _validate_env_id_range(packed_upper, invalid, message)
+    return jax.lax.stop_gradient(packed_lower), jax.lax.stop_gradient(packed_upper)
+
+
 __all__ = [
     "MortonAddressPlan",
     "MortonCellGeometry",
     "MortonEncoding",
     "canonical_morton_order",
+    "decode_ordered_float32",
+    "encode_ordered_aabb_bounds",
+    "encode_ordered_float32",
     "hilbert_encode_integer",
     "morton_decode_integer",
     "morton_encode_integer",
+    "pack_env_morton_keys",
+    "pack_env_ordered_bounds",
 ]

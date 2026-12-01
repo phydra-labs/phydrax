@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from enum import IntEnum
+from typing import assert_never
 
 import equinox as eqx
 import jax
@@ -49,6 +50,11 @@ class ContactStencilKind(IntEnum):
     ``VERTEX_PLANE``: vertex left, static analytic plane right.
     ``EDGE_PLANE``: edge left, static analytic plane right; witness slot ``k``
     is edge endpoint ``k``.
+    ``CONVEX_CONVEX``: two convex-core reference vertices, lower canonical rank left.
+    ``CONVEX_PLANE``: convex-core reference vertex left, static analytic plane right.
+    ``CONVEX_TRIANGLE``: convex-core reference vertex left, triangle face right.
+    ``PRIMITIVE_SDF``: primitive reference vertex left, analytic SDF right.
+    ``TRIANGLE_SDF``: triangle face left, analytic SDF right.
     """
 
     VERTEX_VERTEX = 0
@@ -57,6 +63,11 @@ class ContactStencilKind(IntEnum):
     FACE_VERTEX = 3
     VERTEX_PLANE = 4
     EDGE_PLANE = 5
+    CONVEX_CONVEX = 6
+    CONVEX_PLANE = 7
+    CONVEX_TRIANGLE = 8
+    PRIMITIVE_SDF = 9
+    TRIANGLE_SDF = 10
 
 
 class ContactPrimitiveProfile(IntEnum):
@@ -66,15 +77,18 @@ class ContactPrimitiveProfile(IntEnum):
     edge-vertex routes; three-dimensional surfaces emit face-vertex and
     edge-edge routes; vertices of any surface may meet static planes.
     ``SPHERE_CAPSULE``: a face-free scene whose isolated vertices are sphere
-    centres and whose edges are capsule axes (radius = physical radius).
+    centers and whose edges are capsule axes (radius = physical radius).
     Sphere rows use only isolated vertices, so capsule endpoints never
     duplicate capsule rows; capsule-capsule routes carry two support slots and
     capsule-plane routes one slot per capsule endpoint.
+    ``CONVEX_CORE``: heterogeneous Minkowski-rounded convex cores (represented
+    as isolated center vertices with bounding contact extents) optionally
+    paired against static planes, triangle mesh faces, and analytic SDFs.
     """
 
     MESH = 0
     SPHERE_CAPSULE = 1
-
+    CONVEX_CORE = 2
 
 
 _ARITY = {
@@ -84,6 +98,11 @@ _ARITY = {
     ContactStencilKind.FACE_VERTEX: 4,
     ContactStencilKind.VERTEX_PLANE: 1,
     ContactStencilKind.EDGE_PLANE: 2,
+    ContactStencilKind.CONVEX_CONVEX: 2,
+    ContactStencilKind.CONVEX_PLANE: 1,
+    ContactStencilKind.CONVEX_TRIANGLE: 4,
+    ContactStencilKind.PRIMITIVE_SDF: 1,
+    ContactStencilKind.TRIANGLE_SDF: 3,
 }
 
 _FEATURE_KINDS = {
@@ -106,6 +125,26 @@ _FEATURE_KINDS = {
     ),
     ContactStencilKind.EDGE_PLANE: (
         CollisionFeatureKind.EDGE,
+        CollisionFeatureKind.ANALYTIC,
+    ),
+    ContactStencilKind.CONVEX_CONVEX: (
+        CollisionFeatureKind.VERTEX,
+        CollisionFeatureKind.VERTEX,
+    ),
+    ContactStencilKind.CONVEX_PLANE: (
+        CollisionFeatureKind.VERTEX,
+        CollisionFeatureKind.ANALYTIC,
+    ),
+    ContactStencilKind.CONVEX_TRIANGLE: (
+        CollisionFeatureKind.VERTEX,
+        CollisionFeatureKind.FACE,
+    ),
+    ContactStencilKind.PRIMITIVE_SDF: (
+        CollisionFeatureKind.VERTEX,
+        CollisionFeatureKind.ANALYTIC,
+    ),
+    ContactStencilKind.TRIANGLE_SDF: (
+        CollisionFeatureKind.FACE,
         CollisionFeatureKind.ANALYTIC,
     ),
 }
@@ -132,7 +171,12 @@ def contact_stencil_symmetric(kind: ContactStencilKind, /) -> bool:
 def _admitted_witness_slots(kind: ContactStencilKind, /) -> tuple[int, ...]:
     if kind == ContactStencilKind.EDGE_PLANE:
         return (len(ContactWitnessSlot),)
-    if kind == ContactStencilKind.EDGE_EDGE:
+    if kind in (
+        ContactStencilKind.EDGE_EDGE,
+        ContactStencilKind.CONVEX_CONVEX,
+        ContactStencilKind.CONVEX_PLANE,
+        ContactStencilKind.CONVEX_TRIANGLE,
+    ):
         return (1, len(ContactWitnessSlot))
     return (1,)
 
@@ -340,58 +384,49 @@ def route_endpoints(
     left_rows = endpoints[left]
     right_rows = endpoints[right]
     pad = jnp.full(left_rows.shape[:-1] + (1,), -1, dtype=endpoints.dtype)
-    if kind == ContactStencilKind.VERTEX_VERTEX:
-        parts = (left_rows[..., :1], right_rows[..., :1], pad, pad)
-    elif kind == ContactStencilKind.EDGE_VERTEX:
-        parts = (left_rows[..., :1], right_rows[..., :2], pad)
-    elif kind == ContactStencilKind.EDGE_EDGE:
-        parts = (left_rows[..., :2], right_rows[..., :2])
-    elif kind == ContactStencilKind.FACE_VERTEX:
-        parts = (left_rows[..., :1], right_rows)
-    elif kind == ContactStencilKind.VERTEX_PLANE:
-        parts = (left_rows[..., :1], pad, pad, pad)
-    elif kind == ContactStencilKind.EDGE_PLANE:
-        parts = (left_rows[..., :2], pad, pad)
-    else:
-        raise TypeError("Unsupported contact stencil kind.")
+    match kind:
+        case ContactStencilKind.VERTEX_VERTEX | ContactStencilKind.CONVEX_CONVEX:
+            parts = (left_rows[..., :1], right_rows[..., :1], pad, pad)
+        case ContactStencilKind.EDGE_VERTEX:
+            parts = (left_rows[..., :1], right_rows[..., :2], pad)
+        case ContactStencilKind.EDGE_EDGE:
+            parts = (left_rows[..., :2], right_rows[..., :2])
+        case ContactStencilKind.FACE_VERTEX | ContactStencilKind.CONVEX_TRIANGLE:
+            parts = (left_rows[..., :1], right_rows)
+        case (
+            ContactStencilKind.VERTEX_PLANE
+            | ContactStencilKind.CONVEX_PLANE
+            | ContactStencilKind.PRIMITIVE_SDF
+        ):
+            parts = (left_rows[..., :1], pad, pad, pad)
+        case ContactStencilKind.EDGE_PLANE:
+            parts = (left_rows[..., :2], pad, pad)
+        case ContactStencilKind.TRIANGLE_SDF:
+            parts = (left_rows, pad)
+        case _ as unreachable:
+            assert_never(unreachable)
     return jnp.concatenate(parts, axis=-1)
 
 
-def prepare_contact_stencil_batch(
+def _validate_batch_feature_indices(
     scene: ContactStencilScene,
     layout: ContactStencilLayout,
     left_features: ArrayLike,
     right_features: ArrayLike,
+    valid: ArrayLike | None,
+    witness_slots: ArrayLike | None,
     /,
-    *,
-    witness_slots: ArrayLike | None = None,
-    weights: ArrayLike | None = None,
-    minimum_separation: ArrayLike | None = None,
-    valid: ArrayLike | None = None,
-    actual_count: ArrayLike | None = None,
-    overflow_count: ArrayLike = 0,
-    dtype: DTypeLike | None = None,
-) -> ContactStencilBatch:
-    """Validate a host-authored route batch and return its canonical form.
-
-    This is the preparation boundary for host search authorities and explicit
-    fixtures. Rows are given by oriented scene feature indices; endpoints and
-    original IDs are derived from the scene topology and catalogue, keys use
-    the shared :class:`ContactRouteKeySchema`, and valid rows are reordered by
-    ascending key. Orientation, witness-slot ranges and key uniqueness are
-    checked exactly. Device search uses :func:`pack_contact_stencil_batch`.
-    """
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate scene/layout compatibility, feature indices, active mask, and slots."""
     if not isinstance(scene, (PreparedCollisionScene, ContactParticipantScene)):
         raise TypeError(
             "scene must be PreparedCollisionScene or ContactParticipantScene."
         )
     if not isinstance(layout, ContactStencilLayout):
         raise TypeError("layout must be ContactStencilLayout.")
-    catalogue = scene.feature_catalogue
-    if layout.catalogue_id != catalogue.catalogue_id:
+    if layout.catalogue_id != scene.feature_catalogue.catalogue_id:
         raise ValueError("Stencil layout belongs to another feature catalogue.")
     capacity = layout.capacity
-    kind = layout.kind
     left = np.asarray(left_features)
     right = np.asarray(right_features)
     if left.shape != (capacity,) or right.shape != (capacity,):
@@ -422,6 +457,20 @@ def prepare_contact_stencil_batch(
         raise ValueError("Active route feature indices are outside the scene.")
     if np.any(active & ((slots < 0) | (slots >= layout.witness_slot_count))):
         raise ValueError("Active witness slots exceed the layout slot count.")
+    return left, right, active, slots
+
+
+def _validate_batch_orientation_and_endpoints(
+    scene: ContactStencilScene,
+    layout: ContactStencilLayout,
+    left: np.ndarray,
+    right: np.ndarray,
+    active: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Validate feature kinds, canonical orientation, and distinct route endpoints."""
+    kind = layout.kind
+    catalogue = scene.feature_catalogue
     safe_left = np.where(active, left, 0)
     safe_right = np.where(active, right, 0)
     kinds = np.asarray(catalogue.feature_kinds, dtype=np.int64)
@@ -463,6 +512,20 @@ def prepare_contact_stencil_batch(
     )
     if np.any(active[:, None, None] & repeated):
         raise ValueError("Active route endpoints must be distinct vertices.")
+    return indices, safe_left, safe_right, ranks
+
+
+def _validate_batch_weights_and_counts(
+    capacity: int,
+    active: np.ndarray,
+    weights: ArrayLike | None,
+    minimum_separation: ArrayLike | None,
+    actual_count: ArrayLike | None,
+    overflow_count: ArrayLike,
+    dtype: DTypeLike | None,
+    /,
+) -> tuple[np.ndarray, np.ndarray, int, int]:
+    """Validate finite route weights, nonnegative separations, and counts."""
     floating = np.dtype(np.float64 if dtype is None else dtype)
     weight = (
         np.ones((capacity,), dtype=floating)
@@ -494,6 +557,50 @@ def prepare_contact_stencil_batch(
     overflow_count_ = int(np.asarray(overflow_count))
     if true_count < 0 or overflow_count_ < 0 or true_count > capacity + overflow_count_:
         raise ValueError("Contact stencil counts are inconsistent.")
+    return weight, separation, true_count, overflow_count_
+
+
+def prepare_contact_stencil_batch(
+    scene: ContactStencilScene,
+    layout: ContactStencilLayout,
+    left_features: ArrayLike,
+    right_features: ArrayLike,
+    /,
+    *,
+    witness_slots: ArrayLike | None = None,
+    weights: ArrayLike | None = None,
+    minimum_separation: ArrayLike | None = None,
+    valid: ArrayLike | None = None,
+    actual_count: ArrayLike | None = None,
+    overflow_count: ArrayLike = 0,
+    dtype: DTypeLike | None = None,
+) -> ContactStencilBatch:
+    """Validate a host-authored route batch and return its canonical form.
+
+    This is the preparation boundary for host search authorities and explicit
+    fixtures. Rows are given by oriented scene feature indices; endpoints and
+    original IDs are derived from the scene topology and catalogue, keys use
+    the shared :class:`ContactRouteKeySchema`, and valid rows are reordered by
+    ascending key. Orientation, witness-slot ranges and key uniqueness are
+    checked exactly. Device search uses :func:`pack_contact_stencil_batch`.
+    """
+    left, right, active, slots = _validate_batch_feature_indices(
+        scene, layout, left_features, right_features, valid, witness_slots
+    )
+    indices, safe_left, safe_right, ranks = _validate_batch_orientation_and_endpoints(
+        scene, layout, left, right, active
+    )
+    capacity = layout.capacity
+    kind = layout.kind
+    weight, separation, true_count, overflow_count_ = _validate_batch_weights_and_counts(
+        capacity,
+        active,
+        weights,
+        minimum_separation,
+        actual_count,
+        overflow_count,
+        dtype,
+    )
     schema = layout.schema
     keys = np.asarray(
         schema.encode(int(kind), ranks[safe_left], ranks[safe_right], slots)
@@ -503,15 +610,17 @@ def prepare_contact_stencil_batch(
         raise ValueError("Active contact route keys must be unique.")
     sentinel = schema.sentinel
     order = np.argsort(np.where(active, keys, sentinel), kind="stable")
-    feature_ids = np.asarray(catalogue.feature_ids, dtype=np.int64)
+    feature_ids = np.asarray(scene.feature_catalogue.feature_ids, dtype=np.int64)
     ordered_active = active[order]
     key_dtype = np.dtype(schema.key_dtype)
     return ContactStencilBatch(
         jnp.asarray(indices[order], dtype=jnp.int32),
-        jnp.asarray(np.where(ordered_active, feature_ids[safe_left[order]], 0),
-                    dtype=jnp.int64),
-        jnp.asarray(np.where(ordered_active, feature_ids[safe_right[order]], 0),
-                    dtype=jnp.int64),
+        jnp.asarray(
+            np.where(ordered_active, feature_ids[safe_left[order]], 0), dtype=jnp.int64
+        ),
+        jnp.asarray(
+            np.where(ordered_active, feature_ids[safe_right[order]], 0), dtype=jnp.int64
+        ),
         jnp.asarray(np.where(ordered_active, left[order], -1), dtype=jnp.int32),
         jnp.asarray(np.where(ordered_active, right[order], -1), dtype=jnp.int32),
         jnp.asarray(np.where(ordered_active, keys[order], sentinel).astype(key_dtype)),
@@ -742,50 +851,80 @@ def evaluate_contact_stencils(
     mollifier = ones
     mollifier_margin = unbounded
     kind = batch.kind
-    if kind == ContactStencilKind.VERTEX_VERTEX:
-        distance = point_point_distance(values[:, 0], values[:, 1], tolerance=tolerance)
-    elif kind == ContactStencilKind.EDGE_VERTEX:
-        distance = point_edge_distance(
-            values[:, 0], values[:, 1], values[:, 2], tolerance=tolerance
-        )
-    elif kind == ContactStencilKind.EDGE_EDGE and batch.witness_slot_count > 1:
-        distance, active = segment_segment_support_distance(
-            values[:, 0],
-            values[:, 1],
-            values[:, 2],
-            values[:, 3],
-            batch.witness_slots,
-            tolerance=tolerance,
-        )
-    elif kind == ContactStencilKind.EDGE_EDGE:
-        distance = edge_edge_distance(
-            values[:, 0], values[:, 1], values[:, 2], values[:, 3], tolerance=tolerance
-        )
-        threshold = edge_edge_mollifier_threshold(
-            rest_values[:, 0], rest_values[:, 1], rest_values[:, 2], rest_values[:, 3]
-        )
-        mollifier, mollifier_margin = edge_edge_mollifier(
-            values[:, 0], values[:, 1], values[:, 2], values[:, 3], threshold
-        )
-    elif kind == ContactStencilKind.FACE_VERTEX:
-        distance = point_triangle_distance(
-            values[:, 0], values[:, 1], values[:, 2], values[:, 3], tolerance=tolerance
-        )
-    elif kind == ContactStencilKind.VERTEX_PLANE:
-        normal, offset = _plane_rows(scene, batch, current.dtype)
-        distance = point_plane_distance(values[:, 0], normal, offset, tolerance=tolerance)
-    elif kind == ContactStencilKind.EDGE_PLANE:
-        normal, offset = _plane_rows(scene, batch, current.dtype)
-        second = batch.witness_slots == int(ContactWitnessSlot.SECOND)
-        endpoint = jnp.where(second[:, None], values[:, 1], values[:, 0])
-        distance = point_plane_distance(endpoint, normal, offset, tolerance=tolerance)
-        unit = distance.coefficients[:, 0]
-        coefficients = jnp.zeros_like(distance.coefficients)
-        coefficients = coefficients.at[:, 0].set(jnp.where(second, 0.0, unit))
-        coefficients = coefficients.at[:, 1].set(jnp.where(second, unit, 0.0))
-        distance = eqx.tree_at(lambda value: value.coefficients, distance, coefficients)
-    else:
-        raise TypeError("Unsupported contact stencil kind.")
+    match kind:
+        case ContactStencilKind.VERTEX_VERTEX:
+            distance = point_point_distance(
+                values[:, 0], values[:, 1], tolerance=tolerance
+            )
+        case ContactStencilKind.EDGE_VERTEX:
+            distance = point_edge_distance(
+                values[:, 0], values[:, 1], values[:, 2], tolerance=tolerance
+            )
+        case ContactStencilKind.EDGE_EDGE:
+            if batch.witness_slot_count > 1:
+                distance, active = segment_segment_support_distance(
+                    values[:, 0],
+                    values[:, 1],
+                    values[:, 2],
+                    values[:, 3],
+                    batch.witness_slots,
+                    tolerance=tolerance,
+                )
+            else:
+                distance = edge_edge_distance(
+                    values[:, 0],
+                    values[:, 1],
+                    values[:, 2],
+                    values[:, 3],
+                    tolerance=tolerance,
+                )
+                threshold = edge_edge_mollifier_threshold(
+                    rest_values[:, 0],
+                    rest_values[:, 1],
+                    rest_values[:, 2],
+                    rest_values[:, 3],
+                )
+                mollifier, mollifier_margin = edge_edge_mollifier(
+                    values[:, 0], values[:, 1], values[:, 2], values[:, 3], threshold
+                )
+        case ContactStencilKind.FACE_VERTEX:
+            distance = point_triangle_distance(
+                values[:, 0],
+                values[:, 1],
+                values[:, 2],
+                values[:, 3],
+                tolerance=tolerance,
+            )
+        case ContactStencilKind.VERTEX_PLANE:
+            normal, offset = _plane_rows(scene, batch, current.dtype)
+            distance = point_plane_distance(
+                values[:, 0], normal, offset, tolerance=tolerance
+            )
+        case ContactStencilKind.EDGE_PLANE:
+            normal, offset = _plane_rows(scene, batch, current.dtype)
+            second = batch.witness_slots == int(ContactWitnessSlot.SECOND)
+            endpoint = jnp.where(second[:, None], values[:, 1], values[:, 0])
+            distance = point_plane_distance(endpoint, normal, offset, tolerance=tolerance)
+            unit = distance.coefficients[:, 0]
+            coefficients = jnp.zeros_like(distance.coefficients)
+            coefficients = coefficients.at[:, 0].set(jnp.where(second, 0.0, unit))
+            coefficients = coefficients.at[:, 1].set(jnp.where(second, unit, 0.0))
+            distance = eqx.tree_at(
+                lambda value: value.coefficients, distance, coefficients
+            )
+        case (
+            ContactStencilKind.CONVEX_CONVEX
+            | ContactStencilKind.CONVEX_PLANE
+            | ContactStencilKind.CONVEX_TRIANGLE
+            | ContactStencilKind.PRIMITIVE_SDF
+            | ContactStencilKind.TRIANGLE_SDF
+        ):
+            raise ValueError(
+                f"{kind.name} routes require dedicated convex-core or SDF narrowphase "
+                "evaluation rather than vertex-only stencil evaluation."
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
     finite = distance.finite & jnp.isfinite(mollifier)
     considered = batch.valid & active
     failed = considered & ~(finite & distance.nondegenerate)

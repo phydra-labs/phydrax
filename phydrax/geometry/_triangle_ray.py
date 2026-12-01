@@ -401,7 +401,7 @@ def _intersect_triangles(
     vertices = geometry.triangle_vertices[safe_indices]
     edge_one = geometry.edge_one[safe_indices]
     edge_two = geometry.edge_two[safe_indices]
-    relative = origin - vertices[:, 0]
+    relative = origin[None, :] - vertices[:, 0]
     p = jnp.cross(direction[None, :], edge_two)
     determinant = jnp.sum(edge_one * p, axis=-1)
     determinant_scale = jnp.sqrt(

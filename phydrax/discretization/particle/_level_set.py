@@ -11,7 +11,7 @@ is the derivative of that discrete energy using the raw field gradient.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import final
+from typing import final, NamedTuple
 
 import equinox as eqx
 import jax
@@ -26,6 +26,10 @@ from ...ein import contract
 from ...geometry._certificate import DistanceSemantics
 from ...geometry._voxel_sampling import PreparedVoxelGeometrySamples
 from ...typing import parse
+from ..spatial._sdf_subgrid import (
+    PreparedQuantizedSubgridSDF,
+    sample_quantized_subgrid_sdf,
+)
 from ._core import ParticleDiscretization
 from ._pair_state import ParticlePairKeys, ParticlePairKeySpace
 from ._pairwise import ParticlePairGeometry, ParticlePairRelation
@@ -63,17 +67,353 @@ class LevelSetMassPropertyEvidence(StrictModule):
     exact_properties: bool = eqx.field(static=True)
 
 
+class _HostQuadratureData(NamedTuple):
+    centers: np.ndarray
+    values: np.ndarray
+    spacing: np.ndarray
+    inside: np.ndarray
+    boundary: np.ndarray
+    count: int
+    boundary_count: int
+    volume: float
+    volume_error: float
+    center: np.ndarray
+    inertia: np.ndarray
+    lipschitz: float
+    evaluation_error: Array
+    dtype: jnp.dtype
+    source_fingerprint: dict[str, object]
+
+
+def _prepare_voxel_quadrature(
+    samples: PreparedVoxelGeometrySamples,
+    nodes: np.ndarray,
+    /,
+) -> _HostQuadratureData:
+    if samples.certificate.distance_semantics != DistanceSemantics.LEVEL_SET:
+        raise ValueError("Level-set templates require LEVEL_SET sampling semantics.")
+    grid = samples.field.grid
+    if (
+        grid.dimension != 3
+        or samples.field.values.ndim != 2
+        or any(grid.address_plan.periodic_axes)
+    ):
+        raise ValueError(
+            "Level-set templates require nonperiodic scalar 3-D voxel fields."
+        )
+    resolution = grid.address_plan.resolution
+    active = np.asarray(grid.voxel_active)
+    if np.count_nonzero(active) != resolution**3 or not bool(
+        np.asarray(grid.evidence.successful)
+    ):
+        raise ValueError(
+            "Mass quadrature requires the complete volume-domain voxel support."
+        )
+    centers = np.asarray(grid.voxel_centers())[active]
+    values = np.asarray(samples.field.values)[active]
+    if np.any(~np.isfinite(values)):
+        raise ValueError("Volume-domain field samples must be finite.")
+    lower = np.asarray(grid.address_plan.lower)
+    upper = np.asarray(grid.address_plan.upper)
+    spacing = (upper - lower) / resolution
+    voxel_volume = float(np.prod(spacing))
+    inside = values < 0.0
+    count = int(np.count_nonzero(inside))
+    if count == 0:
+        raise ValueError("Level-set template has no resolved interior volume.")
+    volume = count * voxel_volume
+    center = np.mean(centers[inside], axis=0)
+    offsets = centers[inside] - center
+    inertia = (
+        np.eye(3) * np.mean(np.sum(offsets**2, axis=1)) - offsets.T @ offsets / count
+    )
+    # Finite differences bound each component of the trilinear gradient.
+    integer = np.rint((centers - lower) / spacing - 0.5).astype(np.int64)
+    dense = np.empty((resolution,) * 3, dtype=np.float64)
+    dense[integer[:, 0], integer[:, 1], integer[:, 2]] = values
+    slopes = np.array(
+        [np.max(np.abs(np.diff(dense, axis=a))) / spacing[a] for a in range(3)]
+    )
+    lipschitz = float(np.sqrt(np.sum(slopes**2)))
+    field_error = samples.certificate.evaluation_error
+    source_error = 0.0 if field_error is None else field_error
+    uncertainty = lipschitz * 0.5 * float(np.sqrt(np.sum(spacing**2))) + source_error
+    boundary = np.abs(values) <= uncertainty
+    boundary_count = int(np.count_nonzero(boundary))
+    volume_error = boundary_count * voxel_volume
+    boundary_faces = np.concatenate(
+        [np.take(dense, i, axis=a).ravel() for a in range(3) for i in (0, -1)]
+    )
+    if np.any(boundary_faces <= uncertainty):
+        raise ValueError(
+            "The resolved interior must be enclosed by a positive field margin."
+        )
+    query = samples.field.sample_multilinear_with_gradient(jnp.asarray(nodes))
+    if not bool(np.all(np.asarray(query.supported))):
+        raise ValueError("Surface nodes require complete interpolation stencils.")
+    dtype = samples.field.values.dtype
+    return _HostQuadratureData(
+        centers=centers,
+        values=values,
+        spacing=spacing,
+        inside=inside,
+        boundary=boundary,
+        count=count,
+        boundary_count=boundary_count,
+        volume=volume,
+        volume_error=volume_error,
+        center=center,
+        inertia=inertia,
+        lipschitz=lipschitz,
+        evaluation_error=samples.evidence.maximum_enclosure_width.astype(dtype),
+        dtype=dtype,
+        source_fingerprint={
+            "sampling": samples.sampling_id,
+            "field": array_tree_fingerprint(samples.field.values),
+        },
+    )
+
+
+def _prepare_subgrid_sdf_quadrature(
+    samples: PreparedQuantizedSubgridSDF,
+    nodes: np.ndarray,
+    exact: bool,
+    /,
+) -> _HostQuadratureData:
+    if not samples.evidence.finite:
+        raise ValueError("Quantized subgrid SDF evidence must be finite.")
+    lower = np.asarray(samples.lower_bound, dtype=np.float64)
+    upper = np.asarray(samples.upper_bound, dtype=np.float64)
+    fine_dims = samples.fine_dims
+    quad_dims = tuple(min(dim, 64) for dim in fine_dims)
+    spacing = (upper - lower) / np.asarray(quad_dims, dtype=np.float64)
+    axes = [
+        lower[a] + (np.arange(quad_dims[a], dtype=np.float64) + 0.5) * spacing[a]
+        for a in range(3)
+    ]
+    gx, gy, gz = np.meshgrid(axes[0], axes[1], axes[2], indexing="ij")
+    centers = np.stack((gx, gy, gz), axis=-1).reshape((-1, 3))
+    chunk = samples.plan.batch_size
+    chunks: list[np.ndarray] = []
+    for start in range(0, centers.shape[0], chunk):
+        res = sample_quantized_subgrid_sdf(
+            samples, jnp.asarray(centers[start : start + chunk], dtype=jnp.float64)
+        )
+        chunks.append(np.asarray(res.distance, dtype=np.float64))
+    values = np.concatenate(chunks, axis=0)
+    if np.any(~np.isfinite(values)):
+        raise ValueError("Quantized subgrid SDF samples must be finite.")
+    voxel_volume = float(np.prod(spacing))
+    inside = values < 0.0
+    count = int(np.count_nonzero(inside))
+    if count == 0:
+        raise ValueError("Level-set template has no resolved interior volume.")
+    volume = count * voxel_volume
+    center = np.mean(centers[inside], axis=0)
+    offsets = centers[inside] - center
+    inertia = (
+        np.eye(3) * np.mean(np.sum(offsets**2, axis=1)) - offsets.T @ offsets / count
+    )
+    dense = values.reshape(quad_dims)
+    slopes = np.array(
+        [np.max(np.abs(np.diff(dense, axis=a))) / spacing[a] for a in range(3)]
+    )
+    lipschitz = float(np.sqrt(np.sum(slopes**2)))
+    if samples.evidence.source_lipschitz_bound is not None:
+        lipschitz = max(lipschitz, float(samples.evidence.source_lipschitz_bound))
+    source_error = (
+        0.0
+        if samples.evidence.source_evaluation_error is None
+        else float(samples.evidence.source_evaluation_error)
+    )
+    total_error = (
+        float(samples.quantization_error_bound)
+        + float(samples.evidence.max_linearity_pruning_error)
+        + source_error
+    )
+    uncertainty = lipschitz * 0.5 * float(np.sqrt(np.sum(spacing**2))) + total_error
+    boundary = np.abs(values) <= uncertainty
+    boundary_count = int(np.count_nonzero(boundary))
+    volume_error = boundary_count * voxel_volume
+    boundary_faces = np.concatenate(
+        [np.take(dense, i, axis=a).ravel() for a in range(3) for i in (0, -1)]
+    )
+    margin_floor = 0.0 if exact else uncertainty
+    if np.any(boundary_faces <= margin_floor):
+        raise ValueError(
+            "The resolved interior must be enclosed by a positive field margin."
+        )
+    node_query = sample_quantized_subgrid_sdf(
+        samples, jnp.asarray(nodes, dtype=jnp.float64)
+    )
+    if not (
+        bool(np.all(np.isfinite(np.asarray(node_query.distance))))
+        and bool(np.all(np.isfinite(np.asarray(node_query.gradient))))
+    ):
+        raise ValueError("Surface nodes must evaluate to finite subgrid SDF values.")
+    dtype = jnp.dtype(jnp.float64)
+    return _HostQuadratureData(
+        centers=centers,
+        values=values,
+        spacing=spacing,
+        inside=inside,
+        boundary=boundary,
+        count=count,
+        boundary_count=boundary_count,
+        volume=volume,
+        volume_error=volume_error,
+        center=center,
+        inertia=inertia,
+        lipschitz=lipschitz,
+        evaluation_error=jnp.asarray(total_error, dtype=dtype),
+        dtype=dtype,
+        source_fingerprint={"subgrid_sdf": samples.sdf_id},
+    )
+
+
+def _validate_template_surface_inputs(
+    surface_node_ids: ArrayLike,
+    surface_node_positions: ArrayLike,
+    physical_surface_area_weights: ArrayLike,
+    material_id: int,
+    volume_tolerance: float,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ids = np.asarray(surface_node_ids)
+    nodes = np.asarray(surface_node_positions, dtype=np.float64)
+    weights = np.asarray(physical_surface_area_weights, dtype=np.float64)
+    if ids.ndim != 1 or ids.size == 0 or not np.issubdtype(ids.dtype, np.integer):
+        raise ValueError("Surface node IDs must be a nonempty integer vector.")
+    if np.any(ids < 0) or np.unique(ids).size != ids.size:
+        raise ValueError("Surface node IDs must be unique and nonnegative.")
+    if nodes.shape != (ids.size, 3) or weights.shape != ids.shape:
+        raise ValueError("Surface nodes and physical area weights must match IDs.")
+    if (
+        np.any(~np.isfinite(nodes))
+        or np.any(~np.isfinite(weights))
+        or np.any(weights <= 0.0)
+    ):
+        raise ValueError("Surface nodes must be finite and area weights positive in m².")
+    if material_id < 0 or not np.isfinite(volume_tolerance) or volume_tolerance < 0.0:
+        raise ValueError("Material ID and volume tolerance must be nonnegative.")
+    return ids, nodes, weights
+
+
+def _resolve_template_mass_properties(
+    quad: _HostQuadratureData,
+    exact_volume: float | None,
+    exact_center_of_mass: ArrayLike | None,
+    exact_inertia_per_mass: ArrayLike | None,
+    volume_tolerance: float,
+    /,
+) -> tuple[bool, float, np.ndarray, np.ndarray]:
+    provided = (
+        exact_volume is not None,
+        exact_center_of_mass is not None,
+        exact_inertia_per_mass is not None,
+    )
+    if any(provided) and not all(provided):
+        raise ValueError(
+            "Exact volume, COM, and inertia per mass must be supplied together."
+        )
+    exact = all(provided)
+    if exact:
+        if (
+            exact_volume is None
+            or exact_center_of_mass is None
+            or exact_inertia_per_mass is None
+        ):
+            raise ValueError("Exact mass properties are incomplete.")
+        center = np.asarray(exact_center_of_mass, dtype=np.float64)
+        inertia = np.asarray(exact_inertia_per_mass, dtype=np.float64)
+        supplied_volume = float(exact_volume)
+    else:
+        center = quad.center
+        inertia = quad.inertia
+        supplied_volume = quad.volume
+        if quad.volume_error / quad.volume > volume_tolerance:
+            raise ValueError(
+                "Voxel volume error bound exceeds volume_tolerance; refine or supply exact properties."
+            )
+    if (
+        center.shape != (3,)
+        or inertia.shape != (3, 3)
+        or not np.allclose(inertia, inertia.T, rtol=0.0, atol=1e-14)
+    ):
+        raise ValueError(
+            "COM and symmetric inertia per mass have invalid shapes or symmetry."
+        )
+    if (
+        not np.isfinite(supplied_volume)
+        or supplied_volume <= 0.0
+        or np.any(~np.isfinite(center))
+        or np.any(~np.isfinite(inertia))
+        or np.min(np.linalg.eigvalsh(inertia)) <= 0.0
+    ):
+        raise ValueError(
+            "Mass properties require positive volume and finite SPD inertia."
+        )
+    return exact, supplied_volume, center, inertia
+
+
+def _build_template_mass_evidence(
+    quad: _HostQuadratureData,
+    center: np.ndarray,
+    nodes: np.ndarray,
+    quadrature_center: np.ndarray,
+    quadrature_inertia: np.ndarray,
+    exact: bool,
+    dtype: jnp.dtype,
+    /,
+) -> tuple[float, LevelSetMassPropertyEvidence]:
+    # Entire represented negative region plus the uncertain boundary shell is enclosed.
+    represented = quad.inside | quad.boundary
+    radius = max(
+        float(np.max(np.sqrt(np.sum((quad.centers[represented] - center) ** 2, axis=1))))
+        + float(np.sqrt(np.sum(quad.spacing**2))),
+        float(np.max(np.sqrt(np.sum((nodes - center) ** 2, axis=1)))),
+    )
+    lower_volume = quad.volume - quad.volume_error
+    com_error = (
+        quad.volume_error * radius / lower_volume if lower_volume > 0.0 else np.inf
+    )
+    inertia_error = (
+        4.0 * radius**2 * quad.volume_error / lower_volume
+        + 2.0 * radius * com_error
+        + com_error**2
+        + float(np.sum(quad.spacing**2)) / 6.0
+        if lower_volume > 0.0
+        else np.inf
+    )
+    evidence = LevelSetMassPropertyEvidence(
+        jnp.asarray(quad.count, dtype=jnp.int32),
+        jnp.asarray(quad.boundary_count, dtype=jnp.int32),
+        jnp.asarray(quad.spacing, dtype=dtype),
+        jnp.asarray(quad.volume, dtype=dtype),
+        jnp.asarray(quad.volume_error, dtype=dtype),
+        jnp.asarray(quad.volume_error / quad.volume, dtype=dtype),
+        jnp.asarray(quadrature_center, dtype=dtype),
+        jnp.asarray(quadrature_inertia, dtype=dtype),
+        jnp.asarray(com_error, dtype=dtype),
+        jnp.asarray(inertia_error, dtype=dtype),
+        jnp.asarray(True),
+        jnp.asarray(True),
+        jnp.asarray(True),
+        exact,
+    )
+    return radius, evidence
+
+
 @final
 class LevelSetShapeTemplatePlan(StrictModule):
     """Immutable field, quadrature and mass-property preparation.
 
-    The deliberately straight-line host constructor retains validation,
-    quadrature bounds, exact-property admission and identity in one transaction:
-    no intermediate template can publish mismatched mass or field evidence.
-    None of this host preparation runs inside a compiled contact evaluation.
+    Accepts either dense volume-domain :class:`PreparedVoxelGeometrySamples` or
+    sparse two-level :class:`PreparedQuantizedSubgridSDF` fields. None of this
+    host preparation runs inside a compiled contact evaluation.
     """
 
-    samples: PreparedVoxelGeometrySamples
+    samples: PreparedVoxelGeometrySamples | PreparedQuantizedSubgridSDF
     surface_node_ids: Array
     surface_node_positions: Array
     physical_surface_area_weights: Array
@@ -89,7 +429,7 @@ class LevelSetShapeTemplatePlan(StrictModule):
 
     def __init__(
         self,
-        samples: PreparedVoxelGeometrySamples,
+        samples: PreparedVoxelGeometrySamples | PreparedQuantizedSubgridSDF,
         surface_node_ids: ArrayLike,
         surface_node_positions: ArrayLike,
         physical_surface_area_weights: ArrayLike,
@@ -102,133 +442,49 @@ class LevelSetShapeTemplatePlan(StrictModule):
         exact_inertia_per_mass: ArrayLike | None = None,
         template_id: str | None = None,
     ) -> None:
-        if samples.certificate.distance_semantics != DistanceSemantics.LEVEL_SET:
-            raise ValueError("Level-set templates require LEVEL_SET sampling semantics.")
-        grid = samples.field.grid
+        ids, nodes, weights = _validate_template_surface_inputs(
+            surface_node_ids,
+            surface_node_positions,
+            physical_surface_area_weights,
+            material_id,
+            volume_tolerance,
+        )
+        exact_requested = (
+            exact_volume is not None
+            and exact_center_of_mass is not None
+            and exact_inertia_per_mass is not None
+        )
         if (
-            grid.dimension != 3
-            or samples.field.values.ndim != 2
-            or any(grid.address_plan.periodic_axes)
+            any(
+                v is not None
+                for v in (exact_volume, exact_center_of_mass, exact_inertia_per_mass)
+            )
+            and not exact_requested
         ):
-            raise ValueError(
-                "Level-set templates require nonperiodic scalar 3-D voxel fields."
-            )
-        ids = np.asarray(surface_node_ids)
-        nodes = np.asarray(surface_node_positions, dtype=np.float64)
-        weights = np.asarray(physical_surface_area_weights, dtype=np.float64)
-        if ids.ndim != 1 or ids.size == 0 or not np.issubdtype(ids.dtype, np.integer):
-            raise ValueError("Surface node IDs must be a nonempty integer vector.")
-        if np.any(ids < 0) or np.unique(ids).size != ids.size:
-            raise ValueError("Surface node IDs must be unique and nonnegative.")
-        if nodes.shape != (ids.size, 3) or weights.shape != ids.shape:
-            raise ValueError("Surface nodes and physical area weights must match IDs.")
-        if (
-            np.any(~np.isfinite(nodes))
-            or np.any(~np.isfinite(weights))
-            or np.any(weights <= 0.0)
-        ):
-            raise ValueError(
-                "Surface nodes must be finite and area weights positive in m²."
-            )
-        if material_id < 0 or not np.isfinite(volume_tolerance) or volume_tolerance < 0.0:
-            raise ValueError("Material ID and volume tolerance must be nonnegative.")
-        resolution = grid.address_plan.resolution
-        active = np.asarray(grid.voxel_active)
-        if np.count_nonzero(active) != resolution**3 or not bool(
-            np.asarray(grid.evidence.successful)
-        ):
-            raise ValueError(
-                "Mass quadrature requires the complete volume-domain voxel support."
-            )
-        centers = np.asarray(grid.voxel_centers())[active]
-        values = np.asarray(samples.field.values)[active]
-        if np.any(~np.isfinite(values)):
-            raise ValueError("Volume-domain field samples must be finite.")
-        lower = np.asarray(grid.address_plan.lower)
-        upper = np.asarray(grid.address_plan.upper)
-        spacing = (upper - lower) / resolution
-        voxel_volume = float(np.prod(spacing))
-        inside = values < 0.0
-        count = np.count_nonzero(inside)
-        if count == 0:
-            raise ValueError("Level-set template has no resolved interior volume.")
-        volume = count * voxel_volume
-        center = np.mean(centers[inside], axis=0)
-        offsets = centers[inside] - center
-        inertia = (
-            np.eye(3) * np.mean(np.sum(offsets**2, axis=1)) - offsets.T @ offsets / count
-        )
-        # Finite differences bound each component of the trilinear gradient.
-        integer = np.rint((centers - lower) / spacing - 0.5).astype(np.int64)
-        dense = np.empty((resolution,) * 3, dtype=np.float64)
-        dense[integer[:, 0], integer[:, 1], integer[:, 2]] = values
-        slopes = np.array(
-            [np.max(np.abs(np.diff(dense, axis=a))) / spacing[a] for a in range(3)]
-        )
-        lipschitz = float(np.sqrt(np.sum(slopes**2)))
-        field_error = samples.certificate.evaluation_error
-        source_error = 0.0 if field_error is None else field_error
-        uncertainty = lipschitz * 0.5 * float(np.sqrt(np.sum(spacing**2))) + source_error
-        boundary = np.abs(values) <= uncertainty
-        boundary_count = np.count_nonzero(boundary)
-        volume_error = boundary_count * voxel_volume
-        boundary_faces = np.concatenate(
-            [np.take(dense, i, axis=a).ravel() for a in range(3) for i in (0, -1)]
-        )
-        if np.any(boundary_faces <= uncertainty):
-            raise ValueError(
-                "The resolved interior must be enclosed by a positive field margin."
-            )
-        provided = (
-            exact_volume is not None,
-            exact_center_of_mass is not None,
-            exact_inertia_per_mass is not None,
-        )
-        if any(provided) and not all(provided):
             raise ValueError(
                 "Exact volume, COM, and inertia per mass must be supplied together."
             )
-        exact = all(provided)
-        quadrature_center = center.copy()
-        quadrature_inertia = inertia.copy()
-        if exact:
-            if (
-                exact_volume is None
-                or exact_center_of_mass is None
-                or exact_inertia_per_mass is None
-            ):
-                raise ValueError("Exact mass properties are incomplete.")
-            center = np.asarray(exact_center_of_mass, dtype=np.float64)
-            inertia = np.asarray(exact_inertia_per_mass, dtype=np.float64)
-            supplied_volume = float(exact_volume)
+        if isinstance(samples, PreparedVoxelGeometrySamples):
+            quad = _prepare_voxel_quadrature(samples, nodes)
+        elif isinstance(samples, PreparedQuantizedSubgridSDF):
+            quad = _prepare_subgrid_sdf_quadrature(samples, nodes, exact_requested)
         else:
-            supplied_volume = volume
-            if volume_error / volume > volume_tolerance:
-                raise ValueError(
-                    "Voxel volume error bound exceeds volume_tolerance; refine or supply exact properties."
-                )
-        if (
-            center.shape != (3,)
-            or inertia.shape != (3, 3)
-            or not np.allclose(inertia, inertia.T, rtol=0.0, atol=1e-14)
-        ):
-            raise ValueError(
-                "COM and symmetric inertia per mass have invalid shapes or symmetry."
+            raise TypeError(
+                "samples must be PreparedVoxelGeometrySamples or PreparedQuantizedSubgridSDF."
             )
-        if (
-            not np.isfinite(supplied_volume)
-            or supplied_volume <= 0.0
-            or np.any(~np.isfinite(center))
-            or np.any(~np.isfinite(inertia))
-            or np.min(np.linalg.eigvalsh(inertia)) <= 0.0
-        ):
-            raise ValueError(
-                "Mass properties require positive volume and finite SPD inertia."
-            )
-        query = samples.field.sample_multilinear_with_gradient(jnp.asarray(nodes))
-        if not bool(np.all(np.asarray(query.supported))):
-            raise ValueError("Surface nodes require complete interpolation stencils.")
-        dtype = samples.field.values.dtype
+        quadrature_center = quad.center.copy()
+        quadrature_inertia = quad.inertia.copy()
+        exact, supplied_volume, center, inertia = _resolve_template_mass_properties(
+            quad,
+            exact_volume,
+            exact_center_of_mass,
+            exact_inertia_per_mass,
+            volume_tolerance,
+        )
+        dtype = quad.dtype
+        radius, evidence = _build_template_mass_evidence(
+            quad, center, nodes, quadrature_center, quadrature_inertia, exact, dtype
+        )
         self.samples = samples
         self.surface_node_ids = jnp.asarray(ids, dtype=jnp.int64)
         self.surface_node_positions = jnp.asarray(nodes, dtype=dtype)
@@ -236,65 +492,29 @@ class LevelSetShapeTemplatePlan(StrictModule):
         self.center_of_mass = jnp.asarray(center, dtype=dtype)
         self.inertia_per_mass = jnp.asarray(inertia, dtype=dtype)
         self.volume = jnp.asarray(supplied_volume, dtype=dtype)
-        # Entire represented negative region plus the uncertain boundary shell is enclosed.
-        represented = inside | boundary
-        radius = max(
-            float(np.max(np.sqrt(np.sum((centers[represented] - center) ** 2, axis=1))))
-            + float(np.sqrt(np.sum(spacing**2))),
-            float(np.max(np.sqrt(np.sum((nodes - center) ** 2, axis=1)))),
-        )
         self.bounding_radius = jnp.asarray(radius, dtype=dtype)
-        self.lipschitz_bound = jnp.asarray(lipschitz, dtype=dtype)
-        # Source enclosure width also bounds center-interpolation error; absent
-        # source evidence is infinity, never an exact-distance certificate.
-        self.evaluation_error = samples.evidence.maximum_enclosure_width.astype(dtype)
-        lower_volume = volume - volume_error
-        com_error = volume_error * radius / lower_volume if lower_volume > 0.0 else np.inf
-        inertia_error = (
-            4.0 * radius**2 * volume_error / lower_volume
-            + 2.0 * radius * com_error
-            + com_error**2
-            + float(np.sum(spacing**2)) / 6.0
-            if lower_volume > 0.0
-            else np.inf
-        )
-        self.evidence = LevelSetMassPropertyEvidence(
-            jnp.asarray(count, dtype=jnp.int32),
-            jnp.asarray(boundary_count, dtype=jnp.int32),
-            jnp.asarray(spacing, dtype=dtype),
-            jnp.asarray(volume, dtype=dtype),
-            jnp.asarray(volume_error, dtype=dtype),
-            jnp.asarray(volume_error / volume, dtype=dtype),
-            jnp.asarray(quadrature_center, dtype=dtype),
-            jnp.asarray(quadrature_inertia, dtype=dtype),
-            jnp.asarray(com_error, dtype=dtype),
-            jnp.asarray(inertia_error, dtype=dtype),
-            jnp.asarray(True),
-            jnp.asarray(True),
-            jnp.asarray(True),
-            exact,
-        )
+        self.lipschitz_bound = jnp.asarray(quad.lipschitz, dtype=dtype)
+        self.evaluation_error = quad.evaluation_error
+        self.evidence = evidence
         self.material_id = material_id
-        generated = canonical_fingerprint(
-            {
-                "kind": "level-set-template",
-                "sampling": samples.sampling_id,
-                "field": array_tree_fingerprint(samples.field.values),
-                "properties": array_tree_fingerprint(
-                    {
-                        "ids": ids,
-                        "nodes": nodes,
-                        "areas": weights,
-                        "volume": supplied_volume,
-                        "center": center,
-                        "inertia": inertia,
-                    }
-                ),
-                "material": material_id,
-                "tolerance": volume_tolerance,
-                "exact": exact,
-            }
-        )
+        fp_payload: dict[str, object] = {
+            "kind": "level-set-template",
+            **quad.source_fingerprint,
+            "properties": array_tree_fingerprint(
+                {
+                    "ids": ids,
+                    "nodes": nodes,
+                    "areas": weights,
+                    "volume": supplied_volume,
+                    "center": center,
+                    "inertia": inertia,
+                }
+            ),
+            "material": material_id,
+            "tolerance": volume_tolerance,
+            "exact": exact,
+        }
+        generated = canonical_fingerprint(fp_payload)
         self.template_id = generated if template_id is None else template_id
         if not self.template_id:
             raise ValueError("template_id must be nonempty.")
@@ -338,15 +558,33 @@ class LevelSetRigidShapeSetPlan(AbstractRigidContactShapePlan):
             )
         if np.any(ids < 0) or np.any(ids >= len(templates)) or np.any(materials < 0):
             raise ValueError("Owner IDs are out of range.")
-        schema = templates[0].samples.field.grid.grid_id
-        if any(
-            t.samples.field.grid.grid_id != schema
-            or t.surface_node_ids.shape != templates[0].surface_node_ids.shape
-            or t.samples.field.values.dtype != templates[0].samples.field.values.dtype
-            for t in templates
-        ):
-            raise ValueError(
-                "Templates require shared voxel topology, dtype and node capacity."
+        first_samples = templates[0].samples
+        if isinstance(first_samples, PreparedVoxelGeometrySamples):
+            schema = first_samples.field.grid.grid_id
+            if any(
+                not isinstance(t.samples, PreparedVoxelGeometrySamples)
+                or t.samples.field.grid.grid_id != schema
+                or t.surface_node_ids.shape != templates[0].surface_node_ids.shape
+                or t.samples.field.values.dtype != first_samples.field.values.dtype
+                for t in templates
+            ):
+                raise ValueError(
+                    "Templates require shared voxel topology, dtype and node capacity."
+                )
+        elif isinstance(first_samples, PreparedQuantizedSubgridSDF):
+            if any(
+                not isinstance(t.samples, PreparedQuantizedSubgridSDF)
+                or t.surface_node_ids.shape != templates[0].surface_node_ids.shape
+                or t.surface_node_positions.dtype
+                != templates[0].surface_node_positions.dtype
+                for t in templates
+            ):
+                raise ValueError(
+                    "Subgrid-SDF level-set templates require shared field kind, dtype and node capacity."
+                )
+        else:
+            raise TypeError(
+                "Templates must use PreparedVoxelGeometrySamples or PreparedQuantizedSubgridSDF."
             )
         if len(set(t.template_id for t in templates)) != len(templates):
             raise ValueError("Identical templates must share one template slot.")
@@ -550,26 +788,30 @@ class PreparedLevelSetRigidShapeSet(AbstractPreparedRigidContactShape):
             jnp.sum((world - kinematics.position[target]) ** 2, axis=1)
             <= bounds[target] ** 2
         )
-        # Complete positive boundary cells certify exterior nodes as noncontacts;
-        # no field sample or gradient is extrapolated outside the interpolation box.
-        target_template = self.plan.owner_template_ids[target]
-        target_com = jnp.stack([t.center_of_mass for t in self.plan.templates])[
-            target_template
-        ]
-        local_query = (
-            contract("bji,bj->bi", rotation[target], world - kinematics.position[target])
-            / shape_scale[target, None]
-            + target_com
-        )
-        grid = self.plan.templates[0].samples.field.grid
-        lower = jnp.asarray(grid.address_plan.lower, dtype=world.dtype)
-        upper = jnp.asarray(grid.address_plan.upper, dtype=world.dtype)
-        half_spacing = 0.5 * (upper - lower) / grid.address_plan.resolution
-        candidate = candidate & jnp.all(
-            (local_query >= (lower + half_spacing)[None, :])
-            & (local_query < (upper - half_spacing)[None, :]),
-            axis=1,
-        )
+        first_samples = self.plan.templates[0].samples
+        if isinstance(first_samples, PreparedVoxelGeometrySamples):
+            # Complete positive boundary cells certify exterior nodes as noncontacts;
+            # no field sample or gradient is extrapolated outside the voxel box.
+            target_template = self.plan.owner_template_ids[target]
+            target_com = jnp.stack([t.center_of_mass for t in self.plan.templates])[
+                target_template
+            ]
+            local_query = (
+                contract(
+                    "bji,bj->bi", rotation[target], world - kinematics.position[target]
+                )
+                / shape_scale[target, None]
+                + target_com
+            )
+            grid = first_samples.field.grid
+            lower = jnp.asarray(grid.address_plan.lower, dtype=world.dtype)
+            upper = jnp.asarray(grid.address_plan.upper, dtype=world.dtype)
+            half_spacing = 0.5 * (upper - lower) / grid.address_plan.resolution
+            candidate = candidate & jnp.all(
+                (local_query >= (lower + half_spacing)[None, :])
+                & (local_query < (upper - half_spacing)[None, :]),
+                axis=1,
+            )
         safe_world = jnp.where(
             candidate[:, None],
             world,
@@ -715,13 +957,28 @@ def evaluate_level_set_point_query(
     gradient = jnp.zeros_like(world_points)
     complete = jnp.zeros(values.shape, dtype=jnp.bool_)
     for index, template in enumerate(shape.plan.templates):
-        result = template.samples.field.sample_multilinear_with_gradient(
-            local + template.center_of_mass[None, :]
-        )
+        query_local = local + template.center_of_mass[None, :]
         selected = template_ids == index
-        values = jnp.where(selected, result.values, values)
-        gradient = jnp.where(selected[:, None], result.gradient, gradient)
-        complete = jnp.where(selected, result.stencil_complete, complete)
+        if isinstance(template.samples, PreparedQuantizedSubgridSDF):
+            sdf_result = sample_quantized_subgrid_sdf(template.samples, query_local)
+            sdf_complete = (
+                sdf_result.in_bounds
+                & (~sdf_result.degenerate_gradient)
+                & jnp.isfinite(sdf_result.distance)
+                & jnp.all(jnp.isfinite(sdf_result.gradient), axis=-1)
+            )
+            values = jnp.where(selected, sdf_result.distance.astype(values.dtype), values)
+            gradient = jnp.where(
+                selected[:, None], sdf_result.gradient.astype(gradient.dtype), gradient
+            )
+            complete = jnp.where(selected, sdf_complete, complete)
+        else:
+            voxel_result = template.samples.field.sample_multilinear_with_gradient(
+                query_local
+            )
+            values = jnp.where(selected, voxel_result.values, values)
+            gradient = jnp.where(selected[:, None], voxel_result.gradient, gradient)
+            complete = jnp.where(selected, voxel_result.stencil_complete, complete)
     raw = contract("bij,bj->bi", rotation, gradient)
     squared = jnp.sum(raw**2, axis=1)
     norm = jnp.sqrt(jnp.where(squared > 0.0, squared, 1.0))
@@ -829,6 +1086,98 @@ def _skew_matrix(v: Array, /) -> Array:
     )
 
 
+def _validate_vls_dem_inputs(
+    sdf_left: Callable[[Array], Array],
+    sdf_right: Callable[[Array], Array],
+    left_position: ArrayLike,
+    left_orientation: ArrayLike,
+    right_position: ArrayLike,
+    right_orientation: ArrayLike,
+    left_half_extents: ArrayLike,
+    right_half_extents: ArrayLike,
+    stiffness: float,
+    smearing_width: float | None,
+    quadrature_resolution: int,
+    energy_exponent: float,
+    /,
+) -> tuple[float, float | None, float, Array, Array, Array, Array, Array, Array]:
+    if not callable(sdf_left) or not callable(sdf_right):
+        raise TypeError("sdf_left and sdf_right must be callable.")
+    stiff = float(stiffness)
+    width_opt = None if smearing_width is None else float(smearing_width)
+    exponent = float(energy_exponent)
+    if (
+        not np.isfinite(stiff)
+        or stiff <= 0.0
+        or (width_opt is not None and (not np.isfinite(width_opt) or width_opt <= 0.0))
+        or not np.isfinite(exponent)
+        or exponent < 1.0
+    ):
+        raise ValueError(
+            "stiffness>0, smearing_width>0, and energy_exponent>=1 must be finite."
+        )
+    if (
+        isinstance(quadrature_resolution, bool)
+        or not isinstance(quadrature_resolution, int)
+        or quadrature_resolution < 2
+    ):
+        raise ValueError("quadrature_resolution must be an integer >= 2.")
+    pos_a = jnp.asarray(left_position, dtype=jnp.float64)
+    ori_a = jnp.asarray(left_orientation, dtype=pos_a.dtype)
+    pos_b = jnp.asarray(right_position, dtype=pos_a.dtype)
+    ori_b = jnp.asarray(right_orientation, dtype=pos_a.dtype)
+    ext_a = jnp.asarray(left_half_extents, dtype=pos_a.dtype)
+    ext_b = jnp.asarray(right_half_extents, dtype=pos_a.dtype)
+    if (
+        pos_a.shape != (3,)
+        or pos_b.shape != (3,)
+        or ori_a.shape != (4,)
+        or ori_b.shape != (4,)
+        or ext_a.shape != (3,)
+        or ext_b.shape != (3,)
+    ):
+        raise ValueError("VLS-DEM pose and half-extent shapes must be 3-D.")
+    return stiff, width_opt, exponent, pos_a, ori_a, pos_b, ori_b, ext_a, ext_b
+
+
+def _gauss_legendre_unit_box(
+    quadrature_resolution: int, dtype: jnp.dtype, /
+) -> tuple[Array, Array]:
+    xi_1d, w_1d = np.polynomial.legendre.leggauss(quadrature_resolution)
+    u_1d = jnp.asarray(0.5 * (xi_1d + 1.0), dtype=dtype)
+    wu_1d = jnp.asarray(0.5 * w_1d, dtype=dtype)
+    gx, gy, gz = jnp.meshgrid(u_1d, u_1d, u_1d, indexing="ij")
+    wx, wy, wz = jnp.meshgrid(wu_1d, wu_1d, wu_1d, indexing="ij")
+    unit_nodes = jnp.stack((gx, gy, gz), axis=-1).reshape((-1, 3))
+    unit_weights = (wx * wy * wz).reshape((-1,))
+    return unit_nodes, unit_weights
+
+
+def _vls_dem_contact_normal(
+    grad_vol_a: Array,
+    grad_vol_b: Array,
+    pos_a: Array,
+    pos_b: Array,
+    overlapping: Array,
+    dtype: jnp.dtype,
+    /,
+) -> Array:
+    raw_normal = grad_vol_b - grad_vol_a
+    raw_norm = _safe_norm(raw_normal)
+    fallback_dir = pos_a - pos_b
+    fallback_norm = _safe_norm(fallback_dir)
+    fallback_unit = jnp.where(
+        fallback_norm > 1.0e-30,
+        fallback_dir / jnp.where(fallback_norm > 1.0e-30, fallback_norm, 1.0),
+        jnp.asarray([1.0, 0.0, 0.0], dtype=dtype),
+    )
+    return jnp.where(
+        overlapping & (raw_norm > 1.0e-14),
+        raw_normal / jnp.where(raw_norm > 1.0e-14, raw_norm, 1.0),
+        fallback_unit,
+    )
+
+
 def evaluate_vls_dem_contact(
     sdf_left: Callable[[Array], Array],
     sdf_right: Callable[[Array], Array],
@@ -854,44 +1203,22 @@ def evaluate_vls_dem_contact(
     fixed-AABE discrete quadrature energy. When ``smearing_width`` is ``None``,
     automatically scales the smearing width to the body size and quadrature spacing.
     """
-    if not callable(sdf_left) or not callable(sdf_right):
-        raise TypeError("sdf_left and sdf_right must be callable.")
-    stiff = float(stiffness)
-    width_opt = None if smearing_width is None else float(smearing_width)
-    exponent = float(energy_exponent)
-    if (
-        not np.isfinite(stiff)
-        or stiff <= 0.0
-        or (width_opt is not None and (not np.isfinite(width_opt) or width_opt <= 0.0))
-        or not np.isfinite(exponent)
-        or exponent < 1.0
-    ):
-        raise ValueError(
-            "stiffness>0, smearing_width>0, and energy_exponent>=1 must be finite."
+    stiff, width_opt, exponent, pos_a, ori_a, pos_b, ori_b, ext_a, ext_b = (
+        _validate_vls_dem_inputs(
+            sdf_left,
+            sdf_right,
+            left_position,
+            left_orientation,
+            right_position,
+            right_orientation,
+            left_half_extents,
+            right_half_extents,
+            stiffness,
+            smearing_width,
+            quadrature_resolution,
+            energy_exponent,
         )
-    if (
-        isinstance(quadrature_resolution, bool)
-        or not isinstance(quadrature_resolution, int)
-        or quadrature_resolution < 2
-    ):
-        raise ValueError("quadrature_resolution must be an integer >= 2.")
-
-    pos_a = jnp.asarray(left_position, dtype=jnp.float64)
-    ori_a = jnp.asarray(left_orientation, dtype=pos_a.dtype)
-    pos_b = jnp.asarray(right_position, dtype=pos_a.dtype)
-    ori_b = jnp.asarray(right_orientation, dtype=pos_a.dtype)
-    ext_a = jnp.asarray(left_half_extents, dtype=pos_a.dtype)
-    ext_b = jnp.asarray(right_half_extents, dtype=pos_a.dtype)
-    if (
-        pos_a.shape != (3,)
-        or pos_b.shape != (3,)
-        or ori_a.shape != (4,)
-        or ori_b.shape != (4,)
-        or ext_a.shape != (3,)
-        or ext_b.shape != (3,)
-    ):
-        raise ValueError("VLS-DEM pose and half-extent shapes must be 3-D.")
-
+    )
     dtype = pos_a.dtype
     if width_opt is None:
         char_diameter = 2.0 * jnp.minimum(jnp.max(ext_a), jnp.max(ext_b))
@@ -909,16 +1236,7 @@ def evaluate_vls_dem_contact(
     )
     span = jnp.where(nonempty, upper - lower, 0.0)
     box_volume = span[0] * span[1] * span[2]
-
-    # Map host Gauss-Legendre rule on [-1, 1] onto [0, 1]^3 inside the AABE.
-    xi_1d, w_1d = np.polynomial.legendre.leggauss(quadrature_resolution)
-    u_1d = jnp.asarray(0.5 * (xi_1d + 1.0), dtype=dtype)
-    wu_1d = jnp.asarray(0.5 * w_1d, dtype=dtype)
-    gx, gy, gz = jnp.meshgrid(u_1d, u_1d, u_1d, indexing="ij")
-    wx, wy, wz = jnp.meshgrid(wu_1d, wu_1d, wu_1d, indexing="ij")
-    unit_nodes = jnp.stack((gx, gy, gz), axis=-1).reshape((-1, 3))
-    unit_weights = (wx * wy * wz).reshape((-1,))
-
+    unit_nodes, unit_weights = _gauss_legendre_unit_box(quadrature_resolution, dtype)
     world_nodes = lower[None, :] + unit_nodes * span[None, :]
     dV = box_volume * unit_weights
 
@@ -936,8 +1254,7 @@ def evaluate_vls_dem_contact(
     d_a = _smeared_dirac(-val_a, width)
     d_b = _smeared_dirac(-val_b, width)
 
-    overlap_density = h_a * h_b
-    weighted = dV * overlap_density
+    weighted = dV * h_a * h_b
     overlap_volume = jnp.where(nonempty, jnp.sum(weighted), 0.0)
     overlapping = nonempty & (overlap_volume > 0.0)
 
@@ -983,24 +1300,10 @@ def evaluate_vls_dem_contact(
     force_left = jnp.where(overlapping, -grad_pos_a, 0.0)
     torque_left = jnp.where(overlapping, -grad_theta_a, 0.0)
 
-    surf_weight_a = dV * d_a * h_b
-    surf_weight_b = dV * h_a * d_b
-    grad_vol_a = jnp.where(nonempty, contract("q,qi->i", surf_weight_a, grad_a), 0.0)
-    grad_vol_b = jnp.where(nonempty, contract("q,qi->i", surf_weight_b, grad_b), 0.0)
-
-    raw_normal = grad_vol_b - grad_vol_a
-    raw_norm = _safe_norm(raw_normal)
-    fallback_dir = pos_a - pos_b
-    fallback_norm = _safe_norm(fallback_dir)
-    fallback_unit = jnp.where(
-        fallback_norm > 1.0e-30,
-        fallback_dir / jnp.where(fallback_norm > 1.0e-30, fallback_norm, 1.0),
-        jnp.asarray([1.0, 0.0, 0.0], dtype=dtype),
-    )
-    normal = jnp.where(
-        overlapping & (raw_norm > 1.0e-14),
-        raw_normal / jnp.where(raw_norm > 1.0e-14, raw_norm, 1.0),
-        fallback_unit,
+    grad_vol_a = jnp.where(nonempty, contract("q,qi->i", dV * d_a * h_b, grad_a), 0.0)
+    grad_vol_b = jnp.where(nonempty, contract("q,qi->i", dV * h_a * d_b, grad_b), 0.0)
+    normal = _vls_dem_contact_normal(
+        grad_vol_a, grad_vol_b, pos_a, pos_b, overlapping, dtype
     )
     return VLSDEMContactResult(
         overlap_volume,
@@ -1037,12 +1340,15 @@ def evaluate_vls_dem_voxel_contact(
     right_tid = shapes.plan.owner_template_ids[right_idx]
 
     def sample_template(template: LevelSetShapeTemplatePlan, local_point: Array) -> Array:
+        query_pt = local_point + template.center_of_mass
+        if isinstance(template.samples, PreparedQuantizedSubgridSDF):
+            sdf_query = sample_quantized_subgrid_sdf(template.samples, query_pt[None, :])
+            return sdf_query.distance[0].astype(local_point.dtype)
         grid = template.samples.field.grid
         lower = jnp.asarray(grid.address_plan.lower, dtype=local_point.dtype)
         upper = jnp.asarray(grid.address_plan.upper, dtype=local_point.dtype)
         half = 0.5 * (upper - lower) / grid.address_plan.resolution
         margin = jnp.asarray(1.0e-9, dtype=local_point.dtype)
-        query_pt = local_point + template.center_of_mass
         in_box = jnp.all((query_pt >= lower + half) & (query_pt < upper - half))
         safe_pt = jnp.clip(query_pt, lower + half + margin, upper - half - margin)
         query = template.samples.field.sample_multilinear_with_gradient(safe_pt[None, :])
