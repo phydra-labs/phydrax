@@ -13,15 +13,22 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from phydrax._physical import DimensionalScaleContract
 from phydrax.applications.contact._articulated_step import (
     ArticulatedActuationMode,
     ArticulatedContactStepStatus,
+)
+from phydrax.applications.contact._tgs_step import (
+    PreparedTGSArticulatedStep,
+    TemporalGaussSeidelPolicy,
+    TGSArticulatedStepResult,
 )
 from phydrax.applications.contact._velocity_step import (
     VelocityArticulatedStepResult,
     VelocityLevelArticulatedStepPolicy,
 )
 from phydrax.applications.robotics._articulated_plant import (
+    _tgs_admissibility,
     ArticulatedPlantCommand,
     ArticulatedPlantParameters,
     ArticulatedPlantStepEvidence,
@@ -31,9 +38,31 @@ from phydrax.applications.robotics._articulated_plant import (
     PreparedArticulatedPlant,
     REVISION_MISMATCH_STATUS,
 )
+from phydrax.applications.robotics._fixed_body_route import FixedBodyRoutePlan
+from phydrax.applications.robotics._native_model import (
+    lower_native_robot_tree,
+    NativeTreeJoint,
+    RobotCollisionGeometryPlan,
+    RobotContactMaterialTable,
+    RobotFramePlan,
+    RobotNameIDMap,
+)
+from phydrax.discretization.contact._articulated_geometry import (
+    ArticulatedPrimitiveKind,
+)
+from phydrax.discretization.contact._search import ContactCapacityWatermarks
 from phydrax.discretization.particle._articulated_bilateral import BilateralSchurPolicy
+from phydrax.discretization.particle._articulated_multidof_laws import (
+    MultiDOFJointDampingPlan,
+    SwingConeLimitPlan,
+)
+from phydrax.discretization.particle._articulated_tendons import (
+    FixedTendonPlan,
+    SpatialTendonPlan,
+)
 from phydrax.discretization.particle._rigid_joint_laws import ImplicitJointDrivePlan
 from phydrax.dynamics import PlantRuntimeState, PlantStepContext
+from phydrax.geometry._scene_query import HeightFieldGeometrySpec
 from tests._support.native_articulated import (
     GAP_TOLERANCE,
     LBVH_TRAVERSAL_VISITS,
@@ -544,3 +573,395 @@ def test_plant_audit_guards_overrides_reset_velocity_conflicts_and_identity() ->
         plain_plant.execution_signature.signature_id
         != override_plant.execution_signature.signature_id
     )
+
+
+def test_tgs_policy_plant_lifecycle_rollback_and_policy_guards() -> None:
+    tgs_policy = TemporalGaussSeidelPolicy(
+        substeps=4,
+        velocity_iterations=2,
+        substep_pgs_iterations=2,
+    )
+    with pytest.raises(ValueError, match="use_sparse_mass"):
+        NativeArticulatedPlantPlan(
+            tgs_policy,
+            gravity=standard_gravity(),
+            actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+            use_sparse_mass=False,
+        )
+    with pytest.raises(ValueError, match="bilateral_policy"):
+        NativeArticulatedPlantPlan(
+            tgs_policy,
+            gravity=standard_gravity(),
+            actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+            bilateral_policy=BilateralSchurPolicy(),
+        )
+
+    model = slider_model(mass=2.0)
+    tgs_plan = NativeArticulatedPlantPlan(
+        tgs_policy,
+        gravity=standard_gravity(),
+        actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
+        initial_lifted_configuration=jnp.asarray([0.0]),
+        initial_velocity=jnp.asarray([-0.5]),
+        case_ndim=1,
+        activation_distance=0.05,
+        search_backend="exhaustive",
+        route_capacities=route_budget(model),
+    )
+    plant = prepare_articulated_plant(model, tgs_plan)
+
+    vel_plan = NativeArticulatedPlantPlan(
+        VelocityLevelArticulatedStepPolicy(velocity_iterations=8, position_iterations=4),
+        gravity=standard_gravity(),
+        actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
+        case_ndim=1,
+        activation_distance=0.05,
+        search_backend="exhaustive",
+        route_capacities=route_budget(model),
+    )
+    vel_plant = prepare_articulated_plant(model, vel_plan)
+    assert (
+        pool_execution_signature(plant).method_id
+        != pool_execution_signature(vel_plant).method_id
+    )
+
+    params = plant.bind_parameters()
+    reset = plant.reset(_keys((2,)), params, case_shape=(2,))
+    assert bool(jnp.all(reset.successful))
+    state = reset.accepted_state
+    assert bool(jnp.all(plant.observe(state).fresh))
+
+    # Multi-step TGS rollout: slider impacts floor and rests without tunneling.
+    cmd = ArticulatedPlantCommand(jnp.zeros((2, 1), dtype=jnp.float64))
+    for _ in range(3):
+        step_res = plant.step(_context(state, 0.01), state, cmd, params)
+        assert bool(jnp.all(step_res.successful))
+        assert isinstance(step_res.evidence, ArticulatedPlantStepEvidence)
+        assert isinstance(step_res.evidence.step, TGSArticulatedStepResult)
+        state = step_res.accepted_state
+    assert np.all(np.asarray(state.payload.velocity)[:, 0] >= -1.0e-3)
+    assert np.all(np.asarray(state.payload.configuration)[:, 0] >= -1.0e-3)
+
+    # Refresh succeeds cleanly on TGS plant.
+    refreshed = plant.refresh(state)
+    assert bool(jnp.all(refreshed.successful))
+    assert bool(jnp.all(refreshed.observation.fresh))
+
+    # Atomic casewise rollback on NaN command: case 0 advances, case 1 stays untouched.
+    mixed_cmd = ArticulatedPlantCommand(
+        jnp.asarray([[30.0], [jnp.nan]], dtype=jnp.float64)
+    )
+    mixed_res = plant.step(_context(state, 0.01), state, mixed_cmd, params)
+    assert np.asarray(mixed_res.successful).tolist() == [True, False]
+    assert float(mixed_res.accepted_state.payload.velocity[0, 0]) > float(
+        state.payload.velocity[0, 0]
+    )
+    assert _equal(
+        jax.tree.map(lambda leaf: leaf[1], mixed_res.accepted_state.payload),
+        jax.tree.map(lambda leaf: leaf[1], state.payload),
+    )
+
+    # Revision mismatch rolls back atomically with REVISION_MISMATCH_STATUS.
+    stale = eqx.tree_at(
+        lambda s: s.payload.geometry_revision,
+        state,
+        state.payload.geometry_revision + 1,
+    )
+    mismatch_res = plant.step(_context(stale, 0.01), stale, cmd, params)
+    assert not bool(jnp.any(mismatch_res.successful))
+    assert np.asarray(mismatch_res.status).tolist() == [
+        REVISION_MISMATCH_STATUS,
+        REVISION_MISMATCH_STATUS,
+    ]
+    assert _equal(mismatch_res.accepted_state.payload, stale.payload)
+
+
+def test_multidof_and_tendon_laws_execute_in_velocity_and_tgs_plants() -> None:
+    bodies = RobotNameIDMap(("arm", "base", "finger"))
+    base_id = int(bodies.id_for_name("base"))
+    arm_id = int(bodies.id_for_name("arm"))
+    finger_id = int(bodies.id_for_name("finger"))
+    joints = RobotNameIDMap(("ball_j", "hinge_j"))
+    ball_id = int(joints.id_for_name("ball_j"))
+    hinge_id = int(joints.id_for_name("hinge_j"))
+
+    frames = RobotFramePlan(
+        RobotNameIDMap(("arm_tip",)),
+        np.asarray([arm_id], dtype=np.int64),
+        np.asarray([[0.2, 0.0, 0.0]], dtype=np.float64),
+        np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64),
+    )
+    route = FixedBodyRoutePlan(("arm_cable",), (0, 2), (base_id, arm_id))
+    spatial = SpatialTendonPlan(route, rest_length=0.25, stiffness=25.0, damping=1.0)
+    spatial_locals = np.asarray([[0.0, 0.1, 0.0], [0.1, 0.1, 0.0]], dtype=np.float64)
+    fixed_t = FixedTendonPlan(
+        (0, 1),
+        np.asarray([hinge_id], dtype=np.int64),
+        np.asarray([1.0], dtype=np.float64),
+        tendon_names=("finger_tendon",),
+        rest_length=0.0,
+        stiffness=20.0,
+        damping=0.5,
+    )
+    model = lower_native_robot_tree(
+        "multidof-tendon-plant",
+        bodies,
+        np.asarray([1.0, 10.0, 0.5], dtype=np.float64),
+        np.broadcast_to(0.05 * np.eye(3, dtype=np.float64), (3, 3, 3)),
+        np.asarray(
+            [[0.3, 0.0, 0.0], [0.0, 0.0, 0.0], [-0.2, 0.0, 0.0]], dtype=np.float64
+        ),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64), (3, 1)),
+        "base",
+        (
+            NativeTreeJoint("ball_j", "ball", "base", "arm", anchor=(0.1, 0.0, 0.0)),
+            NativeTreeJoint(
+                "hinge_j",
+                "hinge",
+                "base",
+                "finger",
+                anchor=(-0.1, 0.0, 0.0),
+                axis=(0.0, 0.0, 1.0),
+            ),
+        ),
+        DimensionalScaleContract.si(),
+        frames,
+        multidof_limits=SwingConeLimitPlan(
+            np.asarray([ball_id], dtype=np.int64), 0.4, 0.4
+        ),
+        multidof_damping=MultiDOFJointDampingPlan(
+            np.asarray([ball_id], dtype=np.int64), 0.2
+        ),
+        fixed_tendons=fixed_t,
+        spatial_tendons=spatial,
+        spatial_tendon_local_positions=spatial_locals,
+    )
+    assert finger_id >= 0
+
+    # Certified plant fails closed on multidof_damping.
+    with pytest.raises(ValueError, match="multidof_damping"):
+        prepare_articulated_plant(
+            model,
+            NativeArticulatedPlantPlan(
+                step_policy(),
+                gravity=zero_gravity(),
+                actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+            ),
+        )
+
+    prepared_model = model.prepare()
+    art = prepared_model.articulation
+    hinge_q = art.joint_configuration_slices[
+        [int(j) for j in np.asarray(art.joint_ids)].index(hinge_id)
+    ].start
+    hinge_v = art.joint_velocity_slices[
+        [int(j) for j in np.asarray(art.joint_ids)].index(hinge_id)
+    ].start
+    ball_v = art.joint_velocity_slices[
+        [int(j) for j in np.asarray(art.joint_ids)].index(ball_id)
+    ]
+
+    q0 = np.asarray(art.reference_configuration(), dtype=np.float64).copy()
+    q0[hinge_q] = 0.5  # Stretches fixed tendon (rest_length=0) -> restores toward 0.
+    v0 = np.zeros((art.nv,), dtype=np.float64)
+    v0[ball_v] = np.asarray([0.0, 3.0, 0.0], dtype=np.float64)
+
+    for policy in (
+        VelocityLevelArticulatedStepPolicy(velocity_iterations=12, position_iterations=4),
+        TemporalGaussSeidelPolicy(
+            substeps=4, velocity_iterations=2, substep_pgs_iterations=2
+        ),
+    ):
+        plan = NativeArticulatedPlantPlan(
+            policy,
+            gravity=zero_gravity(),
+            actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+            initial_lifted_configuration=q0,
+            initial_velocity=v0,
+        )
+        plant = prepare_articulated_plant(model, plan)
+        params = plant.bind_parameters()
+        state = plant.reset(_keys(()), params).accepted_state
+        for _ in range(4):
+            res = plant.step(_context(state, 0.01), state, None, params)
+            assert bool(res.successful)
+            state = res.accepted_state
+        obs = plant.observe(state)
+        assert bool(obs.finite) and bool(obs.fresh)
+        # Fixed tendon pulls the stretched hinge back toward rest length 0 (negative velocity).
+        assert float(obs.velocity[hinge_v]) < 0.0
+        assert float(obs.lifted_configuration[hinge_q]) < 0.5
+        # Multi-DOF damping + spatial tendon slows the ball angular speed below initial 3 rad/s.
+        assert float(jnp.linalg.norm(obs.velocity[ball_v])) < 3.0
+
+
+def test_articulated_plant_refuses_static_height_fields_fail_closed() -> None:
+    """C5: plant refuses static heightfields across all policies (no silent fall-through)."""
+    body_names = RobotNameIDMap(("base", "drop"))
+    base_id = int(body_names.id_for_name("base"))
+    drop_id = int(body_names.id_for_name("drop"))
+    materials = RobotContactMaterialTable(
+        np.asarray([[0, 0]], dtype=np.int64),
+        np.asarray([0.8], dtype=np.float64),
+        np.asarray([0.6], dtype=np.float64),
+    )
+    hfield = HeightFieldGeometrySpec(
+        np.asarray([[0.0, 0.2], [0.1, 0.3]], dtype=np.float64),
+        row_scale=1.0,
+        column_scale=1.0,
+        height_scale=0.5,
+    )
+    collision = RobotCollisionGeometryPlan(
+        RobotNameIDMap(("ball",)),
+        (ArticulatedPrimitiveKind.SPHERE,),
+        np.asarray([drop_id], dtype=np.int64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.zeros((1, 3), dtype=np.float64),
+        np.asarray([0.1], dtype=np.float64),
+        np.asarray([0], dtype=np.int64),
+        materials=materials,
+        height_fields=(hfield,),
+        height_field_positions=np.asarray([[-0.5, -0.5, 0.0]], dtype=np.float64),
+        height_field_orientations=np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64),
+        height_field_material_ids=np.asarray([0], dtype=np.int64),
+    )
+    model = lower_native_robot_tree(
+        "hf_bot",
+        body_names,
+        np.asarray([10.0, 1.0], dtype=np.float64),
+        np.stack((np.eye(3), 0.02 * np.eye(3))),
+        np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0]), (2, 1)),
+        "base",
+        (NativeTreeJoint("drop_z", "prismatic", "base", "drop", axis=(0.0, 0.0, 1.0)),),
+        DimensionalScaleContract.si(),
+        RobotFramePlan(
+            RobotNameIDMap(("root_frame",)),
+            np.asarray([base_id], dtype=np.int64),
+            np.zeros((1, 3), dtype=np.float64),
+            np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64),
+        ),
+        collision=collision,
+    )
+    assert model.prepare().collision is not None
+    for policy in (
+        step_policy(),
+        VelocityLevelArticulatedStepPolicy(velocity_iterations=8, position_iterations=2),
+        TemporalGaussSeidelPolicy(
+            substeps=4, velocity_iterations=2, substep_pgs_iterations=2
+        ),
+    ):
+        plan = NativeArticulatedPlantPlan(
+            policy,
+            gravity=standard_gravity(),
+            actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+            activation_distance=0.05,
+            route_capacities=(0, 0, 0, 0, 0, 0),
+        )
+        with pytest.raises(ValueError, match="height_fields"):
+            prepare_articulated_plant(model, plan)
+
+
+def test_tgs_admissibility_fails_closed_on_broadphase_overflow_and_traversal_exhaustion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """M5: _tgs_admissibility fails closed on watermarks.any_overflow | traversal_exhausted."""
+    model = slider_model()
+    tgs_policy = TemporalGaussSeidelPolicy(
+        substeps=2, velocity_iterations=1, substep_pgs_iterations=1
+    )
+    plan = NativeArticulatedPlantPlan(
+        tgs_policy,
+        gravity=standard_gravity(),
+        actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
+        activation_distance=2.0,
+        search_backend="lbvh",
+        route_capacities=route_budget(model),
+        maximum_traversal_visits=LBVH_TRAVERSAL_VISITS,
+    )
+    plant = prepare_articulated_plant(model, plan)
+    tgs_step = plant.contact_step
+    assert isinstance(tgs_step, PreparedTGSArticulatedStep)
+    source = plant.initial_state.mechanics
+
+    baseline = _tgs_admissibility(tgs_step, source)
+    assert bool(baseline.successful)
+    assert int(baseline.status) == int(ArticulatedContactStepStatus.SUCCESS)
+
+    orig_search = type(tgs_step)._search
+    for flag_name in ("any_overflow", "traversal_exhausted"):
+
+        def _failing_search(
+            self_step: Any,
+            trajectory: Any,
+            inflation: Any,
+            /,
+            *,
+            _flag: str = flag_name,
+        ) -> tuple[Any, ContactCapacityWatermarks]:
+            epoch, wm = orig_search(self_step, trajectory, inflation)
+            assert bool(epoch.successful)
+            forced_wm = eqx.tree_at(
+                lambda w: getattr(w, _flag), wm, jnp.asarray(True, dtype=jnp.bool_)
+            )
+            return epoch, forced_wm
+
+        monkeypatch.setattr(type(tgs_step), "_search", _failing_search)
+        admiss = _tgs_admissibility(tgs_step, source)
+        assert not bool(admiss.successful)
+        assert int(admiss.status) == int(ArticulatedContactStepStatus.SEARCH_INCOMPLETE)
+    monkeypatch.setattr(type(tgs_step), "_search", orig_search)
+
+    # Real broadphase overflow: two spheres contacting a plane with vertex_plane capacity=1!
+    body_names = RobotNameIDMap(("base", "drop"))
+    base_id = int(body_names.id_for_name("base"))
+    drop_id = int(body_names.id_for_name("drop"))
+    materials = RobotContactMaterialTable(
+        np.asarray([[0, 0]], dtype=np.int64),
+        np.asarray([0.8], dtype=np.float64),
+        np.asarray([0.6], dtype=np.float64),
+    )
+    two_sphere_coll = RobotCollisionGeometryPlan(
+        RobotNameIDMap(("left_ball", "right_ball")),
+        (ArticulatedPrimitiveKind.SPHERE, ArticulatedPrimitiveKind.SPHERE),
+        np.asarray([drop_id, drop_id], dtype=np.int64),
+        np.asarray([[-0.2, 0.0, 0.0], [0.2, 0.0, 0.0]], dtype=np.float64),
+        np.asarray([[-0.2, 0.0, 0.0], [0.2, 0.0, 0.0]], dtype=np.float64),
+        np.asarray([0.1, 0.1], dtype=np.float64),
+        np.asarray([0, 0], dtype=np.int64),
+        materials=materials,
+        plane_names=RobotNameIDMap(("floor",)),
+        plane_normals=np.asarray([[0.0, 0.0, 1.0]], dtype=np.float64),
+        plane_offsets=np.asarray([0.0], dtype=np.float64),
+        plane_material_ids=np.asarray([0], dtype=np.int64),
+    )
+    two_sphere_model = lower_native_robot_tree(
+        "two_sphere",
+        body_names,
+        np.asarray([10.0, 1.0], dtype=np.float64),
+        np.stack((np.eye(3), 0.05 * np.eye(3))),
+        np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 0.1]], dtype=np.float64),
+        np.tile(np.asarray([1.0, 0.0, 0.0, 0.0]), (2, 1)),
+        "base",
+        (NativeTreeJoint("slide_z", "prismatic", "base", "drop", axis=(0.0, 0.0, 1.0)),),
+        DimensionalScaleContract.si(),
+        RobotFramePlan(
+            RobotNameIDMap(("root_frame",)),
+            np.asarray([base_id], dtype=np.int64),
+            np.zeros((1, 3), dtype=np.float64),
+            np.asarray([[1.0, 0.0, 0.0, 0.0]], dtype=np.float64),
+        ),
+        collision=two_sphere_coll,
+    )
+    tight_plan = NativeArticulatedPlantPlan(
+        tgs_policy,
+        gravity=standard_gravity(),
+        actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
+        activation_distance=0.5,
+        search_backend="exhaustive",
+        route_capacities=(0, 0, 0, 0, 1, 0),
+    )
+    tight_plant = prepare_articulated_plant(two_sphere_model, tight_plan)
+    tight_reset = tight_plant.reset(_keys(()), tight_plant.bind_parameters())
+    assert not bool(tight_reset.successful)
+    assert int(tight_reset.status) == int(ArticulatedContactStepStatus.SEARCH_INCOMPLETE)

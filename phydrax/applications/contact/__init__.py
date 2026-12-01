@@ -131,10 +131,13 @@ from ._cone_advanced import (
 )
 from ._cone_pgs import (
     AbstractFactoredContactResponse,
+    compute_active_slab_scales,
+    ConstrainedMassWhitenedContactResponse,
     ContactColoringPlan,
     MassWhitenedContactResponse,
     MatrixFreePGSContactSolverPlan,
     PGSLocalSolverKind,
+    PGSStageSchedule,
     PGSSweepOrder,
     solve_bilateral_block_subproblem,
     solve_box_block_subproblem,
@@ -142,6 +145,7 @@ from ._cone_pgs import (
     solve_coulomb_2d_disk_subproblem,
     solve_coulomb_3d_block_subproblem,
     solve_elliptic_cone_block_subproblem,
+    TongeActiveSlabPolicy,
 )
 from ._coupling import (
     CrossDiscretizationContactResult,
@@ -243,9 +247,12 @@ from ._manifold import (
     ContactManifoldPolicy,
     ContactManifoldState,
     ContactManifoldTransition,
+    GeometricPCMReductionPolicy,
+    GeometricPCMUpdateResult,
     record_contact_response,
     se3_midpoint_relative_displacement,
     update_contact_manifold,
+    update_geometric_pcm_manifold,
 )
 from ._materials import ContactMaterialPairTable, ContactPairParameters
 from ._mortar import (
@@ -384,12 +391,20 @@ from ._tangential_laws import (
     RateStateFrictionContactLaw,
     RegularizedCoulombContactLaw,
 )
+from ._tgs_step import (
+    PreparedTGSArticulatedStep,
+    TemporalGaussSeidelPolicy,
+    TGSArticulatedStepResult,
+    TGSArticulatedStepStatus,
+    TGSStepEvidence,
+)
 from ._transport_laws import (
     assemble_contact_fluxes,
     ContactFluxAssembly,
     CoupledContactTransportLaw,
 )
 from ._velocity_step import (
+    ArticulatedPassOrder,
     PreparedVelocityArticulatedStep,
     VelocityArticulatedStepResult,
     VelocityLevelArticulatedStepPolicy,
@@ -731,4 +746,17 @@ __all__ = [
     "solve_coulomb_2d_disk_subproblem",
     "solve_coulomb_3d_block_subproblem",
     "solve_elliptic_cone_block_subproblem",
+    "ArticulatedPassOrder",
+    "ConstrainedMassWhitenedContactResponse",
+    "GeometricPCMReductionPolicy",
+    "GeometricPCMUpdateResult",
+    "PGSStageSchedule",
+    "PreparedTGSArticulatedStep",
+    "TGSArticulatedStepResult",
+    "TGSArticulatedStepStatus",
+    "TGSStepEvidence",
+    "TemporalGaussSeidelPolicy",
+    "TongeActiveSlabPolicy",
+    "compute_active_slab_scales",
+    "update_geometric_pcm_manifold",
 ]

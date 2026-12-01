@@ -41,10 +41,15 @@ from ..._trainable import NonTrainableState
 from ...linalg import (
     AbstractLinearOperator,
     ArraySpace,
+    DenseLinearOperator,
     DualSpace,
+    FactorizationPolicy,
+    factorize,
+    FailurePolicy,
     LinearCapabilityError,
     OperatorCapabilities,
     OperatorProperties,
+    PreparedFactorization,
 )
 from ...typing import ConvertibleToArray
 from ._articulated_mass import (
@@ -997,25 +1002,255 @@ def _parse_local_jacobian_input(
     return _merge_endpoint_rows(j_l, l_dofs, l_mask, j_r, r_dofs, r_mask)
 
 
+def _normalize_sparse_dof_indices(
+    dof_indices: ConvertibleToArray, /
+) -> tuple[Array, bool, tuple[int, ...]]:
+    idx_raw = jnp.asarray(dof_indices)
+    if jnp.issubdtype(idx_raw.dtype, jnp.bool_) or not jnp.issubdtype(
+        idx_raw.dtype, jnp.integer
+    ):
+        raise TypeError("dof_indices must contain integer DOF indices.")
+    if idx_raw.ndim == 1:
+        return idx_raw[:, None].astype(jnp.int32), True, idx_raw.shape
+    if idx_raw.ndim == 2:
+        return idx_raw.astype(jnp.int32), False, idx_raw.shape
+    raise ValueError(f"dof_indices must be rank 1 or rank 2; got rank {idx_raw.ndim}.")
+
+
+def _normalize_sparse_dof_mask(
+    idx: Array,
+    dof_mask: ConvertibleToArray | None,
+    was_1d: bool,
+    nv: int,
+    /,
+) -> Array:
+    m, k = idx.shape
+    if dof_mask is None:
+        raw_mask = (idx >= 0) & (idx < nv)
+    else:
+        mask_arr = jnp.asarray(dof_mask, dtype=jnp.bool_)
+        if was_1d and mask_arr.ndim == 1 and mask_arr.shape == (m,):
+            mask_arr = mask_arr[:, None]
+        if mask_arr.shape != (m, k):
+            raise ValueError(f"dof_mask must have shape {(m, k)}; got {mask_arr.shape}.")
+        raw_mask = mask_arr & (idx >= 0) & (idx < nv)
+    if not isinstance(idx, jax_core.Tracer):
+        host_idx = np.asarray(idx, dtype=np.int64)
+        if dof_mask is None:
+            bad = (host_idx < -1) | (host_idx >= nv)
+        else:
+            host_mask = np.asarray(dof_mask, dtype=np.bool_)
+            if was_1d and host_mask.ndim == 1:
+                host_mask = host_mask[:, None]
+            bad = host_mask & ((host_idx < 0) | (host_idx >= nv))
+        if np.any(bad):
+            raise ValueError(
+                f"Active dof_indices entries must lie in [0, {nv}) (or -1 when unmasked)."
+            )
+    return raw_mask
+
+
+def _normalize_sparse_dof_weights(
+    dof_weights: ConvertibleToArray | None,
+    m: int,
+    k: int,
+    was_1d: bool,
+    raw_idx_shape: tuple[int, ...],
+    dtype: np.dtype,
+    /,
+) -> Array:
+    if dof_weights is None:
+        return jnp.ones((m, 1, k), dtype=dtype)
+    w_raw = jnp.asarray(dof_weights, dtype=dtype)
+    if w_raw.ndim == 1 and w_raw.shape == (m,) and k == 1:
+        return w_raw[:, None, None]
+    if w_raw.ndim == 2 and w_raw.shape == (m, k):
+        return w_raw[:, None, :]
+    if w_raw.ndim == 2 and w_raw.shape[0] == m and k == 1 and was_1d:
+        return w_raw[:, :, None]
+    if w_raw.ndim == 3 and w_raw.shape[0] == m and w_raw.shape[2] == k:
+        return w_raw
+    raise ValueError(
+        f"dof_weights shape {w_raw.shape} is incompatible with dof_indices "
+        f"shape {raw_idx_shape}."
+    )
+
+
+def _normalize_sparse_dof_inputs(
+    sparse_mass: PreparedSparseArticulatedMass,
+    dof_indices: ConvertibleToArray,
+    dof_weights: ConvertibleToArray | None,
+    dof_mask: ConvertibleToArray | None,
+    valid: ConvertibleToArray | None,
+    /,
+) -> tuple[Array, Array, Array, Array]:
+    """Validate and normalize sparse DOF whitening inputs to ``(m, k)`` / ``(m, w, k)``."""
+
+    dtype = sparse_mass.velocity_space.dtype
+    nv = sparse_mass.nv
+    idx, was_1d, raw_idx_shape = _normalize_sparse_dof_indices(dof_indices)
+    m, k = idx.shape
+    raw_mask = _normalize_sparse_dof_mask(idx, dof_mask, was_1d, nv)
+    if valid is None:
+        valid_mask = jnp.ones((m,), dtype=jnp.bool_)
+    else:
+        valid_mask = jnp.asarray(valid, dtype=jnp.bool_)
+        if valid_mask.shape != (m,):
+            raise ValueError(f"valid must have shape {(m,)}; got {valid_mask.shape}.")
+    weights = _normalize_sparse_dof_weights(
+        dof_weights, m, k, was_1d, raw_idx_shape, dtype
+    )
+    return idx, weights, raw_mask, valid_mask
+
+
+def _whiten_sparse_dof_rows(
+    sparse_mass: PreparedSparseArticulatedMass,
+    dof_indices: ConvertibleToArray,
+    dof_weights: ConvertibleToArray | None,
+    dof_mask: ConvertibleToArray | None,
+    valid: ConvertibleToArray | None,
+    /,
+) -> MassWhitenedRows:
+    """Whiten sparse DOF-indexed rows directly in ``O(m * k * depth)``."""
+
+    topo = sparse_mass.topology
+    idx, weights, slot_mask, valid_mask = _normalize_sparse_dof_inputs(
+        sparse_mass, dof_indices, dof_weights, dof_mask, valid
+    )
+    m, width, k = weights.shape
+    dtype = weights.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    active_slot = slot_mask & valid_mask[:, None]
+    if m == 0 or k == 0 or topo.nv == 0 or topo.max_depth == 0:
+        return MassWhitenedRows(
+            jnp.zeros((m, width, 0), dtype=dtype),
+            jnp.full((m, 0), -1, dtype=jnp.int32),
+            jnp.zeros((m, 0), dtype=jnp.bool_),
+            jnp.zeros((m, width, width), dtype=dtype),
+            valid_mask,
+            topo.nv,
+            sparse_mass.finite & jnp.all(jnp.isfinite(weights)),
+        )
+
+    safe_orig = jnp.clip(idx, 0, topo.nv - 1)
+    perm_dofs = topo.inv_perm_array[safe_orig]
+    anc_dofs = topo.ancestor_dofs[perm_dofs]
+    anc_mask = topo.ancestor_mask[perm_dofs] & active_slot[:, :, None]
+    l_inv = jnp.where(anc_mask, sparse_mass.inverse_cholesky_columns[perm_dofs], zero)
+    w_eff = jnp.where(active_slot[:, None, :], weights, zero)
+    depth = topo.max_depth
+
+    if k == 1:
+        z_values = w_eff[:, :, 0, None] * l_inv[:, None, 0, :]
+        z_mask = anc_mask[:, 0, :]
+        z_dofs = jnp.where(z_mask, anc_dofs[:, 0, :], jnp.asarray(-1, dtype=jnp.int32))
+    else:
+        cand_len = k * depth
+        cand_vals = contract("mwk,mkd->mwkd", w_eff, l_inv).reshape((m, width, cand_len))
+        cand_dofs = anc_dofs.reshape((m, cand_len))
+        cand_mask = anc_mask.reshape((m, cand_len))
+        if cand_len <= topo.nv:
+            same = (
+                (cand_dofs[:, :, None] == cand_dofs[:, None, :])
+                & cand_mask[:, :, None]
+                & cand_mask[:, None, :]
+            )
+            earlier = (
+                jnp.arange(cand_len, dtype=jnp.int32)[:, None]
+                < jnp.arange(cand_len, dtype=jnp.int32)[None, :]
+            )
+            keep = cand_mask & ~jnp.any(same & earlier[None, :, :], axis=1)
+            z_values = contract("mwv,muv->mwu", cand_vals, same.astype(dtype))
+            z_values = jnp.where(keep[:, None, :], z_values, zero)
+            z_dofs = jnp.where(keep, cand_dofs, jnp.asarray(-1, dtype=jnp.int32))
+            z_mask = keep
+        else:
+            safe_cand = jnp.clip(cand_dofs, 0, topo.nv - 1)
+            vals_masked = jnp.where(cand_mask[:, None, :], cand_vals, zero)
+            row_idx = jnp.arange(m, dtype=jnp.int32)[:, None]
+            z_dense = (
+                jnp.zeros((m, topo.nv, width), dtype=dtype)
+                .at[row_idx, safe_cand]
+                .add(jnp.swapaxes(vals_masked, 1, 2))
+            )
+            z_values = jnp.swapaxes(z_dense, 1, 2)
+            z_mask = (
+                jnp.zeros((m, topo.nv), dtype=jnp.bool_)
+                .at[row_idx, safe_cand]
+                .max(cand_mask)
+            )
+            all_dofs = jnp.broadcast_to(
+                jnp.arange(topo.nv, dtype=jnp.int32)[None, :], (m, topo.nv)
+            )
+            z_dofs = jnp.where(z_mask, all_dofs, jnp.asarray(-1, dtype=jnp.int32))
+
+    diag_blocks = contract("mwk,mjk->mwj", z_values, z_values)
+    finite = (
+        sparse_mass.finite
+        & jnp.all(jnp.isfinite(weights))
+        & jnp.all(jnp.isfinite(z_values))
+        & jnp.all(jnp.isfinite(diag_blocks))
+    )
+    return MassWhitenedRows(
+        z_values,
+        z_dofs,
+        z_mask,
+        diag_blocks,
+        valid_mask,
+        topo.nv,
+        finite,
+    )
+
+
 def whiten_constraint_rows(
     sparse_mass: PreparedSparseArticulatedMass,
-    left_body_indices: ConvertibleToArray,
-    right_body_indices: ConvertibleToArray,
+    left_body_indices: ConvertibleToArray | None = None,
+    right_body_indices: ConvertibleToArray | None = None,
     local_body_jacobians: (
         ConvertibleToArray | tuple[ConvertibleToArray, ConvertibleToArray] | None
     ) = None,
     /,
     *,
     generalized_jacobians: ConvertibleToArray | None = None,
+    dof_indices: ConvertibleToArray | None = None,
+    dof_weights: ConvertibleToArray | None = None,
+    dof_mask: ConvertibleToArray | None = None,
     valid: ConvertibleToArray | None = None,
 ) -> MassWhitenedRows:
-    """Compute ancestor-sparse mass-whitened rows ``Z_i = J_i Pᵀ L⁻ᵀ`` in ``O(m * depth)``."""
+    """Compute ancestor-sparse mass-whitened rows ``Z_i = J_i Pᵀ L⁻ᵀ`` in ``O(m * depth)``.
+
+    Provide exactly one Jacobian source:
+
+    * ``local_body_jacobians`` with ``(left_body_indices, right_body_indices)``
+      for contact/body constraints;
+    * ``generalized_jacobians`` ``(m, w, nv)`` with body endpoints; or
+    * ``dof_indices`` (with optional ``dof_weights`` and ``dof_mask``) for
+      sparse DOF-space constraints (stops, drives, joint friction, velocity
+      limits, fixed tendons, mimic couplings) without materializing ``nv``.
+    """
 
     if not isinstance(sparse_mass, PreparedSparseArticulatedMass):
         raise TypeError("sparse_mass must be PreparedSparseArticulatedMass.")
-    if (local_body_jacobians is None) == (generalized_jacobians is None):
+    source_count = (
+        int(local_body_jacobians is not None)
+        + int(generalized_jacobians is not None)
+        + int(dof_indices is not None)
+    )
+    if source_count != 1:
         raise ValueError(
-            "Provide exactly one of local_body_jacobians or generalized_jacobians."
+            "Provide exactly one of local_body_jacobians, generalized_jacobians, "
+            "or dof_indices."
+        )
+    if dof_indices is not None:
+        return _whiten_sparse_dof_rows(
+            sparse_mass, dof_indices, dof_weights, dof_mask, valid
+        )
+    if dof_weights is not None or dof_mask is not None:
+        raise ValueError("dof_weights and dof_mask require dof_indices.")
+    if left_body_indices is None or right_body_indices is None:
+        raise ValueError(
+            "left_body_indices and right_body_indices are required for body or "
+            "generalized Jacobian whitening."
         )
     topo = sparse_mass.topology
     left_idx = _validate_endpoint_indices(
@@ -1041,7 +1276,8 @@ def whiten_constraint_rows(
     else:
         if local_body_jacobians is None:
             raise ValueError(
-                "Provide exactly one of local_body_jacobians or generalized_jacobians."
+                "Provide exactly one of local_body_jacobians, generalized_jacobians, "
+                "or dof_indices."
             )
         j_row, row_dofs, row_mask = _parse_local_jacobian_input(
             sparse_mass, left_idx, right_idx, local_body_jacobians
@@ -1098,11 +1334,358 @@ def whiten_constraint_rows(
     )
 
 
+@final
+class ConstrainedMassWhitenedRows(StrictModule):
+    """Woodbury low-rank bilateral Schur coupling on whitened rows.
+
+    Represents the exact bilateral-constrained Delassus response
+
+        W_c = Z Zᵀ - (Z Z_Bᵀ) S_reg⁻¹ (Z_B Zᵀ) = Z Zᵀ - C Vᵀ
+
+    with ``C = Z Z_Bᵀ`` and ``V = C S_reg⁻¹`` of shape ``(m, w, r_B)``.
+    Maintaining factored state ``(y, v_state) = (Zᵀ p, Vᵀ p)`` evaluates
+    ``(W_c p)_i`` and applies incremental impulse updates in ``O(depth + r_B)``.
+    """
+
+    rows: MassWhitenedRows
+    schur_coupling: Array
+    schur_solved: Array
+    diagonal_blocks: Array
+    bilateral_successful: Array
+    finite: Array
+
+    @property
+    def contact_count(self) -> int:
+        return self.rows.contact_count
+
+    @property
+    def width(self) -> int:
+        return self.rows.width
+
+    @property
+    def dof_count(self) -> int:
+        return self.rows.dof_count
+
+    @property
+    def max_row_nnz(self) -> int:
+        return self.rows.max_row_nnz
+
+    @property
+    def bilateral_count(self) -> int:
+        return self.schur_coupling.shape[2]
+
+    @property
+    def valid(self) -> Array:
+        return self.rows.valid
+
+    def _active_z(self, /) -> tuple[Array, Array]:
+        rows = self.rows
+        dtype = rows.z_values.dtype
+        safe_dofs = jnp.clip(rows.z_dofs, 0, max(rows.dof_count - 1, 0))
+        active = rows.z_mask & rows.valid[:, None]
+        z_eff = jnp.where(
+            active[:, None, :], rows.z_values, jnp.asarray(0.0, dtype=dtype)
+        )
+        return safe_dofs, z_eff
+
+    def initial_state(self, impulse: ArrayLike, /) -> tuple[Array, Array]:
+        """Compute factored state ``(Zᵀ p, Vᵀ p)`` in ``O(m * (depth + r_B))``."""
+
+        rows = self.rows
+        dtype = rows.z_values.dtype
+        p = jnp.where(
+            rows.valid[:, None],
+            jnp.asarray(impulse, dtype=dtype),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        y = jnp.zeros((rows.dof_count,), dtype=dtype)
+        if rows.contact_count > 0 and rows.dof_count > 0 and rows.max_row_nnz > 0:
+            safe_dofs, z_eff = self._active_z()
+            contrib = contract("mwk,mw->mk", z_eff, p)
+            y = y.at[safe_dofs.reshape((-1,))].add(contrib.reshape((-1,)))
+        if rows.contact_count > 0 and self.bilateral_count > 0:
+            v_state = contract("mwb,mw->b", self.schur_solved, p)
+        else:
+            v_state = jnp.zeros((self.bilateral_count,), dtype=dtype)
+        return y, v_state
+
+    def block_velocity(self, state: tuple[Array, Array], block_index: Array, /) -> Array:
+        """Evaluate ``(W_c p)_i`` in ``O(depth + r_B)``."""
+
+        rows = self.rows
+        dtype = rows.z_values.dtype
+        y, v_state = state
+        if rows.dof_count == 0 or rows.max_row_nnz == 0:
+            base = jnp.zeros((rows.width,), dtype=dtype)
+        else:
+            safe_dofs_i = jnp.clip(rows.z_dofs[block_index], 0, rows.dof_count - 1)
+            active_i = rows.z_mask[block_index] & rows.valid[block_index]
+            z_i = jnp.where(
+                active_i[None, :],
+                rows.z_values[block_index],
+                jnp.asarray(0.0, dtype=dtype),
+            )
+            base = contract("wk,k->w", z_i, y[safe_dofs_i])
+        if self.bilateral_count == 0:
+            return base
+        return base - contract("wb,b->w", self.schur_coupling[block_index], v_state)
+
+    def update_state(
+        self,
+        state: tuple[Array, Array],
+        block_index: Array,
+        impulse_delta: ArrayLike,
+        /,
+    ) -> tuple[Array, Array]:
+        """Update factored state ``(y, v_state)`` for ``Delta p_i`` in ``O(depth + r_B)``."""
+
+        rows = self.rows
+        dtype = rows.z_values.dtype
+        y, v_state = state
+        dp = jnp.where(
+            rows.valid[block_index],
+            jnp.asarray(impulse_delta, dtype=dtype),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        if rows.dof_count > 0 and rows.max_row_nnz > 0:
+            safe_dofs_i = jnp.clip(rows.z_dofs[block_index], 0, rows.dof_count - 1)
+            active_i = rows.z_mask[block_index] & rows.valid[block_index]
+            z_i = jnp.where(
+                active_i[None, :],
+                rows.z_values[block_index],
+                jnp.asarray(0.0, dtype=dtype),
+            )
+            y = y.at[safe_dofs_i].add(contract("wk,w->k", z_i, dp))
+        if self.bilateral_count > 0:
+            v_state = v_state + contract("wb,w->b", self.schur_solved[block_index], dp)
+        return y, v_state
+
+    def batch_velocities(
+        self, state: tuple[Array, Array], block_indices: Array, /
+    ) -> Array:
+        """Evaluate ``(W_c p)_i`` for a batch of block indices."""
+
+        rows = self.rows
+        dtype = rows.z_values.dtype
+        y, v_state = state
+        if rows.dof_count == 0 or rows.max_row_nnz == 0:
+            base = jnp.zeros((block_indices.shape[0], rows.width), dtype=dtype)
+        else:
+            safe_dofs_b = jnp.clip(rows.z_dofs[block_indices], 0, rows.dof_count - 1)
+            active_b = rows.z_mask[block_indices] & rows.valid[block_indices, None]
+            z_b = jnp.where(
+                active_b[:, None, :],
+                rows.z_values[block_indices],
+                jnp.asarray(0.0, dtype=dtype),
+            )
+            base = contract("bwk,bk->bw", z_b, y[safe_dofs_b])
+        if self.bilateral_count == 0:
+            return base
+        return base - contract("bwr,r->bw", self.schur_coupling[block_indices], v_state)
+
+    def update_state_batch(
+        self,
+        state: tuple[Array, Array],
+        block_indices: Array,
+        impulse_deltas: ArrayLike,
+        /,
+    ) -> tuple[Array, Array]:
+        """Update factored state ``(y, v_state)`` for a batch of impulse deltas."""
+
+        rows = self.rows
+        dtype = rows.z_values.dtype
+        y, v_state = state
+        dp = jnp.where(
+            rows.valid[block_indices, None],
+            jnp.asarray(impulse_deltas, dtype=dtype),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        if rows.dof_count > 0 and rows.max_row_nnz > 0:
+            safe_dofs_b = jnp.clip(rows.z_dofs[block_indices], 0, rows.dof_count - 1)
+            active_b = rows.z_mask[block_indices] & rows.valid[block_indices, None]
+            z_b = jnp.where(
+                active_b[:, None, :],
+                rows.z_values[block_indices],
+                jnp.asarray(0.0, dtype=dtype),
+            )
+            contrib = contract("bwk,bw->bk", z_b, dp)
+            y = y.at[safe_dofs_b.reshape((-1,))].add(contrib.reshape((-1,)))
+        if self.bilateral_count > 0:
+            v_state = v_state + contract(
+                "bwr,bw->r", self.schur_solved[block_indices], dp
+            )
+        return y, v_state
+
+    def apply_response(self, impulse: ArrayLike, /) -> Array:
+        """Apply ``W_c p = Z Zᵀ p - C Vᵀ p`` in ``O(m * (depth + r_B))``."""
+
+        rows = self.rows
+        dtype = rows.z_values.dtype
+        if rows.contact_count == 0:
+            return jnp.zeros((0, rows.width), dtype=dtype)
+        y, v_state = self.initial_state(impulse)
+        if rows.dof_count == 0 or rows.max_row_nnz == 0:
+            base = jnp.zeros((rows.contact_count, rows.width), dtype=dtype)
+        else:
+            safe_dofs, z_eff = self._active_z()
+            base = contract("mwk,mk->mw", z_eff, y[safe_dofs])
+        if self.bilateral_count == 0:
+            return base
+        return base - contract("mwb,b->mw", self.schur_coupling, v_state)
+
+
+def _resolve_schur_factorization(
+    schur_factorization: PreparedFactorization | None,
+    schur_matrix: ConvertibleToArray | None,
+    r_b: int,
+    dtype: np.dtype,
+    /,
+) -> tuple[PreparedFactorization | None, Array]:
+    if schur_factorization is not None:
+        if not isinstance(schur_factorization, PreparedFactorization):
+            raise TypeError("schur_factorization must be PreparedFactorization or None.")
+        rank_ok = (
+            schur_factorization.rank() == r_b
+            if schur_factorization.capabilities.rank
+            else jnp.asarray(True, dtype=jnp.bool_)
+        )
+        return schur_factorization, rank_ok
+    if schur_matrix is None:
+        raise ValueError(
+            "Provide either schur_factorization or schur_matrix when r_B > 0."
+        )
+    s_arr = jnp.asarray(schur_matrix, dtype=dtype)
+    if s_arr.shape != (r_b, r_b):
+        raise ValueError(f"schur_matrix must have shape {(r_b, r_b)}; got {s_arr.shape}.")
+    s_sym = 0.5 * (s_arr + s_arr.T)
+    s_finite = jnp.all(jnp.isfinite(s_sym))
+    safe_s = jnp.where(s_finite, s_sym, jnp.eye(r_b, dtype=dtype))
+    operator = DenseLinearOperator(
+        safe_s,
+        properties=OperatorProperties(
+            self_adjoint=True,
+            positive_definite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_definite": "construction",
+            },
+        ),
+    )
+    factor = factorize(
+        operator,
+        FactorizationPolicy("cholesky", failure=FailurePolicy("status")),
+    )
+    return factor, s_finite & (factor.rank() == r_b)
+
+
+def whitened_schur_update(
+    rows: MassWhitenedRows,
+    sparse_mass: PreparedSparseArticulatedMass,
+    bilateral_jacobian: ConvertibleToArray,
+    schur_factorization: PreparedFactorization | None = None,
+    /,
+    *,
+    schur_matrix: ConvertibleToArray | None = None,
+    bilateral_successful: ArrayLike = True,
+) -> ConstrainedMassWhitenedRows:
+    """Compute exact Woodbury low-rank bilateral Schur coupling on whitened rows.
+
+    Given sparse whitened rows ``Z = J Pᵀ L⁻ᵀ`` and bilateral constraints
+    ``J_B`` with regularized Schur factor ``S_reg = J_B M̃⁻¹ J_Bᵀ + diag(R)``,
+    evaluates ``Z_B = J_B Pᵀ L⁻ᵀ``, ``C = Z Z_Bᵀ`` in ``O(m * depth * r_B)``,
+    and ``V = C S_reg⁻¹`` so ``W_c = Z Zᵀ - C Vᵀ = J M_c⁻¹ Jᵀ`` executes in
+    ``O(m * (depth + r_B))`` with exact updated diagonal blocks.
+    """
+
+    if not isinstance(rows, MassWhitenedRows):
+        raise TypeError("rows must be MassWhitenedRows.")
+    if not isinstance(sparse_mass, PreparedSparseArticulatedMass):
+        raise TypeError("sparse_mass must be PreparedSparseArticulatedMass.")
+    if rows.dof_count != sparse_mass.nv:
+        raise ValueError(
+            f"rows dof_count ({rows.dof_count}) must match sparse_mass nv ({sparse_mass.nv})."
+        )
+    dtype = np.dtype(rows.z_values.dtype)
+    m = rows.contact_count
+    width = rows.width
+    nv = sparse_mass.nv
+    j_b = jnp.asarray(bilateral_jacobian, dtype=dtype)
+    if j_b.ndim != 2 or j_b.shape[1] != nv:
+        raise ValueError(
+            f"bilateral_jacobian must have shape (r_B, {nv}); got {j_b.shape}."
+        )
+    r_b = j_b.shape[0]
+    bil_flag = jnp.asarray(bilateral_successful, dtype=jnp.bool_)
+    if bil_flag.ndim != 0:
+        raise ValueError("bilateral_successful must be scalar.")
+    zero = jnp.asarray(0.0, dtype=dtype)
+
+    if r_b == 0 or m == 0 or nv == 0 or rows.max_row_nnz == 0:
+        empty_c = jnp.zeros((m, width, r_b), dtype=dtype)
+        return ConstrainedMassWhitenedRows(
+            rows,
+            empty_c,
+            empty_c,
+            rows.diagonal_blocks,
+            bil_flag & sparse_mass.successful,
+            rows.finite & sparse_mass.finite & jnp.all(jnp.isfinite(j_b)),
+        )
+
+    factor, factor_ok = _resolve_schur_factorization(
+        schur_factorization, schur_matrix, r_b, dtype
+    )
+    # Z_B^T = L^{-1} P J_B^T of shape (nv, r_B)
+    z_b_t = sparse_mass.solve_L(j_b.T[sparse_mass.topology.perm_array])
+    safe_dofs = jnp.clip(rows.z_dofs, 0, nv - 1)
+    active = rows.z_mask & rows.valid[:, None]
+    z_eff = jnp.where(active[:, None, :], rows.z_values, zero)
+    zb_gathered = z_b_t[safe_dofs]  # (m, row_nnz, r_B)
+    c_raw = contract("mwk,mkb->mwb", z_eff, zb_gathered)
+    c_flat = c_raw.reshape((m * width, r_b))
+    if factor is None:
+        v_raw = jnp.zeros_like(c_raw)
+        solve_ok = jnp.asarray(False, dtype=jnp.bool_)
+    else:
+
+        def _solve_one(vec: Array) -> tuple[Array, Array]:
+            solve_res = factor.solve(vec)
+            return solve_res.value.astype(dtype), solve_res.successful
+
+        v_flat, solve_flags = jax.vmap(_solve_one)(c_flat)
+        v_raw = v_flat.reshape((m, width, r_b))
+        solve_ok = factor_ok & jnp.all(solve_flags)
+
+    finite_raw = (
+        rows.finite
+        & sparse_mass.finite
+        & jnp.all(jnp.isfinite(j_b))
+        & jnp.all(jnp.isfinite(z_b_t))
+        & jnp.all(jnp.isfinite(c_raw))
+        & jnp.all(jnp.isfinite(v_raw))
+    )
+    effective_ok = bil_flag & sparse_mass.successful & solve_ok & finite_raw
+    schur_coupling = jnp.where(effective_ok, c_raw, zero)
+    schur_solved = jnp.where(effective_ok, v_raw, zero)
+    correction = contract("mwb,mjb->mwj", schur_coupling, schur_solved)
+    diag_raw = rows.diagonal_blocks - correction
+    diag_blocks = 0.5 * (diag_raw + jnp.swapaxes(diag_raw, -1, -2))
+    return ConstrainedMassWhitenedRows(
+        rows,
+        schur_coupling,
+        schur_solved,
+        diag_blocks,
+        effective_ok,
+        finite_raw & jnp.all(jnp.isfinite(diag_blocks)),
+    )
+
+
 __all__ = [
     "ArticulatedSparseTopology",
+    "ConstrainedMassWhitenedRows",
     "MassWhitenedRows",
     "PreparedSparseArticulatedMass",
     "SparseArticulatedInverseMassOperator",
     "prepare_sparse_articulated_mass",
     "whiten_constraint_rows",
+    "whitened_schur_update",
 ]

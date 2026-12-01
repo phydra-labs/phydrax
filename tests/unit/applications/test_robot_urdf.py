@@ -12,11 +12,22 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from phydrax.applications.robotics._native_model import (
+    RobotContactMaterialTable,
+)
 from phydrax.applications.robotics._urdf import (
+    _triangulate_native_mesh,
     parse_urdf_file,
     parse_urdf_text,
+    URDFCollisionPolicy,
     URDFImportError,
 )
+from phydrax.discretization.contact._articulated_geometry import (
+    ArticulatedPrimitiveKind,
+)
+from phydrax.discretization.spatial._sdf_subgrid import QuantizedSubgridSDFPlan
+from phydrax.geometry import TriangleMesh
+from phydrax.interchange._mesh_table import NativeCellBlock, NativeMeshData
 from phydrax.interchange._report import AdapterStatus
 
 
@@ -719,3 +730,430 @@ def test_urdf_mixed_floating_and_planar_joints_raises_structured_import_error() 
     prepared = dual.model.prepare()
     assert prepared.articulation.nq == 6
     assert prepared.articulation.nv == 6
+
+
+def _cube_mesh(half_extent: float = 0.2) -> TriangleMesh:
+    h = half_extent
+    verts = np.asarray(
+        [
+            [-h, -h, -h],
+            [h, -h, -h],
+            [h, h, -h],
+            [-h, h, -h],
+            [-h, -h, h],
+            [h, -h, h],
+            [h, h, h],
+            [-h, h, h],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.asarray(
+        [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ],
+        dtype=np.int32,
+    )
+    return TriangleMesh(verts, faces)
+
+
+def _l_prism_mesh() -> TriangleMesh:
+    poly = np.asarray(
+        [[0.0, 0.0], [0.4, 0.0], [0.4, 0.2], [0.2, 0.2], [0.2, 0.4], [0.0, 0.4]],
+        dtype=np.float64,
+    )
+    bottom = np.column_stack((poly, np.full((6,), -0.1, dtype=np.float64)))
+    top = np.column_stack((poly, np.full((6,), 0.1, dtype=np.float64)))
+    verts = np.vstack((bottom, top))
+    tris: list[tuple[int, int, int]] = [
+        (0, 2, 1),
+        (0, 3, 2),
+        (0, 4, 3),
+        (0, 5, 4),
+        (6, 7, 8),
+        (6, 8, 9),
+        (6, 9, 10),
+        (6, 10, 11),
+    ]
+    for idx in range(6):
+        nxt = (idx + 1) % 6
+        tris.append((idx, nxt, nxt + 6))
+        tris.append((idx, nxt + 6, idx + 6))
+    return TriangleMesh(verts, np.asarray(tris, dtype=np.int32))
+
+
+def _write_ascii_stl(path: Path, mesh: TriangleMesh) -> None:
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    faces = np.asarray(mesh.faces, dtype=np.int32)
+    lines = ["solid box"]
+    for i0, i1, i2 in faces.tolist():
+        v0, v1, v2 = verts[i0], verts[i1], verts[i2]
+        n = np.cross(v1 - v0, v2 - v0)
+        n = n / max(float(np.linalg.norm(n)), 1.0e-12)
+        lines.append(f"  facet normal {n[0]:.12g} {n[1]:.12g} {n[2]:.12g}")
+        lines.append("    outer loop")
+        for v in (v0, v1, v2):
+            lines.append(f"      vertex {v[0]:.12g} {v[1]:.12g} {v[2]:.12g}")
+        lines.append("    endloop")
+        lines.append("  endfacet")
+    lines.append("endsolid box")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _single_material_table() -> RobotContactMaterialTable:
+    return RobotContactMaterialTable(
+        np.asarray([[0, 0]], dtype=np.int64),
+        np.asarray([0.8], dtype=np.float64),
+        np.asarray([0.6], dtype=np.float64),
+    )
+
+
+def test_urdf_box_cylinder_and_se3_origin_collision_lowering() -> None:
+    half_pi = 0.5 * float(np.pi)
+    xml = f"""
+    <robot name="shapes_arm">
+      <link name="base">
+        <inertial>
+          <mass value="5.0"/>
+          <inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/>
+        </inertial>
+        <collision name="pedestal_cyl">
+          <origin xyz="0 0 0.2" rpy="{half_pi} 0 0"/>
+          <geometry><cylinder radius="0.06" length="0.3"/></geometry>
+        </collision>
+      </link>
+      <link name="tool">
+        <inertial>
+          <origin xyz="0.1 0 0" rpy="0 0 {half_pi}"/>
+          <mass value="2.0"/>
+          <inertia ixx="0.2" ixy="0" ixz="0" iyy="0.3" iyz="0" izz="0.4"/>
+        </inertial>
+        <collision name="paddle_box">
+          <origin xyz="0.3 0.1 -0.05" rpy="0 0 {half_pi}"/>
+          <geometry><box size="0.4 0.2 0.1"/></geometry>
+        </collision>
+      </link>
+      <joint name="shoulder" type="revolute">
+        <parent link="base"/><child link="tool"/>
+        <origin xyz="0 0 1" rpy="0 0 0"/>
+        <axis xyz="0 1 0"/>
+        <limit lower="-1" upper="1" effort="20" velocity="3"/>
+      </joint>
+    </robot>
+    """
+    policy = URDFCollisionPolicy(
+        _single_material_table(),
+        {"base": 0, "tool": 0},
+        exclude_jointed_links=True,
+    )
+    adaptation = parse_urdf_text(xml, root_policy="fixed_world", collision=policy)
+    model = adaptation.model
+    assert adaptation.report.status == AdapterStatus.LOSSLESS
+    assert adaptation.report.valid
+    assert model.collision is not None
+    assert "body-attached-convex-core-collision" in model.manifest.capabilities
+
+    coll = model.collision
+    assert coll.names.names == ("base/collision/0", "tool/collision/0")
+    assert coll.kinds == (
+        ArticulatedPrimitiveKind.CYLINDER,
+        ArticulatedPrimitiveKind.BOX,
+    )
+    assert coll.convex_cores is not None
+    assert coll.local_orientations is not None
+
+    # Index 0: pedestal_cyl on base has rpy (+90 deg, 0, 0) -> q_x(+90 deg) = (sqrt(0.5), sqrt(0.5), 0, 0).
+    np.testing.assert_allclose(
+        np.asarray(coll.local_first[0]), [0.0, 0.0, 0.2], atol=1.0e-12
+    )
+    np.testing.assert_allclose(
+        np.asarray(coll.local_orientations[0]),
+        [np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0],
+        atol=1.0e-12,
+    )
+    # Index 1: Phydrax URDF body frame stays aligned with the link frame and translates
+    # to COM (0.1, 0, 0), so paddle_box at (0.3, 0.1, -0.05) with rpy (0, 0, +90 deg)
+    # sits at (0.2, 0.1, -0.05) with local orientation q_z(+90 deg).
+    np.testing.assert_allclose(
+        np.asarray(coll.local_first[1]), [0.2, 0.1, -0.05], atol=1.0e-12
+    )
+    np.testing.assert_allclose(
+        np.asarray(coll.local_orientations[1]),
+        [np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)],
+        atol=1.0e-12,
+    )
+
+    # Cylinder core (index 0) packs (r, r, hh) = (0.06, 0.06, 0.15) along local Z;
+    # Box core (index 1) packs half-extents (0.2, 0.1, 0.05).
+    np.testing.assert_allclose(
+        np.asarray(coll.convex_cores.half_extents[0]), [0.06, 0.06, 0.15], atol=1.0e-14
+    )
+    np.testing.assert_allclose(
+        np.asarray(coll.convex_cores.half_extents[1]), [0.2, 0.1, 0.05], atol=1.0e-14
+    )
+
+    ev_by_name = {ev.source_name: ev for ev in adaptation.evidence.collisions}
+    assert ev_by_name["paddle_box"].shape_kind == ArticulatedPrimitiveKind.BOX
+    assert ev_by_name["paddle_box"].box_size_m == (0.4, 0.2, 0.1)
+    assert ev_by_name["pedestal_cyl"].shape_kind == ArticulatedPrimitiveKind.CYLINDER
+    assert ev_by_name["pedestal_cyl"].cylinder_length_m == pytest.approx(0.3)
+
+    prepared = model.prepare()
+    assert prepared.collision is not None
+    assert prepared.collision.convex_cores is not None
+    assert prepared.collision.local_orientations is not None
+
+
+def test_urdf_mesh_collision_reject_convex_hull_and_subgrid_sdf(
+    tmp_path: Path,
+) -> None:
+    cube = _cube_mesh(0.2)
+    l_prism = _l_prism_mesh()
+    mesh_xml = """
+    <robot name="mesh_bot">
+      <link name="base">
+        <inertial>
+          <mass value="4.0"/>
+          <inertia ixx="1" ixy="0" ixz="0" iyy="1" iyz="0" izz="1"/>
+        </inertial>
+        <collision name="mesh_geom">
+          <origin xyz="0.1 -0.2 0.3" rpy="0 0 0"/>
+          <geometry><mesh filename="part.stl" scale="1.0 0.5 1.0"/></geometry>
+        </collision>
+      </link>
+    </robot>
+    """
+    # 1) Default mesh_collision="reject" refuses unwaivably.
+    reject_policy = URDFCollisionPolicy(_single_material_table(), {"base": 0})
+    with pytest.raises(URDFImportError) as rejected:
+        parse_urdf_text(
+            mesh_xml,
+            root_policy="fixed_world",
+            collision=reject_policy,
+            waived_loss_paths=("/robot/links/base/collision/0/geometry/mesh",),
+        )
+    assert rejected.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
+
+    # 2) Convex mesh with mesh_collision="convex-hull" lowers losslessly with scaling.
+    hull_cube_policy = URDFCollisionPolicy(
+        _single_material_table(),
+        {"base": 0},
+        mesh_collision="convex-hull",
+        mesh_sources={"part.stl": cube},
+    )
+    adapted_cube = parse_urdf_text(
+        mesh_xml, root_policy="fixed_world", collision=hull_cube_policy
+    )
+    assert adapted_cube.report.status == AdapterStatus.LOSSLESS
+    assert adapted_cube.report.losses == ()
+    assert adapted_cube.model.collision is not None
+    assert adapted_cube.model.collision.kinds == (
+        ArticulatedPrimitiveKind.CONVEX_POLYTOPE,
+    )
+    # Scaled cube half-extents (0.2, 0.1, 0.2) -> bounding radius sqrt(0.04+0.01+0.04) = 0.3.
+    assert float(adapted_cube.model.collision.radii[0]) == pytest.approx(0.3, rel=1e-12)
+    assert (
+        adapted_cube.evidence.collisions[0].shape_kind
+        == ArticulatedPrimitiveKind.CONVEX_POLYTOPE
+    )
+    assert adapted_cube.evidence.collisions[0].mesh_filename == "part.stl"
+    assert adapted_cube.model.prepare().collision is not None
+
+    # 3) Non-convex L-prism with mesh_collision="convex-hull" records explicit AdapterLoss.
+    hull_concave_policy = URDFCollisionPolicy(
+        _single_material_table(),
+        {"base": 0},
+        mesh_collision="convex-hull",
+        mesh_sources={"part.stl": l_prism},
+    )
+    adapted_concave = parse_urdf_text(
+        mesh_xml, root_policy="fixed_world", collision=hull_concave_policy
+    )
+    assert adapted_concave.report.status == AdapterStatus.DECLARED_LOSS
+    assert adapted_concave.report.valid
+    assert any(
+        loss.path == "/robot/links/base/collision/0/geometry/mesh"
+        and loss.category == "transformed"
+        and loss.changes_interpretation
+        for loss in adapted_concave.report.losses
+    )
+
+    # 4) Non-convex L-prism with mesh_collision="subgrid-sdf" lowers losslessly to SUBGRID_SDF.
+    sdf_policy = URDFCollisionPolicy(
+        _single_material_table(),
+        {"base": 0},
+        mesh_collision="subgrid-sdf",
+        mesh_sources={"part.stl": l_prism},
+        subgrid_sdf_plan=QuantizedSubgridSDFPlan(coarse_dims=(6, 6, 6), subgrid_size=2),
+    )
+    adapted_sdf = parse_urdf_text(
+        mesh_xml, root_policy="fixed_world", collision=sdf_policy
+    )
+    assert adapted_sdf.report.status == AdapterStatus.LOSSLESS
+    assert adapted_sdf.model.collision is not None
+    assert adapted_sdf.model.collision.kinds == (ArticulatedPrimitiveKind.SUBGRID_SDF,)
+    assert len(adapted_sdf.model.collision.subgrid_sdfs) == 1
+    assert adapted_sdf.model.collision.primitive_sdf_indices == (0,)
+    assert (
+        "body-attached-subgrid-sdf-collision" in adapted_sdf.model.manifest.capabilities
+    )
+    prep_sdf = adapted_sdf.model.prepare()
+    assert prep_sdf.collision is not None
+    assert len(prep_sdf.collision.subgrid_sdfs) == 1
+
+    # 5) Bounded STL loading from disk via parse_urdf_file + path-traversal refusal.
+    root = tmp_path / "assets"
+    root.mkdir()
+    _write_ascii_stl(root / "part.stl", cube)
+    urdf_file = root / "mesh_bot.urdf"
+    urdf_file.write_text(mesh_xml, encoding="utf-8")
+    disk_policy = URDFCollisionPolicy(
+        _single_material_table(),
+        {"base": 0},
+        mesh_collision="convex-hull",
+        mesh_root=root,
+    )
+    from_disk = parse_urdf_file(
+        urdf_file, allowed_root=root, root_policy="fixed_world", collision=disk_policy
+    )
+    assert from_disk.report.status == AdapterStatus.LOSSLESS
+    assert from_disk.model.collision is not None
+    assert from_disk.model.collision.kinds == (ArticulatedPrimitiveKind.CONVEX_POLYTOPE,)
+
+    escape_xml = mesh_xml.replace("part.stl", "../outside.stl")
+    with pytest.raises(URDFImportError) as escape_err:
+        parse_urdf_text(escape_xml, root_policy="fixed_world", collision=disk_policy)
+    assert escape_err.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
+
+
+def test_urdf_mesh_trusted_root_checked_before_exists_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """M8: out-of-root mesh paths must be rejected before probing Path.exists()."""
+    root = tmp_path / "trusted"
+    sub = root / "robots"
+    sub.mkdir(parents=True)
+    outside = tmp_path / "secret.stl"
+    outside.write_text("solid s\nendsolid s\n", encoding="utf-8")
+
+    abs_root = Path(os.path.abspath(root))
+    probed_outside: list[Path] = []
+    real_exists = Path.exists
+
+    def guarded_exists(self_path: Path) -> bool:
+        normalized = Path(os.path.abspath(self_path))
+        if not normalized.is_relative_to(abs_root):
+            probed_outside.append(normalized)
+        return real_exists(self_path)
+
+    monkeypatch.setattr(Path, "exists", guarded_exists)
+    policy = URDFCollisionPolicy(
+        _single_material_table(),
+        {"base": 0},
+        mesh_collision="convex-hull",
+        mesh_root=root,
+    )
+    for bad_mesh in ("../../secret.stl", str(outside)):
+        xml = f"""
+        <robot name="escape_bot">
+          <link name="base">
+            <inertial>
+              <mass value="1"/>
+              <inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/>
+            </inertial>
+            <collision>
+              <geometry>
+                <mesh filename="{bad_mesh}"/>
+              </geometry>
+            </collision>
+          </link>
+        </robot>
+        """
+        urdf_file = sub / "bot.urdf"
+        urdf_file.write_text(xml, encoding="utf-8")
+        with pytest.raises(URDFImportError) as err:
+            parse_urdf_file(
+                urdf_file, allowed_root=root, root_policy="fixed_world", collision=policy
+            )
+        assert err.value.status == AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC
+    assert probed_outside == []
+
+
+def test_urdf_mesh_out_of_bounds_face_vertex_index_raises_malformed_source(
+    tmp_path: Path,
+) -> None:
+    """M8: out-of-bounds face vertex indices raise URDFImportError(MALFORMED_SOURCE)."""
+    verts = np.asarray(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        dtype=np.float64,
+    )
+    # Dense block with index >= vertex_count.
+    bad_dense = NativeMeshData(
+        verts,
+        (NativeCellBlock("triangle", np.asarray([[0, 1, 9]], dtype=np.int32)),),
+    )
+    with pytest.raises(URDFImportError) as dense_err:
+        _triangulate_native_mesh(bad_dense, "/mesh")
+    assert dense_err.value.status == AdapterStatus.MALFORMED_SOURCE
+
+    # Ragged polygon block with negative vertex index.
+    bad_ragged = NativeMeshData(
+        verts,
+        (
+            NativeCellBlock(
+                "polygon",
+                np.asarray([0, 1, -1], dtype=np.int32),
+                offsets=np.asarray([3], dtype=np.int32),
+            ),
+        ),
+    )
+    with pytest.raises(URDFImportError) as ragged_err:
+        _triangulate_native_mesh(bad_ragged, "/mesh")
+    assert ragged_err.value.status == AdapterStatus.MALFORMED_SOURCE
+
+    # End-to-end malformed OFF mesh loaded through parse_urdf_file.
+    root = tmp_path / "mesh_assets"
+    root.mkdir()
+    bad_off = root / "bad.off"
+    bad_off.write_text(
+        "OFF\n4 1 0\n0 0 0\n1 0 0\n0 1 0\n0 0 1\n3 0 1 12\n",
+        encoding="utf-8",
+    )
+    xml = """
+    <robot name="bad_mesh_bot">
+      <link name="base">
+        <inertial>
+          <mass value="1"/>
+          <inertia ixx="0.1" ixy="0" ixz="0" iyy="0.1" iyz="0" izz="0.1"/>
+        </inertial>
+        <collision>
+          <geometry>
+            <mesh filename="bad.off"/>
+          </geometry>
+        </collision>
+      </link>
+    </robot>
+    """
+    urdf_file = root / "bad.urdf"
+    urdf_file.write_text(xml, encoding="utf-8")
+    policy = URDFCollisionPolicy(
+        _single_material_table(),
+        {"base": 0},
+        mesh_collision="convex-hull",
+        mesh_root=root,
+    )
+    with pytest.raises(URDFImportError) as off_err:
+        parse_urdf_file(
+            urdf_file, allowed_root=root, root_policy="fixed_world", collision=policy
+        )
+    assert off_err.value.status == AdapterStatus.MALFORMED_SOURCE

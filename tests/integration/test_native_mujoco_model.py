@@ -26,13 +26,20 @@ from phydrax.applications.robotics._mujoco_model import (
     _equalities,
     _excluded_body_pairs,
     _GeomPairAdmission,
+    _joint_laws,
     _lower_armature_plan,
     _lower_drive_plan,
     _lower_friction_plan,
     _lower_geoms,
     _lower_mimic_equality_plan,
+    _lower_tendons,
+    _materials_with_condim_friction,
+    _native_collision_plan,
+    _resolve_mimics,
+    _RootTopology,
     _SourceNames,
     _SourceOptions,
+    _TreeJoints,
     _WORLD_PLANE_OWNER,
     adapt_mujoco_model,
     mujoco_host_availability,
@@ -49,9 +56,24 @@ from phydrax.applications.robotics._mujoco_model import (
     MujocoSensorMap,
 )
 from phydrax.applications.robotics._native_model import (
+    NativeTreeJoint,
     RobotContactMaterialTable,
     RobotNameIDMap,
 )
+from phydrax.discretization.contact._articulated_geometry import (
+    ArticulatedPrimitiveKind,
+)
+from phydrax.discretization.particle._articulated_bilateral import BilateralSchurPolicy
+from phydrax.discretization.particle._articulated_multidof_laws import (
+    MultiDOFJointDampingPlan,
+    MultiDOFJointFrictionPlan,
+    SwingConeLimitPlan,
+)
+from phydrax.discretization.particle._articulated_tendons import (
+    FixedTendonPlan,
+    SpatialTendonPlan,
+)
+from phydrax.discretization.spatial._sdf_subgrid import QuantizedSubgridSDFPlan
 from phydrax.interchange._report import AdapterStatus
 
 
@@ -396,10 +418,10 @@ def _refusal_source(**overrides: str) -> str:
         ),
         (
             {
-                "extra": '<tendon><fixed name="t">'
+                "extra": '<tendon><fixed name="t" frictionloss="0.5">'
                 '<joint joint="hinge" coef="1"/></fixed></tendon>'
             },
-            "tendons",
+            "frictionloss",
         ),
         (
             {"extra": '<sensor><jointpos joint="hinge" noise="0.1"/></sensor>'},
@@ -423,16 +445,36 @@ def test_unsupported_compiled_features_are_refused(
 
 
 @_requires_mujoco
-def test_colliding_box_is_refused_under_native_contact() -> None:
+def test_colliding_box_cylinder_ellipsoid_lower_and_world_box_refuses() -> None:
     model = _mujoco().MjModel.from_xml_string(
         _refusal_source(
-            geom='<geom name="block" type="box" size="0.05 0.05 0.05"/>',
+            geom='<geom name="block" type="box" size="0.05 0.04 0.03"/>'
+            '<geom name="tube" type="cylinder" size="0.02 0.08"/>'
+            '<geom name="oval" type="ellipsoid" size="0.06 0.04 0.02"/>',
             world='<geom name="floor" type="plane" size="0 0 1"/>',
         )
     )
-    with pytest.raises(MujocoModelAdaptationError, match="no native primitive"):
+    adapted = adapt_mujoco_model(
+        model,
+        contact=MujocoNativeContactTransformation(
+            _materials(), "declared", default_material_id=0
+        ),
+    )
+    assert adapted.model.collision is not None
+    assert set(adapted.model.collision.kinds) == {
+        ArticulatedPrimitiveKind.BOX,
+        ArticulatedPrimitiveKind.CYLINDER,
+        ArticulatedPrimitiveKind.ELLIPSOID,
+    }
+    world_box = _mujoco().MjModel.from_xml_string(
+        _refusal_source(
+            geom='<geom name="ball" type="sphere" size="0.05"/>',
+            world='<geom name="wall" type="box" size="0.5 0.5 0.1"/>',
+        )
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="has no native body"):
         adapt_mujoco_model(
-            model,
+            world_box,
             contact=MujocoNativeContactTransformation(
                 _materials(), "declared", default_material_id=0
             ),
@@ -933,7 +975,7 @@ def test_mujoco_floating_base_world_plane_and_pair_filtering_helpers() -> None:
         1: ("non-colliding", ""),
         2: ("non-colliding", ""),
     }
-    primitives, planes, owner = _lower_geoms(
+    lowered = _lower_geoms(
         fake_model,
         policy,
         (0, 1, 2),
@@ -942,8 +984,11 @@ def test_mujoco_floating_base_world_plane_and_pair_filtering_helpers() -> None:
         frames,
         roles,
     )
-    assert len(primitives) == 2
-    assert len(planes) == 1
+    assert len(lowered.primitives) == 2
+    assert len(lowered.planes) == 1
+    assert lowered.height_fields == []
+    assert lowered.losses == []
+    owner = lowered.owner
     assert owner[0] == _WORLD_PLANE_OWNER
     assert owner[1] == frames.native_id[1]
     assert owner[2] == frames.native_id[2]
@@ -1101,26 +1146,73 @@ def test_mujoco_equality_validation_helpers() -> None:
     with pytest.raises(MujocoModelAdaptationError, match="do not coincide"):
         _equalities(fake_mujoco, _eq_model(0, bad_connect), names, frames, options)
 
-    # Custom soft solref or solimp must refuse rather than silently hardening.
-    with pytest.raises(MujocoModelAdaptationError, match="soft regularization"):
+    # Custom solref/solimp lowers to an exact BilateralSchurPolicy (+ solimp loss when dmin != dmax).
+    compliant_direct = _equalities(
+        fake_mujoco,
+        _eq_model(
+            0,
+            good_connect,
+            solref=np.asarray([-100.0, -10.0], dtype=np.float64),
+            solimp=np.asarray([0.9, 0.9, 0.001, 0.5, 2.0], dtype=np.float64),
+        ),
+        names,
+        frames,
+        options,
+    )
+    assert isinstance(compliant_direct.bilateral_policy, BilateralSchurPolicy)
+    # omega_n = sqrt(100) = 10, zeta = 10 / 20 = 0.5, h = 0.002:
+    # denom = 0.002 * 100 + 2 * 10 * 0.5 = 10.2 -> rel_reg = 1 / (0.002 * 10.2), erp = 0.2 / 10.2.
+    assert compliant_direct.bilateral_policy.relative_regularization == pytest.approx(
+        1.0 / (0.002 * 10.2), rel=1e-12
+    )
+    assert compliant_direct.bilateral_policy.baumgarte_stiffness == pytest.approx(
+        0.2 / 10.2, rel=1e-12
+    )
+    assert compliant_direct.losses == ()
+
+    compliant_solimp = _equalities(
+        fake_mujoco,
+        _eq_model(
+            0,
+            good_connect,
+            solref=np.asarray([0.04, 1.0], dtype=np.float64),
+            solimp=np.asarray([0.2, 0.5, 0.01, 0.5, 2.0], dtype=np.float64),
+        ),
+        names,
+        frames,
+        options,
+    )
+    assert isinstance(compliant_solimp.bilateral_policy, BilateralSchurPolicy)
+    # H7: solref=(0.04, 1.0) -> omega_n = 1/(0.04*1.0) = 25, zeta = 1.0 (independent of dmax=0.5).
+    # h = 0.002 -> denom = 0.002 * 625 + 2 * 25 * 1.0 = 51.25.
+    assert compliant_solimp.bilateral_policy.relative_regularization == pytest.approx(
+        1.0 / (0.002 * 51.25), rel=1e-12
+    )
+    assert compliant_solimp.bilateral_policy.baumgarte_stiffness == pytest.approx(
+        (0.002 * 625.0) / 51.25, rel=1e-12
+    )
+    assert any(loss.path == "/equalities/0/solimp" for loss in compliant_solimp.losses)
+
+    # Invalid solref or solimp still fails closed.
+    with pytest.raises(MujocoModelAdaptationError, match="unsupported solref"):
         _equalities(
             fake_mujoco,
             _eq_model(
                 0,
                 good_connect,
-                solref=np.asarray([-100.0, -10.0], dtype=np.float64),
+                solref=np.asarray([-100.0, 10.0], dtype=np.float64),
             ),
             names,
             frames,
             options,
         )
-    with pytest.raises(MujocoModelAdaptationError, match="soft regularization"):
+    with pytest.raises(MujocoModelAdaptationError, match="solimp"):
         _equalities(
             fake_mujoco,
             _eq_model(
                 0,
                 good_connect,
-                solimp=np.asarray([0.2, 0.5, 0.01, 0.5, 2.0], dtype=np.float64),
+                solimp=np.asarray([0.0, 0.5, 0.01, 0.5, 2.0], dtype=np.float64),
             ),
             names,
             frames,
@@ -1246,3 +1338,913 @@ def test_mujoco_evidence_record_payload_is_explicit_and_deterministic() -> None:
         "dst",
     )
     assert first.evidence_id == second.evidence_id
+
+
+def _mj_cube_mesh(half_extent: float = 0.1) -> tuple[np.ndarray, np.ndarray]:
+    h = half_extent
+    verts = np.asarray(
+        [
+            [-h, -h, -h],
+            [h, -h, -h],
+            [h, h, -h],
+            [-h, h, -h],
+            [-h, -h, h],
+            [h, -h, h],
+            [h, h, h],
+            [-h, h, h],
+        ],
+        dtype=np.float64,
+    )
+    faces = np.asarray(
+        [
+            [0, 2, 1],
+            [0, 3, 2],
+            [4, 5, 6],
+            [4, 6, 7],
+            [0, 1, 5],
+            [0, 5, 4],
+            [1, 2, 6],
+            [1, 6, 5],
+            [2, 3, 7],
+            [2, 7, 6],
+            [3, 0, 4],
+            [3, 4, 7],
+        ],
+        dtype=np.int32,
+    )
+    return verts, faces
+
+
+def _mj_l_prism_mesh() -> tuple[np.ndarray, np.ndarray]:
+    poly = np.asarray(
+        [[0.0, 0.0], [0.4, 0.0], [0.4, 0.2], [0.2, 0.2], [0.2, 0.4], [0.0, 0.4]],
+        dtype=np.float64,
+    )
+    bottom = np.column_stack((poly, np.full((6,), -0.1, dtype=np.float64)))
+    top = np.column_stack((poly, np.full((6,), 0.1, dtype=np.float64)))
+    verts = np.vstack((bottom, top))
+    tris: list[tuple[int, int, int]] = [
+        (0, 2, 1),
+        (0, 3, 2),
+        (0, 4, 3),
+        (0, 5, 4),
+        (6, 7, 8),
+        (6, 8, 9),
+        (6, 9, 10),
+        (6, 10, 11),
+    ]
+    for idx in range(6):
+        nxt = (idx + 1) % 6
+        tris.append((idx, nxt, nxt + 6))
+        tris.append((idx, nxt + 6, idx + 6))
+    return verts, np.asarray(tris, dtype=np.int32)
+
+
+def test_mujoco_convex_box_cylinder_ellipsoid_mesh_hfield_and_condim_lowering() -> None:
+    q_z90 = np.asarray([np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)], dtype=np.float64)
+    q_id = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    base_frames = _synthetic_frames(
+        ("world", "torso", "leg"),
+        np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.5]]),
+        np.asarray([q_id, q_id, q_id]),
+        root_motion="free",
+    )
+    # Give body 1 ("torso") a nonzero COM offset and +90 deg z inertial frame rotation.
+    frames = _BodyFrames(
+        root=base_frames.root,
+        root_motion=base_frames.root_motion,
+        parent=base_frames.parent,
+        joint_count=base_frames.joint_count,
+        position=base_frames.position,
+        orientation=base_frames.orientation,
+        inertial_quaternion=np.asarray([q_id, q_z90, q_id], dtype=np.float64),
+        com_in_body=np.asarray(
+            [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64
+        ),
+        names=base_frames.names,
+        native_id=base_frames.native_id,
+        masses=base_frames.masses,
+        inertia=base_frames.inertia,
+        reference_position=base_frames.reference_position,
+        reference_orientation=base_frames.reference_orientation,
+        maps=base_frames.maps,
+    )
+    cube_v, cube_f = _mj_cube_mesh(0.1)
+    l_v, l_f = _mj_l_prism_mesh()
+    mesh_vert = np.vstack((cube_v, l_v))
+    mesh_face = np.vstack((cube_f, l_f))
+    # Geoms: 0=hfield(world), 1=box(torso), 2=cylinder(torso), 3=ellipsoid(leg),
+    # 4=cube_mesh(leg), 5=concave_mesh(leg)
+    fake_model = SimpleNamespace(
+        body_weldid=np.asarray([0, 1, 2], dtype=np.int64),
+        geom_bodyid=np.asarray([0, 1, 1, 2, 2, 2], dtype=np.int64),
+        geom_pos=np.asarray(
+            [
+                [0.0, 0.0, 0.0],
+                [0.2, 0.3, 0.0],
+                [0.1, 0.0, 0.2],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.1, 0.0],
+                [0.0, -0.1, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        geom_quat=np.asarray([q_id, q_z90, q_id, q_id, q_id, q_id], dtype=np.float64),
+        geom_size=np.asarray(
+            [
+                [0.0, 0.0, 0.0],
+                [0.05, 0.04, 0.03],
+                [0.03, 0.09, 0.0],
+                [0.08, 0.05, 0.04],
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        geom_dataid=np.asarray([0, -1, -1, -1, 0, 1], dtype=np.int64),
+        geom_condim=np.asarray([6, 4, 3, 6, 3, 3], dtype=np.int64),
+        geom_friction=np.asarray(
+            [
+                [0.8, 0.04, 0.01],
+                [0.8, 0.06, 0.02],
+                [0.8, 0.005, 0.0001],
+                [0.8, 0.03, 0.015],
+                [0.8, 0.005, 0.0001],
+                [0.8, 0.005, 0.0001],
+            ],
+            dtype=np.float64,
+        ),
+        mesh_vertadr=np.asarray([0, cube_v.shape[0]], dtype=np.int64),
+        mesh_vertnum=np.asarray([cube_v.shape[0], l_v.shape[0]], dtype=np.int64),
+        mesh_faceadr=np.asarray([0, cube_f.shape[0]], dtype=np.int64),
+        mesh_facenum=np.asarray([cube_f.shape[0], l_f.shape[0]], dtype=np.int64),
+        mesh_vert=mesh_vert,
+        mesh_face=mesh_face,
+        hfield_nrow=np.asarray([3], dtype=np.int64),
+        hfield_ncol=np.asarray([4], dtype=np.int64),
+        hfield_adr=np.asarray([0], dtype=np.int64),
+        hfield_size=np.asarray([[1.5, 1.0, 0.5, 0.1]], dtype=np.float64),
+        hfield_data=np.linspace(0.0, 1.0, 12, dtype=np.float64),
+    )
+    names = _SourceNames(
+        bodies=("world", "torso", "leg"),
+        joints=(),
+        actuators=(),
+        geoms=("terrain", "b_box", "c_cyl", "d_ell", "e_cube", "f_concave"),
+        sites=(),
+        sensors=(),
+        losses=(),
+    )
+    geom_types = ("hfield", "box", "cylinder", "ellipsoid", "mesh", "mesh")
+    admission = _GeomPairAdmission(
+        enabled=True,
+        filterparent=True,
+        geom_body=fake_model.geom_bodyid,
+        geom_weld=fake_model.geom_bodyid,
+        geom_parent_weld=np.asarray([0, 0, 0, 1, 1, 1], dtype=np.int64),
+        geom_plane=np.asarray([True, False, False, False, False, False], dtype=np.bool_),
+        contype=np.ones((6,), dtype=np.int64),
+        conaffinity=np.ones((6,), dtype=np.int64),
+        excluded_signatures=frozenset(),
+        explicit_pairs=frozenset(),
+    )
+    sdf_plan = QuantizedSubgridSDFPlan(coarse_dims=(6, 6, 6), subgrid_size=2)
+    auto_policy = MujocoNativeContactTransformation(
+        _materials(),
+        "declared native shapes",
+        default_material_id=0,
+        mesh_collision="auto",
+        subgrid_sdf_plan=sdf_plan,
+    )
+    roles: dict[int, tuple[MujocoGeomRole, str]] = {
+        idx: ("non-colliding", "") for idx in range(6)
+    }
+    plan, losses = _native_collision_plan(
+        fake_model,
+        auto_policy,
+        admission,
+        (0, 1, 2, 3, 4, 5),
+        names,
+        geom_types,
+        frames,
+        roles,
+    )
+    assert losses == ()
+    assert roles[0] == ("heightfield", "terrain")
+    assert len(plan.height_fields) == 1
+    hf = plan.height_fields[0]
+    assert hf.heights.shape == (4, 3)
+    assert hf.row_scale == pytest.approx(2.0 * 1.5 / 3.0)
+    assert hf.column_scale == pytest.approx(2.0 * 1.0 / 2.0)
+    assert hf.height_scale == pytest.approx(0.5)
+    assert hf.thickness == pytest.approx(0.1)
+    np.testing.assert_allclose(
+        np.asarray(plan.height_field_positions), [[-1.5, -1.0, 0.0]], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        np.asarray(plan.height_field_orientations), [[1.0, 0.0, 0.0, 0.0]], atol=1e-12
+    )
+    np.testing.assert_array_equal(np.asarray(plan.height_field_material_ids), [0])
+
+    assert plan.names.names == ("b_box", "c_cyl", "d_ell", "e_cube", "f_concave")
+    assert plan.kinds == (
+        ArticulatedPrimitiveKind.BOX,
+        ArticulatedPrimitiveKind.CYLINDER,
+        ArticulatedPrimitiveKind.ELLIPSOID,
+        ArticulatedPrimitiveKind.CONVEX_POLYTOPE,
+        ArticulatedPrimitiveKind.SUBGRID_SDF,
+    )
+    assert plan.convex_cores is not None
+    assert plan.local_orientations is not None
+    assert len(plan.subgrid_sdfs) == 1
+    # b_box on torso: pos (0.2, 0.3, 0) - com (0.1, 0, 0) = (0.1, 0.3, 0);
+    # rotated by R_z(-90 deg) -> (0.3, -0.1, 0). Orientation: conj(q_z90) * q_z90 = identity!
+    np.testing.assert_allclose(
+        np.asarray(plan.local_first[0]), [0.3, -0.1, 0.0], atol=1e-12
+    )
+    np.testing.assert_allclose(
+        np.asarray(plan.local_orientations[0]), [1.0, 0.0, 0.0, 0.0], atol=1e-12
+    )
+    # Condim 4/6 friction extracted automatically: max torsional = 0.06, max rolling = 0.015 (only condim 6!).
+    assert plan.materials.has_torsional_friction and plan.materials.has_rolling_friction
+    np.testing.assert_allclose(np.asarray(plan.materials.torsional_friction), [0.06])
+    np.testing.assert_allclose(np.asarray(plan.materials.rolling_friction), [0.015])
+
+    # Convex-hull mode on concave mesh records explicit AdapterLoss.
+    hull_policy = MujocoNativeContactTransformation(
+        _materials(),
+        "hull approximation",
+        default_material_id=0,
+        mesh_collision="convex-hull",
+    )
+    hull_roles: dict[int, tuple[MujocoGeomRole, str]] = {
+        idx: ("non-colliding", "") for idx in range(6)
+    }
+    hull_plan, hull_losses = _native_collision_plan(
+        fake_model,
+        hull_policy,
+        admission,
+        (0, 1, 2, 3, 4, 5),
+        names,
+        geom_types,
+        frames,
+        hull_roles,
+    )
+    assert hull_plan.kinds[4] == ArticulatedPrimitiveKind.CONVEX_POLYTOPE
+    assert any(loss.path == "/geoms/5/mesh" for loss in hull_losses)
+
+    # Explicit caller torsional friction is preserved untouched; invalid condim=5 refuses.
+    explicit_mats = RobotContactMaterialTable(
+        np.asarray([[0, 0]], dtype=np.int64),
+        np.asarray([0.8]),
+        np.asarray([0.6]),
+        torsional_friction=np.asarray([0.12]),
+    )
+    keep_policy = MujocoNativeContactTransformation(
+        explicit_mats, "keep explicit", default_material_id=0
+    )
+    kept = _materials_with_condim_friction(fake_model, keep_policy, (0, 1), names)
+    np.testing.assert_allclose(np.asarray(kept.torsional_friction), [0.12])
+
+    bad_condim_model = SimpleNamespace(
+        **{
+            **fake_model.__dict__,
+            "geom_condim": np.asarray([5, 3, 3, 3, 3, 3], dtype=np.int64),
+        }
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="condim=5"):
+        _materials_with_condim_friction(bad_condim_model, auto_policy, (0, 1), names)
+
+
+def test_mujoco_ball_limits_damping_friction_and_nonuniform_armature() -> None:
+    edges = (
+        NativeTreeJoint("hinge_a", "hinge", "base", "mid", axis=(0.0, 0.0, 1.0)),
+        NativeTreeJoint("ball_b", "ball", "mid", "tip", anchor=(0.2, 0.0, 0.0)),
+    )
+    joint_names = RobotNameIDMap(("ball_b", "hinge_a"))
+    ball_id = int(joint_names.id_for_name("ball_b"))
+    hinge_id = int(joint_names.id_for_name("hinge_a"))
+    hinge_map = MujocoJointMap(
+        "hinge_a",
+        0,
+        hinge_id,
+        "hinge",
+        "base",
+        "mid",
+        0,
+        0,
+        0.0,
+        0.1,
+        False,
+        (0.0, 0.0),
+        (0, 0, 0),
+        (0, 0, 1),
+    )
+    ball_map = MujocoJointMap(
+        "ball_b",
+        1,
+        ball_id,
+        "ball",
+        "mid",
+        "tip",
+        1,
+        1,
+        0.0,
+        0.0,
+        True,
+        (0.0, 0.75),
+        (0.2, 0, 0),
+        (0, 0, 1),
+    )
+    tree = _TreeJoints(
+        edges, joint_names, (ball_map, hinge_map), {0: hinge_map, 1: ball_map}
+    )
+    topology = _RootTopology(
+        root=1,
+        root_motion="fixed",
+        root_free_joint=-1,
+        parent=np.asarray([0, 0, 1, 2], dtype=np.int64),
+        joint_count=np.asarray([0, 0, 1, 1], dtype=np.int64),
+    )
+    options = _SourceOptions(
+        disabled=(),
+        enabled=(),
+        limits_executed=True,
+        contact_enabled=False,
+        damping_executed=True,
+        frictionloss_executed=True,
+        equality_executed=True,
+        clamp_control=True,
+        filterparent=True,
+        gravity=np.asarray([0.0, 0.0, -9.81]),
+        timestep=0.002,
+        integrator="euler",
+    )
+    fake_model = SimpleNamespace(
+        dof_armature=np.asarray([0.05, 0.01, 0.02, 0.03], dtype=np.float64),
+        dof_damping=np.asarray([0.1, 0.2, 0.3, 0.4], dtype=np.float64),
+        dof_frictionloss=np.asarray([0.0, 0.05, 0.08, 0.12], dtype=np.float64),
+        jnt_margin=np.asarray([0.0, 0.0], dtype=np.float64),
+    )
+    laws = _joint_laws(
+        fake_model,
+        topology,
+        tree,
+        options,
+        MujocoJointStopTransformation("hard ball cone"),
+    )
+    assert isinstance(laws.multidof_limits, SwingConeLimitPlan)
+    np.testing.assert_allclose(np.asarray(laws.multidof_limits.y_limit), [0.75])
+    np.testing.assert_allclose(np.asarray(laws.multidof_limits.z_limit), [0.75])
+    # M9: lowering MuJoCo's total-angle spherical ball limit to a swing-only cone
+    # records an explicit interpretation-changing AdapterLoss + matching waiver.
+    ball_losses = [
+        loss
+        for loss in laws.losses
+        if loss.path == f"/joints/{ball_map.mujoco_joint_id}/ball_limit"
+    ]
+    assert len(ball_losses) == 1
+    assert ball_losses[0].category == "transformed"
+    assert ball_losses[0].changes_interpretation is True
+    assert "swing-only" in ball_losses[0].rationale
+    assert "twist" in ball_losses[0].rationale
+    assert any(waiver.loss_id == ball_losses[0].loss_id for waiver in laws.waivers)
+    assert isinstance(laws.multidof_damping, MultiDOFJointDampingPlan)
+    np.testing.assert_allclose(
+        np.asarray(laws.multidof_damping.angular_damping), [[0.2, 0.3, 0.4]]
+    )
+    assert isinstance(laws.multidof_friction, MultiDOFJointFrictionPlan)
+    np.testing.assert_allclose(
+        np.asarray(laws.multidof_friction.dry_friction),
+        [[0.0, 0.0, 0.0, 0.05, 0.08, 0.12]],
+    )
+    # Non-uniform ball armature lowers to per-DOF JointArmaturePlan in BFS velocity order!
+    assert laws.armature is not None
+    assert laws.armature.joint_ids is None
+    np.testing.assert_allclose(
+        np.asarray(laws.armature.armature), [0.05, 0.01, 0.02, 0.03]
+    )
+
+    # Asymmetric ball limit range fails closed.
+    bad_ball = MujocoJointMap(
+        "ball_b",
+        1,
+        ball_id,
+        "ball",
+        "mid",
+        "tip",
+        1,
+        1,
+        0.0,
+        0.0,
+        True,
+        (-0.2, 0.8),
+        (0.2, 0, 0),
+        (0, 0, 1),
+    )
+    bad_tree = _TreeJoints(
+        edges, joint_names, (bad_ball, hinge_map), {0: hinge_map, 1: bad_ball}
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="symmetric or"):
+        _joint_laws(
+            fake_model, topology, bad_tree, options, MujocoJointStopTransformation("bad")
+        )
+
+
+def test_mujoco_fixed_and_spatial_tendons_with_wraps_and_refusals() -> None:
+    fake_mujoco: Any = ModuleType("fake_mujoco")
+    fake_mujoco.mjtObj = SimpleNamespace(mjOBJ_TENDON=18)
+    fake_mujoco.mjtWrap = SimpleNamespace(
+        mjWRAP_NONE=0,
+        mjWRAP_JOINT=1,
+        mjWRAP_PULLEY=2,
+        mjWRAP_SITE=3,
+        mjWRAP_SPHERE=4,
+        mjWRAP_CYLINDER=5,
+    )
+    fake_mujoco.mj_id2name = lambda model, obj_type, idx: model._tendon_names[idx]
+
+    q_id = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    q_x90 = np.asarray([np.sqrt(0.5), np.sqrt(0.5), 0.0, 0.0], dtype=np.float64)
+    frames = _synthetic_frames(
+        ("world", "base", "link"),
+        np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.5, 0.0, 1.0]]),
+        np.asarray([q_id, q_id, q_id]),
+        root_motion="fixed",
+    )
+    joint_names = RobotNameIDMap(("j0", "j1"))
+    j0 = MujocoJointMap(
+        "j0",
+        0,
+        0,
+        "hinge",
+        "base",
+        "link",
+        0,
+        0,
+        0.25,
+        0.0,
+        False,
+        (0, 0),
+        (0, 0, 1),
+        (0, 0, 1),
+    )
+    j1 = MujocoJointMap(
+        "j1",
+        1,
+        1,
+        "prismatic",
+        "base",
+        "link",
+        1,
+        1,
+        -0.1,
+        0.0,
+        False,
+        (0, 0),
+        (0, 0, 1),
+        (1, 0, 0),
+    )
+    tree = _TreeJoints((), joint_names, (j0, j1), {0: j0, 1: j1})
+    options = _SourceOptions(
+        disabled=(),
+        enabled=(),
+        limits_executed=True,
+        contact_enabled=False,
+        damping_executed=True,
+        frictionloss_executed=True,
+        equality_executed=True,
+        clamp_control=True,
+        filterparent=True,
+        gravity=np.asarray([0.0, 0.0, -9.81]),
+        timestep=0.002,
+        integrator="euler",
+    )
+    # 3 tendons:
+    # 0: fixed (j0 coef 2.0, j1 coef -1.0) -> offset = 2.0*0.25 + (-1.0)*(-0.1) = 0.6
+    # 1: spatial with sphere wrap + sidesite (site 0 -> sphere geom 0 [sidesite=2] -> site 1)
+    # 2: spatial with cylinder wrap rotated +90 deg about x (site 0 -> cyl geom 1 [no sidesite=-1] -> site 1)
+    model = SimpleNamespace(
+        ntendon=3,
+        _tendon_names=("t_fixed", "t_spatial_sphere", "t_spatial_cyl"),
+        tendon_adr=np.asarray([0, 2, 5], dtype=np.int64),
+        tendon_num=np.asarray([2, 3, 3], dtype=np.int64),
+        wrap_type=np.asarray([1, 1, 3, 4, 3, 3, 5, 3], dtype=np.int64),
+        wrap_objid=np.asarray([0, 1, 0, 0, 1, 0, 1, 1], dtype=np.int64),
+        wrap_prm=np.asarray([2.0, -1.0, 0.0, 2.0, 0.0, 0.0, -1.0, 0.0], dtype=np.float64),
+        tendon_length0=np.asarray([0.6, 0.55, 0.55], dtype=np.float64),
+        tendon_lengthspring=np.asarray(
+            [[-1.0, -1.0], [0.5, 0.5], [-1.0, -1.0]], dtype=np.float64
+        ),
+        tendon_stiffness=np.asarray([30.0, 40.0, 20.0], dtype=np.float64),
+        tendon_damping=np.asarray([1.5, 2.0, 0.5], dtype=np.float64),
+        tendon_limited=np.asarray([True, True, False], dtype=np.bool_),
+        tendon_range=np.asarray([[-0.5, 1.5], [0.1, 0.9], [0.0, 0.0]], dtype=np.float64),
+        tendon_frictionloss=np.zeros((3,), dtype=np.float64),
+        tendon_margin=np.zeros((3,), dtype=np.float64),
+        site_bodyid=np.asarray([1, 2, 1], dtype=np.int64),
+        site_pos=np.asarray(
+            [[0.0, 0.1, 0.0], [0.0, 0.1, 0.0], [0.25, 0.25, 0.0]], dtype=np.float64
+        ),
+        geom_bodyid=np.asarray([1, 2], dtype=np.int64),
+        geom_pos=np.asarray([[0.25, 0.1, 0.0], [0.0, 0.0, 0.0]], dtype=np.float64),
+        geom_quat=np.asarray([q_id, q_x90], dtype=np.float64),
+        geom_size=np.asarray([[0.04, 0.0, 0.0], [0.03, 0.1, 0.0]], dtype=np.float64),
+    )
+    lowered = _lower_tendons(fake_mujoco, model, frames, tree, options)
+    assert lowered.losses == ()
+    assert isinstance(lowered.fixed_tendons, FixedTendonPlan)
+    np.testing.assert_allclose(np.asarray(lowered.fixed_tendons.offset), [0.6])
+    np.testing.assert_allclose(np.asarray(lowered.fixed_tendons.rest_length), [0.6])
+    np.testing.assert_allclose(np.asarray(lowered.fixed_tendons.stiffness), [30.0])
+    np.testing.assert_allclose(np.asarray(lowered.fixed_tendons.lower_limit), [-0.5])
+    np.testing.assert_allclose(np.asarray(lowered.fixed_tendons.upper_limit), [1.5])
+
+    assert isinstance(lowered.spatial_tendons, SpatialTendonPlan)
+    assert lowered.spatial_tendon_local_positions is not None
+    assert lowered.spatial_tendon_local_positions.shape == (4, 3)
+    wraps = lowered.spatial_tendons.wraps
+    assert wraps is not None
+    # Sorted tendon order: ("t_spatial_cyl", "t_spatial_sphere").
+    assert wraps.kinds == ("cylinder", "sphere")
+    # Cylinder local axis: R_x(+90 deg) @ [0, 0, 1] = [0, -1, 0]!
+    np.testing.assert_allclose(
+        np.asarray(wraps.local_axes[0]), [0.0, -1.0, 0.0], atol=1e-12
+    )
+    # Sphere sidesite vector: (0.25, 0.25, 0) - (0.25, 0.1, 0) = (0, 0.15, 0) -> unit +y!
+    assert wraps.side_directions is not None
+    np.testing.assert_allclose(
+        np.asarray(wraps.side_directions[1]), [0.0, 1.0, 0.0], atol=1e-12
+    )
+
+    # Refusals: deadband springlength, nonzero frictionloss, non-unit pulley divisor.
+    deadband = SimpleNamespace(
+        **{
+            **model.__dict__,
+            "tendon_lengthspring": np.asarray([[0.2, 0.4], [0.5, 0.5], [-1.0, -1.0]]),
+        }
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="deadband"):
+        _lower_tendons(fake_mujoco, deadband, frames, tree, options)
+
+    with_fric = SimpleNamespace(
+        **{**model.__dict__, "tendon_frictionloss": np.asarray([0.1, 0.0, 0.0])}
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="frictionloss"):
+        _lower_tendons(fake_mujoco, with_fric, frames, tree, options)
+
+    pulley_bad = SimpleNamespace(
+        **{
+            **model.__dict__,
+            "ntendon": 1,
+            "_tendon_names": ("t_pulley",),
+            "tendon_adr": np.asarray([0], dtype=np.int64),
+            "tendon_num": np.asarray([3], dtype=np.int64),
+            "wrap_type": np.asarray([3, 2, 3], dtype=np.int64),
+            "wrap_objid": np.asarray([0, -1, 1], dtype=np.int64),
+            "wrap_prm": np.asarray([0.0, 2.0, 0.0], dtype=np.float64),
+        }
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="pulley divisor"):
+        _lower_tendons(fake_mujoco, pulley_bad, frames, tree, options)
+
+
+def test_mujoco_compliant_mimics_and_conflicting_loop_compliance() -> None:
+    fake_mujoco: Any = ModuleType("fake_mujoco")
+    fake_mujoco.mjtObj = SimpleNamespace(mjOBJ_EQUALITY=17, mjOBJ_BODY=1)
+    fake_mujoco.mjtEq = SimpleNamespace(mjEQ_CONNECT=0, mjEQ_WELD=1, mjEQ_JOINT=2)
+    fake_mujoco.mj_id2name = lambda model, obj_type, idx: model._eq_names[idx]
+
+    q_id = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    frames = _synthetic_frames(
+        ("world", "a", "b"),
+        np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+        np.asarray([q_id, q_id, q_id]),
+        root_motion="fixed",
+    )
+    names = _SourceNames(
+        bodies=("world", "a", "b"),
+        joints=(),
+        actuators=(),
+        geoms=(),
+        sites=(),
+        sensors=(),
+        losses=(),
+    )
+    options = _SourceOptions(
+        disabled=(),
+        enabled=(),
+        limits_executed=True,
+        contact_enabled=False,
+        damping_executed=True,
+        frictionloss_executed=True,
+        equality_executed=True,
+        clamp_control=True,
+        filterparent=True,
+        gravity=np.asarray([0.0, 0.0, -9.81]),
+        timestep=0.002,
+        integrator="euler",
+    )
+    # Two compliant mimics: positive (timeconst=0.05, dampratio=0.8, dmax=0.9) and direct (-400, -20).
+    joint_names = RobotNameIDMap(("j_f1", "j_f2", "j_l"))
+    j_l = MujocoJointMap(
+        "j_l",
+        0,
+        2,
+        "hinge",
+        "a",
+        "b",
+        0,
+        0,
+        0.0,
+        0.0,
+        False,
+        (0, 0),
+        (0, 0, 1),
+        (0, 0, 1),
+    )
+    j_f1 = MujocoJointMap(
+        "j_f1",
+        1,
+        0,
+        "hinge",
+        "a",
+        "b",
+        1,
+        1,
+        0.0,
+        0.0,
+        False,
+        (0, 0),
+        (0, 0, 1),
+        (0, 0, 1),
+    )
+    j_f2 = MujocoJointMap(
+        "j_f2",
+        2,
+        1,
+        "hinge",
+        "a",
+        "b",
+        2,
+        2,
+        0.0,
+        0.0,
+        False,
+        (0, 0),
+        (0, 0, 1),
+        (0, 0, 1),
+    )
+    tree = _TreeJoints((), joint_names, (j_f1, j_f2, j_l), {0: j_l, 1: j_f1, 2: j_f2})
+    mimic_model = SimpleNamespace(
+        neq=2,
+        _eq_names=("m1", "m2"),
+        eq_active0=np.asarray([True, True], dtype=np.bool_),
+        eq_type=np.asarray([2, 2], dtype=np.int64),
+        eq_obj1id=np.asarray([1, 2], dtype=np.int64),
+        eq_obj2id=np.asarray([0, 0], dtype=np.int64),
+        eq_data=np.asarray(
+            [
+                [0.1, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                [-0.2, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+            dtype=np.float64,
+        ),
+        eq_solref=np.asarray([[0.05, 0.8], [-400.0, -20.0]], dtype=np.float64),
+        eq_solimp=np.asarray(
+            [[0.9, 0.9, 0.001, 0.5, 2.0], [0.95, 0.95, 0.001, 0.5, 2.0]],
+            dtype=np.float64,
+        ),
+    )
+    eq_res = _equalities(fake_mujoco, mimic_model, names, frames, options)
+    mimic_plan = _resolve_mimics(
+        tree, eq_res.mimic_source_rows, mimic_compliance=eq_res.mimic_compliance
+    )
+    assert mimic_plan is not None
+    # H7: m1 positive solref=(0.05, 0.8) has omega_n = 1 / (0.05 * 0.8) = 25 (no 1/dmax),
+    # zeta = 0.8; m2 direct solref=(-400, -20) has omega_n = 20, zeta = 0.5.
+    np.testing.assert_allclose(
+        np.asarray(mimic_plan.natural_frequency),
+        [1.0 / (0.05 * 0.8), 20.0],
+        rtol=1e-12,
+    )
+    np.testing.assert_allclose(
+        np.asarray(mimic_plan.damping_ratio), [0.8, 0.5], rtol=1e-12
+    )
+
+    # Conflicting custom compliance across two connect loops refuses cleanly.
+    conflict_loops = SimpleNamespace(
+        neq=2,
+        _eq_names=("c1", "c2"),
+        eq_active0=np.asarray([True, True], dtype=np.bool_),
+        eq_type=np.asarray([0, 0], dtype=np.int64),
+        eq_objtype=np.asarray([1, 1], dtype=np.int64),
+        eq_obj1id=np.asarray([1, 1], dtype=np.int64),
+        eq_obj2id=np.asarray([2, 2], dtype=np.int64),
+        eq_data=np.zeros((2, 11), dtype=np.float64),
+        eq_solref=np.asarray([[-100.0, -10.0], [-400.0, -20.0]], dtype=np.float64),
+        eq_solimp=np.asarray(
+            [[0.9, 0.9, 0.001, 0.5, 2.0], [0.9, 0.9, 0.001, 0.5, 2.0]],
+            dtype=np.float64,
+        ),
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="distinct custom solref"):
+        _equalities(fake_mujoco, conflict_loops, names, frames, options)
+
+
+@_requires_mujoco
+def test_mujoco_xml_box_ball_tendons_and_condim6_end_to_end() -> None:
+    xml = """
+    <mujoco>
+      <compiler angle="radian" autolimits="true" inertiafromgeom="false"/>
+      <worldbody>
+        <geom name="floor" type="plane" size="0 0 1" condim="6" friction="0.8 0.05 0.01"/>
+        <body name="base" pos="0 0 1">
+          <inertial pos="0 0 0" mass="5" diaginertia="0.2 0.2 0.2"/>
+          <site name="s_base" pos="0 0.1 0"/>
+          <body name="upper" pos="0.2 0 0">
+            <joint name="ball_j" type="ball" limited="true" range="0 0.6"
+                   damping="0.1" frictionloss="0.05" armature="0.02"/>
+            <inertial pos="0.1 0 0" mass="1" diaginertia="0.02 0.02 0.02"/>
+            <geom name="upper_box" type="box" size="0.05 0.04 0.03"
+                  condim="6" friction="0.8 0.05 0.01"/>
+            <site name="s_upper" pos="0.1 0.1 0"/>
+          </body>
+          <body name="finger" pos="-0.2 0 0">
+            <joint name="hinge_j" type="hinge" axis="0 0 1"/>
+            <inertial pos="0.05 0 0" mass="0.5" diaginertia="0.01 0.01 0.01"/>
+          </body>
+        </body>
+      </worldbody>
+      <tendon>
+        <fixed name="t_fix" stiffness="15" damping="1">
+          <joint joint="hinge_j" coef="1.0"/>
+        </fixed>
+        <spatial name="t_spat" stiffness="20" damping="0.5">
+          <site site="s_base"/>
+          <site site="s_upper"/>
+        </spatial>
+      </tendon>
+    </mujoco>
+    """
+    model = _mujoco().MjModel.from_xml_string(xml)
+    adapted = adapt_mujoco_model(
+        model,
+        joint_stops=MujocoJointStopTransformation("hard ball cone"),
+        contact=MujocoNativeContactTransformation(
+            _materials(), "native contact", default_material_id=0
+        ),
+    )
+    native = adapted.model
+    assert native.collision is not None
+    assert native.collision.materials.has_torsional_friction
+    assert native.collision.materials.has_rolling_friction
+    assert isinstance(native.multidof_limits, SwingConeLimitPlan)
+    assert isinstance(native.multidof_damping, MultiDOFJointDampingPlan)
+    assert isinstance(native.multidof_friction, MultiDOFJointFrictionPlan)
+    assert isinstance(native.fixed_tendons, FixedTendonPlan)
+    assert isinstance(native.spatial_tendons, SpatialTendonPlan)
+    prepared = native.prepare()
+    assert prepared.prepared_multidof_limits is not None
+    assert prepared.prepared_fixed_tendons is not None
+    assert prepared.prepared_spatial_tendons is not None
+    assert any(
+        loss.path.endswith("/ball_limit") and loss.changes_interpretation
+        for loss in adapted.report.losses
+    )
+
+
+def test_mujoco_asymmetric_heightfield_transpose_centering_pose_material_and_nonworld_refusal() -> (
+    None
+):
+    q_id = np.asarray([1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+    # 90 deg about +Z: maps local +X -> +Y and local +Y -> -X.
+    q_z90 = np.asarray([np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)], dtype=np.float64)
+    rot_z90 = np.asarray(
+        [[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    frames = _synthetic_frames(
+        ("world", "torso"),
+        np.asarray([[0.0, 0.0, 0.0], [0.0, 0.0, 1.5]], dtype=np.float64),
+        np.asarray([q_id, q_id], dtype=np.float64),
+        root_motion="free",
+    )
+    nrow, ncol = 3, 5
+    rx, ry, elev_z, base_z = 2.0, 0.75, 0.5, 0.15
+    dx = (2.0 * rx) / float(ncol - 1)
+    dy = (2.0 * ry) / float(nrow - 1)
+    # Asymmetric sloped terrain in MuJoCo (nrow [Y], ncol [X]) layout.
+    raw = np.zeros((nrow, ncol), dtype=np.float64)
+    for iy in range(nrow):
+        for ix in range(ncol):
+            x_loc = -rx + ix * dx
+            y_loc = -ry + iy * dy
+            raw[iy, ix] = (0.15 * (x_loc + rx) + 0.04 * (y_loc + ry)) / elev_z
+    geom_pos = np.asarray([[1.2, -0.4, 0.3], [0.0, 0.0, 0.0]], dtype=np.float64)
+    geom_quat = np.asarray([q_z90, q_id], dtype=np.float64)
+    fake_model = SimpleNamespace(
+        body_weldid=np.asarray([0, 1], dtype=np.int64),
+        geom_bodyid=np.asarray([0, 1], dtype=np.int64),
+        geom_pos=geom_pos,
+        geom_quat=geom_quat,
+        geom_size=np.asarray([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]], dtype=np.float64),
+        geom_dataid=np.asarray([0, -1], dtype=np.int64),
+        geom_condim=np.asarray([4, 4], dtype=np.int64),
+        geom_friction=np.asarray([[0.8, 0.05, 0.0], [0.8, 0.02, 0.0]], dtype=np.float64),
+        hfield_nrow=np.asarray([nrow], dtype=np.int64),
+        hfield_ncol=np.asarray([ncol], dtype=np.int64),
+        hfield_adr=np.asarray([0], dtype=np.int64),
+        hfield_size=np.asarray([[rx, ry, elev_z, base_z]], dtype=np.float64),
+        hfield_data=raw.reshape((-1,)),
+    )
+    names = _SourceNames(
+        bodies=("world", "torso"),
+        joints=(),
+        actuators=(),
+        geoms=("sloped_hf", "ball"),
+        sites=(),
+        sensors=(),
+        losses=(),
+    )
+    geom_types = ("hfield", "sphere")
+    admission = _GeomPairAdmission(
+        enabled=True,
+        filterparent=True,
+        geom_body=fake_model.geom_bodyid,
+        geom_weld=fake_model.geom_bodyid,
+        geom_parent_weld=np.asarray([0, 0], dtype=np.int64),
+        geom_plane=np.asarray([True, False], dtype=np.bool_),
+        contype=np.ones((2,), dtype=np.int64),
+        conaffinity=np.ones((2,), dtype=np.int64),
+        excluded_signatures=frozenset(),
+        explicit_pairs=frozenset(),
+    )
+    materials = RobotContactMaterialTable(
+        np.asarray([[0, 0], [0, 2], [2, 2]], dtype=np.int64),
+        np.asarray([0.8, 0.7, 0.6], dtype=np.float64),
+        np.asarray([0.6, 0.5, 0.4], dtype=np.float64),
+    )
+    policy = MujocoNativeContactTransformation(
+        materials,
+        "asymmetric heightfield",
+        geom_material_ids={"sloped_hf": 2, "ball": 0},
+    )
+    roles: dict[int, tuple[MujocoGeomRole, str]] = {
+        0: ("non-colliding", ""),
+        1: ("non-colliding", ""),
+    }
+    plan, losses = _native_collision_plan(
+        fake_model, policy, admission, (0, 1), names, geom_types, frames, roles
+    )
+    assert losses == ()
+    assert len(plan.height_fields) == 1
+    hf = plan.height_fields[0]
+    assert hf.heights.shape == (ncol, nrow)
+    assert hf.row_scale == pytest.approx(dx, rel=1e-12)
+    assert hf.column_scale == pytest.approx(dy, rel=1e-12)
+    assert hf.height_scale == pytest.approx(elev_z, rel=1e-12)
+    assert hf.thickness == pytest.approx(base_z, rel=1e-12)
+    np.testing.assert_allclose(np.asarray(hf.heights), raw.T, atol=1e-14)
+    np.testing.assert_array_equal(np.asarray(plan.height_field_material_ids), [2])
+    np.testing.assert_allclose(
+        np.asarray(plan.height_field_orientations[0]), q_z90, atol=1e-12
+    )
+    # Reconstruct every world vertex and verify exact match against MuJoCo geom frame!
+    world_origin = np.asarray(plan.height_field_positions[0], dtype=np.float64)
+    for ix in range(ncol):
+        for iy in range(nrow):
+            local_hf = np.asarray(
+                [
+                    ix * hf.row_scale,
+                    iy * hf.column_scale,
+                    float(hf.heights[ix, iy]) * hf.height_scale,
+                ],
+                dtype=np.float64,
+            )
+            p_native = world_origin + rot_z90 @ local_hf
+            p_mujoco = geom_pos[0] + rot_z90 @ np.asarray(
+                [-rx + ix * dx, -ry + iy * dy, raw[iy, ix] * elev_z],
+                dtype=np.float64,
+            )
+            np.testing.assert_allclose(p_native, p_mujoco, atol=1e-12)
+    # CONDIM4 torsional friction [m] propagated directly without unit scaling.
+    assert plan.materials.has_torsional_friction
+    tors_table = plan.materials.square_torsional_table(np.asarray([0, 2], dtype=np.int64))
+    assert tors_table is not None
+    np.testing.assert_allclose(
+        tors_table,
+        [[0.02, 0.05], [0.05, 0.05]],
+        atol=1e-12,
+    )
+
+    # Moving (non-world) heightfield refuses cleanly.
+    moving_model = SimpleNamespace(
+        **{
+            **fake_model.__dict__,
+            "geom_bodyid": np.asarray([1, 1], dtype=np.int64),
+        }
+    )
+    with pytest.raises(MujocoModelAdaptationError, match="not world-static"):
+        _native_collision_plan(
+            moving_model, policy, admission, (0, 1), names, geom_types, frames, roles
+        )

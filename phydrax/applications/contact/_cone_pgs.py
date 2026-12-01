@@ -16,10 +16,12 @@ from __future__ import annotations
 import abc
 from collections.abc import Callable, Sequence
 from math import prod
+from numbers import Integral
 from typing import assert_never, final, Literal
 
 import equinox as eqx
 import jax
+import jax.core as jax_core
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -29,7 +31,10 @@ from jaxtyping import PyTree
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...discretization.particle._articulated_sparse_mass import MassWhitenedRows
+from ...discretization.particle._articulated_sparse_mass import (
+    ConstrainedMassWhitenedRows,
+    MassWhitenedRows,
+)
 from ...ein import contract
 from ...linalg import (
     AbstractLinearOperator,
@@ -1021,6 +1026,197 @@ def _extract_diagonal_blocks(
 
 
 @final
+class TongeActiveSlabPolicy(StrictModule, NonTrainableState):
+    """Tonge dynamic active-slab mass-splitting policy for high-mass-ratio PGS/TGS."""
+
+    enable_dynamic_mass_splitting: bool = eqx.field(static=True)
+    max_slabs: int = eqx.field(static=True)
+    policy_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        enable_dynamic_mass_splitting: bool = False,
+        max_slabs: int = 8,
+    ) -> None:
+        if not isinstance(enable_dynamic_mass_splitting, bool):
+            raise TypeError("enable_dynamic_mass_splitting must be a bool.")
+        if isinstance(max_slabs, bool) or not isinstance(max_slabs, Integral):
+            raise TypeError("max_slabs must be a positive integer.")
+        slabs = int(max_slabs)
+        if slabs < 1:
+            raise ValueError("max_slabs must be >= 1.")
+        self.enable_dynamic_mass_splitting = enable_dynamic_mass_splitting
+        self.max_slabs = slabs
+        self.policy_id = canonical_fingerprint(
+            {
+                "kind": "tonge-active-slab-policy",
+                "enable_dynamic_mass_splitting": enable_dynamic_mass_splitting,
+                "max_slabs": slabs,
+            }
+        )
+
+
+def _resolve_active_slab_body_count(
+    left_body_indices: ConvertibleToArray,
+    right_body_indices: ConvertibleToArray,
+    body_count: int | None,
+    /,
+) -> int:
+    """Resolve static dynamic-body count without device-to-host synchronization."""
+
+    if body_count is not None:
+        if isinstance(body_count, bool) or not isinstance(body_count, int):
+            raise TypeError("body_count must be an int or None.")
+        if body_count < 0:
+            raise ValueError("body_count must be nonnegative.")
+        return body_count
+    if isinstance(left_body_indices, (jax_core.Tracer, jax.Array)) or isinstance(
+        right_body_indices, (jax_core.Tracer, jax.Array)
+    ):
+        raise ValueError(
+            "body_count must be provided as an explicit static integer when "
+            "body index inputs are JAX arrays or tracers."
+        )
+    left_host = np.asarray(left_body_indices, dtype=np.int32)
+    right_host = np.asarray(right_body_indices, dtype=np.int32)
+    if left_host.size == 0:
+        return 0
+    return max(1, int(np.maximum(np.max(left_host), np.max(right_host))) + 1)
+
+
+def compute_active_slab_scales(
+    left_body_indices: ConvertibleToArray,
+    right_body_indices: ConvertibleToArray,
+    active_mask: ConvertibleToArray,
+    /,
+    *,
+    max_slabs: int = 8,
+    body_count: int | None = None,
+    dtype: DTypeLike = jnp.float64,
+) -> Array:
+    """Compute per-block Tonge active-slab split scale ``ref_i >= 1`` in pure JAX.
+
+    Counts active constraints incident to each dynamic body (body index >= 0),
+    clamps ``ref_b = clip(max(1, count_b), 1, max_slabs)``, and returns
+    ``max(ref_left, ref_right)`` for every active block (``1.0`` for inactive
+    or purely static blocks). When ``left_body_indices`` or ``right_body_indices``
+    are JAX arrays or tracers, ``body_count`` must be supplied as an explicit
+    static integer so no host synchronization occurs.
+    """
+
+    left = jnp.asarray(left_body_indices, dtype=jnp.int32)
+    right = jnp.asarray(right_body_indices, dtype=jnp.int32)
+    active = jnp.asarray(active_mask, dtype=jnp.bool_)
+    if left.ndim != 1 or right.shape != left.shape or active.shape != left.shape:
+        raise ValueError("Body indices and active_mask must have matching 1D shapes.")
+    count = left.shape[0]
+    out_dtype = jnp.dtype(dtype)
+    if count == 0:
+        return jnp.ones((0,), dtype=out_dtype)
+    num_bodies = _resolve_active_slab_body_count(
+        left_body_indices, right_body_indices, body_count
+    )
+    if num_bodies == 0:
+        return jnp.ones((count,), dtype=out_dtype)
+    counts = jnp.zeros((num_bodies,), dtype=jnp.int32)
+    left_dyn = active & (left >= 0) & (left < num_bodies)
+    right_dyn = active & (right >= 0) & (right < num_bodies)
+    safe_left = jnp.where(left_dyn, left, 0)
+    safe_right = jnp.where(right_dyn, right, 0)
+    counts = counts.at[safe_left].add(left_dyn.astype(jnp.int32))
+    counts = counts.at[safe_right].add(right_dyn.astype(jnp.int32))
+    ref_body = jnp.clip(jnp.maximum(counts, 1), 1, int(max_slabs))
+    ref_left = jnp.where(left_dyn, ref_body[safe_left], 1)
+    ref_right = jnp.where(right_dyn, ref_body[safe_right], 1)
+    ref_pair = jnp.maximum(ref_left, ref_right)
+    return jnp.where(
+        active, ref_pair.astype(out_dtype), jnp.asarray(1.0, dtype=out_dtype)
+    )
+
+
+@final
+class PGSStageSchedule(StrictModule, NonTrainableState):
+    """Ordered block sweep schedule for multi-stage PGS (e.g., grasping brackets)."""
+
+    block_order: Array
+    stage_offsets: tuple[int, ...] = eqx.field(static=True)
+    block_count: int = eqx.field(static=True)
+    schedule_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        block_order: ConvertibleToArray,
+        /,
+        *,
+        block_count: int | None = None,
+        stage_offsets: Sequence[int] | None = None,
+    ) -> None:
+        order = np.asarray(block_order, dtype=np.int32)
+        if order.ndim != 1:
+            raise ValueError("block_order must be a 1D integer array.")
+        total_steps = order.shape[0]
+        resolved_blocks = total_steps if block_count is None else int(block_count)
+        if resolved_blocks < 0:
+            raise ValueError("block_count must be nonnegative.")
+        if total_steps > 0 and (
+            int(np.min(order)) < 0 or int(np.max(order)) >= resolved_blocks
+        ):
+            raise ValueError("block_order indices must lie in [0, block_count).")
+        offsets = (
+            (0, total_steps)
+            if stage_offsets is None
+            else tuple(int(offset) for offset in stage_offsets)
+        )
+        if not offsets or offsets[0] != 0 or offsets[-1] != total_steps:
+            raise ValueError("stage_offsets must start at 0 and end at len(block_order).")
+        if any(offsets[i] > offsets[i + 1] for i in range(len(offsets) - 1)):
+            raise ValueError("stage_offsets must be non-decreasing.")
+        self.block_order = jnp.asarray(order)
+        self.stage_offsets = offsets
+        self.block_count = resolved_blocks
+        self.schedule_id = canonical_fingerprint(
+            {
+                "kind": "pgs-stage-schedule",
+                "block_count": resolved_blocks,
+                "stage_offsets": list(offsets),
+                "order": array_tree_fingerprint(order),
+            }
+        )
+
+    @classmethod
+    def from_stages(
+        cls, stages: Sequence[ConvertibleToArray], block_count: int, /
+    ) -> PGSStageSchedule:
+        """Build a multi-stage sweep schedule by concatenating stage index arrays."""
+        chunks: list[np.ndarray] = []
+        offsets: list[int] = [0]
+        for stage in stages:
+            arr = np.asarray(stage, dtype=np.int32)
+            if arr.ndim != 1:
+                raise ValueError("Each stage must be a 1D integer index array.")
+            chunks.append(arr)
+            offsets.append(offsets[-1] + arr.shape[0])
+        order = (
+            np.concatenate(chunks, axis=0) if chunks else np.empty((0,), dtype=np.int32)
+        )
+        return cls(order, block_count=block_count, stage_offsets=offsets)
+
+    @classmethod
+    def articulation_contact_last(
+        cls, contact_count: int, total_blocks: int, /
+    ) -> PGSStageSchedule:
+        """Order articulation constraints first and contact blocks last."""
+        contacts = int(contact_count)
+        total = int(total_blocks)
+        if contacts < 0 or total < contacts:
+            raise ValueError("Require 0 <= contact_count <= total_blocks.")
+        articulation_idx = np.arange(contacts, total, dtype=np.int32)
+        contact_idx = np.arange(0, contacts, dtype=np.int32)
+        return cls.from_stages((articulation_idx, contact_idx), total)
+
+
+@final
 class MatrixFreePGSContactSolverPlan(StrictModule, NonTrainableState):
     """Matrix-free block Projected Gauss-Seidel solver controls."""
 
@@ -1030,6 +1226,7 @@ class MatrixFreePGSContactSolverPlan(StrictModule, NonTrainableState):
     local_solver: PGSLocalSolverKind = eqx.field(static=True)
     sweep_order: PGSSweepOrder = eqx.field(static=True)
     regularization: float = eqx.field(static=True)
+    active_slab_policy: TongeActiveSlabPolicy | None = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -1041,6 +1238,7 @@ class MatrixFreePGSContactSolverPlan(StrictModule, NonTrainableState):
         local_solver: PGSLocalSolverKind = "coupled-3d",
         sweep_order: PGSSweepOrder = "gauss-seidel",
         regularization: float = 1.0e-12,
+        active_slab_policy: TongeActiveSlabPolicy | None = None,
     ) -> None:
         iterations = int(maximum_iterations)
         tolerance_ = float(tolerance)
@@ -1048,6 +1246,10 @@ class MatrixFreePGSContactSolverPlan(StrictModule, NonTrainableState):
         local_solver_ = parse(local_solver, PGSLocalSolverKind, "local_solver")
         sweep_order_ = parse(sweep_order, PGSSweepOrder, "sweep_order")
         regularization_ = float(regularization)
+        if active_slab_policy is not None and not isinstance(
+            active_slab_policy, TongeActiveSlabPolicy
+        ):
+            raise TypeError("active_slab_policy must be TongeActiveSlabPolicy or None.")
         if iterations <= 0:
             raise ValueError("maximum_iterations must be positive.")
         if tolerance_ <= 0.0 or not np.isfinite(tolerance_):
@@ -1062,17 +1264,19 @@ class MatrixFreePGSContactSolverPlan(StrictModule, NonTrainableState):
         self.local_solver = local_solver_
         self.sweep_order = sweep_order_
         self.regularization = regularization_
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "matrix-free-pgs-contact-solver-plan",
-                "maximum_iterations": iterations,
-                "tolerance": tolerance_.hex(),
-                "relaxation": relaxation_.hex(),
-                "local_solver": local_solver_,
-                "sweep_order": sweep_order_,
-                "regularization": regularization_.hex(),
-            }
-        )
+        self.active_slab_policy = active_slab_policy
+        payload: dict[str, object] = {
+            "kind": "matrix-free-pgs-contact-solver-plan",
+            "maximum_iterations": iterations,
+            "tolerance": tolerance_.hex(),
+            "relaxation": relaxation_.hex(),
+            "local_solver": local_solver_,
+            "sweep_order": sweep_order_,
+            "regularization": regularization_.hex(),
+        }
+        if active_slab_policy is not None:
+            payload["active_slab_policy"] = active_slab_policy.policy_id
+        self.plan_id = canonical_fingerprint(payload)
 
     @property
     def absolute_tolerance(self) -> float:
@@ -1186,7 +1390,7 @@ def _solve_mixed_block_batch(
     """Solve one block or batch of blocks across all six declared block laws."""
 
     width = G.shape[-1]
-    # G already includes proximal regularization ``reg * I`` (cancelled via ``r = w - G p_cur``).
+    # G already includes proximal regularization ``reg * I`` (canceled via ``r = w - G p_cur``).
     local_reg = 0.0
     g00 = jnp.maximum(G[..., 0, 0], 0.0)
     safe_g00 = jnp.where(g00 > 0.0, g00, 1.0)
@@ -1237,40 +1441,44 @@ def _factored_pgs_sweeper(
     factored: AbstractFactoredContactResponse,
     program: ContactConeProgram,
     solver: MatrixFreePGSContactSolverPlan,
-    G_blocks: Array,
-    solve_indexed: Callable[[Array, Array, Array], Array],
-    solve_all: Callable[[Array, Array], Array],
+    resolve_G: Callable[[Array], Array],
+    solve_indexed: Callable[[Array, Array, Array, Array], Array],
+    solve_all: Callable[[Array, Array, Array], Array],
     maybe_project: Callable[[Array], Array],
     coloring: ContactColoringPlan | None,
+    stage_schedule: PGSStageSchedule | None,
     /,
 ) -> Callable[[Array], Array]:
     count = program.contact_count
     dtype = program.free_velocity.dtype
     compliance = program.compliance
     v_law_free = program.law_free_velocity
+    order = None if stage_schedule is None else stage_schedule.block_order
+    pass_len = count if order is None else order.shape[0]
 
     def factored_pass(
-        p: Array, state: PyTree[Array], *, reverse: bool
+        p: Array, state: PyTree[Array], G_step: Array, *, reverse: bool
     ) -> tuple[Array, PyTree[Array]]:
         def step(
             pos: Array, carry: tuple[Array, PyTree[Array]]
         ) -> tuple[Array, PyTree[Array]]:
             p_cur, st = carry
-            i = (count - 1 - pos) if reverse else pos
+            seq_idx = (pass_len - 1 - pos) if reverse else pos
+            i = seq_idx if order is None else order[seq_idx]
             w_i = (
                 factored.block_velocity(st, i) + compliance[i] * p_cur[i] + v_law_free[i]
             )
-            r_i = w_i - G_blocks[i] @ p_cur[i]
-            p_new = solve_indexed(i, r_i, p_cur[i])
+            r_i = w_i - G_step[i] @ p_cur[i]
+            p_new = solve_indexed(G_step[i], i, r_i, p_cur[i])
             return p_cur.at[i].set(p_new), factored.update_state(st, i, p_new - p_cur[i])
 
-        return jax.lax.fori_loop(0, count, step, (p, state))
+        return jax.lax.fori_loop(0, pass_len, step, (p, state))
 
-    def sweep_colored(p: Array, state: PyTree[Array]) -> Array:
+    def sweep_colored(p: Array, state: PyTree[Array], G_step: Array) -> Array:
         if coloring is None:
             w = jnp.asarray(factored.mv(p), dtype=dtype) + compliance * p + v_law_free
-            r = w - contract("bij,bj->bi", G_blocks, p)
-            return solve_all(r, p)
+            r = w - contract("bij,bj->bi", G_step, p)
+            return solve_all(G_step, r, p)
         p_cur, st = p, state
         for c in range(coloring.color_count):
             start, stop = coloring.color_offsets[c], coloring.color_offsets[c + 1]
@@ -1282,23 +1490,24 @@ def _factored_pgs_sweeper(
                 + compliance[idx] * p_cur[idx]
                 + v_law_free[idx]
             )
-            r_b = w_b - contract("bij,bj->bi", G_blocks[idx], p_cur[idx])
-            p_new = solve_indexed(idx, r_b, p_cur[idx])
+            r_b = w_b - contract("bij,bj->bi", G_step[idx], p_cur[idx])
+            p_new = solve_indexed(G_step[idx], idx, r_b, p_cur[idx])
             dp = p_new - p_cur[idx]
             p_cur = p_cur.at[idx].set(p_new)
             st = factored.update_state_batch(st, idx, dp)
         return p_cur
 
     def sweep(p: Array) -> Array:
+        G_step = resolve_G(p)
         state = factored.initial_state(p)
         match solver.sweep_order:
             case "gauss-seidel":
-                p_next, _ = factored_pass(p, state, reverse=False)
+                p_next, _ = factored_pass(p, state, G_step, reverse=False)
             case "symmetric-gauss-seidel":
-                p_mid, st_mid = factored_pass(p, state, reverse=False)
-                p_next, _ = factored_pass(p_mid, st_mid, reverse=True)
+                p_mid, st_mid = factored_pass(p, state, G_step, reverse=False)
+                p_next, _ = factored_pass(p_mid, st_mid, G_step, reverse=True)
             case "colored":
-                p_next = sweep_colored(p, state)
+                p_next = sweep_colored(p, state, G_step)
             case _ as unreachable:
                 assert_never(unreachable)
         return maybe_project(p_next)
@@ -1310,11 +1519,12 @@ def _dense_pgs_sweeper(
     dense: DenseLinearOperator,
     program: ContactConeProgram,
     solver: MatrixFreePGSContactSolverPlan,
-    G_blocks: Array,
-    solve_indexed: Callable[[Array, Array, Array], Array],
-    solve_all: Callable[[Array, Array], Array],
+    resolve_G: Callable[[Array], Array],
+    solve_indexed: Callable[[Array, Array, Array, Array], Array],
+    solve_all: Callable[[Array, Array, Array], Array],
     maybe_project: Callable[[Array], Array],
     coloring: ContactColoringPlan | None,
+    stage_schedule: PGSStageSchedule | None,
     /,
 ) -> Callable[[Array], Array]:
     count = program.contact_count
@@ -1323,25 +1533,28 @@ def _dense_pgs_sweeper(
     compliance = program.compliance
     v_law_free = program.law_free_velocity
     W_rows = jnp.asarray(dense.matrix, dtype=dtype).reshape((count, width, count * width))
+    order = None if stage_schedule is None else stage_schedule.block_order
+    pass_len = count if order is None else order.shape[0]
 
-    def dense_pass(p: Array, *, reverse: bool) -> Array:
+    def dense_pass(p: Array, G_step: Array, *, reverse: bool) -> Array:
         def step(pos: Array, p_cur: Array) -> Array:
-            i = (count - 1 - pos) if reverse else pos
+            seq_idx = (pass_len - 1 - pos) if reverse else pos
+            i = seq_idx if order is None else order[seq_idx]
             w_i = (
                 W_rows[i] @ p_cur.reshape((-1,))
                 + compliance[i] * p_cur[i]
                 + v_law_free[i]
             )
-            r_i = w_i - G_blocks[i] @ p_cur[i]
-            return p_cur.at[i].set(solve_indexed(i, r_i, p_cur[i]))
+            r_i = w_i - G_step[i] @ p_cur[i]
+            return p_cur.at[i].set(solve_indexed(G_step[i], i, r_i, p_cur[i]))
 
-        return jax.lax.fori_loop(0, count, step, p)
+        return jax.lax.fori_loop(0, pass_len, step, p)
 
-    def sweep_colored(p: Array) -> Array:
+    def sweep_colored(p: Array, G_step: Array) -> Array:
         if coloring is None:
             w = jnp.asarray(dense.mv(p), dtype=dtype) + compliance * p + v_law_free
-            r = w - contract("bij,bj->bi", G_blocks, p)
-            return solve_all(r, p)
+            r = w - contract("bij,bj->bi", G_step, p)
+            return solve_all(G_step, r, p)
         p_cur = p
         for c in range(coloring.color_count):
             start, stop = coloring.color_offsets[c], coloring.color_offsets[c + 1]
@@ -1353,18 +1566,21 @@ def _dense_pgs_sweeper(
                 + compliance[idx] * p_cur[idx]
                 + v_law_free[idx]
             )
-            r_b = w_b - contract("bij,bj->bi", G_blocks[idx], p_cur[idx])
-            p_cur = p_cur.at[idx].set(solve_indexed(idx, r_b, p_cur[idx]))
+            r_b = w_b - contract("bij,bj->bi", G_step[idx], p_cur[idx])
+            p_cur = p_cur.at[idx].set(solve_indexed(G_step[idx], idx, r_b, p_cur[idx]))
         return p_cur
 
     def sweep(p: Array) -> Array:
+        G_step = resolve_G(p)
         match solver.sweep_order:
             case "gauss-seidel":
-                p_next = dense_pass(p, reverse=False)
+                p_next = dense_pass(p, G_step, reverse=False)
             case "symmetric-gauss-seidel":
-                p_next = dense_pass(dense_pass(p, reverse=False), reverse=True)
+                p_next = dense_pass(
+                    dense_pass(p, G_step, reverse=False), G_step, reverse=True
+                )
             case "colored":
-                p_next = sweep_colored(p)
+                p_next = sweep_colored(p, G_step)
             case _ as unreachable:
                 assert_never(unreachable)
         return maybe_project(p_next)
@@ -1376,36 +1592,40 @@ def _general_pgs_sweeper(
     response: AbstractLinearOperator,
     program: ContactConeProgram,
     solver: MatrixFreePGSContactSolverPlan,
-    G_blocks: Array,
-    solve_indexed: Callable[[Array, Array, Array], Array],
-    solve_all: Callable[[Array, Array], Array],
+    resolve_G: Callable[[Array], Array],
+    solve_indexed: Callable[[Array, Array, Array, Array], Array],
+    solve_all: Callable[[Array, Array, Array], Array],
     maybe_project: Callable[[Array], Array],
     coloring: ContactColoringPlan | None,
+    stage_schedule: PGSStageSchedule | None,
     /,
 ) -> Callable[[Array], Array]:
     count = program.contact_count
     dtype = program.free_velocity.dtype
     compliance = program.compliance
     v_law_free = program.law_free_velocity
+    order = None if stage_schedule is None else stage_schedule.block_order
+    pass_len = count if order is None else order.shape[0]
 
-    def general_pass(p: Array, *, reverse: bool) -> Array:
+    def general_pass(p: Array, G_step: Array, *, reverse: bool) -> Array:
         def step(pos: Array, p_cur: Array) -> Array:
-            i = (count - 1 - pos) if reverse else pos
+            seq_idx = (pass_len - 1 - pos) if reverse else pos
+            i = seq_idx if order is None else order[seq_idx]
             w_i = (
                 jnp.asarray(response.mv(p_cur), dtype=dtype)[i]
                 + compliance[i] * p_cur[i]
                 + v_law_free[i]
             )
-            r_i = w_i - G_blocks[i] @ p_cur[i]
-            return p_cur.at[i].set(solve_indexed(i, r_i, p_cur[i]))
+            r_i = w_i - G_step[i] @ p_cur[i]
+            return p_cur.at[i].set(solve_indexed(G_step[i], i, r_i, p_cur[i]))
 
-        return jax.lax.fori_loop(0, count, step, p)
+        return jax.lax.fori_loop(0, pass_len, step, p)
 
-    def sweep_colored(p: Array) -> Array:
+    def sweep_colored(p: Array, G_step: Array) -> Array:
         if coloring is None:
             w = jnp.asarray(response.mv(p), dtype=dtype) + compliance * p + v_law_free
-            r = w - contract("bij,bj->bi", G_blocks, p)
-            return solve_all(r, p)
+            r = w - contract("bij,bj->bi", G_step, p)
+            return solve_all(G_step, r, p)
         p_cur = p
         for c in range(coloring.color_count):
             start, stop = coloring.color_offsets[c], coloring.color_offsets[c + 1]
@@ -1414,18 +1634,21 @@ def _general_pgs_sweeper(
             idx = coloring.block_order[start:stop]
             w_all = jnp.asarray(response.mv(p_cur), dtype=dtype)
             w_b = w_all[idx] + compliance[idx] * p_cur[idx] + v_law_free[idx]
-            r_b = w_b - contract("bij,bj->bi", G_blocks[idx], p_cur[idx])
-            p_cur = p_cur.at[idx].set(solve_indexed(idx, r_b, p_cur[idx]))
+            r_b = w_b - contract("bij,bj->bi", G_step[idx], p_cur[idx])
+            p_cur = p_cur.at[idx].set(solve_indexed(G_step[idx], idx, r_b, p_cur[idx]))
         return p_cur
 
     def sweep(p: Array) -> Array:
+        G_step = resolve_G(p)
         match solver.sweep_order:
             case "gauss-seidel":
-                p_next = general_pass(p, reverse=False)
+                p_next = general_pass(p, G_step, reverse=False)
             case "symmetric-gauss-seidel":
-                p_next = general_pass(general_pass(p, reverse=False), reverse=True)
+                p_next = general_pass(
+                    general_pass(p, G_step, reverse=False), G_step, reverse=True
+                )
             case "colored":
-                p_next = sweep_colored(p)
+                p_next = sweep_colored(p, G_step)
             case _ as unreachable:
                 assert_never(unreachable)
         return maybe_project(p_next)
@@ -1436,9 +1659,13 @@ def _general_pgs_sweeper(
 def _build_pgs_sweeper(
     program: ContactConeProgram,
     solver: MatrixFreePGSContactSolverPlan,
+    diag_W: Array,
     G_blocks: Array,
     friction_t: Array,
     coloring: ContactColoringPlan | None,
+    stage_schedule: PGSStageSchedule | None,
+    dynamic_slab_pairs: tuple[Array, Array] | None,
+    body_count: int | None,
     /,
 ) -> Callable[[Array], Array]:
     """Build one PGS sweep ``p -> p_next`` specialized to operator and sweep order."""
@@ -1464,11 +1691,39 @@ def _build_pgs_sweeper(
     ]
     response = program.response
     reg = jnp.asarray(solver.regularization, dtype=dtype)
-    G_reg = G_blocks + reg * jnp.eye(width, dtype=dtype)[None, :, :]
+    eye = jnp.eye(width, dtype=dtype)[None, :, :]
+    comp_diag = program.compliance[:, :, None] * eye
+    G_reg_static = G_blocks + reg * eye
+    slab_policy = solver.active_slab_policy
+    use_dynamic_slabs = (
+        slab_policy is not None
+        and slab_policy.enable_dynamic_mass_splitting
+        and dynamic_slab_pairs is not None
+    )
+    is_noncontact = (law == int(ContactBlockLaw.BILATERAL)) | (
+        law == int(ContactBlockLaw.BOX)
+    )
 
-    def solve_indexed(idx: Array, r: Array, p_cur: Array) -> Array:
+    def resolve_G(p_cur: Array) -> Array:
+        if not use_dynamic_slabs or dynamic_slab_pairs is None or slab_policy is None:
+            return G_reg_static
+        left_b, right_b = dynamic_slab_pairs
+        active_slabs = valid & (
+            (p_cur[:, 0] > 0.0) | (v_law_free[:, 0] <= 0.0) | is_noncontact
+        )
+        ref = compute_active_slab_scales(
+            left_b,
+            right_b,
+            active_slabs,
+            max_slabs=slab_policy.max_slabs,
+            body_count=body_count,
+            dtype=dtype,
+        )
+        return ref[:, None, None] * diag_W + comp_diag + reg * eye
+
+    def solve_indexed(G_sel: Array, idx: Array, r: Array, p_cur: Array) -> Array:
         return _solve_mixed_block_batch(
-            G_reg[idx],
+            G_sel,
             r,
             p_cur,
             law[idx],
@@ -1482,9 +1737,9 @@ def _build_pgs_sweeper(
             solver,
         )
 
-    def solve_all(r: Array, p_cur: Array) -> Array:
+    def solve_all(G_step: Array, r: Array, p_cur: Array) -> Array:
         return _solve_mixed_block_batch(
-            G_reg,
+            G_step,
             r,
             p_cur,
             law,
@@ -1515,48 +1770,66 @@ def _build_pgs_sweeper(
         )
 
     if response.properties.block_diagonal:
-        return lambda p: maybe_project(solve_all(v_law_free - reg * p, p))
+
+        def block_diag_sweep(p: Array) -> Array:
+            G_step = resolve_G(p)
+            w = (
+                jnp.asarray(response.mv(p), dtype=dtype)
+                + program.compliance * p
+                + v_law_free
+            )
+            r = w - contract("bij,bj->bi", G_step, p)
+            return maybe_project(solve_all(G_step, r, p))
+
+        return block_diag_sweep
     if isinstance(response, AbstractFactoredContactResponse):
         return _factored_pgs_sweeper(
             response,
             program,
             solver,
-            G_reg,
+            resolve_G,
             solve_indexed,
             solve_all,
             maybe_project,
             coloring,
+            stage_schedule,
         )
     if isinstance(response, DenseLinearOperator):
         return _dense_pgs_sweeper(
             response,
             program,
             solver,
-            G_reg,
+            resolve_G,
             solve_indexed,
             solve_all,
             maybe_project,
             coloring,
+            stage_schedule,
         )
     return _general_pgs_sweeper(
         response,
         program,
         solver,
-        G_reg,
+        resolve_G,
         solve_indexed,
         solve_all,
         maybe_project,
         coloring,
+        stage_schedule,
     )
 
 
 def _run_pgs_stage(
     program: ContactConeProgram,
     solver: MatrixFreePGSContactSolverPlan,
+    diag_W: Array,
     G_blocks: Array,
     friction_t: Array,
     initial: Array,
     coloring: ContactColoringPlan | None,
+    stage_schedule: PGSStageSchedule | None,
+    dynamic_slab_pairs: tuple[Array, Array] | None,
+    body_count: int | None,
     *,
     require_certificate: bool,
 ) -> tuple[Array, Array, Array, Array]:
@@ -1573,7 +1846,17 @@ def _run_pgs_stage(
     scaled_torsional = program.torsional_friction / length
     scaled_rolling = program.rolling_friction / length
     tolerance = jnp.asarray(solver.tolerance, dtype=dtype)
-    sweep = _build_pgs_sweeper(program, solver, G_blocks, friction_t, coloring)
+    sweep = _build_pgs_sweeper(
+        program,
+        solver,
+        diag_W,
+        G_blocks,
+        friction_t,
+        coloring,
+        stage_schedule,
+        dynamic_slab_pairs,
+        body_count,
+    )
     zero_int = jnp.asarray(0, dtype=jnp.int32)
     false = jnp.asarray(False)
 
@@ -1638,21 +1921,15 @@ def _run_pgs_stage(
     return p_final, converged, iterations, residual
 
 
-def solve_contact_pgs(
+def _validate_pgs_solve_inputs(
     program: ContactConeProgram,
+    solver: MatrixFreePGSContactSolverPlan | None,
+    initial_impulse: ConvertibleToArray | None,
+    coloring: ContactColoringPlan | None,
+    stage_schedule: PGSStageSchedule | None,
     /,
-    *,
-    solver: MatrixFreePGSContactSolverPlan | None = None,
-    initial_impulse: ConvertibleToArray | None = None,
-    coloring: ContactColoringPlan | None = None,
-    diagonal_blocks: ConvertibleToArray | None = None,
-) -> ContactConeResult:
-    """Solve a contact/constraint cone program with matrix-free block-PGS.
-
-    Supports Gauss-Seidel, symmetric Gauss-Seidel, and graph-colored parallel
-    sweeps over factored, dense, block-diagonal, or general linear response
-    operators, including two-stage static/dynamic friction.
-    """
+) -> tuple[MatrixFreePGSContactSolverPlan, Array]:
+    """Validate outer inputs and build the masked initial impulse for block-PGS."""
 
     if not isinstance(program, ContactConeProgram):
         raise TypeError("program must be ContactConeProgram.")
@@ -1661,12 +1938,17 @@ def solve_contact_pgs(
         raise TypeError("solver must be MatrixFreePGSContactSolverPlan or None.")
     shape = program.free_velocity.shape
     dtype = program.free_velocity.dtype
-    count, width = shape
+    count = shape[0]
     if coloring is not None:
         if not isinstance(coloring, ContactColoringPlan):
             raise TypeError("coloring must be ContactColoringPlan or None.")
         if coloring.block_order.shape != (count,):
             raise ValueError("coloring block_order length must match block count.")
+    if stage_schedule is not None:
+        if not isinstance(stage_schedule, PGSStageSchedule):
+            raise TypeError("stage_schedule must be PGSStageSchedule or None.")
+        if stage_schedule.block_count != count:
+            raise ValueError("stage_schedule block_count must match program block count.")
     initial = (
         jnp.zeros(shape, dtype=dtype)
         if initial_impulse is None
@@ -1674,9 +1956,91 @@ def solve_contact_pgs(
     )
     if initial.shape != shape:
         raise ValueError("initial_impulse has invalid shape.")
-    initial = jnp.where(
+    masked_initial = jnp.where(
         program.layout.component_mask & program.valid[:, None], initial, 0.0
     )
+    return solver_, masked_initial
+
+
+def _prepare_pgs_diagonal_and_slabs(
+    program: ContactConeProgram,
+    solver: MatrixFreePGSContactSolverPlan,
+    diagonal_blocks: ConvertibleToArray | None,
+    slab_scale: ConvertibleToArray | None,
+    block_body_pairs: tuple[ConvertibleToArray, ConvertibleToArray] | None,
+    body_count: int | None,
+    /,
+) -> tuple[Array, Array, tuple[Array, Array] | None, int | None]:
+    """Extract local Delassus diagonal blocks and resolve active-slab settings."""
+
+    count, width = program.free_velocity.shape
+    dtype = program.free_velocity.dtype
+    diag_W = _extract_diagonal_blocks(
+        program.response, count, width, dtype, diagonal_blocks=diagonal_blocks
+    )
+    dynamic_pairs: tuple[Array, Array] | None = None
+    resolved_body_count = body_count
+    if block_body_pairs is not None:
+        raw_left, raw_right = block_body_pairs
+        left_b = jnp.asarray(raw_left, dtype=jnp.int32)
+        right_b = jnp.asarray(raw_right, dtype=jnp.int32)
+        if left_b.shape != (count,) or right_b.shape != (count,):
+            raise ValueError("block_body_pairs arrays must have shape (blocks,).")
+        dynamic_pairs = (left_b, right_b)
+        if (
+            solver.active_slab_policy is not None
+            and solver.active_slab_policy.enable_dynamic_mass_splitting
+        ):
+            resolved_body_count = _resolve_active_slab_body_count(
+                raw_left, raw_right, body_count
+            )
+    if slab_scale is not None:
+        scale_arr = jnp.maximum(
+            jnp.asarray(slab_scale, dtype=dtype), jnp.asarray(1.0, dtype=dtype)
+        )
+        if scale_arr.shape != (count,):
+            raise ValueError("slab_scale must have shape (blocks,).")
+        if solver.active_slab_policy is not None:
+            scale_arr = jnp.minimum(
+                scale_arr,
+                jnp.asarray(float(solver.active_slab_policy.max_slabs), dtype=dtype),
+            )
+        diag_W_eff = scale_arr[:, None, None] * diag_W
+    else:
+        diag_W_eff = diag_W
+    G_blocks = (
+        diag_W_eff
+        + program.compliance[:, :, None] * jnp.eye(width, dtype=dtype)[None, :, :]
+    )
+    return diag_W, G_blocks, dynamic_pairs, resolved_body_count
+
+
+def solve_contact_pgs(
+    program: ContactConeProgram,
+    /,
+    *,
+    solver: MatrixFreePGSContactSolverPlan | None = None,
+    initial_impulse: ConvertibleToArray | None = None,
+    coloring: ContactColoringPlan | None = None,
+    diagonal_blocks: ConvertibleToArray | None = None,
+    stage_schedule: PGSStageSchedule | None = None,
+    slab_scale: ConvertibleToArray | None = None,
+    block_body_pairs: tuple[ConvertibleToArray, ConvertibleToArray] | None = None,
+    body_count: int | None = None,
+) -> ContactConeResult:
+    """Solve a contact/constraint cone program with matrix-free block-PGS.
+
+    Supports Gauss-Seidel, symmetric Gauss-Seidel, staged grasping schedules,
+    Tonge active-slab dynamic mass splitting, and graph-colored parallel sweeps
+    over factored, dense, block-diagonal, or general linear response operators,
+    including two-stage static/dynamic friction.
+    """
+
+    solver_, initial = _validate_pgs_solve_inputs(
+        program, solver, initial_impulse, coloring, stage_schedule
+    )
+    dtype = program.free_velocity.dtype
+    count = program.free_velocity.shape[0]
     if count == 0:
         return build_contact_cone_result(
             program,
@@ -1690,11 +2054,15 @@ def solve_contact_pgs(
             step_reductions=jnp.asarray(0, dtype=jnp.int32),
             step_budget_exhausted=jnp.asarray(False),
         )
-    diag_W = _extract_diagonal_blocks(
-        program.response, count, width, dtype, diagonal_blocks=diagonal_blocks
-    )
-    G_blocks = (
-        diag_W + program.compliance[:, :, None] * jnp.eye(width, dtype=dtype)[None, :, :]
+    diag_W, G_blocks, dynamic_pairs, resolved_body_count = (
+        _prepare_pgs_diagonal_and_slabs(
+            program,
+            solver_,
+            diagonal_blocks,
+            slab_scale,
+            block_body_pairs,
+            body_count,
+        )
     )
     law = program.layout.law
     is_frictional = (
@@ -1712,10 +2080,14 @@ def solve_contact_pgs(
         p_static, _, iters_static, _ = _run_pgs_stage(
             program,
             solver_,
+            diag_W,
             G_blocks,
             program.static_friction,
             initial,
             coloring,
+            stage_schedule,
+            dynamic_pairs,
+            resolved_body_count,
             require_certificate=False,
         )
         cert = _certify(program, p_static, program.response_action(p_static))
@@ -1738,10 +2110,14 @@ def solve_contact_pgs(
     candidate, converged, iterations, residual = _run_pgs_stage(
         program,
         solver_,
+        diag_W,
         G_blocks,
         selected_friction,
         stage2_start,
         coloring,
+        stage_schedule,
+        dynamic_pairs,
+        resolved_body_count,
         require_certificate=True,
     )
     return build_contact_cone_result(
@@ -1935,13 +2311,130 @@ class MassWhitenedContactResponse(AbstractFactoredContactResponse):
         )
 
 
+@final
+class ConstrainedMassWhitenedContactResponse(AbstractFactoredContactResponse):
+    """Factored ``O(row_nnz + bilateral_rows)`` Schur-complement contact response.
+
+    Wraps :class:`ConstrainedMassWhitenedRows` so closed-loop and bilateral-mimic
+    coupled contact solves evaluate ``W_eff = Z Zᵀ - U S⁻¹ Uᵀ`` incrementally
+    without ever falling back to O(M²) Delassus probing.
+    """
+
+    constrained: ConstrainedMassWhitenedRows
+
+    def __init__(
+        self,
+        constrained: ConstrainedMassWhitenedRows,
+        /,
+        *,
+        operator_id: str | None = None,
+    ) -> None:
+        if not isinstance(constrained, ConstrainedMassWhitenedRows):
+            raise TypeError("constrained must be ConstrainedMassWhitenedRows.")
+        rows = constrained.rows
+        space = ArraySpace(
+            (rows.contact_count, rows.width),
+            dtype=rows.z_values.dtype,
+        )
+        identifier = (
+            canonical_fingerprint(
+                {
+                    "kind": "constrained-mass-whitened-contact-response",
+                    "contacts": rows.contact_count,
+                    "width": rows.width,
+                    "dof_count": rows.dof_count,
+                    "max_row_nnz": rows.max_row_nnz,
+                    "bilateral_rows": constrained.schur_coupling.shape[2],
+                    "dtype": np.dtype(rows.z_values.dtype).str,
+                }
+            )
+            if operator_id is None
+            else str(operator_id)
+        )
+        if not identifier:
+            raise ValueError("operator_id must be nonempty.")
+        self.constrained = constrained
+        self.source = DualSpace(space)
+        self.target = space
+        self.properties = OperatorProperties(
+            self_adjoint=True,
+            positive_semidefinite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_semidefinite": "construction",
+            },
+        )
+        self.capabilities = OperatorCapabilities(
+            transpose=True, adjoint=True, materialize=False
+        )
+        self.batch_shape = ()
+        self.operator_id = identifier
+
+    def diagonal_blocks(self, /) -> Array:
+        return self.constrained.diagonal_blocks
+
+    def initial_state(self, impulse: Array, /) -> tuple[Array, Array]:
+        return self.constrained.initial_state(impulse)
+
+    def block_velocity(self, state: PyTree[Array], block_index: Array, /) -> Array:
+        y, s_bilateral = state
+        return self.constrained.block_velocity((y, s_bilateral), block_index)
+
+    def update_state(
+        self,
+        state: PyTree[Array],
+        block_index: Array,
+        impulse_delta: Array,
+        /,
+    ) -> tuple[Array, Array]:
+        y, s_bilateral = state
+        return self.constrained.update_state((y, s_bilateral), block_index, impulse_delta)
+
+    def batch_velocities(self, state: PyTree[Array], block_indices: Array, /) -> Array:
+        y, s_bilateral = state
+        return self.constrained.batch_velocities((y, s_bilateral), block_indices)
+
+    def update_state_batch(
+        self,
+        state: PyTree[Array],
+        block_indices: Array,
+        impulse_deltas: Array,
+        /,
+    ) -> tuple[Array, Array]:
+        y, s_bilateral = state
+        return self.constrained.update_state_batch(
+            (y, s_bilateral), block_indices, impulse_deltas
+        )
+
+    def mv(self, vector: ArrayLike, /) -> Array:
+        value = self.source.validate(vector)
+        return self.target.validate(self.constrained.apply_response(value))
+
+    def transpose_mv(self, vector: ArrayLike, /) -> Array:
+        value = self.target.validate(vector)
+        return self.source.validate(self.constrained.apply_response(value))
+
+    def adjoint_mv(self, vector: ArrayLike, /) -> Array:
+        covector = jnp.conj(self.target.riesz(vector))
+        return self.source.inverse_riesz(jnp.conj(self.transpose_mv(covector)))
+
+    def _materialize(self, /) -> Array:
+        raise LinearCapabilityError(
+            "Constrained mass-whitened contact response does not materialize a dense matrix."
+        )
+
+
 __all__ = [
     "AbstractFactoredContactResponse",
+    "ConstrainedMassWhitenedContactResponse",
     "ContactColoringPlan",
     "MassWhitenedContactResponse",
     "MatrixFreePGSContactSolverPlan",
     "PGSLocalSolverKind",
+    "PGSStageSchedule",
     "PGSSweepOrder",
+    "TongeActiveSlabPolicy",
+    "compute_active_slab_scales",
     "solve_bilateral_block_subproblem",
     "solve_box_block_subproblem",
     "solve_contact_pgs",

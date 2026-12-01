@@ -17,6 +17,7 @@ from jax.typing import ArrayLike
 
 from phydrax.ein import contract
 
+from ..._admissibility import safe_norm
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
@@ -26,11 +27,11 @@ from ...metrix._state_geometry import AbstractStateGeometry
 from ...typing import checked, parse
 from ._articulated_kinematics import (
     _configuration_velocity_map_topology,
-    _d6_translation_shift,
     articulated_body_velocity,
     articulated_motion,
     articulated_poses,
     ArticulationRootMotion,
+    compute_link_rw,
     KinematicTopology,
 )
 from ._rigid_body import (
@@ -556,7 +557,7 @@ class _ReducedArticulationStateGeometry(AbstractStateGeometry):
             rotation_vector = _quaternion_relative_rotation_vector(
                 base[qs:qe], target[qs:qe]
             )
-            margins.append(jnp.pi - jnp.linalg.norm(rotation_vector))
+            margins.append(jnp.pi - safe_norm(rotation_vector))
         if not margins:
             return jnp.asarray(1.0, dtype=base.dtype)
         return jnp.min(jnp.stack(tuple(margins)))
@@ -1307,103 +1308,135 @@ def _skew(value: Array, /) -> Array:
     ).reshape(value.shape[:-1] + (3, 3))
 
 
-def _d6_subspace_columns(
-    q_edge: Array,
-    parent_position: Array,
-    child_position: Array,
-    parent_rotation: Array,
-    anchor: Array,
-    frame: Array,
-    mask: tuple[bool, bool, bool],
-    mode: D6RotationMode,
-    /,
-) -> list[Array]:
-    dtype = child_position.dtype
-    zeros3 = jnp.zeros((3,), dtype=dtype)
-    frame_world = parent_rotation @ frame
-    columns: list[Array] = []
-    for axis_idx, enabled in enumerate(mask):
-        if enabled:
-            columns.append(jnp.concatenate((frame_world[:, axis_idx], zeros3)))
-    if mode == "none":
-        return columns
-    q_shift, n_t = _d6_translation_shift(frame, q_edge, mask)
-    moved_anchor_world = parent_position + contract(
-        "ij,j->i", parent_rotation, anchor + q_shift
-    )
-    lever = child_position - moved_anchor_world
-    match mode:
-        case "axial-1":
-            w_axis = frame_world[:, 2]
-            columns.append(jnp.concatenate((jnp.cross(w_axis, lever), w_axis)))
-        case "euler-2":
-            w_x = frame_world[:, 0]
-            q_x = _quaternion_increment(frame[:, 0] * q_edge[n_t])
-            r_x = quaternion_rotation_matrix(q_x)
-            w_y = contract(
-                "ij,j->i", parent_rotation, contract("ij,j->i", r_x, frame[:, 1])
-            )
-            columns.append(jnp.concatenate((jnp.cross(w_x, lever), w_x)))
-            columns.append(jnp.concatenate((jnp.cross(w_y, lever), w_y)))
-        case "spherical":
-            for axis_idx in range(3):
-                w_axis = frame_world[:, axis_idx]
-                columns.append(jnp.concatenate((jnp.cross(w_axis, lever), w_axis)))
-        case unknown:
-            assert_never(unknown)
-    return columns
-
-
-def _edge_subspace_world(
-    kind: int,
-    q_edge: Array,
-    parent_position: Array,
-    child_position: Array,
-    parent_rotation: Array,
-    axis: Array,
-    anchor: Array,
-    frame: Array,
+def _build_d6_subspace_row(
+    q0: int,
     mask: tuple[bool, bool, bool],
     mode: D6RotationMode,
     max_d: int,
+    nq: int,
     /,
-) -> Array:
-    dtype = child_position.dtype
-    subspace = jnp.zeros((6, max_d), dtype=dtype)
-    if kind == int(RigidJointKind.FIXED):
-        return subspace
-    if kind == int(RigidJointKind.HINGE):
-        axis_w = contract("ij,j->i", parent_rotation, axis)
-        anchor_w = parent_position + contract("ij,j->i", parent_rotation, anchor)
-        col = jnp.concatenate((jnp.cross(axis_w, child_position - anchor_w), axis_w))
-        return subspace.at[:, 0].set(col)
-    if kind == int(RigidJointKind.PRISMATIC):
-        axis_w = contract("ij,j->i", parent_rotation, axis)
-        col = jnp.concatenate((axis_w, jnp.zeros((3,), dtype=dtype)))
-        return subspace.at[:, 0].set(col)
-    if kind == int(RigidJointKind.BALL):
-        anchor_w = parent_position + contract("ij,j->i", parent_rotation, anchor)
-        lever = child_position - anchor_w
-        for axis_idx in range(3):
-            axis_w = parent_rotation[:, axis_idx]
-            col = jnp.concatenate((jnp.cross(axis_w, lever), axis_w))
-            subspace = subspace.at[:, axis_idx].set(col)
-        return subspace
+) -> tuple[
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    int,
+]:
+    """Static gather row for a single D6 joint edge."""
+
+    pool = [0] * max_d
+    col_mode = [0] * max_d
+    trans_dir = [0, 0, 0]
+    trans_q = [nq, nq, nq]
+    euler2_q = nq
+    cursor = 0
+    for axis_idx, enabled in enumerate(mask):
+        if enabled:
+            pool[cursor] = 4 + axis_idx
+            col_mode[cursor] = 1
+            trans_dir[cursor] = 1 + axis_idx
+            trans_q[cursor] = q0 + cursor
+            cursor += 1
+    n_t = cursor
+    match mode:
+        case "none":
+            pass
+        case "axial-1":
+            pool[cursor] = 6
+            col_mode[cursor] = 2
+        case "euler-2":
+            euler2_q = q0 + n_t
+            pool[cursor] = 4
+            col_mode[cursor] = 2
+            pool[cursor + 1] = 7
+            col_mode[cursor + 1] = 2
+        case "spherical":
+            for axis_idx in range(3):
+                pool[cursor + axis_idx] = 4 + axis_idx
+                col_mode[cursor + axis_idx] = 2
+        case unknown:
+            assert_never(unknown)
+    return tuple(pool), tuple(col_mode), tuple(trans_dir), tuple(trans_q), euler2_q
+
+
+def _build_edge_subspace_row(
+    kind: int,
+    q0: int,
+    mask: tuple[bool, bool, bool],
+    mode: D6RotationMode,
+    max_d: int,
+    nq: int,
+    /,
+) -> tuple[
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    int,
+]:
+    """Static gather row for one articulation edge of any joint kind."""
+
     if kind == int(RigidJointKind.D6):
-        cols = _d6_subspace_columns(
-            q_edge,
-            parent_position,
-            child_position,
-            parent_rotation,
-            anchor,
-            frame,
-            mask,
-            mode,
+        return _build_d6_subspace_row(q0, mask, mode, max_d, nq)
+    pool = [0] * max_d
+    col_mode = [0] * max_d
+    trans_dir = [0, 0, 0]
+    trans_q = [nq, nq, nq]
+    if kind == int(RigidJointKind.HINGE):
+        pool[0] = 0
+        col_mode[0] = 2
+    elif kind == int(RigidJointKind.PRISMATIC):
+        pool[0] = 0
+        col_mode[0] = 1
+        trans_dir[0] = 0
+        trans_q[0] = q0
+    elif kind == int(RigidJointKind.BALL):
+        for axis_idx in range(3):
+            pool[axis_idx] = 1 + axis_idx
+            col_mode[axis_idx] = 2
+    elif kind != int(RigidJointKind.FIXED):
+        raise ValueError(f"Unsupported articulation edge joint kind: {kind}.")
+    return tuple(pool), tuple(col_mode), tuple(trans_dir), tuple(trans_q), nq
+
+
+def _build_subspace_tables(
+    kinds: tuple[int, ...],
+    q_offsets: tuple[int, ...],
+    d6_masks: tuple[tuple[bool, bool, bool], ...],
+    d6_modes: tuple[D6RotationMode, ...],
+    max_d: int,
+    nq: int,
+    /,
+) -> tuple[
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[int, ...], ...],
+    tuple[tuple[int, ...], ...],
+    tuple[int, ...],
+]:
+    """Static gather tables enabling fully vectorized ``joint_subspaces_world``."""
+
+    pool_rows: list[tuple[int, ...]] = []
+    mode_rows: list[tuple[int, ...]] = []
+    trans_dir_rows: list[tuple[int, ...]] = []
+    trans_q_rows: list[tuple[int, ...]] = []
+    euler2_q_indices: list[int] = []
+    for kind, q0, mask, mode in zip(kinds, q_offsets, d6_masks, d6_modes, strict=True):
+        pool, col_mode, trans_dir, trans_q, euler2_q = _build_edge_subspace_row(
+            kind, q0, mask, mode, max_d, nq
         )
-        for col_idx, col in enumerate(cols):
-            subspace = subspace.at[:, col_idx].set(col)
-        return subspace
-    raise ValueError(f"Unsupported articulation edge joint kind: {kind}.")
+        pool_rows.append(pool)
+        mode_rows.append(col_mode)
+        trans_dir_rows.append(trans_dir)
+        trans_q_rows.append(trans_q)
+        euler2_q_indices.append(euler2_q)
+    return (
+        tuple(pool_rows),
+        tuple(mode_rows),
+        tuple(trans_dir_rows),
+        tuple(trans_q_rows),
+        tuple(euler2_q_indices),
+    )
 
 
 class PreparedReducedArticulation(StrictModule, NonTrainableState):
@@ -1466,6 +1499,11 @@ class PreparedReducedArticulation(StrictModule, NonTrainableState):
     _linear_segments: tuple[tuple[int, int, int, int], ...] = eqx.field(static=True)
     _body_id_order: tuple[int, ...] = eqx.field(static=True)
     _body_index_order: tuple[int, ...] = eqx.field(static=True)
+    _subspace_pool_idx: tuple[tuple[int, ...], ...] = eqx.field(static=True)
+    _subspace_col_mode: tuple[tuple[int, ...], ...] = eqx.field(static=True)
+    _subspace_trans_dir_idx: tuple[tuple[int, ...], ...] = eqx.field(static=True)
+    _subspace_trans_q_idx: tuple[tuple[int, ...], ...] = eqx.field(static=True)
+    _subspace_euler2_q_idx: tuple[int, ...] = eqx.field(static=True)
 
     @checked
     def __init__(
@@ -1647,6 +1685,21 @@ class PreparedReducedArticulation(StrictModule, NonTrainableState):
             int(identifier) for identifier in body_id_values[np.asarray(body_order)]
         )
         self._body_index_order = tuple(body_order)
+        max_d = max(allocated.edge_v_widths, default=1) if allocated.edge_v_widths else 1
+        (
+            self._subspace_pool_idx,
+            self._subspace_col_mode,
+            self._subspace_trans_dir_idx,
+            self._subspace_trans_q_idx,
+            self._subspace_euler2_q_idx,
+        ) = _build_subspace_tables(
+            self._kind_order,
+            allocated.edge_q_offsets,
+            d6_masks,
+            d6_modes,
+            max_d,
+            allocated.nq,
+        )
 
     @property
     def edge_count(self) -> int:
@@ -1842,6 +1895,14 @@ class PreparedReducedArticulation(StrictModule, NonTrainableState):
             self._kinematic_topology(), point, tangent
         )
 
+    @property
+    def child_anchors(self) -> Array:
+        """Joint anchors in each child body's local frame: ``-R_rel0ᵀ (t_0 - p_joint_p)``."""
+
+        arm = self.parent_reference_translation - self.parent_anchors
+        rel_rot = quaternion_rotation_matrix(self.parent_reference_orientation)
+        return -contract("eji,ej->ei", rel_rot, arm)
+
     def joint_subspaces_world(
         self,
         configuration: ArrayLike,
@@ -1863,7 +1924,8 @@ class PreparedReducedArticulation(StrictModule, NonTrainableState):
                     "position and orientation must match rigid-body capacity shapes."
                 )
         max_d = max(1, self.max_edge_velocity_width)
-        if self.edge_count == 0:
+        edge_count = self.edge_count
+        if edge_count == 0:
             return (
                 jnp.zeros((0, 6, max_d), dtype=dtype),
                 jnp.zeros((0, 6, 6), dtype=dtype),
@@ -1871,31 +1933,76 @@ class PreparedReducedArticulation(StrictModule, NonTrainableState):
         rotation = quaternion_rotation_matrix(orient)
         parent = self.parent_indices
         child = self.child_indices
-        displacement = pos[child] - pos[parent]
-        identity = jnp.broadcast_to(jnp.eye(6, dtype=dtype), (self.edge_count, 6, 6))
+        parent_rot = rotation[parent]
+        child_rot = rotation[child]
+        child_anc = self.child_anchors.astype(dtype)
+        parent_anc = self.parent_anchors.astype(dtype)
+        parent_axes = self.parent_axes.astype(dtype)
+        parent_frames = self.parent_frames.astype(dtype)
+
+        q_pad = jnp.concatenate((q, jnp.zeros((1,), dtype=dtype)))
+        edge_idx = jnp.arange(edge_count, dtype=jnp.int32)
+        trans_dir_idx = jnp.asarray(self._subspace_trans_dir_idx, dtype=jnp.int32)
+        trans_q_idx = jnp.asarray(self._subspace_trans_q_idx, dtype=jnp.int32)
+        euler2_q_idx = jnp.asarray(self._subspace_euler2_q_idx, dtype=jnp.int32)
+        pool_idx = jnp.asarray(self._subspace_pool_idx, dtype=jnp.int32)
+        col_mode = jnp.asarray(self._subspace_col_mode, dtype=jnp.int32)
+
+        parent_dir_pool = jnp.stack(
+            (
+                parent_axes,
+                parent_frames[:, :, 0],
+                parent_frames[:, :, 1],
+                parent_frames[:, :, 2],
+            ),
+            axis=1,
+        )
+        trans_dirs = parent_dir_pool[edge_idx[:, None], trans_dir_idx]
+        trans_q = q_pad[trans_q_idx]
+        shift_p = contract("ek,eki->ei", trans_q, trans_dirs)
+        slide_c = contract(
+            "eji,ej->ei", child_rot, contract("eij,ej->ei", parent_rot, shift_p)
+        )
+        displacement = compute_link_rw(
+            parent_rot, child_rot, parent_anc, child_anc, slide_c
+        )
+        identity = jnp.broadcast_to(jnp.eye(6, dtype=dtype), (edge_count, 6, 6))
         transforms = identity.at[:, :3, 3:].set(-_skew(displacement))
-        edge_subspaces: list[Array] = []
-        for edge in range(self.edge_count):
-            p_idx = self._parent_order[edge]
-            c_idx = self._child_order[edge]
-            q0 = self._edge_q_offsets[edge]
-            qw = self.edge_q_widths[edge]
-            edge_subspaces.append(
-                _edge_subspace_world(
-                    self._kind_order[edge],
-                    q[q0 : q0 + qw],
-                    pos[p_idx],
-                    pos[c_idx],
-                    rotation[p_idx],
-                    self.parent_axes[edge],
-                    self.parent_anchors[edge],
-                    self.parent_frames[edge],
-                    self.edge_d6_translation_masks[edge],
-                    self.edge_d6_rotation_modes[edge],
-                    max_d,
-                )
-            )
-        return jnp.stack(edge_subspaces, axis=0), transforms
+
+        frame_world = parent_rot @ parent_frames
+        axis_world = contract("eij,ej->ei", parent_rot, parent_axes)
+        q_rx = q_pad[euler2_q_idx]
+        r_x = quaternion_rotation_matrix(
+            jax.vmap(_quaternion_increment)(parent_frames[:, :, 0] * q_rx[:, None])
+        )
+        euler2_y_world = contract(
+            "eij,ej->ei", parent_rot, contract("eij,ej->ei", r_x, parent_frames[:, :, 1])
+        )
+        axis_pool = jnp.stack(
+            (
+                axis_world,
+                parent_rot[:, :, 0],
+                parent_rot[:, :, 1],
+                parent_rot[:, :, 2],
+                frame_world[:, :, 0],
+                frame_world[:, :, 1],
+                frame_world[:, :, 2],
+                euler2_y_world,
+            ),
+            axis=1,
+        )
+        selected_axis = axis_pool[edge_idx[:, None], pool_idx]
+        lever = -contract("eij,ej->ei", child_rot, child_anc)
+        lin_rot = jnp.cross(selected_axis, lever[:, None, :])
+        zeros = jnp.zeros_like(selected_axis)
+        linear = jnp.where(
+            (col_mode == 1)[..., None],
+            selected_axis,
+            jnp.where((col_mode == 2)[..., None], lin_rot, zeros),
+        )
+        angular = jnp.where((col_mode == 2)[..., None], selected_axis, zeros)
+        subspaces = jnp.concatenate((linear, angular), axis=-1).swapaxes(-1, -2)
+        return subspaces, transforms
 
     def _kinematic_topology(self, /) -> KinematicTopology:
         """Static tree or forest of the host edge and root order."""
@@ -1959,7 +2066,8 @@ class PreparedReducedArticulation(StrictModule, NonTrainableState):
             orientation,
             generalized_velocity[None],
             frames=None if self.is_scalar_fixed_tree else self.parent_frames,
-            configuration=None if self.is_scalar_fixed_tree else configuration,
+            configuration=configuration,
+            child_anchors=self.child_anchors,
         )[0]
 
     def _motion(
@@ -1979,7 +2087,7 @@ class PreparedReducedArticulation(StrictModule, NonTrainableState):
             configuration,
             rates,
             directions,
-            frames=None if self.is_scalar_fixed_tree else self.parent_frames,
+            frames=self.parent_frames,
         )
 
     @staticmethod
@@ -2242,4 +2350,5 @@ __all__ = [
     "PreparedReducedArticulation",
     "ReducedArticulationPlan",
     "ReducedArticulationState",
+    "compute_link_rw",
 ]

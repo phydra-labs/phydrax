@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import xml.etree.ElementTree as ET
 from collections import deque
@@ -17,6 +18,8 @@ from typing import assert_never, final, get_args, Literal, Never
 
 import equinox as eqx
 import numpy as np
+from jax.typing import ArrayLike
+from scipy.spatial import ConvexHull, QhullError
 
 from ..._external_resource import (
     account_bounded_resource,
@@ -44,6 +47,21 @@ from ...discretization.particle._rigid_unilateral import (
     JointVelocityLimitPlan,
     ReducedJointStopPlan,
 )
+from ...discretization.spatial._sdf_subgrid import (
+    build_quantized_subgrid_sdf,
+    PreparedQuantizedSubgridSDF,
+    QuantizedSubgridSDFPlan,
+)
+from ...geometry._convex_core import ConvexCoreParameters
+from ...geometry.simplicial._bvh import TriangleBVH
+from ...geometry.simplicial._mesh import TriangleMesh
+from ...interchange._mesh_surface_formats import (
+    decode_obj_bytes,
+    decode_off_bytes,
+    decode_ply_bytes,
+    decode_stl_bytes,
+)
+from ...interchange._mesh_table import NativeMeshData
 from ...interchange._report import (
     _AdapterLossCategory,
     AdapterCapability,
@@ -94,6 +112,7 @@ _SUPPORTED_JOINT_KINDS: frozenset[str] = frozenset(get_args(_URDFJointKind.__val
 type _URDFRootPolicy = Literal["fixed_world", "floating", "reject_unpinned"]
 type URDFJointStopPolicy = Literal["evidence-only", "native-unilateral-stops"]
 type URDFTransmissionPolicy = Literal["drop", "parse"]
+type URDFMeshCollisionPolicy = Literal["reject", "convex-hull", "subgrid-sdf"]
 _URDF_BASE_CAPABILITIES = (
     AdapterCapability("robot.connected-oriented-tree"),
     AdapterCapability("robot.inertial-rigid-links"),
@@ -131,6 +150,9 @@ _ACTUATION_CAPABILITY = AdapterCapability("robot.actuation-mapping")
 _STOP_CAPABILITY = AdapterCapability("robot.unilateral-joint-stops")
 _ARMATURE_CAPABILITY = AdapterCapability("robot.joint-armature")
 _COLLISION_CAPABILITY_ID = _COLLISION_CAPABILITY.capability_id
+_MESH_CONCAVITY_CAPABILITY_ID = AdapterCapability(
+    "robot.nonconvex-mesh-concavity"
+).capability_id
 _ACTUATION_CAPABILITY_ID = _ACTUATION_CAPABILITY.capability_id
 _FRICTION_CAPABILITY_ID = _FRICTION_CAPABILITY.capability_id
 _MIMIC_CAPABILITY_ID = _MIMIC_CAPABILITY.capability_id
@@ -183,7 +205,7 @@ class URDFJointEvidence(StrictModule, NonTrainableState):
 
 
 class URDFCollisionEvidence(StrictModule, NonTrainableState):
-    """One URDF collision sphere lowered into a native body-attached sphere."""
+    """One URDF collision primitive lowered into native body-attached geometry."""
 
     primitive_name: str = eqx.field(static=True)
     primitive_id: int = eqx.field(static=True)
@@ -195,6 +217,15 @@ class URDFCollisionEvidence(StrictModule, NonTrainableState):
     origin_rpy_rad: tuple[float, float, float] = eqx.field(static=True)
     center_in_body_frame_m: tuple[float, float, float] = eqx.field(static=True)
     material_id: int = eqx.field(static=True)
+    shape_kind: ArticulatedPrimitiveKind = eqx.field(
+        static=True, default=ArticulatedPrimitiveKind.SPHERE
+    )
+    local_orientation_wxyz: tuple[float, float, float, float] = eqx.field(
+        static=True, default=_IDENTITY_ORIENTATION
+    )
+    box_size_m: tuple[float, float, float] | None = eqx.field(static=True, default=None)
+    cylinder_length_m: float | None = eqx.field(static=True, default=None)
+    mesh_filename: str | None = eqx.field(static=True, default=None)
 
 
 class URDFJointMotor(StrictModule, NonTrainableState):
@@ -266,21 +297,47 @@ class URDFStaticPlane(StrictModule, NonTrainableState):
         self.material_id = int(material_id)
 
 
+def _normalize_mesh_sources(
+    mesh_sources: Mapping[str, TriangleMesh | tuple[ArrayLike, ArrayLike]] | None, /
+) -> tuple[tuple[str, TriangleMesh], ...]:
+    if mesh_sources is None:
+        return ()
+    entries: list[tuple[str, TriangleMesh]] = []
+    for raw_key, raw_mesh in mesh_sources.items():
+        key = str(raw_key).strip()
+        if not key:
+            raise ValueError("mesh_sources keys must be non-empty strings.")
+        if isinstance(raw_mesh, TriangleMesh):
+            mesh = raw_mesh
+        elif isinstance(raw_mesh, tuple) and len(raw_mesh) == 2:
+            mesh = TriangleMesh(raw_mesh[0], raw_mesh[1])
+        else:
+            raise TypeError(
+                f"mesh_sources[{key!r}] must be a TriangleMesh or (vertices, faces) tuple."
+            )
+        entries.append((key, mesh))
+    return tuple(sorted(entries, key=lambda item: item[0]))
+
+
 class URDFCollisionPolicy(StrictModule, NonTrainableState):
     """Explicit native contact declaration for URDF collision lowering.
 
     URDF has no contact law, so the caller supplies the native Coulomb
-    material table, one material per link that owns a lowered sphere, any
-    static planes, and the excluded link pairs. Only URDF ``<sphere>``
-    collision geometry is lowered; every other shape is an unwaivable loss
-    once collision lowering is requested.
+    material table, one material per link that owns lowered collision geometry,
+    any static planes, and the excluded link pairs. Supports ``<sphere>``,
+    ``<box>``, ``<cylinder>``, and policy-controlled ``<mesh>`` lowering
+    (``"reject"``, ``"convex-hull"``, or ``"subgrid-sdf"``).
     """
 
     materials: RobotContactMaterialTable
     planes: tuple[URDFStaticPlane, ...]
+    mesh_sources: tuple[tuple[str, TriangleMesh], ...]
     link_materials: tuple[tuple[str, int], ...] = eqx.field(static=True)
     excluded_link_pairs: tuple[tuple[str, str], ...] = eqx.field(static=True)
     exclude_jointed_links: bool = eqx.field(static=True)
+    mesh_collision: URDFMeshCollisionPolicy = eqx.field(static=True)
+    mesh_root: str | None = eqx.field(static=True)
+    subgrid_sdf_plan: QuantizedSubgridSDFPlan | None = eqx.field(static=True)
 
     def __init__(
         self,
@@ -291,9 +348,19 @@ class URDFCollisionPolicy(StrictModule, NonTrainableState):
         planes: Sequence[URDFStaticPlane] = (),
         excluded_link_pairs: Sequence[tuple[str, str]] = (),
         exclude_jointed_links: bool = False,
+        mesh_collision: URDFMeshCollisionPolicy = "reject",
+        mesh_root: str | Path | None = None,
+        mesh_sources: Mapping[str, TriangleMesh | tuple[ArrayLike, ArrayLike]]
+        | None = None,
+        subgrid_sdf_plan: QuantizedSubgridSDFPlan | None = None,
     ) -> None:
         if not isinstance(materials, RobotContactMaterialTable):
             raise TypeError("materials must be a RobotContactMaterialTable.")
+        mesh_policy = parse(mesh_collision, URDFMeshCollisionPolicy, "mesh_collision")
+        if subgrid_sdf_plan is not None and not isinstance(
+            subgrid_sdf_plan, QuantizedSubgridSDFPlan
+        ):
+            raise TypeError("subgrid_sdf_plan must be a QuantizedSubgridSDFPlan or None.")
         planes_ = tuple(planes)
         if not all(isinstance(plane, URDFStaticPlane) for plane in planes_):
             raise TypeError("planes must contain URDFStaticPlane values.")
@@ -311,8 +378,10 @@ class URDFCollisionPolicy(StrictModule, NonTrainableState):
             raise ValueError(
                 "excluded_link_pairs must be unique pairs of distinct links."
             )
+        normalized_sources = _normalize_mesh_sources(mesh_sources)
         self.materials = materials
         self.planes = tuple(sorted(planes_, key=lambda plane: plane.name))
+        self.mesh_sources = normalized_sources
         self.link_materials = tuple(
             sorted(
                 (str(link), int(material)) for link, material in link_materials.items()
@@ -320,6 +389,9 @@ class URDFCollisionPolicy(StrictModule, NonTrainableState):
         )
         self.excluded_link_pairs = pairs
         self.exclude_jointed_links = bool(exclude_jointed_links)
+        self.mesh_collision = mesh_policy
+        self.mesh_root = None if mesh_root is None else str(Path(mesh_root))
+        self.subgrid_sdf_plan = subgrid_sdf_plan
 
 
 @final
@@ -485,9 +557,24 @@ class URDFImportError(AdapterError):
 class _CollisionRecord:
     index: int
     source_name: str | None
+    kind: ArticulatedPrimitiveKind
     xyz: np.ndarray
     rpy: np.ndarray
     radius: float
+    convex_core: ConvexCoreParameters | None = None
+    subgrid_sdf: PreparedQuantizedSubgridSDF | None = None
+    box_size: tuple[float, float, float] | None = None
+    cylinder_length: float | None = None
+    mesh_filename: str | None = None
+    policy_waived_loss_path: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _CollisionParseContext:
+    policy: URDFCollisionPolicy
+    mesh_root: Path | None
+    source_dir: Path | None
+    limits: ResourceLimits
 
 
 @dataclass(frozen=True, slots=True)
@@ -781,15 +868,382 @@ def _quaternion_from_rotation(rotation: np.ndarray, /) -> np.ndarray:
     return quaternion if quaternion[0] >= 0.0 else -quaternion
 
 
+def _append_polygon_triangles(
+    triangles: list[tuple[int, int, int]],
+    poly: Sequence[int],
+    vertex_count: int,
+    path: str,
+    /,
+) -> None:
+    for v_idx in poly:
+        if v_idx < 0 or v_idx >= vertex_count:
+            _fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"{path} mesh face vertex index {v_idx} is out of bounds "
+                f"for {vertex_count} vertices.",
+            )
+    if len(poly) >= 3:
+        for idx in range(1, len(poly) - 1):
+            triangles.append((poly[0], poly[idx], poly[idx + 1]))
+
+
+def _triangulate_native_mesh(
+    mesh_data: NativeMeshData, path: str, /
+) -> tuple[np.ndarray, np.ndarray]:
+    verts = np.asarray(mesh_data.points, dtype=np.float64)
+    if verts.ndim != 2 or verts.shape[1] != 3 or verts.shape[0] == 0:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{path} mesh must contain finite 3D vertices.",
+        )
+    if not np.all(np.isfinite(verts)):
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{path} mesh vertices must be finite.",
+        )
+    vertex_count = verts.shape[0]
+    triangles: list[tuple[int, int, int]] = []
+    for block in mesh_data.cells:
+        if block.cell_type not in ("triangle", "quad", "polygon"):
+            _fail(
+                AdapterStatus.MALFORMED_SOURCE,
+                f"{path} mesh contains unsupported cell type {block.cell_type!r}.",
+            )
+        if block.offsets is not None:
+            start = 0
+            data_len = len(block.data)
+            for end_val in block.offsets:
+                stop = int(end_val)
+                if stop < start or stop > data_len:
+                    _fail(
+                        AdapterStatus.MALFORMED_SOURCE,
+                        f"{path} mesh cell offset {stop} is out of bounds.",
+                    )
+                poly = [int(v) for v in block.data[start:stop]]
+                start = stop
+                _append_polygon_triangles(triangles, poly, vertex_count, path)
+        else:
+            for row in block.data:
+                poly = [int(v) for v in row]
+                _append_polygon_triangles(triangles, poly, vertex_count, path)
+    faces = (
+        np.zeros((0, 3), dtype=np.int32)
+        if not triangles
+        else np.asarray(triangles, dtype=np.int32)
+    )
+    return verts, faces
+
+
+def _decode_mesh_resource(
+    filename: str, data: bytes, path: str, /
+) -> tuple[np.ndarray, np.ndarray]:
+    suffix = Path(filename).suffix.lower()
+    try:
+        if suffix == ".stl":
+            mesh_data = decode_stl_bytes(data)
+        elif suffix == ".obj":
+            mesh_data = decode_obj_bytes(data)
+        elif suffix == ".off":
+            mesh_data = decode_off_bytes(data)
+        elif suffix == ".ply":
+            mesh_data = decode_ply_bytes(data)
+        else:
+            _fail(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                f"{path} mesh format {suffix!r} is unsupported (expected .stl, .obj, .off, or .ply).",
+            )
+    except ValueError as error:
+        raise URDFImportError(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"Malformed mesh resource {filename!r} at {path}: {error}",
+        ) from error
+    return _triangulate_native_mesh(mesh_data, path)
+
+
+def _load_urdf_mesh(
+    filename: str, path: str, context: _CollisionParseContext, /
+) -> tuple[np.ndarray, np.ndarray]:
+    in_memory = dict(context.policy.mesh_sources)
+    if filename in in_memory:
+        mesh = in_memory[filename]
+        return np.asarray(mesh.vertices, dtype=np.float64), np.asarray(
+            mesh.faces, dtype=np.int32
+        )
+    trusted_root = (
+        Path(context.policy.mesh_root)
+        if context.policy.mesh_root is not None
+        else context.mesh_root
+    )
+    if trusted_root is None:
+        _fail(
+            AdapterStatus.INCONSISTENT_SOURCE,
+            f"{path} references mesh {filename!r}, which requires "
+            "URDFCollisionPolicy.mesh_sources or mesh_root (or parse_urdf_file allowed_root).",
+        )
+    abs_root = Path(os.path.abspath(trusted_root))
+    raw_path = Path(filename)
+    if raw_path.is_absolute():
+        candidate = Path(os.path.abspath(raw_path))
+        if not candidate.is_relative_to(abs_root):
+            _fail(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                f"{path} mesh path {filename!r} escapes trusted root.",
+            )
+    else:
+        candidate = Path(os.path.abspath(abs_root / raw_path))
+        if context.source_dir is not None:
+            source_candidate = Path(os.path.abspath(context.source_dir / raw_path))
+            if source_candidate.is_relative_to(abs_root) and source_candidate.exists():
+                candidate = source_candidate
+        if not candidate.is_relative_to(abs_root):
+            _fail(
+                AdapterStatus.UNSUPPORTED_REQUIRED_SEMANTIC,
+                f"{path} mesh path {filename!r} escapes trusted root.",
+            )
+    try:
+        resource = read_bounded_resource(
+            candidate, trusted_root=trusted_root, limits=context.limits
+        )
+    except ResourceReadError as error:
+        _resource_failure(error)
+    return _decode_mesh_resource(filename, resource.data, path)
+
+
+def _cook_urdf_convex_hull(
+    vertices: np.ndarray, faces: np.ndarray, path: str, /
+) -> tuple[ConvexCoreParameters, float, bool]:
+    if vertices.shape[0] < 4:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{path} mesh requires at least 4 non-coplanar vertices for a 3D convex hull.",
+        )
+    try:
+        hull = ConvexHull(vertices)
+    except (QhullError, ValueError) as error:
+        raise URDFImportError(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{path} mesh failed 3D convex-hull cooking: {error}",
+        ) from error
+    hull_indices = np.asarray(hull.vertices, dtype=np.int64)
+    index_map = {int(old): new for new, old in enumerate(hull_indices.tolist())}
+    hull_verts = vertices[hull_indices]
+    simplices = np.asarray(hull.simplices, dtype=np.int64)
+    hull_faces = np.empty((simplices.shape[0], 3), dtype=np.int32)
+    centroid = np.mean(hull_verts, axis=0)
+    for row in range(simplices.shape[0]):
+        i0 = index_map[int(simplices[row, 0])]
+        i1 = index_map[int(simplices[row, 1])]
+        i2 = index_map[int(simplices[row, 2])]
+        v0, v1, v2 = hull_verts[i0], hull_verts[i1], hull_verts[i2]
+        normal = np.cross(v1 - v0, v2 - v0)
+        if float(np.dot(normal, v0 - centroid)) < 0.0:
+            i1, i2 = i2, i1
+        hull_faces[row] = (i0, i1, i2)
+    core = ConvexCoreParameters.polytope(hull_verts, hull_faces, cook_gauss_map=True)
+    bound_radius = float(np.max(np.linalg.norm(hull_verts, axis=-1)))
+    if not isfinite(bound_radius) or bound_radius <= 0.0:
+        _fail(AdapterStatus.MALFORMED_SOURCE, f"{path} convex hull has zero extent.")
+    span = float(np.linalg.norm(np.max(hull_verts, axis=0) - np.min(hull_verts, axis=0)))
+    tol = 1.0e-5 * max(1.0, span)
+    equations = np.asarray(hull.equations, dtype=np.float64)
+    signed = vertices @ equations[:, :3].T + equations[:, 3][None, :]
+    vertex_on_boundary = bool(np.all(np.max(signed, axis=1) >= -tol))
+    volume_matches = True
+    if faces.shape[0] >= 4:
+        tris = vertices[faces]
+        signed_vol = float(np.sum(tris[:, 0] * np.cross(tris[:, 1], tris[:, 2])) / 6.0)
+        hull_vol = float(hull.volume)
+        if hull_vol > 0.0 and abs(signed_vol) < (1.0 - 1.0e-4) * hull_vol:
+            volume_matches = False
+    return core, bound_radius, vertex_on_boundary and volume_matches
+
+
+def _parse_box_collision(
+    shape: ET.Element,
+    geometry_path: str,
+    index: int,
+    source_name: str | None,
+    xyz: np.ndarray,
+    rpy: np.ndarray,
+    losses: _LossAccumulator,
+    /,
+) -> _CollisionRecord:
+    box_path = f"{geometry_path}/box"
+    _attribute_losses(shape, frozenset(("size",)), box_path, losses)
+    _unknown_child_losses(shape, frozenset(), box_path, losses)
+    _check_leaf_text(shape, box_path)
+    size = _vector(_required_attribute(shape, "size", box_path), 3, f"{box_path}/@size")
+    if np.any(size <= 0.0):
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE, f"{box_path}/@size entries must be positive."
+        )
+    half = 0.5 * size
+    core = ConvexCoreParameters.box(half)
+    radius = float(np.linalg.norm(half))
+    return _CollisionRecord(
+        index,
+        source_name,
+        ArticulatedPrimitiveKind.BOX,
+        xyz,
+        rpy,
+        radius,
+        convex_core=core,
+        box_size=_tuple3(size),
+    )
+
+
+def _parse_cylinder_collision(
+    shape: ET.Element,
+    geometry_path: str,
+    index: int,
+    source_name: str | None,
+    xyz: np.ndarray,
+    rpy: np.ndarray,
+    losses: _LossAccumulator,
+    /,
+) -> _CollisionRecord:
+    cyl_path = f"{geometry_path}/cylinder"
+    _attribute_losses(shape, frozenset(("radius", "length")), cyl_path, losses)
+    _unknown_child_losses(shape, frozenset(), cyl_path, losses)
+    _check_leaf_text(shape, cyl_path)
+    cyl_radius = _float(
+        _required_attribute(shape, "radius", cyl_path), f"{cyl_path}/@radius"
+    )
+    cyl_length = _float(
+        _required_attribute(shape, "length", cyl_path), f"{cyl_path}/@length"
+    )
+    if cyl_radius <= 0.0 or cyl_length <= 0.0:
+        _fail(
+            AdapterStatus.MALFORMED_SOURCE,
+            f"{cyl_path}/@radius and @length must be positive.",
+        )
+    half_height = 0.5 * cyl_length
+    # Both URDF <cylinder> and ConvexCoreParameters.cylinder are Z-aligned.
+    core = ConvexCoreParameters.cylinder(cyl_radius, half_height)
+    bound_radius = float(np.hypot(cyl_radius, half_height))
+    return _CollisionRecord(
+        index,
+        source_name,
+        ArticulatedPrimitiveKind.CYLINDER,
+        xyz,
+        rpy,
+        bound_radius,
+        convex_core=core,
+        cylinder_length=cyl_length,
+    )
+
+
+def _parse_mesh_collision(
+    shape: ET.Element,
+    geometry_path: str,
+    index: int,
+    source_name: str | None,
+    xyz: np.ndarray,
+    rpy: np.ndarray,
+    losses: _LossAccumulator,
+    context: _CollisionParseContext,
+    /,
+) -> _CollisionRecord | None:
+    mesh_path = f"{geometry_path}/mesh"
+    mesh_policy = context.policy.mesh_collision
+    match mesh_policy:
+        case "reject":
+            losses.append(
+                _loss(
+                    mesh_path,
+                    "URDF mesh collision geometry is rejected under "
+                    "mesh_collision='reject'; opt into 'convex-hull' or 'subgrid-sdf'.",
+                    changes_interpretation=True,
+                    affected_capability_ids=(_COLLISION_CAPABILITY_ID,),
+                )
+            )
+            return None
+        case "convex-hull" | "subgrid-sdf":
+            _attribute_losses(shape, frozenset(("filename", "scale")), mesh_path, losses)
+            _unknown_child_losses(shape, frozenset(), mesh_path, losses)
+            _check_leaf_text(shape, mesh_path)
+            filename = _required_attribute(shape, "filename", mesh_path)
+            scale = (
+                np.ones((3,), dtype=np.float64)
+                if "scale" not in shape.attrib
+                else _vector(shape.attrib["scale"], 3, f"{mesh_path}/@scale")
+            )
+            if np.any(scale <= 0.0):
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"{mesh_path}/@scale entries must be strictly positive.",
+                )
+            raw_verts, faces = _load_urdf_mesh(filename, mesh_path, context)
+            vertices = raw_verts * scale[None, :]
+            if mesh_policy == "convex-hull":
+                core, bound_radius, is_convex = _cook_urdf_convex_hull(
+                    vertices, faces, mesh_path
+                )
+                waived_path: str | None = None
+                if not is_convex:
+                    losses.append(
+                        _loss(
+                            mesh_path,
+                            "Non-convex URDF mesh collision geometry was approximated "
+                            "by its convex hull under mesh_collision='convex-hull'.",
+                            changes_interpretation=True,
+                            category="transformed",
+                            affected_capability_ids=(_MESH_CONCAVITY_CAPABILITY_ID,),
+                        )
+                    )
+                    waived_path = mesh_path
+                return _CollisionRecord(
+                    index,
+                    source_name,
+                    ArticulatedPrimitiveKind.CONVEX_POLYTOPE,
+                    xyz,
+                    rpy,
+                    bound_radius,
+                    convex_core=core,
+                    mesh_filename=filename,
+                    policy_waived_loss_path=waived_path,
+                )
+            if faces.shape[0] == 0:
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"{mesh_path} requires triangle faces for subgrid-sdf lowering.",
+                )
+            sdf_plan = (
+                QuantizedSubgridSDFPlan()
+                if context.policy.subgrid_sdf_plan is None
+                else context.policy.subgrid_sdf_plan
+            )
+            bvh = TriangleBVH(TriangleMesh(vertices, faces))
+            prepared_sdf = build_quantized_subgrid_sdf(bvh, sdf_plan)
+            bound_radius = float(np.max(np.linalg.norm(vertices, axis=-1)))
+            if not isfinite(bound_radius) or bound_radius <= 0.0:
+                _fail(
+                    AdapterStatus.MALFORMED_SOURCE,
+                    f"{mesh_path} mesh has zero spatial extent.",
+                )
+            return _CollisionRecord(
+                index,
+                source_name,
+                ArticulatedPrimitiveKind.SUBGRID_SDF,
+                xyz,
+                rpy,
+                bound_radius,
+                subgrid_sdf=prepared_sdf,
+                mesh_filename=filename,
+            )
+        case unknown:
+            assert_never(unknown)
+
+
 def _parse_collision(
     element: ET.Element,
     path: str,
     index: int,
     losses: _LossAccumulator,
-    requested: bool,
+    context: _CollisionParseContext | None,
     /,
 ) -> _CollisionRecord | None:
-    if not requested:
+    if context is None:
         losses.append(
             _loss(
                 path,
@@ -819,31 +1273,51 @@ def _parse_collision(
         )
     shape = shapes[0]
     tag = _tag_name(shape)
-    if tag != "sphere":
-        losses.append(
-            _loss(
-                f"{geometry_path}/{_pointer(tag)}",
-                f"URDF {tag} collision geometry has no exact primitive in the "
-                "native sphere/capsule/plane profile and is not approximated.",
-                changes_interpretation=True,
-                affected_capability_ids=(_COLLISION_CAPABILITY_ID,),
-            )
+    source_name = element.attrib.get("name")
+    if tag == "sphere":
+        sphere_path = f"{geometry_path}/sphere"
+        _attribute_losses(shape, frozenset(("radius",)), sphere_path, losses)
+        _unknown_child_losses(shape, frozenset(), sphere_path, losses)
+        _check_leaf_text(shape, sphere_path)
+        radius = _float(
+            _required_attribute(shape, "radius", sphere_path), f"{sphere_path}/@radius"
         )
-        return None
-    sphere_path = f"{geometry_path}/sphere"
-    _attribute_losses(shape, frozenset(("radius",)), sphere_path, losses)
-    _unknown_child_losses(shape, frozenset(), sphere_path, losses)
-    _check_leaf_text(shape, sphere_path)
-    radius = _float(
-        _required_attribute(shape, "radius", sphere_path), f"{sphere_path}/@radius"
+        if radius <= 0.0:
+            _fail(
+                AdapterStatus.MALFORMED_SOURCE, f"{sphere_path}/@radius must be positive."
+            )
+        return _CollisionRecord(
+            index, source_name, ArticulatedPrimitiveKind.SPHERE, xyz, rpy, radius
+        )
+    if tag == "box":
+        return _parse_box_collision(
+            shape, geometry_path, index, source_name, xyz, rpy, losses
+        )
+    if tag == "cylinder":
+        return _parse_cylinder_collision(
+            shape, geometry_path, index, source_name, xyz, rpy, losses
+        )
+    if tag == "mesh":
+        return _parse_mesh_collision(
+            shape, geometry_path, index, source_name, xyz, rpy, losses, context
+        )
+    losses.append(
+        _loss(
+            f"{geometry_path}/{_pointer(tag)}",
+            f"URDF {tag} collision geometry has no exact primitive in the "
+            "supported URDF collision profile and is not approximated.",
+            changes_interpretation=True,
+            affected_capability_ids=(_COLLISION_CAPABILITY_ID,),
+        )
     )
-    if radius <= 0.0:
-        _fail(AdapterStatus.MALFORMED_SOURCE, f"{sphere_path}/@radius must be positive.")
-    return _CollisionRecord(index, element.attrib.get("name"), xyz, rpy, radius)
+    return None
 
 
 def _parse_link(
-    element: ET.Element, losses: _LossAccumulator, collision_requested: bool, /
+    element: ET.Element,
+    losses: _LossAccumulator,
+    collision_context: _CollisionParseContext | None,
+    /,
 ) -> _LinkRecord:
     name = _required_attribute(element, "name", "/robot/link")
     path = f"/robot/links/{_pointer(name)}"
@@ -934,7 +1408,7 @@ def _parse_link(
             f"{path}/collision/{index}",
             index,
             losses,
-            collision_requested,
+            collision_context,
         )
         for index, collision in enumerate(_children(element, "collision"))
     )
@@ -1471,7 +1945,7 @@ def _validate_tree_topology(
 def _parse_tree(
     root: ET.Element,
     max_losses: int,
-    collision_requested: bool,
+    collision_context: _CollisionParseContext | None,
     transmission_policy: URDFTransmissionPolicy,
     /,
 ) -> _ParsedURDF:
@@ -1499,7 +1973,7 @@ def _parse_tree(
             AdapterStatus.MALFORMED_SOURCE, "URDF robot must contain at least one link."
         )
     links = tuple(
-        _parse_link(element, losses, collision_requested) for element in link_elements
+        _parse_link(element, losses, collision_context) for element in link_elements
     )
     joints = tuple(_parse_joint(element, losses) for element in joint_elements)
     root_name, traversal = _validate_tree_topology(links, joints)
@@ -1756,7 +2230,7 @@ def _motor_evidence_payload(item: URDFJointMotor, /) -> dict[str, object]:
 
 
 def _collision_evidence_payload(item: URDFCollisionEvidence, /) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "primitive_name": item.primitive_name,
         "primitive_id": item.primitive_id,
         "link": item.link,
@@ -1768,6 +2242,22 @@ def _collision_evidence_payload(item: URDFCollisionEvidence, /) -> dict[str, obj
         "center_in_body_frame_m": list(item.center_in_body_frame_m),
         "material_id": item.material_id,
     }
+    if (
+        item.shape_kind != ArticulatedPrimitiveKind.SPHERE
+        or item.local_orientation_wxyz != _IDENTITY_ORIENTATION
+        or item.box_size_m is not None
+        or item.cylinder_length_m is not None
+        or item.mesh_filename is not None
+    ):
+        payload["shape_kind"] = int(item.shape_kind)
+        payload["local_orientation_wxyz"] = list(item.local_orientation_wxyz)
+        if item.box_size_m is not None:
+            payload["box_size_m"] = list(item.box_size_m)
+        if item.cylinder_length_m is not None:
+            payload["cylinder_length_m"] = item.cylinder_length_m
+        if item.mesh_filename is not None:
+            payload["mesh_filename"] = item.mesh_filename
+    return payload
 
 
 def _transmission_evidence_payload(
@@ -2079,9 +2569,13 @@ def _collision_components(
     parsed: _ParsedURDF,
     link_ids: RobotNameIDMap,
     /,
-) -> tuple[RobotCollisionGeometryPlan | None, tuple[URDFCollisionEvidence, ...]]:
+) -> tuple[
+    RobotCollisionGeometryPlan | None,
+    tuple[URDFCollisionEvidence, ...],
+    tuple[str, ...],
+]:
     if policy is None:
-        return None, ()
+        return None, (), ()
     known = frozenset(link_ids.names)
     materials = dict(policy.link_materials)
     referenced = set(materials) | {
@@ -2103,13 +2597,38 @@ def _collision_components(
         raise ValueError(f"URDF collision policy has no material for links {missing!r}.")
     if not records:
         # Unsupported shapes are already unwaivable losses; with no lowered
-        # sphere there is no body-attached geometry to execute.
-        return None, ()
+        # primitive there is no body-attached geometry to execute.
+        return None, (), ()
     names = RobotNameIDMap(tuple(name for name, _, _ in records))
+    kinds = tuple(collision.kind for _, _, collision in records)
     centers = np.asarray(
         [collision.xyz - link.inertial_xyz for _, link, collision in records],
         dtype=np.float64,
     ).reshape((-1, 3))
+    quaternions = [
+        _quaternion_from_rotation(_rotation_from_rpy(collision.rpy))
+        for _, _, collision in records
+    ]
+    needs_orientations = any(
+        collision.kind != ArticulatedPrimitiveKind.SPHERE
+        or bool(np.any(collision.rpy != 0.0))
+        for _, _, collision in records
+    )
+    local_orientations = (
+        np.asarray(quaternions, dtype=np.float64).reshape((-1, 4))
+        if needs_orientations
+        else None
+    )
+    cores_seq = tuple(collision.convex_core for _, _, collision in records)
+    convex_cores = cores_seq if any(core is not None for core in cores_seq) else None
+    subgrid_sdfs: list[PreparedQuantizedSubgridSDF] = []
+    sdf_indices: list[int] = []
+    for _, _, collision in records:
+        if collision.subgrid_sdf is not None:
+            sdf_indices.append(len(subgrid_sdfs))
+            subgrid_sdfs.append(collision.subgrid_sdf)
+        else:
+            sdf_indices.append(-1)
     excluded = set(policy.excluded_link_pairs)
     if policy.exclude_jointed_links:
         excluded |= {
@@ -2120,7 +2639,7 @@ def _collision_components(
     planes = policy.planes
     plan = RobotCollisionGeometryPlan(
         names,
-        tuple(ArticulatedPrimitiveKind.SPHERE for _ in records),
+        kinds,
         np.asarray([link_ids.id_for_name(link.name) for _, link, _ in records], np.int64),
         centers,
         centers,
@@ -2128,9 +2647,13 @@ def _collision_components(
         np.asarray([materials[link.name] for _, link, _ in records], np.int64),
         materials=policy.materials,
         plane_names=RobotNameIDMap(tuple(plane.name for plane in planes)),
-        plane_normals=np.asarray([plane.normal for plane in planes]).reshape((-1, 3)),
-        plane_offsets=np.asarray([plane.offset for plane in planes], np.float64),
-        plane_material_ids=np.asarray([plane.material_id for plane in planes], np.int64),
+        plane_normals=np.asarray(
+            [plane.normal for plane in planes], dtype=np.float64
+        ).reshape((-1, 3)),
+        plane_offsets=np.asarray([plane.offset for plane in planes], dtype=np.float64),
+        plane_material_ids=np.asarray(
+            [plane.material_id for plane in planes], dtype=np.int64
+        ),
         excluded_body_pairs=np.asarray(
             [
                 [link_ids.id_for_name(first), link_ids.id_for_name(second)]
@@ -2138,6 +2661,12 @@ def _collision_components(
             ],
             dtype=np.int64,
         ).reshape((-1, 2)),
+        local_orientations=local_orientations,
+        convex_cores=convex_cores,
+        subgrid_sdfs=tuple(subgrid_sdfs),
+        primitive_sdf_indices=(
+            None if not subgrid_sdfs else np.asarray(sdf_indices, dtype=np.int64)
+        ),
     )
     evidence = tuple(
         URDFCollisionEvidence(
@@ -2151,10 +2680,20 @@ def _collision_components(
             _tuple3(collision.rpy),
             _tuple3(collision.xyz - link.inertial_xyz),
             materials[link.name],
+            shape_kind=collision.kind,
+            local_orientation_wxyz=_tuple4(quat),
+            box_size_m=collision.box_size,
+            cylinder_length_m=collision.cylinder_length,
+            mesh_filename=collision.mesh_filename,
         )
-        for name, link, collision in records
+        for (name, link, collision), quat in zip(records, quaternions, strict=True)
     )
-    return plan, evidence
+    policy_waived = tuple(
+        collision.policy_waived_loss_path
+        for _, _, collision in records
+        if collision.policy_waived_loss_path is not None
+    )
+    return plan, evidence, policy_waived
 
 
 def _validated_actuator_rotor_inertias(
@@ -2545,7 +3084,7 @@ def _adapt(
     actuator_names, motor_plan, mapped_motors = _motor_components(
         motors, parsed, joint_ids
     )
-    collision, collision_evidence = _collision_components(
+    collision, collision_evidence, policy_waived_paths = _collision_components(
         collision_policy, parsed, link_ids
     )
     transmission_evidence, armature_plan = _transmission_components(
@@ -2573,7 +3112,18 @@ def _adapt(
         joint_friction=_friction_plan(parsed, joint_ids),
         velocity_limits=_velocity_limit_plan(parsed, joint_ids),
     )
-    applied_waivers = _waivers_for_losses(parsed.losses, waivers, waived_loss_paths)
+    explicit_waiver_ids = {item.loss_id for item in waivers}
+    loss_by_path = {loss.path: loss for loss in parsed.losses}
+    extra_paths = tuple(
+        path
+        for path in policy_waived_paths
+        if path not in waived_loss_paths
+        and path in loss_by_path
+        and loss_by_path[path].loss_id not in explicit_waiver_ids
+    )
+    applied_waivers = _waivers_for_losses(
+        parsed.losses, waivers, (*waived_loss_paths, *extra_paths)
+    )
     evidence = URDFFormatEvidence(
         parsed.robot_name,
         resource,
@@ -2618,14 +3168,27 @@ def _adapt_resource(
     waivers: Sequence[AdapterWaiver],
     waived_loss_paths: Sequence[str],
     /,
+    *,
+    mesh_root: Path | None = None,
+    source_dir: Path | None = None,
 ) -> RobotAdaptation[URDFFormatEvidence]:
     if collision is not None and not isinstance(collision, URDFCollisionPolicy):
         raise TypeError("collision must be a URDFCollisionPolicy or None.")
     root, _, depth, nodes, attributes = _validated_xml(resource)
+    collision_context = (
+        None
+        if collision is None
+        else _CollisionParseContext(
+            collision,
+            mesh_root,
+            source_dir,
+            resource.manifest.limits,
+        )
+    )
     parsed = _parse_tree(
         root,
         resource.manifest.limits.max_losses,
-        collision is not None,
+        collision_context,
         transmission_policy,
     )
     try:
@@ -2776,6 +3339,8 @@ def parse_urdf_file(
         collision,
         waivers,
         waived_loss_paths,
+        mesh_root=Path(allowed_root),
+        source_dir=Path(path).parent,
     )
 
 
@@ -2788,6 +3353,7 @@ __all__ = [
     "URDFJointMotor",
     "URDFJointStopPolicy",
     "URDFLinkEvidence",
+    "URDFMeshCollisionPolicy",
     "URDFStaticPlane",
     "URDFTransmissionEvidence",
     "URDFTransmissionPolicy",

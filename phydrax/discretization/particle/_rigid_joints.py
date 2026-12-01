@@ -574,14 +574,106 @@ def _validate_mimic_coefficients(
     return multiplier_, offset_
 
 
+def _validate_mimic_compliance(
+    natural_frequency: ArrayLike | None,
+    damping_ratio: ArrayLike | None,
+    expected_shape: tuple[int, ...],
+    /,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if natural_frequency is None:
+        if damping_ratio is not None:
+            raise ValueError("Mimic damping_ratio requires natural_frequency.")
+        return None, None
+    raw_freq = np.asarray(natural_frequency)
+    if np.issubdtype(raw_freq.dtype, np.bool_):
+        raise TypeError("Mimic natural_frequency must be numeric.")
+    freq = raw_freq.astype(np.float64, copy=False)
+    if freq.ndim == 0:
+        freq = np.full(expected_shape, freq, dtype=np.float64)
+    elif freq.shape != expected_shape:
+        raise ValueError(
+            "Mimic natural_frequency must be scalar or match follower_joint_ids."
+        )
+    if not np.all(np.isfinite(freq)) or np.any(freq < 0.0):
+        raise ValueError("Mimic natural_frequency must be finite and nonnegative.")
+
+    if damping_ratio is None:
+        damp = np.ones(expected_shape, dtype=np.float64)
+    else:
+        raw_damp = np.asarray(damping_ratio)
+        if np.issubdtype(raw_damp.dtype, np.bool_):
+            raise TypeError("Mimic damping_ratio must be numeric.")
+        damp = raw_damp.astype(np.float64, copy=False)
+        if damp.ndim == 0:
+            damp = np.full(expected_shape, damp, dtype=np.float64)
+        elif damp.shape != expected_shape:
+            raise ValueError(
+                "Mimic damping_ratio must be scalar or match follower_joint_ids."
+            )
+        if not np.all(np.isfinite(damp)) or np.any(damp < 0.0):
+            raise ValueError("Mimic damping_ratio must be finite and nonnegative.")
+    return freq, damp
+
+
+def _validate_mimic_effort_bounds(
+    effort_bounds: tuple[ArrayLike, ArrayLike] | None,
+    expected_shape: tuple[int, ...],
+    /,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    if effort_bounds is None:
+        return None, None
+    if not isinstance(effort_bounds, tuple) or len(effort_bounds) != 2:
+        raise TypeError("Mimic effort_bounds must be a (lower, upper) tuple or None.")
+    raw_lo = np.asarray(effort_bounds[0])
+    raw_hi = np.asarray(effort_bounds[1])
+    if np.issubdtype(raw_lo.dtype, np.bool_) or np.issubdtype(raw_hi.dtype, np.bool_):
+        raise TypeError("Mimic effort_bounds must be numeric.")
+    lo = raw_lo.astype(np.float64, copy=False)
+    hi = raw_hi.astype(np.float64, copy=False)
+    if lo.ndim == 0:
+        lo = np.full(expected_shape, lo, dtype=np.float64)
+    if hi.ndim == 0:
+        hi = np.full(expected_shape, hi, dtype=np.float64)
+    if lo.shape != expected_shape or hi.shape != expected_shape:
+        raise ValueError(
+            "Mimic effort_bounds entries must be scalar or match follower_joint_ids."
+        )
+    if (
+        np.any(np.isnan(lo))
+        or np.any(np.isnan(hi))
+        or np.any(lo > hi)
+        or np.any(lo == np.inf)
+        or np.any(hi == -np.inf)
+    ):
+        raise ValueError(
+            "Mimic effort_bounds lower must not exceed upper; NaN, +inf lower, "
+            "and -inf upper bounds are invalid."
+        )
+    return lo, hi
+
+
 @final
 class MimicJointCouplingPlan(StrictModule, NonTrainableState):
-    """Affine kinematic coupling ``q_follower = multiplier * q_leader + offset``."""
+    """Affine kinematic coupling ``q_follower = multiplier * q_leader + offset``.
+
+    Optional inertia-invariant physical compliance is parameterized by angular
+    ``natural_frequency`` (``omega_n >= 0`` in rad/s; zero denotes a rigid row)
+    and dimensionless ``damping_ratio`` (``zeta >= 0``), yielding
+    ``k_p = omega_n^2 / r_i``, ``k_d = 2 * omega_n * zeta / r_i``, and
+    ``cfm_i = 1 / (h * (h * k_p + k_d))`` from the exact bilateral diagonal
+    response ``r_i = (J_B M_tilde^-1 J_B^T)_{ii}``. Optional ``effort_bounds``
+    ``(lower, upper)`` caps transmitted mimic effort and enables coupled
+    ``ContactBlockIdentity.MIMIC_COUPLING`` box rows.
+    """
 
     follower_joint_ids: Array
     leader_joint_ids: Array
     multiplier: Array
     offset: Array
+    natural_frequency: Array | None
+    damping_ratio: Array | None
+    effort_lower: Array | None
+    effort_upper: Array | None
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -591,6 +683,9 @@ class MimicJointCouplingPlan(StrictModule, NonTrainableState):
         multiplier: ArrayLike,
         offset: ArrayLike | None = None,
         *,
+        natural_frequency: ArrayLike | None = None,
+        damping_ratio: ArrayLike | None = None,
+        effort_bounds: tuple[ArrayLike, ArrayLike] | None = None,
         plan_id: str | None = None,
     ) -> None:
         followers_, leaders_ = _validate_mimic_joint_ids(
@@ -599,17 +694,28 @@ class MimicJointCouplingPlan(StrictModule, NonTrainableState):
         multiplier_, offset_ = _validate_mimic_coefficients(
             multiplier, offset, followers_.shape
         )
+        freq_, damp_ = _validate_mimic_compliance(
+            natural_frequency, damping_ratio, followers_.shape
+        )
+        effort_lo_, effort_hi_ = _validate_mimic_effort_bounds(
+            effort_bounds, followers_.shape
+        )
+        fp_values: dict[str, np.ndarray] = {
+            "follower_joint_ids": followers_,
+            "leader_joint_ids": leaders_,
+            "multiplier": multiplier_,
+            "offset": offset_,
+        }
+        if freq_ is not None and damp_ is not None:
+            fp_values["natural_frequency"] = freq_
+            fp_values["damping_ratio"] = damp_
+        if effort_lo_ is not None and effort_hi_ is not None:
+            fp_values["effort_lower"] = effort_lo_
+            fp_values["effort_upper"] = effort_hi_
         generated = canonical_fingerprint(
             {
                 "kind": "mimic-joint-coupling-plan",
-                "values": array_tree_fingerprint(
-                    {
-                        "follower_joint_ids": followers_,
-                        "leader_joint_ids": leaders_,
-                        "multiplier": multiplier_,
-                        "offset": offset_,
-                    }
-                ),
+                "values": array_tree_fingerprint(fp_values),
             }
         )
         identifier = generated if plan_id is None else str(plan_id)
@@ -619,11 +725,29 @@ class MimicJointCouplingPlan(StrictModule, NonTrainableState):
         self.leader_joint_ids = jnp.asarray(leaders_)
         self.multiplier = jnp.asarray(multiplier_)
         self.offset = jnp.asarray(offset_)
+        self.natural_frequency = None if freq_ is None else jnp.asarray(freq_)
+        self.damping_ratio = None if damp_ is None else jnp.asarray(damp_)
+        self.effort_lower = None if effort_lo_ is None else jnp.asarray(effort_lo_)
+        self.effort_upper = None if effort_hi_ is None else jnp.asarray(effort_hi_)
         self.plan_id = identifier
 
     @property
     def count(self) -> int:
         return self.follower_joint_ids.shape[0]
+
+    @property
+    def has_compliance(self) -> bool:
+        return self.natural_frequency is not None
+
+    @property
+    def has_effort_bounds(self) -> bool:
+        return self.effort_lower is not None and self.effort_upper is not None
+
+    @property
+    def effort_bounds(self) -> tuple[Array, Array] | None:
+        if self.effort_lower is None or self.effort_upper is None:
+            return None
+        return self.effort_lower, self.effort_upper
 
 
 class RigidJointGraphPlan(StrictModule, NonTrainableState):

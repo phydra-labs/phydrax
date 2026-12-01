@@ -12,12 +12,27 @@ import numpy as np
 import pytest
 from jax.typing import DTypeLike
 
+from phydrax.applications.contact._cone import (
+    ContactBlockIdentity,
+    ContactBlockLaw,
+    ContactBlockLayout,
+    ContactCertificatePolicy,
+    ContactConeProgram,
+)
+from phydrax.applications.contact._cone_pgs import (
+    compute_active_slab_scales,
+    MassWhitenedContactResponse,
+    MatrixFreePGSContactSolverPlan,
+    solve_contact_pgs,
+    TongeActiveSlabPolicy,
+)
 from phydrax.applications.contact._pgs_mosaic import (
     _admitted_mosaic,
     _pgs_whitened_reference,
     _solve_2d_disk_scalar,
     pgs_whitened_sweep,
 )
+from phydrax.discretization.particle._articulated_sparse_mass import MassWhitenedRows
 from phydrax.ein import contract
 
 
@@ -435,3 +450,326 @@ def test_pgs_whitened_relaxation_projection_dof0_vmap_and_validation() -> None:
             operands[9],
             dof_count=3,
         )
+
+
+@pytest.mark.strict_jax
+def test_pgs_whitened_sweep_honors_coupled_3d_on_width3_without_law_kinds() -> None:
+    # Strong normal-tangent coupling in G[0, 1] makes 1-iteration coupled-3d differ from split-2d-disk.
+    z_val = jnp.asarray(
+        [
+            [
+                [1.0, 0.7, 0.0],
+                [0.85, 0.4, 0.0],
+                [0.0, 0.0, 0.9],
+            ]
+        ],
+        dtype=jnp.float64,
+    )
+    z_dofs = jnp.asarray([[0, 1, 2]], dtype=jnp.int32)
+    z_mask = jnp.ones((1, 3), dtype=jnp.bool_)
+    diag = contract("cik,cjk->cij", z_val, z_val)
+    free = jnp.asarray([[-1.2, -1.8, 0.3]], dtype=jnp.float64)
+    comp = jnp.zeros((1, 3), dtype=jnp.float64)
+    fric = jnp.asarray([0.6], dtype=jnp.float64)
+    adh = jnp.zeros((1,), dtype=jnp.float64)
+    valid = jnp.asarray([True], dtype=jnp.bool_)
+    init = jnp.zeros((1, 3), dtype=jnp.float64)
+
+    imp_coupled, _ = pgs_whitened_sweep(
+        z_val,
+        z_dofs,
+        z_mask,
+        diag,
+        free,
+        comp,
+        fric,
+        adh,
+        valid,
+        init,
+        dof_count=3,
+        iterations=1,
+        local_solver="coupled-3d",
+    )
+    imp_split, _ = pgs_whitened_sweep(
+        z_val,
+        z_dofs,
+        z_mask,
+        diag,
+        free,
+        comp,
+        fric,
+        adh,
+        valid,
+        init,
+        dof_count=3,
+        iterations=1,
+        local_solver="split-2d-disk",
+    )
+    rows = MassWhitenedRows(z_val, z_dofs, z_mask, diag, valid, 3, jnp.asarray(True))
+    layout = ContactBlockLayout(
+        np.asarray([int(ContactBlockLaw.COULOMB)], dtype=np.int32),
+        np.asarray([int(ContactBlockIdentity.CONTACT_ROUTE)], dtype=np.int32),
+        np.asarray([[True, True, True]], dtype=np.bool_),
+        np.asarray([0], dtype=np.int32),
+        family_count=1,
+    )
+    cert = ContactCertificatePolicy(
+        ("c3d",),
+        reference_velocity=jnp.asarray([1.0], dtype=jnp.float64),
+        impulse_tolerance=jnp.asarray([1.0e-12], dtype=jnp.float64),
+        law_velocity_tolerance=jnp.asarray([1.0e-12], dtype=jnp.float64),
+        slip_speed_tolerance=jnp.asarray([1.0e-12], dtype=jnp.float64),
+        complementarity_work_tolerance=jnp.asarray(1.0e-12, dtype=jnp.float64),
+        friction_work_tolerance=jnp.asarray(1.0e-12, dtype=jnp.float64),
+    )
+    prog = ContactConeProgram(
+        MassWhitenedContactResponse(rows),
+        free,
+        comp,
+        fric,
+        jnp.asarray([0], dtype=jnp.int64),
+        valid,
+        layout,
+        cert,
+        "coupled-3d-width3",
+    )
+    ref = solve_contact_pgs(
+        prog,
+        solver=MatrixFreePGSContactSolverPlan(
+            maximum_iterations=1,
+            tolerance=1.0e-15,
+            local_solver="coupled-3d",
+            sweep_order="gauss-seidel",
+            regularization=1.0e-12,
+        ),
+        initial_impulse=init,
+    )
+    np.testing.assert_allclose(
+        np.asarray(imp_coupled), np.asarray(ref.candidate_impulse), atol=1.0e-11
+    )
+    assert float(jnp.linalg.norm(imp_coupled - imp_split)) > 1.0e-3
+
+
+@pytest.mark.strict_jax
+def test_pgs_whitened_general_sor_relaxation_preserves_cone_and_box_feasibility() -> None:
+    rng = np.random.default_rng(77)
+    m, width, nv = 4, 4, 6
+    z_np = rng.normal(scale=0.25, size=(m, width, nv))
+    for i in range(m):
+        for w in range(width):
+            z_np[i, w, (i + w) % nv] += 1.3
+    laws = jnp.asarray(
+        [
+            int(ContactBlockLaw.COULOMB_TORSIONAL),
+            int(ContactBlockLaw.COULOMB),
+            int(ContactBlockLaw.NORMAL_ONLY),
+            int(ContactBlockLaw.BOX),
+        ],
+        dtype=jnp.int8,
+    )
+    comp_mask = jnp.asarray(
+        [
+            [True, True, True, True],
+            [True, True, True, False],
+            [True, False, False, False],
+            [True, False, False, False],
+        ],
+        dtype=jnp.bool_,
+    )
+    z_val = jnp.where(comp_mask[:, :, None], jnp.asarray(z_np, dtype=jnp.float64), 0.0)
+    z_dofs = jnp.broadcast_to(jnp.arange(nv, dtype=jnp.int32)[None, :], (m, nv))
+    z_mask = jnp.ones((m, nv), dtype=jnp.bool_)
+    diag = contract("mwk,mjk->mwj", z_val, z_val)
+    free = jnp.asarray(
+        [
+            [-1.5, 2.5, -1.8, 3.0],
+            [-1.2, -2.0, 1.5, 0.0],
+            [0.4, 0.0, 0.0, 0.0],
+            [-5.0, 0.0, 0.0, 0.0],
+        ],
+        dtype=jnp.float64,
+    )
+    comp = jnp.zeros((m, width), dtype=jnp.float64)
+    fric = jnp.asarray([0.4, 0.5, 0.0, 0.0], dtype=jnp.float64)
+    tors = jnp.asarray([0.08, 0.0, 0.0, 0.0], dtype=jnp.float64)
+    adh = jnp.asarray([0.1, 0.0, 0.05, 0.0], dtype=jnp.float64)
+    valid = jnp.ones((m,), dtype=jnp.bool_)
+    lo = jnp.full((m, width), -0.35, dtype=jnp.float64)
+    hi = jnp.full((m, width), 0.45, dtype=jnp.float64)
+    # Feasible warm-start near boundary so relaxation=1.5 extrapolates outside without projection.
+    warm = jnp.asarray(
+        [
+            [0.8, 0.35, 0.0, 0.0],
+            [0.6, 0.25, -0.1, 0.0],
+            [0.5, 0.0, 0.0, 0.0],
+            [-0.35, 0.0, 0.0, 0.0],
+        ],
+        dtype=jnp.float64,
+    )
+
+    for iters in (1, 6):
+        imp, _ = pgs_whitened_sweep(
+            z_val,
+            z_dofs,
+            z_mask,
+            diag,
+            free,
+            comp,
+            fric,
+            adh,
+            valid,
+            warm,
+            dof_count=nv,
+            iterations=iters,
+            relaxation=1.5,
+            law_kinds=laws,
+            component_mask=comp_mask,
+            box_lower=lo,
+            box_upper=hi,
+            torsional_friction=tors,
+            local_solver="split-2d-disk",
+        )
+        # Block 0: elliptic COULOMB_TORSIONAL cone.
+        s0 = float(imp[0, 0] + adh[0])
+        assert s0 >= -1.0e-12
+        ell0 = (
+            (float(imp[0, 1]) / 0.4) ** 2
+            + (float(imp[0, 2]) / 0.4) ** 2
+            + (float(imp[0, 3]) / 0.08) ** 2
+        )
+        assert np.sqrt(ell0) <= s0 + 1.0e-12
+        # Block 1: 3D COULOMB cone + zero padding in col 3.
+        s1 = float(imp[1, 0] + adh[1])
+        assert s1 >= -1.0e-12
+        assert float(jnp.hypot(imp[1, 1], imp[1, 2])) <= 0.5 * s1 + 1.0e-12
+        assert abs(float(imp[1, 3])) <= 1.0e-15
+        # Block 2: NORMAL_ONLY >= -adhesion.
+        assert float(imp[2, 0] + adh[2]) >= -1.0e-12
+        # Block 3: BOX in [lo, hi].
+        assert -0.35 - 1.0e-12 <= float(imp[3, 0]) <= 0.45 + 1.0e-12
+
+
+@pytest.mark.strict_jax
+def test_pgs_whitened_two_stage_stick_slip_masked_and_unit_consistent() -> None:
+    # Block 0 is COULOMB in a width-4 layout with huge garbage in masked-off col 3;
+    # Block 1 is COULOMB_TORSIONAL with zero torsional friction and large spin rate.
+    # Neither should falsely drop from static_friction=0.8 to dynamic_friction=0.2!
+    m, width, nv, max_nnz = 2, 4, 7, 4
+    z_val = jnp.zeros((m, width, max_nnz), dtype=jnp.float64)
+    z_val = z_val.at[0, :3, :3].set(jnp.eye(3, dtype=jnp.float64))
+    z_val = z_val.at[1, :4, :4].set(jnp.eye(4, dtype=jnp.float64))
+    z_dofs = jnp.asarray([[0, 1, 2, 0], [3, 4, 5, 6]], dtype=jnp.int32)
+    z_mask = jnp.asarray(
+        [[True, True, True, False], [True, True, True, True]], dtype=jnp.bool_
+    )
+    diag = contract("mwk,mjk->mwj", z_val, z_val)
+    laws = jnp.asarray(
+        [int(ContactBlockLaw.COULOMB), int(ContactBlockLaw.COULOMB_TORSIONAL)],
+        dtype=jnp.int8,
+    )
+    comp_mask = jnp.asarray(
+        [[True, True, True, False], [True, True, True, True]], dtype=jnp.bool_
+    )
+    # Normal force = 1.0, tangential demand = 0.5 lies strictly between mu_d=0.2 and mu_s=0.8!
+    free = jnp.asarray(
+        [[-1.0, 0.5, 0.0, 1.0e6], [-1.0, 0.5, 0.0, 50.0]], dtype=jnp.float64
+    )
+    comp = jnp.zeros((m, width), dtype=jnp.float64)
+    mu_d = jnp.asarray([0.2, 0.2], dtype=jnp.float64)
+    mu_s = jnp.asarray([0.8, 0.8], dtype=jnp.float64)
+    tors = jnp.asarray([0.0, 0.0], dtype=jnp.float64)
+    adh = jnp.zeros((m,), dtype=jnp.float64)
+    valid = jnp.ones((m,), dtype=jnp.bool_)
+    init = jnp.zeros((m, width), dtype=jnp.float64)
+
+    imp, _ = pgs_whitened_sweep(
+        z_val,
+        z_dofs,
+        z_mask,
+        diag,
+        free,
+        comp,
+        mu_d,
+        adh,
+        valid,
+        init,
+        dof_count=nv,
+        iterations=24,
+        law_kinds=laws,
+        component_mask=comp_mask,
+        static_friction=mu_s,
+        torsional_friction=tors,
+    )
+    # Both blocks stick at p_t1 = -0.5 (not clamped down to -0.2 by false slip!).
+    assert float(imp[0, 1]) == pytest.approx(-0.5, abs=1.0e-9)
+    assert float(imp[1, 1]) == pytest.approx(-0.5, abs=1.0e-9)
+
+
+@pytest.mark.strict_jax
+def test_jitted_solve_contact_pgs_active_slab_policy_and_body_count_contract() -> None:
+    operands = _sample_whitened_problem(jnp.float64)
+    z_val, z_dofs, z_mask, diag, free, comp, fric, adh, valid, init = operands
+    rows = MassWhitenedRows(z_val, z_dofs, z_mask, diag, valid, 3, jnp.asarray(True))
+    layout = ContactBlockLayout(
+        np.asarray([int(ContactBlockLaw.COULOMB)] * 2, dtype=np.int32),
+        np.asarray([int(ContactBlockIdentity.CONTACT_ROUTE)] * 2, dtype=np.int32),
+        np.asarray([[True, True, True]] * 2, dtype=np.bool_),
+        np.asarray([0, 0], dtype=np.int32),
+        family_count=1,
+    )
+    cert = ContactCertificatePolicy(
+        ("slab",),
+        reference_velocity=jnp.asarray([1.0], dtype=jnp.float64),
+        impulse_tolerance=jnp.asarray([1.0e-8], dtype=jnp.float64),
+        law_velocity_tolerance=jnp.asarray([1.0e-8], dtype=jnp.float64),
+        slip_speed_tolerance=jnp.asarray([1.0e-8], dtype=jnp.float64),
+        complementarity_work_tolerance=jnp.asarray(1.0e-8, dtype=jnp.float64),
+        friction_work_tolerance=jnp.asarray(1.0e-8, dtype=jnp.float64),
+    )
+    prog = ContactConeProgram(
+        MassWhitenedContactResponse(rows),
+        free,
+        comp,
+        fric,
+        jnp.asarray([0, 1], dtype=jnp.int64),
+        valid,
+        layout,
+        cert,
+        "jit-slab-prog",
+        adhesion=adh,
+    )
+    slab_plan = MatrixFreePGSContactSolverPlan(
+        maximum_iterations=60,
+        tolerance=1.0e-9,
+        local_solver="coupled-3d",
+        active_slab_policy=TongeActiveSlabPolicy(
+            enable_dynamic_mass_splitting=True, max_slabs=8
+        ),
+    )
+    left_b = jnp.asarray([0, 0], dtype=jnp.int32)
+    right_b = jnp.asarray([-1, 1], dtype=jnp.int32)
+
+    @jax.jit
+    def run_jitted(l_b: jax.Array, r_b: jax.Array) -> jax.Array:
+        res = solve_contact_pgs(
+            prog,
+            solver=slab_plan,
+            initial_impulse=init,
+            block_body_pairs=(l_b, r_b),
+            body_count=4,
+        )
+        return res.candidate_impulse
+
+    imp = run_jitted(left_b, right_b)
+    assert bool(jnp.all(jnp.isfinite(imp)))
+    assert bool(jnp.all(imp[:, 0] + adh >= -1.0e-10))
+
+    # Omitting body_count on JAX arrays / tracers refuses cleanly instead of host-syncing.
+    with pytest.raises(ValueError, match="body_count"):
+        compute_active_slab_scales(left_b, right_b, valid, max_slabs=8)
+    with pytest.raises(ValueError, match="body_count"):
+        jax.jit(
+            lambda l_b, r_b: solve_contact_pgs(
+                prog, solver=slab_plan, block_body_pairs=(l_b, r_b)
+            )
+        )(left_b, right_b)

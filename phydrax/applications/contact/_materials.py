@@ -28,6 +28,8 @@ class ContactPairParameters(StrictModule):
     roughness: Array
     mechanical_available: Array
     transport_available: Array
+    torsional_friction: Array
+    rolling_friction: Array
 
 
 class ContactMaterialPairTable(StrictModule, NonTrainableState):
@@ -43,6 +45,8 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
     wear_coefficient: Array
     hardness: Array
     roughness: Array
+    torsional_friction: Array
+    rolling_friction: Array
     mechanical_available: Array
     transport_available: Array
     material_count: int = eqx.field(static=True)
@@ -63,11 +67,13 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
         wear_coefficient: ArrayLike,
         hardness: ArrayLike,
         roughness: ArrayLike,
+        torsional_friction: ArrayLike = 0.0,
+        rolling_friction: ArrayLike = 0.0,
         mechanical_available: ArrayLike | None = None,
         transport_available: ArrayLike | None = None,
         symmetric: bool = True,
     ) -> None:
-        arrays = tuple(
+        base_arrays = tuple(
             np.asarray(value, dtype=np.float64)
             for value in (
                 normal_stiffness,
@@ -82,11 +88,26 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
                 roughness,
             )
         )
-        shape = arrays[0].shape
+        shape = base_arrays[0].shape
         if len(shape) != 2 or shape[0] != shape[1] or shape[0] == 0:
             raise ValueError("Contact material parameters require one square table.")
-        if any(value.shape != shape for value in arrays[1:]):
+        if any(value.shape != shape for value in base_arrays[1:]):
             raise ValueError("All contact material parameter tables must agree.")
+        torsional_raw = np.asarray(torsional_friction, dtype=np.float64)
+        rolling_raw = np.asarray(rolling_friction, dtype=np.float64)
+        if torsional_raw.ndim == 0:
+            torsional_arr = np.full(shape, float(torsional_raw), dtype=np.float64)
+        elif torsional_raw.shape == shape:
+            torsional_arr = torsional_raw
+        else:
+            raise ValueError("torsional_friction must be scalar or match table shape.")
+        if rolling_raw.ndim == 0:
+            rolling_arr = np.full(shape, float(rolling_raw), dtype=np.float64)
+        elif rolling_raw.shape == shape:
+            rolling_arr = rolling_raw
+        else:
+            raise ValueError("rolling_friction must be scalar or match table shape.")
+        arrays = base_arrays + (torsional_arr, rolling_arr)
         if any(np.any(~np.isfinite(value)) for value in arrays):
             raise ValueError("Contact material parameters must be finite.")
         (
@@ -100,6 +121,8 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
             wear,
             hardness_,
             roughness_,
+            torsional_,
+            rolling_,
         ) = arrays
         if (
             np.any(stiffness < 0.0)
@@ -113,6 +136,8 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
             or np.any(wear < 0.0)
             or np.any(hardness_ <= 0.0)
             or np.any(roughness_ < 0.0)
+            or np.any(torsional_ < 0.0)
+            or np.any(rolling_ < 0.0)
         ):
             raise ValueError("Contact material parameters violate physical bounds.")
         mechanical = (
@@ -150,19 +175,24 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
         self.wear_coefficient = jnp.asarray(wear)
         self.hardness = jnp.asarray(hardness_)
         self.roughness = jnp.asarray(roughness_)
+        self.torsional_friction = jnp.asarray(torsional_)
+        self.rolling_friction = jnp.asarray(rolling_)
         self.mechanical_available = jnp.asarray(mechanical)
         self.transport_available = jnp.asarray(transport)
         self.material_count = int(shape[0])
         self.symmetric = symmetric_
-        self.table_id = canonical_fingerprint(
-            {
-                "kind": "contact-material-pair-table",
-                "parameters": array_tree_fingerprint(arrays),
-                "mechanical": array_tree_fingerprint(mechanical),
-                "transport": array_tree_fingerprint(transport),
-                "symmetric": symmetric_,
-            }
-        )
+        fingerprint_payload: dict[str, object] = {
+            "kind": "contact-material-pair-table",
+            "parameters": array_tree_fingerprint(base_arrays),
+            "mechanical": array_tree_fingerprint(mechanical),
+            "transport": array_tree_fingerprint(transport),
+            "symmetric": symmetric_,
+        }
+        if np.any(torsional_ > 0.0) or np.any(rolling_ > 0.0):
+            fingerprint_payload["rotational_friction"] = array_tree_fingerprint(
+                (torsional_, rolling_)
+            )
+        self.table_id = canonical_fingerprint(fingerprint_payload)
 
     @classmethod
     def uniform(
@@ -178,6 +208,8 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
         wear_coefficient: float = 0.0,
         hardness: float = 1.0,
         roughness: float = 0.0,
+        torsional_friction: float = 0.0,
+        rolling_friction: float = 0.0,
     ) -> ContactMaterialPairTable:
         dynamic = static_friction if dynamic_friction is None else dynamic_friction
         scalar = lambda value: np.asarray(((float(value),),))
@@ -192,6 +224,8 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
             wear_coefficient=scalar(wear_coefficient),
             hardness=scalar(hardness),
             roughness=scalar(roughness),
+            torsional_friction=scalar(torsional_friction),
+            rolling_friction=scalar(rolling_friction),
         )
 
     def lookup(
@@ -223,6 +257,8 @@ class ContactMaterialPairTable(StrictModule, NonTrainableState):
             gather(self.roughness),
             declared & gather(self.mechanical_available),
             declared & gather(self.transport_available),
+            gather(self.torsional_friction),
+            gather(self.rolling_friction),
         )
 
 

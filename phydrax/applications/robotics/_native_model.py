@@ -41,6 +41,10 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._physical import DimensionalScaleContract
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...applications.contact._materials import (
+    ContactMaterialPairTable,
+    ContactPairParameters,
+)
 from ...discretization.contact._articulated_geometry import (
     ArticulatedCollisionGeometry,
     ArticulatedPrimitiveKind,
@@ -50,6 +54,28 @@ from ...discretization.particle._articulated_mass import (
     ArticulatedMassPolicy,
     prepare_articulated_mass,
     PreparedArticulatedMass,
+)
+from ...discretization.particle._articulated_multidof_laws import (
+    D6JointLimitPlan,
+    JointDrivePerformanceEnvelope,
+    MultiDOFJointDampingPlan,
+    MultiDOFJointDrivePlan,
+    MultiDOFJointFrictionPlan,
+    MultiDOFVelocityLimitPlan,
+    PreparedD6JointLimits,
+    PreparedMultiDOFJointDamping,
+    PreparedMultiDOFJointDrives,
+    PreparedMultiDOFJointFriction,
+    PreparedMultiDOFVelocityLimits,
+    SwingConeLimitPlan,
+    SwingPyramidLimitPlan,
+)
+from ...discretization.particle._articulated_tendons import (
+    FixedTendonPlan,
+    PreparedFixedTendon,
+    PreparedSpatialTendon,
+    SpatialTendonPlan,
+    TendonWrapPlan,
 )
 from ...discretization.particle._core import ParticleDiscretization, ParticleSetPlan
 from ...discretization.particle._reduced_articulation import (
@@ -79,9 +105,11 @@ from ...discretization.particle._rigid_joint_coordinates import (
     PreparedLiftedJointCoordinates,
 )
 from ...discretization.particle._rigid_joint_laws import (
+    ElectromechanicalJointMotorPlan,
     ImplicitJointDrivePlan,
     JointArmaturePlan,
     JointFrictionPlan,
+    PreparedElectromechanicalJointMotors,
     PreparedImplicitJointDrives,
     PreparedJointArmature,
     PreparedJointFriction,
@@ -107,15 +135,30 @@ from ...discretization.particle._rigid_unilateral import (
     PreparedReducedJointStops,
     ReducedJointStopPlan,
 )
+from ...discretization.spatial._sdf_subgrid import PreparedQuantizedSubgridSDF
+from ...geometry._convex_core import ConvexCorePack, ConvexCoreParameters
+from ...geometry._scene_query import HeightFieldGeometrySpec
 from ...interchange._report import AdapterReport
 from ...typing import checked, ConvertibleToArray, parse
+from ._fixed_body_route import FixedBodyRoutePlan
 
 
 type RobotContactLaw = Literal["inelastic-coulomb-hard-contact"]
+type MultiDOFLimitPlan = D6JointLimitPlan | SwingConeLimitPlan | SwingPyramidLimitPlan
 
 _UNIT_TOLERANCE = 1.0e-12
+_ORIENTATION_UNIT_TOLERANCE = 1.0e-5
 _STANDARD_GRAVITY_M_S2 = 9.80665
 _IDENTITY_QUATERNION = np.asarray((1.0, 0.0, 0.0, 0.0), dtype=np.float64)
+_CONVEX_CORE_KINDS = frozenset(
+    {
+        ArticulatedPrimitiveKind.BOX,
+        ArticulatedPrimitiveKind.CYLINDER,
+        ArticulatedPrimitiveKind.CONE,
+        ArticulatedPrimitiveKind.ELLIPSOID,
+        ArticulatedPrimitiveKind.CONVEX_POLYTOPE,
+    }
+)
 
 
 class RobotNameIDMap(StrictModule, NonTrainableState):
@@ -296,16 +339,38 @@ class RobotFramePlan(StrictModule, NonTrainableState):
         return jnp.concatenate((upper, bottom), axis=-2)
 
 
+def _host_optional_nonnegative_vector(
+    value: ArrayLike, count: int, name: str, /
+) -> np.ndarray:
+    raw = np.asarray(value)
+    if np.issubdtype(raw.dtype, np.bool_):
+        raise TypeError(f"{name} must contain real numbers, not bool.")
+    if not np.issubdtype(raw.dtype, np.number) or np.iscomplexobj(raw):
+        raise TypeError(f"{name} must contain real numbers.")
+    arr = raw.astype(np.float64, copy=False)
+    if arr.ndim == 0:
+        arr = np.full((count,), float(arr), dtype=np.float64)
+    elif arr.shape != (count,):
+        raise ValueError(f"{name} must be a scalar or have shape ({count},).")
+    if not np.all(np.isfinite(arr)) or np.any(arr < 0.0):
+        raise ValueError(f"{name} must be finite and nonnegative.")
+    return arr
+
+
 class RobotContactMaterialTable(StrictModule, NonTrainableState):
-    """Explicit isotropic Coulomb coefficients for unordered material pairs.
+    """Explicit isotropic Coulomb, torsional, and rolling coefficients for material pairs.
 
     No mixing rule is implied: every material pair that can meet must have its
-    own entry with ``0 <= dynamic_friction <= static_friction``.
+    own entry with ``0 <= dynamic_friction <= static_friction`` and nonnegative
+    ``torsional_friction`` (m; ``0.0`` falls back to Hertzian ``mu_d * r_tors``)
+    and ``rolling_friction`` (m).
     """
 
     material_pairs: Array
     static_friction: Array
     dynamic_friction: Array
+    torsional_friction: Array
+    rolling_friction: Array
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -314,6 +379,9 @@ class RobotContactMaterialTable(StrictModule, NonTrainableState):
         static_friction: ArrayLike,
         dynamic_friction: ArrayLike,
         /,
+        *,
+        torsional_friction: ArrayLike = 0.0,
+        rolling_friction: ArrayLike = 0.0,
     ) -> None:
         pairs = np.asarray(material_pairs)
         if (
@@ -330,27 +398,47 @@ class RobotContactMaterialTable(StrictModule, NonTrainableState):
             raise ValueError(
                 "Friction coefficients require 0 <= dynamic_friction <= static_friction."
             )
+        torsional = _host_optional_nonnegative_vector(
+            torsional_friction, count, "torsional_friction"
+        )
+        rolling = _host_optional_nonnegative_vector(
+            rolling_friction, count, "rolling_friction"
+        )
         order = np.lexsort((canonical[:, 1], canonical[:, 0]))
         canonical = canonical[order]
         if count > 1 and np.any(np.all(canonical[1:] == canonical[:-1], axis=1)):
             raise ValueError("material_pairs must not repeat an unordered pair.")
         static = static[order]
         dynamic = dynamic[order]
+        torsional = torsional[order]
+        rolling = rolling[order]
         self.material_pairs = jnp.asarray(canonical)
         self.static_friction = jnp.asarray(static)
         self.dynamic_friction = jnp.asarray(dynamic)
+        self.torsional_friction = jnp.asarray(torsional)
+        self.rolling_friction = jnp.asarray(rolling)
+        values_payload: dict[str, np.ndarray] = {
+            "material_pairs": canonical,
+            "static_friction": static,
+            "dynamic_friction": dynamic,
+        }
+        if bool(np.any(torsional > 0.0)) or bool(np.any(rolling > 0.0)):
+            values_payload["torsional_friction"] = torsional
+            values_payload["rolling_friction"] = rolling
         self.plan_id = canonical_fingerprint(
             {
                 "kind": "robot-contact-material-table",
-                "values": array_tree_fingerprint(
-                    {
-                        "material_pairs": canonical,
-                        "static_friction": static,
-                        "dynamic_friction": dynamic,
-                    }
-                ),
+                "values": array_tree_fingerprint(values_payload),
             }
         )
+
+    @property
+    def has_torsional_friction(self) -> bool:
+        return bool(np.any(np.asarray(self.torsional_friction, dtype=np.float64) > 0.0))
+
+    @property
+    def has_rolling_friction(self) -> bool:
+        return bool(np.any(np.asarray(self.rolling_friction, dtype=np.float64) > 0.0))
 
     def entry(self, first: int, second: int, /) -> int:
         """Return the row of an unordered material pair or raise `KeyError`."""
@@ -362,20 +450,422 @@ class RobotContactMaterialTable(StrictModule, NonTrainableState):
             raise KeyError(key)
         return int(matches[0])
 
+    def pair_parameters(self, first: int, second: int, /) -> ContactPairParameters:
+        """Return native `ContactPairParameters` for an unordered material pair."""
+
+        row = self.entry(first, second)
+        zero = jnp.asarray(0.0, dtype=jnp.float64)
+        one = jnp.asarray(1.0, dtype=jnp.float64)
+        return ContactPairParameters(
+            normal_stiffness=zero,
+            static_friction=jnp.asarray(self.static_friction[row], dtype=jnp.float64),
+            dynamic_friction=jnp.asarray(self.dynamic_friction[row], dtype=jnp.float64),
+            restitution=zero,
+            adhesion_energy=zero,
+            thermal_conductance=zero,
+            electrical_conductance=zero,
+            wear_coefficient=zero,
+            hardness=one,
+            roughness=zero,
+            mechanical_available=jnp.asarray(True, dtype=jnp.bool_),
+            transport_available=jnp.asarray(False, dtype=jnp.bool_),
+            torsional_friction=jnp.asarray(
+                self.torsional_friction[row], dtype=jnp.float64
+            ),
+            rolling_friction=jnp.asarray(self.rolling_friction[row], dtype=jnp.float64),
+        )
+
+    def to_contact_material_pair_table(
+        self, material_ids: ConvertibleToArray | None = None, /
+    ) -> ContactMaterialPairTable:
+        """Lower this table into a square `ContactMaterialPairTable`."""
+
+        pairs = np.asarray(self.material_pairs, dtype=np.int64)
+        ids = (
+            np.unique(pairs)
+            if material_ids is None
+            else np.unique(np.asarray(material_ids, dtype=np.int64))
+        )
+        size = ids.size
+        if size == 0:
+            raise ValueError(
+                "ContactMaterialPairTable requires at least one declared material."
+            )
+        index = {int(mid): rank for rank, mid in enumerate(ids.tolist())}
+        zeros = np.zeros((size, size), dtype=np.float64)
+        static_mat = zeros.copy()
+        dynamic_mat = zeros.copy()
+        torsional_mat = zeros.copy()
+        rolling_mat = zeros.copy()
+        available = np.zeros((size, size), dtype=np.bool_)
+        static = np.asarray(self.static_friction, dtype=np.float64)
+        dynamic = np.asarray(self.dynamic_friction, dtype=np.float64)
+        torsional = np.asarray(self.torsional_friction, dtype=np.float64)
+        rolling = np.asarray(self.rolling_friction, dtype=np.float64)
+        for row in range(pairs.shape[0]):
+            left, right = int(pairs[row, 0]), int(pairs[row, 1])
+            if left in index and right in index:
+                i, j = index[left], index[right]
+                for a, b in ((i, j), (j, i)):
+                    static_mat[a, b] = static[row]
+                    dynamic_mat[a, b] = dynamic[row]
+                    torsional_mat[a, b] = torsional[row]
+                    rolling_mat[a, b] = rolling[row]
+                    available[a, b] = True
+        return ContactMaterialPairTable(
+            zeros,
+            static_friction=static_mat,
+            dynamic_friction=dynamic_mat,
+            restitution=zeros,
+            adhesion_energy=zeros,
+            thermal_conductance=zeros,
+            electrical_conductance=zeros,
+            wear_coefficient=zeros,
+            hardness=np.ones((size, size), dtype=np.float64),
+            roughness=zeros,
+            torsional_friction=torsional_mat,
+            rolling_friction=rolling_mat,
+            mechanical_available=available,
+            transport_available=np.zeros((size, size), dtype=np.bool_),
+            symmetric=True,
+        )
+
+    def square_torsional_table(
+        self, material_ids: ConvertibleToArray, /
+    ) -> np.ndarray | None:
+        """Build a square ``(K, K)`` torsional friction table for sorted ``material_ids``."""
+
+        if not self.has_torsional_friction:
+            return None
+        ids = np.unique(np.asarray(material_ids, dtype=np.int64))
+        size = ids.size
+        table = np.zeros((size, size), dtype=np.float64)
+        index = {int(mid): rank for rank, mid in enumerate(ids.tolist())}
+        pairs = np.asarray(self.material_pairs, dtype=np.int64)
+        torsional = np.asarray(self.torsional_friction, dtype=np.float64)
+        for row in range(pairs.shape[0]):
+            left = int(pairs[row, 0])
+            right = int(pairs[row, 1])
+            if left in index and right in index:
+                i, j = index[left], index[right]
+                table[i, j] = torsional[row]
+                table[j, i] = torsional[row]
+        return table
+
+
+def _validate_primitive_endpoints(
+    names: RobotNameIDMap,
+    kinds: tuple[ArticulatedPrimitiveKind, ...],
+    first: np.ndarray,
+    second: np.ndarray,
+    /,
+) -> None:
+    length = np.linalg.norm(second - first, axis=-1)
+    for index, kind in enumerate(kinds):
+        match kind:
+            case ArticulatedPrimitiveKind.SPHERE:
+                if np.any(first[index] != second[index]):
+                    raise ValueError(
+                        f"Sphere {names.names[index]!r} must have equal endpoints."
+                    )
+            case ArticulatedPrimitiveKind.CAPSULE:
+                if not length[index] > 0.0:
+                    raise ValueError(
+                        f"Capsule {names.names[index]!r} must have distinct endpoints."
+                    )
+            case (
+                ArticulatedPrimitiveKind.BOX
+                | ArticulatedPrimitiveKind.CYLINDER
+                | ArticulatedPrimitiveKind.CONE
+                | ArticulatedPrimitiveKind.ELLIPSOID
+                | ArticulatedPrimitiveKind.CONVEX_POLYTOPE
+                | ArticulatedPrimitiveKind.SUBGRID_SDF
+            ):
+                pass
+            case unsupported:
+                assert_never(unsupported)
+
+
+def _validate_collision_orientations(
+    local_orientations: ArrayLike | None, count: int, /
+) -> np.ndarray | None:
+    if local_orientations is None:
+        return None
+    quats = _host_points(local_orientations, count, 4, "local_orientations")
+    norms = np.linalg.norm(quats, axis=-1)
+    if np.any(~(norms > 0.0)) or np.any(
+        np.abs(norms - 1.0) > _ORIENTATION_UNIT_TOLERANCE
+    ):
+        raise ValueError("local_orientations must contain unit quaternions.")
+    return quats / norms[:, None]
+
+
+def _resolve_convex_core_pack(
+    kinds: tuple[ArticulatedPrimitiveKind, ...],
+    needs_core: tuple[bool, ...],
+    needed_count: int,
+    pack: ConvexCorePack,
+    /,
+) -> tuple[ConvexCorePack, tuple[int, ...]]:
+    count = len(kinds)
+    if pack.count == count:
+        indices = tuple(
+            -1 if kinds[idx] == ArticulatedPrimitiveKind.SUBGRID_SDF else idx
+            for idx in range(count)
+        )
+        return pack, indices
+    if needed_count > 0 and pack.count == needed_count:
+        cursor = 0
+        indices_list: list[int] = []
+        for flag in needs_core:
+            if flag:
+                indices_list.append(cursor)
+                cursor += 1
+            else:
+                indices_list.append(-1)
+        return pack, tuple(indices_list)
+    raise ValueError(
+        "convex_cores pack count must equal either primitive count or the number "
+        "of convex-core primitives."
+    )
+
+
+def _resolve_convex_core_sequence(
+    kinds: tuple[ArticulatedPrimitiveKind, ...],
+    needs_core: tuple[bool, ...],
+    needed_count: int,
+    seq: tuple[ConvexCoreParameters | None, ...],
+    /,
+) -> tuple[ConvexCorePack | None, tuple[int, ...]]:
+    count = len(kinds)
+    if len(seq) != count:
+        raise ValueError(
+            f"convex_cores sequence length ({len(seq)}) must equal primitive count ({count})."
+        )
+    packed_list: list[ConvexCoreParameters] = []
+    seq_indices: list[int] = []
+    for idx, item in enumerate(seq):
+        if item is None:
+            if needs_core[idx]:
+                raise ValueError(
+                    "Every BOX/CYLINDER/CONE/ELLIPSOID/CONVEX_POLYTOPE primitive "
+                    "requires a ConvexCoreParameters entry."
+                )
+            seq_indices.append(-1)
+        elif isinstance(item, ConvexCoreParameters):
+            if kinds[idx] == ArticulatedPrimitiveKind.SUBGRID_SDF:
+                raise ValueError("SUBGRID_SDF primitives cannot bind a convex core.")
+            seq_indices.append(len(packed_list))
+            packed_list.append(item)
+        else:
+            raise TypeError(
+                "convex_cores sequence entries must be ConvexCoreParameters or None."
+            )
+    if not packed_list:
+        return None, (-1,) * count
+    if len(packed_list) not in (count, needed_count):
+        raise ValueError(
+            "convex_cores must be supplied either for every primitive or strictly "
+            "for convex-core primitives."
+        )
+    return ConvexCorePack.from_cores(packed_list, dtype=jnp.float64), tuple(seq_indices)
+
+
+def _validate_collision_convex_cores(
+    kinds: tuple[ArticulatedPrimitiveKind, ...],
+    convex_cores: ConvexCorePack | Sequence[ConvexCoreParameters | None] | None,
+    /,
+) -> tuple[ConvexCorePack | None, tuple[int, ...]]:
+    count = len(kinds)
+    needs_core = tuple(kind in _CONVEX_CORE_KINDS for kind in kinds)
+    needed_count = sum(1 for flag in needs_core if flag)
+    if convex_cores is None:
+        if needed_count > 0:
+            raise ValueError(
+                "BOX, CYLINDER, CONE, ELLIPSOID, and CONVEX_POLYTOPE primitives "
+                "require convex_cores."
+            )
+        return None, (-1,) * count
+    if isinstance(convex_cores, ConvexCorePack):
+        return _resolve_convex_core_pack(kinds, needs_core, needed_count, convex_cores)
+    if isinstance(convex_cores, (str, bytes)) or not isinstance(convex_cores, Sequence):
+        raise TypeError(
+            "convex_cores must be a ConvexCorePack, a sequence of "
+            "ConvexCoreParameters | None, or None."
+        )
+    return _resolve_convex_core_sequence(
+        kinds, needs_core, needed_count, tuple(convex_cores)
+    )
+
+
+def _validate_collision_subgrid_sdfs(
+    kinds: tuple[ArticulatedPrimitiveKind, ...],
+    subgrid_sdfs: Sequence[PreparedQuantizedSubgridSDF],
+    primitive_sdf_indices: Sequence[int] | ArrayLike | None,
+    /,
+) -> tuple[tuple[PreparedQuantizedSubgridSDF, ...], tuple[int, ...]]:
+    count = len(kinds)
+    sdfs = tuple(subgrid_sdfs)
+    if any(not isinstance(sdf, PreparedQuantizedSubgridSDF) for sdf in sdfs):
+        raise TypeError("subgrid_sdfs must contain PreparedQuantizedSubgridSDF values.")
+    is_sdf = np.asarray(
+        [kind == ArticulatedPrimitiveKind.SUBGRID_SDF for kind in kinds], dtype=np.bool_
+    )
+    sdf_count = int(np.sum(is_sdf))
+    if primitive_sdf_indices is None:
+        resolved = np.full((count,), -1, dtype=np.int64)
+        if sdf_count > 0:
+            if len(sdfs) == sdf_count:
+                resolved[is_sdf] = np.arange(sdf_count, dtype=np.int64)
+            elif len(sdfs) == 1:
+                resolved[is_sdf] = 0
+            else:
+                raise ValueError(
+                    "SUBGRID_SDF primitives require one shared subgrid SDF, one per "
+                    "SUBGRID_SDF primitive, or explicit primitive_sdf_indices."
+                )
+    else:
+        raw = np.asarray(primitive_sdf_indices)
+        if (
+            raw.shape != (count,)
+            or raw.dtype == np.bool_
+            or not np.issubdtype(raw.dtype, np.integer)
+        ):
+            raise TypeError(
+                "primitive_sdf_indices must be an integer vector of primitive count."
+            )
+        resolved = raw.astype(np.int64, copy=False)
+        if np.any(is_sdf & ((resolved < 0) | (resolved >= len(sdfs)))):
+            raise ValueError(
+                "SUBGRID_SDF primitives require valid indices into subgrid_sdfs."
+            )
+        if np.any(~is_sdf & (resolved != -1)):
+            raise ValueError(
+                "Non-SUBGRID_SDF primitives must have primitive_sdf_indices == -1."
+            )
+    return sdfs, tuple(int(v) for v in resolved.tolist())
+
+
+def _validate_collision_height_fields(
+    height_fields: Sequence[HeightFieldGeometrySpec],
+    height_field_positions: ArrayLike | None,
+    height_field_orientations: ArrayLike | None,
+    height_field_material_ids: ArrayLike | None,
+    /,
+) -> tuple[tuple[HeightFieldGeometrySpec, ...], np.ndarray, np.ndarray, np.ndarray]:
+    fields = tuple(height_fields)
+    if any(not isinstance(hf, HeightFieldGeometrySpec) for hf in fields):
+        raise TypeError("height_fields must contain HeightFieldGeometrySpec values.")
+    hf_count = len(fields)
+    positions = _host_points(
+        np.zeros((hf_count, 3), dtype=np.float64)
+        if height_field_positions is None
+        else height_field_positions,
+        hf_count,
+        3,
+        "height_field_positions",
+    )
+    if height_field_orientations is None:
+        orientations = (
+            np.zeros((0, 4), dtype=np.float64)
+            if hf_count == 0
+            else np.tile(_IDENTITY_QUATERNION, (hf_count, 1))
+        )
+    else:
+        quats = _host_points(
+            height_field_orientations, hf_count, 4, "height_field_orientations"
+        )
+        norms = np.linalg.norm(quats, axis=-1)
+        if np.any(~(norms > 0.0)) or np.any(
+            np.abs(norms - 1.0) > _ORIENTATION_UNIT_TOLERANCE
+        ):
+            raise ValueError("height_field_orientations must contain unit quaternions.")
+        orientations = quats / norms[:, None]
+    materials = _host_vector(
+        np.zeros((hf_count,), dtype=np.int64)
+        if height_field_material_ids is None
+        else height_field_material_ids,
+        hf_count,
+        "height_field_material_ids",
+        integer=True,
+    )
+    return fields, positions, orientations, materials
+
+
+def _validate_collision_planes(
+    plane_count: int,
+    plane_normals: ArrayLike | None,
+    plane_offsets: ArrayLike | None,
+    plane_material_ids: ArrayLike | None,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    normals = _host_points(
+        np.zeros((0, 3), dtype=np.float64) if plane_normals is None else plane_normals,
+        plane_count,
+        3,
+        "plane_normals",
+    )
+    offsets = _host_vector(
+        np.zeros((0,), dtype=np.float64) if plane_offsets is None else plane_offsets,
+        plane_count,
+        "plane_offsets",
+    )
+    plane_materials = _host_vector(
+        np.zeros((0,), dtype=np.int64)
+        if plane_material_ids is None
+        else plane_material_ids,
+        plane_count,
+        "plane_material_ids",
+        integer=True,
+    )
+    if plane_count and np.any(
+        np.abs(np.linalg.norm(normals, axis=-1) - 1.0) > _UNIT_TOLERANCE
+    ):
+        raise ValueError("Plane normals must be unit vectors.")
+    return normals, offsets, plane_materials
+
+
+def _validate_material_coverage(
+    materials: RobotContactMaterialTable,
+    primitive_material_ids: np.ndarray,
+    plane_material_ids: np.ndarray,
+    height_field_material_ids: np.ndarray,
+    /,
+) -> None:
+    declared = {
+        (int(first), int(second))
+        for first, second in np.asarray(materials.material_pairs).tolist()
+    }
+    primitive_materials = np.unique(primitive_material_ids).tolist()
+    partners = sorted(
+        set(primitive_materials)
+        | set(np.unique(plane_material_ids).tolist())
+        | set(np.unique(height_field_material_ids).tolist())
+    )
+    for left in primitive_materials:
+        for right in partners:
+            if (min(left, right), max(left, right)) not in declared:
+                raise ValueError(
+                    "The contact material table has no entry for materials "
+                    f"{left} and {right}."
+                )
+
 
 class RobotCollisionGeometryPlan(StrictModule, NonTrainableState):
-    """Body-attached spheres/capsules and static planes with explicit materials.
+    """Body-attached collision shapes, static planes, and static heightfields.
 
     Primitive points are in the owning body's COM frame. A sphere has
     ``local_first == local_second``; a capsule is the swept sphere of the
-    segment ``local_first -> local_second``, whose body-attached endpoint order
-    defines its axial orientation. Planes are ``{x : n . x = offset}`` in world
-    coordinates with free space on ``n . x > offset``. Radii are positive
-    physical radii. Same-body pairs, pairs between geometry attached to the
-    fixed root, and listed ``excluded_body_pairs`` never form candidates. The
-    contact law is the native position-level inelastic hard-contact law with
-    isotropic static/dynamic Coulomb friction from ``materials``; it is a native
-    declaration, not an equivalent of any provider's regularized contact.
+    segment ``local_first -> local_second``. General convex cores (``BOX``,
+    ``CYLINDER``, ``CONE``, ``ELLIPSOID``, ``CONVEX_POLYTOPE``) and quantized
+    subgrid SDFs (``SUBGRID_SDF``) store their local frame center in
+    ``local_first``, bounding radius in ``radii``, and optional local
+    scalar-first unit quaternion orientation in ``local_orientations``.
+    Planes are ``{x : n . x = offset}`` in world coordinates with free space
+    on ``n . x > offset``. Static heightfields store world-frame local-grid
+    origins in ``height_field_positions``, scalar-first unit quaternion
+    orientations in ``height_field_orientations``, and material IDs in
+    ``height_field_material_ids``.
     """
 
     names: RobotNameIDMap
@@ -390,7 +880,16 @@ class RobotCollisionGeometryPlan(StrictModule, NonTrainableState):
     plane_material_ids: Array
     excluded_body_pairs: Array
     materials: RobotContactMaterialTable
+    local_orientations: Array | None
+    convex_cores: ConvexCorePack | None
+    subgrid_sdfs: tuple[PreparedQuantizedSubgridSDF, ...]
+    height_fields: tuple[HeightFieldGeometrySpec, ...]
+    height_field_positions: Array
+    height_field_orientations: Array
+    height_field_material_ids: Array
     kinds: tuple[ArticulatedPrimitiveKind, ...] = eqx.field(static=True)
+    primitive_core_indices: tuple[int, ...] = eqx.field(static=True)
+    primitive_sdf_indices: tuple[int, ...] = eqx.field(static=True)
     contact_law: RobotContactLaw = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
@@ -412,6 +911,16 @@ class RobotCollisionGeometryPlan(StrictModule, NonTrainableState):
         plane_material_ids: ArrayLike | None = None,
         excluded_body_pairs: ArrayLike | None = None,
         contact_law: RobotContactLaw = "inelastic-coulomb-hard-contact",
+        local_orientations: ArrayLike | None = None,
+        convex_cores: ConvexCorePack
+        | Sequence[ConvexCoreParameters | None]
+        | None = None,
+        subgrid_sdfs: Sequence[PreparedQuantizedSubgridSDF] = (),
+        primitive_sdf_indices: Sequence[int] | ArrayLike | None = None,
+        height_fields: Sequence[HeightFieldGeometrySpec] = (),
+        height_field_positions: ArrayLike | None = None,
+        height_field_orientations: ArrayLike | None = None,
+        height_field_material_ids: ArrayLike | None = None,
     ) -> None:
         planes = RobotNameIDMap(()) if plane_names is None else plane_names
         if not isinstance(names, RobotNameIDMap) or not isinstance(
@@ -437,69 +946,30 @@ class RobotCollisionGeometryPlan(StrictModule, NonTrainableState):
         materials_ = _host_vector(material_ids, count, "material_ids", integer=True)
         if np.any(radius <= 0.0):
             raise ValueError("Collision radii must be positive physical radii.")
-        length = np.linalg.norm(second - first, axis=-1)
-        for index, kind in enumerate(kinds_):
-            match kind:
-                case ArticulatedPrimitiveKind.SPHERE:
-                    if np.any(first[index] != second[index]):
-                        raise ValueError(
-                            f"Sphere {names.names[index]!r} must have equal endpoints."
-                        )
-                case ArticulatedPrimitiveKind.CAPSULE:
-                    if not length[index] > 0.0:
-                        raise ValueError(
-                            f"Capsule {names.names[index]!r} must have distinct "
-                            "endpoints."
-                        )
-                case unsupported:
-                    assert_never(unsupported)
-        plane_count = planes.count
-        normals = _host_points(
-            np.zeros((0, 3)) if plane_normals is None else plane_normals,
-            plane_count,
-            3,
-            "plane_normals",
+        _validate_primitive_endpoints(names, kinds_, first, second)
+        orientations = _validate_collision_orientations(local_orientations, count)
+        core_pack, core_indices = _validate_collision_convex_cores(kinds_, convex_cores)
+        sdf_tuple, sdf_indices = _validate_collision_subgrid_sdfs(
+            kinds_, subgrid_sdfs, primitive_sdf_indices
         )
-        offsets = _host_vector(
-            np.zeros((0,)) if plane_offsets is None else plane_offsets,
-            plane_count,
-            "plane_offsets",
+        hf_tuple, hf_positions, hf_orientations, hf_materials = (
+            _validate_collision_height_fields(
+                height_fields,
+                height_field_positions,
+                height_field_orientations,
+                height_field_material_ids,
+            )
         )
-        plane_materials = _host_vector(
-            np.zeros((0,), dtype=np.int64)
-            if plane_material_ids is None
-            else plane_material_ids,
-            plane_count,
-            "plane_material_ids",
-            integer=True,
+        normals, offsets, plane_materials = _validate_collision_planes(
+            planes.count, plane_normals, plane_offsets, plane_material_ids
         )
-        if plane_count and np.any(
-            np.abs(np.linalg.norm(normals, axis=-1) - 1.0) > _UNIT_TOLERANCE
-        ):
-            raise ValueError("Plane normals must be unit vectors.")
         excluded = _body_pairs(
             np.zeros((0, 2), dtype=np.int64)
             if excluded_body_pairs is None
             else excluded_body_pairs,
             "excluded_body_pairs",
         )
-        # Coverage is checked over distinct material IDs, never geometry pairs:
-        # host work is O(distinct materials^2) and nothing pairwise is retained.
-        declared = {
-            (int(first), int(second))
-            for first, second in np.asarray(materials.material_pairs).tolist()
-        }
-        primitive_materials = np.unique(materials_).tolist()
-        partners = sorted(
-            set(primitive_materials) | set(np.unique(plane_materials).tolist())
-        )
-        for left in primitive_materials:
-            for right in partners:
-                if (min(left, right), max(left, right)) not in declared:
-                    raise ValueError(
-                        "The contact material table has no entry for materials "
-                        f"{left} and {right}."
-                    )
+        _validate_material_coverage(materials, materials_, plane_materials, hf_materials)
         self.names = names
         self.body_ids = jnp.asarray(bodies)
         self.local_first = jnp.asarray(first)
@@ -512,31 +982,58 @@ class RobotCollisionGeometryPlan(StrictModule, NonTrainableState):
         self.plane_material_ids = jnp.asarray(plane_materials)
         self.excluded_body_pairs = jnp.asarray(excluded)
         self.materials = materials
-        self.kinds = kinds_
-        self.contact_law = law
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "robot-collision-geometry-plan",
-                "names": names.mapping_id,
-                "plane_names": planes.mapping_id,
-                "kinds": [int(kind) for kind in kinds_],
-                "contact_law": law,
-                "materials": materials.plan_id,
-                "values": array_tree_fingerprint(
-                    {
-                        "body_ids": bodies,
-                        "local_first": first,
-                        "local_second": second,
-                        "radii": radius,
-                        "material_ids": materials_,
-                        "plane_normals": normals,
-                        "plane_offsets": offsets,
-                        "plane_material_ids": plane_materials,
-                        "excluded_body_pairs": excluded,
-                    }
-                ),
-            }
+        self.local_orientations = (
+            None if orientations is None else jnp.asarray(orientations, dtype=jnp.float64)
         )
+        self.convex_cores = core_pack
+        self.subgrid_sdfs = sdf_tuple
+        self.height_fields = hf_tuple
+        self.height_field_positions = jnp.asarray(hf_positions, dtype=jnp.float64)
+        self.height_field_orientations = jnp.asarray(hf_orientations, dtype=jnp.float64)
+        self.height_field_material_ids = jnp.asarray(hf_materials, dtype=jnp.int64)
+        self.kinds = kinds_
+        self.primitive_core_indices = core_indices
+        self.primitive_sdf_indices = sdf_indices
+        self.contact_law = law
+        payload: dict[str, object] = {
+            "kind": "robot-collision-geometry-plan",
+            "names": names.mapping_id,
+            "plane_names": planes.mapping_id,
+            "kinds": [int(kind) for kind in kinds_],
+            "contact_law": law,
+            "materials": materials.plan_id,
+            "values": array_tree_fingerprint(
+                {
+                    "body_ids": bodies,
+                    "local_first": first,
+                    "local_second": second,
+                    "radii": radius,
+                    "material_ids": materials_,
+                    "plane_normals": normals,
+                    "plane_offsets": offsets,
+                    "plane_material_ids": plane_materials,
+                    "excluded_body_pairs": excluded,
+                }
+            ),
+        }
+        if orientations is not None:
+            payload["local_orientations"] = array_tree_fingerprint(orientations)
+        if core_pack is not None:
+            payload["convex_cores"] = core_pack.pack_id
+            payload["primitive_core_indices"] = list(core_indices)
+        if sdf_tuple:
+            payload["subgrid_sdfs"] = [sdf.sdf_id for sdf in sdf_tuple]
+            payload["primitive_sdf_indices"] = list(sdf_indices)
+        if hf_tuple:
+            payload["height_fields"] = [hf.spec_id for hf in hf_tuple]
+            payload["height_field_values"] = array_tree_fingerprint(
+                {
+                    "positions": hf_positions,
+                    "orientations": hf_orientations,
+                    "material_ids": hf_materials,
+                }
+            )
+        self.plan_id = canonical_fingerprint(payload)
 
     @property
     def count(self) -> int:
@@ -545,6 +1042,22 @@ class RobotCollisionGeometryPlan(StrictModule, NonTrainableState):
     @property
     def plane_count(self) -> int:
         return self.plane_names.count
+
+    @property
+    def height_field_count(self) -> int:
+        return len(self.height_fields)
+
+    @property
+    def has_convex_cores(self) -> bool:
+        return self.convex_cores is not None
+
+    @property
+    def has_subgrid_sdfs(self) -> bool:
+        return bool(self.subgrid_sdfs)
+
+    @property
+    def has_height_fields(self) -> bool:
+        return bool(self.height_fields)
 
     def prepare(
         self, articulation: PreparedReducedArticulation, /
@@ -565,6 +1078,14 @@ class RobotCollisionGeometryPlan(StrictModule, NonTrainableState):
             excluded_body_pairs=self.excluded_body_pairs,
             primitive_material_ids=self.material_ids,
             plane_material_ids=self.plane_material_ids,
+            convex_cores=self.convex_cores,
+            local_orientations=self.local_orientations,
+            subgrid_sdfs=self.subgrid_sdfs,
+            primitive_sdf_indices=(
+                None
+                if not self.subgrid_sdfs
+                else np.asarray(self.primitive_sdf_indices, dtype=np.int64)
+            ),
         )
 
 
@@ -817,6 +1338,138 @@ def _validate_model_joints(
     return graph_sets, tree_ids, loop_ids
 
 
+def _require_multidof_joints(
+    name: str, joint_ids: Array, allowed: set[int], label: str, /
+) -> None:
+    requested = {int(item) for item in np.asarray(joint_ids)}
+    if not requested <= allowed:
+        raise ValueError(
+            f"{name} must reference {label}: {sorted(requested - allowed)!r}."
+        )
+
+
+def _as_d6_joint_limit_plan(plan: MultiDOFLimitPlan, /) -> D6JointLimitPlan:
+    if isinstance(plan, D6JointLimitPlan):
+        return plan
+    if isinstance(plan, SwingConeLimitPlan):
+        return D6JointLimitPlan(
+            plan.joint_ids,
+            angular_limit_kind="swing-cone",
+            swing_y_limit=plan.y_limit,
+            swing_z_limit=plan.z_limit,
+            activation_margin=plan.activation_margin,
+            antipodal_tolerance=plan.antipodal_tolerance,
+        )
+    if isinstance(plan, SwingPyramidLimitPlan):
+        return D6JointLimitPlan(
+            plan.joint_ids,
+            angular_limit_kind="swing-pyramid",
+            swing_y_lower=plan.y_lower,
+            swing_y_upper=plan.y_upper,
+            swing_z_lower=plan.z_lower,
+            swing_z_upper=plan.z_upper,
+            activation_margin=plan.activation_margin,
+            antipodal_tolerance=plan.antipodal_tolerance,
+        )
+    raise TypeError(
+        "multidof_limits must be D6JointLimitPlan, SwingConeLimitPlan, "
+        "SwingPyramidLimitPlan, or None."
+    )
+
+
+def _validate_extended_optional_plans(
+    *,
+    multidof_limits: MultiDOFLimitPlan | None,
+    multidof_drives: MultiDOFJointDrivePlan | None,
+    multidof_damping: MultiDOFJointDampingPlan | None,
+    multidof_friction: MultiDOFJointFrictionPlan | None,
+    multidof_velocity_limits: MultiDOFVelocityLimitPlan | None,
+    fixed_tendons: FixedTendonPlan | None,
+    spatial_tendons: SpatialTendonPlan | None,
+    spatial_tendon_local_positions: ArrayLike | None,
+    electromechanical_motors: ElectromechanicalJointMotorPlan | None,
+    scalar_tree: set[int],
+    multidof_tree: set[int],
+    spherical_tree: set[int],
+    body_set: set[int],
+) -> np.ndarray | None:
+    if multidof_limits is not None:
+        if isinstance(multidof_limits, (SwingConeLimitPlan, SwingPyramidLimitPlan)):
+            _require_multidof_joints(
+                "multidof_limits",
+                multidof_limits.joint_ids,
+                spherical_tree,
+                "spherical BALL or D6 tree joints",
+            )
+        else:
+            _require_multidof_joints(
+                "multidof_limits",
+                multidof_limits.joint_ids,
+                multidof_tree,
+                "BALL or D6 tree joints",
+            )
+    if multidof_drives is not None:
+        _require_multidof_joints(
+            "multidof_drives",
+            multidof_drives.joint_ids,
+            multidof_tree,
+            "BALL or D6 tree joints",
+        )
+    if multidof_damping is not None:
+        _require_multidof_joints(
+            "multidof_damping",
+            multidof_damping.joint_ids,
+            multidof_tree,
+            "BALL or D6 tree joints",
+        )
+    if multidof_friction is not None:
+        _require_multidof_joints(
+            "multidof_friction",
+            multidof_friction.joint_ids,
+            multidof_tree,
+            "BALL or D6 tree joints",
+        )
+    if multidof_velocity_limits is not None:
+        _require_multidof_joints(
+            "multidof_velocity_limits",
+            multidof_velocity_limits.joint_ids,
+            multidof_tree,
+            "BALL or D6 tree joints",
+        )
+    if fixed_tendons is not None:
+        _require_scalar_joints("fixed_tendons", fixed_tendons.joint_ids, scalar_tree)
+    if electromechanical_motors is not None:
+        _require_scalar_joints(
+            "electromechanical_motors",
+            electromechanical_motors.joint_ids,
+            scalar_tree,
+        )
+    if spatial_tendons is None:
+        if spatial_tendon_local_positions is not None:
+            raise ValueError("spatial_tendon_local_positions requires spatial_tendons.")
+        return None
+    _require_bodies(
+        "spatial_tendons route bodies",
+        jnp.asarray(spatial_tendons.route_plan.body_ids, dtype=jnp.int64),
+        body_set,
+    )
+    if spatial_tendons.wraps is not None:
+        _require_bodies(
+            "spatial_tendons wrap bodies",
+            jnp.asarray(spatial_tendons.wraps.body_ids, dtype=jnp.int64),
+            body_set,
+        )
+    point_count = spatial_tendons.route_plan.point_capacity
+    if spatial_tendon_local_positions is None:
+        return np.zeros((point_count, 3), dtype=np.float64)
+    return _host_points(
+        spatial_tendon_local_positions,
+        point_count,
+        3,
+        "spatial_tendon_local_positions",
+    )
+
+
 def _validate_optional_plans(
     *,
     actuators: RobotNameIDMap,
@@ -911,11 +1564,40 @@ def _reference_kinematics_id(reference: RigidBodyKinematics, /) -> str:
     )
 
 
+def _append_collision_manifest_entries(
+    components: list[tuple[str, str]],
+    capabilities: list[str],
+    collision: RobotCollisionGeometryPlan,
+    /,
+) -> None:
+    components.append(("collision", collision.plan_id))
+    capabilities.append(collision.contact_law)
+    has_sphere_capsule = any(
+        kind in (ArticulatedPrimitiveKind.SPHERE, ArticulatedPrimitiveKind.CAPSULE)
+        for kind in collision.kinds
+    )
+    if has_sphere_capsule:
+        capabilities.append("body-attached-sphere-capsule-collision")
+    if collision.has_convex_cores:
+        capabilities.append("body-attached-convex-core-collision")
+    if collision.has_subgrid_sdfs:
+        capabilities.append("body-attached-subgrid-sdf-collision")
+    if collision.plane_count:
+        capabilities.append("static-plane-collision")
+    if collision.has_height_fields:
+        capabilities.append("static-heightfield-collision")
+    if collision.materials.has_torsional_friction:
+        capabilities.append("torsional-contact-friction")
+    if collision.materials.has_rolling_friction:
+        capabilities.append("rolling-contact-friction")
+
+
 def _append_optional_manifest_entries(
     components: list[tuple[str, str]],
     capabilities: list[str],
     optional_plans: Sequence[tuple[str, _IdentifiedPlan | None, str]],
     collision: RobotCollisionGeometryPlan | None,
+    spatial_tendon_local_positions: np.ndarray | None,
     /,
 ) -> None:
     for name, plan, capability in optional_plans:
@@ -923,13 +1605,20 @@ def _append_optional_manifest_entries(
             components.append((name, plan.plan_id))
             if capability not in capabilities:
                 capabilities.append(capability)
+    if spatial_tendon_local_positions is not None:
+        components.append(
+            (
+                "spatial_tendon_local_positions",
+                canonical_fingerprint(
+                    {
+                        "kind": "spatial-tendon-local-positions",
+                        "values": array_tree_fingerprint(spatial_tendon_local_positions),
+                    }
+                ),
+            )
+        )
     if collision is not None:
-        components.append(("collision", collision.plan_id))
-        capabilities.append(collision.contact_law)
-        if collision.count:
-            capabilities.append("body-attached-sphere-capsule-collision")
-        if collision.plane_count:
-            capabilities.append("static-plane-collision")
+        _append_collision_manifest_entries(components, capabilities, collision)
 
 
 def _build_model_manifest(
@@ -957,6 +1646,15 @@ def _build_model_manifest(
     drives: ImplicitJointDrivePlan | None,
     joint_friction: JointFrictionPlan | None,
     velocity_limits: JointVelocityLimitPlan | None,
+    multidof_limits: MultiDOFLimitPlan | None,
+    multidof_drives: MultiDOFJointDrivePlan | None,
+    multidof_damping: MultiDOFJointDampingPlan | None,
+    multidof_friction: MultiDOFJointFrictionPlan | None,
+    multidof_velocity_limits: MultiDOFVelocityLimitPlan | None,
+    fixed_tendons: FixedTendonPlan | None,
+    spatial_tendons: SpatialTendonPlan | None,
+    spatial_tendon_local_positions: np.ndarray | None,
+    electromechanical_motors: ElectromechanicalJointMotorPlan | None,
 ) -> NativeRobotModelManifest:
     components: list[tuple[str, str]] = [
         ("particles", particles.plan_id),
@@ -992,8 +1690,30 @@ def _build_model_manifest(
         ("drives", drives, "implicit-drives"),
         ("joint_friction", joint_friction, "joint-friction"),
         ("velocity_limits", velocity_limits, "velocity-limits"),
+        ("multidof_limits", multidof_limits, "multidof-joint-limits"),
+        ("multidof_drives", multidof_drives, "multidof-joint-drives"),
+        ("multidof_damping", multidof_damping, "multidof-joint-damping"),
+        ("multidof_friction", multidof_friction, "multidof-joint-friction"),
+        (
+            "multidof_velocity_limits",
+            multidof_velocity_limits,
+            "multidof-velocity-limits",
+        ),
+        ("fixed_tendons", fixed_tendons, "fixed-tendons"),
+        ("spatial_tendons", spatial_tendons, "spatial-tendons"),
+        (
+            "electromechanical_motors",
+            electromechanical_motors,
+            "electromechanical-joint-motors",
+        ),
     )
-    _append_optional_manifest_entries(components, capabilities, optional_plans, collision)
+    _append_optional_manifest_entries(
+        components,
+        capabilities,
+        optional_plans,
+        collision,
+        spatial_tendon_local_positions,
+    )
     plane_count = 0 if collision is None else collision.plane_count
     return NativeRobotModelManifest(
         (
@@ -1021,6 +1741,84 @@ def _build_model_manifest(
         friction_joint_count=_optional_count(joint_friction),
         velocity_limit_count=_optional_count(velocity_limits),
     )
+
+
+def _validate_native_model_components(
+    *,
+    particles: ParticleSetPlan,
+    bodies: RigidBodySetPlan,
+    joints: RigidJointGraphPlan,
+    articulation: ReducedArticulationPlan,
+    reference: RigidBodyKinematics,
+    body_names: RobotNameIDMap,
+    joint_names: RobotNameIDMap,
+    frames: RobotFramePlan,
+    actuators: RobotNameIDMap,
+    motors: ScalarJointMotorPlan | None,
+    damping: ScalarJointDampingPlan | None,
+    stops: ReducedJointStopPlan | None,
+    collision: RobotCollisionGeometryPlan | None,
+    loop_joints: RigidJointGraphPlan | None,
+    mimics: MimicJointCouplingPlan | None,
+    armature: JointArmaturePlan | None,
+    drives: ImplicitJointDrivePlan | None,
+    joint_friction: JointFrictionPlan | None,
+    velocity_limits: JointVelocityLimitPlan | None,
+    multidof_limits: MultiDOFLimitPlan | None,
+    multidof_drives: MultiDOFJointDrivePlan | None,
+    multidof_damping: MultiDOFJointDampingPlan | None,
+    multidof_friction: MultiDOFJointFrictionPlan | None,
+    multidof_velocity_limits: MultiDOFVelocityLimitPlan | None,
+    fixed_tendons: FixedTendonPlan | None,
+    spatial_tendons: SpatialTendonPlan | None,
+    spatial_tendon_local_positions: ArrayLike | None,
+    electromechanical_motors: ElectromechanicalJointMotorPlan | None,
+) -> tuple[_GraphJointSets, set[int], set[int], np.ndarray | None]:
+    body_set = _validate_model_bodies(particles, bodies, reference, body_names)
+    _validate_model_roots(particles, bodies, articulation, body_names, body_set)
+    graph_sets, tree_ids, loop_ids = _validate_model_joints(
+        joints, articulation, joint_names, loop_joints
+    )
+    scalar_tree = graph_sets.scalar_ids & tree_ids
+    multidof_tree = (graph_sets.ball | graph_sets.d6) & tree_ids
+    spherical_d6 = (
+        graph_sets.d6 & tree_ids
+        if joints.d6 is not None and joints.d6.rotation_mode == "spherical"
+        else set()
+    )
+    spherical_tree = (graph_sets.ball & tree_ids) | spherical_d6
+    _validate_optional_plans(
+        actuators=actuators,
+        motors=motors,
+        damping=damping,
+        stops=stops,
+        frames=frames,
+        collision=collision,
+        mimics=mimics,
+        armature=armature,
+        drives=drives,
+        joint_friction=joint_friction,
+        velocity_limits=velocity_limits,
+        scalar_tree=scalar_tree,
+        nonfixed_tree=graph_sets.nonfixed_ids & tree_ids,
+        body_set=body_set,
+    )
+    spatial_pos = _validate_extended_optional_plans(
+        multidof_limits=multidof_limits,
+        multidof_drives=multidof_drives,
+        multidof_damping=multidof_damping,
+        multidof_friction=multidof_friction,
+        multidof_velocity_limits=multidof_velocity_limits,
+        fixed_tendons=fixed_tendons,
+        spatial_tendons=spatial_tendons,
+        spatial_tendon_local_positions=spatial_tendon_local_positions,
+        electromechanical_motors=electromechanical_motors,
+        scalar_tree=scalar_tree,
+        multidof_tree=multidof_tree,
+        spherical_tree=spherical_tree,
+        body_set=body_set,
+    )
+    return graph_sets, tree_ids, loop_ids, spatial_pos
 
 
 class NativeRobotModel(StrictModule, NonTrainableState):
@@ -1054,6 +1852,15 @@ class NativeRobotModel(StrictModule, NonTrainableState):
     drives: ImplicitJointDrivePlan | None
     joint_friction: JointFrictionPlan | None
     velocity_limits: JointVelocityLimitPlan | None
+    multidof_limits: MultiDOFLimitPlan | None
+    multidof_drives: MultiDOFJointDrivePlan | None
+    multidof_damping: MultiDOFJointDampingPlan | None
+    multidof_friction: MultiDOFJointFrictionPlan | None
+    multidof_velocity_limits: MultiDOFVelocityLimitPlan | None
+    fixed_tendons: FixedTendonPlan | None
+    spatial_tendons: SpatialTendonPlan | None
+    spatial_tendon_local_positions: Array | None
+    electromechanical_motors: ElectromechanicalJointMotorPlan | None
 
     @checked
     def __init__(
@@ -1080,28 +1887,46 @@ class NativeRobotModel(StrictModule, NonTrainableState):
         drives: ImplicitJointDrivePlan | None = None,
         joint_friction: JointFrictionPlan | None = None,
         velocity_limits: JointVelocityLimitPlan | None = None,
+        multidof_limits: MultiDOFLimitPlan | None = None,
+        multidof_drives: MultiDOFJointDrivePlan | None = None,
+        multidof_damping: MultiDOFJointDampingPlan | None = None,
+        multidof_friction: MultiDOFJointFrictionPlan | None = None,
+        multidof_velocity_limits: MultiDOFVelocityLimitPlan | None = None,
+        fixed_tendons: FixedTendonPlan | None = None,
+        spatial_tendons: SpatialTendonPlan | None = None,
+        spatial_tendon_local_positions: ArrayLike | None = None,
+        electromechanical_motors: ElectromechanicalJointMotorPlan | None = None,
     ) -> None:
         actuators = RobotNameIDMap(()) if actuator_names is None else actuator_names
-        body_set = _validate_model_bodies(particles, bodies, reference, body_names)
-        _validate_model_roots(particles, bodies, articulation, body_names, body_set)
-        graph_sets, tree_ids, loop_ids = _validate_model_joints(
-            joints, articulation, joint_names, loop_joints
-        )
-        _validate_optional_plans(
+        graph_sets, tree_ids, loop_ids, spatial_pos = _validate_native_model_components(
+            particles=particles,
+            bodies=bodies,
+            joints=joints,
+            articulation=articulation,
+            reference=reference,
+            body_names=body_names,
+            joint_names=joint_names,
+            frames=frames,
             actuators=actuators,
             motors=motors,
             damping=damping,
             stops=stops,
-            frames=frames,
             collision=collision,
+            loop_joints=loop_joints,
             mimics=mimics,
             armature=armature,
             drives=drives,
             joint_friction=joint_friction,
             velocity_limits=velocity_limits,
-            scalar_tree=graph_sets.scalar_ids & tree_ids,
-            nonfixed_tree=graph_sets.nonfixed_ids & tree_ids,
-            body_set=body_set,
+            multidof_limits=multidof_limits,
+            multidof_drives=multidof_drives,
+            multidof_damping=multidof_damping,
+            multidof_friction=multidof_friction,
+            multidof_velocity_limits=multidof_velocity_limits,
+            fixed_tendons=fixed_tendons,
+            spatial_tendons=spatial_tendons,
+            spatial_tendon_local_positions=spatial_tendon_local_positions,
+            electromechanical_motors=electromechanical_motors,
         )
         manifest = _build_model_manifest(
             particles=particles,
@@ -1127,6 +1952,15 @@ class NativeRobotModel(StrictModule, NonTrainableState):
             drives=drives,
             joint_friction=joint_friction,
             velocity_limits=velocity_limits,
+            multidof_limits=multidof_limits,
+            multidof_drives=multidof_drives,
+            multidof_damping=multidof_damping,
+            multidof_friction=multidof_friction,
+            multidof_velocity_limits=multidof_velocity_limits,
+            fixed_tendons=fixed_tendons,
+            spatial_tendons=spatial_tendons,
+            spatial_tendon_local_positions=spatial_pos,
+            electromechanical_motors=electromechanical_motors,
         )
         self.particles = particles
         self.bodies = bodies
@@ -1149,6 +1983,17 @@ class NativeRobotModel(StrictModule, NonTrainableState):
         self.drives = drives
         self.joint_friction = joint_friction
         self.velocity_limits = velocity_limits
+        self.multidof_limits = multidof_limits
+        self.multidof_drives = multidof_drives
+        self.multidof_damping = multidof_damping
+        self.multidof_friction = multidof_friction
+        self.multidof_velocity_limits = multidof_velocity_limits
+        self.fixed_tendons = fixed_tendons
+        self.spatial_tendons = spatial_tendons
+        self.spatial_tendon_local_positions = (
+            None if spatial_pos is None else jnp.asarray(spatial_pos, dtype=jnp.float64)
+        )
+        self.electromechanical_motors = electromechanical_motors
 
     @property
     def model_id(self) -> str:
@@ -1180,6 +2025,14 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
     prepared_joint_friction: PreparedJointFriction | None
     prepared_velocity_limits: PreparedJointVelocityLimits | None
     loop_joint_ids: tuple[int, ...] = eqx.field(static=True)
+    prepared_multidof_limits: PreparedD6JointLimits | None
+    prepared_multidof_drives: PreparedMultiDOFJointDrives | None
+    prepared_multidof_damping: PreparedMultiDOFJointDamping | None
+    prepared_multidof_friction: PreparedMultiDOFJointFriction | None
+    prepared_multidof_velocity_limits: PreparedMultiDOFVelocityLimits | None
+    prepared_fixed_tendons: PreparedFixedTendon | None
+    prepared_spatial_tendons: PreparedSpatialTendon | None
+    prepared_electromechanical_motors: PreparedElectromechanicalJointMotors | None
 
     @checked
     def __init__(self, model: NativeRobotModel, /, *, maximum_turns: int = 1024) -> None:
@@ -1223,6 +2076,51 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
             if model.velocity_limits is None
             else model.velocity_limits.prepare(articulation)
         )
+        prepared_multidof_limits = (
+            None
+            if model.multidof_limits is None
+            else _as_d6_joint_limit_plan(model.multidof_limits).prepare(articulation)
+        )
+        prepared_multidof_drives = (
+            None
+            if model.multidof_drives is None
+            else model.multidof_drives.prepare(articulation)
+        )
+        prepared_multidof_damping = (
+            None
+            if model.multidof_damping is None
+            else model.multidof_damping.prepare(articulation)
+        )
+        prepared_multidof_friction = (
+            None
+            if model.multidof_friction is None
+            else model.multidof_friction.prepare(articulation)
+        )
+        prepared_multidof_velocity_limits = (
+            None
+            if model.multidof_velocity_limits is None
+            else model.multidof_velocity_limits.prepare(articulation)
+        )
+        prepared_fixed_tendons = (
+            None
+            if model.fixed_tendons is None
+            else model.fixed_tendons.prepare(articulation)
+        )
+        prepared_spatial_tendons: PreparedSpatialTendon | None = None
+        if model.spatial_tendons is not None:
+            local_pos = model.spatial_tendon_local_positions
+            if local_pos is None:
+                raise RuntimeError(
+                    "NativeRobotModel with spatial_tendons must store local positions."
+                )
+            prepared_spatial_tendons = model.spatial_tendons.prepare(
+                articulation, local_pos
+            )
+        prepared_electromechanical_motors = (
+            None
+            if model.electromechanical_motors is None
+            else model.electromechanical_motors.prepare(articulation)
+        )
         self.model = model
         self.particles = particles
         self.bodies = bodies
@@ -1241,35 +2139,91 @@ class PreparedNativeRobotModel(StrictModule, NonTrainableState):
         self.prepared_joint_friction = prepared_joint_friction
         self.prepared_velocity_limits = prepared_velocity_limits
         self.loop_joint_ids = articulation.loop_joint_ids
-        self.prepared_id = canonical_fingerprint(
-            {
-                "kind": "prepared-native-robot-model",
-                "model": model.model_id,
-                "articulation": articulation.prepared_id,
-                "coordinates": coordinates.prepared_id,
-                "loop_joints": (
-                    None
-                    if prepared_loop_joints is None
-                    else prepared_loop_joints.prepared_id
-                ),
-                "armature": (
-                    None if prepared_armature is None else prepared_armature.prepared_id
-                ),
-                "drives": (
-                    None if prepared_drives is None else prepared_drives.prepared_id
-                ),
-                "joint_friction": (
-                    None
-                    if prepared_joint_friction is None
-                    else prepared_joint_friction.prepared_id
-                ),
-                "velocity_limits": (
-                    None
-                    if prepared_velocity_limits is None
-                    else prepared_velocity_limits.prepared_id
-                ),
-            }
+        self.prepared_multidof_limits = prepared_multidof_limits
+        self.prepared_multidof_drives = prepared_multidof_drives
+        self.prepared_multidof_damping = prepared_multidof_damping
+        self.prepared_multidof_friction = prepared_multidof_friction
+        self.prepared_multidof_velocity_limits = prepared_multidof_velocity_limits
+        self.prepared_fixed_tendons = prepared_fixed_tendons
+        self.prepared_spatial_tendons = prepared_spatial_tendons
+        self.prepared_electromechanical_motors = prepared_electromechanical_motors
+        prepared_payload: dict[str, object] = {
+            "kind": "prepared-native-robot-model",
+            "model": model.model_id,
+            "articulation": articulation.prepared_id,
+            "coordinates": coordinates.prepared_id,
+            "loop_joints": (
+                None if prepared_loop_joints is None else prepared_loop_joints.prepared_id
+            ),
+            "armature": (
+                None if prepared_armature is None else prepared_armature.prepared_id
+            ),
+            "drives": (None if prepared_drives is None else prepared_drives.prepared_id),
+            "joint_friction": (
+                None
+                if prepared_joint_friction is None
+                else prepared_joint_friction.prepared_id
+            ),
+            "velocity_limits": (
+                None
+                if prepared_velocity_limits is None
+                else prepared_velocity_limits.prepared_id
+            ),
+        }
+        extended_prepared: tuple[tuple[str, str | None], ...] = (
+            (
+                "multidof_limits",
+                None
+                if prepared_multidof_limits is None
+                else prepared_multidof_limits.prepared_id,
+            ),
+            (
+                "multidof_drives",
+                None
+                if prepared_multidof_drives is None
+                else prepared_multidof_drives.prepared_id,
+            ),
+            (
+                "multidof_damping",
+                None
+                if prepared_multidof_damping is None
+                else prepared_multidof_damping.prepared_id,
+            ),
+            (
+                "multidof_friction",
+                None
+                if prepared_multidof_friction is None
+                else prepared_multidof_friction.prepared_id,
+            ),
+            (
+                "multidof_velocity_limits",
+                None
+                if prepared_multidof_velocity_limits is None
+                else prepared_multidof_velocity_limits.prepared_id,
+            ),
+            (
+                "fixed_tendons",
+                None
+                if prepared_fixed_tendons is None
+                else prepared_fixed_tendons.prepared_id,
+            ),
+            (
+                "spatial_tendons",
+                None
+                if prepared_spatial_tendons is None
+                else prepared_spatial_tendons.prepared_id,
+            ),
+            (
+                "electromechanical_motors",
+                None
+                if prepared_electromechanical_motors is None
+                else prepared_electromechanical_motors.prepared_id,
+            ),
         )
+        for key, value in extended_prepared:
+            if value is not None:
+                prepared_payload[key] = value
+        self.prepared_id = canonical_fingerprint(prepared_payload)
 
     def _armature_diagonal(self, dtype: np.dtype, /) -> Array | None:
         if self.prepared_armature is None:
@@ -1791,6 +2745,15 @@ def lower_native_robot_tree(
     drives: ImplicitJointDrivePlan | None = None,
     joint_friction: JointFrictionPlan | None = None,
     velocity_limits: JointVelocityLimitPlan | None = None,
+    multidof_limits: MultiDOFLimitPlan | None = None,
+    multidof_drives: MultiDOFJointDrivePlan | None = None,
+    multidof_damping: MultiDOFJointDampingPlan | None = None,
+    multidof_friction: MultiDOFJointFrictionPlan | None = None,
+    multidof_velocity_limits: MultiDOFVelocityLimitPlan | None = None,
+    fixed_tendons: FixedTendonPlan | None = None,
+    spatial_tendons: SpatialTendonPlan | None = None,
+    spatial_tendon_local_positions: ArrayLike | None = None,
+    electromechanical_motors: ElectromechanicalJointMotorPlan | None = None,
 ) -> NativeRobotModel:
     """Lower a rooted tree or multi-root forest of COM-centered bodies into a native model.
 
@@ -1880,6 +2843,15 @@ def lower_native_robot_tree(
         drives=drives,
         joint_friction=joint_friction,
         velocity_limits=velocity_limits,
+        multidof_limits=multidof_limits,
+        multidof_drives=multidof_drives,
+        multidof_damping=multidof_damping,
+        multidof_friction=multidof_friction,
+        multidof_velocity_limits=multidof_velocity_limits,
+        fixed_tendons=fixed_tendons,
+        spatial_tendons=spatial_tendons,
+        spatial_tendon_local_positions=spatial_tendon_local_positions,
+        electromechanical_motors=electromechanical_motors,
     )
 
 
@@ -2245,22 +3217,72 @@ def _remap_mimics(
     leaders = np.asarray(mimics.leader_joint_ids, dtype=np.int64)
     multipliers = np.asarray(mimics.multiplier, dtype=np.float64)
     offsets = np.asarray(mimics.offset, dtype=np.float64)
-    entries = sorted(
-        (
-            int(new_joints.id_for_name(old_joints.name_for_id(int(follower)))),
-            int(new_joints.id_for_name(old_joints.name_for_id(int(leader)))),
-            float(mult),
-            float(off),
-        )
-        for follower, leader, mult, off in zip(
-            followers, leaders, multipliers, offsets, strict=True
-        )
+    freqs = (
+        None
+        if mimics.natural_frequency is None
+        else np.asarray(mimics.natural_frequency, dtype=np.float64)
     )
+    damps = (
+        None
+        if mimics.damping_ratio is None
+        else np.asarray(mimics.damping_ratio, dtype=np.float64)
+    )
+    eff_lo = (
+        None
+        if mimics.effort_lower is None
+        else np.asarray(mimics.effort_lower, dtype=np.float64)
+    )
+    eff_hi = (
+        None
+        if mimics.effort_upper is None
+        else np.asarray(mimics.effort_upper, dtype=np.float64)
+    )
+    rows = sorted(
+        (
+            int(new_joints.id_for_name(old_joints.name_for_id(int(followers[idx])))),
+            int(new_joints.id_for_name(old_joints.name_for_id(int(leaders[idx])))),
+            idx,
+        )
+        for idx in range(followers.size)
+    )
+    order = np.asarray([row[2] for row in rows], dtype=np.int64)
     return MimicJointCouplingPlan(
-        np.asarray([item[0] for item in entries], dtype=np.int64),
-        np.asarray([item[1] for item in entries], dtype=np.int64),
-        np.asarray([item[2] for item in entries], dtype=np.float64),
-        np.asarray([item[3] for item in entries], dtype=np.float64),
+        np.asarray([row[0] for row in rows], dtype=np.int64),
+        np.asarray([row[1] for row in rows], dtype=np.int64),
+        multipliers[order],
+        offsets[order],
+        natural_frequency=None if freqs is None else freqs[order],
+        damping_ratio=None if damps is None else damps[order],
+        effort_bounds=(
+            None if eff_lo is None or eff_hi is None else (eff_lo[order], eff_hi[order])
+        ),
+    )
+
+
+def _permute_performance_envelope(
+    envelope: JointDrivePerformanceEnvelope | None,
+    order: np.ndarray,
+    /,
+    *,
+    per_joint_ndim: int,
+) -> JointDrivePerformanceEnvelope | None:
+    if envelope is None:
+        return None
+    if envelope.max_effort.ndim != per_joint_ndim:
+        return envelope
+    if np.array_equal(order, np.arange(order.size, dtype=order.dtype)):
+        return envelope
+    return JointDrivePerformanceEnvelope(
+        max_effort=np.asarray(envelope.max_effort, dtype=np.float64)[order],
+        max_actuator_velocity=np.asarray(
+            envelope.max_actuator_velocity, dtype=np.float64
+        )[order],
+        velocity_dependent_resistance=np.asarray(
+            envelope.velocity_dependent_resistance, dtype=np.float64
+        )[order],
+        speed_effort_gradient=np.asarray(
+            envelope.speed_effort_gradient, dtype=np.float64
+        )[order],
     )
 
 
@@ -2272,30 +3294,18 @@ def _remap_drives(
 ) -> ImplicitJointDrivePlan | None:
     if drives is None:
         return None
-    old_ids = np.asarray(drives.joint_ids, dtype=np.int64)
-    stiffness = np.asarray(drives.stiffness, dtype=np.float64)
-    damping = np.asarray(drives.damping, dtype=np.float64)
-    lower = np.asarray(drives.effort_lower, dtype=np.float64)
-    upper = np.asarray(drives.effort_upper, dtype=np.float64)
-    entries = sorted(
-        (
-            int(new_joints.id_for_name(old_joints.name_for_id(int(identifier)))),
-            float(k),
-            float(c),
-            float(low),
-            float(high),
-        )
-        for identifier, k, c, low, high in zip(
-            old_ids, stiffness, damping, lower, upper, strict=True
-        )
-    )
+    new_ids = _remap_joint_id_vector(drives.joint_ids, old_joints, new_joints)
+    order = np.argsort(new_ids, kind="stable")
     return ImplicitJointDrivePlan(
-        np.asarray([item[0] for item in entries], dtype=np.int64),
-        np.asarray([item[1] for item in entries], dtype=np.float64),
-        np.asarray([item[2] for item in entries], dtype=np.float64),
-        np.asarray([item[3] for item in entries], dtype=np.float64),
-        np.asarray([item[4] for item in entries], dtype=np.float64),
+        new_ids[order],
+        np.asarray(drives.stiffness, dtype=np.float64)[order],
+        np.asarray(drives.damping, dtype=np.float64)[order],
+        np.asarray(drives.effort_lower, dtype=np.float64)[order],
+        np.asarray(drives.effort_upper, dtype=np.float64)[order],
         mode=drives.mode,
+        performance_envelope=_permute_performance_envelope(
+            drives.performance_envelope, order, per_joint_ndim=1
+        ),
     )
 
 
@@ -2424,6 +3434,294 @@ def _remap_collision(
         plane_material_ids=np.asarray(collision.plane_material_ids, dtype=np.int64),
         excluded_body_pairs=new_pairs,
         contact_law=collision.contact_law,
+        local_orientations=(
+            None
+            if collision.local_orientations is None
+            else np.asarray(collision.local_orientations, dtype=np.float64)
+        ),
+        convex_cores=collision.convex_cores,
+        subgrid_sdfs=collision.subgrid_sdfs,
+        primitive_sdf_indices=(
+            None
+            if not collision.subgrid_sdfs
+            else np.asarray(collision.primitive_sdf_indices, dtype=np.int64)
+        ),
+        height_fields=collision.height_fields,
+        height_field_positions=np.asarray(
+            collision.height_field_positions, dtype=np.float64
+        ),
+        height_field_orientations=np.asarray(
+            collision.height_field_orientations, dtype=np.float64
+        ),
+        height_field_material_ids=np.asarray(
+            collision.height_field_material_ids, dtype=np.int64
+        ),
+    )
+
+
+def _remap_joint_id_vector(
+    joint_ids: Array, old_joints: RobotNameIDMap, new_joints: RobotNameIDMap, /
+) -> np.ndarray:
+    old_ids = np.asarray(joint_ids, dtype=np.int64)
+    return np.asarray(
+        [
+            int(new_joints.id_for_name(old_joints.name_for_id(int(identifier))))
+            for identifier in old_ids
+        ],
+        dtype=np.int64,
+    )
+
+
+def _remap_multidof_limits(
+    limits: MultiDOFLimitPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> MultiDOFLimitPlan | None:
+    if limits is None:
+        return None
+    new_ids = _remap_joint_id_vector(limits.joint_ids, old_joints, new_joints)
+    if isinstance(limits, SwingConeLimitPlan):
+        return SwingConeLimitPlan(
+            new_ids,
+            np.asarray(limits.y_limit, dtype=np.float64),
+            np.asarray(limits.z_limit, dtype=np.float64),
+            activation_margin=limits.activation_margin,
+            antipodal_tolerance=limits.antipodal_tolerance,
+        )
+    if isinstance(limits, SwingPyramidLimitPlan):
+        return SwingPyramidLimitPlan(
+            new_ids,
+            np.asarray(limits.y_lower, dtype=np.float64),
+            np.asarray(limits.y_upper, dtype=np.float64),
+            np.asarray(limits.z_lower, dtype=np.float64),
+            np.asarray(limits.z_upper, dtype=np.float64),
+            activation_margin=limits.activation_margin,
+            antipodal_tolerance=limits.antipodal_tolerance,
+        )
+    return D6JointLimitPlan(
+        new_ids,
+        linear_lower=np.asarray(limits.linear_lower, dtype=np.float64),
+        linear_upper=np.asarray(limits.linear_upper, dtype=np.float64),
+        twist_lower=np.asarray(limits.twist_lower, dtype=np.float64),
+        twist_upper=np.asarray(limits.twist_upper, dtype=np.float64),
+        angular_limit_kind=limits.angular_limit_kind,
+        swing_y_limit=np.asarray(limits.swing_y_limit, dtype=np.float64),
+        swing_z_limit=np.asarray(limits.swing_z_limit, dtype=np.float64),
+        swing_y_lower=np.asarray(limits.swing_y_lower, dtype=np.float64),
+        swing_y_upper=np.asarray(limits.swing_y_upper, dtype=np.float64),
+        swing_z_lower=np.asarray(limits.swing_z_lower, dtype=np.float64),
+        swing_z_upper=np.asarray(limits.swing_z_upper, dtype=np.float64),
+        activation_margin=limits.activation_margin,
+        antipodal_tolerance=limits.antipodal_tolerance,
+    )
+
+
+def _remap_multidof_drives(
+    drives: MultiDOFJointDrivePlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> MultiDOFJointDrivePlan | None:
+    if drives is None:
+        return None
+    new_ids = _remap_joint_id_vector(drives.joint_ids, old_joints, new_joints)
+    order = np.argsort(new_ids, kind="stable")
+    return MultiDOFJointDrivePlan(
+        new_ids[order],
+        angular_stiffness=np.asarray(drives.angular_stiffness, dtype=np.float64)[order],
+        angular_damping=np.asarray(drives.angular_damping, dtype=np.float64)[order],
+        linear_stiffness=np.asarray(drives.linear_stiffness, dtype=np.float64)[order],
+        linear_damping=np.asarray(drives.linear_damping, dtype=np.float64)[order],
+        effort_lower=np.asarray(drives.effort_lower, dtype=np.float64)[order],
+        effort_upper=np.asarray(drives.effort_upper, dtype=np.float64)[order],
+        drive_kind=drives.drive_kind,
+        mode=drives.mode,
+        performance_envelope=_permute_performance_envelope(
+            drives.performance_envelope, order, per_joint_ndim=2
+        ),
+        antipodal_tolerance=drives.antipodal_tolerance,
+    )
+
+
+def _remap_multidof_damping(
+    damping: MultiDOFJointDampingPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> MultiDOFJointDampingPlan | None:
+    if damping is None:
+        return None
+    new_ids = _remap_joint_id_vector(damping.joint_ids, old_joints, new_joints)
+    return MultiDOFJointDampingPlan(
+        new_ids,
+        np.asarray(damping.angular_damping, dtype=np.float64),
+        linear_damping=np.asarray(damping.linear_damping, dtype=np.float64),
+        implicit=damping.implicit,
+    )
+
+
+def _remap_multidof_friction(
+    friction: MultiDOFJointFrictionPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> MultiDOFJointFrictionPlan | None:
+    if friction is None:
+        return None
+    new_ids = _remap_joint_id_vector(friction.joint_ids, old_joints, new_joints)
+    return MultiDOFJointFrictionPlan(
+        new_ids,
+        np.asarray(friction.dry_friction, dtype=np.float64),
+        np.asarray(friction.load_coefficient, dtype=np.float64),
+    )
+
+
+def _remap_multidof_velocity_limits(
+    limits: MultiDOFVelocityLimitPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> MultiDOFVelocityLimitPlan | None:
+    if limits is None:
+        return None
+    new_ids = _remap_joint_id_vector(limits.joint_ids, old_joints, new_joints)
+    return MultiDOFVelocityLimitPlan(
+        new_ids,
+        angular_lower=np.asarray(limits.angular_lower, dtype=np.float64),
+        angular_upper=np.asarray(limits.angular_upper, dtype=np.float64),
+        linear_lower=np.asarray(limits.linear_lower, dtype=np.float64),
+        linear_upper=np.asarray(limits.linear_upper, dtype=np.float64),
+        max_angular_speed=np.asarray(limits.max_angular_speed, dtype=np.float64),
+    )
+
+
+def _remap_fixed_tendons(
+    tendons: FixedTendonPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> FixedTendonPlan | None:
+    if tendons is None:
+        return None
+    new_ids = _remap_joint_id_vector(tendons.joint_ids, old_joints, new_joints)
+    return FixedTendonPlan(
+        tendons.joint_offsets,
+        new_ids,
+        np.asarray(tendons.coefficients, dtype=np.float64),
+        tendon_names=tendons.tendon_names,
+        offset=np.asarray(tendons.offset, dtype=np.float64),
+        rest_length=np.asarray(tendons.rest_length, dtype=np.float64),
+        lower_limit=np.asarray(tendons.lower_limit, dtype=np.float64),
+        upper_limit=np.asarray(tendons.upper_limit, dtype=np.float64),
+        stiffness=np.asarray(tendons.stiffness, dtype=np.float64),
+        damping=np.asarray(tendons.damping, dtype=np.float64),
+        limit_stiffness=np.asarray(tendons.limit_stiffness, dtype=np.float64),
+        limit_damping=np.asarray(tendons.limit_damping, dtype=np.float64),
+    )
+
+
+def _remap_spatial_tendons(
+    tendons: SpatialTendonPlan | None,
+    local_positions: Array | None,
+    old_bodies: RobotNameIDMap,
+    new_bodies: RobotNameIDMap,
+    /,
+    *,
+    shifted_body: str | None = None,
+    com_shift: np.ndarray | None = None,
+) -> tuple[SpatialTendonPlan | None, np.ndarray | None]:
+    if tendons is None:
+        return None, None
+    route = tendons.route_plan
+    new_route_bodies = tuple(
+        int(new_bodies.id_for_name(old_bodies.name_for_id(int(bid))))
+        for bid in route.body_ids
+    )
+    new_route = FixedBodyRoutePlan(
+        route.route_names,
+        route.point_offsets,
+        new_route_bodies,
+        route_mask=route.route_mask,
+    )
+    positions = (
+        np.zeros((route.point_capacity, 3), dtype=np.float64)
+        if local_positions is None
+        else np.asarray(local_positions, dtype=np.float64).copy()
+    )
+    shifted_id = (
+        None if shifted_body is None else int(new_bodies.id_for_name(shifted_body))
+    )
+    if shifted_id is not None and com_shift is not None:
+        for idx, bid in enumerate(new_route_bodies):
+            if bid == shifted_id:
+                positions[idx] = positions[idx] - com_shift
+    new_wraps: TendonWrapPlan | None = None
+    if tendons.wraps is not None:
+        wraps = tendons.wraps
+        new_wrap_bodies = tuple(
+            int(new_bodies.id_for_name(old_bodies.name_for_id(int(bid))))
+            for bid in wraps.body_ids
+        )
+        centers = np.asarray(wraps.local_centers, dtype=np.float64).copy()
+        if shifted_id is not None and com_shift is not None:
+            for idx, bid in enumerate(new_wrap_bodies):
+                if bid == shifted_id:
+                    centers[idx] = centers[idx] - com_shift
+        sides_raw = np.asarray(wraps.side_directions, dtype=np.float64)
+        has_side = np.asarray(wraps.has_side, dtype=np.bool_)
+        side_dirs = np.where(has_side[:, None], sides_raw, 0.0)
+        new_wraps = TendonWrapPlan(
+            wraps.segment_indices,
+            new_wrap_bodies,
+            wraps.kinds,
+            centers,
+            np.asarray(wraps.radii, dtype=np.float64),
+            local_axes=np.asarray(wraps.local_axes, dtype=np.float64),
+            side_directions=side_dirs if bool(np.any(has_side)) else None,
+        )
+    remapped = SpatialTendonPlan(
+        new_route,
+        wraps=new_wraps,
+        offset=np.asarray(tendons.offset, dtype=np.float64),
+        rest_length=np.asarray(tendons.rest_length, dtype=np.float64),
+        lower_limit=np.asarray(tendons.lower_limit, dtype=np.float64),
+        upper_limit=np.asarray(tendons.upper_limit, dtype=np.float64),
+        stiffness=np.asarray(tendons.stiffness, dtype=np.float64),
+        damping=np.asarray(tendons.damping, dtype=np.float64),
+        limit_stiffness=np.asarray(tendons.limit_stiffness, dtype=np.float64),
+        limit_damping=np.asarray(tendons.limit_damping, dtype=np.float64),
+        tensile_only=tendons.tensile_only,
+        minimum_segment_length_m=tendons.minimum_segment_length_m,
+    )
+    return remapped, positions
+
+
+def _remap_electromechanical_motors(
+    motors: ElectromechanicalJointMotorPlan | None,
+    old_joints: RobotNameIDMap,
+    new_joints: RobotNameIDMap,
+    /,
+) -> ElectromechanicalJointMotorPlan | None:
+    if motors is None:
+        return None
+    # Preserve exact electrical winding order so mutual-inductance rows remain exact.
+    new_ids = _remap_joint_id_vector(motors.joint_ids, old_joints, new_joints)
+    return ElectromechanicalJointMotorPlan(
+        new_ids,
+        motors.inductance,
+        torque_constant_nm_per_a=np.asarray(
+            motors.torque_constant_nm_per_a, dtype=np.float64
+        ),
+        back_emf_constant_v_s_per_rad=np.asarray(
+            motors.back_emf_constant_v_s_per_rad, dtype=np.float64
+        ),
+        gear_ratio=np.asarray(motors.gear_ratio, dtype=np.float64),
+        effort_limit=np.asarray(motors.effort_limit, dtype=np.float64),
+        voltage_bounds=(
+            np.asarray(motors.voltage_lower, dtype=np.float64),
+            np.asarray(motors.voltage_upper, dtype=np.float64),
+        ),
     )
 
 
@@ -2648,6 +3946,14 @@ def graft_rigid_payload(
         model.body_names.name_for_id(rid) for rid in model.articulation.root_body_ids
     )
     root_motions = model.articulation.root_motions
+    remapped_spatial, remapped_spatial_pos = _remap_spatial_tendons(
+        model.spatial_tendons,
+        model.spatial_tendon_local_positions,
+        model.body_names,
+        model.body_names,
+        shifted_body=body_name,
+        com_shift=delta_c,
+    )
     return lower_native_robot_tree(
         f"{_model_base_name(model)}+{payload}",
         model.body_names,
@@ -2679,6 +3985,15 @@ def graft_rigid_payload(
         drives=model.drives,
         joint_friction=model.joint_friction,
         velocity_limits=model.velocity_limits,
+        multidof_limits=model.multidof_limits,
+        multidof_drives=model.multidof_drives,
+        multidof_damping=model.multidof_damping,
+        multidof_friction=model.multidof_friction,
+        multidof_velocity_limits=model.multidof_velocity_limits,
+        fixed_tendons=model.fixed_tendons,
+        spatial_tendons=remapped_spatial,
+        spatial_tendon_local_positions=remapped_spatial_pos,
+        electromechanical_motors=model.electromechanical_motors,
     )
 
 
@@ -2928,6 +4243,12 @@ def mount_spinner_rotor(
         model.body_names.name_for_id(rid) for rid in model.articulation.root_body_ids
     )
     root_motions = model.articulation.root_motions
+    remapped_spatial, remapped_spatial_pos = _remap_spatial_tendons(
+        model.spatial_tendons,
+        model.spatial_tendon_local_positions,
+        model.body_names,
+        new_body_names,
+    )
     return lower_native_robot_tree(
         f"{_model_base_name(model)}+{name}",
         new_body_names,
@@ -2969,6 +4290,29 @@ def mount_spinner_rotor(
         ),
         velocity_limits=_remap_velocity_limits(
             model.velocity_limits, model.joint_names, new_joint_names
+        ),
+        multidof_limits=_remap_multidof_limits(
+            model.multidof_limits, model.joint_names, new_joint_names
+        ),
+        multidof_drives=_remap_multidof_drives(
+            model.multidof_drives, model.joint_names, new_joint_names
+        ),
+        multidof_damping=_remap_multidof_damping(
+            model.multidof_damping, model.joint_names, new_joint_names
+        ),
+        multidof_friction=_remap_multidof_friction(
+            model.multidof_friction, model.joint_names, new_joint_names
+        ),
+        multidof_velocity_limits=_remap_multidof_velocity_limits(
+            model.multidof_velocity_limits, model.joint_names, new_joint_names
+        ),
+        fixed_tendons=_remap_fixed_tendons(
+            model.fixed_tendons, model.joint_names, new_joint_names
+        ),
+        spatial_tendons=remapped_spatial,
+        spatial_tendon_local_positions=remapped_spatial_pos,
+        electromechanical_motors=_remap_electromechanical_motors(
+            model.electromechanical_motors, model.joint_names, new_joint_names
         ),
     )
 
@@ -3013,6 +4357,7 @@ class RobotAdaptation(StrictModule, NonTrainableState, Generic[SourceEvidence]):
 
 __all__ = [
     "AbstractRobotSourceEvidence",
+    "MultiDOFLimitPlan",
     "NativeRobotModel",
     "NativeRobotModelManifest",
     "NativeTreeJoint",
