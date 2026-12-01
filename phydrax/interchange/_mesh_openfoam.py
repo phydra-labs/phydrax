@@ -28,6 +28,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from jax.typing import ArrayLike
 
 from .._external_resource import content_source_identity
 from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -48,7 +49,10 @@ from ..discretization import (
 from ..discretization._cell_complex import (
     _POLYHEDRAL_FACE_ROUTES,
     PolyhedralConnectivity,
+    TetrahedralConnectivity,
 )
+from ..discretization._cell_mesh import SimplicialConnectivity
+from ..discretization.finite_volume import UnstructuredFiniteVolumePlan
 from ..meshing._organization import (
     MeshAttribute,
     MeshAttributeRole,
@@ -60,7 +64,7 @@ from ..meshing._organization import (
     validate_mesh_zones,
 )
 from ..meshing._scope import MeshingEntityKind, MeshingScope
-from ..typing import parse
+from ..typing import checked, parse
 from ._report import (
     _AdapterDirection,
     _AdapterLossCategory,
@@ -1871,12 +1875,313 @@ def write_openfoam_polymesh(
     )
 
 
+# ---------------------------------------------------------------------------
+# OpenFOAM polyMesh -> UnstructuredFiniteVolumePlan Bridge
+# ---------------------------------------------------------------------------
+
+
+def _validate_cell_permutations(
+    openfoam_cell_to_mesh_cell: ArrayLike,
+    mesh_cell_to_openfoam_cell: ArrayLike,
+    cell_count: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    of_raw = np.asarray(openfoam_cell_to_mesh_cell)
+    mesh_raw = np.asarray(mesh_cell_to_openfoam_cell)
+    if of_raw.dtype.kind not in "iu" or mesh_raw.dtype.kind not in "iu":
+        raise TypeError("Cell permutation maps must have integer dtype.")
+    if of_raw.shape != (cell_count,) or mesh_raw.shape != (cell_count,):
+        raise ValueError(
+            f"Cell permutation maps must have shape {(cell_count,)}, "
+            f"got {of_raw.shape} and {mesh_raw.shape}."
+        )
+    if (
+        np.any(of_raw < 0)
+        or np.any(of_raw >= cell_count)
+        or np.any(mesh_raw < 0)
+        or np.any(mesh_raw >= cell_count)
+    ):
+        raise ValueError("Cell permutation indices must lie in 0..n_cells-1.")
+    of_to_mesh = of_raw.astype(np.int32, copy=False)
+    mesh_to_of = mesh_raw.astype(np.int32, copy=False)
+    identity = np.arange(cell_count, dtype=np.int32)
+    if not (
+        np.array_equal(of_to_mesh[mesh_to_of], identity)
+        and np.array_equal(mesh_to_of[of_to_mesh], identity)
+    ):
+        raise ValueError(
+            "openfoam_cell_to_mesh_cell and mesh_cell_to_openfoam_cell must be "
+            "mutually inverse permutations of 0..n_cells-1."
+        )
+    return of_to_mesh, mesh_to_of
+
+
+@final
+class OpenFoamFiniteVolumeBridge(StrictModule, NonTrainableState):
+    """Lossless bridge from an OpenFOAM ``polyMesh`` import to ``UnstructuredFiniteVolumePlan``.
+
+    Preserves exact ``OpenFoamBoundaryPatch`` metadata aligned with
+    ``plan.patch_names`` (including zero-face patches as empty patch face
+    groups) and exact bidirectional cell-index permutations between OpenFOAM
+    cell order and the canonical ``CellMesh`` / ``plan`` row order.
+    """
+
+    plan: UnstructuredFiniteVolumePlan
+    patch_metadata: tuple[OpenFoamBoundaryPatch, ...] = eqx.field(static=True)
+    openfoam_cell_to_mesh_cell: Array
+    mesh_cell_to_openfoam_cell: Array
+    bridge_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        plan: UnstructuredFiniteVolumePlan,
+        patch_metadata: Sequence[OpenFoamBoundaryPatch],
+        openfoam_cell_to_mesh_cell: ArrayLike,
+        mesh_cell_to_openfoam_cell: ArrayLike,
+        /,
+    ) -> None:
+        metadata = tuple(patch_metadata)
+        for bp in metadata:
+            if not isinstance(bp, OpenFoamBoundaryPatch):
+                raise TypeError(
+                    "patch_metadata must contain OpenFoamBoundaryPatch values."
+                )
+        if tuple(bp.name for bp in metadata) != plan.patch_names:
+            raise ValueError(
+                "patch_metadata names must align exactly with plan.patch_names."
+            )
+        if tuple(bp.n_faces for bp in metadata) != tuple(
+            faces.size for faces in plan.patch_faces
+        ):
+            raise ValueError(
+                "patch_metadata face counts must match plan.patch_faces lengths."
+            )
+        n_cells = plan.cell_global_ids.size
+        of_to_mesh, mesh_to_of = _validate_cell_permutations(
+            openfoam_cell_to_mesh_cell,
+            mesh_cell_to_openfoam_cell,
+            n_cells,
+        )
+        self.plan = plan
+        self.patch_metadata = metadata
+        self.openfoam_cell_to_mesh_cell = jnp.asarray(of_to_mesh, dtype=jnp.int32)
+        self.mesh_cell_to_openfoam_cell = jnp.asarray(mesh_to_of, dtype=jnp.int32)
+        self.bridge_id = canonical_fingerprint(
+            {
+                "kind": "openfoam-finite-volume-bridge",
+                "plan": plan.plan_id,
+                "patch_metadata": [bp.patch_id for bp in metadata],
+                "openfoam_cell_to_mesh_cell": array_tree_fingerprint(of_to_mesh),
+                "mesh_cell_to_openfoam_cell": array_tree_fingerprint(mesh_to_of),
+            }
+        )
+
+    def map_openfoam_cell_field(self, values: ArrayLike) -> Array:
+        """Map an OpenFOAM internal cell field onto ``plan`` cell row ordering."""
+        arr = jnp.asarray(values)
+        n_cells = self.mesh_cell_to_openfoam_cell.shape[0]
+        if arr.ndim < 1 or arr.shape[0] != n_cells:
+            raise ValueError(
+                f"OpenFOAM cell field must have leading axis {n_cells}, "
+                f"got shape {arr.shape}."
+            )
+        return arr[self.mesh_cell_to_openfoam_cell]
+
+    def map_mesh_cell_field_to_openfoam(self, values: ArrayLike) -> Array:
+        """Map a ``plan`` cell-row field back to OpenFOAM cell ordering."""
+        arr = jnp.asarray(values)
+        n_cells = self.openfoam_cell_to_mesh_cell.shape[0]
+        if arr.ndim < 1 or arr.shape[0] != n_cells:
+            raise ValueError(
+                f"Mesh cell field must have leading axis {n_cells}, "
+                f"got shape {arr.shape}."
+            )
+        return arr[self.openfoam_cell_to_mesh_cell]
+
+
+def _validated_int64_entity_ids(
+    name: str, raw_ids: Array | None, count: int
+) -> np.ndarray:
+    if raw_ids is None:
+        return np.arange(count, dtype=np.int64)
+    arr = np.asarray(raw_ids)
+    if arr.shape != (count,) or arr.dtype.kind not in "iu":
+        raise ValueError(f"{name} must contain one integer ID per entity.")
+    if arr.dtype.kind == "u" and np.any(arr > np.iinfo(np.int64).max):
+        raise ValueError(f"{name} must be representable as signed int64.")
+    return arr.astype(np.int64, copy=False)
+
+
+def _openfoam_bridge_entity_ids(
+    mesh: CellMesh,
+) -> tuple[int, np.ndarray, np.ndarray]:
+    conn = mesh.connectivity
+    if isinstance(conn, PolyhedralConnectivity):
+        face_count = conn.face_count
+        cell_count = conn.cell_count
+        raw_face_gids: Array | None = conn.face_global_ids
+        raw_cell_gids: Array | None = conn.cell_global_ids
+    elif mesh.topological_dimension == mesh.ambient_dimension == 3 and isinstance(
+        conn, (TetrahedralConnectivity, SimplicialConnectivity)
+    ):
+        face_count = (
+            conn.faces.shape[0]
+            if isinstance(conn, TetrahedralConnectivity)
+            else conn.entities[2].shape[0]
+        )
+        cell_count = conn.cell_count
+        raw_face_gids = mesh.entity_set(2).entity_ids
+        raw_cell_gids = mesh.entity_set(3).entity_ids
+    else:
+        raise ValueError(
+            "OpenFOAM FV bridge requires a 3D polyhedral or tetrahedral CellMesh."
+        )
+    if cell_count <= 0:
+        raise ValueError("OpenFOAM FV bridge requires at least one cell.")
+    face_gids = _validated_int64_entity_ids("face_global_ids", raw_face_gids, face_count)
+    if np.any(face_gids < 0) or np.unique(face_gids).size != face_count:
+        raise ValueError("Mesh face_global_ids must contain unique nonnegative IDs.")
+    cell_gids = _validated_int64_entity_ids("cell_global_ids", raw_cell_gids, cell_count)
+    return cell_count, face_gids, cell_gids
+
+
+def _openfoam_cell_permutations(
+    cell_gids: np.ndarray, cell_count: int
+) -> tuple[np.ndarray, np.ndarray]:
+    if np.any(cell_gids < 0) or np.any(cell_gids >= cell_count):
+        raise ValueError(
+            "OpenFOAM mesh cell_global_ids must be a permutation of 0..n_cells-1."
+        )
+    mesh_to_of = cell_gids.astype(np.int32)
+    of_to_mesh = np.full((cell_count,), -1, dtype=np.int32)
+    of_to_mesh[mesh_to_of] = np.arange(cell_count, dtype=np.int32)
+    if np.any(of_to_mesh < 0):
+        raise ValueError(
+            "OpenFOAM mesh cell_global_ids must be a permutation of 0..n_cells-1."
+        )
+    return of_to_mesh, mesh_to_of
+
+
+def _translate_openfoam_patch_faces(
+    patch: MeshPatch,
+    mesh: CellMesh,
+    face_entity_set_id: str,
+    fgid_to_row: Mapping[int, int],
+    expected_count: int,
+) -> np.ndarray:
+    scope = patch.scope
+    if (
+        scope.source_id != mesh.mesh_id
+        or scope.entity_kind is not MeshingEntityKind.MESH
+        or scope.entity_dimension != 2
+        or scope.entity_set_id != face_entity_set_id
+    ):
+        raise ValueError(
+            f"MeshPatch {patch.name!r} scope does not match the OpenFOAM mesh face set."
+        )
+    raw_ids = np.asarray(scope.entity_ids, dtype=np.int64)
+    if raw_ids.ndim != 1:
+        raise ValueError(f"MeshPatch {patch.name!r} entity_ids must be one-dimensional.")
+    local_rows: list[int] = []
+    for gid in raw_ids.tolist():
+        row = fgid_to_row.get(gid)
+        if row is None:
+            raise ValueError(
+                f"MeshPatch {patch.name!r} references unknown face global ID {gid}."
+            )
+        local_rows.append(row)
+    translated = np.sort(np.asarray(local_rows, dtype=np.int32))
+    if translated.size != expected_count:
+        raise ValueError(
+            f"MeshPatch {patch.name!r} has {translated.size} faces, "
+            f"expected {expected_count} from OpenFoamBoundaryPatch metadata."
+        )
+    return translated
+
+
+def _openfoam_boundary_face_groups(
+    result: OpenFoamImportResult, face_gids: np.ndarray
+) -> tuple[dict[str, np.ndarray], dict[str, OpenFoamBoundaryPatch]]:
+    fgid_to_row = {gid: row for row, gid in enumerate(face_gids.tolist())}
+    bp_by_name: dict[str, OpenFoamBoundaryPatch] = {}
+    for bp in result.boundary_patches:
+        if not isinstance(bp, OpenFoamBoundaryPatch):
+            raise TypeError(
+                "result.boundary_patches must contain OpenFoamBoundaryPatch values."
+            )
+        if bp.name in bp_by_name:
+            raise ValueError(
+                f"Duplicate OpenFOAM boundary patch metadata name {bp.name!r}."
+            )
+        bp_by_name[bp.name] = bp
+
+    mesh = result.mesh
+    face_entity_set_id = mesh.entity_set(2).entity_set_id
+    groups: dict[str, np.ndarray] = {}
+    for patch in result.patches:
+        if not isinstance(patch, MeshPatch):
+            raise TypeError("result.patches must contain MeshPatch values.")
+        if patch.name in groups:
+            raise ValueError(f"Duplicate OpenFOAM MeshPatch name {patch.name!r}.")
+        bp = bp_by_name.get(patch.name)
+        if bp is None:
+            raise ValueError(
+                f"MeshPatch {patch.name!r} has no matching OpenFoamBoundaryPatch metadata."
+            )
+        groups[patch.name] = _translate_openfoam_patch_faces(
+            patch, mesh, face_entity_set_id, fgid_to_row, bp.n_faces
+        )
+
+    for name, bp in bp_by_name.items():
+        if name in groups:
+            continue
+        if bp.n_faces == 0:
+            groups[name] = np.empty((0,), dtype=np.int32)
+        else:
+            raise ValueError(
+                f"OpenFoamBoundaryPatch {name!r} declares {bp.n_faces} faces "
+                f"but is missing from result.patches."
+            )
+    return groups, bp_by_name
+
+
+@checked
+def unstructured_fv_plan_from_openfoam(
+    result: OpenFoamImportResult,
+    /,
+    *,
+    field_name: str = "state",
+    component_names: Sequence[str] = ("value",),
+) -> OpenFoamFiniteVolumeBridge:
+    """Lower an ``OpenFoamImportResult`` losslessly into an ``OpenFoamFiniteVolumeBridge``.
+
+    Translates every boundary ``MeshPatch`` from mesh ``face_global_ids`` to
+    local facet row indices for ``UnstructuredFiniteVolumePlan.from_cell_mesh``,
+    retains zero-face OpenFOAM boundary patches as empty facet groups so no
+    ``OpenFoamBoundaryPatch`` metadata is lost, and records exact bidirectional
+    cell-index permutations between OpenFOAM cell numbering and ``plan`` rows.
+    """
+    cell_count, face_gids, cell_gids = _openfoam_bridge_entity_ids(result.mesh)
+    of_to_mesh, mesh_to_of = _openfoam_cell_permutations(cell_gids, cell_count)
+    boundary_face_groups, bp_by_name = _openfoam_boundary_face_groups(result, face_gids)
+    plan = UnstructuredFiniteVolumePlan.from_cell_mesh(
+        result.mesh,
+        field_name=field_name,
+        component_names=component_names,
+        boundary_face_groups=boundary_face_groups,
+    )
+    aligned_metadata = tuple(bp_by_name[name] for name in plan.patch_names)
+    return OpenFoamFiniteVolumeBridge(plan, aligned_metadata, of_to_mesh, mesh_to_of)
+
+
 __all__ = [
     "OpenFoamBoundaryPatch",
     "OpenFoamExportResult",
+    "OpenFoamFiniteVolumeBridge",
     "OpenFoamFormat",
     "OpenFoamImportResult",
     "OpenFoamInteropPolicy",
     "read_openfoam_polymesh",
+    "unstructured_fv_plan_from_openfoam",
     "write_openfoam_polymesh",
 ]
