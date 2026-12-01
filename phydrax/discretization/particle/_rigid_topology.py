@@ -905,16 +905,20 @@ def _table_precondition(
     required_value: bool,
     /,
 ) -> tuple[Array, Array]:
+    margin_dtype = jnp.asarray(1.0).dtype
     if indices.size == 0:
-        return jnp.asarray(True), jnp.ones(requested.shape, dtype=jnp.float32)
+        return jnp.asarray(True), jnp.ones(requested.shape, dtype=margin_dtype)
     selected = valid & requested[:, None]
     observed = current[indices]
     satisfied = observed if required_value else ~observed
     row_ok = jnp.all(~selected | satisfied, axis=1)
+    one = jnp.asarray(1.0, dtype=margin_dtype)
+    neg_one = jnp.asarray(-1.0, dtype=margin_dtype)
+    pos_inf = jnp.asarray(jnp.inf, dtype=margin_dtype)
     row_margin = jnp.min(
-        jnp.where(selected, jnp.where(satisfied, 1.0, -1.0), jnp.inf), axis=1
+        jnp.where(selected, jnp.where(satisfied, one, neg_one), pos_inf), axis=1
     )
-    row_margin = jnp.where(jnp.any(selected, axis=1), row_margin, 1.0)
+    row_margin = jnp.where(jnp.any(selected, axis=1), row_margin, one)
     return jnp.all(row_ok | ~requested), row_margin
 
 

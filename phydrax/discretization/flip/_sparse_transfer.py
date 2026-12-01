@@ -10,15 +10,27 @@ from typing import TYPE_CHECKING
 import equinox as eqx
 import jax.numpy as jnp
 from jax import Array
+from jax.core import Tracer
 from jax.typing import ArrayLike, DTypeLike
 
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...typing import checked
+from ...typing import checked, parse
 from .._tensor_index import PreparedTensorIndexSpace, TensorIndexLayout
+from ..finite_volume._sparse_mac_flow import (
+    PreparedSparseMultigridPoisson,
+    SparseMultigridPoissonPlan,
+    SparsePoissonResult,
+)
 from ..particle import ParticleDiscretization, ParticlePrecisionPolicy
 from ..spatial import SparseBlockTopologyPlan, SparseBlockTopologyState
+from ..spatial._halo_sparse_blocks import (
+    compute_neighbor_block_lut,
+    HaloBoundaryMode,
+    HaloSparseBlockTopologyPlan,
+    HaloSparseBlockTopologyState,
+)
 from ..splatting import (
     AbstractStructuredSplatAssignment,
     ParticleGridSplatBudget,
@@ -470,8 +482,256 @@ class PreparedSparseFLIPParticleTransfer(StrictModule, NonTrainableState):
             raise ValueError("Sparse FLIP state belongs to another prepared transfer.")
 
 
+def _positive_scalar_real(value: ArrayLike, name: str, dtype: DTypeLike, /) -> Array:
+    arr = jnp.asarray(value)
+    if arr.shape != ():
+        raise ValueError(f"{name} must be a real scalar.")
+    if jnp.issubdtype(arr.dtype, jnp.bool_) or jnp.issubdtype(
+        arr.dtype, jnp.complexfloating
+    ):
+        raise TypeError(f"{name} must be a real numerical scalar.")
+    arr = arr.astype(dtype)
+    invalid = (~jnp.isfinite(arr)) | (arr <= jnp.asarray(0.0, dtype=dtype))
+    if isinstance(invalid, Tracer):
+        return eqx.error_if(arr, invalid, f"{name} must be finite and strictly positive.")
+    if bool(invalid):
+        raise ValueError(f"{name} must be finite and strictly positive.")
+    return arr
+
+
+def _halo_voxel_integer_coords(
+    halo_state: HaloSparseBlockTopologyState, /
+) -> tuple[Array, Array]:
+    """Return ``(ijk (C, Bx, By, Bz, 3), valid (C, Bx, By, Bz))`` for halo cells."""
+    cap = halo_state.plan.block_capacity
+    bx, by, bz = halo_state.plan.block_shape
+    coords = halo_state.block_coordinates.astype(jnp.int32)
+    ix = (
+        coords[:, 0, None, None, None] * jnp.asarray(bx, dtype=jnp.int32)
+        + jnp.arange(bx, dtype=jnp.int32)[None, :, None, None]
+    )
+    iy = (
+        coords[:, 1, None, None, None] * jnp.asarray(by, dtype=jnp.int32)
+        + jnp.arange(by, dtype=jnp.int32)[None, None, :, None]
+    )
+    iz = (
+        coords[:, 2, None, None, None] * jnp.asarray(bz, dtype=jnp.int32)
+        + jnp.arange(bz, dtype=jnp.int32)[None, None, None, :]
+    )
+    gx = jnp.broadcast_to(ix, (cap, bx, by, bz))
+    gy = jnp.broadcast_to(iy, (cap, bx, by, bz))
+    gz = jnp.broadcast_to(iz, (cap, bx, by, bz))
+    ijk = jnp.stack((gx, gy, gz), axis=-1)
+    valid = (
+        halo_state.base.node_valid.reshape((cap, bx, by, bz))
+        & (halo_state.block_active[:, None, None, None])
+    )
+    return ijk, valid
+
+
+@checked
+def build_halo_sparse_topology(
+    transfer_state: SparseFLIPTransferState,
+    halo_plan: HaloSparseBlockTopologyPlan,
+    /,
+    *,
+    boundary_mode: HaloBoundaryMode | None = None,
+    generation: ArrayLike = 0,
+) -> HaloSparseBlockTopologyState:
+    """Promote a 3D sparse FLIP cell topology into a 27-neighbor halo sparse block state."""
+    cell_topo = transfer_state.cell_topology
+    if cell_topo.plan.dimension != 3:
+        raise ValueError(
+            "build_halo_sparse_topology requires a 3D SparseFLIPTransferState."
+        )
+    if cell_topo.plan.layout.layout_id != halo_plan.topology_plan.layout.layout_id:
+        raise ValueError(
+            "transfer_state cell layout does not match halo_plan topology layout."
+        )
+    mode = (
+        halo_plan.default_boundary_mode
+        if boundary_mode is None
+        else parse(boundary_mode, HaloBoundaryMode, "boundary_mode")
+    )
+    if cell_topo.plan.plan_id == halo_plan.topology_plan.plan_id:
+        periodic = (True, True, True) if mode == "periodic" else halo_plan.periodic_axes
+        neighbor_slots = compute_neighbor_block_lut(cell_topo, periodic_axes=periodic)
+        active = cell_topo.groups.group_active & cell_topo.evidence.successful
+        lifetimes = jnp.where(
+            active,
+            jnp.asarray(halo_plan.hysteresis_steps, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+        )
+        return HaloSparseBlockTopologyState(
+            plan=halo_plan,
+            base=cell_topo,
+            neighbor_slots=neighbor_slots,
+            block_lifetimes=lifetimes,
+            boundary_mode=mode,
+        )
+    return halo_plan.build(
+        cell_topo.logical_node_ids.reshape((-1,)),
+        cell_topo.node_valid.reshape((-1,)),
+        generation=generation,
+        boundary_mode=mode,
+    )
+
+
+@checked
+def pack_flip_face_velocity_to_halo_blocks(
+    face_velocity: Sequence[ArrayLike],
+    transfer_state: SparseFLIPTransferState,
+    halo_state: HaloSparseBlockTopologyState,
+    /,
+) -> Array:
+    """Gather compact FLIP per-axis face velocities onto 3D halo MAC velocity blocks."""
+    if len(transfer_state.face_topologies) != 3 or len(face_velocity) != 3:
+        raise ValueError(
+            "pack_flip_face_velocity_to_halo_blocks requires three 3D face velocity fields."
+        )
+    if (
+        transfer_state.cell_topology.plan.layout.layout_id
+        != halo_state.plan.topology_plan.layout.layout_id
+    ):
+        raise ValueError(
+            "transfer_state cell layout does not match halo_state topology layout."
+        )
+    face_arrays = tuple(jnp.asarray(field) for field in face_velocity)
+    dtype = jnp.result_type(*tuple(arr.dtype for arr in face_arrays))
+    if not jnp.issubdtype(dtype, jnp.floating):
+        dtype = jnp.float64
+    zero = jnp.asarray(0.0, dtype=dtype)
+    zero_i = jnp.asarray(0, dtype=jnp.int32)
+    ijk, cell_valid = _halo_voxel_integer_coords(halo_state)
+    components: list[Array] = []
+    for axis, (field_arr, face_topo) in enumerate(
+        zip(face_arrays, transfer_state.face_topologies, strict=True)
+    ):
+        expected_len = face_topo.plan.storage_capacity
+        if field_arr.shape != (expected_len,):
+            raise ValueError(
+                f"face_velocity[{axis}] must have shape ({expected_len},); "
+                f"got {field_arr.shape}."
+            )
+        face_flat, in_face = face_topo.plan.layout.flat_indices(ijk)
+        lookup = face_topo.lookup(face_flat, cell_valid & in_face)
+        supported = cell_valid & in_face & lookup.supported
+        safe_slot = jnp.where(supported, lookup.storage_slots.astype(jnp.int32), zero_i)
+        gathered = field_arr.astype(dtype)[safe_slot]
+        components.append(jnp.where(supported, gathered, zero))
+    return jnp.stack(tuple(components), axis=-1)
+
+
+@checked
+def unpack_halo_blocks_to_flip_face_velocity(
+    velocity_blocks: ArrayLike,
+    transfer_state: SparseFLIPTransferState,
+    halo_state: HaloSparseBlockTopologyState,
+    /,
+    *,
+    fallback_face_velocity: Sequence[ArrayLike] | None = None,
+) -> tuple[Array, Array, Array]:
+    """Scatter projected 3D halo MAC velocity blocks back to compact FLIP face arrays."""
+    if len(transfer_state.face_topologies) != 3:
+        raise ValueError(
+            "unpack_halo_blocks_to_flip_face_velocity requires a 3D transfer_state."
+        )
+    if (
+        transfer_state.cell_topology.plan.layout.layout_id
+        != halo_state.plan.topology_plan.layout.layout_id
+    ):
+        raise ValueError(
+            "transfer_state cell layout does not match halo_state topology layout."
+        )
+    vel = jnp.asarray(velocity_blocks)
+    expected = (halo_state.plan.block_capacity,) + halo_state.plan.block_shape + (3,)
+    if vel.shape != expected:
+        raise ValueError(f"velocity_blocks must have shape {expected}; got {vel.shape}.")
+    if not jnp.issubdtype(vel.dtype, jnp.floating):
+        vel = vel.astype(jnp.float64)
+    dtype = vel.dtype
+    if fallback_face_velocity is not None and len(fallback_face_velocity) != 3:
+        raise ValueError("fallback_face_velocity must contain three axis fields.")
+
+    ijk, cell_valid = _halo_voxel_integer_coords(halo_state)
+    outputs: list[Array] = []
+    for axis, face_topo in enumerate(transfer_state.face_topologies):
+        storage_cap = face_topo.plan.storage_capacity
+        face_flat, in_face = face_topo.plan.layout.flat_indices(ijk)
+        lookup = face_topo.lookup(face_flat, cell_valid & in_face)
+        supported = cell_valid & in_face & lookup.supported
+        sink = jnp.asarray(storage_cap, dtype=jnp.int32)
+        target_slots = jnp.where(supported, lookup.storage_slots.astype(jnp.int32), sink)
+        if fallback_face_velocity is None:
+            base = jnp.zeros((storage_cap,), dtype=dtype)
+        else:
+            fb = jnp.asarray(fallback_face_velocity[axis], dtype=dtype)
+            if fb.shape != (storage_cap,):
+                raise ValueError(
+                    f"fallback_face_velocity[{axis}] must have shape ({storage_cap},)."
+                )
+            base = fb
+        buf = jnp.concatenate((base, jnp.zeros((1,), dtype=dtype)), axis=0)
+        buf = buf.at[target_slots.reshape((-1,))].set(vel[..., axis].reshape((-1,)))
+        outputs.append(buf[:storage_cap])
+    return outputs[0], outputs[1], outputs[2]
+
+
+@checked
+def project_sparse_flip_velocity(
+    velocity_blocks: ArrayLike,
+    halo_state: HaloSparseBlockTopologyState,
+    poisson_plan: SparseMultigridPoissonPlan | PreparedSparseMultigridPoisson,
+    dt: ArrayLike,
+    density: ArrayLike,
+    /,
+    *,
+    target_divergence: ArrayLike | None = None,
+    initial_pressure: ArrayLike | None = None,
+) -> SparsePoissonResult:
+    """Project sparse FLIP MAC velocity blocks using ``SparseMultigridPoissonPlan``."""
+    vel = jnp.asarray(velocity_blocks)
+    expected = (halo_state.plan.block_capacity,) + halo_state.plan.block_shape + (3,)
+    if vel.shape != expected:
+        raise ValueError(f"velocity_blocks must have shape {expected}; got {vel.shape}.")
+    if jnp.issubdtype(vel.dtype, jnp.bool_) or jnp.issubdtype(
+        vel.dtype, jnp.complexfloating
+    ):
+        raise TypeError("velocity_blocks must contain real numerical values.")
+    if not jnp.issubdtype(vel.dtype, jnp.floating):
+        vel = vel.astype(jnp.float64)
+    dtype = vel.dtype
+    dt_val = _positive_scalar_real(dt, "dt", dtype)
+    rho_val = _positive_scalar_real(density, "density", dtype)
+
+    if isinstance(poisson_plan, SparseMultigridPoissonPlan):
+        if poisson_plan.halo_plan.plan_id != halo_state.plan.plan_id:
+            raise ValueError(
+                "poisson_plan halo topology plan does not match halo_state.plan."
+            )
+        prepared = poisson_plan.prepare(halo_state, dtype=dtype)
+    else:
+        if poisson_plan.level_states[0].plan.plan_id != halo_state.plan.plan_id:
+            raise ValueError(
+                "Prepared poisson_plan belongs to another HaloSparseBlockTopologyPlan."
+            )
+        prepared = poisson_plan
+
+    return prepared.project_velocity(
+        vel,
+        target_divergence=target_divergence,
+        initial_pressure=initial_pressure,
+        dt=dt_val,
+        density=rho_val,
+    )
+
+
 __all__ = [
     "PreparedSparseFLIPParticleTransfer",
     "SparseFLIPParticleTransferPlan",
     "SparseFLIPTransferState",
+    "build_halo_sparse_topology",
+    "pack_flip_face_velocity_to_halo_blocks",
+    "project_sparse_flip_velocity",
+    "unpack_halo_blocks_to_flip_face_velocity",
 ]

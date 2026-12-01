@@ -5,9 +5,10 @@
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Callable, Mapping, Sequence
 from enum import IntEnum
 from math import isfinite
-from typing import Any
+from typing import Any, final, NamedTuple
 
 import equinox as eqx
 import jax
@@ -19,6 +20,7 @@ from jaxtyping import PyTree
 
 import phydrax.ein as ein
 
+from ..._admissibility import domain_guard, safe_norm
 from ..._array_tree import ArrayPyTreeSchema
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._identity import (
@@ -29,7 +31,18 @@ from ..._identity import (
 )
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...discretization.particle._rigid_body import quaternion_rotation_matrix
+from ...discretization.fem._rigid_coupling import (
+    DeformableAttachmentAnchorSpec,
+    PreparedUnifiedDeformableAttachment,
+    UnifiedAttachmentProjectionResult,
+    UnifiedAttachmentSidePullback,
+    UnifiedAttachmentSideState,
+)
+from ...discretization.particle._reduced_articulation import PreparedReducedArticulation
+from ...discretization.particle._rigid_body import (
+    quaternion_rotation_matrix,
+    RigidBodyLoad,
+)
 from ...dynamics._plant import (
     AbstractDiscretePlant,
     PlantParameters,
@@ -39,7 +52,9 @@ from ...dynamics._plant import (
     PlantStepContext,
     PlantStepResult,
 )
+from ...linalg import signed_polar_rotation3, SmallLinearSolvePlan, solve_small_linear
 from ...typing import checked
+from ..contact._articulated_step import ArticulatedActuationMode
 from ..solid_mechanics._rod_floating import (
     FloatingReducedRodPlant,
     FloatingReducedRodPlantControl,
@@ -50,6 +65,11 @@ from ..solid_mechanics._rod_tendon_plant import (
     TendonDrivenRodPlant,
     TendonDrivenRodPlantCommand,
     TendonDrivenRodPlantState,
+)
+from ._articulated_plant import (
+    ArticulatedPlantCommand,
+    ArticulatedPlantState,
+    PreparedArticulatedPlant,
 )
 
 
@@ -497,6 +517,33 @@ class AbstractHybridPlantPort(StrictModule):
         """Return a case mask proving every fixed topology/mode leaf is unchanged."""
         raise NotImplementedError
 
+    @property
+    def supports_unified_attachments(self) -> bool:
+        """Whether this port exposes unified deformable attachment side states/pullbacks."""
+        return False
+
+    def unified_attachment_side_state(
+        self, payload: PyTree[Any], /
+    ) -> UnifiedAttachmentSideState:
+        """Build the single-case side state for ``PreparedUnifiedDeformableAttachment``."""
+        del payload
+        raise TypeError(
+            f"{type(self).__name__} does not support unified deformable attachments."
+        )
+
+    def apply_unified_attachment_pullback(
+        self,
+        commands: PyTree[Any] | None,
+        pullback: UnifiedAttachmentSidePullback,
+        dt: Array,
+        /,
+    ) -> PyTree[Any] | None:
+        """Inject an equal-opposite unified attachment pullback force into commands."""
+        del commands, pullback, dt
+        raise TypeError(
+            f"{type(self).__name__} does not support unified deformable attachments."
+        )
+
 
 class FrameWrench(StrictModule):
     """World-expressed force and moment about one named child parent-frame origin."""
@@ -899,6 +946,569 @@ class TendonDrivenRodPlantPort(AbstractHybridPlantPort, NonTrainableState):
         return jnp.asarray(True)
 
 
+_SOLVE3_HYBRID = SmallLinearSolvePlan(3)
+_DEFORMABLE_ANCHOR_KINDS = frozenset(
+    ("vertex", "triangle-barycentric", "tetrahedron-barycentric")
+)
+_RIGID_ANCHOR_KINDS = frozenset(("rigid-body", "articulation-link"))
+
+
+def _apply_casewise_hybrid[**P, R](
+    fn: Callable[P, R],
+    case_shape: tuple[int, ...],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> R:
+    if not case_shape:
+        return fn(*args, **kwargs)
+    mapped: Callable[P, R] = fn
+    for _ in range(len(case_shape)):
+        mapped = jax.vmap(mapped)
+    return mapped(*args, **kwargs)
+
+
+def _best_noncollinear_triple_host(
+    points: np.ndarray, /
+) -> tuple[bool, bool, tuple[int, int, int], np.ndarray]:
+    """Classify patch rank (point/collinear vs coplanar vs 3-D) and pick anchor triple."""
+    count = points.shape[0]
+    default_normal = np.asarray((0.0, 0.0, 1.0), dtype=np.float64)
+    if count < 3:
+        return False, False, (0, 0, 0), default_normal
+    best_area = 0.0
+    best_triple = (0, 1, 2)
+    best_cross = default_normal
+    for i in range(count):
+        for j in range(i + 1, count):
+            e1 = points[j] - points[i]
+            for k in range(j + 1, count):
+                cross = np.cross(e1, points[k] - points[i])
+                area = float(np.linalg.norm(cross))
+                if area > best_area:
+                    best_area = area
+                    best_triple = (i, j, k)
+                    best_cross = cross
+    if best_area <= 1.0e-12:
+        return False, False, (0, 0, 0), default_normal
+    unit_normal = best_cross / best_area
+    centered = points - np.mean(points, axis=0, keepdims=True)
+    sv = np.linalg.svd(centered, compute_uv=False)
+    is_coplanar = bool(sv.size < 3 or float(sv[-1]) <= 1.0e-8 * max(float(sv[0]), 1.0))
+    return True, is_coplanar, best_triple, unit_normal
+
+
+@final
+class DeformableAttachmentFrameBinding(StrictModule, NonTrainableState):
+    """Exact virtual-work frame extraction and wrench pullback on a 3-D deformable mesh.
+
+    Binds one ``DeformableAttachmentAnchorSpec`` (vertex, triangle-barycentric, or
+    tetrahedron-barycentric) to a named hybrid attachment frame:
+    - Single-point or collinear anchors expose exact translational pose/velocity
+      with fixed orientation and exact barycentric force pullback.
+    - Non-collinear patches (``>= 3`` anchor points) expose a full 6-DOF Kabsch
+      proper-rotation frame, exact least-squares rigid angular velocity
+      ``omega = J^{-1} sum_a w_a (r_a x v_a)``, and its exact virtual-work
+      transpose wrench pullback ``f_a = w_a (F + (J^{-1} M) x r_a)`` conserving
+      total force, total moment, and virtual power identically.
+    """
+
+    frame_id: str = eqx.field(static=True)
+    anchor_spec: DeformableAttachmentAnchorSpec
+    anchor_weights: Array
+    rest_anchor_positions: Array
+    rest_center: Array
+    rest_relative_positions: Array
+    rest_normal: Array
+    rest_rotation: Array
+    normal_triple: tuple[int, int, int] = eqx.field(static=True)
+    has_rotational_dof: bool = eqx.field(static=True)
+    coplanar_patch: bool = eqx.field(static=True)
+    binding_id: str = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        frame_id: str,
+        anchor_spec: DeformableAttachmentAnchorSpec,
+        rest_positions: ArrayLike,
+        /,
+        *,
+        anchor_weights: ArrayLike | None = None,
+        rest_rotation: ArrayLike | None = None,
+    ) -> None:
+        fid = _identifier(frame_id, "DeformableAttachmentFrameBinding frame_id")
+        if anchor_spec.kind not in _DEFORMABLE_ANCHOR_KINDS:
+            raise ValueError(
+                "DeformableAttachmentFrameBinding requires a deformable anchor kind "
+                f"(got {anchor_spec.kind!r})."
+            )
+        rest_raw = np.asarray(rest_positions)
+        if (
+            rest_raw.ndim != 2
+            or rest_raw.shape != (anchor_spec.vertex_count, 3)
+            or rest_raw.dtype.kind != "f"
+            or not np.all(np.isfinite(rest_raw))
+        ):
+            raise ValueError(
+                f"rest_positions must be finite float array of shape "
+                f"{(anchor_spec.vertex_count, 3)}."
+            )
+        jax_dtype = jnp.float64 if rest_raw.dtype == np.float64 else jnp.float32
+        rest_f64 = np.asarray(rest_raw, dtype=np.float64)
+        v_idx = np.asarray(anchor_spec.vertex_indices, dtype=np.int32)
+        bary = np.asarray(anchor_spec.barycentric_weights, dtype=np.float64)
+        rest_anchors = np.sum(bary[:, :, None] * rest_f64[v_idx], axis=1)
+        count = anchor_spec.attachment_count
+
+        if anchor_weights is None:
+            weights_np = np.full((count,), 1.0 / count, dtype=np.float64)
+        else:
+            w_raw = np.asarray(anchor_weights, dtype=np.float64)
+            if (
+                w_raw.shape != (count,)
+                or not np.all(np.isfinite(w_raw))
+                or np.any(w_raw <= 0.0)
+            ):
+                raise ValueError(
+                    f"anchor_weights must be strictly positive finite shape ({count},)."
+                )
+            weights_np = w_raw / float(np.sum(w_raw))
+
+        rot = (
+            jnp.eye(3, dtype=jax_dtype)
+            if rest_rotation is None
+            else _proper_rotation(rest_rotation, 3, "rest_rotation").astype(jax_dtype)
+        )
+        rest_center = np.sum(weights_np[:, None] * rest_anchors, axis=0)
+        rest_rel = rest_anchors - rest_center[None, :]
+        has_rot, is_coplanar, triple, unit_normal = _best_noncollinear_triple_host(
+            rest_anchors
+        )
+
+        self.frame_id = fid
+        self.anchor_spec = anchor_spec
+        self.anchor_weights = jnp.asarray(weights_np, dtype=jax_dtype)
+        self.rest_anchor_positions = jnp.asarray(rest_anchors, dtype=jax_dtype)
+        self.rest_center = jnp.asarray(rest_center, dtype=jax_dtype)
+        self.rest_relative_positions = jnp.asarray(rest_rel, dtype=jax_dtype)
+        self.rest_normal = jnp.asarray(unit_normal, dtype=jax_dtype)
+        self.rest_rotation = rot
+        self.normal_triple = triple
+        self.has_rotational_dof = has_rot
+        self.coplanar_patch = is_coplanar
+        self.binding_id = canonical_fingerprint(
+            {
+                "kind": "deformable-attachment-frame-binding",
+                "frame_id": fid,
+                "anchor_spec": anchor_spec.spec_id,
+                "anchor_weights": array_tree_fingerprint(weights_np),
+                "rest_center": array_tree_fingerprint(rest_center),
+                "rest_rotation": array_tree_fingerprint(rot),
+                "has_rotational_dof": has_rot,
+                "coplanar_patch": is_coplanar,
+            }
+        )
+
+    @classmethod
+    def from_vertices(
+        cls,
+        frame_id: str,
+        vertex_indices: ArrayLike,
+        rest_positions: ArrayLike,
+        /,
+        *,
+        anchor_weights: ArrayLike | None = None,
+        rest_rotation: ArrayLike | None = None,
+    ) -> DeformableAttachmentFrameBinding:
+        """Bind one or more deformable mesh vertices as a hybrid attachment frame."""
+        rest_np = np.asarray(rest_positions)
+        if rest_np.ndim != 2 or rest_np.shape[1] != 3:
+            raise ValueError("rest_positions must have shape (vertex_count, 3).")
+        spec = DeformableAttachmentAnchorSpec.vertex(
+            vertex_indices, vertex_count=rest_np.shape[0]
+        )
+        return cls(
+            frame_id,
+            spec,
+            rest_positions,
+            anchor_weights=anchor_weights,
+            rest_rotation=rest_rotation,
+        )
+
+    @classmethod
+    def from_triangle(
+        cls,
+        frame_id: str,
+        triangle_index: int,
+        triangles: ArrayLike,
+        rest_positions: ArrayLike,
+        /,
+        *,
+        rest_rotation: ArrayLike | None = None,
+    ) -> DeformableAttachmentFrameBinding:
+        """Bind the three corners of one surface triangle as a 6-DOF patch frame."""
+        tris = np.asarray(triangles, dtype=np.int32)
+        if (
+            isinstance(triangle_index, bool)
+            or not isinstance(triangle_index, int)
+            or triangle_index < 0
+            or triangle_index >= tris.shape[0]
+        ):
+            raise ValueError("triangle_index is out of range.")
+        return cls.from_vertices(
+            frame_id,
+            tris[triangle_index],
+            rest_positions,
+            rest_rotation=rest_rotation,
+        )
+
+    @classmethod
+    def from_tetrahedron(
+        cls,
+        frame_id: str,
+        tetrahedron_index: int,
+        tetrahedra: ArrayLike,
+        rest_positions: ArrayLike,
+        /,
+        *,
+        rest_rotation: ArrayLike | None = None,
+    ) -> DeformableAttachmentFrameBinding:
+        """Bind the four vertices of one tetrahedron as a 6-DOF patch frame."""
+        tets = np.asarray(tetrahedra, dtype=np.int32)
+        if (
+            isinstance(tetrahedron_index, bool)
+            or not isinstance(tetrahedron_index, int)
+            or tetrahedron_index < 0
+            or tetrahedron_index >= tets.shape[0]
+        ):
+            raise ValueError("tetrahedron_index is out of range.")
+        return cls.from_vertices(
+            frame_id,
+            tets[tetrahedron_index],
+            rest_positions,
+            rest_rotation=rest_rotation,
+        )
+
+    def _anchor_points(self, field: Array, /) -> Array:
+        v_idx = self.anchor_spec.vertex_indices
+        bary = self.anchor_spec.barycentric_weights.astype(field.dtype)
+        return jnp.sum(bary[:, :, None] * field[v_idx], axis=1)
+
+    def _patch_inertia(self, rel: Array, weights: Array, /) -> Array:
+        dtype = rel.dtype
+        eye3 = jnp.eye(3, dtype=dtype)[None, :, :]
+        r_sq = jnp.sum(rel * rel, axis=-1)
+        outer = rel[:, :, None] * rel[:, None, :]
+        return jnp.sum(
+            weights[:, None, None] * (r_sq[:, None, None] * eye3 - outer), axis=0
+        )
+
+    def frame_state(self, positions: Array, velocities: Array, /) -> AttachmentFrameState:
+        """Extract exact single-case world-frame pose and twist from nodal kinematics."""
+        dtype = positions.dtype
+        weights = self.anchor_weights.astype(dtype)
+        p_a = self._anchor_points(positions)
+        v_a = self._anchor_points(velocities)
+        center = jnp.sum(weights[:, None] * p_a, axis=0)
+        lin_vel = jnp.sum(weights[:, None] * v_a, axis=0)
+        rest_rot = self.rest_rotation.astype(dtype)
+        if not self.has_rotational_dof:
+            return AttachmentFrameState(
+                center,
+                rest_rot,
+                lin_vel,
+                jnp.zeros((3,), dtype=dtype),
+            )
+        rel = p_a - center[None, :]
+        rel0 = self.rest_relative_positions.astype(dtype)
+        cross_cov = jnp.sum(
+            weights[:, None, None] * (rel[:, :, None] * rel0[:, None, :]), axis=0
+        )
+        if self.coplanar_patch:
+            i0, i1, i2 = self.normal_triple
+            raw_n = jnp.cross(p_a[i1] - p_a[i0], p_a[i2] - p_a[i0])
+            n_len = safe_norm(raw_n, axis=-1)
+            eps = jnp.asarray(1.0e-12, dtype=dtype)
+            one = jnp.asarray(1.0, dtype=dtype)
+            n0 = self.rest_normal.astype(dtype)
+            n_cur = domain_guard(
+                n_len > eps,
+                raw_n / domain_guard(n_len > eps, n_len, one),
+                n0,
+            )
+            cross_cov = cross_cov + n_cur[:, None] * n0[None, :]
+        rot_delta = signed_polar_rotation3(cross_cov).value
+        rotation = rot_delta @ rest_rot
+        inertia = self._patch_inertia(rel, weights)
+        ang_mom = jnp.sum(
+            weights[:, None] * jnp.cross(rel, v_a - lin_vel[None, :]), axis=0
+        )
+        solved = solve_small_linear(_SOLVE3_HYBRID, inertia, ang_mom)
+        ang_vel = jnp.where(solved.successful, solved.value, jnp.zeros((3,), dtype=dtype))
+        return AttachmentFrameState(center, rotation, lin_vel, ang_vel)
+
+    def pullback_wrench(self, positions: Array, force: Array, moment: Array, /) -> Array:
+        """Pull world-frame ``(force, moment)`` about frame origin to nodal forces."""
+        dtype = positions.dtype
+        weights = self.anchor_weights.astype(dtype)
+        p_a = self._anchor_points(positions)
+        if not self.has_rotational_dof:
+            f_anchor = weights[:, None] * force[None, :]
+        else:
+            center = jnp.sum(weights[:, None] * p_a, axis=0)
+            rel = p_a - center[None, :]
+            inertia = self._patch_inertia(rel, weights)
+            solved = solve_small_linear(_SOLVE3_HYBRID, inertia, moment)
+            alpha = jnp.where(
+                solved.successful, solved.value, jnp.zeros((3,), dtype=dtype)
+            )
+            alpha_b = jnp.broadcast_to(alpha[None, :], rel.shape)
+            f_anchor = weights[:, None] * (force[None, :] + jnp.cross(alpha_b, rel))
+        bary = self.anchor_spec.barycentric_weights.astype(dtype)
+        v_idx = self.anchor_spec.vertex_indices
+        nodal = jnp.zeros((self.anchor_spec.vertex_count, 3), dtype=dtype)
+        for corner in range(4):
+            nodal = nodal.at[v_idx[:, corner]].add(
+                bary[:, corner : corner + 1] * f_anchor
+            )
+        return nodal
+
+
+@final
+class PreparedArticulatedLinkPlantPort(AbstractHybridPlantPort, NonTrainableState):
+    """Identity-bound link-frame and exact generalized-effort adapter for articulated robots."""
+
+    articulation: PreparedReducedArticulation
+    link_body_indices: tuple[int, ...] = eqx.field(static=True)
+    link_body_ids: tuple[int, ...] = eqx.field(static=True)
+    state_schema: ArrayPyTreeSchema
+    control_schema: ArrayPyTreeSchema | None
+    geometry_revision: int = eqx.field(static=True)
+    material_revision: int = eqx.field(static=True)
+    semantic_provenance_id: str = eqx.field(static=True)
+    numeric_revision_id: str = eqx.field(static=True)
+    state_schema_id: str = eqx.field(static=True)
+    control_schema_id: str | None = eqx.field(static=True)
+    execution_signature_id: str = eqx.field(static=True)
+    topology_id: str = eqx.field(static=True)
+    step_policy_id: str = eqx.field(static=True)
+    frame_ids: tuple[str, ...] = eqx.field(static=True)
+    supports_external_wrenches: bool = eqx.field(static=True)
+
+    @checked
+    def __init__(
+        self,
+        plant: PreparedArticulatedPlant,
+        step_policy: SynchronizedStepPolicy,
+        link_frames: Mapping[str, int] | Sequence[tuple[str, int]],
+        /,
+    ) -> None:
+        items = (
+            tuple(link_frames.items())
+            if isinstance(link_frames, Mapping)
+            else tuple(link_frames)
+        )
+        if not items:
+            raise ValueError("link_frames must expose at least one named link frame.")
+        articulation = plant.model.articulation
+        frame_ids_list: list[str] = []
+        body_ids_list: list[int] = []
+        body_indices_list: list[int] = []
+        for raw_name, raw_body_id in items:
+            fid = _identifier(raw_name, "PreparedArticulatedLinkPlantPort frame_id")
+            if isinstance(raw_body_id, bool) or not isinstance(
+                raw_body_id, (int, np.integer)
+            ):
+                raise TypeError("Articulation link body_id must be an integer.")
+            bid = int(raw_body_id)
+            bidx = articulation._body_index(bid)
+            frame_ids_list.append(fid)
+            body_ids_list.append(bid)
+            body_indices_list.append(bidx)
+        frame_ids = tuple(frame_ids_list)
+        if len(set(frame_ids)) != len(frame_ids):
+            raise ValueError("PreparedArticulatedLinkPlantPort frame_ids must be unique.")
+
+        supports_wrenches = (
+            plant.actuation_mode == ArticulatedActuationMode.GENERALIZED_EFFORT
+            and plant.control_schema is not None
+        )
+        self.articulation = articulation
+        self.link_body_indices = tuple(body_indices_list)
+        self.link_body_ids = tuple(body_ids_list)
+        self.state_schema = plant.state_schema
+        self.control_schema = plant.control_schema
+        self.geometry_revision = plant.plan.geometry_revision
+        self.material_revision = plant.plan.material_revision
+        self.semantic_provenance_id = plant.semantic_provenance.semantic_id
+        self.numeric_revision_id = plant.numeric_revision.revision_id
+        self.state_schema_id = plant.state_schema.schema_id
+        self.control_schema_id = (
+            None if plant.control_schema is None else plant.control_schema.schema_id
+        )
+        self.execution_signature_id = plant.execution_signature.signature_id
+        self.topology_id = canonical_fingerprint(
+            {
+                "kind": "prepared-articulated-link-hybrid-port",
+                "articulation": articulation.prepared_id,
+                "frame_ids": frame_ids,
+                "link_body_ids": body_ids_list,
+                "geometry_revision": plant.plan.geometry_revision,
+                "material_revision": plant.plan.material_revision,
+            }
+        )
+        self.step_policy_id = step_policy.policy_id
+        self.frame_ids = frame_ids
+        self.supports_external_wrenches = supports_wrenches
+
+    @property
+    def supports_unified_attachments(self) -> bool:
+        return self.supports_external_wrenches
+
+    def _frame_body_index(self, frame_id: str, /) -> int:
+        if frame_id not in self.frame_ids:
+            raise ValueError(f"Unknown articulated link frame {frame_id!r}.")
+        return self.link_body_indices[self.frame_ids.index(frame_id)]
+
+    def _single_frame_state(
+        self, configuration: Array, velocity: Array, body_index: int, /
+    ) -> AttachmentFrameState:
+        kin = self.articulation.forward_kinematics(configuration, velocity)
+        bodies = kin.bodies
+        rot = quaternion_rotation_matrix(bodies.orientation[body_index])
+        return AttachmentFrameState(
+            bodies.position[body_index],
+            rot,
+            bodies.velocity[body_index],
+            bodies.angular_velocity[body_index],
+        )
+
+    @checked
+    def frame_state(
+        self, payload: ArticulatedPlantState, frame_id: str, /
+    ) -> AttachmentFrameState:
+        case_shape = self.state_schema.validate(payload)
+        body_index = self._frame_body_index(frame_id)
+        return _apply_casewise_hybrid(
+            lambda q, qd: self._single_frame_state(q, qd, body_index),
+            case_shape,
+            payload.configuration,
+            payload.velocity,
+        )
+
+    def _single_pullback(
+        self,
+        configuration: Array,
+        velocity: Array,
+        values: Array,
+        wrench_forces: tuple[Array, ...],
+        wrench_moments: tuple[Array, ...],
+        body_indices: tuple[int, ...],
+        /,
+    ) -> Array:
+        capacity = self.articulation.graph.bodies.capacity
+        dtype = values.dtype
+        force = jnp.zeros((capacity, 3), dtype=dtype)
+        torque = jnp.zeros((capacity, 3), dtype=dtype)
+        for bidx, f_vec, m_vec in zip(
+            body_indices, wrench_forces, wrench_moments, strict=True
+        ):
+            force = force.at[bidx].add(f_vec)
+            torque = torque.at[bidx].add(m_vec)
+        effort, _ = self.articulation.body_load_pullback(
+            configuration, RigidBodyLoad(force, torque), velocity
+        )
+        return values + effort.astype(dtype)
+
+    @checked
+    def apply_frame_wrenches(
+        self,
+        payload: ArticulatedPlantState,
+        commands: ArticulatedPlantCommand | None,
+        wrenches: tuple[FrameWrench, ...],
+        /,
+    ) -> ArticulatedPlantCommand:
+        if not self.supports_external_wrenches or self.control_schema is None:
+            raise ValueError(
+                "PreparedArticulatedLinkPlantPort requires GENERALIZED_EFFORT actuation."
+            )
+        if not isinstance(commands, ArticulatedPlantCommand):
+            raise TypeError("commands must be ArticulatedPlantCommand.")
+        case_shape = self.state_schema.validate(payload)
+        self.control_schema.validate(commands)
+        body_indices = tuple(self._frame_body_index(w.frame_id) for w in wrenches)
+        forces = tuple(jnp.asarray(w.force) for w in wrenches)
+        moments = tuple(jnp.asarray(w.moment) for w in wrenches)
+        for f_vec, m_vec in zip(forces, moments, strict=True):
+            if f_vec.shape != case_shape + (3,) or m_vec.shape != case_shape + (3,):
+                raise ValueError(
+                    "Articulated link wrench force and moment must have shape case_shape + (3,)."
+                )
+        updated = _apply_casewise_hybrid(
+            lambda q, qd, u, fs, ms: self._single_pullback(
+                q, qd, u, fs, ms, body_indices
+            ),
+            case_shape,
+            payload.configuration,
+            payload.velocity,
+            commands.values,
+            forces,
+            moments,
+        )
+        result = ArticulatedPlantCommand(updated)
+        self.control_schema.validate(result)
+        return result
+
+    def topology_unchanged(
+        self,
+        source: ArticulatedPlantState,
+        candidate: ArticulatedPlantState,
+        /,
+    ) -> Array:
+        if not isinstance(source, ArticulatedPlantState) or not isinstance(
+            candidate, ArticulatedPlantState
+        ):
+            raise TypeError("Articulated payloads must be ArticulatedPlantState.")
+        self.state_schema.validate(source)
+        self.state_schema.validate(candidate)
+        return (source.geometry_revision == candidate.geometry_revision) & (
+            source.material_revision == candidate.material_revision
+        )
+
+    @checked
+    def unified_attachment_side_state(
+        self, payload: ArticulatedPlantState, /
+    ) -> UnifiedAttachmentSideState:
+        return UnifiedAttachmentSideState(
+            articulation_configuration=payload.configuration,
+            articulation_velocity=payload.velocity,
+        )
+
+    def apply_unified_attachment_pullback(
+        self,
+        commands: ArticulatedPlantCommand | None,
+        pullback: UnifiedAttachmentSidePullback,
+        dt: Array,
+        /,
+    ) -> ArticulatedPlantCommand:
+        if not self.supports_external_wrenches or self.control_schema is None:
+            raise ValueError(
+                "PreparedArticulatedLinkPlantPort requires GENERALIZED_EFFORT actuation."
+            )
+        if not isinstance(commands, ArticulatedPlantCommand):
+            raise TypeError("commands must be ArticulatedPlantCommand.")
+        if pullback.generalized_effort is None:
+            return commands
+        inv_dt2 = jnp.asarray(1.0, dtype=commands.values.dtype) / (
+            dt.astype(commands.values.dtype) ** 2
+        )
+        effort_force = pullback.generalized_effort.astype(commands.values.dtype) * inv_dt2
+        result = ArticulatedPlantCommand(commands.values + effort_force)
+        self.control_schema.validate(result)
+        return result
+
+
 class AttachmentWrenchCommand(StrictModule):
     """Force and free moment on the soft side, expressed in attachment axes."""
 
@@ -1023,6 +1633,7 @@ class HybridStepEvidence(StrictModule):
     successful: Array
     status: Array
     topology_id: str = eqx.field(static=True)
+    unified_attachment_projections: tuple[UnifiedAttachmentProjectionResult, ...] = ()
 
 
 def transform_attachment_frame(
@@ -1051,6 +1662,56 @@ def transform_attachment_frame(
     )
 
 
+def _rotation_determinant(rotation: Array, dimension: int, /) -> Array:
+    if dimension == 2:
+        return (
+            rotation[..., 0, 0] * rotation[..., 1, 1]
+            - rotation[..., 0, 1] * rotation[..., 1, 0]
+        )
+    return (
+        rotation[..., 0, 0]
+        * (
+            rotation[..., 1, 1] * rotation[..., 2, 2]
+            - rotation[..., 1, 2] * rotation[..., 2, 1]
+        )
+        - rotation[..., 0, 1]
+        * (
+            rotation[..., 1, 0] * rotation[..., 2, 2]
+            - rotation[..., 1, 2] * rotation[..., 2, 0]
+        )
+        + rotation[..., 0, 2]
+        * (
+            rotation[..., 1, 0] * rotation[..., 2, 1]
+            - rotation[..., 1, 1] * rotation[..., 2, 0]
+        )
+    )
+
+
+def _is_proper_rotation(
+    rotation: Array,
+    dimension: int,
+    tolerance: float,
+    scale: Array,
+    /,
+) -> Array:
+    identity = jnp.eye(dimension, dtype=rotation.dtype)
+    gram = ein.contract("...ji,...jk->...ik", rotation, rotation)
+    gram_residual = jnp.sqrt(jnp.sum(jnp.square(gram - identity), axis=(-2, -1)))
+    determinant = _rotation_determinant(rotation, dimension)
+    bound = tolerance * scale
+    return (gram_residual <= bound) & (jnp.abs(determinant - 1.0) <= bound)
+
+
+def _frame_arrays_finite(
+    arrays: tuple[Array, ...], case_shape: tuple[int, ...], /
+) -> Array:
+    finite = jnp.ones(case_shape, dtype=jnp.bool_)
+    for value in arrays:
+        axes = tuple(range(len(case_shape), value.ndim))
+        finite = finite & jnp.all(jnp.isfinite(value), axis=axes)
+    return finite
+
+
 def evaluate_attachment_kinematics(
     plan: RigidSoftAttachmentPlan,
     rigid_parent: AttachmentFrameState,
@@ -1064,9 +1725,8 @@ def evaluate_attachment_kinematics(
     soft_case = _validate_frame(soft_parent, plan.dimension, "soft_parent")
     if rigid_case != soft_case:
         raise ValueError("Rigid and soft frame states must share one case shape.")
-    frame_dtype = np.dtype(rigid_parent.position.dtype)
     attachment_dtypes = {
-        frame_dtype,
+        np.dtype(rigid_parent.position.dtype),
         np.dtype(soft_parent.position.dtype),
         np.dtype(plan.rigid.local_position.dtype),
         np.dtype(plan.rigid.local_rotation.dtype),
@@ -1087,20 +1747,19 @@ def evaluate_attachment_kinematics(
     angular_residual = (
         soft_attachment.angular_velocity - rigid_attachment.angular_velocity
     )
-    arrays = (
-        rigid_attachment.position,
-        rigid_attachment.rotation,
-        rigid_attachment.linear_velocity,
-        rigid_attachment.angular_velocity,
-        soft_attachment.position,
-        soft_attachment.rotation,
-        soft_attachment.linear_velocity,
-        soft_attachment.angular_velocity,
+    finite = _frame_arrays_finite(
+        (
+            rigid_attachment.position,
+            rigid_attachment.rotation,
+            rigid_attachment.linear_velocity,
+            rigid_attachment.angular_velocity,
+            soft_attachment.position,
+            soft_attachment.rotation,
+            soft_attachment.linear_velocity,
+            soft_attachment.angular_velocity,
+        ),
+        rigid_case,
     )
-    finite = jnp.ones(rigid_case, dtype=jnp.bool_)
-    for value in arrays:
-        axes = tuple(range(len(rigid_case), value.ndim))
-        finite = finite & jnp.all(jnp.isfinite(value), axis=axes)
     position_scale = jnp.maximum(
         1.0,
         jnp.maximum(_norm(rigid_attachment.position), _norm(soft_attachment.position)),
@@ -1114,81 +1773,10 @@ def evaluate_attachment_kinematics(
     rotation_scale = jnp.maximum(
         1.0, jnp.maximum(rigid_rotation_norm, soft_rotation_norm)
     )
-    identity = jnp.eye(plan.dimension, dtype=rigid_attachment.rotation.dtype)
-    rigid_gram = ein.contract(
-        "...ji,...jk->...ik",
-        rigid_attachment.rotation,
-        rigid_attachment.rotation,
-    )
-    soft_gram = ein.contract(
-        "...ji,...jk->...ik",
-        soft_attachment.rotation,
-        soft_attachment.rotation,
-    )
-    if plan.dimension == 2:
-        rigid_determinant = (
-            rigid_attachment.rotation[..., 0, 0] * rigid_attachment.rotation[..., 1, 1]
-            - rigid_attachment.rotation[..., 0, 1] * rigid_attachment.rotation[..., 1, 0]
-        )
-        soft_determinant = (
-            soft_attachment.rotation[..., 0, 0] * soft_attachment.rotation[..., 1, 1]
-            - soft_attachment.rotation[..., 0, 1] * soft_attachment.rotation[..., 1, 0]
-        )
-    else:
-        rigid_determinant = (
-            rigid_attachment.rotation[..., 0, 0]
-            * (
-                rigid_attachment.rotation[..., 1, 1]
-                * rigid_attachment.rotation[..., 2, 2]
-                - rigid_attachment.rotation[..., 1, 2]
-                * rigid_attachment.rotation[..., 2, 1]
-            )
-            - rigid_attachment.rotation[..., 0, 1]
-            * (
-                rigid_attachment.rotation[..., 1, 0]
-                * rigid_attachment.rotation[..., 2, 2]
-                - rigid_attachment.rotation[..., 1, 2]
-                * rigid_attachment.rotation[..., 2, 0]
-            )
-            + rigid_attachment.rotation[..., 0, 2]
-            * (
-                rigid_attachment.rotation[..., 1, 0]
-                * rigid_attachment.rotation[..., 2, 1]
-                - rigid_attachment.rotation[..., 1, 1]
-                * rigid_attachment.rotation[..., 2, 0]
-            )
-        )
-        soft_determinant = (
-            soft_attachment.rotation[..., 0, 0]
-            * (
-                soft_attachment.rotation[..., 1, 1] * soft_attachment.rotation[..., 2, 2]
-                - soft_attachment.rotation[..., 1, 2]
-                * soft_attachment.rotation[..., 2, 1]
-            )
-            - soft_attachment.rotation[..., 0, 1]
-            * (
-                soft_attachment.rotation[..., 1, 0] * soft_attachment.rotation[..., 2, 2]
-                - soft_attachment.rotation[..., 1, 2]
-                * soft_attachment.rotation[..., 2, 0]
-            )
-            + soft_attachment.rotation[..., 0, 2]
-            * (
-                soft_attachment.rotation[..., 1, 0] * soft_attachment.rotation[..., 2, 1]
-                - soft_attachment.rotation[..., 1, 1]
-                * soft_attachment.rotation[..., 2, 0]
-            )
-        )
-    rigid_gram_residual = jnp.sqrt(
-        jnp.sum(jnp.square(rigid_gram - identity), axis=(-2, -1))
-    )
-    soft_gram_residual = jnp.sqrt(
-        jnp.sum(jnp.square(soft_gram - identity), axis=(-2, -1))
-    )
-    proper_rotations = (
-        (rigid_gram_residual <= plan.rotation_tolerance * rotation_scale)
-        & (soft_gram_residual <= plan.rotation_tolerance * rotation_scale)
-        & (jnp.abs(rigid_determinant - 1.0) <= plan.rotation_tolerance * rotation_scale)
-        & (jnp.abs(soft_determinant - 1.0) <= plan.rotation_tolerance * rotation_scale)
+    proper_rotations = _is_proper_rotation(
+        rigid_attachment.rotation, plan.dimension, plan.rotation_tolerance, rotation_scale
+    ) & _is_proper_rotation(
+        soft_attachment.rotation, plan.dimension, plan.rotation_tolerance, rotation_scale
     )
     linear_scale = jnp.maximum(
         1.0,
@@ -1341,6 +1929,351 @@ def route_attachment_wrench(
     )
 
 
+def _validate_unified_attachments(
+    unified_attachments: Sequence[PreparedUnifiedDeformableAttachment],
+    rigid_port: AbstractHybridPlantPort,
+    soft_port: AbstractHybridPlantPort,
+    /,
+) -> tuple[tuple[PreparedUnifiedDeformableAttachment, ...], tuple[bool, ...]]:
+    unified = tuple(unified_attachments)
+    if not unified:
+        return (), ()
+    if any(not isinstance(item, PreparedUnifiedDeformableAttachment) for item in unified):
+        raise TypeError(
+            "unified_attachments must contain only PreparedUnifiedDeformableAttachment."
+        )
+    if (
+        not rigid_port.supports_unified_attachments
+        or not soft_port.supports_unified_attachments
+    ):
+        raise ValueError(
+            "Both rigid_port and soft_port must support unified deformable attachments."
+        )
+    rigid_is_left: list[bool] = []
+    for item in unified:
+        l_kind = item.plan.left.kind
+        r_kind = item.plan.right.kind
+        if l_kind in _RIGID_ANCHOR_KINDS and r_kind in _DEFORMABLE_ANCHOR_KINDS:
+            rigid_is_left.append(True)
+        elif r_kind in _RIGID_ANCHOR_KINDS and l_kind in _DEFORMABLE_ANCHOR_KINDS:
+            rigid_is_left.append(False)
+        else:
+            raise ValueError(
+                "Each hybrid unified attachment must connect one rigid/articulation-link "
+                f"anchor to one deformable anchor; got ({l_kind!r}, {r_kind!r})."
+            )
+    return unified, tuple(rigid_is_left)
+
+
+class _HybridPlantIdentity(NamedTuple):
+    topology_id: str
+    reset_fallback: HybridRigidSoftState
+    state_schema: ArrayPyTreeSchema
+    control_schema: ArrayPyTreeSchema
+    parameter_schema: ArrayPyTreeSchema
+    command_template: HybridRigidSoftCommands
+    parameters: PlantParameters
+    semantic: SemanticProvenance
+    revision: NumericRevision
+    signature: ExecutableSignature
+
+
+def _validate_hybrid_port(
+    plant: AbstractDiscretePlant,
+    port: AbstractHybridPlantPort,
+    step_policy: SynchronizedStepPolicy,
+    owner: str,
+    /,
+) -> None:
+    expected_control = (
+        None if plant.control_schema is None else plant.control_schema.schema_id
+    )
+    observed = (
+        port.semantic_provenance_id,
+        port.numeric_revision_id,
+        port.state_schema_id,
+        port.control_schema_id,
+        port.execution_signature_id,
+    )
+    plant_identity = _plant_ids(plant)
+    expected = (
+        plant_identity[0],
+        plant_identity[1],
+        plant_identity[2],
+        expected_control,
+        plant_identity[3],
+    )
+    if observed != expected:
+        raise ValueError(f"{owner} identities do not match its prepared plant.")
+    if port.step_policy_id != step_policy.policy_id:
+        raise ValueError(f"{owner} has an incompatible step policy.")
+    if not isinstance(port.supports_external_wrenches, bool):
+        raise TypeError(f"{owner}.supports_external_wrenches must be bool.")
+    if not port.supports_external_wrenches:
+        raise ValueError(f"{owner} cannot accept attachment-frame wrenches.")
+    _identifier(port.topology_id, f"{owner}.topology_id")
+    if not isinstance(port.frame_ids, tuple) or any(
+        not isinstance(frame_id, str) or not frame_id.strip()
+        for frame_id in port.frame_ids
+    ):
+        raise TypeError(f"{owner}.frame_ids must be a tuple of non-empty strings.")
+    if len(set(port.frame_ids)) != len(port.frame_ids):
+        raise ValueError(f"{owner}.frame_ids must be unique.")
+
+
+def _validate_hybrid_attachments(
+    attachments: tuple[RigidSoftAttachmentPlan, ...],
+    rigid_port: AbstractHybridPlantPort,
+    soft_port: AbstractHybridPlantPort,
+    /,
+) -> tuple[tuple[RigidSoftAttachmentPlan, ...], tuple[str, ...], int]:
+    attachments_ = tuple(attachments)
+    if not attachments_ or any(
+        not isinstance(plan, RigidSoftAttachmentPlan) for plan in attachments_
+    ):
+        raise ValueError("attachments must contain at least one attachment plan.")
+    dimensions = {plan.dimension for plan in attachments_}
+    if len(dimensions) != 1:
+        raise ValueError("All hybrid attachments must share one dimension.")
+    attachment_ids = tuple(plan.attachment_id for plan in attachments_)
+    if len(set(attachment_ids)) != len(attachment_ids):
+        raise ValueError("Hybrid attachment plans must be unique.")
+    for plan in attachments_:
+        if plan.rigid.frame_id not in rigid_port.frame_ids:
+            raise ValueError("An attachment names an unknown rigid frame.")
+        if plan.soft.endpoint_id not in soft_port.frame_ids:
+            raise ValueError("An attachment names an unknown soft endpoint.")
+    return attachments_, attachment_ids, next(iter(dimensions))
+
+
+def _validate_hybrid_command_template(
+    plant: AbstractDiscretePlant,
+    template: PyTree[Any] | None,
+    case_ndim: int,
+    owner: str,
+    /,
+) -> None:
+    if plant.control_schema is None:
+        if template is not None:
+            raise ValueError(f"{owner} must be None for an uncontrolled plant.")
+        return
+    if plant.control_schema.case_ndim != case_ndim:
+        raise ValueError(
+            "Controlled hybrid children must share the state case-axis policy."
+        )
+    _validate_intrinsic_template(plant.control_schema, template, owner)
+
+
+def _build_hybrid_executable_signature(
+    rigid_plant: AbstractDiscretePlant,
+    soft_plant: AbstractDiscretePlant,
+    rigid_port: AbstractHybridPlantPort,
+    soft_port: AbstractHybridPlantPort,
+    state_schema: ArrayPyTreeSchema,
+    control_schema: ArrayPyTreeSchema,
+    parameter_schema: ArrayPyTreeSchema,
+    step_policy: SynchronizedStepPolicy,
+    topology_id: str,
+    attachment_count: int,
+    /,
+) -> ExecutableSignature:
+    shapes = tuple(
+        (f"state:{leaf.path}", leaf.shape) for leaf in state_schema.leaves
+    ) + tuple((f"control:{leaf.path}", leaf.shape) for leaf in control_schema.leaves)
+    dtypes = tuple(
+        (f"state:{leaf.path}", leaf.dtype) for leaf in state_schema.leaves
+    ) + tuple((f"control:{leaf.path}", leaf.dtype) for leaf in control_schema.leaves)
+    return ExecutableSignature(
+        shapes=shapes,
+        dtypes=dtypes,
+        space_ids={
+            "state": state_schema.schema_id,
+            "control": control_schema.schema_id,
+            "parameters": parameter_schema.schema_id,
+        },
+        topology_ids={
+            "hybrid": topology_id,
+            "rigid": rigid_port.topology_id,
+            "soft": soft_port.topology_id,
+        },
+        capacities={"attachments": attachment_count},
+        algorithm_facts={
+            "step_policy": step_policy.policy_id,
+            "rigid_executable": rigid_plant.execution_signature.signature_id,
+            "soft_executable": soft_plant.execution_signature.signature_id,
+        },
+    )
+
+
+def _build_hybrid_schemas_and_identity(
+    rigid_plant: AbstractDiscretePlant,
+    rigid_parameters: PlantParameters,
+    rigid_port: AbstractHybridPlantPort,
+    rigid_command_template: PyTree[Any] | None,
+    soft_plant: AbstractDiscretePlant,
+    soft_parameters: PlantParameters,
+    soft_port: AbstractHybridPlantPort,
+    soft_command_template: PyTree[Any] | None,
+    attachments_: tuple[RigidSoftAttachmentPlan, ...],
+    attachment_ids: tuple[str, ...],
+    unified_: tuple[PreparedUnifiedDeformableAttachment, ...],
+    step_policy: SynchronizedStepPolicy,
+    dimension: int,
+    case_ndim: int,
+    /,
+) -> _HybridPlantIdentity:
+    topology_payload: dict[str, Any] = {
+        "kind": "fixed-hybrid-rigid-soft-topology",
+        "rigid_topology": rigid_port.topology_id,
+        "soft_topology": soft_port.topology_id,
+        "attachments": attachment_ids,
+    }
+    if unified_:
+        topology_payload["unified_attachments"] = tuple(
+            item.prepared_id for item in unified_
+        )
+    topology_id = canonical_fingerprint(topology_payload)
+    reset_fallback = HybridRigidSoftState(
+        rigid_plant.reset_fallback, soft_plant.reset_fallback, topology_id
+    )
+    probe_shape = (1,) * case_ndim
+    state_probe = HybridRigidSoftState(
+        _broadcast_intrinsic(
+            rigid_plant.state_schema,
+            rigid_plant.reset_fallback,
+            probe_shape,
+            "rigid reset_fallback",
+        ),
+        _broadcast_intrinsic(
+            soft_plant.state_schema,
+            soft_plant.reset_fallback,
+            probe_shape,
+            "soft reset_fallback",
+        ),
+        topology_id,
+    )
+    state_schema = ArrayPyTreeSchema.from_tree(state_probe, case_ndim=case_ndim)
+    dtype = np.result_type(
+        *(np.dtype(plan.rigid.local_position.dtype) for plan in attachments_),
+        *(np.dtype(plan.soft.local_position.dtype) for plan in attachments_),
+    )
+    angular_dimension = 1 if dimension == 2 else 3
+    wrench_commands = tuple(
+        AttachmentWrenchCommand(
+            jnp.zeros((plan.dimension,), dtype=dtype),
+            jnp.zeros((angular_dimension,), dtype=dtype),
+            plan.attachment_id,
+        )
+        for plan in attachments_
+    )
+    command_template = HybridRigidSoftCommands(
+        rigid_command_template,
+        soft_command_template,
+        wrench_commands,
+        topology_id,
+    )
+    command_probe = jax.tree_util.tree_map(
+        lambda value: jnp.broadcast_to(value, probe_shape + value.shape),
+        command_template,
+    )
+    control_schema = ArrayPyTreeSchema.from_tree(command_probe, case_ndim=case_ndim)
+    parameter_values = HybridRigidSoftParameterValues(
+        rigid_parameters.values, soft_parameters.values, topology_id
+    )
+    parameter_schema = ArrayPyTreeSchema.from_tree(parameter_values, case_ndim=0)
+    rigid_port_identity = strict_module_payload(rigid_port)
+    soft_port_identity = strict_module_payload(soft_port)
+    semantic = SemanticProvenance(
+        {
+            "kind": "hybrid-rigid-soft-plant",
+            "rigid_plant": rigid_plant.semantic_provenance.semantic_id,
+            "soft_plant": soft_plant.semantic_provenance.semantic_id,
+            "rigid_port": rigid_port_identity["semantic_content_id"],
+            "soft_port": soft_port_identity["semantic_content_id"],
+            "topology": topology_id,
+            "step_policy": step_policy.policy_id,
+            "state_schema": state_schema.content_id,
+            "control_schema": control_schema.content_id,
+            "parameter_schema": parameter_schema.content_id,
+        }
+    )
+    revision = NumericRevision(
+        semantic,
+        {
+            "rigid_revision": rigid_plant.numeric_revision.revision_id,
+            "soft_revision": soft_plant.numeric_revision.revision_id,
+            "rigid_port": rigid_port_identity["numeric_content_id"],
+            "soft_port": soft_port_identity["numeric_content_id"],
+        },
+    )
+    signature = _build_hybrid_executable_signature(
+        rigid_plant,
+        soft_plant,
+        rigid_port,
+        soft_port,
+        state_schema,
+        control_schema,
+        parameter_schema,
+        step_policy,
+        topology_id,
+        len(attachments_),
+    )
+    parameters = PlantParameters(parameter_values, parameter_schema.schema_id, revision)
+    return _HybridPlantIdentity(
+        topology_id=topology_id,
+        reset_fallback=reset_fallback,
+        state_schema=state_schema,
+        control_schema=control_schema,
+        parameter_schema=parameter_schema,
+        command_template=command_template,
+        parameters=parameters,
+        semantic=semantic,
+        revision=revision,
+        signature=signature,
+    )
+
+
+def _resolve_hybrid_step_status(
+    duration_valid: Array,
+    source_valid: Array,
+    route_valid: Array,
+    rigid_ok: Array,
+    soft_ok: Array,
+    topology: Array,
+    accepted_valid: Array,
+    /,
+) -> Array:
+    return jnp.where(
+        ~duration_valid,
+        int(HybridRigidSoftStatus.INCOMPATIBLE_DURATION),
+        jnp.where(
+            ~source_valid,
+            int(HybridRigidSoftStatus.INVALID_SOURCE_ATTACHMENT),
+            jnp.where(
+                ~route_valid,
+                int(HybridRigidSoftStatus.INVALID_WRENCH_ROUTE),
+                jnp.where(
+                    ~rigid_ok,
+                    int(HybridRigidSoftStatus.RIGID_STEP_FAILED),
+                    jnp.where(
+                        ~soft_ok,
+                        int(HybridRigidSoftStatus.SOFT_STEP_FAILED),
+                        jnp.where(
+                            ~topology,
+                            int(HybridRigidSoftStatus.TOPOLOGY_CHANGED),
+                            jnp.where(
+                                ~accepted_valid,
+                                int(HybridRigidSoftStatus.INVALID_ACCEPTED_ATTACHMENT),
+                                int(HybridRigidSoftStatus.SUCCESS),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    ).astype(jnp.int32)
+
+
 class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
     """Atomic fixed-topology composition of prepared rigid and soft plants."""
 
@@ -1366,6 +2299,10 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
     require_finite_parameters: bool = eqx.field(static=True)
     topology_id: str = eqx.field(static=True)
     dimension: int = eqx.field(static=True)
+    unified_attachments: tuple[PreparedUnifiedDeformableAttachment, ...] = ()
+    unified_attachment_rigid_is_left: tuple[bool, ...] = eqx.field(
+        static=True, default=()
+    )
 
     @checked
     def __init__(
@@ -1381,187 +2318,43 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
         attachments: tuple[RigidSoftAttachmentPlan, ...],
         step_policy: SynchronizedStepPolicy,
         /,
+        *,
+        unified_attachments: Sequence[PreparedUnifiedDeformableAttachment] = (),
     ) -> None:
-        attachments_ = tuple(attachments)
-        if not attachments_ or any(
-            not isinstance(plan, RigidSoftAttachmentPlan) for plan in attachments_
-        ):
-            raise ValueError("attachments must contain at least one attachment plan.")
-        dimensions = {plan.dimension for plan in attachments_}
-        if len(dimensions) != 1:
-            raise ValueError("All hybrid attachments must share one dimension.")
-        attachment_ids = tuple(plan.attachment_id for plan in attachments_)
-        if len(set(attachment_ids)) != len(attachment_ids):
-            raise ValueError("Hybrid attachment plans must be unique.")
         if rigid_plant.state_schema.case_ndim != soft_plant.state_schema.case_ndim:
             raise ValueError("Rigid and soft plants must use the same case-axis policy.")
         case_ndim = rigid_plant.state_schema.case_ndim
-        for plant, port, owner in (
-            (rigid_plant, rigid_port, "rigid_port"),
-            (soft_plant, soft_port, "soft_port"),
-        ):
-            expected_control = (
-                None if plant.control_schema is None else plant.control_schema.schema_id
-            )
-            observed = (
-                port.semantic_provenance_id,
-                port.numeric_revision_id,
-                port.state_schema_id,
-                port.control_schema_id,
-                port.execution_signature_id,
-            )
-            plant_identity = _plant_ids(plant)
-            expected = (
-                plant_identity[0],
-                plant_identity[1],
-                plant_identity[2],
-                expected_control,
-                plant_identity[3],
-            )
-            if observed != expected:
-                raise ValueError(f"{owner} identities do not match its prepared plant.")
-            if port.step_policy_id != step_policy.policy_id:
-                raise ValueError(f"{owner} has an incompatible step policy.")
-            if not isinstance(port.supports_external_wrenches, bool):
-                raise TypeError(f"{owner}.supports_external_wrenches must be bool.")
-            if not port.supports_external_wrenches:
-                raise ValueError(f"{owner} cannot accept attachment-frame wrenches.")
-            _identifier(port.topology_id, f"{owner}.topology_id")
-            if not isinstance(port.frame_ids, tuple) or any(
-                not isinstance(frame_id, str) or not frame_id.strip()
-                for frame_id in port.frame_ids
-            ):
-                raise TypeError(
-                    f"{owner}.frame_ids must be a tuple of non-empty strings."
-                )
-            if len(set(port.frame_ids)) != len(port.frame_ids):
-                raise ValueError(f"{owner}.frame_ids must be unique.")
-        for plan in attachments_:
-            if plan.rigid.frame_id not in rigid_port.frame_ids:
-                raise ValueError("An attachment names an unknown rigid frame.")
-            if plan.soft.endpoint_id not in soft_port.frame_ids:
-                raise ValueError("An attachment names an unknown soft endpoint.")
+        _validate_hybrid_port(rigid_plant, rigid_port, step_policy, "rigid_port")
+        _validate_hybrid_port(soft_plant, soft_port, step_policy, "soft_port")
+        attachments_, attachment_ids, dimension = _validate_hybrid_attachments(
+            attachments, rigid_port, soft_port
+        )
         _validate_bound_parameters(rigid_plant, rigid_parameters, "rigid_parameters")
         _validate_bound_parameters(soft_plant, soft_parameters, "soft_parameters")
-        for plant, template, owner in (
-            (rigid_plant, rigid_command_template, "rigid_command_template"),
-            (soft_plant, soft_command_template, "soft_command_template"),
-        ):
-            if plant.control_schema is None:
-                if template is not None:
-                    raise ValueError(f"{owner} must be None for an uncontrolled plant.")
-            else:
-                if plant.control_schema.case_ndim != case_ndim:
-                    raise ValueError(
-                        "Controlled hybrid children must share the state case-axis policy."
-                    )
-                _validate_intrinsic_template(plant.control_schema, template, owner)
-        topology_id = canonical_fingerprint(
-            {
-                "kind": "fixed-hybrid-rigid-soft-topology",
-                "rigid_topology": rigid_port.topology_id,
-                "soft_topology": soft_port.topology_id,
-                "attachments": attachment_ids,
-            }
+        _validate_hybrid_command_template(
+            rigid_plant, rigid_command_template, case_ndim, "rigid_command_template"
         )
-        reset_fallback = HybridRigidSoftState(
-            rigid_plant.reset_fallback, soft_plant.reset_fallback, topology_id
+        _validate_hybrid_command_template(
+            soft_plant, soft_command_template, case_ndim, "soft_command_template"
         )
-        probe_shape = (1,) * case_ndim
-        state_probe = HybridRigidSoftState(
-            _broadcast_intrinsic(
-                rigid_plant.state_schema,
-                rigid_plant.reset_fallback,
-                probe_shape,
-                "rigid reset_fallback",
-            ),
-            _broadcast_intrinsic(
-                soft_plant.state_schema,
-                soft_plant.reset_fallback,
-                probe_shape,
-                "soft reset_fallback",
-            ),
-            topology_id,
+        unified_, rigid_is_left = _validate_unified_attachments(
+            unified_attachments, rigid_port, soft_port
         )
-        state_schema = ArrayPyTreeSchema.from_tree(state_probe, case_ndim=case_ndim)
-        dtype = np.result_type(
-            *(np.dtype(plan.rigid.local_position.dtype) for plan in attachments_),
-            *(np.dtype(plan.soft.local_position.dtype) for plan in attachments_),
-        )
-        angular_dimension = 1 if next(iter(dimensions)) == 2 else 3
-        wrench_commands = tuple(
-            AttachmentWrenchCommand(
-                jnp.zeros((plan.dimension,), dtype=dtype),
-                jnp.zeros((angular_dimension,), dtype=dtype),
-                plan.attachment_id,
-            )
-            for plan in attachments_
-        )
-        command_template = HybridRigidSoftCommands(
+        identity = _build_hybrid_schemas_and_identity(
+            rigid_plant,
+            rigid_parameters,
+            rigid_port,
             rigid_command_template,
+            soft_plant,
+            soft_parameters,
+            soft_port,
             soft_command_template,
-            wrench_commands,
-            topology_id,
-        )
-        command_probe = jax.tree_util.tree_map(
-            lambda value: jnp.broadcast_to(value, probe_shape + value.shape),
-            command_template,
-        )
-        control_schema = ArrayPyTreeSchema.from_tree(command_probe, case_ndim=case_ndim)
-        parameter_values = HybridRigidSoftParameterValues(
-            rigid_parameters.values, soft_parameters.values, topology_id
-        )
-        parameter_schema = ArrayPyTreeSchema.from_tree(parameter_values, case_ndim=0)
-        rigid_port_identity = strict_module_payload(rigid_port)
-        soft_port_identity = strict_module_payload(soft_port)
-        semantic = SemanticProvenance(
-            {
-                "kind": "hybrid-rigid-soft-plant",
-                "rigid_plant": rigid_plant.semantic_provenance.semantic_id,
-                "soft_plant": soft_plant.semantic_provenance.semantic_id,
-                "rigid_port": rigid_port_identity["semantic_content_id"],
-                "soft_port": soft_port_identity["semantic_content_id"],
-                "topology": topology_id,
-                "step_policy": step_policy.policy_id,
-                "state_schema": state_schema.content_id,
-                "control_schema": control_schema.content_id,
-                "parameter_schema": parameter_schema.content_id,
-            }
-        )
-        revision = NumericRevision(
-            semantic,
-            {
-                "rigid_revision": rigid_plant.numeric_revision.revision_id,
-                "soft_revision": soft_plant.numeric_revision.revision_id,
-                "rigid_port": rigid_port_identity["numeric_content_id"],
-                "soft_port": soft_port_identity["numeric_content_id"],
-            },
-        )
-        shapes = tuple(
-            (f"state:{leaf.path}", leaf.shape) for leaf in state_schema.leaves
-        ) + tuple((f"control:{leaf.path}", leaf.shape) for leaf in control_schema.leaves)
-        dtypes = tuple(
-            (f"state:{leaf.path}", leaf.dtype) for leaf in state_schema.leaves
-        ) + tuple((f"control:{leaf.path}", leaf.dtype) for leaf in control_schema.leaves)
-        signature = ExecutableSignature(
-            shapes=shapes,
-            dtypes=dtypes,
-            space_ids={
-                "state": state_schema.schema_id,
-                "control": control_schema.schema_id,
-                "parameters": parameter_schema.schema_id,
-            },
-            topology_ids={
-                "hybrid": topology_id,
-                "rigid": rigid_port.topology_id,
-                "soft": soft_port.topology_id,
-            },
-            capacities={"attachments": len(attachments_)},
-            algorithm_facts={
-                "step_policy": step_policy.policy_id,
-                "rigid_executable": rigid_plant.execution_signature.signature_id,
-                "soft_executable": soft_plant.execution_signature.signature_id,
-            },
+            attachments_,
+            attachment_ids,
+            unified_,
+            step_policy,
+            dimension,
+            case_ndim,
         )
         fallback_kinematics = self._attachment_kinematics_from(
             rigid_port,
@@ -1584,22 +2377,22 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
         self.soft_port = soft_port
         self.attachments = attachments_
         self.step_policy = step_policy
-        self.parameters = PlantParameters(
-            parameter_values, parameter_schema.schema_id, revision
-        )
-        self.command_template = command_template
-        self.state_schema = state_schema
-        self.control_schema = control_schema
-        self.parameter_schema = parameter_schema
-        self.reset_fallback = reset_fallback
-        self.semantic_provenance = semantic
-        self.numeric_revision = revision
-        self.execution_signature = signature
+        self.parameters = identity.parameters
+        self.command_template = identity.command_template
+        self.state_schema = identity.state_schema
+        self.control_schema = identity.control_schema
+        self.parameter_schema = identity.parameter_schema
+        self.reset_fallback = identity.reset_fallback
+        self.semantic_provenance = identity.semantic
+        self.numeric_revision = identity.revision
+        self.execution_signature = identity.signature
         self.require_finite_state = True
         self.require_finite_controls = True
         self.require_finite_parameters = True
-        self.topology_id = topology_id
-        self.dimension = next(iter(dimensions))
+        self.topology_id = identity.topology_id
+        self.dimension = dimension
+        self.unified_attachments = unified_
+        self.unified_attachment_rigid_is_left = rigid_is_left
 
     @staticmethod
     def _attachment_kinematics_from(
@@ -1780,15 +2573,14 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
             evidence,
         )
 
-    def propose_step(
-        self,
-        context: PlantStepContext,
-        source: Any,
-        commands: Any,
-        parameters: Any,
-        keys: Array,
-        /,
-    ) -> PlantProposal:
+    def _validate_hybrid_step_inputs(
+        self, source: Any, commands: Any, parameters: Any, /
+    ) -> tuple[
+        HybridRigidSoftState,
+        HybridRigidSoftCommands,
+        HybridRigidSoftParameterValues,
+        tuple[int, ...],
+    ]:
         if not isinstance(source, HybridRigidSoftState):
             raise TypeError("Hybrid source has the wrong PyTree type.")
         if not isinstance(commands, HybridRigidSoftCommands):
@@ -1808,57 +2600,17 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
         if observed_attachment_ids != expected_attachment_ids:
             raise ValueError("Attachment wrench tuple does not match the fixed topology.")
         case_shape = self.state_schema.validate(source)
-        source_kinematics = self._attachment_kinematics(source)
-        routes = tuple(
-            route_attachment_wrench(plan, kinematics, command)
-            for plan, kinematics, command in zip(
-                self.attachments,
-                source_kinematics,
-                commands.attachment_wrenches,
-                strict=True,
-            )
-        )
-        rigid_wrenches = tuple(route.rigid_at_parent for route in routes)
-        soft_wrenches = tuple(route.soft_at_parent for route in routes)
-        rigid_commands = self.rigid_port.apply_frame_wrenches(
-            source.rigid, commands.rigid, rigid_wrenches
-        )
-        soft_commands = self.soft_port.apply_frame_wrenches(
-            source.soft, commands.soft, soft_wrenches
-        )
-        rigid_key, soft_key = _branch_keys(keys, case_shape)
-        rigid = self.rigid_plant.step(
-            context,
-            _runtime_state(self.rigid_plant, source.rigid, context, rigid_key),
-            rigid_commands,
-            _parameters(self.rigid_plant, parameters.rigid),
-        )
-        soft = self.soft_plant.step(
-            context,
-            _runtime_state(self.soft_plant, source.soft, context, soft_key),
-            soft_commands,
-            _parameters(self.soft_plant, parameters.soft),
-        )
-        candidate = HybridRigidSoftState(
-            rigid.candidate_state.payload,
-            soft.candidate_state.payload,
-            self.topology_id,
-        )
-        accepted = HybridRigidSoftState(
-            rigid.accepted_state.payload,
-            soft.accepted_state.payload,
-            self.topology_id,
-        )
-        candidate_kinematics = self._attachment_kinematics(candidate)
-        accepted_kinematics = self._attachment_kinematics(accepted)
-        source_valid = _all_masks(
-            tuple(item.successful for item in source_kinematics), case_shape
-        )
-        route_valid = _all_masks(tuple(item.successful for item in routes), case_shape)
-        accepted_valid = _all_masks(
-            tuple(item.successful for item in accepted_kinematics), case_shape
-        )
-        topology = (
+        return source, commands, parameters, case_shape
+
+    def _hybrid_topology_unchanged(
+        self,
+        source: HybridRigidSoftState,
+        rigid: PlantStepResult,
+        soft: PlantStepResult,
+        case_shape: tuple[int, ...],
+        /,
+    ) -> Array:
+        return (
             _mask(
                 self.rigid_port.topology_unchanged(
                     source.rigid, rigid.candidate_state.payload
@@ -1888,6 +2640,43 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
                 "soft accepted topology",
             )
         )
+
+    def _build_hybrid_step_proposal(
+        self,
+        context: PlantStepContext,
+        source: HybridRigidSoftState,
+        rigid: PlantStepResult,
+        soft: PlantStepResult,
+        source_kinematics: tuple[AttachmentKinematics, ...],
+        routes: tuple[AttachmentWrenchRoute, ...],
+        unified_projections: tuple[UnifiedAttachmentProjectionResult, ...],
+        case_shape: tuple[int, ...],
+        /,
+    ) -> PlantProposal:
+        candidate = HybridRigidSoftState(
+            rigid.candidate_state.payload,
+            soft.candidate_state.payload,
+            self.topology_id,
+        )
+        accepted = HybridRigidSoftState(
+            rigid.accepted_state.payload,
+            soft.accepted_state.payload,
+            self.topology_id,
+        )
+        candidate_kinematics = self._attachment_kinematics(candidate)
+        accepted_kinematics = self._attachment_kinematics(accepted)
+        source_valid = _all_masks(
+            tuple(item.successful for item in source_kinematics), case_shape
+        )
+        route_valid = _all_masks(
+            tuple(item.successful for item in routes)
+            + tuple(proj.valid for proj in unified_projections),
+            case_shape,
+        )
+        accepted_valid = _all_masks(
+            tuple(item.successful for item in accepted_kinematics), case_shape
+        )
+        topology = self._hybrid_topology_unchanged(source, rigid, soft, case_shape)
         duration_valid = _mask(
             self.step_policy.duration_valid(context), case_shape, "duration_valid"
         )
@@ -1902,37 +2691,15 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
             & topology
             & accepted_valid
         )
-        status = jnp.where(
-            ~duration_valid,
-            int(HybridRigidSoftStatus.INCOMPATIBLE_DURATION),
-            jnp.where(
-                ~source_valid,
-                int(HybridRigidSoftStatus.INVALID_SOURCE_ATTACHMENT),
-                jnp.where(
-                    ~route_valid,
-                    int(HybridRigidSoftStatus.INVALID_WRENCH_ROUTE),
-                    jnp.where(
-                        ~rigid.successful,
-                        int(HybridRigidSoftStatus.RIGID_STEP_FAILED),
-                        jnp.where(
-                            ~soft.successful,
-                            int(HybridRigidSoftStatus.SOFT_STEP_FAILED),
-                            jnp.where(
-                                ~topology,
-                                int(HybridRigidSoftStatus.TOPOLOGY_CHANGED),
-                                jnp.where(
-                                    ~accepted_valid,
-                                    int(
-                                        HybridRigidSoftStatus.INVALID_ACCEPTED_ATTACHMENT
-                                    ),
-                                    int(HybridRigidSoftStatus.SUCCESS),
-                                ),
-                            ),
-                        ),
-                    ),
-                ),
-            ),
-        ).astype(jnp.int32)
+        status = _resolve_hybrid_step_status(
+            duration_valid,
+            source_valid,
+            route_valid,
+            rigid.successful,
+            soft.successful,
+            topology,
+            accepted_valid,
+        )
         backend_status = jnp.where(
             ~rigid.successful, rigid.backend_status, soft.backend_status
         ).astype(jnp.int32)
@@ -1948,6 +2715,7 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
             successful,
             status,
             self.topology_id,
+            unified_projections,
         )
         return PlantProposal(
             candidate,
@@ -1959,6 +2727,128 @@ class HybridRigidSoftPlant(AbstractDiscretePlant, NonTrainableState):
             evidence,
         )
 
+    def propose_step(
+        self,
+        context: PlantStepContext,
+        source: Any,
+        commands: Any,
+        parameters: Any,
+        keys: Array,
+        /,
+    ) -> PlantProposal:
+        source_, commands_, parameters_, case_shape = self._validate_hybrid_step_inputs(
+            source, commands, parameters
+        )
+        source_kinematics = self._attachment_kinematics(source_)
+        routes = tuple(
+            route_attachment_wrench(plan, kinematics, command)
+            for plan, kinematics, command in zip(
+                self.attachments,
+                source_kinematics,
+                commands_.attachment_wrenches,
+                strict=True,
+            )
+        )
+        rigid_commands = self.rigid_port.apply_frame_wrenches(
+            source_.rigid,
+            commands_.rigid,
+            tuple(route.rigid_at_parent for route in routes),
+        )
+        soft_commands = self.soft_port.apply_frame_wrenches(
+            source_.soft,
+            commands_.soft,
+            tuple(route.soft_at_parent for route in routes),
+        )
+        rigid_commands, soft_commands, unified_projections = (
+            self._route_unified_attachments(
+                source_,
+                rigid_commands,
+                soft_commands,
+                context.duration,
+                case_shape,
+            )
+        )
+        rigid_key, soft_key = _branch_keys(keys, case_shape)
+        rigid = self.rigid_plant.step(
+            context,
+            _runtime_state(self.rigid_plant, source_.rigid, context, rigid_key),
+            rigid_commands,
+            _parameters(self.rigid_plant, parameters_.rigid),
+        )
+        soft = self.soft_plant.step(
+            context,
+            _runtime_state(self.soft_plant, source_.soft, context, soft_key),
+            soft_commands,
+            _parameters(self.soft_plant, parameters_.soft),
+        )
+        return self._build_hybrid_step_proposal(
+            context,
+            source_,
+            rigid,
+            soft,
+            source_kinematics,
+            routes,
+            unified_projections,
+            case_shape,
+        )
+
+    def _route_unified_attachments(
+        self,
+        source: HybridRigidSoftState,
+        rigid_commands: PyTree[Any] | None,
+        soft_commands: PyTree[Any] | None,
+        duration: Array,
+        case_shape: tuple[int, ...],
+        /,
+    ) -> tuple[
+        PyTree[Any] | None,
+        PyTree[Any] | None,
+        tuple[UnifiedAttachmentProjectionResult, ...],
+    ]:
+        if not self.unified_attachments:
+            return rigid_commands, soft_commands, ()
+
+        def route_case(
+            r_payload: PyTree[Any],
+            s_payload: PyTree[Any],
+            r_cmd: PyTree[Any] | None,
+            s_cmd: PyTree[Any] | None,
+            dt: Array,
+        ) -> tuple[
+            PyTree[Any] | None,
+            PyTree[Any] | None,
+            tuple[UnifiedAttachmentProjectionResult, ...],
+        ]:
+            r_side = self.rigid_port.unified_attachment_side_state(r_payload)
+            s_side = self.soft_port.unified_attachment_side_state(s_payload)
+            cur_r = r_cmd
+            cur_s = s_cmd
+            results: list[UnifiedAttachmentProjectionResult] = []
+            for attachment, rigid_left in zip(
+                self.unified_attachments,
+                self.unified_attachment_rigid_is_left,
+                strict=True,
+            ):
+                left_side = r_side if rigid_left else s_side
+                right_side = s_side if rigid_left else r_side
+                proj = attachment.project(left_side, right_side, dt, is_tgs=True)
+                r_pb = proj.left_pullback if rigid_left else proj.right_pullback
+                s_pb = proj.right_pullback if rigid_left else proj.left_pullback
+                cur_r = self.rigid_port.apply_unified_attachment_pullback(cur_r, r_pb, dt)
+                cur_s = self.soft_port.apply_unified_attachment_pullback(cur_s, s_pb, dt)
+                results.append(proj)
+            return cur_r, cur_s, tuple(results)
+
+        return _apply_casewise_hybrid(
+            route_case,
+            case_shape,
+            source.rigid,
+            source.soft,
+            rigid_commands,
+            soft_commands,
+            duration,
+        )
+
 
 __all__ = [
     "AbstractHybridPlantPort",
@@ -1966,6 +2856,7 @@ __all__ = [
     "AttachmentKinematics",
     "AttachmentWrenchCommand",
     "AttachmentWrenchRoute",
+    "DeformableAttachmentFrameBinding",
     "FrameWrench",
     "FloatingReducedRodPlantPort",
     "HybridResetEvidence",
@@ -1975,6 +2866,7 @@ __all__ = [
     "HybridRigidSoftState",
     "HybridRigidSoftStatus",
     "HybridStepEvidence",
+    "PreparedArticulatedLinkPlantPort",
     "PreparedReducedRodPlantPort",
     "RigidFrameAttachmentPlan",
     "RigidSoftAttachmentPlan",
