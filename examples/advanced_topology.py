@@ -74,3 +74,32 @@ print(
 )
 print("vineyard snapshots", len(vineyard.snapshots))
 print("local homology", local.homology.dimensions)
+
+vertices = phx.discretization.EntitySet("circle:vertices", 0, np.asarray([17]))
+edges = phx.discretization.EntitySet("circle:edges", 1, np.asarray([41]))
+attachment = phx.discretization.OrientedIncidence(
+    1,
+    vertices,
+    edges,
+    phx.sparse.EdgeRelation(
+        np.asarray([0, 0]), np.asarray([0, 0]), source_size=1, target_size=1
+    ),
+    np.asarray([-1, 1]),
+)
+circle = phx.discretization.CellComplexTopology((vertices, edges), (attachment,))
+stalk_ranks = ((1,), (1,))
+restrictions = (
+    phx.topology.IntegralSheafRestriction(1, 0, ((1,),)),
+    phx.topology.IntegralSheafRestriction(1, 1, ((-1,),)),
+)
+twisted = phx.topology.compute_integral_sheaf_cohomology(
+    circle, stalk_ranks, restrictions
+)
+assert phx.topology.verify_integral_sheaf_cohomology(
+    circle, stalk_ranks, restrictions, twisted
+)
+edge_degree = twisted.degree(1)
+(torsion,) = edge_degree.generators
+print("signed circle edge coordinates", edge_degree.coordinates)
+print("signed circle torsion cocycle", torsion.representative, "order", torsion.order)
+print("preimage of its multiple in vertex coordinates", torsion.coboundary_preimage)

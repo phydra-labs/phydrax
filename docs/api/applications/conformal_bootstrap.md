@@ -86,10 +86,48 @@ the convention-pinned DOZZ constant, principal-series Virasoro blocks, and
 finite momentum quadrature.
 
 `GlobalBlockPMPPlan` fits prepared derivative components on declared compact gap
-intervals. `HalfLineSOSWitness` reconstructs scalar or matrix polynomial
-identities of the form `P(x) = V^T Q0 V + x W^T Q1 W`; interval Gram
-certificates fail closed when strict positivity cannot be established.
-`certify_bootstrap_bound` additionally requires primal/dual, block-error, and
-spin-tail gates. Navigator studies retain every truncation-level interval and
-report convergence or explicit inconclusiveness. These claims remain scoped to
-their finite block approximation and declared bootstrap assumptions.
+intervals. `certify_pmp_continuum_positivity(program, functional, witnesses,
+resources=...)` proves the **polynomial parts** of those blocks are positive
+semidefinite on `x >= 0` if the supplied `HalfLineSOSWitness` matrices satisfy
+two conditions: both Grams are exact PSD, and
+`P(x) = V^T Q0 V + x W^T Q1 W` holds coefficient by coefficient in rational
+arithmetic. Each monomial basis is power-major, with consecutive matrix
+components for every power. Missing trailing coefficients count as zero.
+`ExactProofResources` bounds host exact work instead of admitting a tolerance.
+
+The receipt records the ordered blocks, the declared functional text, each SOS
+witness and its Gram proofs or negative directions, and the first exact
+coefficient disagreement per block when available. Block statuses are `proved`,
+`coefficient-disagreement`, `gram-refuted`, and `resource-refused`. A negative
+Gram direction refutes only that supplied representation; a coefficient
+disagreement also does not establish that the polynomial is negative. A
+resource refusal is not a mathematical conclusion. A program too large to
+allocate even receipt metadata raises `ExactProofResourceError`.
+
+`verify_pmp_continuum_positivity(program, functional, certificate, resources=...)`
+replays the receipt against the original program and declared functional,
+without running the Gram producer. A true replay result means the receipt's
+mathematical claim was checked, including a genuine refutation. Consumers must
+also check `certificate.continuum_positive` to use it as a positivity proof.
+Malformed or mismatched receipts and recorded refusals do not verify; a replay
+that itself exceeds the resource policy raises `ExactProofResourceError`.
+Tolerance-based receipts do not establish this claim.
+
+`certify_bootstrap_bound(program, functional, certificate, bound, ...)` takes an
+exact decimal `bound` and checks the source receipt, exact feasibility
+normalization `normalization · functional = 1`, and positive finite prefactors
+on the closed half-line. In particular, any pole at or above zero blocks
+promotion without invalidating SDPB interchange or the polynomial receipt.
+The bound must equal `objective · functional` exactly unless a separate
+`study_evidence_id` is provided. The latter identifies independent evidence for
+an external study quantity; replay cannot establish that quantity's value.
+
+Promotion also requires the declared primal/dual-gap, block-approximation, and
+spin-tail gates. `certified` means the exact finite-PMP objective passed these
+gates; `conditional` means the same feasibility and independent gates passed
+for an explicitly identified external study claim, not that its value was
+verified. `numerical-candidate` records a valid polynomial proof with a failed
+promotion gate; `inconclusive` means polynomial positivity was not established
+by replay. Neither a finite-PMP proof nor a conditional study is a proof about
+the underlying continuum CFT. Navigator studies independently retain all
+truncation-level intervals and report convergence or inconclusiveness.

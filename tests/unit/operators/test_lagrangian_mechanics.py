@@ -100,3 +100,36 @@ def test_euler_lagrange_rejects_mismatched_state_dimensions() -> None:
 
     with pytest.raises(ValueError, match="canonical dimensions must match"):
         phx.operators.euler_lagrange(trajectory, lagrangian)
+
+
+@pytest.mark.parametrize("include_configuration_factor", [False, True])
+def test_euler_lagrange_accepts_velocity_only_density(
+    include_configuration_factor: bool,
+) -> None:
+    _q_space, v_space, tangent, time = _oscillator_objects()
+    density_domain = tangent if include_configuration_factor else v_space
+
+    @density_domain.Function("v")
+    def lagrangian(v: Any) -> Any:
+        return 1.5 * jnp.dot(v, v)
+
+    @time.Function("t")
+    def trajectory(t: Any) -> Any:
+        return jnp.asarray([t**2])
+
+    residual = phx.operators.euler_lagrange(trajectory, lagrangian)
+    assert residual.deps == ("t",)
+    assert jnp.allclose(residual.func(0.5), jnp.asarray([6.0]))
+
+
+def test_euler_lagrange_rejects_same_sized_incompatible_state_coordinates() -> None:
+    v_space = phx.domain.HyperRectangle(
+        jnp.asarray([-1.0]), jnp.asarray([1.0]), label="v"
+    )
+    q_space = phx.domain.ScalarInterval(-1.0, 1.0, label="q")
+    tangent = phx.domain.ProductDomain(q_space, v_space)
+    time = phx.domain.TimeInterval(0.0, 1.0)
+    density = tangent.Function("q", "v")(lambda q, v: q + v[0] ** 2)
+    trajectory = time.Function("t")(lambda t: jnp.asarray([t]))
+    with pytest.raises(ValueError, match="Incompatible configuration and velocity"):
+        phx.operators.euler_lagrange(trajectory, density)

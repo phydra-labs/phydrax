@@ -7,9 +7,11 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import product
+from operator import mul
 
 import jax.numpy as jnp
 import numpy as np
@@ -19,6 +21,7 @@ from jax.typing import ArrayLike
 
 from .._fingerprint import canonical_fingerprint
 from ..linalg._exact import solve_exact
+from ..linalg._exact_proof_resources import ExactProofResources
 from ._exact_univariate import isolate_real_roots
 from ._system import SparsePolynomialSystem
 
@@ -31,6 +34,9 @@ _RATIONAL_BINARY64_TINY = Fraction(float(np.finfo(np.float64).tiny))
 type _Gaussian = tuple[Fraction, Fraction]
 type _Range = tuple[Fraction, Fraction]
 type _MultiIndex = tuple[tuple[int, int], ...]
+type _IntervalTerm = tuple[int, _MultiIndex, Fraction]
+_ZERO_RANGE = (Fraction(0), Fraction(0))
+_UNIT_RANGE = (Fraction(1), Fraction(1))
 
 
 def _outward_float(value: Fraction, /, *, upward: bool) -> float:
@@ -547,24 +553,148 @@ def _exact_alpha_norms(
     return squared[0], gamma_powers
 
 
-def _power_range(bounds: _Range, exponent: int, /) -> _Range:
+def _range_power(
+    value: Fraction, exponent: int, resources: ExactProofResources | None, /
+) -> Fraction:
+    if resources is None:
+        return value**exponent
+    result = Fraction(1)
+    while exponent:
+        if exponent & 1:
+            result = resources.multiply(result, value)
+        exponent >>= 1
+        if exponent:
+            value = resources.multiply(value, value)
+    return result
+
+
+def _power_range(
+    bounds: _Range, exponent: int, /, resources: ExactProofResources | None = None
+) -> _Range:
     lower, upper = bounds
     if exponent == 0:
-        return Fraction(1), Fraction(1)
+        return _UNIT_RANGE
+    if lower == upper:
+        value = _range_power(lower, exponent, resources)
+        return value, value
     if exponent % 2 == 0 and lower <= 0 <= upper:
-        return Fraction(0), max(-lower, upper) ** exponent
-    values = (lower**exponent, upper**exponent)
+        return Fraction(0), _range_power(max(-lower, upper), exponent, resources)
+    values = (
+        _range_power(lower, exponent, resources),
+        _range_power(upper, exponent, resources),
+    )
     return min(values), max(values)
 
 
-def _range_product(left: _Range, right: _Range, /) -> _Range:
+def _range_product(
+    left: _Range, right: _Range, /, resources: ExactProofResources | None = None
+) -> _Range:
+    multiply = mul if resources is None else resources.multiply
+    if left[0] == left[1] and right[0] == right[1]:
+        value = multiply(left[0], right[0])
+        return value, value
     products = (
-        left[0] * right[0],
-        left[0] * right[1],
-        left[1] * right[0],
-        left[1] * right[1],
+        multiply(left[0], right[0]),
+        multiply(left[0], right[1]),
+        multiply(left[1], right[0]),
+        multiply(left[1], right[1]),
     )
     return min(products), max(products)
+
+
+def _range_add(
+    left: _Range, right: _Range, /, resources: ExactProofResources | None = None
+) -> _Range:
+    if resources is None:
+        return left[0] + right[0], left[1] + right[1]
+    return resources.add(left[0], right[0]), resources.add(left[1], right[1])
+
+
+def _interval_terms(
+    equations: npt.NDArray[np.int32],
+    exponents: npt.NDArray[np.int32],
+    coefficients: Sequence[Fraction],
+    /,
+) -> Iterator[_IntervalTerm]:
+    for equation, term, coefficient in zip(
+        equations, range(exponents.shape[0]), coefficients, strict=True
+    ):
+        if coefficient:
+            yield (
+                int(equation),
+                tuple(
+                    (axis, int(power))
+                    for axis in range(exponents.shape[1])
+                    if (power := exponents[term, axis])
+                ),
+                coefficient,
+            )
+
+
+def _cached_power_range(
+    box: Sequence[_Range],
+    cache: dict[tuple[int, int], _Range],
+    variable: int,
+    exponent: int,
+    resources: ExactProofResources | None,
+    /,
+) -> _Range:
+    key = (variable, exponent)
+    if key not in cache:
+        cache[key] = _power_range(box[variable], exponent, resources)
+    return cache[key]
+
+
+def _polynomial_ranges(
+    terms: Iterable[_IntervalTerm],
+    equation_count: int,
+    value_box: Sequence[_Range],
+    derivative_box: Sequence[_Range] | None,
+    /,
+    resources: ExactProofResources | None = None,
+) -> tuple[list[_Range], dict[tuple[int, int], _Range]]:
+    """Sum exact monomial ranges for values and, optionally, first partials."""
+    values = [_ZERO_RANGE] * equation_count
+    derivatives: dict[tuple[int, int], _Range] = {}
+    value_powers: dict[tuple[int, int], _Range] = {}
+    derivative_powers: dict[tuple[int, int], _Range] = {}
+    for equation, powers, coefficient in terms:
+        value = (coefficient, coefficient)
+        for variable, exponent in powers:
+            factor = _cached_power_range(
+                value_box, value_powers, variable, exponent, resources
+            )
+            value = _range_product(value, factor, resources)
+        values[equation] = _range_add(values[equation], value, resources)
+        if derivative_box is None:
+            continue
+        factors = [
+            _cached_power_range(
+                derivative_box, derivative_powers, variable, exponent, resources
+            )
+            for variable, exponent in powers
+        ]
+        prefix = [(coefficient, coefficient)]
+        for factor in factors[:-1]:
+            prefix.append(_range_product(prefix[-1], factor, resources))
+        suffix = _UNIT_RANGE
+        for position in range(len(powers) - 1, -1, -1):
+            variable, exponent = powers[position]
+            power = Fraction(exponent)
+            partial = _cached_power_range(
+                derivative_box, derivative_powers, variable, exponent - 1, resources
+            )
+            partial = _range_product(partial, (power, power), resources)
+            partial = _range_product(prefix[position], partial, resources)
+            if position + 1 < len(powers):
+                partial = _range_product(partial, suffix, resources)
+            key = (equation, variable)
+            derivatives[key] = _range_add(
+                derivatives.get(key, _ZERO_RANGE), partial, resources
+            )
+            if position:
+                suffix = _range_product(factors[position], suffix, resources)
+    return values, derivatives
 
 
 def _exact_enclosures(
@@ -586,45 +716,21 @@ def _exact_enclosures(
     """
     support = system.support
     size = support.variable_count
-    residual = [Fraction(0)] * support.equation_count
-    jacobian: dict[tuple[int, int], tuple[Fraction, Fraction]] = {}
-    ranges: dict[tuple[int, int], _Range] = {}
-
-    def power_range(variable: int, exponent: int) -> _Range:
-        key = (variable, exponent)
-        if key not in ranges:
-            ranges[key] = _power_range(box[variable], exponent)
-        return ranges[key]
-
-    for equation, exponent, coefficient in zip(
-        np.asarray(support.equation_indices).tolist(),
-        np.asarray(support.exponents).tolist(),
-        np.asarray(system.coefficients).tolist(),
-        strict=True,
-    ):
-        scale = Fraction(float(coefficient))
-        active = [
-            (variable, int(power)) for variable, power in enumerate(exponent) if power
-        ]
-        value = scale
-        for variable, power in active:
-            value *= center[variable] ** power
-        residual[equation] += value
-        factors = [power_range(variable, power) for variable, power in active]
-        for position, (variable, power) in enumerate(active):
-            enclosure = (scale * power, scale * power)
-            for other, factor in enumerate(factors):
-                enclosure = _range_product(
-                    enclosure,
-                    power_range(variable, power - 1) if other == position else factor,
-                )
-            lower, upper = jacobian.get((equation, variable), (Fraction(0), Fraction(0)))
-            jacobian[equation, variable] = (lower + enclosure[0], upper + enclosure[1])
+    terms = _interval_terms(
+        np.asarray(support.equation_indices),
+        np.asarray(support.exponents),
+        tuple(
+            Fraction(float(value)) for value in np.asarray(system.coefficients).tolist()
+        ),
+    )
+    residual, jacobian = _polynomial_ranges(
+        terms, support.equation_count, [(value, value) for value in center], box
+    )
     residual_lower = np.asarray(
-        [_outward_float(value, upward=False) for value in residual], dtype=np.float64
+        [_outward_float(lower, upward=False) for lower, _ in residual], dtype=np.float64
     )
     residual_upper = np.asarray(
-        [_outward_float(value, upward=True) for value in residual], dtype=np.float64
+        [_outward_float(upper, upward=True) for _, upper in residual], dtype=np.float64
     )
     jacobian_lower = np.zeros((support.equation_count, size), dtype=np.float64)
     jacobian_upper = np.zeros_like(jacobian_lower)

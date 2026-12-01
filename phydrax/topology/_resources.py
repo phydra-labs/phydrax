@@ -18,7 +18,14 @@ class TopologyResourceError(RuntimeError):
 
 
 class TopologyResourcePolicy(StrictModule, NonTrainableState):
-    """Fail-closed resource limits for exact topology preprocessing."""
+    """Fail-closed resource limits for exact topology preprocessing.
+
+    Integral cellular cohomology counts cell slots and active fiber coordinates
+    against ``max_cells`` and signed nonzero restriction entries before cancellation
+    against ``max_boundary_nonzeros``. Reduction entries include dense transforms
+    and retained elementary operations, and the rational bit limit applies to exact
+    integer intermediates as well. The representative limit includes preimages.
+    """
 
     max_cells: int = eqx.field(static=True)
     max_boundary_nonzeros: int = eqx.field(static=True)

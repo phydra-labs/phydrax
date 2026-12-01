@@ -1,5 +1,5 @@
 {
-  "catalog_id": "feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d",
+  "catalog_id": "7007fa058050d698412b00dd19dfd7985e0ad4396c3d3fbf854a40ab492b5cb4",
   "declarations": [
     {
       "capability": "accelerator.csr-1d",
@@ -685,6 +685,30 @@
       ],
       "public_symbols": [
         "phydrax.acoustics.VibroacousticSystem"
+      ]
+    },
+    {
+      "capability": "algebraic.branch-continuation",
+      "declaration_id": "7ac139f91dbcc76264caa8f5ed42cc3ea834d1d51e72cc094b97aa3ffa225793",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/guides_polynomial_systems.md"
+      ],
+      "domain_maturity": "bounded-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "one-regular-real-polynomial-branch-one-parameter"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "no-all-roots-completeness"
+      ],
+      "owner": "phydrax.algebraic",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.algebraic.track_polynomial_branch"
       ]
     },
     {
@@ -39739,6 +39763,30 @@
       "public_symbols": []
     },
     {
+      "capability": "conformal-bootstrap.half-line-witness",
+      "declaration_id": "4885d43e54bf81e8a4d68767b67994474343e9414fc125a365b143e43ed3cf9b",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/api/applications/conformal_bootstrap.md"
+      ],
+      "domain_maturity": "bounded-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "exact-decimal-polynomial-identity-and-rational-gram-replay"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "not-a-continuum-cft-exclusion"
+      ],
+      "owner": "phydrax.applications.conformal_bootstrap",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.applications.conformal_bootstrap.certify_pmp_continuum_positivity"
+      ]
+    },
+    {
       "capability": "conformal-bootstrap.sdpb-provider",
       "declaration_id": "432833e45359b3e42cd1a19e4fd85e18216f371b9c72836923a136b4e5e04be3",
       "dependencies": [],
@@ -45346,6 +45394,30 @@
       "public_symbols": []
     },
     {
+      "capability": "linalg.exact-psd",
+      "declaration_id": "8097eb0c4679208bdd486995f6241c1ac97940484e17131f8eb6b2558be81a2b",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/api/linalg.md"
+      ],
+      "domain_maturity": "bounded-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "bounded-exact-rational-gram-or-negative-direction"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "not-an-interval-family-proof"
+      ],
+      "owner": "phydrax.linalg",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.linalg.certify_exact_psd"
+      ]
+    },
+    {
       "capability": "linalg.singular-subspaces",
       "declaration_id": "b7a6e0d79d07b24299746548a0438c1381085001362152502b887779706c7a7f",
       "dependencies": [],
@@ -45530,6 +45602,30 @@
         }
       ],
       "public_symbols": []
+    },
+    {
+      "capability": "linalg.solve-enclosure",
+      "declaration_id": "8d2dd32f6fd34bd620ea4b2a99ea8f76404978c75a72c85db0f6889d9d65b320",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/api/linalg.md"
+      ],
+      "domain_maturity": "bounded-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "bounded-real-dense-lu-componentwise-family"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "no-matrix-free-or-complex-proof"
+      ],
+      "owner": "phydrax.linalg",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.linalg.certify_linear_solve_enclosure"
+      ]
     },
     {
       "capability": "magnetic-resonance.epr.exact-single-crystal",
@@ -45881,6 +45977,30 @@
       ],
       "public_symbols": [
         "phydrax.materials.SpatialICMEModel"
+      ]
+    },
+    {
+      "capability": "mechanics.noether-balance",
+      "declaration_id": "a87de4b1d6a02557194a2f50a9c19d4c972f6c2d988f651d272844ee171f3ea1",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/guides_mechanics.md"
+      ],
+      "domain_maturity": "bounded-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "declared-continuous-point-symmetry-balance"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "not-symmetry-discovery"
+      ],
+      "owner": "phydrax.operators.mechanics",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.operators.mechanics.noether_balance"
       ]
     },
     {
@@ -51327,6 +51447,30 @@
         }
       ],
       "public_symbols": []
+    },
+    {
+      "capability": "metrix.stereographic-space-form",
+      "declaration_id": "1b51787e54c8dfd41afaab8123f3e0a802f8de3e21d10b97cad5ef03bffb9b40",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/api/metrix/intrinsic_geometry.md"
+      ],
+      "domain_maturity": "bounded-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "signed-curvature-intrinsic-distance-in-fixed-chart"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "no-global-positive-curvature-logarithm"
+      ],
+      "owner": "phydrax.metrix",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.metrix.StereographicSpaceForm"
+      ]
     },
     {
       "capability": "multiregion-surface.geometry",
@@ -62049,6 +62193,30 @@
         }
       ],
       "public_symbols": []
+    },
+    {
+      "capability": "topology.integral-sheaf-cohomology",
+      "declaration_id": "4599dd6ac3ce7dfd0a0cf140fa81aeac4c6c828fe14d60ae0b4c15adeaa2f9fb",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [
+        "docs/guides_advanced_topology.md"
+      ],
+      "domain_maturity": "bounded-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "finite-cellular-free-integral-stalks"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "not-arbitrary-site-descent"
+      ],
+      "owner": "phydrax.topology",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.topology.compute_integral_sheaf_cohomology"
+      ]
     },
     {
       "capability": "tribology.mass-conserving-ehl",

@@ -41,6 +41,7 @@ isometric transport.
 |---|---|---|---|
 | `EuclideanManifold` | Euclidean/Hermitian product | Addition | Identity; exact and parallel |
 | `SphereManifold` | Induced Euclidean | Normalize `x + v` | Destination tangent projection |
+| `StereographicSpaceForm` | Origin-normalized conformal metric of signed curvature | Exact chart exponential | Exact parallel transport on the admitted shortest arc |
 | `StiefelManifold` | Induced Frobenius | Reduced QR with deterministic signs | Destination tangent projection |
 | `GrassmannManifold` | Induced quotient metric | Reduced QR representative | Destination horizontal projection |
 | `ObliqueManifold` | Product of induced sphere metrics | Normalize each column | Destination tangent projection |
@@ -114,6 +115,19 @@ manifolds is explicit through [`ParameterGeometry`](../optim.md#parameter-pytree
 ---
 
 ::: phydrax.metrix.HyperboloidManifold
+
+---
+
+::: phydrax.metrix.StereographicSpaceForm
+
+Its signed curvature is a dynamic scalar, not part of the structural manifold
+ID. The metric is normalized to the Euclidean metric at the chart origin for
+all curvatures. The chart on negative curvature admits `x` strictly inside
+`2 / sqrt(-K)` and has twice the coordinate scale of `PoincareBallManifold`
+at the same sectional curvature. On positive curvature it uses finite chart
+coordinates, not the embedded points of `SphereManifold`. See
+[signed curvature fitting](intrinsic_geometry.md#fit-signed-curvature-in-fixed-chart-coordinates)
+for the ball, pole, and cut-locus limitations.
 
 ---
 

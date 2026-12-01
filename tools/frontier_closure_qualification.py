@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import json
+from fractions import Fraction
+from functools import partial
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +39,93 @@ from phydrax.operators.quantum.lattice import (
 from phydrax.optics import wave
 from phydrax.particle_physics import integrate_native_rge, NativeSpectrumModelPlan
 from phydrax.qualification import frontier_closure_obligations
+
+
+def _qualify_pmp() -> tuple[dict[str, bool], dict[str, object]]:
+    prefactor = cb.DampedRationalPrefactor("1", "1")
+    diagonal = cb.PolynomialMatrixBlock(
+        prefactor, [[[["1", "1"]], [["0"]]], [[["0"]], [["1", "1"]]]]
+    )
+    rank_one = cb.PolynomialMatrixBlock(prefactor, (((("1", "4", "4"),),),))
+    negative = cb.PolynomialMatrixBlock(prefactor, (((("1", "-1e-41"),),),))
+    witnesses = (
+        cb.HalfLineSOSWitness(
+            (("1", "0"), ("0", "1")),
+            (("1", "0"), ("0", "1")),
+            matrix_dimension=2,
+        ),
+        cb.HalfLineSOSWitness((("1", "2"), ("2", "4")), (("0",),)),
+        cb.HalfLineSOSWitness((("1",),), (("0",),)),
+    )
+    programs = tuple(
+        cb.ConformalPolynomialMatrixProgram(
+            ("0",),
+            ("1",),
+            (block,),
+            frontend_id="qualification-control",
+            frontend_precision_bits=128,
+        )
+        for block in (diagonal, rank_one, negative)
+    )
+    functional = ("1",)
+    prove = cb.certify_pmp_continuum_positivity
+    replay = cb.verify_pmp_continuum_positivity
+    diagonal_receipt, rank_one_receipt, negative_receipt = (
+        prove(program, functional, (witness,))
+        for program, witness in zip(programs, witnesses, strict=True)
+    )
+    promote = partial(
+        cb.certify_bootstrap_bound,
+        primal_dual_gap=0.0,
+        maximum_primal_dual_gap=0.0,
+        block_error_bound=0.0,
+        maximum_block_error=0.0,
+        spin_tail_certified=True,
+    )
+    rank_one_bound = promote(programs[1], functional, rank_one_receipt, "0")
+    rank_one_proof = rank_one_receipt.blocks[0].constant_proof
+    rank = len(rank_one_proof.factor_rows) if rank_one_proof is not None else None
+    negative_bound = promote(programs[2], functional, negative_receipt, "0")
+    disagreement = negative_receipt.blocks[0].disagreement
+    negative_point = 2 * 10**41
+    negative_value = 1 + Fraction("-1e-41") * negative_point
+    return (
+        {
+            "diagonal_pmp_polynomial_part_replayed": (
+                diagonal_receipt.continuum_positive
+                and replay(programs[0], functional, diagonal_receipt)
+            ),
+            "rank_one_pmp_objective_certified": (
+                rank_one_receipt.continuum_positive
+                and rank == 1
+                and rank_one_bound.status == "certified"
+            ),
+            "tiny_negative_pmp_tail_rejected_at_promotion": (
+                not negative_receipt.continuum_positive
+                and disagreement is not None
+                and disagreement.difference == Fraction("-1e-41")
+                and negative_value < 0
+                and negative_bound.status == "inconclusive"
+                and negative_bound.failed_gates == ("polynomial-positivity",)
+            ),
+        },
+        {
+            "diagonal_certificate_id": diagonal_receipt.certificate_id,
+            "rank_one_certificate_id": rank_one_receipt.certificate_id,
+            "rank_one_gram_rank": rank,
+            "rank_one_bound_status": rank_one_bound.status,
+            "rank_one_failed_gates": rank_one_bound.failed_gates,
+            "negative_certificate_id": negative_receipt.certificate_id,
+            "negative_block_status": negative_receipt.blocks[0].status,
+            "negative_coefficient_difference": (
+                str(disagreement.difference) if disagreement is not None else None
+            ),
+            "negative_evaluation_point": str(negative_point),
+            "negative_polynomial_value": str(negative_value),
+            "negative_bound_status": negative_bound.status,
+            "negative_failed_gates": negative_bound.failed_gates,
+        },
+    )
 
 
 def run_qualification() -> dict[str, object]:
@@ -92,28 +181,7 @@ def run_qualification() -> dict[str, object]:
         )
     )
     expected_level_one = ((0.7 + 0.1 - 0.2) * (0.7 + 0.3 - 0.4)) / 1.4
-    polynomial = cb.PolynomialMatrixBlock(
-        cb.DampedRationalPrefactor("1", "1"),
-        [[[["1", "1"]], [["0"]]], [[["0"]], [["1", "1"]]]],
-    )
-    pmp = cb.ConformalPolynomialMatrixProgram(
-        ("0",),
-        ("1",),
-        (polynomial,),
-        frontend_id="qualification-control",
-        frontend_precision_bits=128,
-    )
-    continuum = cb.certify_pmp_continuum_positivity(
-        pmp,
-        ("1",),
-        (
-            cb.HalfLineSOSWitness(
-                (("1", "0"), ("0", "1")),
-                (("1", "0"), ("0", "1")),
-                matrix_dimension=2,
-            ),
-        ),
-    )
+    pmp_checks, pmp_evidence = _qualify_pmp()
 
     generator = np.random.default_rng(11)
     raw = generator.normal(size=(8, 8)) + 1j * generator.normal(size=(8, 8))
@@ -256,7 +324,7 @@ def run_qualification() -> dict[str, object]:
         "virasoro_level_one_error": float(
             abs(complex(virasoro.coefficients[1]) - expected_level_one)
         ),
-        "continuum_pmp_positive": continuum.continuum_positive,
+        **pmp_checks,
         "pfaffian_determinant_residual": float(pfaffian.determinant_identity_residual),
         "maximum_ricci_norm": float(np.max(np.asarray(ricci.ricci_norms))),
         "canonical_projective_variety": bool(quintic.accepted),
@@ -277,7 +345,7 @@ def run_qualification() -> dict[str, object]:
         and criteria["interval_psd_margin"] > 0.0
         and criteria["irrep_covariance_residual"] < 1e-10
         and criteria["virasoro_level_one_error"] < 1e-12
-        and criteria["continuum_pmp_positive"]
+        and all(pmp_checks.values())
         and criteria["pfaffian_determinant_residual"] < 1e-8
         and criteria["maximum_ricci_norm"] < 1e-12
         and criteria["canonical_projective_variety"]
@@ -292,6 +360,7 @@ def run_qualification() -> dict[str, object]:
     return {
         "kind": "computational-frontier-closure-qualification",
         "criteria": criteria,
+        "pmp_evidence": pmp_evidence,
         "successful": successful,
         "claim": "bounded-native-closure-evidence-with-explicit-permanent-scientific-nonclaims",
     }

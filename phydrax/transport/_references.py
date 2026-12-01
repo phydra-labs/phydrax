@@ -11,7 +11,11 @@ from ..integration._targets import (
     DiscreteMeasureTarget,
     WeightedSampleTarget,
 )
-from ._costs import AbstractGroundCost
+from ._costs import (
+    _require_intrinsic_cost_revision,
+    AbstractGroundCost,
+    IntrinsicSquaredDistanceCost,
+)
 from ._divergence import SinkhornDivergenceResult
 from ._measure import _FiniteTransportMeasure, EventEncoder, lower_transport_measure
 from ._problem import DiscreteTransportProblem
@@ -30,6 +34,7 @@ class PreparedSinkhornReference(StrictModule):
     solver: AbstractBalancedTransportSolver
     target_self: AbstractBalancedTransportPlan
     mass_tolerance: float
+    _intrinsic_cost_revision: IntrinsicSquaredDistanceCost | None = None
 
 
 def prepare_sinkhorn_reference(
@@ -69,6 +74,9 @@ def prepare_sinkhorn_reference(
         solver=solver,
         target_self=target_self,
         mass_tolerance=float(mass_tolerance),
+        _intrinsic_cost_revision=(
+            cost if isinstance(cost, IntrinsicSquaredDistanceCost) else None
+        ),
     )
 
 
@@ -87,6 +95,11 @@ def sinkhorn_divergence_against(
     """Evaluate Sinkhorn divergence against one prepared fixed target."""
     if not isinstance(reference, PreparedSinkhornReference):
         raise TypeError("reference must be a PreparedSinkhornReference.")
+    target_self_value = _require_intrinsic_cost_revision(
+        reference.cost,
+        reference._intrinsic_cost_revision,
+        reference.target_self.regularized_objective(),
+    )
     source_measure = lower_transport_measure(
         source,
         encoder=encoder,
@@ -109,7 +122,7 @@ def sinkhorn_divergence_against(
     value = (
         cross.regularized_objective()
         - 0.5 * source_self.regularized_objective()
-        - 0.5 * reference.target_self.regularized_objective()
+        - 0.5 * target_self_value
     )
     return SinkhornDivergenceResult(
         value=value,

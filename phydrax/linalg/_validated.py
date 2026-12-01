@@ -2,16 +2,21 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
-"""Host-only decimal interval arithmetic and strict positivity certificates."""
+"""Host-only decimal interval arithmetic and sufficient positivity certificates."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import (
+    Context,
     Decimal,
+    DecimalException,
+    getcontext,
     InvalidOperation,
     localcontext,
+    MAX_PREC,
+    Overflow,
     ROUND_CEILING,
     ROUND_FLOOR,
 )
@@ -35,6 +40,25 @@ def _decimal(value: DecimalLike, /) -> Decimal:
     return result
 
 
+def _validate_precision(precision: int, /) -> None:
+    if isinstance(precision, bool) or not isinstance(precision, int):
+        raise TypeError("Decimal interval precision must be an integer.")
+    if precision < 18:
+        raise ValueError("Decimal interval precision must be at least 18 digits.")
+    if precision > MAX_PREC:
+        raise ValueError("Decimal interval precision exceeds the decimal maximum.")
+
+
+def _directed_context(precision: int, rounding: str, /) -> Context:
+    context = getcontext().copy()
+    context.prec = precision
+    context.rounding = rounding
+    # Directed overflow can return a finite endpoint. It must not earn a proof.
+    context.traps[Overflow] = True
+    context.traps[InvalidOperation] = True
+    return context
+
+
 def _directed_binary(
     left: Decimal,
     right: Decimal,
@@ -43,17 +67,15 @@ def _directed_binary(
     rounding: str,
     /,
 ) -> Decimal:
-    with localcontext() as context:
-        context.prec = precision
-        context.rounding = rounding
-        if operation == "add":
-            return left + right
-        if operation == "subtract":
-            return left - right
-        if operation == "multiply":
-            return left * right
-        if operation == "divide":
-            return left / right
+    context = _directed_context(precision, rounding)
+    if operation == "add":
+        return context.add(left, right)
+    if operation == "subtract":
+        return context.subtract(left, right)
+    if operation == "multiply":
+        return context.multiply(left, right)
+    if operation == "divide":
+        return context.divide(left, right)
     raise ValueError("Unknown directed decimal operation.")
 
 
@@ -74,22 +96,20 @@ class DecimalInterval:
         *,
         precision: int = 80,
     ) -> None:
+        _validate_precision(precision)
         lower_ = _decimal(lower)
         upper_ = lower_ if upper is None else _decimal(upper)
-        precision_ = int(precision)
-        if precision_ < 18:
-            raise ValueError("Decimal interval precision must be at least 18 digits.")
         if lower_ > upper_:
             raise ValueError("Decimal interval endpoints must be ordered.")
         content = {
             "kind": "decimal-interval",
             "lower": str(lower_),
             "upper": str(upper_),
-            "precision": precision_,
+            "precision": precision,
         }
         object.__setattr__(self, "lower", lower_)
         object.__setattr__(self, "upper", upper_)
-        object.__setattr__(self, "precision", precision_)
+        object.__setattr__(self, "precision", precision)
         object.__setattr__(self, "interval_id", canonical_fingerprint(content))
 
     @classmethod
@@ -115,7 +135,7 @@ class DecimalInterval:
         return self.lower <= resolved <= self.upper
 
     def abs_upper(self) -> Decimal:
-        return max(abs(self.lower), abs(self.upper))
+        return max(self.lower.copy_abs(), self.upper.copy_abs())
 
     def _coerce(self, other: DecimalInterval | DecimalLike, /) -> DecimalInterval:
         if isinstance(other, DecimalInterval):
@@ -123,7 +143,9 @@ class DecimalInterval:
         return DecimalInterval.point(other, precision=self.precision)
 
     def __neg__(self) -> DecimalInterval:
-        return DecimalInterval(-self.upper, -self.lower, precision=self.precision)
+        return DecimalInterval(
+            self.upper.copy_negate(), self.lower.copy_negate(), precision=self.precision
+        )
 
     def __add__(self, other: DecimalInterval | DecimalLike) -> DecimalInterval:
         rhs = self._coerce(other)
@@ -216,7 +238,13 @@ class DecimalInterval:
 
 @dataclass(frozen=True, slots=True)
 class IntervalPSDCertificate:
-    """Strict diagonal-dominance certificate for a symmetric interval matrix."""
+    """Gershgorin evidence for symmetric realizations of matching entry boxes.
+
+    ``symmetric`` checks that mirrored boxes match, not that independent choices
+    from them will be symmetric. A negative ``lower_margin`` is inconclusive;
+    zero proves PSD when the boxes match, and a positive margin bounds the
+    smallest eigenvalue away from zero.
+    """
 
     dimension: int
     lower_margin: Decimal
@@ -232,12 +260,13 @@ def certify_interval_psd(
     *,
     precision: int = 80,
 ) -> IntervalPSDCertificate:
-    """Certify PSD by a rigorous Gershgorin lower bound.
+    """Bound every symmetric realization of matching boxes by Gershgorin.
 
-    This intentionally abstains for PSD matrices that are not certifiable by strict
-    interval diagonal dominance. It never upgrades an inconclusive matrix.
+    Off-diagonal radii round upward and subtracting them rounds downward.
+    This sufficient test can abstain even when the family is PSD.
     """
 
+    _validate_precision(precision)
     rows = tuple(tuple(row) for row in matrix)
     dimension = len(rows)
     if dimension == 0 or any(len(row) != dimension for row in rows):
@@ -257,17 +286,22 @@ def certify_interval_psd(
         for i in range(dimension)
         for j in range(dimension)
     )
-    margins: list[Decimal] = []
-    for i in range(dimension):
-        radius = sum(
-            (values[i][j].abs_upper() for j in range(dimension) if j != i),
-            Decimal(0),
-        )
-        with localcontext() as context:
-            context.prec = precision
-            context.rounding = ROUND_FLOOR
-            margins.append(values[i][i].lower - radius)
-    lower_margin = min(margins)
+    ceiling = _directed_context(precision, ROUND_CEILING)
+    floor = _directed_context(precision, ROUND_FLOOR)
+    lower_margin = Decimal("Infinity")
+    try:
+        for i, row in enumerate(values):
+            radius = Decimal(0)
+            for j, entry in enumerate(row):
+                if i != j:
+                    radius = ceiling.add(radius, entry.abs_upper())
+            lower_margin = min(lower_margin, floor.subtract(row[i].lower, radius))
+    except DecimalException as error:
+        raise ValueError(
+            "Interval PSD bounds could not be computed with finite arithmetic."
+        ) from error
+    if not lower_margin.is_finite():
+        raise ValueError("Interval PSD bounds must be finite.")
     positive = symmetric and lower_margin >= 0
     content = {
         "kind": "interval-psd-certificate",
@@ -275,7 +309,7 @@ def certify_interval_psd(
         "lower_margin": str(lower_margin),
         "symmetric": symmetric,
         "positive_semidefinite": positive,
-        "precision": int(precision),
+        "precision": precision,
         "matrix": [
             [[str(value.lower), str(value.upper)] for value in row] for row in values
         ],
@@ -285,7 +319,7 @@ def certify_interval_psd(
         lower_margin,
         symmetric,
         positive,
-        int(precision),
+        precision,
         canonical_fingerprint(content),
     )
 
@@ -299,6 +333,7 @@ def evaluate_interval_polynomial(
 ) -> DecimalInterval:
     """Evaluate ascending-order coefficients by outward-rounded Horner iteration."""
 
+    _validate_precision(precision)
     values = tuple(coefficients)
     if not values:
         raise ValueError("Interval polynomial coefficients must be non-empty.")

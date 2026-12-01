@@ -214,7 +214,12 @@ def _rotated_squares_roots(a: float, b: float) -> list[tuple[Any, Any]]:
 
 def _inside(value: Any, lower: Fraction, upper: Fraction) -> bool:
     with mpmath.workdps(60):
-        return mpmath.mpf(lower) <= value <= mpmath.mpf(upper)
+        # The endpoints are exact dyadics; scaling by their powers-of-two
+        # denominators preserves the oracle precision without a float cast.
+        return (
+            lower.numerator <= value * lower.denominator
+            and value * upper.denominator <= upper.numerator
+        )
 
 
 def _roots_in_box(

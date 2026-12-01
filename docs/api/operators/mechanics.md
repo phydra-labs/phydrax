@@ -14,6 +14,19 @@ examples, and the distinction between residual, energy, and action formulations.
 
 ::: phydrax.operators.euler_lagrange
 
+## Declared Noether balance
+
+The charge uses the convention $J=p\cdot(\eta-v\tau)+L\tau-B$. For pure time
+translation with no boundary term, this is $-H$. The observed rate separates
+the variational symmetry defect, the Euler–Lagrange residual contribution, and
+physical forcing. These pointwise terms do not certify global conservation.
+
+::: phydrax.operators.noether_balance
+
+::: phydrax.operators.NoetherBalance
+
+::: phydrax.operators.NoetherBalanceTerms
+
 ## Hamiltonian mechanics
 
 ::: phydrax.operators.canonical_hamiltonian_vector_field

@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from itertools import combinations
+from typing import NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -17,7 +18,7 @@ from scipy.spatial import Delaunay
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
-from ..discretization import CellComplexTopology
+from ..discretization import CellComplexTopology, OrientedIncidence
 from ..discretization._cell_complex import simplicial_cell_complex
 from ..typing import checked
 from ._coefficients import PrimeField
@@ -856,6 +857,36 @@ def _matmul_mod(left: np.ndarray, right: np.ndarray, modulus: int, /) -> np.ndar
     return result
 
 
+class _SheafOccurrence(NamedTuple):
+    slot: int
+    lower: int
+    upper: int
+    sign: int
+
+
+def _cellular_sheaf_occurrences(
+    incidence: OrientedIncidence, /
+) -> Iterator[_SheafOccurrence]:
+    """The ordered active slots of one incidence, without collapsing parallel routes."""
+    relation = incidence.relation
+    valid = np.asarray(relation.valid)
+    lower = np.asarray(relation.source_indices)
+    upper = np.asarray(relation.target_indices)
+    signs = np.asarray(incidence.signs)
+    for slot, active in enumerate(valid):
+        if active:
+            yield _SheafOccurrence(
+                slot, int(lower[slot]), int(upper[slot]), int(signs[slot])
+            )
+
+
+def _validate_sheaf_restriction_shape(
+    shape: tuple[int, ...], upper_rank: int, lower_rank: int, /
+) -> None:
+    if shape != (upper_rank, lower_rank):
+        raise ValueError("Sheaf restriction matrix has incompatible stalk dimensions.")
+
+
 def _cellular_sheaf_route_maps(
     topology: CellComplexTopology,
     restrictions: tuple[np.ndarray, ...],
@@ -864,13 +895,13 @@ def _cellular_sheaf_route_maps(
     route_maps = []
     cursor = 0
     for incidence in topology.incidences:
-        valid = np.asarray(incidence.relation.valid, dtype=np.bool_)
-        degree_maps = {}
-        for route in range(incidence.relation.capacity):
-            if valid[route]:
-                degree_maps[route] = restrictions[cursor]
-            cursor += 1
-        route_maps.append(degree_maps)
+        route_maps.append(
+            {
+                slot: restrictions[cursor + slot]
+                for slot, _, _, _ in _cellular_sheaf_occurrences(incidence)
+            }
+        )
+        cursor += incidence.relation.capacity
     return tuple(route_maps)
 
 
@@ -894,19 +925,13 @@ def _cellular_sheaf_differentials(
             (totals[incidence.degree], totals[incidence.degree - 1]),
             dtype=np.int64,
         )
-        valid = np.asarray(incidence.relation.valid, dtype=np.bool_)
         degree_maps = route_maps[incidence.degree - 1]
-        for route in range(incidence.relation.capacity):
-            if valid[route]:
-                lower = int(incidence.relation.source_indices[route])
-                upper = int(incidence.relation.target_indices[route])
-                block = (
-                    slice(upper_offsets[upper], upper_offsets[upper + 1]),
-                    slice(lower_offsets[lower], lower_offsets[lower + 1]),
-                )
-                matrix[block] = (
-                    matrix[block] + int(incidence.signs[route]) * degree_maps[route]
-                ) % modulus
+        for slot, lower, upper, sign in _cellular_sheaf_occurrences(incidence):
+            block = (
+                slice(upper_offsets[upper], upper_offsets[upper + 1]),
+                slice(lower_offsets[lower], lower_offsets[lower + 1]),
+            )
+            matrix[block] = (matrix[block] + sign * degree_maps[slot]) % modulus
         differentials.append(matrix)
     return tuple(differentials)
 
@@ -965,23 +990,14 @@ class CellularSheaf(StrictModule, NonTrainableState):
             raise ValueError(
                 "Cellular sheaf requires one restriction matrix per incidence route."
             )
-        cursor = 0
-        for incidence in topology.incidences:
-            valid = np.asarray(incidence.relation.valid, dtype=np.bool_)
-            lower = np.asarray(incidence.relation.source_indices)
-            upper = np.asarray(incidence.relation.target_indices)
-            for route in range(incidence.relation.capacity):
-                matrix = maps[cursor]
-                if valid[route] and matrix.shape != (
-                    int(dimensions[incidence.degree][upper[route]]),
-                    int(dimensions[incidence.degree - 1][lower[route]]),
-                ):
-                    raise ValueError(
-                        "Sheaf restriction matrix has incompatible stalk dimensions."
-                    )
-                cursor += 1
-
         route_maps = _cellular_sheaf_route_maps(topology, maps)
+        for incidence, degree_maps in zip(topology.incidences, route_maps, strict=True):
+            for slot, lower, upper, _ in _cellular_sheaf_occurrences(incidence):
+                _validate_sheaf_restriction_shape(
+                    degree_maps[slot].shape,
+                    int(dimensions[incidence.degree][upper]),
+                    int(dimensions[incidence.degree - 1][lower]),
+                )
         differentials = _cellular_sheaf_differentials(
             topology, dimensions, route_maps, field.modulus
         )

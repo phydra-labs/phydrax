@@ -97,6 +97,14 @@ from ._integral import (
     IntegralHomologyDegree,
     IntegralHomologyResult,
 )
+from ._integral_sheaf import (
+    compute_integral_sheaf_cohomology,
+    IntegralSheafCohomologyDegree,
+    IntegralSheafCohomologyResult,
+    IntegralSheafGenerator,
+    IntegralSheafRestriction,
+    verify_integral_sheaf_cohomology,
+)
 from ._maps import (
     CellularChainContraction,
     CellularChainMap,
@@ -202,6 +210,10 @@ __all__ = [
     "InducedTopologyMap",
     "IntegralHomologyDegree",
     "IntegralHomologyResult",
+    "IntegralSheafCohomologyDegree",
+    "IntegralSheafCohomologyResult",
+    "IntegralSheafGenerator",
+    "IntegralSheafRestriction",
     "LocalHomologyReport",
     "MappingConeResult",
     "MonotoneZigzagIntervals",
@@ -242,6 +254,7 @@ __all__ = [
     "compute_homology",
     "compute_induced_topology_map",
     "compute_integral_homology",
+    "compute_integral_sheaf_cohomology",
     "compute_mapping_cone_homology",
     "compute_persistence",
     "compute_persistent_cohomology",
@@ -263,4 +276,5 @@ __all__ = [
     "persistence_image",
     "total_persistence",
     "upper_star_filtration",
+    "verify_integral_sheaf_cohomology",
 ]

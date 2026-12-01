@@ -102,10 +102,57 @@ assert jnp.allclose(
 assert jnp.allclose(el_residual.func(0.4), jnp.asarray([0.0]), atol=1e-10)
 ```
 
-The Lagrangian must be real and scalar-valued at each point. The configuration and
-velocity factors must have equal dimensions. The implementation differentiates the
-scalar density with respect to **state values**; `grad(L, var="q")` would instead mean
-differentiation with respect to an independent domain coordinate.
+The Lagrangian must be real and scalar-valued at each point. Configuration and
+velocity have compatible coordinate schemas; a scalar is not a length-one
+vector. If the Lagrangian is independent of configuration, its configuration
+gradient is zero, even when the configuration factor is not present.
+`grad(L, var="q")` takes the partial derivative in state space before any
+substitution of the trajectory.
+
+## Declared point symmetries and Noether balance
+
+`noether_balance` takes a trajectory, an analytic or learned Lagrangian, and an
+explicit declaration of an infinitesimal point transformation
+$(\tau(t,q),\eta(t,q))$. Use a scalar time generator $\tau$, a configuration
+generator $\eta$ with the same event shape as $q$, and optionally a scalar
+boundary term $B(t,q)$ and a generalized force $Q$. A generator or boundary term
+can depend on configuration, time, or unchanged trajectory parameters, but not
+velocity. An autonomous $L$ needs no time coordinate on its domain.
+
+With $v=\dot q$, $p=L_v$, $\xi=\eta-v\tau$, and $r=\dot p-L_q-Q$, the charge and
+its pointwise rate are
+
+$$
+J=p\cdot\xi+L\tau-B,
+\qquad
+\dot J=\underbrace{S}_{\text{symmetry defect}}
+       +\underbrace{r\cdot\xi}_{\text{equation contribution}}
+       +\underbrace{Q\cdot\xi}_{\text{force contribution}},
+$$
+
+where
+
+$$
+S=L_t\tau+L_q\cdot\eta+p\cdot(\dot\eta-v\dot\tau)+L\dot\tau-\dot B.
+$$
+
+Dots in $S$ differentiate the pulled-back fields along the trajectory. The
+charge rate is differentiated independently of the three right-hand terms.
+For pure time translation ($\tau=1$, $\eta=0$, $B=0$), $J=L-p\cdot v=-H$;
+explicit time dependence contributes $S=L_t$.
+
+Use `observation.charge` as a scalar `DomainFunction`, or call
+`observation.evaluate(*coordinates)` in `observation.deps` order for the charge,
+its rate, and all three contributions. The charge does not use force or
+acceleration. The full balance requires second derivatives of the trajectory
+and Lagrangian, so only apply it on smooth segments, not at jumps or impacts.
+See the [Galilean boost example](cookbook/mechanics.md#galilean-boost-on-a-forced-and-off-shell-path)
+for the same changing charge on a forced solution and on an unforced trial path
+that does not satisfy the equations of motion.
+
+Agreement of the pointwise balance is not a proof of global symmetry or
+conservation. Phydrax does not discover generators, gauge terms, or field-theoretic
+currents.
 
 ## Hamiltonian mechanics
 
@@ -292,4 +339,4 @@ The current API covers continuous-time canonical mechanics and explicit
 noncanonical Poisson structures, including validated brackets, Hamiltonian vector
 fields, and operator adapters. Deferred topics include Legendre-transform
 inversion, singular Lagrangians, Dirac constraints, variational integrators, and
-automatic Noether currents.
+automatic discovery of symmetry generators or field-theoretic currents.

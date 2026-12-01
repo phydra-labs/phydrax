@@ -204,3 +204,73 @@ For trajectory mechanics, construct `euler_lagrange(...)` or
 `phx.conditions.Residual`, select an explicit `phx.integration` source, and evaluate
 it with `phx.terms.ResidualPenalty`. See
 [Lagrangian and Hamiltonian mechanics](../guides_mechanics.md).
+
+## Galilean boost on a forced and off-shell path
+
+For the free-particle law $L(v)=mv^2/2$, a Galilean boost has
+$\tau=0$, $\eta=t$, and boundary term $B=mq$. The charge is
+$J=m(tv-q)$ and the symmetry defect vanishes for any smooth trial path.
+Use the accelerating path $q(t)=t^2$ with $m=3$:
+
+```python
+import jax.numpy as jnp
+import phydrax as phx
+
+time = phx.domain.TimeInterval(0.0, 1.0)
+position = phx.domain.HyperRectangle(jnp.array([-3.0]), jnp.array([3.0]), label="q")
+velocity = phx.domain.HyperRectangle(jnp.array([-3.0]), jnp.array([3.0]), label="v")
+
+
+@time.Function("t")
+def trajectory(t):
+    return jnp.array([t**2])
+
+
+@velocity.Function("v")
+def lagrangian(v):
+    return 1.5 * (v @ v)
+
+
+@time.Function("t")
+def boost(t):
+    return jnp.array([t])
+
+
+@position.Function("q")
+def boundary(q):
+    return 3.0 * q[0]
+
+
+declaration = {
+    "time_generator": time.Function()(0.0),
+    "configuration_generator": boost,
+    "boundary_term": boundary,
+}
+trial = phx.operators.noether_balance(trajectory, lagrangian, **declaration)
+forced = phx.operators.noether_balance(
+    trajectory,
+    lagrangian,
+    **declaration,
+    generalized_force=time.Function()(jnp.array([6.0])),
+)
+
+off_shell = trial.evaluate(0.5)
+on_shell = forced.evaluate(0.5)
+assert jnp.allclose(trial.charge.func(0.5), 0.75)
+assert jnp.allclose(off_shell.charge_rate, 3.0)
+assert jnp.allclose(on_shell.charge_rate, 3.0)
+assert jnp.allclose(off_shell.symmetry_defect, 0.0)
+assert jnp.allclose(on_shell.symmetry_defect, 0.0)
+assert jnp.allclose(off_shell.equation_contribution, 3.0)
+assert jnp.allclose(off_shell.force_contribution, 0.0)
+assert jnp.allclose(on_shell.equation_contribution, 0.0)
+assert jnp.allclose(on_shell.force_contribution, 3.0)
+```
+
+The unforced trial path is off-shell: its changing charge comes from the
+equation defect, not broken symmetry. With $Q=6$, the same path solves the
+forced equations, and the change comes entirely from the physical source $tQ$.
+If a charge target is known, `trial.charge` can be an input field to an ordinary
+`phx.conditions.Residual` and `phx.terms.ResidualPenalty`. Penalize the
+difference from that target, not the raw charge or its rate unless that quantity
+is known to vanish.

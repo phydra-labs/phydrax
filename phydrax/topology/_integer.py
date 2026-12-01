@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import operator
 from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -13,13 +14,21 @@ import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
-from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
+from .._fingerprint import (
+    array_tree_fingerprint,
+    canonical_fingerprint,
+    LazyCanonicalSequence,
+)
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..typing import checked
 from ._coefficients import PrimeField
 from ._complex import CompactBoundary
 from ._resources import TopologyResourceError, TopologyResourcePolicy
+
+
+if TYPE_CHECKING:
+    from ..algebraic._exact_integer import _IntegerWork
 
 
 class ExactIntegerCOO(StrictModule, NonTrainableState):
@@ -107,7 +116,14 @@ class ExactIntegerCOO(StrictModule, NonTrainableState):
                 "target": target,
                 "rows": array_tree_fingerprint(normalized_rows),
                 "columns": array_tree_fingerprint(normalized_columns),
-                "coefficients": list(normalized_values),
+                # Preserve existing small-integer identities; hex has no decimal
+                # conversion limit for arbitrary-precision Python integers.
+                "coefficients": LazyCanonicalSequence(
+                    lambda: (
+                        value if value.bit_length() <= 1024 else hex(value)
+                        for value in normalized_values
+                    )
+                ),
             }
         )
 
@@ -300,8 +316,13 @@ class ExactIntegerCOO(StrictModule, NonTrainableState):
                 "Exact integer dense materialization exceeds max_reduction_entries."
             )
         matrix = np.zeros((self.row_count, self.column_count), dtype=object)
-        for row, column, coefficient in self.entries():
-            matrix[row, column] = coefficient
+        for row, column, coefficient in zip(
+            np.asarray(self.row_indices),
+            np.asarray(self.column_indices),
+            self.coefficients,
+            strict=True,
+        ):
+            matrix[int(row), int(column)] = coefficient
         return matrix
 
     def equals(self, other: "ExactIntegerCOO", /) -> bool:
@@ -313,6 +334,24 @@ class ExactIntegerCOO(StrictModule, NonTrainableState):
             and self.target_id == other.target_id
             and self.entries() == other.entries()
         )
+
+
+def _apply_integer_bounded(
+    matrix: ExactIntegerCOO, vector: Sequence[int], work: _IntegerWork, /
+) -> tuple[int, ...]:
+    work.charge(matrix.row_count + 2 * matrix.nonzero_count)
+    output = [0] * matrix.row_count
+    for row, column, coefficient in zip(
+        np.asarray(matrix.row_indices),
+        np.asarray(matrix.column_indices),
+        matrix.coefficients,
+        strict=True,
+    ):
+        index = int(row)
+        output[index] = work.integer(
+            output[index] + work.product(coefficient, vector[int(column)])
+        )
+    return tuple(output)
 
 
 class ExactChainComplex(StrictModule, NonTrainableState):

@@ -16,6 +16,15 @@ from ._certification import (
     smale_alpha_certificate,
     SmaleAlphaCertificate,
 )
+from ._continuation import (
+    PolynomialBranchEndpoint,
+    PolynomialBranchResult,
+    PolynomialBranchSegment,
+    PolynomialBranchStop,
+    track_polynomial_branch,
+    verify_polynomial_branch,
+    verify_polynomial_branch_membership,
+)
 from ._exact import (
     EliminateArguments,
     ExactCoefficientDomain,
@@ -90,6 +99,13 @@ __all__ = [
     "krawczyk_certificate",
     "SmaleAlphaCertificate",
     "smale_alpha_certificate",
+    "PolynomialBranchEndpoint",
+    "PolynomialBranchResult",
+    "PolynomialBranchSegment",
+    "PolynomialBranchStop",
+    "track_polynomial_branch",
+    "verify_polynomial_branch",
+    "verify_polynomial_branch_membership",
     "analyze_exponent_lattice_scaling",
     "BezoutForecastKind",
     "ComplexPolynomialRootLowering",

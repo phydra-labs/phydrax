@@ -5,19 +5,21 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
+from typing import NamedTuple
 
 import equinox as eqx
-import numpy as np
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..algebraic._exact_integer import (
-    invert_unimodular,
-    smith_normal_decomposition,
-    smith_rank,
+    _IntegerWork,
+    _smith_reduce,
+    _SmithReduction,
+    _SmithTrace,
 )
 from ._complex import CellSubcomplex, compact_boundary
+from ._integer import ExactIntegerCOO
 from ._resources import TopologyResourceError, TopologyResourcePolicy
 
 
@@ -84,21 +86,81 @@ class IntegralHomologyResult(StrictModule, NonTrainableState):
         raise KeyError(f"No integral homology result exists in degree {degree}.")
 
 
-def _matrix(complex: CellSubcomplex, degree: int, /) -> np.ndarray:
-    boundary = compact_boundary(complex, degree)
-    values = np.zeros((boundary.row_count, boundary.column_count), dtype=object)
-    for row, column, coefficient in zip(
-        np.asarray(boundary.row_indices),
-        np.asarray(boundary.column_indices),
-        np.asarray(boundary.coefficients),
-        strict=True,
-    ):
-        values[int(row), int(column)] = int(coefficient)
-    return values
+def _smith_work(policy: TopologyResourcePolicy, /) -> _IntegerWork:
+    return _IntegerWork(
+        policy.max_reduction_entries,
+        policy.max_operations,
+        policy.max_rational_bit_length,
+        TopologyResourceError,
+    )
 
 
-def _rank_from_smith(smith: np.ndarray, /) -> int:
-    return smith_rank(smith)
+class _ChainSmith(NamedTuple):
+    outgoing: _SmithReduction
+    quotient: _SmithReduction
+
+
+def _chain_smith(
+    outgoing: ExactIntegerCOO,
+    incoming: ExactIntegerCOO,
+    policy: TopologyResourcePolicy,
+    work: _IntegerWork,
+    /,
+    *,
+    representatives: bool = False,
+    traces: tuple[_SmithTrace, _SmithTrace] | None = None,
+) -> _ChainSmith:
+    """Reduce ker(outgoing)/im(incoming), with both maps in source coordinates."""
+    p, n, m = outgoing.row_count, outgoing.column_count, incoming.column_count
+    if incoming.row_count != n or incoming.target_id != outgoing.source_id:
+        raise ValueError(
+            "Consecutive integer differentials have incompatible coordinates."
+        )
+    # Two input arrays and the outgoing diagonal, left, right and inverse transforms.
+    base = 2 * p * n + n * m + p**2 + 2 * n**2
+    work.workspace(base)
+    work.charge(p * n + n * m + outgoing.nonzero_count + incoming.nonzero_count)
+    out = _smith_reduce(
+        outgoing.dense(resources=policy),
+        work=work,
+        right_inverse=True,
+        record=representatives and traces is None,
+        replay=traces[0] if traces is not None else None,
+    )
+    inverse = out.right_inverse
+    if inverse is None:
+        raise RuntimeError("Integer kernel reduction did not track its right inverse.")
+    kernel = n - out.rank
+    # The transformed incoming array, quotient diagonal, and quotient transforms.
+    generator_workspace = 5 * n + 2 * p + 2 * m if representatives else 0
+    work.workspace(
+        base
+        + n * m
+        + kernel * m
+        + (1 + representatives) * kernel**2
+        + m**2
+        + generator_workspace
+    )
+    transformed = work.matmul(inverse, incoming.dense(resources=policy))
+    work.charge(out.rank * m)
+    if any(transformed[: out.rank, :].flat):
+        raise ValueError("Nonzero consecutive integer differential composition.")
+    quotient = _smith_reduce(
+        transformed[out.rank :, :],
+        work=work,
+        left_inverse=representatives,
+        record=representatives and traces is None,
+        replay=traces[1] if traces is not None else None,
+    )
+    return _ChainSmith(out, quotient)
+
+
+def _smith_torsion(reduction: _SmithReduction, /) -> tuple[int, ...]:
+    return tuple(
+        int(reduction.diagonal[index, index])
+        for index in range(reduction.rank)
+        if reduction.diagonal[index, index] > 1
+    )
 
 
 def compute_integral_homology(
@@ -109,53 +171,40 @@ def compute_integral_homology(
 ) -> IntegralHomologyResult:
     """Compute exact free ranks and torsion via chain-compatible Smith transforms."""
     policy = TopologyResourcePolicy() if resources is None else resources
-    total_dense = sum(
-        complex.layout.counts[degree]
-        * (complex.layout.counts[degree - 1] if degree else 0)
-        for degree in range(complex.max_degree + 1)
-    )
-    if total_dense > policy.max_reduction_entries:
-        raise TopologyResourceError("Integral Smith workspace exceeds resource policy.")
-    boundaries = tuple(
-        _matrix(complex, degree) for degree in range(complex.max_degree + 1)
-    )
+    counts = complex.layout.counts
+    if sum(counts) > policy.max_cells:
+        raise TopologyResourceError("Integral homology exceeds max_cells.")
+    work = _smith_work(policy)
     results = []
-    for degree, boundary in enumerate(boundaries):
-        if boundary.shape[0] == 0:
-            smith = boundary
-            right = np.eye(boundary.shape[1], dtype=object)
-            rank_boundary = 0
+    boundary = ExactIntegerCOO.from_boundary(compact_boundary(complex, 0))
+    nonzeros = boundary.nonzero_count
+    for degree, count in enumerate(counts):
+        if degree < complex.max_degree:
+            incoming = ExactIntegerCOO.from_boundary(
+                compact_boundary(complex, degree + 1)
+            )
         else:
-            smith, _, right = smith_normal_decomposition(boundary)
-            rank_boundary = _rank_from_smith(smith)
-        kernel_dimension = boundary.shape[1] - rank_boundary
-        incoming = (
-            boundaries[degree + 1]
-            if degree < complex.max_degree
-            else np.zeros((boundary.shape[1], 0), dtype=object)
-        )
-        transformed = invert_unimodular(right) @ incoming
-        if np.any(transformed[:rank_boundary, :] != 0):
-            raise RuntimeError("Incoming boundary does not lie in the exact kernel.")
-        quotient = transformed[rank_boundary:, :]
-        if quotient.shape[0] == 0 or quotient.shape[1] == 0:
-            quotient_smith = quotient
-            rank_incoming = 0
-        else:
-            quotient_smith, _, _ = smith_normal_decomposition(quotient)
-            rank_incoming = _rank_from_smith(quotient_smith)
-        torsion = tuple(
-            int(quotient_smith[index, index])
-            for index in range(rank_incoming)
-            if abs(int(quotient_smith[index, index])) > 1
-        )
+            incoming = ExactIntegerCOO.zero(
+                count,
+                0,
+                source_id=f"{complex.subcomplex_id}:degree:{degree + 1}",
+                target_id=boundary.source_id,
+            )
+        nonzeros += incoming.nonzero_count
+        if nonzeros > policy.max_boundary_nonzeros:
+            raise TopologyResourceError(
+                "Integral homology exceeds max_boundary_nonzeros."
+            )
+        outgoing, quotient = _chain_smith(boundary, incoming, policy, work)
         results.append(
             IntegralHomologyDegree(
                 degree,
-                kernel_dimension - rank_incoming,
-                torsion,
+                count - outgoing.rank - quotient.rank,
+                _smith_torsion(quotient),
             )
         )
+        del outgoing, quotient
+        boundary = incoming
     return IntegralHomologyResult(
         results,
         source_id=complex.subcomplex_id,

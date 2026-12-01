@@ -15,6 +15,7 @@ from ._certified_frontend import (
     BootstrapCertificateStatus,
     BootstrapNavigatorLevel,
     BootstrapNavigatorStudy,
+    BootstrapPromotionGate,
     CertifiedBootstrapResult,
     certify_bootstrap_bound,
     certify_pmp_continuum_positivity,
@@ -24,7 +25,11 @@ from ._certified_frontend import (
     GlobalBlockPMPPlan,
     HalfLineSOSWitness,
     NavigatorStatus,
+    PMPBlockContinuumEvidence,
+    PMPBlockProofStatus,
+    PMPCoefficientDisagreement,
     PMPContinuumCertificate,
+    verify_pmp_continuum_positivity,
 )
 from ._cone import (
     assemble_scalar_crossing_cone,
@@ -119,6 +124,7 @@ __all__ = [
     "BootstrapCertificateStatus",
     "BootstrapNavigatorLevel",
     "BootstrapNavigatorStudy",
+    "BootstrapPromotionGate",
     "CertifiedBootstrapResult",
     "CompiledGlobalBlockPMP",
     "ConformalPolynomialMatrixProgram",
@@ -149,6 +155,9 @@ __all__ = [
     "LiouvilleFourPointEvidence",
     "LiouvilleFourPointPlan",
     "NavigatorStatus",
+    "PMPBlockContinuumEvidence",
+    "PMPBlockProofStatus",
+    "PMPCoefficientDisagreement",
     "PMPContinuumCertificate",
     "PolynomialMatrixBlock",
     "PreparedCrossingCone",
@@ -199,4 +208,5 @@ __all__ = [
     "prepare_scalar_blocks",
     "reconstruct_pmp_functional",
     "solve_crossing_cone",
+    "verify_pmp_continuum_positivity",
 ]

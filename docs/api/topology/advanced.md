@@ -80,6 +80,32 @@
 
 ::: phydrax.topology.compute_integral_homology
 
+## Integral cellular cohomology
+
+Restrictions over `ℤ` map lower to upper free stalks and are addressed by
+incidence degree and active occurrence slot, not by cell pair. For the signed
+one-vertex circle with incidence signs `(-1, +1)` and restrictions `(1, -1)`,
+the degree-one class of `1` has order two: its double is the coboundary of `-1`
+in degree zero. The replay API verifies exact order from the Smith quotient
+coordinates as well as the original-coordinate identities.
+
+This finite cellular computation is distinct from arbitrary site descent,
+prime-field `CellularSheaf`, and the numerical twisted Laplacian modeled by
+`phydrax.exterior.CoefficientSystem`. Invalid compositions and resource refusals
+do not produce cohomology results.
+
+::: phydrax.topology.IntegralSheafRestriction
+
+::: phydrax.topology.IntegralSheafGenerator
+
+::: phydrax.topology.IntegralSheafCohomologyDegree
+
+::: phydrax.topology.IntegralSheafCohomologyResult
+
+::: phydrax.topology.compute_integral_sheaf_cohomology
+
+::: phydrax.topology.verify_integral_sheaf_cohomology
+
 ## Exact cochain products
 
 `alexander_whitney_diagonal(topology, support, /)` and
