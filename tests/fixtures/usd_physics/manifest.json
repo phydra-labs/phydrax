@@ -1,0 +1,93 @@
+{
+  "kind": "ovphysx-qualification-manifest",
+  "provenance": {
+    "authored_for_provider": "ovphysx",
+    "source_hash": "sha256 of the UTF-8 USDA fixture bytes",
+    "coordinate_dtype": "float32",
+    "state_seed": 20261130
+  },
+  "tolerances": {
+    "float32": {
+      "position_m": 1e-4,
+      "linear_velocity_m_per_s": 1e-3,
+      "relative": 1e-4,
+      "energy_relative": 2e-2,
+      "tether_length_m": 5e-3
+    }
+  },
+  "fixtures": [
+    {
+      "name": "pendulum_freefall",
+      "file": "pendulum_freefall.usda",
+      "source_sha256": "6d3a46e48e9210a26fddfee838677e62f5634c0b9e9bf3a4a8c9725493a526d7",
+      "dt_s": 0.016666666666666666,
+      "steps": 12,
+      "smoke_steps": 4,
+      "gravity_m_per_s2": [0.0, 0.0, -9.81],
+      "object_names": [
+        "/World/FreefallBall",
+        "/World/PendulumBob"
+      ],
+      "smooth_parity_objects": [
+        "/World/FreefallBall"
+      ],
+      "attributes": [
+        "position",
+        "linearVelocity"
+      ],
+      "initial_positions_m": {
+        "/World/FreefallBall": [0.0, 0.0, 2.0],
+        "/World/PendulumBob": [2.0, 0.0, 2.0]
+      },
+      "initial_velocities_m_per_s": {
+        "/World/FreefallBall": [0.0, 0.0, 0.0],
+        "/World/PendulumBob": [0.0, 0.0, 0.0]
+      },
+      "pendulum": {
+        "anchor_m": [1.0, 0.0, 2.0],
+        "bob_object": "/World/PendulumBob",
+        "tether_length_m": 1.0
+      },
+      "law": {
+        "native": "phydrax-symplectic-euler-freefall",
+        "provider": "ovphysx-physx-rigid-body",
+        "smooth_kinematics_law_equivalent": true,
+        "contact_law_equivalent": false
+      },
+      "tiers": [
+        "smooth-kinematics-parity",
+        "different-law-invariants-only"
+      ]
+    }
+  ],
+  "invalid_requests": [
+    {
+      "fixture": "pendulum_freefall",
+      "tier": "different-law-invariants-only",
+      "requested_claim": "trajectory-parity",
+      "law_equivalent": false,
+      "reason": "trajectory parity is refused when solver or contact laws differ (law_equivalent=False)"
+    },
+    {
+      "fixture": "pendulum_freefall",
+      "tier": "smooth-kinematics-parity",
+      "requested_claim": "automatic-differentiation",
+      "requested_operation": "jvp",
+      "reason": "ovphysx declares differentiability='none' and refuses jvp automatic differentiation"
+    },
+    {
+      "fixture": "pendulum_freefall",
+      "tier": "smooth-kinematics-parity",
+      "requested_claim": "automatic-differentiation",
+      "requested_operation": "vjp",
+      "reason": "ovphysx declares differentiability='none' and refuses vjp automatic differentiation"
+    },
+    {
+      "fixture": "pendulum_freefall",
+      "tier": "smooth-kinematics-parity",
+      "requested_claim": "float64-coordinates",
+      "requested_dtype": "float64",
+      "reason": "ovphysx declares coordinate_dtypes=('float32',) and refuses float64 coordinates"
+    }
+  ]
+}
