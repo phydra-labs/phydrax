@@ -14,6 +14,7 @@ import jax
 import jax.numpy as jnp
 import jax.random as jr
 import jax.scipy as jsp
+import numpy as np
 
 import phydrax as phx
 from benchmarks._runtime import capture_environment, measure_repeated, synchronize
@@ -112,7 +113,7 @@ def _krylov_reuse_benchmark(
     reference = jsp.linalg.expm(0.1 * matrix) @ rhs
     error = float(jnp.max(jnp.abs(reused.value - reference)))
     agreement = float(jnp.max(jnp.abs(reused.value - fresh.value)))
-    passed = bool(reused.converged) and error < 1e-8 and agreement < 1e-10
+    passed = bool(reused.successful) and error < 1e-8 and agreement < 1e-10
     return {
         "dimension": size,
         "preparation_ms": preparation_ms,
@@ -124,7 +125,7 @@ def _krylov_reuse_benchmark(
         "speedup_excluding_preparation": fresh_ms / max(reused_ms, 1e-12),
         "maximum_absolute_error": error,
         "fresh_reused_difference": agreement,
-        "status": int(reused.breakdown_status),
+        "status": int(reused.status),
         "passed": passed,
     }, passed
 
@@ -722,7 +723,7 @@ def _low_rank_benchmark(
     }, passed
 
 
-def _resilience_benchmark(
+def _equilibration_refinement_benchmark(
     size: int,
     /,
     *,
@@ -734,42 +735,49 @@ def _resilience_benchmark(
     operator = la.DenseLinearOperator(
         matrix,
         properties=_properties(),
-        operator_id=f"advanced-resilient-{size}",
+        operator_id=f"advanced-equilibration-refinement-{size}",
     )
-    problem = la.LinearSystem(operator, problem_id=f"advanced-resilient-{size}")
-    policy = la.ResilientSolvePolicy(
-        la.LinearSolvePolicy(la.DenseLU()),
-        equilibration=la.EquilibrationPolicy(
-            "symmetric-ruiz",
-            diagnose_condition=True,
+    problem = la.LinearSystem(
+        operator, problem_id=f"advanced-equilibration-refinement-{size}"
+    )
+    policy = la.LinearSolvePolicy(
+        la.IterativeRefinement(
+            la.LinearSolvePolicy(la.DenseLU(), failure=la.FailurePolicy("status")),
+            equilibration=la.EquilibrationPolicy(
+                "symmetric-ruiz",
+                diagnose_condition=True,
+            ),
         ),
-        refinement=la.RefinementPolicy(max_steps=3),
+        tolerance=la.TolerancePolicy(relative=1e-10, max_steps=4),
         failure=la.FailurePolicy("status"),
     )
-    prepared, preparation_ms = _prepare(
-        lambda: la.prepare_resilient_solve(problem, policy)
-    )
+    prepared, preparation_ms = _prepare(lambda: la.prepare(problem, policy))
     rhs = jnp.linspace(-1.0, 1.0, size, dtype=jnp.float64)
-    solve_action = jax.jit(lambda: la.solve_resilient(prepared, rhs))
+    solve_action = jax.jit(lambda: la.solve(prepared, rhs))
     result, solve_ms, solve_std = _measure(solve_action, repeats=repeats)
-    reference = jnp.linalg.solve(matrix, rhs)
+    matrix_np = np.asarray(matrix, dtype=np.float64)
+    rhs_np = np.asarray(rhs, dtype=np.float64)
+    reference = np.linalg.solve(matrix_np, rhs_np)
+    value_np = np.asarray(result.value, dtype=np.float64)
     relative_error = float(
-        jnp.linalg.norm(result.value - reference) / jnp.linalg.norm(reference)
+        np.linalg.norm(value_np - reference) / np.linalg.norm(reference)
     )
     passed = (
-        int(result.status) == int(la.ResilientSolveStatus.SUCCESS)
-        and relative_error < 1e-9
+        int(result.status) == int(la.LinearSolveStatus.SUCCESS) and relative_error < 1e-9
     )
+    refinement = result.refinement
+    if refinement is None:
+        raise RuntimeError("Expected RefinementDiagnostics.")
+    condition_before = float(refinement.condition_before)
+    condition_after = float(refinement.condition_after)
     return {
         "dimension": size,
         "preparation_ms": preparation_ms,
         "solve_ms": solve_ms,
         "solve_std_ms": solve_std,
-        "condition_before": float(prepared.condition_before),
-        "condition_after": float(prepared.condition_after),
-        "condition_reduction": float(
-            prepared.condition_before / prepared.condition_after
-        ),
+        "condition_before": condition_before,
+        "condition_after": condition_after,
+        "condition_reduction": condition_before / condition_after,
         "refinement_steps": int(result.diagnostics.refinement_steps),
         "relative_residual": float(result.diagnostics.relative_residual),
         "relative_solution_error": relative_error,
@@ -945,7 +953,7 @@ def run_benchmarks(
     repeats: int = 5,
     seed: int = 0,
 ) -> dict[str, Any]:
-    """Benchmark reusable, structured, spectral, and resilient linear algebra APIs."""
+    """Benchmark reusable, structured, spectral, and equilibration-refinement linear algebra APIs."""
     if size < 4:
         raise ValueError("size must be at least four.")
     if shift_count < 1:
@@ -1005,7 +1013,7 @@ def run_benchmarks(
         repeats=repeats,
     )
     passed.append(status)
-    records["resilience"], status = _resilience_benchmark(
+    records["equilibration_refinement"], status = _equilibration_refinement_benchmark(
         size,
         repeats=repeats,
     )

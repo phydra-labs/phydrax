@@ -456,13 +456,17 @@ def test_sparse_triangular_substitution_supports_multiple_complex_right_sides(
     analysis = la.analyze_sparse_triangular(storage, triangle=triangle)
     right_hand_side = jnp.asarray(((1.0 + 0.5j, 2.0), (-1.0j, 3.0 - 0.5j), (4.0, -2.0j)))
 
-    for options, operator in (
-        ({}, matrix),
-        ({"transpose": True}, matrix.T),
-        ({"adjoint": True}, jnp.conj(matrix.T)),
+    for transpose, adjoint, operator in (
+        (False, False, matrix),
+        (True, False, matrix.T),
+        (False, True, jnp.conj(matrix.T)),
     ):
         result = la.solve_sparse_triangular(
-            analysis, storage.values, right_hand_side, **options
+            analysis,
+            storage.values,
+            right_hand_side,
+            transpose=transpose,
+            adjoint=adjoint,
         )
         assert result.status == int(la.SparseTriangularStatus.SUCCESS)
         assert jnp.allclose(
@@ -597,8 +601,15 @@ def test_ordered_gauss_seidel_sweeps_the_permuted_splitting(
         la.BlockJacobiPreconditionerBuilder(2),
         la.GaussSeidelPreconditionerBuilder(direction="forward"),
         la.GaussSeidelPreconditionerBuilder(direction="backward"),
+        la.ILUPreconditionerBuilder(),
     ],
-    ids=["jacobi", "block-jacobi", "forward-gauss-seidel", "backward-gauss-seidel"],
+    ids=[
+        "jacobi",
+        "block-jacobi",
+        "forward-gauss-seidel",
+        "backward-gauss-seidel",
+        "ilu",
+    ],
 )
 def test_lower_precision_single_solve_actions_keep_coordinate_residuals(
     builder: Any,
@@ -640,9 +651,8 @@ def test_lower_precision_single_solve_actions_keep_coordinate_residuals(
     [
         la.GaussSeidelPreconditionerBuilder(direction="symmetric"),
         la.ChebyshevPreconditionerBuilder(3, interval=(1.0, 6.0)),
-        la.ILUPreconditionerBuilder(),
     ],
-    ids=["symmetric-gauss-seidel", "chebyshev", "ilu"],
+    ids=["symmetric-gauss-seidel", "chebyshev"],
 )
 def test_lower_precision_refuses_actions_without_accumulation_contract(
     builder: Any,

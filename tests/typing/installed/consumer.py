@@ -59,7 +59,13 @@ from phydrax.linalg.svd import (
     SVDSolveResult,
 )
 from phydrax.operators import mechanics as mechanics
-from phydrax.precision import precision_dtype_name, ScalarPrecisionDType
+from phydrax.precision import (
+    accumulation_dtype_for,
+    format_embeds,
+    precision_dtype_name,
+    ScalarPrecisionDType,
+    strictly_narrower,
+)
 from phydrax.solver import (
     analyze_projector_monte_carlo,
     initialize_projector_monte_carlo,
@@ -698,3 +704,51 @@ def hyperelastic_and_mixed_precision_consumer(
         mp_exec.solve(nl_problem, arr, nl_method, nl_termination),
         nonlinear.NonlinearResult,
     )
+
+
+def iterative_refinement_consumer(matrix: jax.Array, rhs: jax.Array) -> None:
+    acceptance = linalg.RefinementAcceptancePolicy(
+        criterion="residual",
+        on_violation="fallback",
+        residual_accumulation="compensated",
+        damping=True,
+        progress_threshold=0.8,
+    )
+    assert_type(acceptance, linalg.RefinementAcceptancePolicy)
+    equilibration = linalg.EquilibrationPolicy("ruiz", max_steps=6)
+    assert_type(equilibration, linalg.EquilibrationPolicy)
+    builder = linalg.LinearSolvePreconditionerBuilder(
+        linalg.LinearSolvePolicy(linalg.DenseLU())
+    )
+    assert_type(builder, linalg.LinearSolvePreconditionerBuilder)
+    method = linalg.IterativeRefinement(
+        linalg.LinearSolvePolicy(linalg.DenseLU()),
+        child_dtype="float32",
+        equilibration=equilibration,
+        acceptance=acceptance,
+        gmres_fallback=linalg.GMRES(restart=16),
+        fallback=linalg.LinearSolvePolicy(linalg.DenseLU()),
+    )
+    assert_type(method, linalg.IterativeRefinement)
+    space = linalg.ArraySpace((4,), dtype=jnp.float64)
+    assert_type(linalg.lower_space(space, "float32"), linalg.AbstractVectorSpace)
+    operator = linalg.DenseLinearOperator(matrix)
+    assert_type(
+        linalg.lower_operator(operator, jnp.float32), linalg.AbstractLinearOperator
+    )
+    embeds: bool = format_embeds("float32", "float64")
+    narrower: bool = strictly_narrower("float16", "float32")
+    del embeds, narrower
+    assert_type(accumulation_dtype_for("float16"), ScalarPrecisionDType)
+    result = linalg.solve(
+        linalg.LinearSystem(operator),
+        rhs,
+        policy=linalg.LinearSolvePolicy(method),
+    )
+    assert_type(result, linalg.LinearSolveResult)
+    assert_type(result.refinement, linalg.RefinementDiagnostics | None)
+    linalg.RefinementAcceptancePolicy(
+        criterion="invalid",  # ty: ignore[invalid-argument-type]
+    )
+    linalg.EquilibrationPolicy("invalid")  # ty: ignore[invalid-argument-type]
+    linalg.IterativeRefinement("lu")  # ty: ignore[invalid-argument-type]

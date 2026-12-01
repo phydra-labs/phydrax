@@ -205,6 +205,8 @@ benchmarks/*
 !benchmarks/bond_stress_and_island_splitting.py
 !benchmarks/ground_vehicle_rollout.py
 !benchmarks/certified_numerics.py
+# Mixed-precision linear solver, lowered sparse preconditioner, and iterative refinement benchmark driver.
+!benchmarks/linalg_mixed_precision.py
 benchmarks/advanced_solvers/**/__pycache__/
 benchmarks/advanced_solvers/**/*.pyc
 !tests/fixtures/flexodeal_0698e3d/qp_data.backup.qp.csv

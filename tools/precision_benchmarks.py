@@ -14,6 +14,7 @@ from typing import Any
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 
 import phydrax as phx
 from benchmarks._runtime import measure_repeated
@@ -162,6 +163,27 @@ def _linalg_case(size: int, repeats: int, /) -> dict[str, Any]:
             ),
             differentiation=phx.linalg.DifferentiationPolicy("none"),
         ),
+        "iterative_refinement_f32_lu": phx.linalg.LinearSolvePolicy(
+            phx.linalg.IterativeRefinement(
+                phx.linalg.LinearSolvePolicy(phx.linalg.DenseLU()),
+                child_dtype="float32",
+                reuse_direct_factors_only=True,
+            ),
+            tolerance=phx.linalg.TolerancePolicy(relative=1e-10, max_steps=8),
+            differentiation=phx.linalg.DifferentiationPolicy("none"),
+        ),
+        "lsp_builder_f32": phx.linalg.LinearSolvePolicy(
+            phx.linalg.GMRES(restart=min(size, 16)),
+            tolerance=phx.linalg.TolerancePolicy(relative=1e-10, max_steps=64),
+            preconditioning=phx.linalg.PreconditioningPolicy(
+                phx.linalg.LinearSolvePreconditionerBuilder(
+                    phx.linalg.LinearSolvePolicy(phx.linalg.DenseLU())
+                ),
+                side="right",
+            ),
+            precision=phx.linalg.MixedPrecisionPolicy(preconditioner_dtype=jnp.float32),
+            differentiation=phx.linalg.DifferentiationPolicy("none"),
+        ),
     }
     results = {}
     for name, policy in configurations.items():
@@ -177,12 +199,15 @@ def _linalg_case(size: int, repeats: int, /) -> dict[str, Any]:
         value, seconds = _timed(execute, repeats)
         solve_result = phx.linalg.solve(prepared, right_hand_side)
         estimate = phx.linalg.plan(problem, policy).candidates[-1]
+        matrix_np = np.asarray(matrix, dtype=np.float64)
+        rhs_np = np.asarray(right_hand_side, dtype=np.float64)
+        value_np = np.asarray(value, dtype=np.float64)
         results[name] = {
             "seconds": seconds,
             "relative_residual": float(
-                jnp.linalg.norm(matrix @ value - right_hand_side)
-                / jnp.linalg.norm(right_hand_side)
+                np.linalg.norm(matrix_np @ value_np - rhs_np) / np.linalg.norm(rhs_np)
             ),
+            "factorization_bytes": estimate.factorization_bytes,
             "krylov_basis_bytes_per_rhs": estimate.krylov_basis_bytes_per_rhs,
             "preconditioner_storage_bytes": estimate.preconditioner_storage_bytes,
             "output_dtype": value.dtype.name,
@@ -190,6 +215,9 @@ def _linalg_case(size: int, repeats: int, /) -> dict[str, Any]:
                 None
                 if solve_result.provenance.effective_precision is None
                 else {
+                    "factorization": (
+                        solve_result.provenance.effective_precision.factorization_dtype
+                    ),
                     "preconditioner": (
                         solve_result.provenance.effective_precision.preconditioner_dtype
                     ),
