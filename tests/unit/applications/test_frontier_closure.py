@@ -127,6 +127,8 @@ def test_frontier_closure_scenario_1() -> None:
         (witness,),
     )
     assert certificate.continuum_positive
+    assert cb.verify_pmp_continuum_positivity(program, ("1",), certificate)
+    assert certificate.blocks[0].status == "proved"
     coupling = 0.8
     background_charge = coupling + 1.0 / coupling
     argument = 0.7 + 0.2j

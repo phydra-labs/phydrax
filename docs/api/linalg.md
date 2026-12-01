@@ -159,6 +159,45 @@ remain certified; invalid Hermitian/nonfinite inputs return unbounded brackets.
 Normal-equation rounding can prevent tight small-singular-value bounds for very
 ill-conditioned matrices: consumers must retain and honor this evidence.
 
+## Replayable positivity and sensitivity proofs
+
+`certify_interval_psd` gives a sufficient Gershgorin bound for **symmetric
+realizations** of a matrix of decimal intervals. A negative lower bound is
+inconclusive, not a negative direction. For one exact rational matrix use
+`certify_exact_psd` instead: its witness is either a positive-weight Gram
+decomposition, including the rank-zero case, or a rational vector of negative
+quadratic form. `verify_exact_psd(matrix, receipt)` replays that mathematical
+claim without eliminating the matrix again. A valid negative witness therefore
+replays successfully; inspect `receipt.positive_semidefinite` for its meaning.
+
+`certify_linear_solve_enclosure` is an opt-in **host** qualification of a
+small prepared real dense LU solve, not a JAX derivative or a replacement for
+`solve`. Specify nonnegative componentwise matrix and RHS uncertainty radii;
+the proof concerns the represented binary coefficients and this declared family.
+It cannot recover a model's physical uncertainty from its printed decimals.
+The native route requires status-returning dense LU. A pullback uses a plan
+without a fixed RHS layout, so one factorization can serve both the primal
+witness columns and the single transpose seed. A primal-only plan can instead
+declare exactly `dimension + 1` trailing columns. Target PyTree containers
+must support these extra RHS axes; an axis-tagged target whose metadata forbids
+the additional rank is explicitly refused.
+The primal proof bounds the weighted maximum norm of `I − R A` with the
+coefficient uncertainty included. Only a strict contraction proves uniform
+invertibility. A zero residual alone does not.
+
+Passing a coordinate covector `seed` requests a separate proof for `Aᵀ λ = seed`.
+It uses the transpose's weights and its own contraction bound. Cotangent boxes
+for `b` and `A` enclose `λ` and `−λ xᵀ` respectively and are released only when
+both proofs succeed. Primal-only success remains useful evidence. Overlap of an
+interval with zero does not establish an actual sign change. Replay against the
+current prepared operator, RHS, seed and uncertainty; a matching hash alone
+does not prove an enclosure. See `examples/certified_compliance_sensitivity.py`.
+
+`ExactProofResources` bounds dimension, logical workspace entries and integer
+bit growth, including intermediate products. An exhausted budget is not
+mathematical evidence against the claim. No automatic densification or fallback
+to a nominal gradient is part of either proof.
+
 ## Verified block-forest rank certificates
 
 `phydrax.linalg` also proves full numerical row rank of a block-forest operator

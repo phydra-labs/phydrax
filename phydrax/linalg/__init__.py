@@ -168,6 +168,8 @@ from ._distributed_line import (
 )
 from ._distributed_sparse import DistributedCSRLinearOperator, DistributedCSRStorage
 from ._empirical import EmpiricalGramLinearOperator
+from ._exact_proof_resources import ExactProofResourceError, ExactProofResources
+from ._exact_psd import certify_exact_psd, ExactPSDCertificate, verify_exact_psd
 from ._exponential_phi_combination import matrix_exponential_phi_combination_action
 from ._exponential_taylor import (
     plan_taylor_exponential_action,
@@ -681,6 +683,14 @@ from ._small_batched import (
     SmallLinearSolveResult,
     solve_small_linear,
 )
+from ._solve_enclosure import (
+    certify_linear_solve_enclosure,
+    FamilyEnclosure,
+    LinearSolveEnclosure,
+    LinearSolveEnclosureCandidate,
+    LinearSolveEnclosureStatus,
+    verify_linear_solve_enclosure,
+)
 from ._space_extensions import AxisArraySpace, TensorProductSpace
 from ._spaces import (
     AbstractVectorSpace,
@@ -1038,6 +1048,13 @@ __all__ = [
     "ILUPreconditionerBuilder",
     "ILUTPreconditionerBuilder",
     "IdentityLinearOperator",
+    "ExactProofResourceError",
+    "ExactProofResources",
+    "ExactPSDCertificate",
+    "FamilyEnclosure",
+    "LinearSolveEnclosure",
+    "LinearSolveEnclosureCandidate",
+    "LinearSolveEnclosureStatus",
     "IdentityPreconditioner",
     "IncompleteCholeskyPreconditionerBuilder",
     "IncompleteFactorizationPreconditioner",
@@ -1398,6 +1415,10 @@ __all__ = [
     "banded_singular_value_brackets",
     "banded_singular_value_certificate",
     "bind_numeric",
+    "certify_exact_psd",
+    "certify_linear_solve_enclosure",
+    "verify_exact_psd",
+    "verify_linear_solve_enclosure",
     "certify_interval_psd",
     "certify_rectangular_rank",
     "codifferential",

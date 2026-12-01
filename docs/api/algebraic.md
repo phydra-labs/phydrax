@@ -36,3 +36,31 @@ matrices, not provider-private or polynomial-evaluation storage.
 `KrawczykCertificate.dense_workspace_bytes` and
 `KrawczykCertificate.maximum_dense_workspace_bytes` report the estimate and ceiling.
 Changing the admitted ceiling does not change the scientific `certificate_id`.
+
+## Selected-branch certificates
+
+`track_polynomial_branch` returns a `PolynomialBranchResult` with a separately
+proved start and accepted `PolynomialBranchSegment` receipts in traversal order.
+For backward tracking, `segment.start > segment.end`; all state and derivative
+intervals are still lower/upper pairs in the declared `unknowns` order.
+`segment.sensitivity` encloses the solution of
+$F_x\,dx/dt=-F_t$ throughout the segment, using the same exact interval-family
+solve theorem as the linear solve enclosure.
+
+`maximum_attempts` counts nonzero trial steps, including rejected trials.
+Zero attempts still certify the start. `maximum_step` is a positive bound on
+the parameter increment in either direction. `ExactProofResources` bounds
+dimension, rational scratch and retained receipt entries, and intermediate bit
+length. Inadmissible inputs raise before tracking; exhausted proof resources
+during tracking preserve the prior proved prefix. `proved_until` is `None` if
+even the start was not proved.
+`last_native_failure`, when present, is the latest failed native linear-solve
+status among the trials or the start. It is advisory, not an exact claim that
+the polynomial system is singular.
+
+`verify_polynomial_branch` checks the source polynomial and ordered coordinate
+binding, replays all exact proof inequalities, and checks contiguous coverage
+and endpoint linkage. It can validate a partial prefix without claiming that
+the target is reachable. `verify_polynomial_branch_membership` additionally
+checks one exactly specified root at a covered parameter; it does not classify
+approximate points or enumerate other roots.

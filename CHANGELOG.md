@@ -10,6 +10,9 @@
   modeling or meshing engines.
 
 ### Fixed
+- Compute symmetric interval PSD margins with outward rounding and qualify
+  half-line polynomial matrix positivity by exact coefficient and Gram replay,
+  not a decimal coefficient tolerance.
 - Sparse derivative plans now account for whole scatter windows and coincident
   replacement writers; empty scans preserve carry dependencies.
 - Normalize narrow signed indices before wrapping against a longer axis on
@@ -65,6 +68,12 @@
   (74/74 native CTest, zero warnings/notes/errors).
 
 ### Added
+- Exact rational PSD witnesses, bounded primal and transpose sensitivity
+  enclosures for dense real solves, and source-bound polynomial branch tracking
+  across complete parameter intervals.
+- Declared Noether charges with separate symmetry, equation and force balance
+  contributions; a signed-curvature geodesic manifold differentiable through
+  flat space; integral twisted cellular cohomology with torsion representatives.
 - `AIMNet2Potential.evaluate_features` evaluates the requested embedding and
   charge observables on the short-range graph without running energy heads.
 - `phydrax[sklearn-interop]` installs the supported scikit-learn converter

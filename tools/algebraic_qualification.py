@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+from fractions import Fraction
 from typing import Any
 
 import jax.numpy as jnp
@@ -239,9 +240,81 @@ def _power_case() -> Any:
     }
 
 
+def _certified_branch_case() -> dict[str, bool | int | str]:
+    regular = algebraic.ExactSparsePolynomialSystem.from_coo(
+        ("x", "y", "t"),
+        ("balance", "response"),
+        (0, 0, 1, 1),
+        ((1, 0, 0), (0, 0, 1), (0, 1, 0), (2, 0, 0)),
+        (1, -1, 1, -1),
+    )
+    complete = algebraic.track_polynomial_branch(
+        regular,
+        parameter="t",
+        unknowns=("x", "y"),
+        start=0,
+        target=1,
+        initial_box=((0, 0), (0, 0)),
+        maximum_step="1/8",
+    )
+    complete_replayed = algebraic.verify_polynomial_branch(regular, complete)
+    membership = algebraic.verify_polynomial_branch_membership(
+        regular, complete, Fraction(1, 3), (Fraction(1, 3), Fraction(1, 9))
+    )
+    sensitivities_hold = all(
+        segment.sensitivity[0][0] <= 1 <= segment.sensitivity[0][1]
+        and segment.sensitivity[1][0] <= 2 * segment.start
+        and 2 * segment.end <= segment.sensitivity[1][1]
+        for segment in complete.segments
+    )
+    collision = algebraic.ExactSparsePolynomialSystem.from_coo(
+        ("x", "t"),
+        ("balance",),
+        (0, 0),
+        ((2, 0), (0, 2)),
+        (1, -1),
+    )
+    prefix = algebraic.track_polynomial_branch(
+        collision,
+        parameter="t",
+        unknowns=("x",),
+        start=1,
+        target=-1,
+        initial_box=((1, 1),),
+        maximum_step=1,
+        maximum_attempts=16,
+    )
+    prefix_replayed = algebraic.verify_polynomial_branch(collision, prefix)
+    proved_until = prefix.proved_until
+    prefix_stays_regular = (
+        proved_until is not None
+        and 0 < proved_until < 1
+        and all(segment.end > 0 and segment.tube[0][0] > 0 for segment in prefix.segments)
+    )
+    return {
+        "passed": (
+            complete.complete
+            and complete_replayed
+            and membership
+            and sensitivities_hold
+            and not prefix.complete
+            and prefix_replayed
+            and prefix_stays_regular
+        ),
+        "complete_segments": len(complete.segments),
+        "complete_replayed": complete_replayed,
+        "interior_membership": membership,
+        "sensitivity_ranges_hold": sensitivities_hold,
+        "prefix_replayed": prefix_replayed,
+        "prefix_stop": prefix.stop_reason.value,
+        "prefix_proved_until": str(proved_until),
+    }
+
+
 def main() -> Any:
     cases = {
         "core": _core_case(),
+        "certified_polynomial_branch": _certified_branch_case(),
         "polynomial_image": _image_case(),
         "polynomial_optimization": _optimization_case(),
         "witness": _witness_case(),
@@ -250,7 +323,7 @@ def main() -> Any:
         "power_flow": _power_case(),
     }
     output = {
-        "claim": "bounded-native-algebraic-qualification-not-global-completeness-or-certification",
+        "claim": "bounded-native-algebraic-qualification-not-global-root-completeness",
         "passed": all(case["passed"] for case in cases.values()),
         "cases": cases,
     }

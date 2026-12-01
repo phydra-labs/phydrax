@@ -67,11 +67,44 @@ deflated period policy; the topology layer never chooses the physical policy.
 `HodgeSubspaceTracking` compares common-space metric projectors and principal angles.
 Different meshes must first be transferred to one declared common complex and metric.
 
-## Integral and certified claims
+## Integral homology
 
 Integral homology uses chain-compatible Smith transformations: incoming boundaries
 are expressed in an exact kernel basis before torsion invariant factors are computed.
 It never infers torsion from selected finite fields.
+
+## Integral cellular cohomology with twisted restrictions
+
+Give `compute_integral_sheaf_cohomology` a `CellComplexTopology`, a rank for
+each cell slot, and one `IntegralSheafRestriction(upper_degree, slot, matrix)`
+per active attaching occurrence. The input matrices map lower to upper stalk
+bases and are unmodded integers. The cochain differential applies each
+occurrence's sign before adding repeated attachments. Inactive routes and cells
+do not contribute.
+
+On the one-vertex circle, the edge has two attaching occurrences with signs
+`-1` and `+1`. With rank-one stalks and both restrictions equal to `1`, the
+coboundary vanishes and both `H⁰` and `H¹` are `ℤ`. Replacing the second
+restriction by `-1` gives sign monodromy. The signed coboundary is `[-2]`,
+so `H⁰ = 0` and `H¹ = ℤ/2`. The cocycle `1` in the edge's original fiber
+coordinate is not a coboundary; its double is the coboundary of `-1` in the
+vertex's fiber coordinate. `examples/advanced_topology.py` constructs this case.
+
+Each degree returns coordinates `(cell_id, fiber_index)`, free generators first,
+and torsion generators in invariant-factor order. A finite-order cocycle includes
+its exact order and a preimage of its multiple in the preceding degree's
+coordinates. `verify_integral_sheaf_cohomology` replays the unimodular transforms
+and checks the result against the original occurrences, including restrictions
+that cancel in the assembled map. Nonzero consecutive composition or resource
+refusal gives no mathematical claim.
+
+This host calculation is for the declared finite cellular system of **free**
+integral stalks. It does not cover arbitrary finite-site descent or torsion
+stalks, and does not assume that all cellular systems are locally constant.
+It neither lifts a reduced `CellularSheaf` over a prime field nor uses
+`phydrax.exterior.CoefficientSystem`'s numerical twisted Laplacian.
+
+## Certified claims
 
 `CertifiedImplicitCover` consumes externally established interval value and gradient
 bounds. `CertifiedImplicitTopology` binds those bounds to a finite topology and an

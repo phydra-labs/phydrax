@@ -165,3 +165,52 @@ determined by the leading coefficient. When that certificate is inconclusive,
 exact rational reconstruction remains in use. These certificates are distinct
 from path accounting, clustered numerical endpoints, or positive-dimensional
 witness sets.
+
+## Certified continuation of a selected real branch
+
+`track_polynomial_branch` follows one regular real root of an
+`ExactSparsePolynomialSystem` over integers or rationals. Specify the scalar
+parameter label, an ordered tuple binding every other variable, rational start
+and target parameters, and an initial isolating box in that unknown order.
+The tracker rechecks the starting box against the exact coefficients.
+Parameter and box values can be integers, `Fraction`, finite `Decimal`, or
+exact strings such as `"1/8"`; binary floats are not exact inputs here.
+
+```python
+from phydrax import algebraic
+
+# x = t, y = x².
+system = algebraic.ExactSparsePolynomialSystem.from_coo(
+    ("x", "y", "t"), ("balance", "response"), (0, 0, 1, 1),
+    ((1, 0, 0), (0, 0, 1), (0, 1, 0), (2, 0, 0)), (1, -1, 1, -1),
+)
+result = algebraic.track_polynomial_branch(
+    system, parameter="t", unknowns=("x", "y"), start=0, target=1,
+    initial_box=((0, 0), (0, 0)), maximum_step="1/8",
+)
+assert result.complete
+assert algebraic.verify_polynomial_branch(system, result)
+assert algebraic.verify_polynomial_branch_membership(
+    system, result, "1/3", ("1/3", "1/9"),
+)
+```
+
+Every accepted segment proves existence, uniqueness within its tube, and
+regularity for **every** parameter between its endpoints. Independent endpoint
+certificates link neighboring tubes; overlapping numerical endpoints alone
+would not link branches. In each segment, `sensitivity` encloses the derivative
+with respect to the named parameter. `taylor_enclosure` intersects the state
+tube with the enclosure obtained by integrating those slope bounds from the
+previous endpoint. Replay checks these intervals without running the predictor.
+The membership check additionally requires an exact polynomial zero within the
+proved branch, not just a small residual.
+
+For `x² - t² = 0`, a branch starting at `(t, x) = (1, 1)` cannot be regularly
+continued across the collision at zero. A bounded tracking request toward `-1`
+returns a partial chain instead of jumping branches. Inspect `proved_until`
+and `stop_reason`; exhausted attempts mean the rest was not proved, not that
+singularity was proved. Run `python examples/certified_equilibrium_branch.py`
+for both the complete regular branch and the replayed collision prefix.
+
+This is not a proof of completeness of the root set or a derivative of the
+adaptive tracking decisions. It does not use the optional homotopy provider.

@@ -8,7 +8,11 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._strict import StrictModule
-from ._costs import AbstractGroundCost
+from ._costs import (
+    _require_intrinsic_cost_revision,
+    AbstractGroundCost,
+    IntrinsicSquaredDistanceCost,
+)
 from ._measure import _FiniteTransportMeasure, EventEncoder, lower_transport_measure
 from ._unbalanced_divergence import UnbalancedSinkhornDivergenceResult
 from ._unbalanced_problem import _TransportMeasureInput, UnbalancedTransportProblem
@@ -28,6 +32,7 @@ class PreparedUnbalancedSinkhornReference(StrictModule):
     target_self: UnbalancedSinkhornResult
     source_marginal_penalty: Array
     target_marginal_penalty: Array
+    _intrinsic_cost_revision: IntrinsicSquaredDistanceCost | None = None
 
 
 def prepare_unbalanced_sinkhorn_reference(
@@ -65,6 +70,9 @@ def prepare_unbalanced_sinkhorn_reference(
         target_self=target_self,
         source_marginal_penalty=target_problem.source_marginal_penalty,
         target_marginal_penalty=target_problem.target_marginal_penalty,
+        _intrinsic_cost_revision=(
+            cost if isinstance(cost, IntrinsicSquaredDistanceCost) else None
+        ),
     )
 
 
@@ -78,6 +86,11 @@ def unbalanced_sinkhorn_divergence_against(
     """Evaluate unbalanced divergence against one prepared physical target."""
     if not isinstance(reference, PreparedUnbalancedSinkhornReference):
         raise TypeError("reference must be a PreparedUnbalancedSinkhornReference.")
+    target_self_value = _require_intrinsic_cost_revision(
+        reference.cost,
+        reference._intrinsic_cost_revision,
+        reference.target_self.regularized_cost,
+    )
     source_measure = lower_transport_measure(
         source,
         encoder=encoder,
@@ -106,7 +119,7 @@ def unbalanced_sinkhorn_divergence_against(
         value=(
             cross.regularized_cost
             - 0.5 * source_self.regularized_cost
-            - 0.5 * target_self.regularized_cost
+            - 0.5 * target_self_value
             + correction
         ),
         mass_correction=correction,

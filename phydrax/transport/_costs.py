@@ -42,7 +42,7 @@ class AbstractGroundCost(StrictModule):
     @property
     @abstractmethod
     def cost_id(self) -> str:
-        """Return stable diagnostic identity for the cost."""
+        """Return structural diagnostic identity, not a numerical cache key."""
         raise NotImplementedError
 
 
@@ -119,7 +119,7 @@ class PeriodicSquaredEuclideanCost(AbstractGroundCost):
 
 
 class IntrinsicSquaredDistanceCost(AbstractGroundCost):
-    """Squared geodesic distance supplied by an intrinsic manifold."""
+    """Squared geodesic distance with the geometry's parameters as live leaves."""
 
     geometry: AbstractGeodesicManifold
 
@@ -141,6 +141,22 @@ class IntrinsicSquaredDistanceCost(AbstractGroundCost):
     @property
     def cost_id(self) -> str:
         return f"intrinsic-squared-distance:{self.geometry.manifold_id}"
+
+
+def _require_intrinsic_cost_revision(
+    live: AbstractGroundCost,
+    prepared: IntrinsicSquaredDistanceCost | None,
+    cached_value: Array,
+    /,
+) -> Array:
+    """Bind a cached objective to the structure and values used to compute it."""
+    if prepared is None and not isinstance(live, IntrinsicSquaredDistanceCost):
+        return cached_value
+    return eqx.error_if(
+        cached_value,
+        jnp.logical_not(eqx.tree_equal(live, prepared, typematch=True)),
+        "The prepared intrinsic cost is stale; prepare the target self-solve again.",
+    )
 
 
 class PrecomputedCost(StrictModule):

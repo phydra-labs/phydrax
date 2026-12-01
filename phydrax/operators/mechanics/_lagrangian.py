@@ -8,13 +8,14 @@ from typing import Literal
 
 from jax.typing import ArrayLike
 
-from phydrax.domain import DomainFunction, JointFactor
+from phydrax.domain import CoordinateSpec, DomainFunction, JointFactor
 
 from .._composition import pullback
 from ..differential._domain_ops import dt, grad
 
 
-_ADEngine = Literal["auto", "reverse", "forward", "jvp"]
+type _ADMode = Literal["reverse", "forward"]
+type _ADEngine = Literal["auto", "reverse", "forward", "jvp"]
 
 
 def _require_factor(function: DomainFunction, label: str, /, *, role: str) -> JointFactor:
@@ -23,6 +24,118 @@ def _require_factor(function: DomainFunction, label: str, /, *, role: str) -> Jo
             f"{role} label {label!r} is absent from domain {function.domain.labels!r}."
         )
     return function.domain.factor(label)
+
+
+def _state_coordinate(
+    lagrangian: DomainFunction,
+    /,
+    *,
+    configuration_var: str,
+    velocity_var: str,
+) -> CoordinateSpec:
+    _require_factor(lagrangian, velocity_var, role="Velocity")
+    velocity = lagrangian.domain.coordinate(velocity_var)
+    if (
+        not velocity.differentiable
+        or velocity.kind not in ("scalar", "array")
+        or velocity.event_shape is None
+        or (velocity.kind == "array" and len(velocity.event_shape) != 1)
+    ):
+        raise ValueError("Velocity must be a differentiable scalar or vector coordinate.")
+    if configuration_var in lagrangian.domain.labels:
+        configuration = lagrangian.domain.coordinate(configuration_var)
+        if configuration.event_size != velocity.event_size:
+            raise ValueError(
+                "Euler–Lagrange canonical dimensions must match; "
+                f"{configuration_var!r} has dimension {configuration.event_size} and "
+                f"{velocity_var!r} has dimension {velocity.event_size}."
+            )
+        if not configuration.compatible(velocity):
+            raise ValueError(
+                "Incompatible configuration and velocity coordinates "
+                f"{configuration_var!r} and {velocity_var!r}."
+            )
+    return velocity
+
+
+def _trajectory_dependencies(
+    source: DomainFunction,
+    trajectory: DomainFunction,
+    /,
+    *,
+    configuration_var: str,
+    velocity_var: str,
+) -> tuple[str, ...]:
+    """Check the coordinate schemas of the unchanged arguments of a pullback."""
+    target = trajectory.domain
+    state_labels = (configuration_var, velocity_var)
+    substituted = any(label in source.deps for label in state_labels)
+    for label in source.deps:
+        if label in state_labels:
+            continue
+        if label not in target.labels:
+            raise ValueError(
+                f"Trajectory domain cannot bind source dependency {label!r}."
+            )
+        if not target.coordinate(label).compatible(source.domain.coordinate(label)):
+            raise ValueError(f"Incompatible pass-through coordinate for label {label!r}.")
+    return tuple(
+        label
+        for label in target.labels
+        if label in source.deps or (substituted and label in trajectory.deps)
+    )
+
+
+def _along_trajectory(
+    source: DomainFunction,
+    trajectory: DomainFunction,
+    velocity: DomainFunction,
+    /,
+    *,
+    configuration_var: str,
+    velocity_var: str,
+) -> DomainFunction:
+    return pullback(
+        source,
+        {
+            label: value
+            for label, value in (
+                (configuration_var, trajectory),
+                (velocity_var, velocity),
+            )
+            if label in source.deps
+        },
+        domain=trajectory.domain,
+    )
+
+
+def _configuration_gradient(
+    lagrangian: DomainFunction,
+    /,
+    *,
+    configuration_var: str,
+    mode: Literal["reverse", "forward"],
+    ad_engine: _ADEngine,
+) -> DomainFunction | None:
+    if configuration_var not in lagrangian.deps:
+        return None
+    return grad(lagrangian, var=configuration_var, mode=mode, ad_engine=ad_engine)
+
+
+def _trajectory_time_derivative(
+    field: DomainFunction,
+    /,
+    *,
+    time_var: str,
+    mode: Literal["reverse", "forward"],
+    ad_engine: _ADEngine,
+) -> DomainFunction:
+    # A scalar time coordinate adds no axis to a Jacobian. Preserve a length-one
+    # output axis, which partial_t's explicit Jacobian engines can squeeze.
+    match ad_engine:
+        case "reverse" | "forward" if field.domain.coordinate(time_var).kind == "scalar":
+            return grad(field, var=time_var, mode=mode, ad_engine=ad_engine)
+    return dt(field, var=time_var, mode=mode, ad_engine=ad_engine)
 
 
 def canonical_momentum(
@@ -79,28 +192,25 @@ def euler_lagrange(
     `generalized_force` supplies $Q$ and defaults to zero. The state-space
     derivatives of the Lagrangian are pulled back along
     $(q(t),v(t))=(q(t),\dot q(t))$ before the total time derivative is taken.
+    A law independent of configuration has zero configuration gradient, even
+    when its domain does not carry a configuration factor.
     """
     if time_var not in trajectory.deps:
         raise ValueError(
             f"Trajectory must depend on time_var {time_var!r}; got deps={trajectory.deps!r}."
         )
 
-    _require_factor(lagrangian, configuration_var, role="Configuration")
-    _require_factor(lagrangian, velocity_var, role="Velocity")
-    configuration_dimension = lagrangian.domain.coordinate(configuration_var).event_size
-    velocity_dimension = lagrangian.domain.coordinate(velocity_var).event_size
-    if configuration_dimension != velocity_dimension:
-        raise ValueError(
-            "Euler–Lagrange canonical dimensions must match; "
-            f"{configuration_var!r} has dimension {configuration_dimension} and "
-            f"{velocity_var!r} has dimension {velocity_dimension}."
-        )
-
-    velocity = dt(
+    _state_coordinate(
+        lagrangian, configuration_var=configuration_var, velocity_var=velocity_var
+    )
+    _trajectory_dependencies(
+        lagrangian,
         trajectory,
-        var=time_var,
-        mode=mode,
-        ad_engine=ad_engine,
+        configuration_var=configuration_var,
+        velocity_var=velocity_var,
+    )
+    velocity = _trajectory_time_derivative(
+        trajectory, time_var=time_var, mode=mode, ad_engine=ad_engine
     )
     momentum_state = canonical_momentum(
         lagrangian,
@@ -108,36 +218,27 @@ def euler_lagrange(
         mode=mode,
         ad_engine=ad_engine,
     )
-    configuration_gradient_state = grad(
-        lagrangian,
-        var=configuration_var,
-        mode=mode,
-        ad_engine=ad_engine,
-    )
-    substitutions = {
-        configuration_var: trajectory,
-        velocity_var: velocity,
-    }
-    momentum_path = pullback(
+    momentum_path = _along_trajectory(
         momentum_state,
-        substitutions,
-        domain=trajectory.domain,
+        trajectory,
+        velocity,
+        configuration_var=configuration_var,
+        velocity_var=velocity_var,
     )
-    configuration_gradient_path = pullback(
-        configuration_gradient_state,
-        substitutions,
-        domain=trajectory.domain,
+    residual = _trajectory_time_derivative(
+        momentum_path, time_var=time_var, mode=mode, ad_engine=ad_engine
     )
-
-    residual = (
-        dt(
-            momentum_path,
-            var=time_var,
-            mode=mode,
-            ad_engine=ad_engine,
+    configuration_gradient = _configuration_gradient(
+        lagrangian, configuration_var=configuration_var, mode=mode, ad_engine=ad_engine
+    )
+    if configuration_gradient is not None:
+        residual = residual - _along_trajectory(
+            configuration_gradient,
+            trajectory,
+            velocity,
+            configuration_var=configuration_var,
+            velocity_var=velocity_var,
         )
-        - configuration_gradient_path
-    )
     if generalized_force is None:
         return residual
     if isinstance(generalized_force, DomainFunction):

@@ -573,6 +573,81 @@ def _research_platform_declarations() -> tuple[CapabilityDeclaration, ...]:
     )
 
 
+def _scientific_witness_declarations() -> tuple[CapabilityDeclaration, ...]:
+    """Research claims at their actual mathematical and representation boundaries."""
+    entries = (
+        (
+            "linalg.exact-psd",
+            "phydrax.linalg",
+            "certify_exact_psd",
+            "docs/api/linalg.md",
+            "bounded-exact-rational-gram-or-negative-direction",
+            "not-an-interval-family-proof",
+        ),
+        (
+            "conformal-bootstrap.half-line-witness",
+            "phydrax.applications.conformal_bootstrap",
+            "certify_pmp_continuum_positivity",
+            "docs/api/applications/conformal_bootstrap.md",
+            "exact-decimal-polynomial-identity-and-rational-gram-replay",
+            "not-a-continuum-cft-exclusion",
+        ),
+        (
+            "mechanics.noether-balance",
+            "phydrax.operators.mechanics",
+            "noether_balance",
+            "docs/guides_mechanics.md",
+            "declared-continuous-point-symmetry-balance",
+            "not-symmetry-discovery",
+        ),
+        (
+            "linalg.solve-enclosure",
+            "phydrax.linalg",
+            "certify_linear_solve_enclosure",
+            "docs/api/linalg.md",
+            "bounded-real-dense-lu-componentwise-family",
+            "no-matrix-free-or-complex-proof",
+        ),
+        (
+            "algebraic.branch-continuation",
+            "phydrax.algebraic",
+            "track_polynomial_branch",
+            "docs/guides_polynomial_systems.md",
+            "one-regular-real-polynomial-branch-one-parameter",
+            "no-all-roots-completeness",
+        ),
+        (
+            "metrix.stereographic-space-form",
+            "phydrax.metrix",
+            "StereographicSpaceForm",
+            "docs/api/metrix/intrinsic_geometry.md",
+            "signed-curvature-intrinsic-distance-in-fixed-chart",
+            "no-global-positive-curvature-logarithm",
+        ),
+        (
+            "topology.integral-sheaf-cohomology",
+            "phydrax.topology",
+            "compute_integral_sheaf_cohomology",
+            "docs/guides_advanced_topology.md",
+            "finite-cellular-free-integral-stalks",
+            "not-arbitrary-site-descent",
+        ),
+    )
+    return tuple(
+        CapabilityDeclaration(
+            capability,
+            owner,
+            CapabilityDisposition.RESEARCH,
+            domain_maturity="bounded-research",
+            public_symbols=(f"{owner}.{symbol}",),
+            documentation=(doc,),
+            intended_uses=(scope,),
+            nonclaims=(nonclaim,),
+        )
+        for capability, owner, symbol, doc, scope, nonclaim in entries
+    )
+
+
 def _compressible_kinetic_declarations() -> tuple[CapabilityDeclaration, ...]:
     return (
         CapabilityDeclaration(
@@ -725,6 +800,7 @@ def builtin_capability_catalog() -> CapabilityCatalog:
         *_operator_declarations(),
         *_rom_declarations(),
         *_research_platform_declarations(),
+        *_scientific_witness_declarations(),
         *_compressible_kinetic_declarations(),
         *_privacy_declarations(),
         *qualified_omniphysics_declarations(),

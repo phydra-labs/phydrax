@@ -4,7 +4,7 @@ This page is generated from `phydrax.qualification` declarations. It is an
 inventory, not a release index. Only a trusted signed release index can
 authorize a released support tuple.
 
-Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
+Catalog ID: `7007fa058050d698412b00dd19dfd7985e0ad4396c3d3fbf854a40ab492b5cb4`
 
 ## Dispositions
 
@@ -12,7 +12,7 @@ Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
 | --- | ---: |
 | released | 0 |
 | candidate | 354 |
-| research | 175 |
+| research | 182 |
 | internal | 5 |
 | retired | 0 |
 
@@ -31,6 +31,7 @@ Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
 | `accelerator.wake-impedance` | `phydrax.applications.accelerator` | candidate | candidate | 1 |
 | `acoustics.bubbly-medium` | `phydrax.acoustics` | candidate | candidate | 1 |
 | `acoustics.vibroacoustic` | `phydrax.acoustics` | candidate | implementation-qualified-candidate | 1 |
+| `algebraic.branch-continuation` | `phydrax.algebraic` | research | bounded-research | 0 |
 | `amd-rocm-execution` | `phydrax.backends` | candidate | unreleased-candidate | 1 |
 | `apple-metal-execution` | `phydrax.backends` | candidate | unreleased-candidate | 1 |
 | `application.accelerator` | `phydrax.applications.accelerator` | research | application-research | 0 |
@@ -223,6 +224,7 @@ Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
 | `condensed-matter.superconductivity.tdgl` | `phydrax.applications.superconductivity` | candidate | candidate | 1 |
 | `conformal-bootstrap.crossing-pmp` | `phydrax.applications.conformal_bootstrap` | candidate | candidate | 1 |
 | `conformal-bootstrap.global-block` | `phydrax.applications.conformal_bootstrap` | candidate | candidate | 1 |
+| `conformal-bootstrap.half-line-witness` | `phydrax.applications.conformal_bootstrap` | research | bounded-research | 0 |
 | `conformal-bootstrap.sdpb-provider` | `phydrax.applications.conformal_bootstrap` | candidate | candidate | 1 |
 | `conformal-bootstrap.virasoro-reference` | `phydrax.applications.conformal_bootstrap` | candidate | candidate | 1 |
 | `core.axes-units` | `phydrax.qualification` | candidate | candidate | 1 |
@@ -288,12 +290,15 @@ Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
 | `interfacial-transport.symmetric-film-surfactant` | `phydrax.interfacial_transport` | candidate | candidate | 1 |
 | `kinetic.compressible-entropic` | `phydrax.discretization` | research | research-production-closure | 0 |
 | `lattice-boltzmann.n-color-emulsion` | `phydrax.discretization.lattice_boltzmann` | candidate | candidate | 1 |
+| `linalg.exact-psd` | `phydrax.linalg` | research | bounded-research | 0 |
 | `linalg.singular-subspaces` | `phydrax.linalg` | candidate | candidate | 4 |
+| `linalg.solve-enclosure` | `phydrax.linalg` | research | bounded-research | 0 |
 | `magnetic-resonance.epr.exact-single-crystal` | `phydrax.applications.magnetic_resonance` | candidate | candidate | 1 |
 | `magnetic-resonance.musr.exact-static-site` | `phydrax.applications.magnetic_resonance` | candidate | candidate | 1 |
 | `magnetic-resonance.nmr.exact-single-crystal` | `phydrax.applications.magnetic_resonance` | candidate | candidate | 1 |
 | `manufacturing.scheduled-spatial-runtime` | `phydrax.manufacturing` | candidate | implementation-qualified-candidate | 1 |
 | `materials.spatial-icme` | `phydrax.materials` | candidate | implementation-qualified-candidate | 1 |
+| `mechanics.noether-balance` | `phydrax.operators.mechanics` | research | bounded-research | 0 |
 | `membranes.segmented-crossflow` | `phydrax.membranes` | candidate | implementation-qualified-candidate | 1 |
 | `meshfree.abstract-clique-forms` | `phydrax.discretization.meshfree` | candidate | candidate | 1 |
 | `meshfree.adaptive-refinement` | `phydrax.discretization.meshfree` | candidate | candidate | 1 |
@@ -336,6 +341,7 @@ Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
 | `meshing.native-quads-hexes` | `phydrax.meshing` | candidate | candidate | 1 |
 | `meshing.native-reconstruction` | `phydrax.meshing` | candidate | candidate | 1 |
 | `meshing.native-tspline-cad-analysis` | `phydrax.meshing` | candidate | candidate | 1 |
+| `metrix.stereographic-space-form` | `phydrax.metrix` | research | bounded-research | 0 |
 | `multiregion-surface.geometry` | `phydrax.geometry.multiregion_surface` | candidate | candidate | 1 |
 | `multiregion-surface.label-field-extraction` | `phydrax.geometry.multiregion_surface` | candidate | candidate | 1 |
 | `multiregion-surface.remeshing` | `phydrax.geometry.multiregion_surface` | candidate | candidate | 1 |
@@ -553,6 +559,7 @@ Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
 | `tokamak.free-boundary` | `phydrax.applications.tokamak` | candidate | candidate | 1 |
 | `tokamak.fusion-engineering` | `phydrax.applications.tokamak` | candidate | candidate | 1 |
 | `tokamak.grad-shafranov` | `phydrax.applications.tokamak` | candidate | candidate | 1 |
+| `topology.integral-sheaf-cohomology` | `phydrax.topology` | research | bounded-research | 0 |
 | `tribology.mass-conserving-ehl` | `phydrax.tribology` | candidate | implementation-qualified-candidate | 1 |
 
 ## Interpretation

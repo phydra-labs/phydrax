@@ -227,6 +227,7 @@ _DEFERRED_EXPORTS = {
     "AbstractRiemannianManifold": "._manifold",
     "EuclideanManifold": "._manifold",
     "SphereManifold": "._manifold",
+    "StereographicSpaceForm": "._stereographic",
     "GeodesicManifoldStateGeometry": "._manifold_state_geometry",
     "ManifoldValidationReport": "._manifold_validation",
     "StateGeometryValidationReport": "._manifold_validation",
@@ -748,6 +749,7 @@ if TYPE_CHECKING:
         SymmetricPositiveDefiniteStateGeometry,
     )
     from ._statistics import frechet_mean, frechet_objective, FrechetMeanResult
+    from ._stereographic import StereographicSpaceForm
     from ._stochastic import (
         brownian_generator,
         coordinate_stratonovich_to_ito_drift,
@@ -914,6 +916,7 @@ __all__ = [
     "StateGeometryValidationReport",
     "StateChartEvidence",
     "StateTransportEvidence",
+    "StereographicSpaceForm",
     "StiefelManifold",
     "SymmetricPositiveDefiniteStateGeometry",
     "UnitaryGroup",

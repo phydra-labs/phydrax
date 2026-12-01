@@ -21,7 +21,7 @@ from ..._strict import StrictModule
 from ...typing import checked
 
 
-def _decimal(value: str, *, name: str) -> str:
+def _parse_decimal(value: str, *, name: str) -> tuple[str, Decimal]:
     text = str(value).strip()
     if not text:
         raise ValueError(f"{name} decimal value must be non-empty.")
@@ -31,7 +31,11 @@ def _decimal(value: str, *, name: str) -> str:
         raise ValueError(f"{name} contains an invalid decimal value.") from error
     if not parsed.is_finite():
         raise ValueError(f"{name} decimal values must be finite.")
-    return text
+    return text, parsed
+
+
+def _decimal(value: str, *, name: str) -> str:
+    return _parse_decimal(value, name=name)[0]
 
 
 def _decimal_tuple(values: Sequence[str], *, name: str) -> tuple[str, ...]:
@@ -79,13 +83,29 @@ class DampedRationalPrefactor(StrictModule):
         self.base = base_value
         self.constant = constant_value
         self.poles = pole_values
-        self.prefactor_id = canonical_fingerprint(
+        self.prefactor_id = self._source_id()
+
+    def _source_id(self) -> str:
+        return canonical_fingerprint(
             {
                 "kind": "damped-rational-prefactor",
-                "base": base_value,
-                "constant": constant_value,
-                "poles": pole_values,
+                "base": self.base,
+                "constant": self.constant,
+                "poles": self.poles,
             }
+        )
+
+    def _positive_on_closed_half_line(self) -> bool:
+        base = Decimal(self.base)
+        constant = Decimal(self.constant)
+        return (
+            base.is_finite()
+            and 0 < base <= 1
+            and constant.is_finite()
+            and constant > 0
+            and all(
+                (value := Decimal(pole)).is_finite() and value < 0 for pole in self.poles
+            )
         )
 
     def to_record(self) -> dict[str, object]:
@@ -189,33 +209,56 @@ class PolynomialMatrixBlock(StrictModule):
         self.matrix_dimension = len(converted)
         self.functional_count = functional_count
         self.maximum_degree = maximum_degree
-        self.block_id = canonical_fingerprint(
+        self.block_id = self._source_id()
+
+    def _source_id(self) -> str:
+        return canonical_fingerprint(
             {
                 "kind": "polynomial-matrix-block",
-                "prefactor": prefactor.prefactor_id,
-                "polynomials": converted,
-                "sample_points": points,
-                "sample_scalings": scalings,
-                "reduced_sample_scalings": reduced,
-                "bilinear_basis": basis,
+                "prefactor": self.prefactor._source_id(),
+                "polynomials": self.polynomials,
+                "sample_points": self.sample_points,
+                "sample_scalings": self.sample_scalings,
+                "reduced_sample_scalings": self.reduced_sample_scalings,
+                "bilinear_basis": self.bilinear_basis,
             }
         )
 
-    def to_record(self) -> dict[str, object]:
+    def _record(self, *, lists: bool) -> dict[str, object]:
+        # Canonical JSON gives tuples and lists identical encodings.
         record: dict[str, object] = {
             "DampedRational": self.prefactor.to_record(),
-            "polynomials": [
-                [[list(polynomial) for polynomial in entry] for entry in row]
-                for row in self.polynomials
-            ],
+            "polynomials": (
+                [
+                    [[list(polynomial) for polynomial in entry] for entry in row]
+                    for row in self.polynomials
+                ]
+                if lists
+                else self.polynomials
+            ),
         }
         if self.sample_points:
-            record["samplePoints"] = list(self.sample_points)
-            record["sampleScalings"] = list(self.sample_scalings)
-            record["reducedSampleScalings"] = list(self.reduced_sample_scalings)
+            record["samplePoints"] = (
+                list(self.sample_points) if lists else self.sample_points
+            )
+            record["sampleScalings"] = (
+                list(self.sample_scalings) if lists else self.sample_scalings
+            )
+            record["reducedSampleScalings"] = (
+                list(self.reduced_sample_scalings)
+                if lists
+                else self.reduced_sample_scalings
+            )
         if self.bilinear_basis:
-            record["bilinearBasis"] = [list(row) for row in self.bilinear_basis]
+            record["bilinearBasis"] = (
+                [list(row) for row in self.bilinear_basis]
+                if lists
+                else self.bilinear_basis
+            )
         return record
+
+    def to_record(self) -> dict[str, object]:
+        return self._record(lists=True)
 
 
 class ConformalPolynomialMatrixProgram(StrictModule):
@@ -260,13 +303,9 @@ class ConformalPolynomialMatrixProgram(StrictModule):
             raise ValueError("Frontend identity, precision, and byte limit are required.")
         if all(Decimal(value) == 0 for value in normalization_values):
             raise ValueError("PMP normalization must be nonzero.")
-        record = {
-            "objective": list(objective_values),
-            "normalization": list(normalization_values),
-            "PositiveMatrixWithPrefactorArray": [
-                value.to_record() for value in block_values
-            ],
-        }
+        record = _program_source_record(
+            objective_values, normalization_values, block_values
+        )
         encoded = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
         if len(encoded) > maximum:
             raise ValueError("Serialized PMP exceeds maximum_decimal_bytes.")
@@ -277,13 +316,22 @@ class ConformalPolynomialMatrixProgram(StrictModule):
         self.frontend_precision_bits = precision
         self.functional_count = count
         self.maximum_decimal_bytes = maximum
-        self.pmp_id = canonical_fingerprint(
+        self.pmp_id = self._source_id(record)
+
+    def _source_id(self, record: dict[str, object] | None = None) -> str:
+        return canonical_fingerprint(
             {
                 "kind": "conformal-polynomial-matrix-program",
-                "record": record,
-                "frontend_id": frontend,
-                "frontend_precision_bits": precision,
-                "maximum_decimal_bytes": maximum,
+                "record": (
+                    _program_source_record(
+                        self.objective, self.normalization, self.blocks
+                    )
+                    if record is None
+                    else record
+                ),
+                "frontend_id": self.frontend_id,
+                "frontend_precision_bits": self.frontend_precision_bits,
+                "maximum_decimal_bytes": self.maximum_decimal_bytes,
             }
         )
 
@@ -306,6 +354,21 @@ class ConformalPolynomialMatrixProgram(StrictModule):
             )
             + "\n"
         ).encode("ascii")
+
+
+def _program_source_record(
+    objective: tuple[str, ...],
+    normalization: tuple[str, ...],
+    blocks: tuple[PolynomialMatrixBlock, ...],
+    /,
+) -> dict[str, object]:
+    return {
+        "objective": objective,
+        "normalization": normalization,
+        "PositiveMatrixWithPrefactorArray": [
+            block._record(lists=False) for block in blocks
+        ],
+    }
 
 
 class PMPSampledAuditEvidence(StrictModule):

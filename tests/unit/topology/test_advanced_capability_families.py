@@ -379,25 +379,26 @@ def test_one_vertex_circle_preserves_each_restriction_occurrence() -> None:
         vertices,
         edges,
         phx.sparse.EdgeRelation(
-            np.asarray([0, 0]),
-            np.asarray([0, 0]),
+            np.asarray([0, 0, 0]),
+            np.asarray([0, 0, 0]),
             source_size=1,
             target_size=1,
+            valid=np.asarray([True, True, False]),
         ),
-        np.asarray([-1, 1], dtype=np.int32),
+        np.asarray([-1, 1, 0], dtype=np.int32),
     )
     topology = phx.discretization.CellComplexTopology((vertices, edges), (incidence,))
     stalks = (np.asarray([1]), np.asarray([1]))
     constant = phx.topology.CellularSheaf(
         topology,
         stalks,
-        (np.asarray([[1]]), np.asarray([[1]])),
+        (np.asarray([[1]]), np.asarray([[1]]), np.asarray([[]], dtype=np.int32)),
         field=phx.topology.PrimeField(5),
     )
     monodromy = phx.topology.CellularSheaf(
         topology,
         stalks,
-        (np.asarray([[1]]), np.asarray([[2]])),
+        (np.asarray([[1]]), np.asarray([[2]]), np.asarray([[]], dtype=np.int32)),
         field=phx.topology.PrimeField(5),
     )
     np.testing.assert_array_equal(constant.cohomology_dimensions(), np.asarray([1, 1]))

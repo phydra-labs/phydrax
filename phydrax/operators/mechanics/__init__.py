@@ -67,6 +67,7 @@ from ._hamiltonian import (
 )
 from ._lagrangian import canonical_momentum, euler_lagrange
 from ._linear_elasticity import LinearElasticityTensor
+from ._noether import noether_balance, NoetherBalance, NoetherBalanceTerms
 
 
 __all__ = [
@@ -81,6 +82,8 @@ __all__ = [
     "NeoHookeanLaw",
     "LinearElasticityTensor",
     "NeoHookeanParameters",
+    "NoetherBalance",
+    "NoetherBalanceTerms",
     "SmallStrainPrecisionEvidence",
     "VolumetricConstraint",
     "VolumetricConstraintKind",
@@ -124,6 +127,7 @@ __all__ = [
     "neo_hookean_response_from_moduli",
     "neo_hookean_tangent",
     "neo_hookean_tangent_from_moduli",
+    "noether_balance",
     "plane_strain_embedding",
     "poisson_bracket",
     "spherical_principal_stretches",
