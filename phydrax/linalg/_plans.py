@@ -237,6 +237,21 @@ class LinearSolvePlan(StrictModule):
                 "max_steps": policy.tolerance.max_steps,
                 **(
                     {}
+                    if policy.tolerance.residual_scaling == "rhs-norm"
+                    else {"residual_scaling": policy.tolerance.residual_scaling}
+                ),
+                **(
+                    {}
+                    if policy.tolerance.min_steps == 0
+                    else {"min_steps": policy.tolerance.min_steps}
+                ),
+                **(
+                    {}
+                    if policy.tolerance.check_frequency == 1
+                    else {"check_frequency": policy.tolerance.check_frequency}
+                ),
+                **(
+                    {}
                     if policy.precision is None
                     else {
                         "precision": {
@@ -346,6 +361,7 @@ def plan(
             )
     preconditioned = _preconditioned_operator(problem, selected.name, policy_)
     backend = _validate_method(problem, selected, policy_, rhs_layout, preconditioned)
+    _validate_tolerance_policy(problem, selected, backend, policy_)
     _validate_precision_policy(problem, selected, backend, policy_)
     _validate_derivative_route(problem, selected, policy_)
     if policy_.require_device_binding and backend in ("host-sparse", "lineax"):
@@ -409,6 +425,66 @@ def _sparse_lu_analysis(
     if not isinstance(operator, AbstractSparseLinearOperator):
         raise TypeError("Sparse LU symbolic analysis requires canonical sparse storage.")
     return analyze_sparse_lu(operator.sparse_storage())
+
+
+def _default_native_krylov_max_steps(
+    problem: AbstractLinearProblem,
+    method: AbstractLinearMethod,
+    policy: LinearSolvePolicy,
+    /,
+) -> int:
+    """Default structural step bound matching native-krylov when max_steps is None."""
+    dimension = max(1, problem.operator.source.size)
+    if isinstance(method, BiCGStab):
+        return 10 * dimension
+    if isinstance(method, (GMRES, FGMRES)):
+        if policy.differentiation.mode == "algorithmic":
+            return dimension
+        return jnp.iinfo(jnp.int32).max
+    return dimension
+
+
+def _validate_tolerance_policy(
+    problem: AbstractLinearProblem,
+    method: AbstractLinearMethod,
+    backend: LinearBackend,
+    policy: LinearSolvePolicy,
+    /,
+) -> None:
+    tolerance = policy.tolerance
+    has_krylov_controls = (
+        tolerance.residual_scaling != "rhs-norm"
+        or tolerance.min_steps > 0
+        or tolerance.check_frequency > 1
+    )
+    if not has_krylov_controls:
+        return
+    if backend != "native-krylov":
+        raise ValueError(
+            "Non-default residual_scaling, min_steps, and check_frequency require "
+            f"the 'native-krylov' backend; selected {backend!r} ({method.name})."
+        )
+    if isinstance(problem, (LeastSquaresProblem, MinimumNormProblem)) or isinstance(
+        method, (LSMR, GeneralizedLSMR, Craig)
+    ):
+        raise ValueError(
+            "Non-default residual_scaling, min_steps, and check_frequency are only "
+            f"supported for LinearSystem solves, not {type(problem).__name__} "
+            f"({method.name})."
+        )
+    if policy.recycling is not None:
+        raise ValueError(
+            "Non-default residual_scaling, min_steps, and check_frequency are not "
+            "supported with RecyclingPolicy."
+        )
+    if tolerance.max_steps is None and tolerance.min_steps > 0:
+        structural_max_steps = _default_native_krylov_max_steps(problem, method, policy)
+        if tolerance.min_steps > structural_max_steps:
+            raise ValueError(
+                f"TolerancePolicy.min_steps ({tolerance.min_steps}) exceeds the default "
+                f"step limit ({structural_max_steps}) for {method.name}; specify an "
+                f"explicit max_steps >= {tolerance.min_steps}."
+            )
 
 
 def _validate_derivative_route(
@@ -2106,7 +2182,8 @@ def _krylov_action_bounds(
     operator = problem.operator
     if isinstance(method, BiCGStab):
         steps = policy.tolerance.max_steps or 10 * max(1, operator.source.size)
-        return 3 * steps + 2, 0
+        extra = 1 if policy.tolerance.residual_scaling == "l1-mean-shifted" else 0
+        return 3 * steps + 2 + extra, 0
     steps = policy.tolerance.max_steps or max(operator.source.size, operator.target.size)
     if isinstance(method, Craig):
         gram_actions = steps + steps + 2

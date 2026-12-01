@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from math import isfinite
-from typing import Any, Literal, TypeAlias
+from typing import Any, assert_never, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -18,7 +18,7 @@ from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import fixed_field
 from ..typing import checked, parse
-from ._assembly import PreparedSparseAssembly
+from ._assembly import assemble_diagonal, PreparedSparseAssembly
 from ._costs import _array_tree_storage_bytes, PreconditionerCostEstimate
 from ._materialization import MaterializationPolicy
 from ._operators import AbstractLinearOperator, DenseLinearOperator
@@ -28,6 +28,8 @@ from ._preconditioner_properties import (
 )
 from ._preconditioners import AbstractPreconditioner
 from ._preconditioning import (
+    _dense_materialization_eligibility,
+    _materialization_matvec_count,
     _source_cost,
     AbstractPreconditionerBuilder,
     DenseInversePreconditionerBuilder,
@@ -35,7 +37,7 @@ from ._preconditioning import (
     PreconditionerSource,
 )
 from ._properties import LinearCapabilityError, OperatorProperties
-from ._spaces import _coordinate_dtype
+from ._spaces import _coordinate_dtype, ArraySpace
 from ._sparse_contract import AbstractSparseLinearOperator
 
 
@@ -83,6 +85,102 @@ def _source_properties(
 
 
 MultigridCycleKind: TypeAlias = Literal["v", "w", "f", "full"]
+CoarseCorrectionScalingKind: TypeAlias = Literal["none", "rayleigh-jacobi"]
+
+
+def _nonstationary_nonlinear_properties() -> PreconditionerProperties:
+    return PreconditionerProperties(
+        linear=False,
+        stationary=False,
+        self_adjoint=False,
+        positive_definite=False,
+    )
+
+
+def _validate_scaling_properties(
+    properties: PreconditionerProperties | None,
+    scaling: CoarseCorrectionScalingKind,
+    /,
+) -> None:
+    match scaling:
+        case "none":
+            return
+        case "rayleigh-jacobi":
+            if properties is not None and any(
+                (
+                    properties.linear,
+                    properties.stationary,
+                    properties.self_adjoint,
+                    properties.positive_definite,
+                )
+            ):
+                raise ValueError(
+                    "Rayleigh-Jacobi coarse-correction scaling is nonlinear and "
+                    "nonstationary; supplied properties cannot claim linear, "
+                    "stationary, self_adjoint, or positive_definite."
+                )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _safe_inverse_diagonal(diagonal: Array, /) -> Array:
+    """AD-safe elementwise reciprocal setting zero entries to zero."""
+    abs_diag = jnp.abs(diagonal)
+    nonzero = abs_diag > jnp.zeros_like(abs_diag)
+    safe_diag = jnp.where(nonzero, diagonal, jnp.ones_like(diagonal))
+    return jnp.where(
+        nonzero,
+        jnp.ones_like(diagonal) / safe_diag,
+        jnp.zeros_like(diagonal),
+    )
+
+
+def _coarse_scaling_diagonal_cost(
+    operator: AbstractLinearOperator,
+    materialization: MaterializationPolicy | None,
+    /,
+) -> tuple[bool, str, int, int]:
+    """Admissibility, preparation workspace, and matvecs for diagonal assembly."""
+    itemsize = _coordinate_dtype(operator.source).itemsize
+    dimension = operator.source.size
+    if operator.capabilities.diagonal_assembly:
+        return True, "", dimension * itemsize, 0
+    accepted, reason = _dense_materialization_eligibility(operator, materialization)
+    return (
+        accepted,
+        reason,
+        dimension * dimension * itemsize,
+        _materialization_matvec_count(operator),
+    )
+
+
+def _validate_coarse_scale_inv_diagonal(
+    operator: AbstractLinearOperator,
+    inv_diagonal: Array | None,
+    /,
+) -> Array | None:
+    if inv_diagonal is None:
+        return None
+    if not isinstance(inv_diagonal, Array):
+        raise TypeError("coarse_scale_inv_diagonal must be a JAX Array or None.")
+    if not jnp.issubdtype(inv_diagonal.dtype, jnp.inexact):
+        raise TypeError("coarse_scale_inv_diagonal must have an inexact dtype.")
+    expected_dtype = _coordinate_dtype(operator.source)
+    if jnp.dtype(inv_diagonal.dtype) != expected_dtype:
+        raise TypeError(
+            "coarse_scale_inv_diagonal dtype must match the level operator space "
+            f"dtype {expected_dtype}; got {inv_diagonal.dtype}."
+        )
+    valid_shape = inv_diagonal.shape == (operator.source.size,) or (
+        isinstance(operator.source, ArraySpace)
+        and inv_diagonal.shape == operator.source.shape
+    )
+    if not valid_shape:
+        raise ValueError(
+            "coarse_scale_inv_diagonal must match the level operator source "
+            f"shape/size ({operator.source.size},); got {inv_diagonal.shape}."
+        )
+    return inv_diagonal
 
 
 class MultigridCyclePolicy(StrictModule):
@@ -90,13 +188,27 @@ class MultigridCyclePolicy(StrictModule):
 
     kind: MultigridCycleKind = eqx.field(static=True)
     cycle_id: str = eqx.field(static=True)
+    coarse_correction_scaling: CoarseCorrectionScalingKind = eqx.field(static=True)
 
-    def __init__(self, kind: MultigridCycleKind = "v", /) -> None:
+    def __init__(
+        self,
+        kind: MultigridCycleKind = "v",
+        /,
+        *,
+        coarse_correction_scaling: CoarseCorrectionScalingKind = "none",
+    ) -> None:
         kind = parse(kind, MultigridCycleKind, "kind")
-        self.kind = kind
-        self.cycle_id = canonical_fingerprint(
-            {"kind": "multigrid-cycle-policy", "cycle": kind}
+        scaling = parse(
+            coarse_correction_scaling,
+            CoarseCorrectionScalingKind,
+            "coarse_correction_scaling",
         )
+        payload: dict[str, str] = {"kind": "multigrid-cycle-policy", "cycle": kind}
+        if scaling != "none":
+            payload["coarse_correction_scaling"] = scaling
+        self.kind = kind
+        self.coarse_correction_scaling = scaling
+        self.cycle_id = canonical_fingerprint(payload)
 
 
 class MultigridLevel(StrictModule):
@@ -108,6 +220,7 @@ class MultigridLevel(StrictModule):
     prolongation: AbstractLinearOperator | None = fixed_field()
     pre_smoothing: int = eqx.field(static=True)
     post_smoothing: int = eqx.field(static=True)
+    coarse_scale_inv_diagonal: Array | None = fixed_field(default=None)
 
     @checked
     def __init__(
@@ -120,6 +233,7 @@ class MultigridLevel(StrictModule):
         prolongation: AbstractLinearOperator | None = None,
         pre_smoothing: int = 1,
         post_smoothing: int = 1,
+        coarse_scale_inv_diagonal: Array | None = None,
     ) -> None:
         if operator.batch_shape or not operator.source.compatible(operator.target):
             raise ValueError(
@@ -140,12 +254,16 @@ class MultigridLevel(StrictModule):
         post = int(post_smoothing)
         if pre < 0 or post < 0:
             raise ValueError("Smoothing counts must be non-negative.")
+        inv_diagonal = _validate_coarse_scale_inv_diagonal(
+            operator, coarse_scale_inv_diagonal
+        )
         self.operator = operator
         self.smoother = smoother
         self.restriction = restriction
         self.prolongation = prolongation
         self.pre_smoothing = pre
         self.post_smoothing = post
+        self.coarse_scale_inv_diagonal = inv_diagonal
 
 
 class MultigridSetupDiagnostics(StrictModule):
@@ -442,6 +560,11 @@ class MultigridHierarchy(StrictModule):
                             ),
                             "pre": level.pre_smoothing,
                             "post": level.post_smoothing,
+                            **(
+                                {}
+                                if level.coarse_scale_inv_diagonal is None
+                                else {"has_coarse_scale_inv_diagonal": True}
+                            ),
                         }
                         for level in levels_
                     ],
@@ -499,10 +622,23 @@ class MultigridPreconditioner(AbstractPreconditioner):
         policy = MultigridCyclePolicy() if cycle_policy is None else cycle_policy
         if not isinstance(policy, MultigridCyclePolicy):
             raise TypeError("cycle_policy must be a MultigridCyclePolicy.")
+        match policy.coarse_correction_scaling:
+            case "none":
+                effective_properties = hierarchy.properties
+            case "rayleigh-jacobi":
+                for index, level in enumerate(hierarchy.levels[:-1]):
+                    if level.coarse_scale_inv_diagonal is None:
+                        raise ValueError(
+                            "Rayleigh-Jacobi coarse-correction scaling requires "
+                            f"coarse_scale_inv_diagonal on non-coarse level {index}."
+                        )
+                effective_properties = _nonstationary_nonlinear_properties()
+            case _ as unreachable:
+                assert_never(unreachable)
         self.hierarchy = hierarchy
         self.cycle_policy = policy
         self.space = hierarchy.levels[0].operator.source
-        self.properties = hierarchy.properties
+        self.properties = effective_properties
         self.preconditioner_id = canonical_fingerprint(
             {
                 "kind": "multigrid-preconditioner",
@@ -538,15 +674,18 @@ class MultigridPreconditioner(AbstractPreconditioner):
         if not self.space.compatible(setup_operator.source):
             raise ValueError("Multigrid action and setup operator spaces must match.")
         apply_workspace = 0
-        for level in self.hierarchy.levels:
+        scaling = self.cycle_policy.coarse_correction_scaling
+        last_index = len(self.hierarchy.levels) - 1
+        for index, level in enumerate(self.hierarchy.levels):
             estimate = _source_cost(
                 level.smoother,
                 level.operator,
                 materialization=materialization,
             )
             apply_workspace += estimate.apply_workspace_bytes_per_rhs
+            vectors = 6 if scaling == "rayleigh-jacobi" and index < last_index else 4
             apply_workspace += (
-                4
+                vectors
                 * level.operator.source.size
                 * _coordinate_dtype(level.operator.source).itemsize
             )
@@ -596,7 +735,13 @@ class MultigridPreconditioner(AbstractPreconditioner):
                 cycle_kind=nested_kind,
             )
             coarse_correction = _add(coarse_correction, nested)
-        estimate = _add(estimate, level.prolongation.mv(coarse_correction))
+        estimate = _apply_coarse_correction(
+            level,
+            estimate,
+            defect,
+            coarse_correction,
+            self.cycle_policy.coarse_correction_scaling,
+        )
         for _ in range(level.post_smoothing):
             defect = _subtract(residual, level.operator.mv(estimate))
             estimate = _add(
@@ -696,6 +841,7 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
     levels: tuple[MultigridLevelBuilder, ...]
     properties: PreconditionerProperties = fixed_field()
     cycle_policy: MultigridCyclePolicy = fixed_field()
+    _hierarchy_properties: PreconditionerProperties = fixed_field()
     _builder_id: str = eqx.field(static=True)
 
     def __init__(
@@ -711,15 +857,21 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
             raise ValueError("A multigrid builder requires at least two levels.")
         if not all(isinstance(level, MultigridLevelBuilder) for level in levels_):
             raise TypeError("levels must contain MultigridLevelBuilder values.")
-        properties_ = _composition_properties(
+        cycle_policy_ = MultigridCyclePolicy() if cycle_policy is None else cycle_policy
+        if not isinstance(cycle_policy_, MultigridCyclePolicy):
+            raise TypeError("cycle_policy must be a MultigridCyclePolicy.")
+        _validate_scaling_properties(properties, cycle_policy_.coarse_correction_scaling)
+        base_properties = _composition_properties(
             tuple(
                 _source_properties(level.smoother, level.operator) for level in levels_
             ),
             properties,
         )
-        cycle_policy_ = MultigridCyclePolicy() if cycle_policy is None else cycle_policy
-        if not isinstance(cycle_policy_, MultigridCyclePolicy):
-            raise TypeError("cycle_policy must be a MultigridCyclePolicy.")
+        properties_ = (
+            _nonstationary_nonlinear_properties()
+            if cycle_policy_.coarse_correction_scaling == "rayleigh-jacobi"
+            else base_properties
+        )
         for index, level in enumerate(levels_[:-1]):
             if level.restriction is None or level.prolongation is None:
                 raise ValueError("Every non-coarse builder level requires transfers.")
@@ -737,6 +889,7 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
         self.levels = levels_
         self.properties = properties_
         self.cycle_policy = cycle_policy_
+        self._hierarchy_properties = base_properties
         self._builder_id = canonical_fingerprint(
             {
                 "kind": "multigrid-hierarchy-builder",
@@ -803,6 +956,8 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
         setup_matvecs = 0
         accepted = True
         rejected_reasons: list[str] = []
+        scaling = self.cycle_policy.coarse_correction_scaling
+        last_index = len(self.levels) - 1
         for index, level in enumerate(self.levels):
             operator = setup_operator if index == 0 else level.operator
             estimate = _source_cost(
@@ -820,9 +975,21 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
                 rejected_reasons.append(
                     f"level {index} smoother {estimate.component}: {estimate.reason}"
                 )
-            apply_workspace += (
-                4 * operator.source.size * _coordinate_dtype(operator.source).itemsize
-            )
+            itemsize = _coordinate_dtype(operator.source).itemsize
+            vectors = 6 if scaling == "rayleigh-jacobi" and index < last_index else 4
+            apply_workspace += vectors * operator.source.size * itemsize
+            if scaling == "rayleigh-jacobi" and index < last_index:
+                storage += operator.source.size * itemsize
+                diag_accepted, diag_reason, diag_workspace, diag_matvecs = (
+                    _coarse_scaling_diagonal_cost(operator, materialization)
+                )
+                preparation_workspace = max(preparation_workspace, diag_workspace)
+                setup_matvecs += diag_matvecs
+                if not diag_accepted:
+                    accepted = False
+                    rejected_reasons.append(
+                        f"level {index} rayleigh-jacobi diagonal: {diag_reason}"
+                    )
         hierarchy_arrays = tuple(
             (
                 None if index == 0 else level.operator,
@@ -876,6 +1043,23 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
                 smoother = source
             else:
                 smoother = source.prepare(operator, materialization=materialization)
+            inv_diagonal: Array | None
+            match self.cycle_policy.coarse_correction_scaling:
+                case "none":
+                    inv_diagonal = None
+                case "rayleigh-jacobi":
+                    if index < len(self.levels) - 1:
+                        _, _, diag_workspace, _ = _coarse_scaling_diagonal_cost(
+                            operator, materialization
+                        )
+                        preparation_workspace = max(preparation_workspace, diag_workspace)
+                        inv_diagonal = _safe_inverse_diagonal(
+                            assemble_diagonal(operator, materialization=materialization)
+                        )
+                    else:
+                        inv_diagonal = None
+                case _ as unreachable:
+                    assert_never(unreachable)
             prepared_levels.append(
                 MultigridLevel(
                     operator,
@@ -884,6 +1068,7 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
                     prolongation=specification.prolongation,
                     pre_smoothing=specification.pre_smoothing,
                     post_smoothing=specification.post_smoothing,
+                    coarse_scale_inv_diagonal=inv_diagonal,
                 )
             )
         levels = tuple(prepared_levels)
@@ -894,7 +1079,7 @@ class MultigridHierarchyBuilder(AbstractPreconditionerBuilder):
         )
         return MultigridHierarchy(
             levels,
-            properties=self.properties,
+            properties=self._hierarchy_properties,
             diagnostics=diagnostics,
             hierarchy_id=canonical_fingerprint(
                 {
@@ -1007,6 +1192,49 @@ def _operator_from_scipy(
     )
 
 
+def _apply_coarse_correction(
+    level: MultigridLevel,
+    estimate: PyTree[Array],
+    defect: PyTree[Array],
+    coarse_correction: PyTree[Array],
+    scaling: CoarseCorrectionScalingKind,
+    /,
+) -> PyTree[Array]:
+    if level.prolongation is None:
+        raise RuntimeError("Prepared non-coarse level is missing transfers.")
+    prolonged = level.prolongation.mv(coarse_correction)
+    match scaling:
+        case "none":
+            return _add(estimate, prolonged)
+        case "rayleigh-jacobi":
+            inv_diag = level.coarse_scale_inv_diagonal
+            if inv_diag is None:
+                raise RuntimeError(
+                    "Rayleigh-Jacobi coarse-correction scaling requires "
+                    "coarse_scale_inv_diagonal."
+                )
+            space = level.operator.source
+            a_d = level.operator.mv(prolonged)
+            num = space.inner(prolonged, defect)
+            den = space.inner(prolonged, a_d)
+            abs_den = jnp.abs(den)
+            nonzero_den = abs_den > jnp.zeros_like(abs_den)
+            safe_den = jnp.where(nonzero_den, den, jnp.ones_like(den))
+            sf = jnp.where(nonzero_den, num / safe_den, jnp.ones_like(num))
+            scaled_d = jax.tree.map(lambda leaf: sf * leaf, prolonged)
+            updated_defect = jax.tree.map(
+                lambda r_leaf, ad_leaf: r_leaf - sf * ad_leaf,
+                defect,
+                a_d,
+            )
+            jacobi_step = space.unflatten(
+                inv_diag.reshape((-1,)) * space.flatten(updated_defect)
+            )
+            return _add(estimate, _add(scaled_d, jacobi_step))
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
 def _add(left: PyTree[Array], right: PyTree[Array], /) -> PyTree[Array]:
     return jax.tree.map(lambda x, y: x + y, left, right)
 
@@ -1016,6 +1244,7 @@ def _subtract(left: PyTree[Array], right: PyTree[Array], /) -> PyTree[Array]:
 
 
 __all__ = [
+    "CoarseCorrectionScalingKind",
     "MultigridCycleKind",
     "MultigridCyclePolicy",
     "MultigridHierarchy",
