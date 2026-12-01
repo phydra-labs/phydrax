@@ -3140,7 +3140,7 @@ def _fgmres_raw(
                     solved_steps,
                 )
                 candidate = cycle_base + jnp.sum(
-                    coefficients[:, None] * update_basis,
+                    coefficients[:, None] * update_basis.astype(rhs.dtype),
                     axis=0,
                 )
                 candidate_residual = rhs - action(candidate)

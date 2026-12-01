@@ -5,8 +5,16 @@
 from __future__ import annotations
 
 import abc
-from collections.abc import Sequence
-from typing import Any, ClassVar, final, Protocol, runtime_checkable, TYPE_CHECKING
+from collections.abc import Callable, Sequence
+from typing import (
+    Any,
+    assert_never,
+    ClassVar,
+    final,
+    Protocol,
+    runtime_checkable,
+    TYPE_CHECKING,
+)
 
 import equinox as eqx
 import jax
@@ -15,14 +23,15 @@ import jax.numpy as jnp
 import jax.scipy as jsp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 from jaxtyping import PyTree
 
 from .._differentiation import ComponentAuthority
+from .._dtype_names import format_embeds, precision_dtype_name, strictly_narrower
 from .._fingerprint import canonical_fingerprint
 from .._model._component import AbstractComponentSlot
 from .._trainable import fixed_field, NonTrainableState
-from ..typing import checked
+from ..typing import checked, parse
 from ._costs import _array_tree_storage_bytes, PreconditionerCostEstimate
 from ._dense_inverse import dense_inverse
 from ._local_blocks import (
@@ -32,6 +41,12 @@ from ._local_blocks import (
 )
 from ._materialization import MaterializationPolicy
 from ._operators import AbstractLinearOperator
+from ._precision_scaling import (
+    default_exponent_bias,
+    power_of_two_scale_tree,
+    power_of_two_unscale_tree,
+    PrecisionCastScaling,
+)
 from ._preconditioner_properties import PreconditionerProperties
 from ._properties import PropertyEvidence
 from ._spaces import (
@@ -192,17 +207,14 @@ def _apply_adjoint_action(
 ) -> PyTree[Array]:
     """Apply the adjoint of ``action``, preserving precision-cast lowering."""
     if isinstance(action, PrecisionCastPreconditioner):
-        validated = action.space.validate(residual)
-        lowered = jax.tree.map(
-            lambda leaf: leaf.astype(action.compute_dtype),
-            validated,
+        return action._apply_cast(
+            lambda lowered: _apply_adjoint_action(
+                action.inner,
+                lowered,
+                iteration=iteration,
+            ),
+            residual,
         )
-        solved = _apply_adjoint_action(action.inner, lowered, iteration=iteration)
-        restored = jax.tree.map(
-            lambda leaf: leaf.astype(_coordinate_dtype(action.space)),
-            solved,
-        )
-        return action.space.validate(restored)
     if isinstance(action, _AdjointApplicablePreconditioner):
         return action.apply_adjoint(residual, iteration=iteration)
     raise TypeError("Adjoint preconditioner application requires an adjoint action.")
@@ -340,23 +352,55 @@ class _CostedPreconditioner(Protocol):
     ) -> PreconditionerCostEstimate: ...
 
 
+@final
 class PrecisionCastPreconditioner(AbstractPreconditioner):
     """High-coordinate adapter around one lower-precision prepared action."""
 
     inner: AbstractPreconditioner
     compute_dtype: str = eqx.field(static=True)
+    scaling: PrecisionCastScaling = eqx.field(static=True)
 
     @checked
     def __init__(
         self,
         inner: AbstractPreconditioner,
         space: AbstractVectorSpace,
-        compute_dtype: Any,
+        compute_dtype: DTypeLike,
         /,
+        *,
+        scaling: PrecisionCastScaling = "power-of-two",
     ) -> None:
+        scaling_ = parse(scaling, PrecisionCastScaling, "scaling")
+        compute_name = precision_dtype_name(compute_dtype)
+        default_exponent_bias(compute_name)
+        coord_dtype = _coordinate_dtype(space)
+        if not format_embeds(compute_name, coord_dtype):
+            raise ValueError(
+                f"PrecisionCastPreconditioner compute_dtype {compute_name!r} does not "
+                f"embed in space coordinate dtype {coord_dtype.name!r}."
+            )
+        if inner.space.size != space.size:
+            raise ValueError(
+                f"PrecisionCastPreconditioner inner space size ({inner.space.size}) "
+                f"must match space size ({space.size})."
+            )
+        inner_dtype = _coordinate_dtype(inner.space)
+        if inner_dtype.name != compute_name:
+            raise ValueError(
+                "PrecisionCastPreconditioner inner space coordinate dtype "
+                f"({inner_dtype.name!r}) must match compute_dtype ({compute_name!r})."
+            )
+        if jax.tree.structure(inner.space.structure()) != jax.tree.structure(
+            space.structure()
+        ):
+            raise ValueError(
+                "PrecisionCastPreconditioner inner space PyTree structure must match "
+                "space structure."
+            )
         self.inner = inner
         self.space = space
-        self.compute_dtype = jnp.dtype(compute_dtype).name
+        self.compute_dtype = compute_name
+        self.scaling = scaling_
         self.properties = inner.properties
         self.preconditioner_id = canonical_fingerprint(
             {
@@ -364,12 +408,58 @@ class PrecisionCastPreconditioner(AbstractPreconditioner):
                 "inner": inner.preconditioner_id,
                 "space": space.space_id,
                 "compute_dtype": self.compute_dtype,
+                "scaling": scaling_,
             }
         )
 
     @property
     def preparation_failed(self) -> Array:
         return self.inner.preparation_failed
+
+    def _uses_power_of_two_scaling(self) -> bool:
+        match self.scaling:
+            case "none":
+                return False
+            case "power-of-two":
+                # Scale linear and linear-solve actions so small residuals do not
+                # underflow in float16/bfloat16, while leaving inhomogeneous
+                # learned nonlinear preconditioners unscaled.
+                return self.inner.properties.certifies("linear") or isinstance(
+                    self.inner, LinearSolvePreconditioner
+                )
+            case _:
+                assert_never(self.scaling)
+
+    def _apply_cast(
+        self,
+        fn: Callable[[PyTree[Array]], PyTree[Array]],
+        residual: PyTree[Any],
+        /,
+    ) -> PyTree[Array]:
+        validated = self.space.validate(residual)
+        coord_dtype = _coordinate_dtype(self.space)
+        if self._uses_power_of_two_scaling():
+            lowered, exponent = power_of_two_scale_tree(
+                validated,
+                target_dtype=self.compute_dtype,
+            )
+            solved = fn(lowered)
+            restored = power_of_two_unscale_tree(
+                solved,
+                exponent,
+                output_dtype=coord_dtype,
+            )
+        else:
+            lowered = jax.tree.map(
+                lambda leaf: leaf.astype(self.compute_dtype),
+                validated,
+            )
+            solved = fn(lowered)
+            restored = jax.tree.map(
+                lambda leaf: leaf.astype(coord_dtype),
+                solved,
+            )
+        return self.space.validate(restored)
 
     def apply(
         self,
@@ -378,17 +468,10 @@ class PrecisionCastPreconditioner(AbstractPreconditioner):
         *,
         iteration: ArrayLike | None = None,
     ) -> PyTree[Array]:
-        checked = self.space.validate(residual)
-        lowered = jax.tree.map(
-            lambda leaf: leaf.astype(self.compute_dtype),
-            checked,
+        return self._apply_cast(
+            lambda lowered: self.inner.apply(lowered, iteration=iteration),
+            residual,
         )
-        solved = self.inner.apply(lowered, iteration=iteration)
-        restored = jax.tree.map(
-            lambda leaf: leaf.astype(_coordinate_dtype(self.space)),
-            solved,
-        )
-        return self.space.validate(restored)
 
 
 class IdentityPreconditioner(AbstractPreconditioner, NonTrainableState):
@@ -1027,6 +1110,7 @@ def _backend_preparation_failed(state: Any, /) -> Array:
         DenseMixedPrecisionLUState,
     )
     from .backends._jax_structured import StructuredState
+    from .backends._native_refinement import NativeRefinementState
 
     if isinstance(state, (DenseLUState, DenseMixedPrecisionLUState)):
         return jnp.any(state.singular)
@@ -1038,6 +1122,19 @@ def _backend_preparation_failed(state: Any, /) -> Array:
         return jnp.any(
             state.zero_inertia > jnp.asarray(0, dtype=state.zero_inertia.dtype)
         )
+    if isinstance(state, NativeRefinementState):
+        if state.fallback_template is not None:
+            return jnp.asarray(False, dtype=jnp.bool_)
+        failed = _backend_preparation_failed(state.child_prepared.state)
+        child_prec = state.child_prepared.preconditioning_state
+        if child_prec is not None:
+            failed = failed | child_prec.action.preparation_failed
+        if state.transform is not None:
+            transform_finite = jnp.all(
+                jnp.isfinite(state.transform.left_scale)
+            ) & jnp.all(jnp.isfinite(state.transform.right_scale))
+            failed = failed | ~transform_finite
+        return failed
     return jnp.asarray(False, dtype=jnp.bool_)
 
 
@@ -1056,8 +1153,10 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
         /,
         *,
         preconditioner_id: str | None = None,
+        prepared: PreparedLinearSolve | None = None,
     ) -> None:
         from ._policies import LinearSolvePolicy
+        from ._prepared import PreparedLinearSolve
         from ._problems import LinearSystem
         from ._runtime import prepare
         from .backends._jax_dense import DenseMixedPrecisionLUState
@@ -1071,8 +1170,46 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
         policy_ = LinearSolvePolicy() if policy is None else policy
         if not isinstance(policy_, LinearSolvePolicy):
             raise TypeError("policy must be a LinearSolvePolicy or None.")
-        prepared = prepare(LinearSystem(operator), policy_)
-        match prepared.plan.backend:
+        if prepared is None:
+            prepared_ = prepare(LinearSystem(operator), policy_)
+        else:
+            if not isinstance(prepared, PreparedLinearSolve):
+                raise TypeError("prepared must be a PreparedLinearSolve or None.")
+            if not isinstance(prepared.problem, LinearSystem):
+                raise TypeError(
+                    "LinearSolvePreconditioner requires a prepared LinearSystem solve."
+                )
+            prepared_op = prepared.problem.operator
+            if not prepared_op.source.compatible(
+                operator.source
+            ) or not prepared_op.target.compatible(operator.target):
+                raise ValueError(
+                    "prepared problem operator spaces must be compatible with operator."
+                )
+            if prepared_op.operator_id != operator.operator_id:
+                raise ValueError(
+                    "prepared problem operator identity must match operator.operator_id."
+                )
+            if prepared.plan.policy is not policy_:
+                from ._plans import _policy_configuration
+
+                if _policy_configuration(prepared.plan.policy) != _policy_configuration(
+                    policy_
+                ):
+                    raise ValueError(
+                        "prepared plan policy must match LinearSolvePreconditioner policy."
+                    )
+            prepared_ = prepared
+        precision = prepared_.plan.policy.precision
+        coord_dtype = _coordinate_dtype(operator.source)
+        narrowed = isinstance(prepared_.state, DenseMixedPrecisionLUState) or (
+            precision is not None
+            and any(
+                stage is not None and strictly_narrower(stage, coord_dtype)
+                for stage in (precision.operator_dtype, precision.factorization_dtype)
+            )
+        )
+        match prepared_.plan.backend:
             case (
                 "jax-dense"
                 | "jax-structured"
@@ -1082,14 +1219,16 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
                 | "cudss-mgmn"
             ):
                 direct = not (
-                    isinstance(prepared.state, DenseMixedPrecisionLUState)
-                    and prepared.state.maximum_refinement_steps > 0
+                    isinstance(prepared_.state, DenseMixedPrecisionLUState)
+                    and prepared_.state.maximum_refinement_steps > 0
                 )
             case _:
                 direct = False
-        positive = direct and operator.properties.certifies("positive_definite")
+        positive = (
+            direct and not narrowed and operator.properties.certifies("positive_definite")
+        )
         self_adjoint = positive or (
-            direct and operator.properties.certifies("self_adjoint")
+            direct and not narrowed and operator.properties.certifies("self_adjoint")
         )
         if direct:
             properties = _fixed_linear_properties(
@@ -1104,7 +1243,7 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
             )
         self.operator = operator
         self.policy = policy_
-        self.prepared = prepared
+        self.prepared = prepared_
         self.space = operator.source
         self.properties = properties
         self.preconditioner_id = _identifier(
@@ -1113,7 +1252,7 @@ class LinearSolvePreconditioner(AbstractPreconditioner):
             operator.source,
             extra={
                 "operator": operator.operator_id,
-                "inner_plan": prepared.plan.plan_id,
+                "inner_plan": prepared_.plan.plan_id,
             },
         )
 
