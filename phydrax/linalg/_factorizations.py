@@ -300,10 +300,11 @@ class PreparedFactorization(StrictModule):
         state = self.prepared_solve.state
         if isinstance(state, (DenseQRState, DenseSVDState)):
             return state.rank
-        size = jnp.asarray(_state_matrix(state).shape[-1], dtype=jnp.int32)
         if isinstance(state, DenseLUState):
+            size = jnp.asarray(state.factor.shape[-1], dtype=jnp.int32)
             return jnp.where(state.singular, jnp.asarray(-1, dtype=jnp.int32), size)
         if isinstance(state, DenseCholeskyState):
+            size = jnp.asarray(state.factor.shape[-1], dtype=jnp.int32)
             return jnp.where(state.invalid, jnp.asarray(-1, dtype=jnp.int32), size)
         raise TypeError(f"Unsupported factorization state {type(state).__name__}.")
 
@@ -702,6 +703,10 @@ def _mathematical_factor_slogdet_jvp(
 ) -> tuple[tuple[Array, Array], tuple[Array, Array]]:
     state, plan, sign, log_abs = primals
     state_tangent, _, _, _ = tangents
+    if state.matrix is None or state_tangent.matrix is None:
+        raise ValueError(
+            "Mathematical log-determinant differentiation requires the original dense matrix."
+        )
     transpose_rhs = jnp.swapaxes(state_tangent.matrix, -1, -2)
     solved = solve_dense_transformed(
         state,
@@ -894,6 +899,10 @@ def refresh_factorization(
 
 def _state_matrix(state: Any, /) -> Array:
     if isinstance(state, (DenseLUState, DenseCholeskyState)):
+        if state.matrix is None:
+            raise ValueError(
+                "Factor-only DenseLUState does not retain the original matrix."
+            )
         return state.matrix
     if isinstance(state, (DenseQRState, DenseSVDState)):
         return state.original_matrix

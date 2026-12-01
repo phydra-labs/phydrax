@@ -112,6 +112,8 @@ _REQUIRED_NEUTRAL = (
     ("phydrax.solver._finite_volume_rollout", "ScheduledFiniteVolumeRolloutPlan"),
     ("phydrax.equations._transport_closures", "PrandtlTransport"),
     ("phydrax.linalg._preconditioners", "PrecisionCastPreconditioner"),
+    ("phydrax.linalg._preconditioning", "LinearSolvePreconditionerBuilder"),
+    ("phydrax.linalg._refinement", "IterativeRefinement"),
     ("phydrax.linalg._multigrid", "MultigridLevel"),
     ("phydrax.linalg._subspace_correction", "SubspaceCorrectionTerm"),
     ("phydrax.linalg._block_preconditioning", "BlockFactorizationPreconditioner"),
@@ -340,6 +342,8 @@ def test_role_declarations_scenario_1() -> None:
         "each fixed built-in implementation NonTrainableState instead:\n"
         + "\n".join(terminal)
     )
+    assert issubclass(phx.linalg.RefinementAcceptancePolicy, NonTrainableState)
+    assert issubclass(phx.linalg.MixedPrecisionPolicy, NonTrainableState)
 
 
 def _neutral_slot_implementations() -> list[type]:

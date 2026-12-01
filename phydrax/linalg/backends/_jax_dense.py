@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from math import prod
-from typing import Any, TypeAlias
+from typing import Any, final
 
 import equinox as eqx
 import jax
@@ -21,6 +21,10 @@ from .._operators import DenseLinearOperator
 from .._pairings import DiagonalPairing, EuclideanPairing
 from .._plans import LinearSolvePlan
 from .._policies import DenseCholesky, DenseLU, DenseQR, DenseSVD
+from .._precision_scaling import (
+    power_of_two_scale_columns,
+    power_of_two_unscale_columns,
+)
 from .._problems import AbstractLinearProblem, LeastSquaresProblem, MinimumNormProblem
 from .._properties import LinearCapabilityError
 from .._rank import numerical_rank_data
@@ -35,7 +39,8 @@ from .._spaces import (
 )
 
 
-_RefinementCarry: TypeAlias = tuple[Array, Array, Array, Array, Array]
+type _RefinementCarry = tuple[Array, Array, Array, Array, Array]
+type _ConditionCarry = tuple[Array, Array, Array, Array, Array]
 
 
 class DenseBackendOutput(StrictModule):
@@ -48,20 +53,24 @@ class DenseBackendOutput(StrictModule):
     singular_values: Array | None
 
 
+@final
 class DenseLUState(StrictModule):
-    matrix: Array
+    matrix: Array | None
     factor: Array
     pivots: Array
     singular: Array
     batch_shape: tuple[int, ...] = eqx.field(static=True)
+    matrix_finite: Array
 
 
+@final
 class DenseMixedPrecisionLUState(StrictModule):
     """High-precision operator storage with reusable low-precision LU factors."""
 
     matrix: Array
     factor: Array
     pivots: Array
+    matrix_shift: Array
     singular: Array
     condition_estimate: Array
     condition_limit: float = eqx.field(static=True)
@@ -240,12 +249,9 @@ def solve_dense_transformed(
         value = jax.vmap(
             lambda lu, pivot, b: jsp.linalg.lu_solve((lu, pivot), b, trans=trans)
         )(factor, pivots, rhs_flat).reshape(rhs.shape)
-        matrix = (
-            jnp.conj(jnp.swapaxes(state.matrix, -1, -2))
-            if adjoint
-            else jnp.swapaxes(state.matrix, -1, -2)
+        status = _direct_status_from_finite(
+            state.matrix_finite, rhs, value, state.singular
         )
-        status = _direct_status(matrix, rhs, value, state.singular)
         return DenseBackendOutput(
             value=value,
             status=status,
@@ -254,7 +260,7 @@ def solve_dense_transformed(
             rank=jnp.where(
                 state.singular,
                 jnp.asarray(-1, dtype=jnp.int32),
-                jnp.asarray(state.matrix.shape[-1], dtype=jnp.int32),
+                jnp.asarray(state.factor.shape[-1], dtype=jnp.int32),
             ),
             condition_estimate=jnp.full(state.batch_shape, jnp.nan),
             singular_values=None,
@@ -296,18 +302,197 @@ def _prepare_lu(matrix: Array, batch_shape: tuple[int, ...], /) -> DenseLUState:
     count = prod(batch_shape) if batch_shape else 1
     flattened = matrix.reshape((count, size, size))
     factor, pivots = jax.vmap(jsp.linalg.lu_factor)(flattened)
-    diagonal = jnp.diagonal(factor, axis1=-2, axis2=-1)
-    scale = jnp.maximum(jnp.max(jnp.abs(flattened), axis=(-2, -1)), 1.0)
-    threshold = jnp.finfo(matrix.real.dtype).eps * float(size) * scale
-    singular = jnp.any(jnp.abs(diagonal) <= threshold[:, None], axis=-1)
-    singular = singular | jnp.any(~jnp.isfinite(flattened), axis=(-2, -1))
+    real_dtype = matrix.real.dtype
+    matrix_finite = jnp.all(jnp.isfinite(flattened), axis=(-2, -1))
+    if size == 0:
+        singular = ~matrix_finite
+    else:
+        diagonal = jnp.diagonal(factor, axis1=-2, axis2=-1)
+        scale = jnp.maximum(
+            jnp.max(jnp.abs(flattened), axis=(-2, -1)),
+            jnp.asarray(1.0, dtype=real_dtype),
+        )
+        threshold = (
+            jnp.asarray(jnp.finfo(real_dtype).eps, dtype=real_dtype)
+            * jnp.asarray(size, dtype=real_dtype)
+            * scale
+        )
+        singular = jnp.any(jnp.abs(diagonal) <= threshold[:, None], axis=-1) | (
+            ~matrix_finite
+        )
     return DenseLUState(
         matrix=matrix,
         factor=factor.reshape(batch_shape + (size, size)),
         pivots=pivots.reshape(batch_shape + (size,)),
         singular=singular.reshape(batch_shape),
         batch_shape=batch_shape,
+        matrix_finite=matrix_finite.reshape(batch_shape),
     )
+
+
+def _matrix_one_norm(matrix: Array, /) -> Array:
+    """Overflow-safe matrix 1-norm ``max_j sum_i |A_ij|`` in real coordinate dtype."""
+    real_dtype = matrix.real.dtype
+    zero_real = jnp.asarray(0.0, dtype=real_dtype)
+    one_real = jnp.asarray(1.0, dtype=real_dtype)
+    abs_a = jnp.abs(matrix)
+    max_a = jnp.max(abs_a)
+    safe_max = jnp.where((max_a > zero_real) & jnp.isfinite(max_a), max_a, one_real)
+    scaled_sum = jnp.max(jnp.sum(abs_a / safe_max, axis=-2))
+    return jnp.where(max_a == zero_real, zero_real, safe_max * scaled_sum).astype(
+        real_dtype
+    )
+
+
+def _unit_phase(vector: Array, /) -> Array:
+    """Unit-magnitude phase/sign vector with ``+1`` on exact zeros."""
+    real_dtype = vector.real.dtype
+    zero_real = jnp.asarray(0.0, dtype=real_dtype)
+    one_real = jnp.asarray(1.0, dtype=real_dtype)
+    abs_v = jnp.abs(vector)
+    positive = abs_v > zero_real
+    safe_abs = jnp.where(positive, abs_v, one_real)
+    return jnp.where(
+        positive,
+        vector / safe_abs.astype(vector.dtype),
+        jnp.ones_like(vector),
+    )
+
+
+def _column_scaled_norm(values: Array, /) -> Array:
+    """Overflow/underflow-safe per-column Euclidean norm along axis ``-2``."""
+    values = jax.lax.optimization_barrier(values)
+    real = jnp.real(values)
+    real_dtype = real.dtype
+    zero = jnp.asarray(0.0, dtype=real_dtype)
+    one = jnp.asarray(1.0, dtype=real_dtype)
+    if values.shape[-2] == 0:
+        return jnp.zeros(values.shape[:-2] + (values.shape[-1],), dtype=real_dtype)
+    scale = jnp.max(jnp.abs(real), axis=-2, keepdims=True)
+    if jnp.iscomplexobj(values):
+        imag = jnp.imag(values)
+        scale = jnp.maximum(scale, jnp.max(jnp.abs(imag), axis=-2, keepdims=True))
+    scale = jax.lax.stop_gradient(scale)
+    divisor = jnp.where((scale == zero) | ~jnp.isfinite(scale), one, scale)
+    if jnp.iscomplexobj(values):
+        real_norm = real / divisor
+        imag_norm = imag / divisor
+        normalized_sq = jnp.sum(
+            real_norm * real_norm + imag_norm * imag_norm,
+            axis=-2,
+        )
+    else:
+        real_norm = real / divisor
+        normalized_sq = jnp.sum(real_norm * real_norm, axis=-2)
+    normalized_sq = jnp.maximum(normalized_sq, zero)
+    is_zero = normalized_sq == zero
+    magnitude = jnp.where(
+        is_zero,
+        zero,
+        jnp.sqrt(jnp.where(is_zero, one, normalized_sq)),
+    )
+    return jnp.squeeze(divisor, axis=-2) * magnitude
+
+
+def _estimate_lu_condition_1norm(
+    factor: Array,
+    pivots: Array,
+    low_matrix: Array,
+) -> Array:
+    """Estimate the 1-norm condition number in O(n^2) via Hager-Higham (xLACN2)."""
+    factor = jax.lax.stop_gradient(factor)
+    low_matrix = jax.lax.stop_gradient(low_matrix)
+    n = low_matrix.shape[-1]
+    real_dtype = low_matrix.real.dtype
+    if n == 0:
+        return jnp.asarray(1.0, dtype=real_dtype)
+    zero_real = jnp.asarray(0.0, dtype=real_dtype)
+    one_real = jnp.asarray(1.0, dtype=real_dtype)
+    inf_real = jnp.asarray(jnp.inf, dtype=real_dtype)
+    norm_a = _matrix_one_norm(low_matrix)
+    diagonal = jnp.diagonal(factor, axis1=-2, axis2=-1)
+    has_zero_diag = jnp.any(jnp.abs(diagonal) == zero_real)
+    inputs_finite = jnp.all(jnp.isfinite(low_matrix)) & jnp.all(jnp.isfinite(factor))
+
+    x0 = jnp.full((n,), 1.0, dtype=low_matrix.dtype) / jnp.asarray(
+        n, dtype=low_matrix.dtype
+    )
+    v0 = jsp.linalg.lu_solve((factor, pivots), x0, trans=0)
+    gamma0 = jnp.sum(jnp.abs(v0)).astype(real_dtype)
+    best_gamma = jnp.where(jnp.isfinite(gamma0), gamma0, inf_real)
+
+    if n > 1:
+        basis_indices = jnp.arange(n, dtype=jnp.int32)
+        xi0 = _unit_phase(v0)
+        z0 = jsp.linalg.lu_solve((factor, pivots), xi0, trans=2)
+        j0 = jnp.argmax(jnp.abs(z0)).astype(jnp.int32)
+        visited0 = basis_indices == j0
+        done0 = ~jnp.isfinite(gamma0)
+
+        def do_step(state: _ConditionCarry) -> _ConditionCarry:
+            j_curr, curr_best, visited, xi_prev, _ = state
+            x = (basis_indices == j_curr).astype(low_matrix.dtype)
+            v = jsp.linalg.lu_solve((factor, pivots), x, trans=0)
+            gamma = jnp.sum(jnp.abs(v)).astype(real_dtype)
+            gamma_finite = jnp.isfinite(gamma)
+            improved = gamma_finite & (gamma > curr_best)
+            next_best = jnp.where(
+                gamma_finite,
+                jnp.maximum(curr_best, gamma),
+                inf_real,
+            )
+            xi = _unit_phase(v)
+            same_xi = jnp.all(xi == xi_prev)
+            z = jsp.linalg.lu_solve((factor, pivots), xi, trans=2)
+            abs_z = jnp.abs(z)
+            j_next = jnp.argmax(abs_z).astype(jnp.int32)
+            z_max = abs_z[j_next]
+            z_curr = abs_z[j_curr]
+            converged = (
+                (~improved)
+                | same_xi
+                | (~jnp.isfinite(z_max))
+                | (z_max <= z_curr)
+                | visited[j_next]
+            )
+            next_visited = visited | (basis_indices == j_next)
+            return j_next, next_best, next_visited, xi, converged
+
+        def step(_: Array, carry: _ConditionCarry) -> _ConditionCarry:
+            return jax.lax.cond(carry[4], lambda s: s, do_step, carry)
+
+        _, best_gamma, _, _, _ = jax.lax.fori_loop(
+            0, 4, step, (j0, best_gamma, visited0, xi0, done0)
+        )
+
+        # Stage-2 alternating-sign probe (Higham 1988 Algorithm 4.1 / xLACN2).
+        even_mask = (basis_indices % jnp.asarray(2, dtype=jnp.int32)) == jnp.asarray(
+            0, dtype=jnp.int32
+        )
+        signs = jnp.where(even_mask, one_real, -one_real)
+        indices_real = jnp.arange(n, dtype=real_dtype)
+        x_alt = (
+            signs * (one_real + indices_real / jnp.asarray(n - 1, dtype=real_dtype))
+        ).astype(low_matrix.dtype)
+        v_alt = jsp.linalg.lu_solve((factor, pivots), x_alt, trans=0)
+        alt_scale = jnp.asarray(2.0, dtype=real_dtype) / jnp.asarray(
+            3 * n, dtype=real_dtype
+        )
+        gamma_alt = jnp.sum(jnp.abs(v_alt)).astype(real_dtype) * alt_scale
+        best_gamma = jnp.where(
+            jnp.isfinite(gamma_alt),
+            jnp.maximum(best_gamma, gamma_alt),
+            inf_real,
+        )
+
+    estimate = norm_a * best_gamma
+    invalid = (
+        (~inputs_finite)
+        | has_zero_diag
+        | (norm_a <= zero_real)
+        | (~jnp.isfinite(estimate))
+    )
+    return jnp.where(invalid, inf_real, estimate)
 
 
 def _prepare_mixed_precision_lu(
@@ -320,42 +505,73 @@ def _prepare_mixed_precision_lu(
     if precision is None or precision.factorization_dtype is None:
         raise ValueError("Mixed-precision LU requires a factorization dtype.")
     factorization_dtype = jnp.dtype(precision.factorization_dtype)
-    condition = jnp.linalg.cond(matrix)
-    factorization_real_dtype = (
-        jnp.float32
-        if factorization_dtype in (jnp.dtype(jnp.float32), jnp.dtype(jnp.complex64))
-        else jnp.float64
-    )
+    factorization_real_dtype = jnp.dtype(jnp.finfo(factorization_dtype).dtype)
     automatic_limit = 0.1 / float(jnp.finfo(factorization_real_dtype).eps)
     condition_limit = (
         automatic_limit
         if precision.condition_limit is None
         else min(automatic_limit, precision.condition_limit)
     )
-    unsafe = jnp.any(~jnp.isfinite(condition) | (condition > condition_limit))
+
+    size = matrix.shape[-1]
+    count = prod(batch_shape) if batch_shape else 1
+    flattened_high = matrix.reshape((count, size, size))
+    low_flat_vec, shift_vec = power_of_two_scale_columns(
+        flattened_high.reshape((count, size * size, 1)),
+        target_dtype=factorization_dtype,
+    )
+    flattened = low_flat_vec.reshape((count, size, size))
+    matrix_shift = shift_vec[..., 0].reshape(batch_shape)
+    factor, pivots = jax.vmap(jsp.linalg.lu_factor)(flattened)
+    low_real_dtype = flattened.real.dtype
+    low_nonfinite = jnp.any(~jnp.isfinite(flattened), axis=(-2, -1))
+    if size == 0:
+        singular = low_nonfinite
+    else:
+        diagonal = jnp.diagonal(factor, axis1=-2, axis2=-1)
+        scale = jnp.maximum(
+            jnp.max(jnp.abs(flattened), axis=(-2, -1)),
+            jnp.asarray(1.0, dtype=low_real_dtype),
+        )
+        threshold = (
+            jnp.asarray(jnp.finfo(low_real_dtype).eps, dtype=low_real_dtype)
+            * jnp.asarray(size, dtype=low_real_dtype)
+            * scale
+        )
+        singular = jnp.any(jnp.abs(diagonal) <= threshold[:, None], axis=-1) | (
+            low_nonfinite
+        )
+
+    raw_condition = jax.vmap(_estimate_lu_condition_1norm)(factor, pivots, flattened)
+    inf_low = jnp.asarray(jnp.inf, dtype=low_real_dtype)
+    condition = jnp.where(singular, inf_low, raw_condition).astype(matrix.real.dtype)
+    condition = condition.reshape(batch_shape)
+    matrix_nonfinite = jnp.any(~jnp.isfinite(matrix), axis=(-2, -1))
+    condition = jnp.where(
+        matrix_nonfinite,
+        jnp.asarray(jnp.inf, dtype=matrix.real.dtype),
+        condition,
+    )
+    unsafe = jnp.any(
+        ~jnp.isfinite(condition)
+        | (condition > jnp.asarray(condition_limit, dtype=condition.dtype))
+    )
     rejection = (
         "Mixed-precision LU capability rejected before low-precision "
-        f"factorization: condition estimate exceeds safe limit {condition_limit:.6g}."
+        "factorization use: condition estimate exceeds safe limit "
+        f"{condition_limit:.6g}."
     )
     if isinstance(unsafe, jax_core.Tracer):
         matrix = eqx.error_if(matrix, unsafe, rejection)
+        factor = eqx.error_if(factor, unsafe, rejection)
     elif bool(unsafe):
         raise LinearCapabilityError(rejection)
 
-    low_matrix = matrix.astype(factorization_dtype)
-    size = low_matrix.shape[-1]
-    count = prod(batch_shape) if batch_shape else 1
-    flattened = low_matrix.reshape((count, size, size))
-    factor, pivots = jax.vmap(jsp.linalg.lu_factor)(flattened)
-    diagonal = jnp.diagonal(factor, axis1=-2, axis2=-1)
-    scale = jnp.maximum(jnp.max(jnp.abs(flattened), axis=(-2, -1)), 1.0)
-    threshold = jnp.finfo(low_matrix.real.dtype).eps * float(size) * scale
-    singular = jnp.any(jnp.abs(diagonal) <= threshold[:, None], axis=-1)
-    singular = singular | jnp.any(~jnp.isfinite(flattened), axis=(-2, -1))
     return DenseMixedPrecisionLUState(
         matrix=matrix,
         factor=factor.reshape(batch_shape + (size, size)),
         pivots=pivots.reshape(batch_shape + (size,)),
+        matrix_shift=matrix_shift,
         singular=singular.reshape(batch_shape),
         condition_estimate=condition,
         condition_limit=condition_limit,
@@ -622,7 +838,7 @@ def _solve_lu(state: DenseLUState, rhs: Array, /) -> DenseBackendOutput:
         factor, pivots, rhs_flat
     )
     value = value.reshape(rhs.shape)
-    status = _direct_status(state.matrix, rhs, value, state.singular)
+    status = _direct_status_from_finite(state.matrix_finite, rhs, value, state.singular)
     return DenseBackendOutput(
         value=value,
         status=status,
@@ -631,7 +847,7 @@ def _solve_lu(state: DenseLUState, rhs: Array, /) -> DenseBackendOutput:
         rank=jnp.where(
             state.singular,
             jnp.asarray(-1, dtype=jnp.int32),
-            jnp.asarray(state.matrix.shape[-1], dtype=jnp.int32),
+            jnp.asarray(state.factor.shape[-1], dtype=jnp.int32),
         ),
         condition_estimate=jnp.full(state.batch_shape, jnp.nan),
         singular_values=None,
@@ -650,7 +866,11 @@ def _solve_mixed_precision_lu(
     pivots = _flat_batch(state.pivots, state.batch_shape)
 
     def solve_low(value: Array) -> Array:
-        flattened = _flat_batch(value.astype(state.factor.dtype), state.batch_shape)
+        scaled, shifts = power_of_two_scale_columns(
+            value,
+            target_dtype=state.factor.dtype,
+        )
+        flattened = _flat_batch(scaled, state.batch_shape)
         solved = jax.vmap(
             lambda lu, pivot, b: jsp.linalg.lu_solve(
                 (lu, pivot),
@@ -658,7 +878,11 @@ def _solve_mixed_precision_lu(
                 trans=trans,
             )
         )(factor, pivots, flattened)
-        return solved.reshape(value.shape).astype(rhs.dtype)
+        return power_of_two_unscale_columns(
+            solved.reshape(value.shape),
+            shifts - state.matrix_shift[..., None],
+            output_dtype=rhs.dtype,
+        )
 
     matrix = (
         jnp.conj(jnp.swapaxes(state.matrix, -1, -2))
@@ -669,13 +893,16 @@ def _solve_mixed_precision_lu(
     )
     value = solve_low(rhs)
     residual = rhs - jnp.matmul(matrix, value)
-    residual_norm = jnp.linalg.norm(residual, axis=-2)
-    rhs_norm = jnp.linalg.norm(rhs, axis=-2)
+    residual_norm = _column_scaled_norm(residual)
+    rhs_norm = _column_scaled_norm(rhs)
     relative = max(
         plan.policy.tolerance.relative,
         10.0 * float(jnp.finfo(rhs.real.dtype).eps) * float(matrix.shape[-1]),
     )
-    threshold = plan.policy.tolerance.absolute + relative * rhs_norm
+    threshold = (
+        jnp.asarray(plan.policy.tolerance.absolute, dtype=rhs_norm.dtype)
+        + jnp.asarray(relative, dtype=rhs_norm.dtype) * rhs_norm
+    )
     active = (
         (residual_norm > threshold)
         & jnp.isfinite(residual_norm)
@@ -688,11 +915,11 @@ def _solve_mixed_precision_lu(
         correction_rhs = jnp.where(
             refining[..., None, :],
             current_residual,
-            0,
+            jnp.zeros_like(current_residual),
         )
         candidate = current + solve_low(correction_rhs)
         candidate_residual = rhs - jnp.matmul(matrix, candidate)
-        candidate_norm = jnp.linalg.norm(candidate_residual, axis=-2)
+        candidate_norm = _column_scaled_norm(candidate_residual)
         accepted = (
             refining & jnp.isfinite(candidate_norm) & (candidate_norm < current_norm)
         )
@@ -874,9 +1101,14 @@ def _solve_svd(
     )
 
 
-def _direct_status(matrix: Array, rhs: Array, value: Array, singular: Array, /) -> Array:
+def _direct_status_from_finite(
+    matrix_finite: Array,
+    rhs: Array,
+    value: Array,
+    singular: Array,
+    /,
+) -> Array:
     rhs_finite = jnp.all(jnp.isfinite(rhs), axis=-2)
-    matrix_finite = jnp.all(jnp.isfinite(matrix), axis=(-2, -1))
     output_finite = jnp.all(jnp.isfinite(value), axis=-2)
     status = jnp.zeros(rhs_finite.shape, dtype=jnp.int32)
     status = jnp.where(
@@ -894,6 +1126,11 @@ def _direct_status(matrix: Array, rhs: Array, value: Array, singular: Array, /) 
         int(LinearSolveStatus.NONFINITE_OUTPUT),
         status,
     )
+
+
+def _direct_status(matrix: Array, rhs: Array, value: Array, singular: Array, /) -> Array:
+    matrix_finite = jnp.all(jnp.isfinite(matrix), axis=(-2, -1))
+    return _direct_status_from_finite(matrix_finite, rhs, value, singular)
 
 
 def _rectangular_status(

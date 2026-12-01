@@ -7126,8 +7126,6 @@ phydrax/linalg/_rational_functions.py	refresh_rational_function_action	prepared	
 phydrax/linalg/_real_coordinates.py	ComplexCartesianCoordinates.__init__	source_space	ArraySpace	migrated	checked-signature
 phydrax/linalg/_real_coordinates.py	HermitianInvolutionCoordinates.__init__	source_space	ArraySpace	migrated	checked-signature
 phydrax/linalg/_recycling.py	prepare_recycling_subspace	operator	AbstractLinearOperator	retained	source-addressed-function
-phydrax/linalg/_resilience.py	_validate_problem	problem	LinearSystem	retained	source-addressed-function
-phydrax/linalg/_resilience.py	refresh_resilient_solve	prepared	PreparedResilientSolve	retained	source-addressed-function
 phydrax/linalg/_results.py	LinearSolveResult.__init__	diagnostics	LinearSolveDiagnostics	migrated	checked-signature
 phydrax/linalg/_results.py	LinearSolveResult.__init__	differentiation	DifferentiationPolicy	migrated	checked-signature
 phydrax/linalg/_results.py	LinearSolveResult.__init__	provenance	LinearSolveProvenance	migrated	checked-signature

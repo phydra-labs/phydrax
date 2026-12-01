@@ -15,6 +15,7 @@ from jax import Array, core as jax_core
 from jax.typing import ArrayLike, DTypeLike
 
 from .. import ein
+from .._dtype_names import canonical_dtype, join_precision_dtype
 from .._fingerprint import canonical_fingerprint
 from .._strict import reconstruct_strict, register_strict_reconstruction, StrictModule
 from ..linalg import (
@@ -312,12 +313,13 @@ class SparseCoordinateOperator(AbstractSparseLinearOperator):
             )
         if not jnp.issubdtype(values.dtype, jnp.inexact):
             values = values.astype(jnp.float64)
-        accumulation_dtype_ = jnp.dtype(
-            jnp.result_type(
-                values.dtype, _coordinate_dtype(source), _coordinate_dtype(target)
-            )
+        default_accum = _default_accumulation_dtype(
+            values.dtype, _coordinate_dtype(source), _coordinate_dtype(target)
+        )
+        accumulation_dtype_ = (
+            default_accum
             if accumulation_dtype is None
-            else accumulation_dtype
+            else canonical_dtype(accumulation_dtype)
         )
         if not jnp.issubdtype(accumulation_dtype_, jnp.inexact):
             raise TypeError("Sparse accumulation dtype must be inexact.")
@@ -334,6 +336,11 @@ class SparseCoordinateOperator(AbstractSparseLinearOperator):
                     "relation": _relation_payload(relation),
                     "properties": _properties_payload(properties_),
                     **({} if block_shape is None else {"block_shape": block_shape}),
+                    **(
+                        {}
+                        if accumulation_dtype_ == default_accum
+                        else {"accumulation_dtype": accumulation_dtype_.name}
+                    ),
                 }
             )
             if operator_id is None
@@ -534,20 +541,43 @@ class SparseCoordinateOperator(AbstractSparseLinearOperator):
             )
         if not jnp.issubdtype(values.dtype, jnp.inexact):
             values = values.astype(jnp.float64)
-        accumulation_dtype_ = jnp.dtype(
-            jnp.result_type(
-                values.dtype, _coordinate_dtype(source_), _coordinate_dtype(target_)
-            )
-            if accumulation_dtype is None
-            else accumulation_dtype
-        )
+        if accumulation_dtype is None:
+            if (
+                source is None
+                and target is None
+                and values.dtype == self.coefficients.dtype
+            ):
+                accumulation_dtype_ = self.accumulation_dtype
+            else:
+                accumulation_dtype_ = _default_accumulation_dtype(
+                    self.accumulation_dtype,
+                    values.dtype,
+                    _coordinate_dtype(source_),
+                    _coordinate_dtype(target_),
+                )
+        else:
+            accumulation_dtype_ = canonical_dtype(accumulation_dtype)
         if not jnp.issubdtype(accumulation_dtype_, jnp.inexact):
             raise TypeError("Sparse accumulation dtype must be inexact.")
         properties_ = self.properties if properties is None else properties
         if not isinstance(properties_, OperatorProperties):
             raise TypeError("properties must be OperatorProperties.")
         _validate_properties(properties_, source_, target_)
-        identifier = self.operator_id if operator_id is None else str(operator_id)
+        if operator_id is not None:
+            identifier = str(operator_id)
+        elif accumulation_dtype_ != self.accumulation_dtype:
+            identifier = canonical_fingerprint(
+                {
+                    "kind": "sparse-coordinate-rebound",
+                    "operator": self.operator_id,
+                    "source": source_.space_id,
+                    "target": target_.space_id,
+                    "properties": _properties_payload(properties_),
+                    "accumulation_dtype": accumulation_dtype_.name,
+                }
+            )
+        else:
+            identifier = self.operator_id
         if not identifier:
             raise ValueError("operator_id must be non-empty.")
         if (
@@ -586,6 +616,14 @@ class SparseCoordinateOperator(AbstractSparseLinearOperator):
 
 
 register_strict_reconstruction(SparseCoordinateOperator)
+
+
+def _default_accumulation_dtype(*dtypes: np.dtype) -> np.dtype:
+    """Return the narrowest supported inexact join dtype without strict-JAX promotion."""
+    first = dtypes[0]
+    if all(dtype == first for dtype in dtypes[1:]):
+        return first
+    return canonical_dtype(join_precision_dtype(*dtypes))
 
 
 def _canonical_storage_bytes(

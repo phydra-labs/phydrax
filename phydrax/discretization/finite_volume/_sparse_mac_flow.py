@@ -31,7 +31,7 @@ from ..._admissibility import (
 )
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
-from ..._trainable import NonTrainableState
+from ..._trainable import fixed_field, NonTrainableState
 from ...linalg import (
     AbstractLinearOperator,
     AbstractPreconditioner,
@@ -2761,7 +2761,7 @@ def _build_sparse_multigrid_levels(
 
 
 @final
-class PreparedSparseMultigridPoisson(StrictModule, NonTrainableState):
+class PreparedSparseMultigridPoisson(StrictModule):
     """Prepared sparse multigrid Poisson solver backed by ``MultigridPreconditioner``."""
 
     plan: SparseMultigridPoissonPlan
@@ -2769,7 +2769,7 @@ class PreparedSparseMultigridPoisson(StrictModule, NonTrainableState):
     fine_operator: _SparsePoissonOperator
     hierarchy: MultigridHierarchy
     preconditioner: MultigridPreconditioner
-    has_dirichlet_boundary: Array
+    has_dirichlet_boundary: Array = fixed_field()
     strictly_positive_definite: bool = eqx.field(static=True)
     prepared_id: str = eqx.field(static=True)
 

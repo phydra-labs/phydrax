@@ -25,6 +25,18 @@ CompatibilityMode: TypeAlias = Literal["error", "project"]
 GaugeMode: TypeAlias = Literal["minimum-norm", "project"]
 
 
+def _active_column_mask(
+    batch_shape: tuple[int, ...],
+    capacity: int,
+    dimension: Array,
+    /,
+) -> Array:
+    indices = jnp.arange(capacity, dtype=dimension.dtype).reshape(
+        (1,) * len(batch_shape) + (capacity,)
+    )
+    return indices < dimension[..., None]
+
+
 def _basis_gram(
     space: AbstractVectorSpace,
     basis: Array,
@@ -33,8 +45,8 @@ def _basis_gram(
 ) -> tuple[Array, Array]:
     batch_shape = basis.shape[:-2]
     capacity = basis.shape[-1]
-    mask = jnp.arange(capacity, dtype=dimension.dtype) < dimension[..., None]
-    active_basis = jnp.where(mask[..., None, :], basis, 0)
+    mask = _active_column_mask(batch_shape, capacity, dimension)
+    active_basis = jnp.where(mask[..., None, :], basis, jnp.zeros_like(basis))
     batch_count = math.prod(batch_shape) if batch_shape else 1
     flattened = active_basis.reshape((batch_count, space.size, capacity))
 
@@ -104,11 +116,14 @@ class LinearSubspace(StrictModule):
         )
         if capacity:
             gram, active_basis = _basis_gram(space, basis_, dimension_)
+            real_dtype = basis_.real.dtype
+            zero_real = jnp.asarray(0, dtype=real_dtype)
+            one_real = jnp.asarray(1, dtype=real_dtype)
             norms = jnp.sqrt(
-                jnp.maximum(jnp.real(jnp.diagonal(gram, axis1=-2, axis2=-1)), 0.0)
+                jnp.maximum(jnp.real(jnp.diagonal(gram, axis1=-2, axis2=-1)), zero_real)
             )
-            mask = jnp.arange(capacity, dtype=dimension_.dtype) < dimension_[..., None]
-            scales = jnp.where(mask & (norms > 0.0), norms, 1.0)
+            mask = _active_column_mask(batch_shape, capacity, dimension_)
+            scales = jnp.where(mask & (norms > zero_real), norms, one_real)
             normalized_gram, _ = _basis_gram(
                 space,
                 active_basis / scales.astype(active_basis.dtype)[..., None, :],
@@ -119,8 +134,8 @@ class LinearSubspace(StrictModule):
                 compute_uv=False,
             )
             cutoff = (
-                jnp.finfo(basis_.real.dtype).eps
-                * max(capacity, 1)
+                jnp.asarray(jnp.finfo(real_dtype).eps, dtype=singular_values.dtype)
+                * jnp.asarray(max(capacity, 1), dtype=singular_values.dtype)
                 * jnp.max(singular_values, axis=-1)
             )
             basis_ = eqx.error_if(

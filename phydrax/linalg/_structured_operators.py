@@ -453,6 +453,8 @@ class BandedLinearOperator(AbstractLinearOperator):
         size = self.source.size
         result = jnp.zeros_like(coordinates)
         for offset in range(-self.upper_bandwidth, self.lower_bandwidth + 1):
+            if abs(offset) >= size:
+                continue
             column_start = max(0, -offset)
             column_stop = min(size, size - offset)
             row_start = column_start + offset
@@ -520,6 +522,8 @@ class BandedLinearOperator(AbstractLinearOperator):
             dtype=self.bands.dtype,
         )
         for offset in range(-self.upper_bandwidth, self.lower_bandwidth + 1):
+            if abs(offset) >= size:
+                continue
             column_start = max(0, -offset)
             column_stop = min(size, size - offset)
             columns = jnp.arange(column_start, column_stop)
@@ -945,25 +949,29 @@ class SymmetricLowRankLinearOperator(AbstractLinearOperator):
 
     def mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
         x = self.source.flatten(vector)
+        weights = self.weights.astype(self.factor.dtype)
         return self.target.unflatten(
-            self.factor @ (self.weights * (jnp.conj(self.factor.T) @ x))
+            self.factor @ (weights * (jnp.conj(self.factor.T) @ x))
         )
 
     def transpose_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
         coordinates = self.target.flatten(vector)
+        weights = self.weights.astype(self.factor.dtype)
         return self.source.unflatten(
-            jnp.conj(self.factor) @ (self.weights * (self.factor.T @ coordinates))
+            jnp.conj(self.factor) @ (weights * (self.factor.T @ coordinates))
         )
 
     def adjoint_mv(self, vector: PyTree[Any], /) -> PyTree[Array]:
         return _generic_adjoint(self, vector)
 
     def _materialize(self, /) -> Array:
-        return (self.factor * self.weights[None, :]) @ jnp.conj(self.factor.T)
+        weights = self.weights.astype(self.factor.dtype)
+        return (self.factor * weights[None, :]) @ jnp.conj(self.factor.T)
 
     def _assemble_diagonal(self, /) -> Array:
+        weights = self.weights.astype(self.factor.dtype)
         return jnp.sum(
-            self.factor * jnp.conj(self.factor) * self.weights[None, :],
+            self.factor * jnp.conj(self.factor) * weights[None, :],
             axis=1,
         )
 

@@ -14,8 +14,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
-from jax.typing import ArrayLike
+from jax.typing import ArrayLike, DTypeLike
 
+from .._dtype_names import (
+    accumulation_dtype_for,
+    canonical_dtype,
+    format_embeds,
+    join_precision_dtype,
+    precision_dtype_name,
+    strictly_narrower,
+)
 from .._strict import StrictModule
 from ..typing import checked, parse
 from ._sparse_contract import AbstractSparseLinearOperator, SparseStorage
@@ -341,6 +349,122 @@ def analyze_sparse_triangular(
     )
 
 
+def _resolve_triangular_accumulation_dtype(
+    storage_dtype: np.dtype,
+    rhs_dtype: np.dtype,
+    accumulation_dtype: DTypeLike | None,
+    /,
+) -> tuple[np.dtype, np.dtype]:
+    """Resolve and validate accumulation and output dtypes for one triangular solve."""
+    if not jnp.issubdtype(storage_dtype, jnp.inexact):
+        raise TypeError("values must use an inexact dtype.")
+    if not jnp.issubdtype(rhs_dtype, jnp.inexact):
+        raise TypeError("right_hand_side must use an inexact dtype.")
+    if jnp.issubdtype(storage_dtype, jnp.complexfloating) != jnp.issubdtype(
+        rhs_dtype, jnp.complexfloating
+    ):
+        raise TypeError(
+            "Sparse triangular values and right_hand_side must share real or complex "
+            f"kind; got {storage_dtype.name} and {rhs_dtype.name}."
+        )
+    output_dtype = canonical_dtype(join_precision_dtype(storage_dtype, rhs_dtype))
+    if accumulation_dtype is None:
+        return canonical_dtype(accumulation_dtype_for(output_dtype)), output_dtype
+    accum_name = precision_dtype_name(accumulation_dtype)
+    accum_dtype = canonical_dtype(accum_name)
+    if strictly_narrower(accum_dtype, "float32"):
+        raise ValueError(f"accumulation_dtype {accum_name!r} requires float32 or wider.")
+    if not (
+        format_embeds(storage_dtype, accum_dtype)
+        and format_embeds(rhs_dtype, accum_dtype)
+    ):
+        raise ValueError(
+            f"accumulation_dtype {accum_name!r} must embed both values dtype "
+            f"{storage_dtype.name!r} and right_hand_side dtype {rhs_dtype.name!r}."
+        )
+    return accum_dtype, output_dtype
+
+
+def _oriented_triangular_view(
+    analysis: SparseTriangularAnalysis,
+    values: Array,
+    /,
+    *,
+    transpose: bool,
+    adjoint: bool,
+) -> tuple[Array, Array, Array, Array, Array, Array, int, int]:
+    if transpose or adjoint:
+        oriented = values[analysis.transpose_value_positions]
+        indices = analysis.transpose_indices
+        indptr = analysis.transpose_indptr
+        rows = analysis.transpose_row_indices
+        diagonal_positions = analysis.transpose_diagonal_positions
+        schedule = analysis.transpose_level_schedule
+        number_levels = analysis.transpose_number_levels
+        row_width = analysis.transpose_row_width
+    else:
+        oriented = values
+        indices = analysis.indices
+        indptr = analysis.indptr
+        rows = analysis.row_indices
+        diagonal_positions = analysis.diagonal_positions
+        schedule = analysis.level_schedule
+        number_levels = analysis.number_levels
+        row_width = analysis.row_width
+    if adjoint:
+        oriented = jnp.conj(oriented)
+    return (
+        indices,
+        indptr,
+        rows,
+        oriented,
+        diagonal_positions,
+        schedule,
+        number_levels,
+        row_width,
+    )
+
+
+def _substitute_triangular_levels(
+    indices: Array,
+    indptr: Array,
+    off_values: Array,
+    safe_diagonal: Array,
+    schedule: Array,
+    row_width: int,
+    rhs_accum: Array,
+    accum_dtype: np.dtype,
+    /,
+) -> Array:
+    if schedule.shape[0] == 0:
+        return jnp.zeros_like(rhs_accum)
+    # Padding slots address one extra row with an empty CSR span, zero
+    # right-hand side, and unit pivot; it absorbs their writes and is dropped.
+    padded_indptr = jnp.concatenate((indptr, indptr[-1:]))
+    padded_rhs = jnp.concatenate(
+        (rhs_accum, jnp.zeros((1, rhs_accum.shape[1]), dtype=accum_dtype))
+    )
+    padded_diagonal = jnp.concatenate((safe_diagonal, jnp.ones((1,), dtype=accum_dtype)))
+    initial = jnp.zeros_like(padded_rhs)
+    offsets = jnp.arange(row_width, dtype=indptr.dtype)[:, None]
+    zero_accum = jnp.zeros((), dtype=accum_dtype)
+
+    def solve_block(step: Array, solution: Array) -> Array:
+        block = schedule[step]
+        entry_positions = padded_indptr[block][None, :] + offsets
+        valid = entry_positions < padded_indptr[block + 1][None, :]
+        safe_positions = jnp.where(valid, entry_positions, 0)
+        columns = indices[safe_positions]
+        products = (
+            off_values[safe_positions].astype(accum_dtype)[..., None] * solution[columns]
+        )
+        row_sum = jnp.sum(jnp.where(valid[..., None], products, zero_accum), axis=0)
+        candidate = (padded_rhs[block] - row_sum) / padded_diagonal[block][:, None]
+        return solution.at[block].set(candidate)
+
+    return jax.lax.fori_loop(0, schedule.shape[0], solve_block, initial)[:-1]
+
+
 def solve_sparse_triangular(
     analysis: SparseTriangularAnalysis,
     values: ArrayLike,
@@ -350,6 +474,7 @@ def solve_sparse_triangular(
     pivot_tolerance: float = 0.0,
     transpose: bool = False,
     adjoint: bool = False,
+    accumulation_dtype: DTypeLike | None = None,
 ) -> SparseTriangularSolveResult:
     """Substitute one level-scheduled block of independent rows per step.
 
@@ -370,72 +495,62 @@ def solve_sparse_triangular(
         rhs = rhs[:, None]
     if rhs.ndim != 2 or rhs.shape[0] != analysis.shape[0]:
         raise ValueError("right_hand_side must have shape (n,) or (n, k).")
-    if not jnp.issubdtype(rhs.dtype, jnp.inexact):
-        raise TypeError("right_hand_side must use an inexact dtype.")
-    dtype = jnp.result_type(values_.dtype, rhs.dtype)
-    rhs = rhs.astype(dtype)
-    values_ = values_.astype(dtype)
-    use_transpose = bool(transpose or adjoint)
-    if use_transpose:
-        indices = analysis.transpose_indices
-        indptr = analysis.transpose_indptr
-        rows = analysis.transpose_row_indices
-        values_ = values_[analysis.transpose_value_positions]
-        diagonal_positions = analysis.transpose_diagonal_positions
-        schedule = analysis.transpose_level_schedule
-        number_levels = analysis.transpose_number_levels
-        row_width = analysis.transpose_row_width
-    else:
-        indices = analysis.indices
-        indptr = analysis.indptr
-        rows = analysis.row_indices
-        diagonal_positions = analysis.diagonal_positions
-        schedule = analysis.level_schedule
-        number_levels = analysis.number_levels
-        row_width = analysis.row_width
-    if adjoint:
-        values_ = jnp.conj(values_)
+    storage_dtype = values_.dtype
+    accum_dtype, output_dtype = _resolve_triangular_accumulation_dtype(
+        storage_dtype, rhs.dtype, accumulation_dtype
+    )
+    (
+        indices,
+        indptr,
+        rows,
+        values_,
+        diagonal_positions,
+        schedule,
+        number_levels,
+        row_width,
+    ) = _oriented_triangular_view(analysis, values_, transpose=transpose, adjoint=adjoint)
     safe_diagonal_positions = jnp.maximum(diagonal_positions, 0)
     diagonal = (
-        jnp.ones((analysis.shape[0],), dtype=dtype)
+        jnp.ones((analysis.shape[0],), dtype=storage_dtype)
         if analysis.unit_diagonal
         else values_[safe_diagonal_positions]
     )
-    valid_pivot = jnp.isfinite(diagonal) & (jnp.abs(diagonal) > tolerance)
-    safe_diagonal = jnp.where(valid_pivot, diagonal, jnp.ones_like(diagonal))
+    accum_real_dtype = np.dtype(jnp.finfo(accum_dtype).dtype)
+    diagonal_abs = jnp.abs(diagonal).astype(accum_real_dtype)
+    tolerance_value = jnp.asarray(tolerance, dtype=accum_real_dtype)
+    valid_pivot = jnp.isfinite(diagonal) & (diagonal_abs > tolerance_value)
+    safe_diagonal = jnp.where(
+        valid_pivot,
+        diagonal.astype(accum_dtype),
+        jnp.ones((analysis.shape[0],), dtype=accum_dtype),
+    )
     entry_positions = jnp.arange(values_.size, dtype=diagonal_positions.dtype)
     off_diagonal = (
         jnp.ones(values_.shape, dtype=jnp.bool_)
         if analysis.unit_diagonal
         else entry_positions != safe_diagonal_positions[rows]
     )
-    off_values = jnp.where(off_diagonal, values_, jnp.zeros((), dtype=dtype))
-    # Padding slots address one extra row with an empty CSR span, zero
-    # right-hand side, and unit pivot; it absorbs their writes and is dropped.
-    padded_indptr = jnp.concatenate((indptr, indptr[-1:]))
-    padded_rhs = jnp.concatenate((rhs, jnp.zeros((1, rhs.shape[1]), dtype=dtype)))
-    padded_diagonal = jnp.concatenate((safe_diagonal, jnp.ones((1,), dtype=dtype)))
-    initial = jnp.zeros_like(padded_rhs)
-    offsets = jnp.arange(row_width, dtype=indptr.dtype)[:, None]
-
-    def solve_block(step: Array, solution: Array) -> Array:
-        block = schedule[step]
-        entry_positions = padded_indptr[block][None, :] + offsets
-        valid = entry_positions < padded_indptr[block + 1][None, :]
-        safe_positions = jnp.where(valid, entry_positions, 0)
-        columns = indices[safe_positions]
-        products = off_values[safe_positions][..., None] * solution[columns]
-        row_sum = jnp.sum(jnp.where(valid[..., None], products, 0.0), axis=0)
-        candidate = (padded_rhs[block] - row_sum) / padded_diagonal[block][:, None]
-        return solution.at[block].set(candidate)
-
-    solution = jax.lax.fori_loop(0, schedule.shape[0], solve_block, initial)[:-1]
+    off_values = jnp.where(off_diagonal, values_, jnp.zeros((), dtype=storage_dtype))
+    solution_accum = _substitute_triangular_levels(
+        indices,
+        indptr,
+        off_values,
+        safe_diagonal,
+        schedule,
+        row_width,
+        rhs.astype(accum_dtype),
+        accum_dtype,
+    )
+    solution = solution_accum.astype(output_dtype)
     finite = (
-        jnp.all(jnp.isfinite(solution))
+        jnp.all(jnp.isfinite(solution_accum))
+        & jnp.all(jnp.isfinite(solution))
         & jnp.all(jnp.isfinite(values_))
         & jnp.all(jnp.isfinite(rhs))
     )
-    zero_pivot = jnp.all(jnp.isfinite(diagonal)) & jnp.any(jnp.abs(diagonal) <= tolerance)
+    zero_pivot = jnp.all(jnp.isfinite(diagonal)) & jnp.any(
+        diagonal_abs <= tolerance_value
+    )
     status = jnp.where(
         ~finite,
         int(SparseTriangularStatus.NONFINITE),
@@ -445,12 +560,17 @@ def solve_sparse_triangular(
             int(SparseTriangularStatus.SUCCESS),
         ),
     ).astype(jnp.int32)
+    minimum_pivot = (
+        jnp.asarray(jnp.inf, dtype=diagonal.real.dtype)
+        if analysis.shape[0] == 0
+        else jnp.min(jnp.abs(diagonal))
+    )
     result_value = solution[:, 0] if vector_input else solution
     return SparseTriangularSolveResult(
         value=result_value,
         status=status,
         diagnostics=SparseTriangularSolveDiagnostics(
-            minimum_pivot=jnp.min(jnp.abs(diagonal)),
+            minimum_pivot=minimum_pivot,
             finite=finite,
             level_count=jnp.asarray(number_levels, dtype=jnp.int32),
             right_hand_sides=jnp.asarray(rhs.shape[1], dtype=jnp.int32),

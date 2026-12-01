@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import abc
-from typing import Any, TYPE_CHECKING
+from typing import Any, final, TYPE_CHECKING
 
 from jax import Array
 
@@ -46,6 +46,15 @@ from ._native_block_krylov import (
     solve_native_block_krylov,
 )
 from ._native_krylov import prepare_native_krylov, solve_native_krylov
+from ._native_refinement import (
+    analyze_native_refinement,
+    bind_native_refinement,
+    refresh_native_refinement,
+    release_native_refinement,
+    solve_native_refinement,
+    solve_native_refinement_transformed,
+    supports_native_refinement_transformed,
+)
 
 
 if TYPE_CHECKING:
@@ -63,6 +72,11 @@ if TYPE_CHECKING:
         NativeBlockKrylovState,
     )
     from ._native_krylov import NativeKrylovBackendOutput, NativeKrylovState
+    from ._native_refinement import (
+        NativeRefinementBackendOutput,
+        NativeRefinementState,
+        NativeRefinementSymbolicState,
+    )
 
 
 class AbstractLinearProvider(abc.ABC):
@@ -95,6 +109,7 @@ class AbstractLinearProvider(abc.ABC):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> Any:
         """Bind current coefficients without rediscovering symbolic structure."""
         raise NotImplementedError
@@ -108,6 +123,7 @@ class AbstractLinearProvider(abc.ABC):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = None,
     ) -> Any:
         """Refresh numeric coefficients while retaining provider-owned structure."""
         del previous_state
@@ -116,6 +132,7 @@ class AbstractLinearProvider(abc.ABC):
             problem,
             plan,
             preconditioner=preconditioner,
+            numeric_version=0 if numeric_version is None else numeric_version,
         )
 
     def release(self, state: Any, /) -> bool | Array:
@@ -149,7 +166,9 @@ class AbstractLinearProvider(abc.ABC):
         /,
         *,
         adjoint: bool,
+        control: LinearSolveControl | None = None,
     ) -> Any:
+        del control
         raise ValueError("This provider cannot reuse state for transformed solves.")
 
 
@@ -169,7 +188,9 @@ class _StructuredProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> StructuredState:
+        del numeric_version
         if not isinstance(symbolic_state, _StructuredSymbolicState):
             raise TypeError("Structured binding requires native symbolic state.")
         if symbolic_state.bordered_structure != _bordered_structure(problem.operator):
@@ -198,12 +219,23 @@ class _StructuredProvider(AbstractLinearProvider):
     def supports_transformed(self, state: Any, /) -> bool:
         return isinstance(state, StructuredState) and (
             _bordered_base(state.operator) is not None
-            or isinstance(state.operator, BandedLinearOperator)
+            or (
+                isinstance(state.operator, BandedLinearOperator)
+                and not state.operator.batch_shape
+            )
         )
 
     def solve_transformed(
-        self, state: StructuredState, rhs: Any, plan: LinearSolvePlan, /, *, adjoint: bool
+        self,
+        state: StructuredState,
+        rhs: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        adjoint: bool,
+        control: LinearSolveControl | None = None,
     ) -> StructuredBackendOutput:
+        del control
         return solve_structured_transformed(state, rhs, plan, adjoint=adjoint)
 
 
@@ -219,8 +251,9 @@ class _DenseProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> Any:
-        del symbolic_state
+        del symbolic_state, numeric_version
         if preconditioner is not None:
             raise ValueError("Dense binding rejects preconditioning.")
         return prepare_dense(problem, plan)
@@ -253,8 +286,16 @@ class _DenseProvider(AbstractLinearProvider):
         )
 
     def solve_transformed(
-        self, state: Any, rhs: Any, plan: LinearSolvePlan, /, *, adjoint: bool
+        self,
+        state: Any,
+        rhs: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        adjoint: bool,
+        control: LinearSolveControl | None = None,
     ) -> DenseBackendOutput:
+        del control
         return solve_dense_transformed(state, rhs, plan, adjoint=adjoint)
 
 
@@ -270,8 +311,9 @@ class _SparseProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> Any:
-        del symbolic_state
+        del symbolic_state, numeric_version
         if preconditioner is not None:
             raise ValueError("Sparse direct binding rejects preconditioning.")
         return prepare_sparse(problem, plan)
@@ -295,8 +337,16 @@ class _SparseProvider(AbstractLinearProvider):
         return isinstance(state, HostSparseState)
 
     def solve_transformed(
-        self, state: Any, rhs: Any, plan: LinearSolvePlan, /, *, adjoint: bool
+        self,
+        state: Any,
+        rhs: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        adjoint: bool,
+        control: LinearSolveControl | None = None,
     ) -> SparseBackendOutput:
+        del control
         if not isinstance(state, HostSparseState):
             return super().solve_transformed(state, rhs, plan, adjoint=adjoint)
         return solve_host_sparse_transformed(state, rhs, adjoint=adjoint)
@@ -318,7 +368,9 @@ class _CudssProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> CudssFactorState:
+        del numeric_version
         if preconditioner is not None:
             raise ValueError("cuDSS direct binding rejects preconditioning.")
         return bind_cudss(symbolic_state, problem, plan)
@@ -332,7 +384,9 @@ class _CudssProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = None,
     ) -> CudssFactorState:
+        del numeric_version
         if preconditioner is not None:
             raise ValueError("cuDSS direct refresh rejects preconditioning.")
         return refresh_cudss(symbolic_state, previous_state, problem, plan)
@@ -356,9 +410,16 @@ class _CudssProvider(AbstractLinearProvider):
         return True
 
     def solve_transformed(
-        self, state: Any, rhs: Any, plan: LinearSolvePlan, /, *, adjoint: bool
+        self,
+        state: Any,
+        rhs: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        adjoint: bool,
+        control: LinearSolveControl | None = None,
     ) -> CudssBackendOutput:
-        del adjoint
+        del adjoint, control
         return solve_cudss(state, rhs, plan)
 
     def release(self, state: Any, /) -> bool | Array:
@@ -384,9 +445,11 @@ class _CudssMGMNProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> Any:
         from ._cudss_mgmn import bind_cudss_mgmn
 
+        del numeric_version
         if preconditioner is not None:
             raise ValueError("MGMN direct binding rejects preconditioning.")
         return bind_cudss_mgmn(symbolic_state, problem, plan)
@@ -400,9 +463,11 @@ class _CudssMGMNProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = None,
     ) -> Any:
         from ._cudss_mgmn import refresh_cudss_mgmn
 
+        del numeric_version
         if preconditioner is not None:
             raise ValueError("MGMN direct refresh rejects preconditioning.")
         return refresh_cudss_mgmn(symbolic_state, previous_state, problem, plan)
@@ -428,13 +493,20 @@ class _CudssMGMNProvider(AbstractLinearProvider):
         return True
 
     def solve_transformed(
-        self, state: Any, rhs: Any, plan: LinearSolvePlan, /, *, adjoint: bool
+        self,
+        state: Any,
+        rhs: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        adjoint: bool,
+        control: LinearSolveControl | None = None,
     ) -> CudssBackendOutput:
         from ._cudss_mgmn import solve_cudss_mgmn
 
         # Real symmetry reuses the factors, not the independent stored-value
         # derivative orientation of the transpose/adjoint solve.
-        del adjoint
+        del adjoint, control
         return solve_cudss_mgmn(state, rhs, plan, transpose=True)
 
     def release(self, state: Any, /) -> bool | Array:
@@ -462,8 +534,9 @@ class _NativeBlockKrylovProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> NativeBlockKrylovState:
-        del symbolic_state
+        del symbolic_state, numeric_version
         return prepare_native_block_krylov(
             problem,
             plan,
@@ -511,8 +584,9 @@ class _NativeKrylovProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> NativeKrylovState:
-        del symbolic_state
+        del symbolic_state, numeric_version
         return prepare_native_krylov(
             problem,
             plan,
@@ -555,8 +629,9 @@ class _LineaxProvider(AbstractLinearProvider):
         /,
         *,
         preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
     ) -> LineaxState:
-        del symbolic_state
+        del symbolic_state, numeric_version
         return prepare_lineax(problem, plan, preconditioner=preconditioner)
 
     def solve(
@@ -575,6 +650,115 @@ class _LineaxProvider(AbstractLinearProvider):
         return solve_lineax(state, rhs, plan, initial_guess=initial_guess)
 
 
+@final
+class _NativeRefinementProvider(AbstractLinearProvider):
+    backends = ("native-refinement",)
+    supports_implicit_differentiation = True
+    supports_batched_transformed = True
+    accepts_initial_guess = True
+    compiled_execution = True
+    iteration_capabilities = IterationCapabilities(
+        ("terminal", "inner-iteration"),
+        device_stop=True,
+        mapped_records=True,
+    )
+
+    def analyze(
+        self, problem: Any, plan: LinearSolvePlan, /
+    ) -> NativeRefinementSymbolicState:
+        return analyze_native_refinement(problem, plan)
+
+    def bind(
+        self,
+        symbolic_state: Any,
+        problem: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = 0,
+    ) -> NativeRefinementState:
+        if preconditioner is not None:
+            raise ValueError(
+                "IterativeRefinement configures preconditioning on its child or fallback policy."
+            )
+        return bind_native_refinement(
+            symbolic_state,
+            problem,
+            plan,
+            numeric_version=numeric_version,
+        )
+
+    def refresh(
+        self,
+        symbolic_state: Any,
+        previous_state: Any,
+        problem: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        preconditioner: AbstractPreconditioner | None = None,
+        numeric_version: Any = None,
+    ) -> NativeRefinementState:
+        if preconditioner is not None:
+            raise ValueError(
+                "IterativeRefinement configures preconditioning on its child or fallback policy."
+            )
+        return refresh_native_refinement(
+            symbolic_state,
+            previous_state,
+            problem,
+            plan,
+            numeric_version=numeric_version,
+        )
+
+    def release(self, state: Any, /) -> bool | Array:
+        return release_native_refinement(state)
+
+    def solve(
+        self,
+        state: Any,
+        rhs: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        initial_guess: Any = None,
+        control: LinearSolveControl | None = None,
+        iteration: IterationPlan | None = None,
+        iteration_state: IterationRuntimeState | None = None,
+    ) -> NativeRefinementBackendOutput:
+        return solve_native_refinement(
+            state,
+            rhs,
+            plan,
+            initial_guess=initial_guess,
+            control=control,
+            iteration=iteration,
+            iteration_state=iteration_state,
+        )
+
+    def supports_transformed(self, state: Any, /) -> bool:
+        return supports_native_refinement_transformed(state)
+
+    def solve_transformed(
+        self,
+        state: Any,
+        rhs: Any,
+        plan: LinearSolvePlan,
+        /,
+        *,
+        adjoint: bool,
+        control: LinearSolveControl | None = None,
+    ) -> NativeRefinementBackendOutput:
+        return solve_native_refinement_transformed(
+            state,
+            rhs,
+            plan,
+            adjoint=adjoint,
+            control=control,
+        )
+
+
 _PROVIDERS: tuple[AbstractLinearProvider, ...] = (
     _StructuredProvider(),
     _DenseProvider(),
@@ -583,6 +767,7 @@ _PROVIDERS: tuple[AbstractLinearProvider, ...] = (
     _CudssMGMNProvider(),
     _NativeBlockKrylovProvider(),
     _NativeKrylovProvider(),
+    _NativeRefinementProvider(),
     _LineaxProvider(),
 )
 
