@@ -2065,7 +2065,8 @@ class _TorusKernel(GeometryKernel):
     def boundary_field(self, state: DesignState, points: Array, /) -> Array:
         points_ = _check_points(points, 3)
         center, major, minor, angle = self._parameters(state)
-        relative = points_ - center
+        center_broadcast = jnp.reshape(center, (1,) * (points_.ndim - 1) + center.shape)
+        relative = points_ - center_broadcast
         radial = jnp.sqrt(relative[..., 0] ** 2 + relative[..., 1] ** 2)
         field = (
             _finite_norm(jnp.stack((radial - major, relative[..., 2]), axis=-1)) - minor

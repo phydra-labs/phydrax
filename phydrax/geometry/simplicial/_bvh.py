@@ -348,9 +348,10 @@ def _solid_angles(point: Array, first: Array, second: Array, third: Array) -> Ar
     each stage's products cross one barrier together.
     """
     barrier = jax.lax.optimization_barrier
-    a = first - point
-    b = second - point
-    c = third - point
+    point_ = jnp.reshape(point, (1,) * (first.ndim - point.ndim) + point.shape)
+    a = first - point_
+    b = second - point_
+    c = third - point_
     normal = cross3(b, c)
     aa, bb, cc, ab, bc, ca, triple = barrier(
         (a * a, b * b, c * c, a * b, b * c, c * a, a * normal)
