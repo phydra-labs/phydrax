@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from enum import StrEnum
-from typing import assert_never, final, Literal
+from typing import assert_never, final
 
 import equinox as eqx
 import jax
@@ -35,6 +35,13 @@ from ...linalg import (
     TolerancePolicy,
 )
 from ...typing import checked, parse
+from ._articulated_multidof_laws import (
+    _clamp_implicit_drive_terms,
+    clamp_drive_impulse_envelope,
+    DriveEnvelopeClampResult,
+    JointDriveMode,
+    JointDrivePerformanceEnvelope,
+)
 from ._reduced_articulation import PreparedReducedArticulation
 from ._rigid_body import (
     _quaternion_conjugate,
@@ -1685,9 +1692,6 @@ class PreparedScalarJointDamping(StrictModule, NonTrainableState):
         return zeros.at[self.dof_indices].add(step_ * coefficients)
 
 
-type JointDriveMode = Literal["implicit-diagonal", "box-constrained"]
-
-
 @final
 class JointArmaturePlan(StrictModule, NonTrainableState):
     """Nonnegative reflected rotor inertia (armature) on reduced velocity DOFs.
@@ -1856,6 +1860,7 @@ class ImplicitJointDrivePlan(StrictModule, NonTrainableState):
     damping: Array
     effort_lower: Array
     effort_upper: Array
+    performance_envelope: JointDrivePerformanceEnvelope | None
     mode: JointDriveMode = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
@@ -1868,6 +1873,7 @@ class ImplicitJointDrivePlan(StrictModule, NonTrainableState):
         effort_upper: ArrayLike = np.inf,
         *,
         mode: JointDriveMode = "implicit-diagonal",
+        performance_envelope: JointDrivePerformanceEnvelope | None = None,
         plan_id: str | None = None,
     ) -> None:
         identifiers = _joint_identifiers(joint_ids)
@@ -1881,22 +1887,33 @@ class ImplicitJointDrivePlan(StrictModule, NonTrainableState):
                 "effort_lower must not exceed effort_upper; +inf lower and -inf "
                 "upper bounds are invalid."
             )
+        if performance_envelope is not None:
+            if not isinstance(performance_envelope, JointDrivePerformanceEnvelope):
+                raise TypeError(
+                    "performance_envelope must be JointDrivePerformanceEnvelope or None."
+                )
+            env_shape = performance_envelope.max_effort.shape
+            if env_shape not in ((), (count,)):
+                raise ValueError(
+                    f"performance_envelope shape {env_shape} must be scalar or ({count},)."
+                )
         mode_ = parse(mode, JointDriveMode, "mode")
-        generated = canonical_fingerprint(
-            {
-                "kind": "implicit-joint-drive-plan",
-                "mode": mode_,
-                "values": array_tree_fingerprint(
-                    {
-                        "joint_ids": identifiers,
-                        "stiffness": stiffness_,
-                        "damping": damping_,
-                        "effort_lower": lower,
-                        "effort_upper": upper,
-                    }
-                ),
-            }
-        )
+        fp_payload: dict[str, object] = {
+            "kind": "implicit-joint-drive-plan",
+            "mode": mode_,
+            "values": array_tree_fingerprint(
+                {
+                    "joint_ids": identifiers,
+                    "stiffness": stiffness_,
+                    "damping": damping_,
+                    "effort_lower": lower,
+                    "effort_upper": upper,
+                }
+            ),
+        }
+        if performance_envelope is not None:
+            fp_payload["performance_envelope"] = performance_envelope.envelope_id
+        generated = canonical_fingerprint(fp_payload)
         identifier = generated if plan_id is None else str(plan_id)
         if not identifier:
             raise ValueError("plan_id must be nonempty.")
@@ -1905,6 +1922,7 @@ class ImplicitJointDrivePlan(StrictModule, NonTrainableState):
         self.damping = jnp.asarray(damping_)
         self.effort_lower = jnp.asarray(lower)
         self.effort_upper = jnp.asarray(upper)
+        self.performance_envelope = performance_envelope
         self.mode = mode_
         self.plan_id = identifier
 
@@ -1979,6 +1997,67 @@ class PreparedImplicitJointDrives(StrictModule, NonTrainableState):
             raise ValueError("step_size must be scalar.")
         return q, v, q_tgt, v_tgt, step
 
+    def clamp_impulse(
+        self,
+        velocity: ArrayLike,
+        accumulated_impulse: ArrayLike,
+        candidate_impulse: ArrayLike,
+        effective_response: ArrayLike,
+        step_size: ArrayLike,
+        /,
+    ) -> DriveEnvelopeClampResult:
+        """Clamp candidate drive impulses to the configured performance envelope."""
+
+        v = jnp.asarray(velocity)
+        if v.shape != (self.nv,) or not jnp.issubdtype(v.dtype, jnp.floating):
+            raise ValueError(f"velocity must be a floating vector of shape {(self.nv,)}.")
+        dtype = v.dtype
+        count = self.plan.count
+        i0 = jnp.asarray(accumulated_impulse, dtype=dtype)
+        ic = jnp.asarray(candidate_impulse, dtype=dtype)
+        r = jnp.asarray(effective_response, dtype=dtype)
+        step = jnp.asarray(step_size, dtype=dtype)
+        if i0.shape != (count,) or ic.shape != (count,) or r.shape != (count,):
+            raise ValueError(f"Impulse and response vectors must have shape {(count,)}.")
+        if step.shape != ():
+            raise ValueError("step_size must be scalar.")
+        v_joint = v[self.v_dof_indices]
+        if self.plan.performance_envelope is not None:
+            return self.plan.performance_envelope.clamp_impulse(v_joint, i0, ic, r, step)
+        zero = jnp.asarray(0.0, dtype=dtype)
+        lower = self.plan.effort_lower.astype(dtype)
+        upper = self.plan.effort_upper.astype(dtype)
+        step_pos = jnp.isfinite(step) & (step > zero)
+        max_abs = jnp.maximum(
+            jnp.where(jnp.isfinite(lower), jnp.abs(step * lower), jnp.inf),
+            jnp.where(jnp.isfinite(upper), jnp.abs(step * upper), jnp.inf),
+        )
+        res = clamp_drive_impulse_envelope(
+            v_joint,
+            i0,
+            ic,
+            r,
+            max_impulse=jnp.where(step_pos, max_abs, zero),
+        )
+        lo_box = jnp.where(
+            step_pos, jnp.where(jnp.isfinite(lower), step * lower, lower), zero
+        )
+        hi_box = jnp.where(
+            step_pos, jnp.where(jnp.isfinite(upper), step * upper, upper), zero
+        )
+        clamped = jnp.clip(res.impulse, lo_box, hi_box)
+        v_post = v_joint + (clamped - i0) * jnp.maximum(r, zero)
+        return DriveEnvelopeClampResult(
+            clamped,
+            v_post,
+            lo_box,
+            hi_box,
+            (ic < lo_box) | (ic > hi_box),
+            jnp.zeros((count,), dtype=jnp.bool_),
+            jnp.zeros((count,), dtype=jnp.bool_),
+            res.finite & jnp.all(jnp.isfinite(clamped)),
+        )
+
     def implicit_terms(
         self,
         lifted_configuration: ArrayLike,
@@ -1987,21 +2066,44 @@ class PreparedImplicitJointDrives(StrictModule, NonTrainableState):
         target_velocity: ArrayLike,
         step_size: ArrayLike,
         /,
+        *,
+        effective_response: ArrayLike | None = None,
     ) -> tuple[Array, Array]:
         """Return ``(diagonal_augmentation, explicit_effort)`` of shape ``(nv,)``."""
         q, v, q_tgt, v_tgt, step = self._drive_inputs(
             lifted_configuration, velocity, target_position, target_velocity, step_size
         )
-        zeros = jnp.zeros((self.nv,), dtype=q.dtype)
+        dtype = q.dtype
+        zeros = jnp.zeros((self.nv,), dtype=dtype)
         match self.plan.mode:
             case "implicit-diagonal":
-                ke = self.plan.stiffness.astype(q.dtype)
-                kd = self.plan.damping.astype(q.dtype)
+                ke = self.plan.stiffness.astype(dtype)
+                kd = self.plan.damping.astype(dtype)
                 q_joint = q[self.q_dof_indices]
                 v_joint = v[self.v_dof_indices]
                 d_aug_local = step * kd + (step * step) * ke
                 tau_local = ke * (q_tgt - q_joint - step * v_joint) + kd * (
                     v_tgt - v_joint
+                )
+                count = self.plan.count
+                r_eff: Array | None
+                if effective_response is None:
+                    r_eff = None
+                else:
+                    r_eff = jnp.asarray(effective_response, dtype=dtype)
+                    if r_eff.shape != (count,):
+                        raise ValueError(
+                            f"effective_response must have shape {(count,)}."
+                        )
+                d_aug_local, tau_local = _clamp_implicit_drive_terms(
+                    v_joint,
+                    tau_local,
+                    d_aug_local,
+                    step,
+                    self.plan.effort_lower.astype(dtype),
+                    self.plan.effort_upper.astype(dtype),
+                    self.plan.performance_envelope,
+                    r_eff,
                 )
                 diagonal = zeros.at[self.v_dof_indices].add(d_aug_local)
                 effort = zeros.at[self.v_dof_indices].add(tau_local)
@@ -2019,6 +2121,9 @@ class PreparedImplicitJointDrives(StrictModule, NonTrainableState):
         target_velocity: ArrayLike,
         step_size: ArrayLike,
         /,
+        *,
+        effective_response: ArrayLike | None = None,
+        accumulated_impulse: ArrayLike | None = None,
     ) -> JointDriveBoxRows:
         """Return compliant box-constrained impulse rows for coupled solvers.
 
@@ -2026,12 +2131,16 @@ class PreparedImplicitJointDrives(StrictModule, NonTrainableState):
         the impulse box ``[impulse_lower, impulse_upper]``, which is algebraically
         equivalent to ``p = h * (ke * (q_tgt - q_0 - h * v_1) + kd * (v_tgt - v_1))``.
         ``free_bias`` carries only the pure target term without baking in ``v_0``.
+        When a :class:`JointDrivePerformanceEnvelope` is attached, impulse box
+        bounds are tightened to the implicit DC-motor velocity-effort and back-EMF
+        envelope.
         """
-        q, _, q_tgt, v_tgt, step = self._drive_inputs(
+        q, v, q_tgt, v_tgt, step = self._drive_inputs(
             lifted_configuration, velocity, target_position, target_velocity, step_size
         )
+        dtype = q.dtype
         count = self.plan.count
-        zeros = jnp.zeros((count,), dtype=q.dtype)
+        zeros = jnp.zeros((count,), dtype=dtype)
         false = jnp.zeros((count,), dtype=jnp.bool_)
         match self.plan.mode:
             case "implicit-diagonal":
@@ -2039,28 +2148,56 @@ class PreparedImplicitJointDrives(StrictModule, NonTrainableState):
                     self.v_dof_indices, zeros, zeros, zeros, zeros, false
                 )
             case "box-constrained":
-                ke = self.plan.stiffness.astype(q.dtype)
-                kd = self.plan.damping.astype(q.dtype)
+                zero = jnp.asarray(0.0, dtype=dtype)
+                one = jnp.asarray(1.0, dtype=dtype)
+                ke = self.plan.stiffness.astype(dtype)
+                kd = self.plan.damping.astype(dtype)
                 q_joint = q[self.q_dof_indices]
                 rate_gain = kd + step * ke
-                active = (step > 0.0) & (rate_gain > 0.0)
-                safe_step = jnp.where(active, step, 1.0)
-                safe_gain = jnp.where(active, rate_gain, 1.0)
-                compliance = jnp.where(active, 1.0 / (safe_step * safe_gain), 0.0)
+                active = (step > zero) & (rate_gain > zero)
+                safe_step = jnp.where(active, step, one)
+                safe_gain = jnp.where(active, rate_gain, one)
+                compliance = jnp.where(active, one / (safe_step * safe_gain), zero)
                 target_effort = ke * (q_tgt - q_joint) + kd * v_tgt
-                free_bias = jnp.where(active, -target_effort / safe_gain, 0.0)
-                lower = self.plan.effort_lower.astype(q.dtype)
-                upper = self.plan.effort_upper.astype(q.dtype)
+                free_bias = jnp.where(active, -target_effort / safe_gain, zero)
+                lower = self.plan.effort_lower.astype(dtype)
+                upper = self.plan.effort_upper.astype(dtype)
                 impulse_lower = jnp.where(
                     active,
                     jnp.where(jnp.isfinite(lower), step * lower, lower),
-                    0.0,
+                    zero,
                 )
                 impulse_upper = jnp.where(
                     active,
                     jnp.where(jnp.isfinite(upper), step * upper, upper),
-                    0.0,
+                    zero,
                 )
+                if self.plan.performance_envelope is not None:
+                    v_joint = v[self.v_dof_indices]
+                    r = (
+                        zeros
+                        if effective_response is None
+                        else jnp.asarray(effective_response, dtype=dtype)
+                    )
+                    i0 = (
+                        zeros
+                        if accumulated_impulse is None
+                        else jnp.asarray(accumulated_impulse, dtype=dtype)
+                    )
+                    if r.shape != (count,) or i0.shape != (count,):
+                        raise ValueError(
+                            f"effective_response and accumulated_impulse must have shape {(count,)}."
+                        )
+                    env_lo, env_hi, env_infeas = (
+                        self.plan.performance_envelope.effective_impulse_bounds(
+                            v_joint, i0, r, step
+                        )
+                    )
+                    tight_lo = jnp.maximum(impulse_lower, env_lo)
+                    tight_hi = jnp.minimum(impulse_upper, env_hi)
+                    collapsed = env_infeas | (tight_lo > tight_hi)
+                    impulse_lower = jnp.where(active & ~collapsed, tight_lo, zero)
+                    impulse_upper = jnp.where(active & ~collapsed, tight_hi, zero)
                 return JointDriveBoxRows(
                     self.v_dof_indices,
                     compliance,

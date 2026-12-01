@@ -1902,3 +1902,213 @@ refused rather than assigned by geometric proximity or vertex stencils.
 ---
 
 ::: phydrax.geometry.CommonRefinementEvidence
+
+## Minkowski-rounded convex cores
+
+`ConvexCoreParameters` defines seven Minkowski-rounded convex primitive kinds
+(`"point"`, `"segment"`, `"box"`, `"ellipsoid"`, `"cylinder"`, `"cone"`, and
+`"polytope"`), wrapped as a single geometry kernel by `ConvexCoreGeometry` or
+packed into a fixed-capacity heterogeneous device batch by `ConvexCorePack`.
+Polytopes support optional host-cooked 6-face cubemap Gauss maps
+(`CubemapGaussMap`, `cook_cubemap_gauss_map`) for bounded hill-climbing support
+queries. See the [convex and SDF contact guide](../guides_convex_and_sdf_contact.md).
+
+::: phydrax.geometry.ConvexCoreKind
+
+---
+
+::: phydrax.geometry.ConvexCoreKindCode
+
+---
+
+::: phydrax.geometry.ConvexCoreParameters
+
+---
+
+::: phydrax.geometry.ConvexCoreGeometry
+
+---
+
+::: phydrax.geometry.ConvexCorePack
+
+---
+
+::: phydrax.geometry.CubemapGaussMap
+
+---
+
+::: phydrax.geometry.cook_cubemap_gauss_map
+
+---
+
+::: phydrax.geometry.convex_core_support
+
+---
+
+::: phydrax.geometry.convex_core_support_with_index
+
+---
+
+::: phydrax.geometry.convex_core_aabb
+
+---
+
+::: phydrax.geometry.convex_core_contact_face
+
+---
+
+::: phydrax.geometry.convex_core_mass_properties
+
+---
+
+::: phydrax.geometry.convex_core_pack_support
+
+---
+
+::: phydrax.geometry.convex_core_pack_aabb
+
+---
+
+::: phydrax.geometry.convex_core_pack_contact_face
+
+## Differentiable GJK, EPA, proximity, and linear sweeps
+
+Fixed-budget pure-JAX GJK distance (`gjk_distance`), EPA core penetration
+(`epa_penetration`), unified Minkowski-rounded proximity
+(`convex_core_proximity`, carrying exact first-order Danskin envelope
+derivatives whenever `core_distance > 0`), and conservative-advancement linear
+sweeps (`gjk_raycast_sweep`).
+
+::: phydrax.geometry.GJKPolicy
+
+---
+
+::: phydrax.geometry.EPAPolicy
+
+---
+
+::: phydrax.geometry.GJKStatus
+
+---
+
+::: phydrax.geometry.EPAStatus
+
+---
+
+::: phydrax.geometry.GJKSweepStatus
+
+---
+
+::: phydrax.geometry.GJKResult
+
+---
+
+::: phydrax.geometry.EPAResult
+
+---
+
+::: phydrax.geometry.ConvexProximityResult
+
+---
+
+::: phydrax.geometry.GJKSweepResult
+
+---
+
+::: phydrax.geometry.gjk_distance
+
+---
+
+::: phydrax.geometry.epa_penetration
+
+---
+
+::: phydrax.geometry.convex_core_proximity
+
+---
+
+::: phydrax.geometry.gjk_raycast_sweep
+
+---
+
+::: phydrax.geometry.PROXIMITY_CORE_REGIME_SWITCH
+
+---
+
+::: phydrax.geometry.PROXIMITY_ZERO_MARGIN_SWITCH
+
+## Posed multi-shape scene queries
+
+`SceneQueryPlan` and `PreparedSceneQuery` combine static SAH BVHs,
+device-refittable dynamic BVHs, and actor-local compound BVHs over
+`"convex-core"`, `"triangle-mesh"`, `"heightfield"`
+(`HeightFieldGeometrySpec`), and `"subgrid-sdf"` shapes for fail-closed
+`raycast`, long-range origin-offset `sweep`, `overlap`, `point_distance`, and
+minimum translation distance (`compute_penetration`) queries.
+
+::: phydrax.geometry.SceneQueryMode
+
+---
+
+::: phydrax.geometry.SceneShapeKind
+
+---
+
+::: phydrax.geometry.SceneShapeKindCode
+
+---
+
+::: phydrax.geometry.SceneQueryStatus
+
+---
+
+::: phydrax.geometry.SceneQueryFilter
+
+---
+
+::: phydrax.geometry.HeightFieldGeometrySpec
+
+---
+
+::: phydrax.geometry.SceneShapeEntry
+
+---
+
+::: phydrax.geometry.SceneQueryPlan
+
+---
+
+::: phydrax.geometry.PreparedSceneQuery
+
+---
+
+::: phydrax.geometry.prepare_scene_query
+
+---
+
+::: phydrax.geometry.SceneRaycastResult
+
+---
+
+::: phydrax.geometry.SceneSweepResult
+
+---
+
+::: phydrax.geometry.SceneOverlapResult
+
+---
+
+::: phydrax.geometry.ScenePointDistanceResult
+
+---
+
+::: phydrax.geometry.ScenePenetrationResult
+
+## Quantized subgrid SDF sampling
+
+`sample_quantized_subgrid_sdf_from_geometry` samples any 3-D
+`CompiledGeometry` or `TriangleBVH` directly into a two-level quantized
+narrow-band `PreparedQuantizedSubgridSDF` (see also the
+[spatial discretization API](discretization/spatial.md)).
+
+::: phydrax.geometry.sample_quantized_subgrid_sdf_from_geometry

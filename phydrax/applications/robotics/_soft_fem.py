@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from math import prod
-from typing import Any, Literal, TypeAlias
+from typing import Any, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -20,6 +20,11 @@ from ..._fingerprint import canonical_fingerprint
 from ..._identity import ExecutableSignature, NumericRevision, SemanticProvenance
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...discretization.fem._generic import FiniteElementDiscretization
+from ...discretization.fem._rigid_coupling import (
+    DeformableAttachmentAnchorSpec,
+    UnifiedAttachmentSideState,
+)
 from ...dynamics._layout import StateLayout
 from ...dynamics._plant import (
     AbstractDiscretePlant,
@@ -940,6 +945,170 @@ class FEMSoftPlant(AbstractDiscretePlant, NonTrainableState):
             evidence,
         )
 
+    def coupled_contact_profile_descriptor(self, /) -> FEMCoupledContactProfileDescriptor:
+        """Return an opt-in coupling descriptor without altering the contact-free plant manifest."""
+        node_count = self.initial_dynamics_state.displacement.shape[0]
+        spatial_dimension = self.load_layout.spatial_dimension
+        is_3d = spatial_dimension == 3
+        return FEMCoupledContactProfileDescriptor(
+            base_plant_semantic_id=self.semantic_provenance.semantic_id,
+            base_contact_free=True,
+            coupled_attachment_supported=is_3d,
+            coupled_sdf_contact_supported=is_3d,
+            node_count=node_count,
+            spatial_dimension=spatial_dimension,
+            attachment_anchor_kinds=("vertex",) if is_3d else (),
+        )
+
+    def to_unified_attachment_anchor(
+        self,
+        /,
+        *,
+        vertex_indices: ArrayLike | None = None,
+        displacement_region_id: str | None = None,
+    ) -> DeformableAttachmentAnchorSpec:
+        """Build a 3-D vertex ``DeformableAttachmentAnchorSpec`` from nodes or a named region."""
+        if self.load_layout.spatial_dimension != 3:
+            raise ValueError("Unified deformable attachments require a 3-D FEMSoftPlant.")
+        if (vertex_indices is None) == (displacement_region_id is None):
+            raise ValueError(
+                "Provide exactly one of vertex_indices or displacement_region_id."
+            )
+        node_count = self.initial_dynamics_state.displacement.shape[0]
+        if displacement_region_id is not None:
+            region_id = _identifier(displacement_region_id, "displacement_region_id")
+            if region_id not in self.sensor_layout.displacement_region_ids:
+                raise ValueError(f"Unknown FEM displacement sensor region {region_id!r}.")
+            region_index = self.sensor_layout.displacement_region_ids.index(region_id)
+            resolved_indices: ArrayLike = np.asarray(
+                self.sensor_layout.displacement_region_nodes[region_index],
+                dtype=np.int32,
+            )
+        elif vertex_indices is not None:
+            resolved_indices = vertex_indices
+        else:
+            raise ValueError(
+                "Provide exactly one of vertex_indices or displacement_region_id."
+            )
+        return DeformableAttachmentAnchorSpec.vertex(
+            resolved_indices, vertex_count=node_count
+        )
+
+    @checked
+    def unified_attachment_side_state(
+        self,
+        state: PlantRuntimeState,
+        /,
+        *,
+        inverse_masses: ArrayLike | None = None,
+        reference_positions: ArrayLike | None = None,
+    ) -> UnifiedAttachmentSideState:
+        """Extract deformed 3-D nodal kinematics for external unified attachment coupling."""
+        if self.load_layout.spatial_dimension != 3:
+            raise ValueError("Unified deformable attachments require a 3-D FEMSoftPlant.")
+        payload = self._runtime_payload(state)
+        dtype = payload.displacement.dtype
+        node_count = payload.displacement.shape[0]
+        if reference_positions is None:
+            disc = self.dynamics_plan.problem.discretization
+            if not isinstance(disc, FiniteElementDiscretization):
+                raise ValueError(
+                    "Automatic reference coordinate extraction requires a "
+                    "FiniteElementDiscretization; supply reference_positions explicitly."
+                )
+            ref = jnp.asarray(disc.mesh.coordinates, dtype=dtype)
+        else:
+            ref = jnp.asarray(reference_positions, dtype=dtype)
+        if ref.shape != payload.displacement.shape:
+            raise ValueError(
+                "FEM reference_positions must match nodal displacement shape "
+                f"{payload.displacement.shape}, got {ref.shape}."
+            )
+        inv_m: Array | None = None
+        if inverse_masses is not None:
+            raw_inv = jnp.asarray(inverse_masses)
+            if not jnp.issubdtype(raw_inv.dtype, jnp.floating):
+                raise TypeError("inverse_masses must have a floating-point dtype.")
+            inv_m = raw_inv.astype(dtype)
+            if inv_m.shape != (node_count,):
+                raise ValueError(
+                    f"inverse_masses must have shape {(node_count,)}, got {inv_m.shape}."
+                )
+        return UnifiedAttachmentSideState(
+            positions=ref + payload.displacement,
+            velocities=payload.velocity,
+            inverse_masses=inv_m,
+        )
+
+
+@final
+class FEMCoupledContactProfileDescriptor(StrictModule, NonTrainableState):
+    """Opt-in coupling descriptor for bridging a contact-free FEMSoftPlant to external attachments/contact."""
+
+    base_plant_semantic_id: str = eqx.field(static=True)
+    base_contact_free: bool = eqx.field(static=True)
+    coupled_attachment_supported: bool = eqx.field(static=True)
+    coupled_sdf_contact_supported: bool = eqx.field(static=True)
+    node_count: int = eqx.field(static=True)
+    spatial_dimension: int = eqx.field(static=True)
+    attachment_anchor_kinds: tuple[str, ...] = eqx.field(static=True)
+    descriptor_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        base_plant_semantic_id: str,
+        base_contact_free: bool,
+        coupled_attachment_supported: bool,
+        coupled_sdf_contact_supported: bool,
+        node_count: int,
+        spatial_dimension: int,
+        attachment_anchor_kinds: Sequence[str],
+    ) -> None:
+        semantic_id = _identifier(base_plant_semantic_id, "base_plant_semantic_id")
+        if (
+            not isinstance(base_contact_free, bool)
+            or not isinstance(coupled_attachment_supported, bool)
+            or not isinstance(coupled_sdf_contact_supported, bool)
+        ):
+            raise TypeError("FEMCoupledContactProfileDescriptor flags must be bool.")
+        if (
+            isinstance(node_count, bool)
+            or not isinstance(node_count, int)
+            or node_count <= 0
+        ):
+            raise ValueError("node_count must be a positive integer.")
+        if (
+            isinstance(spatial_dimension, bool)
+            or not isinstance(spatial_dimension, int)
+            or spatial_dimension <= 0
+        ):
+            raise ValueError("spatial_dimension must be a positive integer.")
+        kinds = tuple(
+            _identifier(kind, "attachment_anchor_kinds")
+            for kind in attachment_anchor_kinds
+        )
+        descriptor_id = canonical_fingerprint(
+            {
+                "kind": "fem-coupled-contact-profile-descriptor",
+                "base_plant_semantic_id": semantic_id,
+                "base_contact_free": base_contact_free,
+                "coupled_attachment_supported": coupled_attachment_supported,
+                "coupled_sdf_contact_supported": coupled_sdf_contact_supported,
+                "node_count": node_count,
+                "spatial_dimension": spatial_dimension,
+                "attachment_anchor_kinds": kinds,
+            }
+        )
+        self.base_plant_semantic_id = semantic_id
+        self.base_contact_free = base_contact_free
+        self.coupled_attachment_supported = coupled_attachment_supported
+        self.coupled_sdf_contact_supported = coupled_sdf_contact_supported
+        self.node_count = node_count
+        self.spatial_dimension = spatial_dimension
+        self.attachment_anchor_kinds = kinds
+        self.descriptor_id = descriptor_id
+
 
 __all__ = [
     "FEM_ATOMIC_REPLAY_CAPABILITY_ID",
@@ -957,6 +1126,7 @@ __all__ = [
     "FEM_REMESH_CAPABILITY_ID",
     "FEM_VISCOELASTICITY_CAPABILITY_ID",
     "FEMConstitutiveCapability",
+    "FEMCoupledContactProfileDescriptor",
     "FEMSoftCapabilityManifest",
     "FEMSoftCommand",
     "FEMSoftLoadLayout",

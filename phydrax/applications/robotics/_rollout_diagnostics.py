@@ -41,11 +41,17 @@ from ..contact._articulated_step import (
     ArticulatedContactStepPolicy,
     ArticulatedContactStepResult,
 )
+from ..contact._tgs_step import (
+    PreparedTGSArticulatedStep,
+    TemporalGaussSeidelPolicy,
+    TGSArticulatedStepResult,
+)
 from ..contact._velocity_step import (
     VelocityArticulatedStepResult,
     VelocityLevelArticulatedStepPolicy,
 )
 from ._articulated_plant import (
+    _tgs_admissibility,
     ArticulatedPlantState,
     ArticulatedPlantStepEvidence,
     ArticulatedPlantStepResult,
@@ -273,7 +279,10 @@ def _evaluate_initial_admissibility(
     def eval_single(
         mechanics: ArticulatedContactSource,
     ) -> tuple[Array, Array, Array, Array]:
-        adm = plant.contact_step.admissibility(mechanics)
+        if isinstance(plant.contact_step, PreparedTGSArticulatedStep):
+            adm = _tgs_admissibility(plant.contact_step, mechanics)
+        else:
+            adm = plant.contact_step.admissibility(mechanics)
         util = (
             jnp.asarray(0.0, dtype=adm.minimum_contact_gap.dtype)
             if adm.epoch is None
@@ -313,6 +322,8 @@ def _initial_gap_tolerance(plant: PreparedArticulatedPlant, /) -> float:
             return float(np.asarray(certified_policy.certificate.contact_gap_tolerance))
         case VelocityLevelArticulatedStepPolicy() as velocity_policy:
             return float(velocity_policy.distance_tolerance)
+        case TemporalGaussSeidelPolicy() as tgs_policy:
+            return float(tgs_policy.distance_tolerance)
         case unknown:
             assert_never(unknown)
 
@@ -461,6 +472,7 @@ def _extract_step_records(
     entries: Sequence[
         ArticulatedContactStepResult
         | VelocityArticulatedStepResult
+        | TGSArticulatedStepResult
         | ArticulatedPlantStepEvidence
         | PlantStepResult
         | RobotEnvironmentTransition
@@ -484,7 +496,12 @@ def _extract_step_records(
     actuated: list[np.ndarray] = []
     for entry in entries:
         if isinstance(
-            entry, (ArticulatedContactStepResult, VelocityArticulatedStepResult)
+            entry,
+            (
+                ArticulatedContactStepResult,
+                VelocityArticulatedStepResult,
+                TGSArticulatedStepResult,
+            ),
         ):
             steps.append(entry)
             ok = np.asarray(entry.successful, dtype=np.bool_).reshape(-1)
@@ -544,8 +561,9 @@ def _extract_step_records(
         else:
             raise TypeError(
                 "Rollout entries must be ArticulatedContactStepResult, "
-                "VelocityArticulatedStepResult, ArticulatedPlantStepEvidence, "
-                "PlantStepResult, or RobotEnvironmentTransition."
+                "VelocityArticulatedStepResult, TGSArticulatedStepResult, "
+                "ArticulatedPlantStepEvidence, PlantStepResult, or "
+                "RobotEnvironmentTransition."
             )
     return steps, accepted_flags, status_codes, configs, vels, frames, actuated
 
@@ -698,8 +716,8 @@ def _step_health_metrics(
                 )
             )
             return penetration, utilization, momentum_energy, surplus, contact_work
-        case VelocityArticulatedStepResult() as velocity_res:
-            ev = velocity_res.evidence
+        case VelocityArticulatedStepResult() | TGSArticulatedStepResult() as step_res:
+            ev = step_res.evidence
             penetration = float(
                 np.max(np.asarray(ev.maximum_penetration, dtype=np.float64))
             )
@@ -732,6 +750,7 @@ def analyze_rollout_health(
     entries: Sequence[
         ArticulatedContactStepResult
         | VelocityArticulatedStepResult
+        | TGSArticulatedStepResult
         | ArticulatedPlantStepEvidence
         | PlantStepResult
         | RobotEnvironmentTransition

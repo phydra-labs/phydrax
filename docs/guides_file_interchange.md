@@ -160,6 +160,54 @@ and decompress entire chunks for a span. Single-resource admission, source
 digest verification, and refusal of external links and virtual datasets still
 apply.
 
+## Sparse volumes (NanoVDB) and OpenUSD Physics scenes
+
+Phydrax includes two additional host-only resident-file interchange profiles in
+`format_capabilities()` built directly on the shared bounded-resource and
+atomic-publication contracts:
+
+| Catalog profile | Extensions | Carrier | Optional provider | Guide |
+| --- | --- | --- | --- | --- |
+| `nanovdb` (`nanovdb-32.7-leaf-pruned`) | `.nvdb` | `RESIDENT_FILE` | None (built-in) | [Sparse Eulerian flow, particle surface meshing, and NanoVDB export](guides_sparse_eulerian_and_meshing.md#nanovdb-nvdb-export) |
+| `usd-physics` (`usd-physics-omniphysics-deformable`) | `.usda`, `.usdc`, `.usd` | `RESIDENT_FILE` | Optional `pxr` (`usd-core`) for binary `.usdc`/`.usd` only | [OpenUSD Physics interchange](guides_usd_physics.md) |
+
+### NanoVDB sparse-volume export (`.nvdb`)
+
+`phydrax.interchange` serializes Phydrax sparse fields
+(`HaloSparseBlockTopologyState`, `SparseVoxelField`, and
+`PreparedQuantizedSubgridSDF`) into standard NanoVDB 5-4-3 binary grids
+(`"float32"`, `"float64"`, and `"vec3f"` across level-set, fog-volume,
+staggered, and voxel-volume classes) with zero external dependencies.
+`encode_nanovdb_bytes` and `write_nanovdb_file` perform optional leaf pruning,
+CRC32 checksums, and atomic `publish_bytes` publication returning a
+`PublicationReceipt`; `decode_nanovdb_header` and `sample_nanovdb_voxel` verify
+headers, bounding boxes, checksums, and binary-tree lookups. See
+[the sparse Eulerian flow and NanoVDB guide](guides_sparse_eulerian_and_meshing.md#nanovdb-nvdb-export)
+for full details.
+
+### OpenUSD Physics interchange (`.usda`, `.usdc`, `.usd`)
+
+`phydrax.interchange` provides a bounded-security bidirectional OpenUSD Physics
+adapter covering `UsdPhysics`, `OmniPhysicsDeformable`, and selected
+`PhysxSchema` extensions (mimic joints, fixed and spatial tendons, drive
+performance envelopes, and SDF mesh collisions):
+
+- **Tier 1 (`.usda`)** uses a built-in zero-dependency bounded ASCII parser and
+  canonical deterministic serializer.
+- **Tier 2 (`.usdc`/`.usd`)** gates binary stage I/O behind
+  `usd_pxr_availability()` without eager `pxr` imports, failing closed with
+  `AdapterStatus.OPTIONAL_DEPENDENCY_UNAVAILABLE` when `usd-core` is absent.
+- Every filesystem read enforces `trusted_root` confinement and
+  `ResourceLimits` (`DEFAULT_USD_PHYSICS_LIMITS`), refusing symlink and `..`
+  sublayer/reference/payload escapes; every file write publishes atomically
+  through `publish_bytes` with a `PublicationReceipt`.
+- `adapt_usd_physics_robot` and `adapt_usd_physics_deformable` lower scenes
+  into `NativeRobotModel` and XPBD deformable plans with fail-closed
+  `AdapterReport` / `AdapterWaiver` accounting; `usd_physics_document_from_robot`
+  and `usd_physics_document_from_deformable` support canonical round-trip
+  export. See [the OpenUSD Physics guide](guides_usd_physics.md) for the full
+  contract and runnable workflows.
+
 ## Native checkpoints and results
 
 Durable accepted state uses lifecycle records. `CheckpointManifest` binds exact array

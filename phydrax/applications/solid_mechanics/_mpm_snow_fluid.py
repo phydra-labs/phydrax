@@ -20,7 +20,6 @@ Implements:
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import final
 
 import equinox as eqx
@@ -41,9 +40,10 @@ from ...equations import (
     MPMLinearizedConstitutiveResponse,
 )
 from ...linalg import (
-    determinant_small_linear,
+    cofactor3x3,
     hermitian_log,
-    polar_rotation3,
+    signed_polar_rotation2,
+    signed_polar_rotation3,
     SmallLinearSolvePlan,
     solve_small_linear,
 )
@@ -90,84 +90,6 @@ def _embed_3d(deformation: Array, dimension: int) -> Array:
         return deformation
     embedded = jnp.eye(3, dtype=deformation.dtype)
     return embedded.at[:2, :2].set(deformation)
-
-
-def _cofactor_3x3(matrix: Array) -> Array:
-    """Exact polynomial cofactor ``det(F) * F^{-T}`` defined even at ``det(F) <= 0``."""
-    c0 = jnp.cross(matrix[:, 1], matrix[:, 2])
-    c1 = jnp.cross(matrix[:, 2], matrix[:, 0])
-    c2 = jnp.cross(matrix[:, 0], matrix[:, 1])
-    return jnp.stack((c0, c1, c2), axis=1)
-
-
-def _signed_polar_2x2(matrix: Array) -> tuple[Array, Array, Array]:
-    """Exact closest proper rotation ``R in SO(2)`` minimizing ``||F - R||_F^2``.
-
-    Valid for both proper (``det(F) > 0``) and inverted (``det(F) <= 0``) 2x2
-    frames without reflection or spurious out-of-plane energy. Smooth everywhere
-    away from exact reflections with equal singular values (``sigma_1 + sigma_2 = 0``).
-    """
-    dtype = matrix.dtype
-    a = matrix[0, 0] + matrix[1, 1]
-    b = matrix[1, 0] - matrix[0, 1]
-    r_sq = a * a + b * b
-    pos = r_sq > 0.0
-    r = jnp.sqrt(jnp.where(pos, r_sq, jnp.ones_like(r_sq)))
-    c = jnp.where(pos, a / r, jnp.asarray(1.0, dtype=dtype))
-    s = jnp.where(pos, b / r, jnp.asarray(0.0, dtype=dtype))
-    rotation = jnp.stack((jnp.stack((c, -s)), jnp.stack((s, c))))
-    det = matrix[0, 0] * matrix[1, 1] - matrix[0, 1] * matrix[1, 0]
-    proper = (det > 0.0) & pos
-    return rotation, det, proper
-
-
-@jax.custom_jvp
-def _signed_svd_rotation_3x3(matrix: Array) -> Array:
-    """Proper rotation ``R in SO(3)`` from signed 3x3 SVD, valid even for ``det(F) <= 0``."""
-    u, _, vt = jnp.linalg.svd(matrix, full_matrices=False)
-    det_u = determinant_small_linear(_SOLVE3, u)
-    det_vt = determinant_small_linear(_SOLVE3, vt)
-    sign = jnp.where(det_u * det_vt < 0.0, -1.0, 1.0).astype(matrix.dtype)
-    u_proper = u.at[:, 2].multiply(sign)
-    return u_proper @ vt
-
-
-@_signed_svd_rotation_3x3.defjvp
-def _signed_svd_rotation_3x3_jvp(
-    primals: tuple[Array], tangents: tuple[Array]
-) -> tuple[Array, Array]:
-    """Analytic Sylvester tangent ``(tr(S) I - S) omega = vee(R^T dF - dF^T R)``.
-
-    Nonsingular whenever ``sigma_i + sigma_j != 0`` for all ``i != j``,
-    including inverted repeated positive singular values such as ``(1, 1, -0.5)``.
-    """
-    (matrix,), (matrix_tangent,) = primals, tangents
-    rotation = _signed_svd_rotation_3x3(matrix)
-    stretch = rotation.T @ matrix
-    stretch = 0.5 * (stretch + stretch.T)
-    operator = jnp.trace(stretch) * jnp.eye(3, dtype=matrix.dtype) - stretch
-    local = rotation.T @ matrix_tangent
-    axial = jnp.stack(
-        (
-            local[2, 1] - local[1, 2],
-            local[0, 2] - local[2, 0],
-            local[1, 0] - local[0, 1],
-        )
-    )
-
-    def _solve_sylvester(matvec: Callable[[Array], Array], rhs: Array) -> Array:
-        del matvec
-        solved = solve_small_linear(_SOLVE3, operator, rhs)
-        return jnp.where(solved.successful, solved.value, jnp.nan)
-
-    omega = jax.lax.custom_linear_solve(
-        lambda vector: operator @ vector,
-        axial,
-        _solve_sylvester,
-        symmetric=True,
-    )
-    generator = jnp.cross(omega, jnp.eye(3, dtype=omega.dtype)).T
-    return rotation, rotation @ generator
 
 
 @final
@@ -620,7 +542,10 @@ class FixedCorotatedMPMConstitutivePlan(
         if self.dimension == 2:
             finite_f = jnp.all(jnp.isfinite(deformation))
             safe_f = jnp.where(finite_f, deformation, jnp.eye(2, dtype=dtype))
-            rotation, jac, proper = _signed_polar_2x2(safe_f)
+            polar2 = signed_polar_rotation2(safe_f)
+            rotation = polar2.value
+            jac = polar2.determinant
+            proper = polar2.proper
             cof = jnp.stack(
                 (
                     jnp.stack((safe_f[1, 1], -safe_f[1, 0])),
@@ -634,18 +559,11 @@ class FixedCorotatedMPMConstitutivePlan(
             identity = jnp.eye(3, dtype=dtype)
             finite_f = jnp.all(jnp.isfinite(deformation))
             safe_f = jnp.where(finite_f, deformation, identity)
-            polar_probe = polar_rotation3(jax.lax.stop_gradient(safe_f))
-            proper = polar_probe.successful
-            # Keep unselected branch operand proper so both forward- and reverse-mode
-            # AD stay NaN-free under vmap across mixed proper and inverted frames.
-            rotation = jax.lax.cond(
-                proper,
-                lambda m: polar_rotation3(jnp.where(proper, m, identity)).value,
-                lambda m: _signed_svd_rotation_3x3(jnp.where(~proper, m, identity)),
-                safe_f,
-            )
-            jac = determinant_small_linear(_SOLVE3, safe_f)
-            cof = _cofactor_3x3(safe_f)
+            polar3 = signed_polar_rotation3(safe_f, plan=_SOLVE3)
+            rotation = polar3.value
+            jac = polar3.determinant
+            proper = polar3.proper
+            cof = cofactor3x3(safe_f)
             diff = safe_f - rotation
             energy = mu * jnp.sum(diff * diff) + 0.5 * lam * (jac - 1.0) ** 2
             piola = 2.0 * mu * diff + lam * (jac - 1.0) * cof

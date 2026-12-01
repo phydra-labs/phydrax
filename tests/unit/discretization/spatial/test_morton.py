@@ -10,6 +10,8 @@ from phydrax.discretization.spatial import (
     morton_decode_integer,
     morton_encode_integer,
     MortonAddressPlan,
+    pack_env_morton_keys,
+    pack_env_ordered_bounds,
 )
 from phydrax.domain import HyperRectangle, PeriodicIdentification, TimeInterval
 
@@ -146,3 +148,95 @@ def test_identification_derived_address_refuses_ambiguous_bindings(
         MortonAddressPlan.from_periodic_identifications(
             identifications, maximum_depth=8, coordinates=coordinates
         )
+
+
+@pytest.mark.strict_jax
+def test_pack_env_morton_keys_and_ordered_bounds_refuse_out_of_range_env_ids() -> None:
+    codes = jnp.asarray((1, 2), dtype=jnp.uint64)
+    # Valid boundaries including 34-bit uint64 env_ids succeed.
+    ok_small = pack_env_morton_keys(
+        jnp.asarray((0, 1023), dtype=jnp.int32), codes, env_bits=10, code_bits=30
+    )
+    assert ok_small.dtype == jnp.uint64
+    max_34 = (1 << 34) - 1
+    ok_large = pack_env_morton_keys(
+        jnp.asarray((0, max_34), dtype=jnp.uint64), codes, env_bits=34, code_bits=30
+    )
+    assert int(ok_large[1] >> jnp.uint64(30)) == max_34
+
+    # Eager concrete out-of-range and negative env_ids raise ValueError rather than wrapping.
+    with pytest.raises(ValueError, match=r"env_ids must lie in \[0, 1023\]"):
+        pack_env_morton_keys(
+            jnp.asarray((0, 1024), dtype=jnp.int32), codes, env_bits=10, code_bits=30
+        )
+    with pytest.raises(ValueError, match=r"env_ids must lie in \[0, 1023\]"):
+        pack_env_morton_keys(
+            jnp.asarray((-1, 0), dtype=jnp.int32), codes, env_bits=10, code_bits=30
+        )
+    with pytest.raises(ValueError, match=r"env_ids must lie in \[0, 1023\]"):
+        pack_env_morton_keys(
+            jnp.asarray((0, 1024), dtype=jnp.uint64), codes, env_bits=10, code_bits=30
+        )
+
+    # Under JIT, out-of-range and negative env_ids fail closed via equinox runtime error.
+    jit_pack_morton = eqx.filter_jit(
+        lambda e, c: pack_env_morton_keys(e, c, env_bits=10, code_bits=30)
+    )
+    with pytest.raises(RuntimeError, match=r"env_ids must lie in \[0, 1023\]"):
+        jit_pack_morton(jnp.asarray((0, 1024), dtype=jnp.int32), codes)
+    with pytest.raises(RuntimeError, match=r"env_ids must lie in \[0, 1023\]"):
+        jit_pack_morton(jnp.asarray((-1, 0), dtype=jnp.int32), codes)
+
+    # pack_env_ordered_bounds refuses non-shared out-of-range / negative IDs while allowing shared_env_id.
+    lower = jnp.asarray(((-1.0, -1.0, -1.0), (0.0, 0.0, 0.0)), dtype=jnp.float32)
+    upper = jnp.asarray(((1.0, 1.0, 1.0), (1.0, 1.0, 1.0)), dtype=jnp.float32)
+    p_lo, p_hi = pack_env_ordered_bounds(
+        jnp.asarray((-1, 1023), dtype=jnp.int32),
+        lower,
+        upper,
+        env_bits=10,
+        shift_bits=10,
+        shared_env_id=-1,
+    )
+    np.testing.assert_array_equal(np.asarray(p_lo[0]), np.zeros((3,), dtype=np.uint32))
+    np.testing.assert_array_equal(
+        np.asarray(p_hi[0]), np.full((3,), np.uint32(0xFFFFFFFF), dtype=np.uint32)
+    )
+
+    with pytest.raises(ValueError, match=r"Non-shared env_ids must lie in \[0, 1023\]"):
+        pack_env_ordered_bounds(
+            jnp.asarray((0, 1024), dtype=jnp.int32),
+            lower,
+            upper,
+            env_bits=10,
+            shift_bits=10,
+            shared_env_id=-1,
+        )
+    with pytest.raises(ValueError, match=r"Non-shared env_ids must lie in \[0, 1023\]"):
+        pack_env_ordered_bounds(
+            jnp.asarray((-2, 0), dtype=jnp.int32),
+            lower,
+            upper,
+            env_bits=10,
+            shift_bits=10,
+            shared_env_id=-1,
+        )
+    with pytest.raises(ValueError, match=r"Non-shared env_ids must lie in \[0, 1023\]"):
+        pack_env_ordered_bounds(
+            jnp.asarray((-1, 0), dtype=jnp.int32),
+            lower,
+            upper,
+            env_bits=10,
+            shift_bits=10,
+            shared_env_id=-99,
+        )
+
+    jit_pack_bounds = eqx.filter_jit(
+        lambda e, lo, hi: pack_env_ordered_bounds(
+            e, lo, hi, env_bits=10, shift_bits=10, shared_env_id=-1
+        )
+    )
+    with pytest.raises(RuntimeError, match=r"Non-shared env_ids must lie in \[0, 1023\]"):
+        jit_pack_bounds(jnp.asarray((0, 1024), dtype=jnp.int32), lower, upper)
+    with pytest.raises(RuntimeError, match=r"Non-shared env_ids must lie in \[0, 1023\]"):
+        jit_pack_bounds(jnp.asarray((-2, 0), dtype=jnp.int32), lower, upper)

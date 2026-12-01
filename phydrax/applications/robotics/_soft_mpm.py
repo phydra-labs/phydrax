@@ -5,13 +5,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any
+from typing import Any, final
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from jax.typing import ArrayLike
 
 from ..._array_tree import ArrayPyTreeSchema
 from ..._fingerprint import canonical_fingerprint
@@ -19,6 +20,10 @@ from ..._identity import ExecutableSignature, NumericRevision, SemanticProvenanc
 from ..._strict import StrictModule
 from ..._trainable import fixed_field, NonTrainableState
 from ...backends._types import BackendUnavailableError
+from ...discretization.fem._rigid_coupling import (
+    DeformableAttachmentAnchorSpec,
+    UnifiedAttachmentSideState,
+)
 from ...discretization.mpm import (
     BlockSparseMPMNodalStoragePlan,
     MPMGridState,
@@ -1106,8 +1111,155 @@ class MPMSoftPlant(AbstractDiscretePlant):
             self.execution_signature.signature_id,
         )
 
+    def coupled_contact_profile_descriptor(self, /) -> MPMCoupledContactProfileDescriptor:
+        """Return an opt-in coupling descriptor without altering the contact-free MPM manifest."""
+        spatial_dimension = self.dynamics.dimension
+        is_3d = spatial_dimension == 3
+        active_count = self.resolution.active_particle_count
+        supported = is_3d and active_count > 0
+        return MPMCoupledContactProfileDescriptor(
+            base_plant_semantic_id=self.semantic_provenance.semantic_id,
+            base_contact_free=True,
+            coupled_attachment_supported=supported,
+            coupled_sdf_contact_supported=supported,
+            particle_capacity=self.resolution.particle_capacity,
+            active_particle_count=active_count,
+            spatial_dimension=spatial_dimension,
+            attachment_anchor_kinds=("vertex",) if supported else (),
+        )
+
+    def to_unified_attachment_anchor(
+        self, particle_indices: ArrayLike, /
+    ) -> DeformableAttachmentAnchorSpec:
+        """Build a 3-D particle-vertex ``DeformableAttachmentAnchorSpec`` over active particles."""
+        if self.dynamics.dimension != 3:
+            raise ValueError("Unified deformable attachments require a 3-D MPMSoftPlant.")
+        raw = np.asarray(particle_indices)
+        if (
+            raw.ndim != 1
+            or raw.size == 0
+            or np.issubdtype(raw.dtype, np.bool_)
+            or not np.issubdtype(raw.dtype, np.integer)
+        ):
+            raise ValueError("particle_indices must be a nonempty 1-D integer array.")
+        indices = np.asarray(raw, dtype=np.int32)
+        capacity = self.resolution.particle_capacity
+        if np.any(indices < 0) or np.any(indices >= capacity):
+            raise ValueError("particle_indices exceed MPM particle capacity.")
+        active = np.asarray(self.dynamics.particles.active_mask, dtype=np.bool_)
+        if not np.all(active[indices]):
+            raise ValueError(
+                "Unified attachment particle_indices must select active MPM particles."
+            )
+        return DeformableAttachmentAnchorSpec.vertex(indices, vertex_count=capacity)
+
+    @checked
+    def unified_attachment_side_state(
+        self, state: PlantRuntimeState, /
+    ) -> UnifiedAttachmentSideState:
+        """Extract unbatched 3-D MPM particle kinematics and inverse masses for unified coupling."""
+        if self.dynamics.dimension != 3:
+            raise ValueError("Unified deformable attachments require a 3-D MPMSoftPlant.")
+        payload, case_shape = self._state(state)
+        if case_shape:
+            raise ValueError(
+                "unified_attachment_side_state requires an unbatched MPM runtime state."
+            )
+        particles = payload.runtime.particles
+        dtype = particles.position.dtype
+        active = self.dynamics.particles.active_mask
+        safe_masses = jnp.asarray(self.dynamics.particles.safe_masses, dtype=dtype)
+        inv_masses = jnp.where(
+            active,
+            jnp.asarray(1.0, dtype=dtype) / safe_masses,
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        return UnifiedAttachmentSideState(
+            positions=particles.position,
+            velocities=particles.velocity,
+            inverse_masses=inv_masses,
+        )
+
+
+@final
+class MPMCoupledContactProfileDescriptor(StrictModule, NonTrainableState):
+    """Opt-in coupling descriptor for bridging a contact-free MPMSoftPlant to external attachments/contact."""
+
+    base_plant_semantic_id: str = eqx.field(static=True)
+    base_contact_free: bool = eqx.field(static=True)
+    coupled_attachment_supported: bool = eqx.field(static=True)
+    coupled_sdf_contact_supported: bool = eqx.field(static=True)
+    particle_capacity: int = eqx.field(static=True)
+    active_particle_count: int = eqx.field(static=True)
+    spatial_dimension: int = eqx.field(static=True)
+    attachment_anchor_kinds: tuple[str, ...] = eqx.field(static=True)
+    descriptor_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        base_plant_semantic_id: str,
+        base_contact_free: bool,
+        coupled_attachment_supported: bool,
+        coupled_sdf_contact_supported: bool,
+        particle_capacity: int,
+        active_particle_count: int,
+        spatial_dimension: int,
+        attachment_anchor_kinds: Sequence[str],
+    ) -> None:
+        semantic_id = str(base_plant_semantic_id).strip()
+        if not semantic_id:
+            raise ValueError("base_plant_semantic_id must be a nonempty string.")
+        if (
+            not isinstance(base_contact_free, bool)
+            or not isinstance(coupled_attachment_supported, bool)
+            or not isinstance(coupled_sdf_contact_supported, bool)
+        ):
+            raise TypeError("MPMCoupledContactProfileDescriptor flags must be bool.")
+        cap = _positive_integer(particle_capacity, "particle_capacity")
+        if (
+            isinstance(active_particle_count, bool)
+            or not isinstance(active_particle_count, int)
+            or active_particle_count < 0
+            or active_particle_count > cap
+        ):
+            raise ValueError(
+                "active_particle_count must be between 0 and particle_capacity."
+            )
+        dim = _positive_integer(spatial_dimension, "spatial_dimension")
+        kinds: list[str] = []
+        for kind in attachment_anchor_kinds:
+            text = str(kind).strip()
+            if not text:
+                raise ValueError("attachment_anchor_kinds entries must be nonempty.")
+            kinds.append(text)
+        kinds_tuple = tuple(kinds)
+        descriptor_id = canonical_fingerprint(
+            {
+                "kind": "mpm-coupled-contact-profile-descriptor",
+                "base_plant_semantic_id": semantic_id,
+                "base_contact_free": base_contact_free,
+                "coupled_attachment_supported": coupled_attachment_supported,
+                "coupled_sdf_contact_supported": coupled_sdf_contact_supported,
+                "particle_capacity": cap,
+                "active_particle_count": active_particle_count,
+                "spatial_dimension": dim,
+                "attachment_anchor_kinds": kinds_tuple,
+            }
+        )
+        self.base_plant_semantic_id = semantic_id
+        self.base_contact_free = base_contact_free
+        self.coupled_attachment_supported = coupled_attachment_supported
+        self.coupled_sdf_contact_supported = coupled_sdf_contact_supported
+        self.particle_capacity = cap
+        self.active_particle_count = active_particle_count
+        self.spatial_dimension = dim
+        self.attachment_anchor_kinds = kinds_tuple
+        self.descriptor_id = descriptor_id
+
 
 __all__ = [
+    "MPMCoupledContactProfileDescriptor",
     "MPMGridSurfaceObservation",
     "MPMParticleRegionObservation",
     "MPMSoftCommand",

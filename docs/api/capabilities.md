@@ -4,7 +4,7 @@ This page is generated from `phydrax.qualification` declarations. It is an
 inventory, not a release index. Only a trusted signed release index can
 authorize a released support tuple.
 
-Catalog ID: `6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8`
+Catalog ID: `feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d`
 
 ## Dispositions
 
@@ -12,7 +12,7 @@ Catalog ID: `6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8`
 | --- | ---: |
 | released | 0 |
 | candidate | 354 |
-| research | 174 |
+| research | 175 |
 | internal | 5 |
 | retired | 0 |
 
@@ -71,6 +71,7 @@ Catalog ID: `6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8`
 | `application.functional-rg` | `phydrax.applications.functional_rg` | research | application-research | 0 |
 | `application.fuzzy-space` | `phydrax.applications.fuzzy_space` | research | application-research | 0 |
 | `application.geophysics` | `phydrax.applications.geophysics` | research | application-research | 0 |
+| `application.ground-vehicles` | `phydrax.applications.ground_vehicles` | research | application-research | 0 |
 | `application.heavy-ion` | `phydrax.applications.heavy_ion` | research | application-research | 0 |
 | `application.hydrodynamics` | `phydrax.applications.hydrodynamics` | research | application-research | 0 |
 | `application.incompressible-flow` | `phydrax.applications.incompressible_flow` | research | application-research | 0 |

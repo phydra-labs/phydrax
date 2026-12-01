@@ -1218,6 +1218,31 @@ _ADDITIONAL_CAPABILITIES = (
         dependency="geospatial-render",
         capabilities=("rendered-grid",),
     ),
+    _capability(
+        "nanovdb",
+        "sparse-volume",
+        (".nvdb",),
+        CarrierKind.RESIDENT_FILE,
+        ("read", "write"),
+        revision="nanovdb-32.7-leaf-pruned",
+        capabilities=("sparse-voxel-grid", "sdf-volume", "crc32-checksum"),
+    ),
+    _capability(
+        "usd-physics",
+        "robotics-and-deformables",
+        (".usda", ".usdc", ".usd"),
+        CarrierKind.RESIDENT_FILE,
+        ("read", "write"),
+        revision="usd-physics-omniphysics-deformable",
+        capabilities=(
+            "articulations",
+            "convex-core-and-sdf-colliders",
+            "multi-dof-drives-and-tendons",
+            "deformable-bodies-and-attachments",
+            "bounded-security-usda",
+        ),
+        losses=("binary-usdc-requires-optional-pxr",),
+    ),
 )
 
 _EXISTING_MESH_FORMATS = {

@@ -945,3 +945,156 @@ retaining mutual-inverse cell permutations for lossless `volScalarField` and
 ---
 
 ::: phydrax.interchange.unstructured_fv_plan_from_openfoam
+
+## NanoVDB sparse-volume export
+
+Host-only zero-dependency encoder and verifier for the standard NanoVDB
+(`.nvdb`) 5-4-3 binary sparse-volume layout, supporting `float32`, `float64`,
+and `vec3f` grids across `level-set`, `fog-volume`, `staggered`,
+`voxel-volume`, and `unknown` classes. See
+[the sparse Eulerian flow and NanoVDB guide](../guides_sparse_eulerian_and_meshing.md#nanovdb-nvdb-export)
+for end-to-end workflows.
+
+::: phydrax.interchange.NANOVDB_MAGIC_NUMBER
+
+::: phydrax.interchange.NANOVDB_VERSION_MAJOR
+
+::: phydrax.interchange.NANOVDB_VERSION_MINOR
+
+::: phydrax.interchange.NANOVDB_VERSION_PATCH
+
+::: phydrax.interchange.NANOVDB_VERSION
+
+::: phydrax.interchange.NANOVDB_CODEC_NONE
+
+::: phydrax.interchange.NANOVDB_ALIGNMENT
+
+::: phydrax.interchange.NANOVDB_FILE_HEADER_SIZE
+
+::: phydrax.interchange.NANOVDB_FILE_METADATA_SIZE
+
+::: phydrax.interchange.NANOVDB_GRID_DATA_SIZE
+
+::: phydrax.interchange.NANOVDB_TREE_DATA_SIZE
+
+::: phydrax.interchange.NanoVDBGridType
+
+::: phydrax.interchange.NanoVDBGridClass
+
+::: phydrax.interchange.NanoVDBChecksumMode
+
+::: phydrax.interchange.NanoVDBExportPolicy
+
+::: phydrax.interchange.NanoVDBGridSpec
+
+::: phydrax.interchange.NanoVDBHeaderInfo
+
+::: phydrax.interchange.grid_spec_from_halo_blocks
+
+::: phydrax.interchange.grid_spec_from_sparse_voxel_field
+
+::: phydrax.interchange.grid_spec_from_quantized_subgrid_sdf
+
+::: phydrax.interchange.encode_nanovdb_bytes
+
+::: phydrax.interchange.write_nanovdb_file
+
+::: phydrax.interchange.decode_nanovdb_header
+
+::: phydrax.interchange.sample_nanovdb_voxel
+
+## OpenUSD Physics interchange
+
+Bounded-security bidirectional OpenUSD Physics interchange covering
+`UsdPhysics`, `OmniPhysicsDeformable`, and selected `PhysxSchema` extensions.
+ASCII `.usda` stages are parsed and serialized directly with zero external
+dependencies under `trusted_root` and `ResourceLimits` enforcement; binary
+`.usdc` and `.usd` stages are capability-gated behind `usd_pxr_availability()`.
+See [the OpenUSD Physics interchange guide](../guides_usd_physics.md) for
+security rules, semantic accounting, and runnable examples.
+
+::: phydrax.interchange.DEFAULT_USD_PHYSICS_LIMITS
+
+::: phydrax.interchange.USD_PXR_BACKEND_CAPABILITIES
+
+::: phydrax.interchange.usd_pxr_availability
+
+::: phydrax.interchange.UsdPhysicsFormatKind
+
+::: phydrax.interchange.UsdPhysicsUpAxis
+
+::: phydrax.interchange.UsdPhysicsMeshCollisionPolicy
+
+::: phydrax.interchange.UsdPhysicsColliderKind
+
+::: phydrax.interchange.UsdPhysicsJointKind
+
+::: phydrax.interchange.UsdPhysicsDriveType
+
+::: phydrax.interchange.UsdPhysicsDeformableKind
+
+::: phydrax.interchange.UsdPhysicsAttachmentKind
+
+::: phydrax.interchange.UsdPhysicsTendonAttachmentRole
+
+::: phydrax.interchange.UsdPhysicsAdapterError
+
+::: phydrax.interchange.UsdPhysicsPolicy
+
+::: phydrax.interchange.UsdPhysicsSceneSettings
+
+::: phydrax.interchange.UsdPhysicsMaterialSpec
+
+::: phydrax.interchange.UsdPhysicsSdfCollisionSpec
+
+::: phydrax.interchange.UsdPhysicsColliderSpec
+
+::: phydrax.interchange.UsdPhysicsBodySpec
+
+::: phydrax.interchange.UsdPhysicsJointLimitSpec
+
+::: phydrax.interchange.UsdPhysicsDriveEnvelopeSpec
+
+::: phydrax.interchange.UsdPhysicsJointDriveSpec
+
+::: phydrax.interchange.UsdPhysicsJointSpec
+
+::: phydrax.interchange.UsdPhysicsMimicSpec
+
+::: phydrax.interchange.UsdPhysicsFixedTendonAxisSpec
+
+::: phydrax.interchange.UsdPhysicsFixedTendonSpec
+
+::: phydrax.interchange.UsdPhysicsSpatialTendonAttachmentSpec
+
+::: phydrax.interchange.UsdPhysicsSpatialTendonSpec
+
+::: phydrax.interchange.UsdPhysicsDeformableMaterialSpec
+
+::: phydrax.interchange.UsdPhysicsDeformableSpec
+
+::: phydrax.interchange.UsdPhysicsAttachmentSpec
+
+::: phydrax.interchange.UsdPhysicsElementFilterSpec
+
+::: phydrax.interchange.UsdPhysicsSceneDocument
+
+::: phydrax.interchange.UsdPhysicsSourceEvidence
+
+::: phydrax.interchange.UsdPhysicsReadResult
+
+::: phydrax.interchange.UsdPhysicsWriteResult
+
+::: phydrax.interchange.UsdPhysicsDeformableAdaptation
+
+::: phydrax.interchange.read_usd_physics
+
+::: phydrax.interchange.write_usd_physics
+
+::: phydrax.interchange.adapt_usd_physics_robot
+
+::: phydrax.interchange.adapt_usd_physics_deformable
+
+::: phydrax.interchange.usd_physics_document_from_robot
+
+::: phydrax.interchange.usd_physics_document_from_deformable

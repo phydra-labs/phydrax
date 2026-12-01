@@ -17,34 +17,49 @@ multi-root forests (`root_body_names`, `root_motions`) over `fixed`, `hinge`,
 whenever floating roots, `ball` joints, or spherical `d6` joints are present —
 plus closed kinematic loops (`loop_joints`), affine mimic couplings
 (`MimicJointCouplingPlan`), reflected rotor armature (`JointArmaturePlan`),
-implicit PD drives (`ImplicitJointDrivePlan`), dry/load-dependent joint
-friction (`JointFrictionPlan`), and unilateral joint velocity limits
-(`JointVelocityLimitPlan`). Complete-state robot stepping lives in
-`PreparedArticulatedPlant` over either the certified position-level
-`PreparedArticulatedContactStep` or the opt-in single-pass velocity-level
-`PreparedVelocityArticulatedStep`, while standalone `prepare_articulated_contact`
-remains a fixed-route operator utility over caller-supplied routes. Keeping
-each owner's boundary explicit preserves stable layouts, operator duality,
-fail-closed status, and pure-JAX runtime actions without conflating guarantees.
+implicit PD drives (`ImplicitJointDrivePlan`) and multi-DOF joint laws
+(`MultiDOFLimitPlan`, `MultiDOFJointDrivePlan`, `JointDrivePerformanceEnvelope`,
+`MultiDOFJointDampingPlan`, `MultiDOFJointFrictionPlan`,
+`MultiDOFVelocityLimitPlan`), dry/load-dependent joint friction
+(`JointFrictionPlan`), unilateral joint velocity limits
+(`JointVelocityLimitPlan`), fixed and spatial articulated tendons
+(`FixedTendonPlan`, `SpatialTendonPlan`), and coupled RL + back-EMF
+electromechanical joint motors (`ElectromechanicalJointMotorPlan`).
+Collision geometry spans spheres, capsules, static planes, Minkowski-rounded
+convex cores (`ConvexCorePack`: `BOX`, `CYLINDER`, `CONE`, `ELLIPSOID`,
+`CONVEX_POLYTOPE`), body-attached quantized narrow-band signed distance fields
+(`PreparedQuantizedSubgridSDF`), and heightfields (`HeightFieldGeometrySpec`),
+with Coulomb and Hertzian torsional/rolling friction. Complete-state robot
+stepping lives in `PreparedArticulatedPlant` over the certified position-level
+`PreparedArticulatedContactStep`, the opt-in single-pass velocity-level
+`PreparedVelocityArticulatedStep`, or the opt-in Temporal Gauss–Seidel
+`PreparedTGSArticulatedStep` (`TemporalGaussSeidelPolicy`), while standalone
+`prepare_articulated_contact` remains a fixed-route operator utility over
+caller-supplied routes. See also
+[Convex cores, quantized subgrid SDFs, and scene queries](guides_convex_and_sdf_contact.md),
+[TGS stepping, whitened Schur PGS, multi-DOF laws, and tendons](guides_tgs_and_tendons.md),
+and [OpenUSD physics interchange](guides_usd_physics.md). Keeping each owner's
+boundary explicit preserves stable layouts, operator duality, fail-closed
+status, and pure-JAX runtime actions without conflating guarantees.
 
 ## Contract map
 
 | Concern | Public owner | Primary contracts |
 | --- | --- | --- |
-| Native robot model and adapters | `phydrax.applications.robotics` | `NativeRobotModel`, `PreparedNativeRobotModel`, `lower_native_robot_tree`, `graft_rigid_payload`, `mount_spinner_rotor`, `RobotCollisionGeometryPlan`, `RobotContactMaterialTable`, `RobotFramePlan`, `parse_urdf_text`, `parse_urdf_file`, `adapt_mujoco_model`, `RobotAdaptation`, `URDFFormatEvidence`, `URDFTransmissionPolicy`, `URDFTransmissionEvidence`, `URDFJointMotor`, `URDFCollisionPolicy`, `MujocoModelEvidence` |
-| Joint laws, actuators, stops, armature, drives, friction, and winding | `phydrax.discretization`, `phydrax.applications.robotics` | `ScalarJointMotorPlan`, `ElectromechanicalJointMotorPlan`, `PreparedElectromechanicalJointMotors`, `ElectromechanicalMotorStepResult`, `ScalarJointDampingPlan`, `ReducedJointStopPlan`, `JointArmaturePlan`, `PreparedJointArmature`, `ImplicitJointDrivePlan`, `JointFrictionPlan`, `JointVelocityLimitPlan`, `MimicJointCouplingPlan`, `PreparedLiftedJointCoordinates`, `LiftedJointCoordinateState` |
+| Native robot model and adapters | `phydrax.applications.robotics` | `NativeRobotModel`, `PreparedNativeRobotModel`, `lower_native_robot_tree`, `graft_rigid_payload`, `mount_spinner_rotor`, `RobotCollisionGeometryPlan`, `RobotContactMaterialTable`, `RobotFramePlan`, `MultiDOFLimitPlan`, `parse_urdf_text`, `parse_urdf_file`, `adapt_mujoco_model`, `RobotAdaptation`, `URDFFormatEvidence`, `URDFTransmissionPolicy`, `URDFTransmissionEvidence`, `URDFJointMotor`, `URDFCollisionPolicy`, `URDFMeshCollisionPolicy`, `MujocoModelEvidence`, `MujocoMeshCollisionPolicy` |
+| Joint laws, actuators, stops, armature, drives, friction, tendons, and winding | `phydrax.discretization`, `phydrax.applications.robotics` | `ScalarJointMotorPlan`, `ElectromechanicalJointMotorPlan`, `PreparedElectromechanicalJointMotors`, `ElectromechanicalMotorStepResult`, `ScalarJointDampingPlan`, `ReducedJointStopPlan`, `JointArmaturePlan`, `PreparedJointArmature`, `ImplicitJointDrivePlan`, `JointDrivePerformanceEnvelope`, `JointFrictionPlan`, `JointVelocityLimitPlan`, `SwingConeLimitPlan`, `SwingPyramidLimitPlan`, `D6JointLimitPlan`, `MultiDOFJointDrivePlan`, `MultiDOFJointDampingPlan`, `MultiDOFJointFrictionPlan`, `MultiDOFVelocityLimitPlan`, `FixedTendonPlan`, `SpatialTendonPlan`, `MimicJointCouplingPlan`, `PreparedLiftedJointCoordinates`, `LiftedJointCoordinateState` |
 | Bounded local resources | `phydrax.interchange` | `ResourceLimits`, `ResourceManifest`, `BoundedResource`, `read_bounded_resource` |
 | Reduced tree/forest kinematics, dynamics, and sparse/bilateral inertia | `phydrax.discretization` | `ArticulationRootMotion`, `D6JointSetPlan`, `D6RotationMode`, `ReducedArticulationPlan`, `PreparedReducedArticulation`, `reduced_inverse_dynamics`, `reduced_forward_dynamics`, `reduced_joint_reaction_wrenches`, `extract_active_body_mobility`, `prepare_sparse_articulated_mass`, `whiten_constraint_rows`, `prepare_bilateral_constraints`, `recover_bilateral_impulses`, `cayley_gyroscopic_velocity_update` |
 | Inertial design coordinates | `phydrax.discretization` | `RigidBodyMassProperties`, `RigidInertialParameterization`, `RigidInertialRealization`, `RigidBodyReferenceFrameRebase` |
 | Frame IK | `phydrax.applications.robotics` | `FramePositionTask`, `FrameOrientationTask`, `FramePoseTask`, `FrameInverseKinematicsPlan` |
-| Coupled articulated contact steps & impact | `phydrax.applications.contact` | `PreparedArticulatedContactStep`, `VelocityLevelArticulatedStepPolicy`, `PreparedVelocityArticulatedStep`, `pgs_whitened_sweep`, `ContactFrictionPatchPolicy`, `prepare_articulated_contact`, `ContactConeNumericRevision`, `solve_articulated_contact` |
-| Complete-state native plant, worksets, and rollout health | `phydrax.applications.robotics` | `NativeArticulatedPlantPlan`, `PreparedArticulatedPlant`, `ArticulatedPlantParameters`, `pool_execution_signature`, `HeterogeneousArticulatedWorksetPlan`, `PreparedHeterogeneousArticulatedWorkset`, `diagnose_initial_model_health`, `analyze_rollout_health`, `diagnose_timestep_scaling` |
+| Coupled articulated contact steps & impact | `phydrax.applications.contact` | `PreparedArticulatedContactStep`, `VelocityLevelArticulatedStepPolicy`, `PreparedVelocityArticulatedStep`, `TemporalGaussSeidelPolicy`, `PreparedTGSArticulatedStep`, `TGSArticulatedStepResult`, `pgs_whitened_sweep`, `ContactFrictionPatchPolicy`, `prepare_articulated_contact`, `ContactConeNumericRevision`, `solve_articulated_contact` |
+| Complete-state native plant, worksets, and rollout health | `phydrax.applications.robotics` | `NativeArticulatedPlantPlan`, `PreparedArticulatedPlant`, `ArticulatedPlantState`, `ArticulatedPlantParameters`, `pool_execution_signature`, `HeterogeneousArticulatedWorksetPlan`, `PreparedHeterogeneousArticulatedWorkset`, `diagnose_initial_model_health`, `analyze_rollout_health`, `diagnose_timestep_scaling` |
 | Result-preserving discrete evolution | `phydrax.dynamics` | `DiscreteTransitionResult`, `DiscreteTransitionEvidence`, `DiscreteEvolution` |
 | Status-aware rollout and MPC | `phydrax.control` | `DiscreteControlDynamics`, `PlantControlDynamics`, `ControlTrajectory`, `plan_sampling_mpc` |
 | Manifold transcription | `phydrax.control` | `manifold_radau_stages`, `manifold_radau_collocation_defects` |
 | Task environments | `phydrax.applications.robotics` | `AbstractRobotTask`, `AbstractRobotEnvironmentWrapper`, `PreparedRobotEnvironment` |
-| Reduced and continuum soft robotics | `phydrax.applications.solid_mechanics`, `phydrax.applications.contact`, `phydrax.applications.robotics` | spatial rods, PCS/GVS reconstruction, tendon/contact/floating/hybrid/FEM/MPM profiles |
-| Optional provider execution | `phydrax.applications.robotics` | `RoboticsBackendProfile`, `RoboticsProjectionProvenance`, `MJXPreparedModelManifest`, `MJXAdapter` |
+| Reduced and continuum soft robotics | `phydrax.applications.solid_mechanics`, `phydrax.applications.contact`, `phydrax.applications.robotics` | spatial rods, PCS/GVS reconstruction, XPBD tetrahedra/cloth (`XPBDSoftPlant`), tendon/contact/floating/hybrid/FEM/MPM profiles |
+| Optional provider execution and oracles | `phydrax.applications.robotics` | `RoboticsBackendProfile`, `RoboticsProjectionProvenance`, `MJXPreparedModelManifest`, `MJXAdapter`, `OVPHYSX_ORACLE_PROFILE`, `OVPhysXOracleAdapter`, `ovphysx_availability`, `compare_aligned_trajectories` |
 
 Plans and prepared objects are immutable PyTrees. Stable IDs bind topology,
 layouts, reference frames, and provider projections. Runtime arrays remain
@@ -115,16 +130,30 @@ Additional Wave 2 joint laws compose directly on `NativeRobotModel`:
 - `ImplicitJointDrivePlan` (`PreparedImplicitJointDrives`): backward-Euler PD
   drives in either `"implicit-diagonal"` mode (exact diagonal mass augmentation
   `h k_d + h² k_e`) or effort-bounded `"box-constrained"` mode (emitting
-  compliant `JointDriveBoxRows` solved simultaneously with contacts and stops).
+  compliant `JointDriveBoxRows` solved simultaneously with contacts and stops),
+  with optional `JointDrivePerformanceEnvelope` speed–torque clamping
+  (`max_effort`, `max_actuator_velocity`, `velocity_dependent_resistance`,
+  `speed_effort_gradient`).
 - `JointFrictionPlan` (`PreparedJointFriction`): dry plus reaction-load-dependent
   Coulomb joint friction (`tau_max = dry_friction + load_coefficient * (||F_j|| + ||T_j||)`)
   fed by `reduced_joint_reaction_wrenches`, emitting symmetric box impulse bounds.
 - `MimicJointCouplingPlan`: acyclic affine kinematic couplings
-  `q_follower = multiplier * q_leader + offset` enforced together with closed
-  loops in the bilateral Schur complement.
+  `q_follower = multiplier * q_leader + offset` enforced either hard in the
+  bilateral Schur complement or via inertia-invariant compliant rows.
 - `JointVelocityLimitPlan` (`PreparedJointVelocityLimits`): unilateral lower
   and upper joint velocity bounds `v_j - lower >= 0`, `upper - v_j >= 0`
   coupled directly into the generalized contact response.
+- Multi-DOF joint laws on `ball` and `d6` joints: `MultiDOFLimitPlan`
+  (`D6JointLimitPlan | SwingConeLimitPlan | SwingPyramidLimitPlan`) for
+  elliptical swing-cone, swing-pyramid, twist, and linear axis limits;
+  `MultiDOFJointDrivePlan` (`"slerp"` or `"swing-twist"` drives with optional
+  `JointDrivePerformanceEnvelope`); `MultiDOFJointDampingPlan`;
+  `MultiDOFJointFrictionPlan`; and `MultiDOFVelocityLimitPlan`.
+- Articulated tendons: `FixedTendonPlan` (affine multi-joint combinations
+  `L(q) = Σ c_i q_i + offset`) and `SpatialTendonPlan` (fixed body-attached
+  anchor routes via `FixedBodyRoutePlan` and optional obstacle wraps) with
+  spring/damping and unilateral length-limit constraint rows; see
+  [TGS stepping, whitened Schur PGS, multi-DOF laws, and tendons](guides_tgs_and_tendons.md).
 
 For RL + back-EMF DC/BLDC joint drives, `ElectromechanicalJointMotorPlan` pairs
 selected articulation joints with a `phydrax.circuit.CoupledInductancePlan` (or
@@ -135,7 +164,13 @@ supporting both implicit Euler coupled electrical stepping (`step_dynamic`,
 returning `ElectromechanicalMotorStepResult`) and quasistatic current evaluation
 (`evaluate_quasistatic`), each reporting generalized joint torque, electrical
 input power, Ohmic dissipation, inductive stored energy, and mechanical power
-balance.
+balance. When attached to `NativeRobotModel(..., electromechanical_motors=...)`,
+`PreparedArticulatedPlant` carries the dynamic winding currents in
+`ArticulatedPlantState.motor_currents` (initialized via
+`NativeArticulatedPlantPlan(..., initial_motor_currents=...)` and driven by
+`ArticulatedPlantCommand(..., motor_voltage_commands=...)`) and commits or rolls
+them back atomically alongside configuration, velocity, and contact history
+whenever a command or step fails.
 
 Reflected rotor inertia is represented canonically by `JointArmaturePlan`
 (`model.armature`, prepared as `prepared.prepared_armature: PreparedJointArmature`,
@@ -184,14 +219,28 @@ the largest admitted lifted magnitude.
 
 ### Collision declarations
 
-`RobotCollisionGeometryPlan` declares body-attached spheres and capsules (two
-body-frame endpoints whose order defines the capsule axis, positive radii) and
-static planes `n · x = offset` with free space on `n · x > offset`. Every
-primitive/primitive and primitive/plane material pair needs an explicit
-`RobotContactMaterialTable` entry with `0 <= dynamic <= static` Coulomb
-friction; no mixing rule is implied. The declared law is the native
-position-level inelastic hard-contact law, not an equivalent of any provider's
-regularized contact.
+`RobotCollisionGeometryPlan` declares body-attached collision primitives and
+static environment geometry with full SE(3) local poses (`local_orientations`):
+
+- Spheres and capsules (two body-frame endpoints whose order defines the capsule
+  axis, positive radii).
+- Minkowski-rounded convex cores packed in `ConvexCorePack` (`BOX`, `CYLINDER`,
+  `CONE`, `ELLIPSOID`, and `CONVEX_POLYTOPE`), evaluated via fixed-budget
+  GJK/EPA proximity and 3-D manifold face clipping.
+- Body-attached two-level quantized narrow-band signed distance fields
+  (`subgrid_sdfs: Sequence[PreparedQuantizedSubgridSDF]`, indexed by
+  `primitive_sdf_indices`) for concave meshes without convex-hull approximation.
+- Static planes `n · x = offset` (free space on `n · x > offset`) and static
+  heightfields (`height_fields: Sequence[HeightFieldGeometrySpec]`).
+
+Every material pair that can meet needs an explicit `RobotContactMaterialTable`
+entry with `0 <= dynamic <= static` Coulomb friction and optional nonnegative
+`torsional_friction` (for Hertzian `CONDIM4` torsional friction) and
+`rolling_friction`; no mixing rule is implied. The declared contact law is the
+native inelastic hard-contact law, not an equivalent of any provider's
+regularized contact. See
+[Convex cores, quantized subgrid SDFs, and scene queries](guides_convex_and_sdf_contact.md)
+for primitive packing, GJK/EPA, subgrid SDF narrowphase, and posed scene queries.
 
 ## URDF security, root policy, and semantic loss
 
@@ -246,11 +295,46 @@ Lowering installs only explicitly supported runtime semantics:
   is accumulated into `JointArmaturePlan` (`NativeRobotModel.armature`).
   Unsupported transmission types or mismatched references still fail closed.
 - Collision geometry is lowered only under an explicit `URDFCollisionPolicy`
-  (contact materials, per-link material, static planes, excluded link pairs).
-  Only `<sphere>` is lowered; there is no URDF capsule tag and cylinders,
-  boxes, and meshes are not approximated. Once collision is requested, every
-  other shape is an unwaivable loss. Native capsules are available through
-  direct construction.
+  (contact materials, per-link material, static planes, excluded link pairs,
+  optional `exclude_jointed_links`, and `mesh_collision`). `<sphere>`, `<box>`,
+  and `<cylinder>` shapes are lowered directly with full SE(3)
+  `<origin xyz="..." rpy="..."/>` poses into native spheres and `ConvexCorePack`
+  (`BOX`, `CYLINDER`). `<mesh>` geometry is governed by
+  `URDFMeshCollisionPolicy = Literal["reject", "convex-hull", "subgrid-sdf"]`
+  (default `"reject"`): `"reject"` records an unwaivable loss when collision is
+  requested; `"convex-hull"` cooks a `CONVEX_POLYTOPE` core (recording a
+  declared `transformed` `AdapterLoss` when the source mesh is concave); and
+  `"subgrid-sdf"` builds a `PreparedQuantizedSubgridSDF` from `subgrid_sdf_plan`
+  using bounded mesh reads under `mesh_root` or in-memory `mesh_sources`.
+
+## Compiled MuJoCo and OpenUSD adaptation
+
+`adapt_mujoco_model(model, contact=..., joint_stops=...)` adapts an already
+compiled public `mujoco.MjModel` on the host without retaining any provider
+object:
+
+- **Geometry and `condim` friction**: `MujocoNativeContactTransformation`
+  retains spheres, capsules, boxes, cylinders, ellipsoids, meshes, static
+  planes, and heightfields (`HeightFieldGeometrySpec`) with exact pair
+  filtering. Mesh collision is governed by
+  `MujocoMeshCollisionPolicy = Literal["auto", "convex-hull", "subgrid-sdf"]`
+  (with `"auto"` selecting exact convex polytopes for convex meshes and
+  `PreparedQuantizedSubgridSDF` for concave meshes using `subgrid_sdf_plan`).
+  When colliding geoms declare `condim` 4 or 6 with nonzero torsional or rolling
+  friction and `extract_condim_friction=True`, those coefficients are forwarded
+  into `RobotContactMaterialTable`.
+- **`ball` joint laws, tendons, and compliant equalities**: spherical `ball`
+  joint limits, damping, and friction lower to `SwingConeLimitPlan`,
+  `MultiDOFJointDampingPlan`, and `MultiDOFJointFrictionPlan`. Fixed and spatial
+  tendons lower to `FixedTendonPlan` and `SpatialTendonPlan`. Closed-loop
+  `mjEQ_CONNECT`/`mjEQ_WELD` equalities and linear `mjEQ_JOINT` mimics lower
+  custom `solref`/`solimp` parameters to inertia-invariant compliance
+  `(omega_n, zeta)`, recording an explicit `AdapterLoss` whenever `solimp`
+  specifies non-constant impedance (`dmin != dmax`).
+
+For OpenUSD (`UsdPhysics` / `PhysxSchema`) articulation, convex-core, subgrid
+SDF, deformable, and vehicle scene ingestion, see
+[OpenUSD physics interchange](guides_usd_physics.md).
 
 Every unsupported or dropped source field becomes an `AdapterLoss` with exact
 `affected_capability_ids`. Visual geometry is a declared
@@ -787,20 +871,32 @@ leaves the case at the plant's reset fallback.
 Fixed work and immutable state improve compilation and auditability; they are
 not a hard real-time scheduling guarantee.
 
-## Complete-state plant overrides, velocity stepping, worksets, and rollout health
+## Complete-state plant overrides, velocity/TGS stepping, worksets, and rollout health
 
-`NativeArticulatedPlantPlan` and `PreparedArticulatedPlant` expose four Wave 3
-scaling and diagnostic capabilities over the same `AbstractDiscretePlant`
-lifecycle:
+`NativeArticulatedPlantPlan` and `PreparedArticulatedPlant` expose four
+scaling, stepping, and diagnostic capabilities over the same
+`AbstractDiscretePlant` lifecycle:
 
-- **Certified position-level vs. opt-in velocity-level stepping**: pass either
-  `ArticulatedContactStepPolicy` (full-path CCD, coupled endpoint root, dyadic
-  subdivision, certified energy ledger) or `VelocityLevelArticulatedStepPolicy`
-  (single-pass fixed-iteration PGS with split-impulse penetration pushout,
-  optional `SE3_ANCHORED` manifolds, `ContactFrictionPatchPolicy`, sparse
-  Cholesky `use_sparse_mass=True`, and Mosaic GPU `pgs_whitened_sweep`). Both
-  step results expose `ContactCapacityWatermarks` headroom telemetry without
-  relaxing fail-closed overflow refusal.
+- **Certified position-level, velocity-level, and Temporal Gauss–Seidel stepping**:
+  pass `ArticulatedContactStepPolicy` (full-path CCD, coupled endpoint root,
+  dyadic subdivision, certified energy ledger),
+  `VelocityLevelArticulatedStepPolicy` (single-pass fixed-iteration PGS with
+  split-impulse penetration pushout, optional `SE3_ANCHORED` manifolds,
+  `ContactFrictionPatchPolicy`, sparse Cholesky `use_sparse_mass=True`, and
+  Mosaic GPU `pgs_whitened_sweep`), or `TemporalGaussSeidelPolicy`
+  (`PreparedTGSArticulatedStep`: frozen $t_0$ sparse Cholesky mass, speculative
+  swept CCD, bounce lookahead, rotated body-local anchors across `substeps`,
+  unbiased post-substep `velocity_iterations`, configurable
+  `pass_order="articulation-contact-last"` / `"contacts-first"`, Hertzian
+  `CONDIM4` torsional friction, multi-DOF limits/drives/tendons, and optional
+  `checkpoint_substeps=True` for bounded-memory reverse-mode AD; see
+  [TGS stepping, whitened Schur PGS, multi-DOF laws, and tendons](guides_tgs_and_tendons.md)).
+  When `NativeRobotModel` declares `electromechanical_motors`,
+  `PreparedArticulatedPlant` tracks `ArticulatedPlantState.motor_currents` and
+  commits or rolls back electrical and mechanical state atomically on any
+  invalid command or failed step. All step results expose
+  `ContactCapacityWatermarks` headroom telemetry without relaxing fail-closed
+  overflow refusal.
 - **Per-case dynamic parameter overrides**: set
   `enable_parameter_overrides=True` (and `parameter_case_ndim=case_ndim` for
   per-world overrides) on `NativeArticulatedPlantPlan` so
@@ -892,21 +988,33 @@ implemented.
 
 Native rigid articulations support 3-D fixed-base, floating-base, and
 multi-root forests with `fixed`, `hinge`, `prismatic`, `ball`, and `d6` joints,
-closed loops, mimics, armature, implicit PD drives, joint friction, and
-position/velocity limits; tendons, flex bodies, stateful actuators, and
-mesh/box/cylinder collision inside the articulated plant remain outside that
-profile. Opt-in velocity-level stepping (`VelocityLevelArticulatedStepPolicy`)
-trades full-path CCD and dyadic subdivision for single-pass fixed-iteration PGS
-and split-impulse pushout, and never claims position-level path certificates.
-Frame and continuum IK are local, not global. Sampling MPC and SQP do not
-certify global optimality or robust stability. Fixed work is not hard real time.
-Soft robotics claims apply only to the exact capability tuples and exclusions
-in the soft robotics guide and to runtime evidence for the caller's prepared
-device, dtype, capacities, tolerances, and provider releases.
+closed loops, mimics, armature, implicit PD drives and performance envelopes,
+joint friction, position/velocity and multi-DOF swing-cone/pyramid/D6 limits,
+fixed and spatial tendons, RL + back-EMF electromechanical joint motors, and
+convex-core, quantized subgrid SDF, plane, and heightfield collision geometry;
+volumetric/shell deformable bodies live in the soft robotics and XPBD stack
+([Soft robotics](guides_soft_robotics.md),
+[XPBD deformables](guides_xpbd_deformables.md)), while arbitrary stateful
+custom actuators remain outside the articulated model profile. Opt-in
+velocity-level (`VelocityLevelArticulatedStepPolicy`) and Temporal
+Gauss–Seidel (`TemporalGaussSeidelPolicy`) stepping trade full-path certified
+position-level CCD and dyadic subdivision for fixed-budget temporal/velocity
+iteration and never claim position-level path certificates.
+`OVPhysXOracleAdapter` is an optional eager, non-differentiable qualification
+oracle (`differentiability="none"`). Frame and continuum IK are local, not
+global. Sampling MPC and SQP do not certify global optimality or robust
+stability. Fixed work is not hard real time. Soft robotics claims apply only to
+the exact capability tuples and exclusions in the soft robotics guide and to
+runtime evidence for the caller's prepared device, dtype, capacities,
+tolerances, and provider releases.
 
 See the [robotics API reference](api/applications/robotics.md), the
 [soft robotics API reference](api/applications/soft_robotics.md),
-`examples/robotics_articulation.py`, `examples/soft_robot_tendon.py`,
+[Convex cores, quantized subgrid SDFs, and scene queries](guides_convex_and_sdf_contact.md),
+[TGS stepping, whitened Schur PGS, multi-DOF laws, and tendons](guides_tgs_and_tendons.md),
+[OpenUSD physics interchange](guides_usd_physics.md),
+`examples/robotics_articulation.py`,
+`examples/articulated_convex_sdf_grasping.py`, `examples/soft_robot_tendon.py`,
 `examples/soft_robot_contact.py`, `tools/robotics_articulation_benchmarks.py`,
 and `tools/robotics_soft_rod_benchmarks.py`. Each benchmark reports native
 timings and evidence only; neither makes a crossover or speedup claim without a

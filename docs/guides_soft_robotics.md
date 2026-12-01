@@ -19,8 +19,8 @@ inspect each result's `successful`, `status`, `valid`, and residual fields.
 | Capsule contact | `phydrax.applications.contact` | `RodCapsuleGeometryPlan`, `RodContactSearchPlan`, `RodContactCCDPlan`, `ContactManifoldState`, `CompositeContactResponse` |
 | Atomic reduced-rod contact | `phydrax.applications.solid_mechanics` | `PreparedReducedRodContactPlant`, `FRICTIONLESS_ROD_CONTACT_CAPABILITY`, `ISOTROPIC_COULOMB_ROD_CONTACT_CAPABILITY` |
 | Tasks, observations, control, inference | `phydrax.applications.robotics` | continuum IK, trajectory, observation, calibration, co-design, and MPC contracts |
-| Floating and rigid–soft composition | solid mechanics and robotics | `FloatingReducedRodPlant`, plant ports, attachment plans, `HybridRigidSoftPlant` |
-| Continuum profiles | `phydrax.applications.robotics` | `FEMSoftPlant`, `MPMSoftPlant`, `MJXAdapter` |
+| Floating and rigid–soft composition | solid mechanics and robotics | `FloatingReducedRodPlant`, plant ports (`PreparedArticulatedLinkPlantPort`, `PreparedXPBDDeformablePlantPort`), `DeformableAttachmentFrameBinding`, attachment plans, `HybridRigidSoftPlant` |
+| Continuum and XPBD profiles | `phydrax.applications.robotics` | `FEMSoftPlant`, `MPMSoftPlant`, `XPBDSoftPlant`, `FEMCoupledContactProfileDescriptor`, `MPMCoupledContactProfileDescriptor`, `MJXAdapter` |
 
 Plans and prepared objects are immutable PyTrees. Content identities bind the
 basis, topology, material worksets, layouts, provider features, and numerical
@@ -363,8 +363,9 @@ results. `FloatingReducedRodPlant` is an atomic fixed-topology plant with a
 complete generalized-effort command. It excludes contact and topology change.
 
 Rigid–soft composition uses explicit ports rather than inspecting child
-internals: `PreparedReducedRodPlantPort`, `FloatingReducedRodPlantPort`, and
-`TendonDrivenRodPlantPort`. `RigidFrameAttachmentPlan` and
+internals: `PreparedReducedRodPlantPort`, `FloatingReducedRodPlantPort`,
+`TendonDrivenRodPlantPort`, `PreparedArticulatedLinkPlantPort`, and
+`PreparedXPBDDeformablePlantPort`. `RigidFrameAttachmentPlan` and
 `SoftEndpointAttachmentPlan` define fixed child frames;
 `RigidSoftAttachmentPlan` pairs them. `route_attachment_wrench` shifts one
 attachment-frame wrench into equal-and-opposite child covectors and records
@@ -376,10 +377,98 @@ power evidence.
 source-explicit synchronized step, optional fixed duration)`.
 
 The child commands and attachment wrench tuple are complete and fixed-shape.
+When both child ports support unified attachments (such as
+`PreparedArticulatedLinkPlantPort` paired with `PreparedXPBDDeformablePlantPort`),
+`HybridRigidSoftPlant` also accepts optional `unified_attachments`
+(`PreparedUnifiedDeformableAttachment`) that project bilateral mass-splitting
+constraints and route equal-and-opposite pullbacks into both child commands.
 Both child payloads, shared clock/key, and coupling evidence commit atomically.
 This is one source-explicit partitioned step, not an implicit constraint solve,
 contact solve, variable attachment topology, or asynchronous/subcycled
 coupling claim.
+
+## XPBD soft plants, articulated grasping, and opt-in coupled contact
+
+### Compliance-regularized XPBD soft plants
+
+`XPBDSoftPlant` wraps a prepared volumetric tetrahedral solver
+(`PreparedXPBDTetrahedral`, `profile_kind="tetrahedral"`, solver tag
+`xpbd-tetrahedral`) or discrete-shell cloth solver (`PreparedXPBDShellCloth`,
+`profile_kind="shell-cloth"`, solver tag `xpbd-shell-cloth`) under the shared
+`AbstractDiscretePlant` transactional lifecycle with backend identifier
+`phydrax-soft-xpbd` (`XPBD_SOFT_BACKEND_ID`). See the
+[XPBD deformables guide](guides_xpbd_deformables.md) for the underlying
+compliance-regularized substepped formulation, inversion-safe polar
+decompositions, skinning, element exclusion filters, unified attachments, and
+how XPBD differs from implicit Newmark FEM.
+
+Each `XPBDSoftPlant` owns a closed, content-addressed
+`XPBDSoftCapabilityManifest` reporting the exact active capability IDs:
+
+- `XPBD_SOFT_TETRAHEDRAL_CAPABILITY_ID` or `XPBD_SOFT_SHELL_CLOTH_CAPABILITY_ID`;
+- `XPBD_SOFT_NODAL_FORCE_ACTUATION_CAPABILITY_ID` (`XPBDSoftCommand` nodal
+  forces and uniform body acceleration, plus `command_from_skinned_forces` when
+  skinning is bound);
+- `XPBD_SOFT_ATOMIC_ROLLBACK_CAPABILITY_ID` (casewise atomic rollback under
+  `case_ndim` `vmap` batching on non-finite states/commands, `max_nodal_force`
+  exceedance via `XPBDSoftStatus.INVALID_COMMAND`, invalid material/contact
+  parameters via `XPBDSoftStatus.INVALID_PARAMETERS`, or inverted/degenerate
+  elements when `reject_inverted_elements=True` via
+  `XPBDSoftStatus.INVERTED_OR_DEGENERATE_ELEMENT`);
+- `XPBD_SOFT_DIFFERENTIABLE_CAPABILITY_ID` (differentiable `rollout_scan` via
+  `checkpointed_scan` over material parameters, initial states, and commands);
+- optional `XPBD_SOFT_SKINNING_CAPABILITY_ID` (`PreparedTetrahedralSkinning` or
+  `PreparedSurfaceSkinning` evaluated in `observe` and optionally used for
+  contact via `collide_skinned_surface=True`);
+- optional `XPBD_SOFT_ELEMENT_FILTER_CAPABILITY_ID`
+  (`PreparedDeformableElementFilter` suppressing excluded pairs in cloth
+  self-collision and deformable–SDF contact);
+- optional `XPBD_SOFT_UNIFIED_ATTACHMENT_CAPABILITY_ID` (internal
+  `PreparedUnifiedDeformableAttachment` projection with `XPBDAttachmentSide`);
+- optional `XPBD_SOFT_SDF_CONTACT_CAPABILITY_ID` (two-way unilateral normal and
+  position-level Coulomb friction against `SubgridSDFContactGeometry` obstacles,
+  governed by `XPBD_SDF_CONTACT_SWITCH` and `XPBD_SDF_FRICTION_SWITCH`, with
+  exact Newton third-law `obstacle_reaction_force` and
+  `obstacle_reaction_torque` accounting).
+
+Every `XPBDSoftStepEvidence` retains `XPBDDeformableEvidence`, `ValidityReport`,
+active SDF contact counts and peak penetration, obstacle reaction wrenches,
+optional `UnifiedAttachmentProjectionResult`, candidate/accepted
+`XPBDSoftObservation` snapshots, and `RoboticsOperationEvidence`.
+
+### Articulated-link ↔ deformable grasping
+
+Coupling a rigid articulated gripper or manipulator to a soft XPBD object uses
+three explicit virtual-work adapters:
+
+- `PreparedArticulatedLinkPlantPort(plant, step_policy, link_frames)`: binds
+  named world link frames on a `PreparedArticulatedPlant`. External wrench and
+  unified-attachment pullback require
+  `ArticulatedActuationMode.GENERALIZED_EFFORT`, mapping world-frame wrenches
+  and attachment impulses into exact generalized joint efforts through
+  `body_load_pullback`.
+- `DeformableAttachmentFrameBinding`: binds one `DeformableAttachmentAnchorSpec`
+  (vertices via `from_vertices`, a surface triangle via `from_triangle`, or a
+  tetrahedron via `from_tetrahedron`) on a 3-D deformable mesh to a named hybrid
+  attachment frame. Single-point or collinear anchors expose translational pose
+  and barycentric force pullback; non-collinear patches ($\ge 3$ anchors) expose
+  a 6-DOF Kabsch proper-rotation frame, least-squares angular velocity
+  $\omega = J^{-1} \sum_a w_a (r_a \times v_a)$, and the exact virtual-work
+  transpose pullback $f_a = w_a (F + (J^{-1} M) \times r_a)$ conserving total
+  force, total moment, and virtual power identically.
+- `PreparedXPBDDeformablePlantPort(plant, step_policy, frame_bindings)`: adapts
+  an `XPBDSoftPlant` for `HybridRigidSoftPlant`, exposing its named
+  `DeformableAttachmentFrameBinding` frames for `RigidSoftAttachmentPlan` wrench
+  routes and exposing `unified_attachment_side_state` /
+  `apply_unified_attachment_pullback` for bilateral
+  `PreparedUnifiedDeformableAttachment` coupling.
+
+See `examples/soft_xpbd_grasping.py` for an end-to-end articulated gripper
+grasp-and-lift rollout combining `XPBDSoftPlant`, `TetrahedralSkinningPlan`,
+`DeformableElementFilterPlan`, `SubgridSDFContactGeometry`,
+`PreparedArticulatedLinkPlantPort`, `DeformableAttachmentFrameBinding`,
+`PreparedXPBDDeformablePlantPort`, `UnifiedDeformableAttachmentPlan`, and
+atomic rollback verification.
 
 ## FEM, MPM, and MJX profiles
 
@@ -436,6 +525,37 @@ dtype. `forward-kinematics`, `smooth-dynamics`, `contact`, `model-batching`,
 `jit`, `vmap`, `jvp`, and `vjp` expose no callable. The plant rejects `contact`,
 `amr`, and `topology-change`; it also rejects a requested body-force feature not
 bound by the prepared acceleration route.
+
+### Opt-in coupled contact profile descriptors on FEM and MPM
+
+The contact-free fixed-mesh `FEMSoftPlant` and fixed-topology `MPMSoftPlant`
+manifests never silently add contact: `FEMSoftPlant` continues to reject
+`FEM_CONTACT_CAPABILITY_ID`, and `MPMSoftPlant` continues to mark `contact`
+unsupported and refuse `require_features(("contact",))`.
+
+To bridge either contact-free plant into external unified attachments or
+subgrid-SDF contact workflows without weakening its base manifest, opt in
+explicitly via:
+
+- `FEMSoftPlant.coupled_contact_profile_descriptor()` →
+  `FEMCoupledContactProfileDescriptor` (immutable, content-addressed descriptor
+  recording `base_plant_semantic_id`, `base_contact_free=True`,
+  `coupled_attachment_supported`, `coupled_sdf_contact_supported`, `node_count`,
+  `spatial_dimension`, and `attachment_anchor_kinds`, which is `("vertex",)`
+  for 3-D plants), paired with `to_unified_attachment_anchor(...)` (by
+  `vertex_indices` or named `displacement_region_id`) and
+  `unified_attachment_side_state(state, ...)`;
+- `MPMSoftPlant.coupled_contact_profile_descriptor()` →
+  `MPMCoupledContactProfileDescriptor` (recording `base_plant_semantic_id`,
+  `base_contact_free=True`, `coupled_attachment_supported`,
+  `coupled_sdf_contact_supported`, `particle_capacity`,
+  `active_particle_count`, `spatial_dimension`, and `attachment_anchor_kinds`),
+  paired with `to_unified_attachment_anchor(particle_indices)` (validating
+  active particle indices) and `unified_attachment_side_state(state)`.
+
+These hooks expose 3-D deformed nodal/particle kinematics and inverse masses
+for external `UnifiedDeformableAttachmentPlan` projections while keeping the
+internal `FEMSoftPlant` and `MPMSoftPlant` profiles strictly contact-free.
 
 ### MJX-JAX plant
 
@@ -500,6 +620,7 @@ floating, advanced-actuator, inference, and MJX support remains limited to the
 qualified tuples above until a caller records runtime evidence for its own
 prepared problem, device, dtype, capacities, tolerances, and provider releases.
 
-See the [soft robotics API](api/applications/soft_robotics.md),
-`examples/soft_robot_tendon.py`, `examples/soft_robot_contact.py`, and
-`tools/robotics_soft_rod_benchmarks.py`.
+See the [soft robotics API](api/applications/soft_robotics.md), the
+[XPBD deformables guide](guides_xpbd_deformables.md),
+`examples/soft_robot_tendon.py`, `examples/soft_robot_contact.py`,
+`examples/soft_xpbd_grasping.py`, and `tools/robotics_soft_rod_benchmarks.py`.

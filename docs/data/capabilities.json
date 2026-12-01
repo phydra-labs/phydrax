@@ -1,5 +1,5 @@
 {
-  "catalog_id": "6c868d16fa7ae7f8782054f43c226209847b97fd4d48d6a83d03cbe418ac55a8",
+  "catalog_id": "feb79b801ae5c681f00873b706d1ca7907745428ec25dd513fc3b946dd88c83d",
   "declarations": [
     {
       "capability": "accelerator.csr-1d",
@@ -2389,6 +2389,28 @@
       "profiles": [],
       "public_symbols": [
         "phydrax.applications.geophysics"
+      ]
+    },
+    {
+      "capability": "application.ground-vehicles",
+      "declaration_id": "4ddb034889b3bf0a91b36bff95248e0e47b2f67bb59c60dc5abba1f65bd06f4a",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [],
+      "domain_maturity": "application-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "bounded-application-research"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "no-umbrella-application-release-profile"
+      ],
+      "owner": "phydrax.applications.ground_vehicles",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.applications.ground_vehicles"
       ]
     },
     {

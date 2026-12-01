@@ -393,3 +393,71 @@ def test_shared_level_set_query_refuses_invalid_pose(invalid_pose: str) -> None:
     assert not signed.successful
     assert np.all(np.isnan(np.asarray(signed.value)))
     assert np.all(np.isinf(np.asarray(signed.evaluation_error)))
+
+
+@pytest.mark.strict_jax
+def test_subgrid_sdf_level_set_query_gates_out_of_bounds_and_degenerate_gradient() -> (
+    None
+):
+    from phydrax.discretization.spatial._sdf_subgrid import (
+        build_quantized_subgrid_sdf,
+        QuantizedSubgridSDFPlan,
+    )
+
+    sphere = phx.geometry.Sphere((0.0, 0.0, 0.0), 0.5, feature_id="ls-oob").compile()
+    # Odd fine resolution (5 * 3 = 15 cells) centers a symmetric cell on (0, 0, 0)
+    # where the analytical trilinear gradient vanishes identically.
+    sdf = build_quantized_subgrid_sdf(
+        sphere,
+        QuantizedSubgridSDFPlan(
+            coarse_dims=(5, 5, 5),
+            subgrid_size=3,
+            quantization="uint16",
+            narrow_band_relative=0.15,
+            lower_bound=(-0.8, -0.8, -0.8),
+            upper_bound=(0.8, 0.8, 0.8),
+        ),
+    )
+    mu, w = np.polynomial.legendre.leggauss(8)
+    angle = 2.0 * np.pi * np.arange(8, dtype=np.float64) / 8.0
+    nodes = 0.5 * np.stack(
+        (
+            np.broadcast_to(mu[:, None], (8, 8)),
+            np.sqrt(1.0 - mu[:, None] ** 2) * np.cos(angle)[None, :],
+            np.sqrt(1.0 - mu[:, None] ** 2) * np.sin(angle)[None, :],
+        ),
+        axis=-1,
+    ).reshape((-1, 3))
+    weights = np.broadcast_to((0.25 * w * 2.0 * np.pi / 8.0)[:, None], (8, 8)).reshape(
+        (-1,)
+    )
+    template = LevelSetShapeTemplatePlan(
+        sdf,
+        np.arange(nodes.shape[0], dtype=np.int64),
+        nodes,
+        weights,
+        0,
+        exact_volume=4.0 * np.pi * 0.5**3 / 3.0,
+        exact_center_of_mass=np.zeros((3,), dtype=np.float64),
+        exact_inertia_per_mass=0.1 * np.eye(3, dtype=np.float64),
+    )
+    compiled = _compile(template)
+    state = _state(compiled)
+    shapes = compiled.dynamics.shapes
+    if not isinstance(shapes, phx.discretization.PreparedLevelSetRigidShapeSet):
+        raise ValueError("Expected PreparedLevelSetRigidShapeSet.")
+
+    # Point 0: valid in-bounds point; Point 1: out-of-bounds; Point 2: degenerate gradient at center.
+    points = jnp.asarray(
+        [[0.55, 0.0, 0.0], [2.5, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=jnp.float64
+    )
+    body_idx = jnp.zeros((3,), dtype=jnp.int32)
+    q = eqx.filter_jit(phx.discretization.evaluate_level_set_point_query)(
+        shapes, state.kinematics, body_idx, points
+    )
+    assert bool(q.valid[0]) and bool(q.stencil_complete[0])
+    assert not bool(q.valid[1]) and not bool(q.stencil_complete[1])
+    assert not bool(q.valid[2]) and not bool(q.stencil_complete[2])
+    assert not bool(q.successful)
+    np.testing.assert_allclose(np.asarray(q.unit_normal[1]), 0.0, atol=1.0e-12)
+    np.testing.assert_allclose(np.asarray(q.unit_normal[2]), 0.0, atol=1.0e-12)

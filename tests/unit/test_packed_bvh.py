@@ -443,3 +443,69 @@ def test_native_build_matches_host_topology(
         )
     assert native.level_offsets == host.level_offsets
     assert native.max_depth == host.max_depth
+
+
+@pytest.mark.strict_jax
+def test_refit_packed_bvh_bounds_float32_outward_rounding_parity() -> None:
+    base_lo = np.asarray(((0.0, 0.0, 0.0), (2.0, 2.0, 2.0)), dtype=np.float64)
+    base_hi = np.asarray(((1.0, 1.0, 1.0), (3.0, 3.0, 3.0)), dtype=np.float64)
+    policy = BVHBuildPolicy(BVHBuildKind.SAH, leaf_size=1)
+    bvh32 = prepare_bvh(base_lo, base_hi, policy=policy, dtype=jnp.float32)
+
+    lo64 = np.asarray(
+        ((1.0 - 1.0e-8, 0.1, 1.0 / 3.0), (2.0 - 1.0e-8, -1.0e-8, 5.0 - 1.0e-7)),
+        dtype=np.float64,
+    )
+    hi64 = np.asarray(
+        ((1.0 + 1.0e-8, 0.1 + 1.0e-8, 1.0 / 3.0 + 1.0e-8), (2.0 + 1.0e-8, 1.0e-8, 5.0)),
+        dtype=np.float64,
+    )
+    rebuilt = prepare_bvh(lo64, hi64, policy=policy, dtype=jnp.float32)
+    refitted_host = refit_packed_bvh_bounds(bvh32, lo64, hi64)
+    refitted_jit = jax.jit(lambda lo, hi: refit_packed_bvh_bounds(bvh32, lo, hi))(
+        jnp.asarray(lo64), jnp.asarray(hi64)
+    )
+
+    for refitted in (refitted_host, refitted_jit):
+        assert refitted.bbox_min.dtype == jnp.float32
+        assert refitted.bbox_max.dtype == jnp.float32
+        encloses = np.all(
+            np.asarray(refitted.item_bbox_min, dtype=np.float64) <= lo64
+        ) and np.all(np.asarray(refitted.item_bbox_max, dtype=np.float64) >= hi64)
+        assert bool(encloses)
+        np.testing.assert_array_equal(
+            np.asarray(refitted.item_bbox_min), np.asarray(rebuilt.item_bbox_min)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(refitted.item_bbox_max), np.asarray(rebuilt.item_bbox_max)
+        )
+        np.testing.assert_array_equal(
+            np.asarray(refitted.bbox_min[0]), np.asarray(rebuilt.bbox_min[0])
+        )
+        np.testing.assert_array_equal(
+            np.asarray(refitted.bbox_max[0]), np.asarray(rebuilt.bbox_max[0])
+        )
+
+    # Differentiability is preserved through float64 -> float32 outward rounding.
+    grad_lo = jax.grad(
+        lambda lo: (
+            refit_packed_bvh_bounds(bvh32, lo, jnp.asarray(hi64))
+            .bbox_min[0, 0]
+            .astype(jnp.float64)
+        )
+    )(jnp.asarray(lo64))
+    np.testing.assert_allclose(np.asarray(grad_lo)[0, 0], 1.0, atol=1.0e-12)
+    np.testing.assert_allclose(np.asarray(grad_lo)[1, 0], 0.0, atol=1.0e-12)
+
+    # Host invalid bounds raise ValueError; device inverted bounds fail closed to NaN.
+    with pytest.raises(ValueError, match="item_bbox_min"):
+        refit_packed_bvh_bounds(bvh32, hi64, lo64)
+    with pytest.raises(ValueError, match="finite"):
+        bad_lo = lo64.copy()
+        bad_lo[0, 0] = np.nan
+        refit_packed_bvh_bounds(bvh32, bad_lo, hi64)
+    inv_dev = jax.jit(lambda lo, hi: refit_packed_bvh_bounds(bvh32, lo, hi))(
+        jnp.asarray(hi64), jnp.asarray(lo64)
+    )
+    assert bool(jnp.all(jnp.isnan(inv_dev.item_bbox_min)))
+    assert bool(jnp.all(jnp.isnan(inv_dev.item_bbox_max)))

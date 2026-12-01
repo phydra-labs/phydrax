@@ -34,6 +34,47 @@ _ARRAY_TYPES = (jax.Array, jax.ShapeDtypeStruct, np.ndarray)
 _AUTO_COMPILER_LAYOUT = jax_public_core.ShapedArray((), np.dtype("float32")).layout
 
 
+_KNOWN_COMPILER_PRIMITIVE_SPECS: tuple[tuple[str, str], ...] = (
+    ("phydrax._numerics._compensated_native", "_forward_p"),
+    ("phydrax._numerics._compensated_native", "_transpose_p"),
+    ("phydrax.applications.contact._pgs_mosaic", "_pgs_whitened_p"),
+    ("phydrax.backends._result_storage", "_publish_p"),
+    ("phydrax.backends._result_storage", "_reserve_p"),
+    ("phydrax.discretization.mpm._moments_native", "_moments_p"),
+    ("phydrax.discretization.mpm._moments_native", "_block_arena_p"),
+    ("phydrax.discretization.particle._articulated_kinematics", "_motion_p"),
+    ("phydrax.discretization.particle._articulated_kinematics", "_motion_general_p"),
+    ("phydrax.discretization.particle._articulated_kinematics", "_poses_p"),
+    ("phydrax.discretization.particle._articulated_kinematics", "_poses_general_p"),
+    ("phydrax.discretization.particle._articulated_kinematics", "_velocity_p"),
+    ("phydrax.discretization.particle._articulated_kinematics", "_velocity_general_p"),
+    ("phydrax.discretization.particle._articulated_kinematics", "_velocity_transpose_p"),
+    (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_velocity_transpose_general_p",
+    ),
+    ("phydrax.discretization.particle._articulated_sweeps", "_factor_p"),
+    ("phydrax.discretization.particle._articulated_sweeps", "_factor_blocks_p"),
+    ("phydrax.discretization.particle._articulated_sweeps", "_solve_p"),
+    ("phydrax.discretization.particle._articulated_sweeps", "_solve_blocks_p"),
+    ("phydrax.discretization.particle._articulated_sweeps", "_forces_p"),
+    ("phydrax.discretization.particle._articulated_sweeps", "_reduce_blocks_p"),
+    ("phydrax.nonlinear._domain_cond", "_domain_call"),
+)
+
+
+def _loaded_compiler_primitives() -> dict[jax_core.Primitive, str]:
+    loaded: dict[jax_core.Primitive, str] = {}
+    for module_name, attr_name in _KNOWN_COMPILER_PRIMITIVE_SPECS:
+        module = sys.modules.get(module_name)
+        if module is None:
+            continue
+        candidate = module.__dict__.get(attr_name)
+        if isinstance(candidate, jax_core.Primitive):
+            loaded[candidate] = f"{module_name}.{attr_name}"
+    return loaded
+
+
 def _type_id(value: Any, /) -> str:
     value_type = type(value)
     return f"{value_type.__module__}.{value_type.__qualname__}"
@@ -255,43 +296,9 @@ class _CompilerPayload:
             return previous
         binding = self.primitives.get(primitive)
         if binding is None:
-            from ._numerics._compensated_native import _forward_p, _transpose_p
-            from .backends._result_storage import _publish_p, _reserve_p
-            from .discretization.mpm._moments_native import (
-                _block_arena_p,
-                _moments_p,
-            )
-            from .discretization.particle._articulated_kinematics import (
-                _motion_p,
-                _poses_p,
-                _velocity_p,
-                _velocity_transpose_p,
-            )
-            from .discretization.particle._articulated_sweeps import (
-                _factor_p,
-                _forces_p,
-                _solve_p,
-            )
-            from .nonlinear._domain_cond import _domain_call
-
-            self.primitives.update(
-                {
-                    _forward_p: "phydrax._numerics._compensated_native._forward_p",
-                    _transpose_p: "phydrax._numerics._compensated_native._transpose_p",
-                    _publish_p: "phydrax.backends._result_storage._publish_p",
-                    _reserve_p: "phydrax.backends._result_storage._reserve_p",
-                    _moments_p: "phydrax.discretization.mpm._moments_native._moments_p",
-                    _block_arena_p: "phydrax.discretization.mpm._moments_native._block_arena_p",
-                    _motion_p: "phydrax.discretization.particle._articulated_kinematics._motion_p",
-                    _poses_p: "phydrax.discretization.particle._articulated_kinematics._poses_p",
-                    _velocity_p: "phydrax.discretization.particle._articulated_kinematics._velocity_p",
-                    _velocity_transpose_p: "phydrax.discretization.particle._articulated_kinematics._velocity_transpose_p",
-                    _factor_p: "phydrax.discretization.particle._articulated_sweeps._factor_p",
-                    _solve_p: "phydrax.discretization.particle._articulated_sweeps._solve_p",
-                    _forces_p: "phydrax.discretization.particle._articulated_sweeps._forces_p",
-                    _domain_call: "phydrax.nonlinear._domain_cond._domain_call",
-                }
-            )
+            # Resolve only from already-imported modules so primitive identity
+            # lookup never triggers package imports inside an active JAX trace.
+            self.primitives.update(_loaded_compiler_primitives())
             binding = self.primitives.get(primitive)
             if binding is None:
                 raise TypeError(
@@ -961,6 +968,27 @@ def _static_payload(value: Any, path: str, /) -> Any:
         return {"kind": "ellipsis"}
     if isinstance(value, StrictModule):
         return _static_module_payload(value, path)
+    if (
+        dataclasses.is_dataclass(value)
+        and not isinstance(value, type)
+        and not callable(value)
+    ):
+        params = type(value).__dict__.get("__dataclass_params__")
+        if params is not None and bool(params.frozen):
+            return {
+                "kind": "frozen-dataclass",
+                "type": _type_id(value),
+                "fields": [
+                    [
+                        field.name,
+                        _static_payload(
+                            object.__getattribute__(value, field.name),
+                            f"{path}.{field.name}",
+                        ),
+                    ]
+                    for field in dataclasses.fields(value)
+                ],
+            }
     if isinstance(value, Mapping):
         records = _named_records(value, path)
         return {

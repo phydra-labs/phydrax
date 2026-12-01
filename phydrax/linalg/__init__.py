@@ -443,7 +443,16 @@ from ._pfaffian import (
     SkewMode,
 )
 from ._plans import LinearBackend, LinearSolvePlan, plan
-from ._polar import polar_rotation3, PolarRotation3Result, PolarRotation3Status
+from ._polar import (
+    cofactor3x3,
+    polar_rotation3,
+    PolarRotation3Result,
+    PolarRotation3Status,
+    signed_polar_rotation2,
+    signed_polar_rotation3,
+    SignedPolarRotation2Result,
+    SignedPolarRotation3Result,
+)
 from ._policies import (
     AbstractLinearMethod,
     AutoLinearMethod,
@@ -1172,6 +1181,8 @@ __all__ = [
     "PlannedPreconditionerSetup",
     "PolarRotation3Result",
     "PolarRotation3Status",
+    "SignedPolarRotation2Result",
+    "SignedPolarRotation3Result",
     "PrecisionDType",
     "PreconditionerCostEstimate",
     "PreconditionerPlan",
@@ -1465,7 +1476,10 @@ __all__ = [
     "plan_shifted_solve",
     "plan_sparse_assembly",
     "plan_taylor_exponential_action",
+    "cofactor3x3",
     "polar_rotation3",
+    "signed_polar_rotation2",
+    "signed_polar_rotation3",
     "porous_cpr_preconditioner",
     "prepare",
     "prepare_algebra_derivations",

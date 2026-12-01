@@ -187,28 +187,28 @@ def split_preallocated_owner(
             axis=-1,
         )
         omega = state.angular_velocity[safe_source, 0]
-        child_velocity = state.velocity[safe_source] + jnp.stack(
+        child_velocity = state.velocity[safe_source][None, :] + jnp.stack(
             (-omega * world_offset[:, 1], omega * world_offset[:, 0]), axis=-1
         )
         child_orientation = jnp.broadcast_to(
-            state.orientation[safe_source], (plan.maximum_children, 1)
+            state.orientation[safe_source][None, :], (plan.maximum_children, 1)
         )
         child_angular = jnp.broadcast_to(
-            state.angular_velocity[safe_source], (plan.maximum_children, 1)
+            state.angular_velocity[safe_source][None, :], (plan.maximum_children, 1)
         )
     else:
         rotation = quaternion_rotation_matrix(state.orientation[safe_source][None, :])[0]
         world_offset = contract("ij,kj->ki", rotation, offsets)
-        child_velocity = state.velocity[safe_source] + jnp.cross(
-            state.angular_velocity[safe_source], world_offset
+        child_velocity = state.velocity[safe_source][None, :] + jnp.cross(
+            state.angular_velocity[safe_source][None, :], world_offset
         )
         child_orientation = jnp.broadcast_to(
-            state.orientation[safe_source], (plan.maximum_children, 4)
+            state.orientation[safe_source][None, :], (plan.maximum_children, 4)
         )
         child_angular = jnp.broadcast_to(
-            state.angular_velocity[safe_source], (plan.maximum_children, 3)
+            state.angular_velocity[safe_source][None, :], (plan.maximum_children, 3)
         )
-    child_position = state.position[safe_source] + world_offset
+    child_position = state.position[safe_source][None, :] + world_offset
     momentum_before = state.mass[safe_source] * state.velocity[safe_source]
     momentum_after = jnp.sum(
         jnp.where(valid_children[:, None], masses[:, None] * child_velocity, 0.0),

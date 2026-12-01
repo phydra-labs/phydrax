@@ -210,9 +210,7 @@ class ReducedSemiImplicitVelocityEulerStepResult(StrictModule):
 def _configuration(
     articulation: PreparedReducedArticulation, value: ArrayLike, /
 ) -> Array:
-    result = jnp.asarray(
-        value, dtype=articulation.graph.bodies.particles.safe_masses.dtype
-    )
+    result = jnp.asarray(value, dtype=articulation.reference_position.dtype)
     if result.shape != (articulation.nq,):
         raise ValueError("configuration must have articulation configuration shape.")
     return result
@@ -225,18 +223,14 @@ def _tangent(
     *,
     name: str,
 ) -> Array:
-    result = jnp.asarray(
-        value, dtype=articulation.graph.bodies.particles.safe_masses.dtype
-    )
+    result = jnp.asarray(value, dtype=articulation.reference_position.dtype)
     if result.shape != (articulation.nv,):
         raise ValueError(f"{name} must have articulation velocity shape.")
     return result
 
 
 def _gravity(articulation: PreparedReducedArticulation, value: ArrayLike, /) -> Array:
-    result = jnp.asarray(
-        value, dtype=articulation.graph.bodies.particles.safe_masses.dtype
-    )
+    result = jnp.asarray(value, dtype=articulation.reference_position.dtype)
     if result.shape != (3,):
         raise ValueError("gravity must be one explicit three-vector acceleration.")
     return result
@@ -248,7 +242,7 @@ def _body_load(
     /,
 ) -> RigidBodyLoad:
     capacity = articulation.graph.bodies.capacity
-    dtype = articulation.graph.bodies.particles.safe_masses.dtype
+    dtype = articulation.reference_position.dtype
     if load is None:
         return RigidBodyLoad(
             jnp.zeros((capacity, 3), dtype=dtype),
@@ -592,7 +586,10 @@ def _rnea_efforts(
         if factor is None:
             rotation = kinematics.body_transforms[:, :3, :3]
             motion_transform, motion_subspace, _ = _edge_motion_geometry(
-                articulation, kinematics.bodies.position, rotation
+                articulation,
+                kinematics.bodies.position,
+                rotation,
+                configuration=configuration,
             )
             mass, world_inertia = _world_body_inertia(articulation, rotation)
         else:
@@ -1244,7 +1241,7 @@ def _advance_reduced_step_state(
         return candidate_configuration, candidate_velocity, gyro_ok
 
     world_inertia = dynamics.mass.factor.world_inertia
-    body_inertia = articulation.graph.bodies.mass_properties.inertia_com
+    body_inertia = articulation.graph.bodies.mass_properties.inertia_com.astype(q.dtype)
     solve_plan = SmallLinearSolvePlan(3)
     zero = jnp.asarray(0.0, dtype=q.dtype)
     match mode:

@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from enum import IntEnum
 from math import ceil, isfinite, log2
+from typing import assert_never
 
 import equinox as eqx
 import jax
@@ -183,7 +184,15 @@ class ContactSafetyEvidence(StrictModule):
         return (self.status == int(CCDStatus.SUCCESS)) & self.guarantee.successful
 
 
-_PLANE_KINDS = (ContactStencilKind.VERTEX_PLANE, ContactStencilKind.EDGE_PLANE)
+_PLANE_KINDS = (
+    ContactStencilKind.VERTEX_PLANE,
+    ContactStencilKind.EDGE_PLANE,
+    ContactStencilKind.CONVEX_PLANE,
+)
+_SDF_KINDS = (
+    ContactStencilKind.PRIMITIVE_SDF,
+    ContactStencilKind.TRIANGLE_SDF,
+)
 
 
 def _partition_slots(
@@ -191,20 +200,26 @@ def _partition_slots(
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """Static left/right vertex-column partition of one route kind."""
     match kind:
-        case ContactStencilKind.VERTEX_VERTEX:
+        case ContactStencilKind.VERTEX_VERTEX | ContactStencilKind.CONVEX_CONVEX:
             return (0,), (1,)
         case ContactStencilKind.EDGE_VERTEX:
             return (0,), (1, 2)
-        case ContactStencilKind.FACE_VERTEX:
+        case ContactStencilKind.FACE_VERTEX | ContactStencilKind.CONVEX_TRIANGLE:
             return (0,), (1, 2, 3)
         case ContactStencilKind.EDGE_EDGE:
             return (0, 1), (2, 3)
-        case ContactStencilKind.VERTEX_PLANE:
+        case (
+            ContactStencilKind.VERTEX_PLANE
+            | ContactStencilKind.CONVEX_PLANE
+            | ContactStencilKind.PRIMITIVE_SDF
+        ):
             return (0,), ()
         case ContactStencilKind.EDGE_PLANE:
             return (0, 1), ()
-        case _:
-            raise TypeError("Unsupported CCD stencil kind.")
+        case ContactStencilKind.TRIANGLE_SDF:
+            return (0, 1, 2), ()
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 def _arity(kind: ContactStencilKind, /) -> int:
@@ -306,7 +321,7 @@ def _core_distance(
         return jnp.sum(difference * difference, axis=-1)
 
     match kind:
-        case ContactStencilKind.VERTEX_VERTEX:
+        case ContactStencilKind.VERTEX_VERTEX | ContactStencilKind.CONVEX_CONVEX:
             result = point_point_distance(vertices[0], vertices[1], tolerance=tolerance)
             valid = jnp.asarray(True)
         case ContactStencilKind.EDGE_VERTEX:
@@ -314,7 +329,7 @@ def _core_distance(
                 vertices[0], vertices[1], vertices[2], tolerance=tolerance
             )
             valid = length_squared(vertices[1], vertices[2]) > squared_tolerance
-        case ContactStencilKind.FACE_VERTEX:
+        case ContactStencilKind.FACE_VERTEX | ContactStencilKind.CONVEX_TRIANGLE:
             result = point_triangle_distance(
                 vertices[0], vertices[1], vertices[2], vertices[3], tolerance=tolerance
             )
@@ -327,7 +342,11 @@ def _core_distance(
             valid = (length_squared(vertices[0], vertices[1]) > squared_tolerance) & (
                 length_squared(vertices[2], vertices[3]) > squared_tolerance
             )
-        case ContactStencilKind.VERTEX_PLANE | ContactStencilKind.EDGE_PLANE:
+        case (
+            ContactStencilKind.VERTEX_PLANE
+            | ContactStencilKind.EDGE_PLANE
+            | ContactStencilKind.CONVEX_PLANE
+        ):
             left, _ = _partition_slots(kind)
             features = vertices[jnp.asarray(left, dtype=jnp.int32)]
             lower = jnp.min(_plane_heights_lower(features, plane_normal, plane_offset))
@@ -338,8 +357,11 @@ def _core_distance(
                     length_squared(vertices[0], vertices[1]) > squared_tolerance
                 )
             return lower, witness, valid & jnp.isfinite(lower)
-        case _:
-            raise TypeError("Unsupported CCD stencil kind.")
+        case ContactStencilKind.PRIMITIVE_SDF | ContactStencilKind.TRIANGLE_SDF:
+            zero = jnp.zeros((), dtype=vertices.dtype)
+            return zero, zero, jnp.asarray(False, dtype=jnp.bool_)
+        case _ as unreachable:
+            assert_never(unreachable)
     witness = jnp.sqrt(jnp.maximum(result.squared_distance, 0.0))
     lower = _separating_axis_lower(kind, vertices, result.distance_vector)
     return lower, witness, valid & result.finite & jnp.isfinite(lower)
@@ -408,9 +430,12 @@ def _rounded_plane_lower(
     lower: Array, upper: Array, plane_normal: Array, plane_offset: Array, /
 ) -> Array:
     """Directed lower bound of ``n·x - d`` over the union of vertex boxes."""
-    corner = jnp.where(plane_normal >= 0.0, lower, upper)
+    normal_b = jnp.reshape(
+        plane_normal, (1,) * (lower.ndim - plane_normal.ndim) + plane_normal.shape
+    )
+    corner = jnp.where(normal_b >= 0.0, lower, upper)
     products = flush_safe_outward(
-        corner * plane_normal, "down", _product_flush_error(corner, plane_normal)
+        corner * normal_b, "down", _product_flush_error(corner, normal_b)
     )
 
     def add(result: Array, value: Array) -> tuple[Array, None]:
@@ -431,6 +456,8 @@ def _box_lower_distance(
     /,
 ) -> Array:
     """Lower bound of the core distance from per-vertex boxes."""
+    if kind in _SDF_KINDS:
+        return jnp.full((), -jnp.inf, dtype=lower.dtype)
     left, right = _partition_slots(kind)
     left_index = jnp.asarray(left, dtype=jnp.int32)
     if kind in _PLANE_KINDS:
@@ -463,6 +490,10 @@ def _ball_lower_distance(
     maximum vertex radius. Plane gaps are bounded vertexwise. All operations
     round toward the lower bound.
     """
+    if kind in _SDF_KINDS:
+        return jnp.full((), -jnp.inf, dtype=centers.dtype), jnp.asarray(
+            False, dtype=jnp.bool_
+        )
     left, right = _partition_slots(kind)
     left_index = jnp.asarray(left, dtype=jnp.int32)
     distance, _, valid = _core_distance(
@@ -489,6 +520,8 @@ def _interval_free(
     plane_offset: Array,
     /,
 ) -> Array:
+    if kind in _SDF_KINDS:
+        return jnp.asarray(False, dtype=jnp.bool_)
     if isinstance(plan, CertifiedAABBCCDPlan):
         left, right = _partition_slots(kind)
         if kind in _PLANE_KINDS:
@@ -582,11 +615,14 @@ def _enclosure_interval_free(
     plane_offset: Array,
     /,
 ) -> tuple[Array, Array]:
-    """Certify an interval from box enclosures.
+    """Certify an interval from scene-vertex box enclosures.
 
-    The lower distance bound is the larger of the box separation and the
-    box-center distance minus the box half-diagonals: the latter certifies
-    oblique separated features whose axis-aligned boxes overlap.
+    ``action`` encloses each primitive's scene vertices (primitive centers or
+    capsule endpoints) without pre-inflating by ``physical_radius``; ``separation``
+    carries the summed primitive enclosing radii applied exactly once. The lower
+    core-distance bound is the larger of the box separation and the box-center
+    distance minus the box half-diagonals: the latter certifies oblique separated
+    features whose axis-aligned boxes overlap.
     """
     lower, upper, valid = action(lower_time, upper_time)
     box_bound = _box_lower_distance(kind, lower, upper, plane_normal, plane_offset)
@@ -594,7 +630,7 @@ def _enclosure_interval_free(
     centers = 0.5 * (lower + upper)
     half = 0.5 * (upper - lower)
     # Under flush-to-zero a square below tiny is lost entirely; the triangle
-    # inequality adds that half-width back linearly. Each centre or half-width
+    # inequality adds that half-width back linearly. Each center or half-width
     # coordinate may also lose below 2 tiny (absolute term).
     squares = half * half
     lost = jnp.sum(jnp.where(squares == 0.0, jnp.abs(half), 0.0), axis=-1)

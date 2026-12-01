@@ -26,6 +26,11 @@ from phydrax.applications.contact._articulated_step import (
     ArticulatedContactStepStatus,
     PreparedArticulatedContactStep,
 )
+from phydrax.applications.contact._tgs_step import (
+    PreparedTGSArticulatedStep,
+    TemporalGaussSeidelPolicy,
+    TGSArticulatedStepResult,
+)
 from phydrax.applications.robotics import (
     ElectromechanicalJointMotorPlan,
     ElectromechanicalMotorEvaluation,
@@ -48,8 +53,10 @@ from phydrax.applications.robotics import (
 )
 from phydrax.applications.robotics._articulated_plant import (
     ArticulatedPlantCommand,
+    ArticulatedPlantStepEvidence,
     NativeArticulatedPlantPlan,
     prepare_articulated_plant,
+    REVISION_MISMATCH_STATUS,
 )
 from phydrax.applications.robotics._mujoco_model import (
     _Actuation,
@@ -61,6 +68,7 @@ from phydrax.applications.robotics._mujoco_model import (
     _refuse_unsupported_inventory,
     _RootTopology,
     _SourceOptions,
+    _TendonLowering,
     _TreeJoints,
 )
 from phydrax.circuit import CoupledInductancePlan
@@ -664,10 +672,11 @@ def test_mujoco_host_lowering_accepts_dof_armature_and_refuses_actuator_armature
     semantics, _ = _executed_semantics(
         "fixed",
         tree,
-        _EqualityLowering((), (), ()),
+        _EqualityLowering((), (), (), None, ()),
         None,
         _Actuation(None, (), None, None),
         laws,
+        _TendonLowering(None, None, None, ()),
         _ContactLowering("no-compiled-contact", None, (), (), ()),
         (),
     )
@@ -1354,3 +1363,300 @@ def test_bool_inputs_rejected_with_type_error_across_armature_and_payload_apis()
             transmissions="parse",
             actuator_rotor_inertias={"shoulder_motor": True},
         )
+
+
+def test_electromechanical_motors_in_native_model_and_plant_vel_and_tgs_with_rollback() -> (
+    None
+):
+    """ElectromechanicalJointMotorPlan runs end-to-end inside NativeRobotModel and Plant."""
+    base = _branched_robot_model()
+    shoulder_id = int(base.joint_names.id_for_name("shoulder"))
+    wrist_id = int(base.joint_names.id_for_name("wrist_joint"))
+
+    inductance = np.asarray([[0.02, 0.002], [0.002, 0.015]], dtype=np.float64)
+    resistance = np.asarray([[4.0, 0.2], [0.2, 5.0]], dtype=np.float64)
+    em_plan = ElectromechanicalJointMotorPlan(
+        np.asarray([shoulder_id, wrist_id], dtype=np.int64),
+        CoupledInductancePlan(inductance, resistance, ("shoulder_coil", "wrist_coil")),
+        torque_constant_nm_per_a=np.asarray([0.1, 0.08], dtype=np.float64),
+        back_emf_constant_v_s_per_rad=np.asarray([0.1, 0.08], dtype=np.float64),
+        gear_ratio=np.asarray([15.0, 10.0], dtype=np.float64),
+        effort_limit=np.asarray([40.0, 20.0], dtype=np.float64),
+        voltage_bounds=(-24.0, 24.0),
+    )
+    em_model = NativeRobotModel(
+        base.particles,
+        base.bodies,
+        base.joints,
+        base.articulation,
+        base.reference,
+        base.dimensions,
+        base.body_names,
+        base.joint_names,
+        base.frames,
+        damping=base.damping,
+        stops=base.stops,
+        electromechanical_motors=em_plan,
+    )
+    assert "electromechanical-joint-motors" in em_model.manifest.capabilities
+    prepared = em_model.prepare()
+    assert prepared.prepared_electromechanical_motors is not None
+    shoulder_dof = _dof_index(prepared.articulation, shoulder_id)
+    wrist_dof = _dof_index(prepared.articulation, wrist_id)
+
+    # Certified plant fails closed on electromechanical_motors.
+    with pytest.raises(ValueError, match="electromechanical_motors"):
+        prepare_articulated_plant(
+            em_model,
+            NativeArticulatedPlantPlan(
+                step_policy(),
+                gravity=(0.0, 0.0, 0.0),
+                actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+            ),
+        )
+
+    # Model without electromechanical_motors refuses initial_motor_currents.
+    bare_no_coll = NativeRobotModel(
+        base.particles,
+        base.bodies,
+        base.joints,
+        base.articulation,
+        base.reference,
+        base.dimensions,
+        base.body_names,
+        base.joint_names,
+        base.frames,
+    )
+    with pytest.raises(ValueError, match="initial_motor_currents"):
+        prepare_articulated_plant(
+            bare_no_coll,
+            NativeArticulatedPlantPlan(
+                VelocityLevelArticulatedStepPolicy(
+                    velocity_iterations=8, position_iterations=2
+                ),
+                gravity=(0.0, 0.0, 0.0),
+                actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+                initial_motor_currents=jnp.zeros((2,), dtype=jnp.float64),
+            ),
+        )
+
+    key = jax.random.key(7)
+    t0 = jnp.asarray(0.0, dtype=jnp.float64)
+    init_i = jnp.asarray([0.1, -0.05], dtype=jnp.float64)
+    voltage = jnp.asarray([12.0, -9.0], dtype=jnp.float64)
+    dt = 0.002
+
+    for policy, expect_tgs in (
+        (
+            VelocityLevelArticulatedStepPolicy(
+                velocity_iterations=8, position_iterations=4
+            ),
+            False,
+        ),
+        (
+            TemporalGaussSeidelPolicy(
+                substeps=4, velocity_iterations=2, substep_pgs_iterations=2
+            ),
+            True,
+        ),
+    ):
+        plan = NativeArticulatedPlantPlan(
+            policy,
+            gravity=(0.0, 0.0, 0.0),
+            actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+            initial_motor_currents=init_i,
+        )
+        plant = prepare_articulated_plant(em_model, plan)
+        params = plant.bind_parameters()
+        reset = plant.reset(key, params, initial_time=t0)
+        assert bool(reset.successful)
+        state = reset.accepted_state
+        assert state.payload.motor_currents is not None
+        np.testing.assert_allclose(state.payload.motor_currents, init_i, atol=1e-15)
+
+        obs0 = plant.observe(state)
+        assert obs0.motor_currents is not None
+        np.testing.assert_allclose(obs0.motor_currents, init_i, atol=1e-15)
+
+        # Commands carry zero mechanical actuation values + terminal voltage commands.
+        cmd = ArticulatedPlantCommand(
+            jnp.zeros((0,), dtype=jnp.float64),
+            motor_voltage_commands=voltage,
+        )
+        for step_idx in range(4):
+            ctx = PlantStepContext(
+                state.time, state.time + dt, jnp.asarray(step_idx, dtype=jnp.int32)
+            )
+            res = plant.step(ctx, state, cmd, params)
+            assert bool(res.successful)
+            assert isinstance(res.evidence, ArticulatedPlantStepEvidence)
+            if expect_tgs:
+                assert isinstance(res.evidence.step, TGSArticulatedStepResult)
+            assert res.evidence.motor_ledger is not None
+            assert bool(res.evidence.motor_ledger.successful)
+            assert abs(float(res.evidence.motor_ledger.closure_residual_j)) <= 1.0e-12
+            state = res.accepted_state
+
+        obs_end = plant.observe(state)
+        assert obs_end.motor_currents is not None
+        assert bool(obs_end.finite) and bool(obs_end.fresh)
+        # Positive voltage on shoulder drives positive current & positive velocity;
+        # negative voltage on wrist drives negative current & negative velocity.
+        assert float(obs_end.motor_currents[0]) > float(init_i[0])
+        assert float(obs_end.motor_currents[1]) < float(init_i[1])
+        assert float(obs_end.velocity[shoulder_dof]) > 0.0
+        assert float(obs_end.velocity[wrist_dof]) < 0.0
+
+        # Refresh preserves motor_currents and restores freshness.
+        stale_sensors = eqx.tree_at(
+            lambda s: s.payload.sensor_epoch, state, state.payload.sensor_epoch - 1
+        )
+        refreshed = plant.refresh(stale_sensors)
+        assert bool(refreshed.successful) and bool(refreshed.observation.fresh)
+        assert refreshed.accepted_state.payload.motor_currents is not None
+        np.testing.assert_array_equal(
+            refreshed.accepted_state.payload.motor_currents, state.payload.motor_currents
+        )
+
+        # Atomic rollback of motor_currents on NaN voltage command.
+        bad_cmd = ArticulatedPlantCommand(
+            jnp.zeros((0,), dtype=jnp.float64),
+            motor_voltage_commands=jnp.asarray([jnp.nan, -9.0], dtype=jnp.float64),
+        )
+        bad_ctx = PlantStepContext(
+            state.time, state.time + dt, jnp.asarray(4, dtype=jnp.int32)
+        )
+        bad_res = plant.step(bad_ctx, state, bad_cmd, params)
+        assert not bool(bad_res.successful)
+        assert bad_res.accepted_state.payload.motor_currents is not None
+        np.testing.assert_array_equal(
+            bad_res.accepted_state.payload.motor_currents, state.payload.motor_currents
+        )
+
+        # Atomic rollback of motor_currents on revision mismatch.
+        mismatch_state = eqx.tree_at(
+            lambda s: s.payload.geometry_revision,
+            state,
+            state.payload.geometry_revision + 1,
+        )
+        mismatch_res = plant.step(bad_ctx, mismatch_state, cmd, params)
+        assert not bool(mismatch_res.successful)
+        assert int(mismatch_res.status) == REVISION_MISMATCH_STATUS
+        assert mismatch_res.accepted_state.payload.motor_currents is not None
+        np.testing.assert_array_equal(
+            mismatch_res.accepted_state.payload.motor_currents,
+            mismatch_state.payload.motor_currents,
+        )
+
+
+def test_tgs_plant_consumes_live_substep_motor_currents_and_ledger() -> None:
+    """C3 (Plant): TGS plant uses live substep motor_currents/ledger, not stale t_0 step."""
+    base = _branched_robot_model()
+    shoulder_id = int(base.joint_names.id_for_name("shoulder"))
+    wrist_id = int(base.joint_names.id_for_name("wrist_joint"))
+
+    # Strong back-EMF + light inductance + 8 substeps over dt=0.02 so live substep velocity
+    # acceleration causes significant divergence from a single stale t_0 step.
+    inductance = np.asarray([[0.005, 0.0005], [0.0005, 0.004]], dtype=np.float64)
+    resistance = np.asarray([[2.5, 0.1], [0.1, 3.0]], dtype=np.float64)
+    em_plan = ElectromechanicalJointMotorPlan(
+        np.asarray([shoulder_id, wrist_id], dtype=np.int64),
+        CoupledInductancePlan(inductance, resistance, ("shoulder_coil", "wrist_coil")),
+        torque_constant_nm_per_a=np.asarray([0.4, 0.3], dtype=np.float64),
+        back_emf_constant_v_s_per_rad=np.asarray([0.4, 0.3], dtype=np.float64),
+        gear_ratio=np.asarray([20.0, 15.0], dtype=np.float64),
+        effort_limit=np.asarray([80.0, 50.0], dtype=np.float64),
+        voltage_bounds=(-24.0, 24.0),
+    )
+    em_model = NativeRobotModel(
+        base.particles,
+        base.bodies,
+        base.joints,
+        base.articulation,
+        base.reference,
+        base.dimensions,
+        base.body_names,
+        base.joint_names,
+        base.frames,
+        damping=base.damping,
+        stops=base.stops,
+        electromechanical_motors=em_plan,
+    )
+    init_i = jnp.asarray([0.2, -0.15], dtype=jnp.float64)
+    voltage = jnp.asarray([18.0, -14.0], dtype=jnp.float64)
+    dt = 0.02
+    plan = NativeArticulatedPlantPlan(
+        TemporalGaussSeidelPolicy(
+            substeps=8, velocity_iterations=2, substep_pgs_iterations=2
+        ),
+        gravity=(0.0, 0.0, 0.0),
+        actuation_mode=ArticulatedActuationMode.AUTONOMOUS,
+        initial_motor_currents=init_i,
+    )
+    plant = prepare_articulated_plant(em_model, plan)
+    params = plant.bind_parameters()
+    reset = plant.reset(jax.random.key(11), params, initial_time=jnp.asarray(0.0))
+    assert bool(reset.successful)
+    state = reset.accepted_state
+    cmd = ArticulatedPlantCommand(
+        jnp.zeros((0,), dtype=jnp.float64), motor_voltage_commands=voltage
+    )
+    ctx = PlantStepContext(state.time, state.time + dt, jnp.asarray(0, dtype=jnp.int32))
+    plant_res = plant.step(ctx, state, cmd, params)
+    assert bool(plant_res.successful)
+    assert isinstance(plant_res.evidence, ArticulatedPlantStepEvidence)
+    assert isinstance(plant_res.evidence.step, TGSArticulatedStepResult)
+
+    # Compare directly against PreparedTGSArticulatedStep.step(...) on the exact same inputs.
+    assert isinstance(plant.contact_step, PreparedTGSArticulatedStep)
+    tgs_res = plant.contact_step.step(
+        state.payload.mechanics,
+        jnp.zeros((0,), dtype=jnp.float64),
+        jnp.zeros((3,), dtype=jnp.float64),
+        jnp.asarray(dt, dtype=jnp.float64),
+        motor_voltage=voltage,
+        motor_current=state.payload.motor_currents,
+        geometry_revision=state.payload.geometry_revision,
+        material_revision=state.payload.material_revision,
+    )
+    assert bool(tgs_res.successful)
+    assert tgs_res.motor_currents is not None and tgs_res.motor_ledger is not None
+    assert plant_res.accepted_state.payload.motor_currents is not None
+    assert plant_res.evidence.motor_ledger is not None
+    np.testing.assert_allclose(
+        np.asarray(plant_res.accepted_state.payload.motor_currents),
+        np.asarray(tgs_res.motor_currents),
+        rtol=1e-13,
+        atol=1e-13,
+    )
+    for field in (
+        "initial_magnetic_energy_j",
+        "candidate_magnetic_energy_j",
+        "electrical_input_energy_j",
+        "resistive_loss_j",
+        "numerical_dissipation_j",
+        "back_emf_conversion_energy_j",
+        "mechanical_work_j",
+        "closure_residual_j",
+    ):
+        np.testing.assert_allclose(
+            float(getattr(plant_res.evidence.motor_ledger, field)),
+            float(getattr(tgs_res.motor_ledger, field)),
+            rtol=1e-13,
+            atol=1e-13,
+        )
+
+    # Prove live substep evolution strictly differs from stale single-step t_0 evolution!
+    em_prepared = plant.model.prepared_electromechanical_motors
+    assert em_prepared is not None
+    stale = em_prepared.step_dynamic(
+        init_i, voltage, state.payload.velocity, jnp.asarray(dt, dtype=jnp.float64)
+    )
+    diff = float(
+        jnp.max(
+            jnp.abs(
+                plant_res.accepted_state.payload.motor_currents - stale.accepted_current_a
+            )
+        )
+    )
+    assert diff > 1.0e-3

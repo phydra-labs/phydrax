@@ -1,0 +1,69 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    doc = "Minimal synthetic USD Physics fixture for Phydrax ovphysx qualification (free-fall sphere and revolute pendulum)."
+    endTimeCode = 120
+    metersPerUnit = 1.0
+    startTimeCode = 0
+    timeCodesPerSecond = 60
+    upAxis = "Z"
+)
+
+def Xform "World"
+{
+    def PhysicsScene "PhysicsScene"
+    {
+        vector3f physics:gravityDirection = (0, 0, -1)
+        float physics:gravityMagnitude = 9.81
+    }
+
+    def Sphere "FreefallBall" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        double radius = 0.1
+        float3[] extent = [(-0.1, -0.1, -0.1), (0.1, 0.1, 0.1)]
+        float physics:mass = 1.0
+        bool physics:rigidBodyEnabled = 1
+        bool physics:kinematicEnabled = 0
+        vector3f physics:velocity = (0, 0, 0)
+        vector3f physics:angularVelocity = (0, 0, 0)
+        double3 xformOp:translate = (0, 0, 2.0)
+        quatf xformOp:orient = (1, 0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+    }
+
+    def Xform "PendulumAnchor"
+    {
+        double3 xformOp:translate = (1.0, 0, 2.0)
+        quatf xformOp:orient = (1, 0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+    }
+
+    def Sphere "PendulumBob" (
+        prepend apiSchemas = ["PhysicsRigidBodyAPI", "PhysicsMassAPI"]
+    )
+    {
+        double radius = 0.1
+        float3[] extent = [(-0.1, -0.1, -0.1), (0.1, 0.1, 0.1)]
+        float physics:mass = 1.0
+        bool physics:rigidBodyEnabled = 1
+        bool physics:kinematicEnabled = 0
+        vector3f physics:velocity = (0, 0, 0)
+        vector3f physics:angularVelocity = (0, 0, 0)
+        double3 xformOp:translate = (2.0, 0, 2.0)
+        quatf xformOp:orient = (1, 0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:orient"]
+    }
+
+    def PhysicsRevoluteJoint "PendulumHinge"
+    {
+        uniform token physics:axis = "Y"
+        rel physics:body0 = </World/PendulumAnchor>
+        rel physics:body1 = </World/PendulumBob>
+        point3f physics:localPos0 = (0, 0, 0)
+        point3f physics:localPos1 = (-1.0, 0, 0)
+        quatf physics:localRot0 = (1, 0, 0, 0)
+        quatf physics:localRot1 = (1, 0, 0, 0)
+    }
+}

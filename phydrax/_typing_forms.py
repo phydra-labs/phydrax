@@ -118,9 +118,14 @@ class TensorForm:
 
 
 Bool = TypeAliasType("Bool", jax.Array, type_params=(_Shape,))
+Int8 = TypeAliasType("Int8", jax.Array, type_params=(_Shape,))
+Int16 = TypeAliasType("Int16", jax.Array, type_params=(_Shape,))
 Int32 = TypeAliasType("Int32", jax.Array, type_params=(_Shape,))
 Int64 = TypeAliasType("Int64", jax.Array, type_params=(_Shape,))
+UInt8 = TypeAliasType("UInt8", jax.Array, type_params=(_Shape,))
+UInt16 = TypeAliasType("UInt16", jax.Array, type_params=(_Shape,))
 UInt32 = TypeAliasType("UInt32", jax.Array, type_params=(_Shape,))
+UInt64 = TypeAliasType("UInt64", jax.Array, type_params=(_Shape,))
 Float32 = TypeAliasType("Float32", jax.Array, type_params=(_Shape,))
 Float64 = TypeAliasType("Float64", jax.Array, type_params=(_Shape,))
 Complex64 = TypeAliasType("Complex64", jax.Array, type_params=(_Shape,))
@@ -132,8 +137,14 @@ Inexact = TypeAliasType("Inexact", jax.Array, type_params=(_Shape,))
 Shaped = TypeAliasType("Shaped", jax.Array, type_params=(_Shape,))
 
 HostBool = TypeAliasType("HostBool", npt.NDArray[np.bool_], type_params=(_Shape,))
+HostInt8 = TypeAliasType("HostInt8", npt.NDArray[np.int8], type_params=(_Shape,))
+HostInt16 = TypeAliasType("HostInt16", npt.NDArray[np.int16], type_params=(_Shape,))
 HostInt32 = TypeAliasType("HostInt32", npt.NDArray[np.int32], type_params=(_Shape,))
 HostInt64 = TypeAliasType("HostInt64", npt.NDArray[np.int64], type_params=(_Shape,))
+HostUInt8 = TypeAliasType("HostUInt8", npt.NDArray[np.uint8], type_params=(_Shape,))
+HostUInt16 = TypeAliasType("HostUInt16", npt.NDArray[np.uint16], type_params=(_Shape,))
+HostUInt32 = TypeAliasType("HostUInt32", npt.NDArray[np.uint32], type_params=(_Shape,))
+HostUInt64 = TypeAliasType("HostUInt64", npt.NDArray[np.uint64], type_params=(_Shape,))
 HostFloat32 = TypeAliasType("HostFloat32", npt.NDArray[np.float32], type_params=(_Shape,))
 HostFloat64 = TypeAliasType("HostFloat64", npt.NDArray[np.float64], type_params=(_Shape,))
 HostComplex128 = TypeAliasType(
@@ -165,10 +176,10 @@ class SupportsArray(Protocol):
     def __array__(self) -> np.ndarray: ...
 
 
-_NumericScalar: TypeAlias = bool | int | float | complex | np.generic
+type _NumericScalar = bool | int | float | complex | np.generic
 # Nested numeric sequences are accepted to a checker-enforceable depth of four;
 # higher-rank host data must already be a NumPy or JAX array.
-ConvertibleToArray: TypeAlias = (
+type ConvertibleToArray = (
     ArrayLike
     | SupportsArray
     | Sequence[_NumericScalar]
@@ -182,9 +193,14 @@ Like = TypeAliasType("Like", ConvertibleToArray, type_params=(_FormVar,))
 def _tensor_forms() -> Mapping[TypeAliasType, TensorForm]:
     jax_forms: tuple[tuple[TypeAliasType, DTypeRule | None], ...] = (
         (Bool, category_dtype_rule("boolean")),
+        (Int8, exact_dtype_rule(np.int8)),
+        (Int16, exact_dtype_rule(np.int16)),
         (Int32, exact_dtype_rule(np.int32)),
         (Int64, exact_dtype_rule(np.int64)),
+        (UInt8, exact_dtype_rule(np.uint8)),
+        (UInt16, exact_dtype_rule(np.uint16)),
         (UInt32, exact_dtype_rule(np.uint32)),
+        (UInt64, exact_dtype_rule(np.uint64)),
         (Float32, exact_dtype_rule(np.float32)),
         (Float64, exact_dtype_rule(np.float64)),
         (Complex64, exact_dtype_rule(np.complex64)),
@@ -197,8 +213,14 @@ def _tensor_forms() -> Mapping[TypeAliasType, TensorForm]:
     )
     host_forms: tuple[tuple[TypeAliasType, DTypeRule | None], ...] = (
         (HostBool, category_dtype_rule("boolean")),
+        (HostInt8, exact_dtype_rule(np.int8)),
+        (HostInt16, exact_dtype_rule(np.int16)),
         (HostInt32, exact_dtype_rule(np.int32)),
         (HostInt64, exact_dtype_rule(np.int64)),
+        (HostUInt8, exact_dtype_rule(np.uint8)),
+        (HostUInt16, exact_dtype_rule(np.uint16)),
+        (HostUInt32, exact_dtype_rule(np.uint32)),
+        (HostUInt64, exact_dtype_rule(np.uint64)),
         (HostFloat32, exact_dtype_rule(np.float32)),
         (HostFloat64, exact_dtype_rule(np.float64)),
         (HostComplex128, exact_dtype_rule(np.complex128)),

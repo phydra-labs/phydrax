@@ -8,6 +8,7 @@ The main entry point is `_prop_jaxpr`, which walks the computation graph
 and applies the appropriate handler for each equation.
 """
 
+import sys
 from collections.abc import Callable
 from functools import partial
 
@@ -250,6 +251,80 @@ def _prop_result_storage(
     )
 
 
+_ARTICULATED_SWEEP_SPECS: dict[str, tuple[str, str, str]] = {
+    "phydrax_articulated_inertia_factor": (
+        "phydrax.discretization.particle._articulated_sweeps",
+        "_factor_p",
+        "_factor_reference",
+    ),
+    "phydrax_articulated_factor_solve": (
+        "phydrax.discretization.particle._articulated_sweeps",
+        "_solve_p",
+        "_solve_reference",
+    ),
+    "phydrax_articulated_force_reduction": (
+        "phydrax.discretization.particle._articulated_sweeps",
+        "_forces_p",
+        "_forces_reference",
+    ),
+    "phydrax_articulated_factor_blocks": (
+        "phydrax.discretization.particle._articulated_sweeps",
+        "_factor_blocks_p",
+        "_factor_blocks_reference",
+    ),
+    "phydrax_articulated_solve_blocks": (
+        "phydrax.discretization.particle._articulated_sweeps",
+        "_solve_blocks_p",
+        "_solve_blocks_reference",
+    ),
+    "phydrax_articulated_reduce_blocks": (
+        "phydrax.discretization.particle._articulated_sweeps",
+        "_reduce_blocks_p",
+        "_reduce_blocks_reference",
+    ),
+    "phydrax_articulated_poses": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_poses_p",
+        "_poses_reference",
+    ),
+    "phydrax_articulated_poses_general": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_poses_general_p",
+        "_poses_reference",
+    ),
+    "phydrax_articulated_body_velocity": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_velocity_p",
+        "_velocity_reference",
+    ),
+    "phydrax_articulated_body_velocity_general": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_velocity_general_p",
+        "_velocity_reference",
+    ),
+    "phydrax_articulated_body_velocity_transpose": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_velocity_transpose_p",
+        "_velocity_transpose_reference",
+    ),
+    "phydrax_articulated_body_velocity_transpose_general": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_velocity_transpose_general_p",
+        "_velocity_transpose_reference",
+    ),
+    "phydrax_articulated_motion": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_motion_p",
+        "_motion_reference",
+    ),
+    "phydrax_articulated_motion_general": (
+        "phydrax.discretization.particle._articulated_kinematics",
+        "_motion_general_p",
+        "_motion_reference",
+    ),
+}
+
+
 def _prop_articulated_sweeps(
     eqn: JaxprEqn,
     state_indices: StateIndices,
@@ -257,40 +332,14 @@ def _prop_articulated_sweeps(
     state_bounds: StateBounds,
 ) -> None:
     """Expand registered articulated tree operations through their owning references."""
-    from ...discretization.particle._articulated_kinematics import (
-        _motion_p,
-        _motion_reference,
-        _poses_p,
-        _poses_reference,
-        _velocity_p,
-        _velocity_reference,
-        _velocity_transpose_p,
-        _velocity_transpose_reference,
-    )
-    from ...discretization.particle._articulated_sweeps import (
-        _factor_p,
-        _factor_reference,
-        _forces_p,
-        _forces_reference,
-        _solve_p,
-        _solve_reference,
-    )
-
-    if eqn.primitive is _factor_p:
-        reference = _factor_reference
-    elif eqn.primitive is _solve_p:
-        reference = _solve_reference
-    elif eqn.primitive is _forces_p:
-        reference = _forces_reference
-    elif eqn.primitive is _poses_p:
-        reference = _poses_reference
-    elif eqn.primitive is _velocity_p:
-        reference = _velocity_reference
-    elif eqn.primitive is _velocity_transpose_p:
-        reference = _velocity_transpose_reference
-    elif eqn.primitive is _motion_p:
-        reference = _motion_reference
-    else:
+    spec = _ARTICULATED_SWEEP_SPECS.get(eqn.primitive.name)
+    if spec is None:
+        raise NotImplementedError("Foreign articulated sweep primitive.")
+    module_name, primitive_attr, reference_attr = spec
+    module = sys.modules.get(module_name)
+    owned = None if module is None else module.__dict__.get(primitive_attr)
+    reference = None if module is None else module.__dict__.get(reference_attr)
+    if eqn.primitive is not owned or not callable(reference):
         raise NotImplementedError("Foreign articulated sweep primitive.")
     _prop_reference(
         eqn,
@@ -299,6 +348,43 @@ def _prop_articulated_sweeps(
         state_consts,
         state_bounds,
     )
+
+
+def _prop_pgs_whitened(
+    eqn: JaxprEqn,
+    state_indices: StateIndices,
+) -> None:
+    """Propagate per-world conservative dependency masks for whitened PGS sweeps."""
+    module = sys.modules.get("phydrax.applications.contact._pgs_mosaic")
+    owned = None if module is None else module.__dict__.get("_pgs_whitened_p")
+    if eqn.primitive is not owned:
+        raise NotImplementedError("Foreign PGS whitened sweep primitive.")
+    first_aval = eqn.outvars[0].aval if eqn.outvars else None
+    if not isinstance(first_aval, ShapedArray) or first_aval.ndim < 1:
+        _prop_conservative_fallback(eqn, state_indices)
+        return
+    worlds = first_aval.shape[0]
+    if worlds <= 1:
+        _prop_conservative_fallback(eqn, state_indices)
+        return
+    world_inputs: list[list[IndexSet]] = [[] for _ in range(worlds)]
+    for invar in eqn.invars:
+        in_sets = _index_sets(state_indices, invar)
+        aval = invar.aval
+        if isinstance(aval, ShapedArray) and aval.ndim >= 1 and aval.shape[0] == worlds:
+            stride = len(in_sets) // worlds
+            for world in range(worlds):
+                world_inputs[world].extend(in_sets[world * stride : (world + 1) * stride])
+        else:
+            for world in range(worlds):
+                world_inputs[world].extend(in_sets)
+    for outvar in eqn.outvars:
+        numel = _atom_numel(outvar)
+        stride = numel // worlds
+        combined: list[IndexSet] = []
+        for world in range(worlds):
+            combined.extend(_conservative_indices(world_inputs[world], stride))
+        state_indices[outvar] = combined
 
 
 def _prop_dispatch(
@@ -453,12 +539,21 @@ def _prop_dispatch(
             "phydrax_articulated_inertia_factor"
             | "phydrax_articulated_factor_solve"
             | "phydrax_articulated_force_reduction"
+            | "phydrax_articulated_factor_blocks"
+            | "phydrax_articulated_solve_blocks"
+            | "phydrax_articulated_reduce_blocks"
             | "phydrax_articulated_poses"
             | "phydrax_articulated_body_velocity"
             | "phydrax_articulated_body_velocity_transpose"
             | "phydrax_articulated_motion"
+            | "phydrax_articulated_poses_general"
+            | "phydrax_articulated_body_velocity_general"
+            | "phydrax_articulated_body_velocity_transpose_general"
+            | "phydrax_articulated_motion_general"
         ):
             _prop_articulated_sweeps(eqn, state_indices, state_consts, state_bounds)
+        case "phydrax_pgs_whitened_sweep":
+            _prop_pgs_whitened(eqn, state_indices)
         case "phydrax_result_storage_reserve" | "phydrax_result_storage_publish":
             _prop_result_storage(eqn, state_indices, state_consts, state_bounds)
         case "reduce_sum" | "reduce_max" | "reduce_min" | "reduce_prod":

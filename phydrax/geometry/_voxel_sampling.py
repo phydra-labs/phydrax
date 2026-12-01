@@ -15,6 +15,11 @@ from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization.spatial import PreparedSparseVoxelGrid, SparseVoxelField
+from ..discretization.spatial._sdf_subgrid import (
+    build_quantized_subgrid_sdf,
+    PreparedQuantizedSubgridSDF,
+    QuantizedSubgridSDFPlan,
+)
 from ..typing import checked
 from ._certificate import (
     DistanceSemantics,
@@ -26,6 +31,7 @@ from ._certificate import (
     ZeroSetAccuracy,
 )
 from ._contracts import CompiledGeometry
+from .simplicial._bvh import TriangleBVH
 
 
 @final
@@ -271,8 +277,23 @@ class VoxelGeometrySamplingPlan(StrictModule, NonTrainableState):
         )
 
 
+@checked
+def sample_quantized_subgrid_sdf_from_geometry(
+    source: CompiledGeometry | TriangleBVH,
+    plan: QuantizedSubgridSDFPlan = QuantizedSubgridSDFPlan(),
+    /,
+) -> PreparedQuantizedSubgridSDF:
+    """Sample a 3-D ``CompiledGeometry`` or ``TriangleBVH`` into a quantized subgrid SDF.
+
+    Bridges geometry owners and the two-level coarse-plus-sparse quantized
+    narrow-band SDF representation in ``phydrax.discretization.spatial._sdf_subgrid``.
+    """
+    return build_quantized_subgrid_sdf(source, plan)
+
+
 __all__ = [
     "PreparedVoxelGeometrySamples",
     "VoxelGeometrySamplingEvidence",
     "VoxelGeometrySamplingPlan",
+    "sample_quantized_subgrid_sdf_from_geometry",
 ]

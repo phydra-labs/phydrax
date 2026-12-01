@@ -52,6 +52,7 @@ from ...linalg import (
     OperatorCapabilities,
     OperatorProperties,
 )
+from ._articulated_kinematics import compute_link_rw
 from ._articulated_sweeps import (
     factor_articulated_inertia,
     factor_articulated_inertia_blocks,
@@ -134,7 +135,8 @@ def _world_body_inertia(
     """Return body masses and world-frame COM inertias ``R I_com Rᵀ``."""
 
     properties = articulation.graph.bodies.mass_properties
-    inertia = rotation @ properties.inertia_com @ jnp.swapaxes(rotation, -1, -2)
+    inertia_com = properties.inertia_com.astype(rotation.dtype)
+    inertia = rotation @ inertia_com @ jnp.swapaxes(rotation, -1, -2)
     mass = properties.masses.astype(rotation.dtype)
     return mass, inertia
 
@@ -144,6 +146,8 @@ def _edge_motion_geometry(
     position: Array,
     rotation: Array,
     /,
+    *,
+    configuration: Array | None = None,
 ) -> tuple[Array, Array, Array]:
     """Return ``X_e``, ``S_e`` and the moving-edge mask for scalar-joint trees.
 
@@ -155,19 +159,49 @@ def _edge_motion_geometry(
     parent = articulation.parent_indices
     child = articulation.child_indices
     parent_rotation = rotation[parent]
-    axes = contract("eij,ej->ei", parent_rotation, articulation.parent_axes)
-    anchors = position[parent] + contract(
-        "eij,ej->ei", parent_rotation, articulation.parent_anchors
-    )
-    displacement = position[child] - position[parent]
-    edge_count = articulation.edge_count
-    identity = jnp.broadcast_to(jnp.eye(6, dtype=position.dtype), (edge_count, 6, 6))
-    motion_transform = identity.at[:, :3, 3:].set(-_skew(displacement))
+    child_rotation = rotation[child]
+    dtype = position.dtype
+    parent_axes = articulation.parent_axes.astype(dtype)
+    parent_anchors = articulation.parent_anchors.astype(dtype)
+    child_anchors = articulation.child_anchors.astype(dtype)
+    axes = contract("eij,ej->ei", parent_rotation, parent_axes)
     hinge = articulation.joint_kinds == int(RigidJointKind.HINGE)
     prismatic = articulation.joint_kinds == int(RigidJointKind.PRISMATIC)
+    if configuration is not None:
+        q_pad = jnp.concatenate(
+            (configuration.astype(dtype), jnp.zeros((1,), dtype=dtype))
+        )
+        edge_q_idx = jnp.asarray(
+            [
+                q0 if qw > 0 else articulation.nq
+                for q0, qw in zip(
+                    articulation._edge_q_offsets,
+                    articulation.edge_q_widths,
+                    strict=True,
+                )
+            ],
+            dtype=jnp.int32,
+        )
+        q_edge = q_pad[edge_q_idx]
+        slide_w = jnp.where(prismatic[:, None], axes * q_edge[:, None], 0.0)
+        slide_c = contract("eji,ej->ei", child_rotation, slide_w)
+        displacement = compute_link_rw(
+            parent_rotation, child_rotation, parent_anchors, child_anchors, slide_c
+        )
+    else:
+        rw_no_slide = compute_link_rw(
+            parent_rotation, child_rotation, parent_anchors, child_anchors
+        )
+        displacement = jnp.where(
+            prismatic[:, None], position[child] - position[parent], rw_no_slide
+        )
+    edge_count = articulation.edge_count
+    identity = jnp.broadcast_to(jnp.eye(6, dtype=dtype), (edge_count, 6, 6))
+    motion_transform = identity.at[:, :3, 3:].set(-_skew(displacement))
+    child_lever = -contract("eij,ej->ei", child_rotation, child_anchors)
     linear = jnp.where(
         hinge[:, None],
-        jnp.cross(axes, position[child] - anchors),
+        jnp.cross(axes, child_lever),
         jnp.where(prismatic[:, None], axes, 0.0),
     )
     angular = jnp.where(hinge[:, None], axes, 0.0)
@@ -523,6 +557,7 @@ def _unpack_block_columns(
 
 def _prepare_scalar_factor(
     articulation: PreparedReducedArticulation,
+    configuration: Array,
     position: Array,
     rotation: Array,
     diagonal_augmentation: Array,
@@ -530,7 +565,7 @@ def _prepare_scalar_factor(
     /,
 ) -> ArticulatedInertiaFactor:
     motion_transform, motion_subspace, moving = _edge_motion_geometry(
-        articulation, position, rotation
+        articulation, position, rotation, configuration=configuration
     )
     mass, world_inertia = _world_body_inertia(articulation, rotation)
     parent = articulation.parent_indices
@@ -684,7 +719,12 @@ def _prepare_factor(
 ) -> ArticulatedInertiaFactor:
     if articulation.is_scalar_fixed_tree:
         return _prepare_scalar_factor(
-            articulation, position, rotation, diagonal_augmentation, has_diagonal
+            articulation,
+            configuration,
+            position,
+            rotation,
+            diagonal_augmentation,
+            has_diagonal,
         )
     return _prepare_block_factor(
         articulation,

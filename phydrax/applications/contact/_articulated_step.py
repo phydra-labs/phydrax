@@ -45,7 +45,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from enum import IntEnum
-from typing import Any, Literal, NamedTuple
+from typing import Any, assert_never, Literal, NamedTuple
 
 import equinox as eqx
 import jax
@@ -96,9 +96,16 @@ from ...discretization.particle._articulated_bilateral import (
     recover_bilateral_impulses,
 )
 from ...discretization.particle._articulated_mass import PreparedArticulatedMass
+from ...discretization.particle._articulated_multidof_laws import (
+    PreparedD6JointLimits,
+)
 from ...discretization.particle._articulated_sparse_mass import (
     ArticulatedSparseTopology,
     prepare_sparse_articulated_mass,
+)
+from ...discretization.particle._articulated_tendons import (
+    PreparedFixedTendon,
+    PreparedSpatialTendon,
 )
 from ...discretization.particle._reduced_articulation import (
     PreparedReducedArticulation,
@@ -155,6 +162,8 @@ from ._cone import (
     certify_contact_cone_impulse,
     classify_contact_cone_branches,
     contact_cone_space,
+    ContactBlockIdentity,
+    ContactBlockLaw,
     ContactBlockLayout,
     ContactCertificatePolicy,
     ContactConeBranch,
@@ -431,6 +440,56 @@ class ArticulatedContactCertificatePolicy(StrictModule, NonTrainableState):
         )
 
 
+def _validate_step_policy_scalars(
+    *,
+    maximum_root_iterations: int,
+    root_absolute_tolerance: float,
+    root_relative_tolerance: float,
+    root_damping: float,
+    maximum_route_rebuilds: int,
+    maximum_subdivision_depth: int,
+    maximum_segment_attempts: int,
+    minimum_segment_duration: float,
+    derivative_margin_factor: float,
+    derivative_linear_tolerance: float,
+    derivative_linear_iterations: int,
+) -> tuple[dict[str, int], dict[str, float], float]:
+    integers = {
+        "maximum_root_iterations": int(maximum_root_iterations),
+        "maximum_route_rebuilds": int(maximum_route_rebuilds),
+        "maximum_subdivision_depth": int(maximum_subdivision_depth),
+        "maximum_segment_attempts": int(maximum_segment_attempts),
+        "derivative_linear_iterations": int(derivative_linear_iterations),
+    }
+    if integers["maximum_root_iterations"] < 1:
+        raise ValueError("maximum_root_iterations must be positive.")
+    if integers["maximum_route_rebuilds"] < 0:
+        raise ValueError("maximum_route_rebuilds must be nonnegative.")
+    if not 0 <= integers["maximum_subdivision_depth"] <= _MAXIMUM_SUBDIVISION_DEPTH:
+        raise ValueError(
+            f"maximum_subdivision_depth must lie in [0, {_MAXIMUM_SUBDIVISION_DEPTH}]."
+        )
+    if integers["maximum_segment_attempts"] < 1:
+        raise ValueError("maximum_segment_attempts must be positive.")
+    if integers["derivative_linear_iterations"] < 1:
+        raise ValueError("derivative_linear_iterations must be positive.")
+    reals = {
+        "root_absolute_tolerance": float(root_absolute_tolerance),
+        "root_relative_tolerance": float(root_relative_tolerance),
+        "minimum_segment_duration": float(minimum_segment_duration),
+        "derivative_margin_factor": float(derivative_margin_factor),
+        "derivative_linear_tolerance": float(derivative_linear_tolerance),
+    }
+    if any(not math.isfinite(value) or value < 0.0 for value in reals.values()):
+        raise ValueError("Step tolerances must be finite and nonnegative.")
+    if reals["minimum_segment_duration"] <= 0.0:
+        raise ValueError("minimum_segment_duration must be positive.")
+    damping = float(root_damping)
+    if not math.isfinite(damping) or not 0.0 < damping <= 1.0:
+        raise ValueError("root_damping must lie in (0, 1].")
+    return integers, reals, damping
+
+
 class ArticulatedContactStepPolicy(StrictModule, NonTrainableState):
     """Physical certificate plus every bounded numerical budget of the step.
 
@@ -523,39 +582,19 @@ class ArticulatedContactStepPolicy(StrictModule, NonTrainableState):
             raise TypeError("manifold must be ContactManifoldPolicy or None.")
         if not isinstance(smooth_, ReducedSemiImplicitVelocityEulerStepPolicy):
             raise TypeError("smooth must be the native semi-implicit Euler policy.")
-        integers = {
-            "maximum_root_iterations": int(maximum_root_iterations),
-            "maximum_route_rebuilds": int(maximum_route_rebuilds),
-            "maximum_subdivision_depth": int(maximum_subdivision_depth),
-            "maximum_segment_attempts": int(maximum_segment_attempts),
-            "derivative_linear_iterations": int(derivative_linear_iterations),
-        }
-        if integers["maximum_root_iterations"] < 1:
-            raise ValueError("maximum_root_iterations must be positive.")
-        if integers["maximum_route_rebuilds"] < 0:
-            raise ValueError("maximum_route_rebuilds must be nonnegative.")
-        if not 0 <= integers["maximum_subdivision_depth"] <= _MAXIMUM_SUBDIVISION_DEPTH:
-            raise ValueError(
-                f"maximum_subdivision_depth must lie in [0, {_MAXIMUM_SUBDIVISION_DEPTH}]."
-            )
-        if integers["maximum_segment_attempts"] < 1:
-            raise ValueError("maximum_segment_attempts must be positive.")
-        if integers["derivative_linear_iterations"] < 1:
-            raise ValueError("derivative_linear_iterations must be positive.")
-        reals = {
-            "root_absolute_tolerance": float(root_absolute_tolerance),
-            "root_relative_tolerance": float(root_relative_tolerance),
-            "minimum_segment_duration": float(minimum_segment_duration),
-            "derivative_margin_factor": float(derivative_margin_factor),
-            "derivative_linear_tolerance": float(derivative_linear_tolerance),
-        }
-        if any(not math.isfinite(value) or value < 0.0 for value in reals.values()):
-            raise ValueError("Step tolerances must be finite and nonnegative.")
-        if reals["minimum_segment_duration"] <= 0.0:
-            raise ValueError("minimum_segment_duration must be positive.")
-        damping = float(root_damping)
-        if not math.isfinite(damping) or not 0.0 < damping <= 1.0:
-            raise ValueError("root_damping must lie in (0, 1].")
+        integers, reals, damping = _validate_step_policy_scalars(
+            maximum_root_iterations=maximum_root_iterations,
+            root_absolute_tolerance=root_absolute_tolerance,
+            root_relative_tolerance=root_relative_tolerance,
+            root_damping=root_damping,
+            maximum_route_rebuilds=maximum_route_rebuilds,
+            maximum_subdivision_depth=maximum_subdivision_depth,
+            maximum_segment_attempts=maximum_segment_attempts,
+            minimum_segment_duration=minimum_segment_duration,
+            derivative_margin_factor=derivative_margin_factor,
+            derivative_linear_tolerance=derivative_linear_tolerance,
+            derivative_linear_iterations=derivative_linear_iterations,
+        )
         self.certificate = certificate
         self.path = path
         self.cone_solver = solver
@@ -601,7 +640,7 @@ class ArticulatedContactStepPolicy(StrictModule, NonTrainableState):
                 },
                 "integers": integers,
                 "reals": {name: float(value).hex() for name, value in reals.items()},
-                "root_damping": damping.hex(),
+                "root_damping": float(damping).hex(),
                 "root": "native-fixed-point-relinearized-frozen-route-cone",
                 # The SVD policy itself is a PyTree field of this policy, so
                 # its configuration is part of every step binding and treedef.
@@ -1393,24 +1432,159 @@ def _prepare_contact(
     )
 
 
+def _d6_limit_row_count(limits: PreparedD6JointLimits, /) -> int:
+    match limits.plan.angular_limit_kind:
+        case "twist-pair":
+            swing = 0
+        case "swing-cone":
+            swing = 1
+        case "swing-pyramid":
+            swing = 4
+        case unknown:
+            assert_never(unknown)
+    return (8 + swing) * limits.plan.count
+
+
+def _validate_extended_certified_laws(
+    articulation: PreparedReducedArticulation,
+    multidof_limits: PreparedD6JointLimits | None,
+    fixed_tendons: PreparedFixedTendon | None,
+    spatial_tendons: PreparedSpatialTendon | None,
+    enable_torsional_friction: bool,
+    min_torsional_patch_radius: float,
+    torsional_patch_radius: float,
+    /,
+) -> tuple[float, float]:
+    if not isinstance(enable_torsional_friction, bool):
+        raise TypeError("enable_torsional_friction must be a bool.")
+    min_r = float(min_torsional_patch_radius)
+    patch_r = float(torsional_patch_radius)
+    if (
+        isinstance(min_torsional_patch_radius, bool)
+        or not math.isfinite(min_r)
+        or min_r < 0.0
+    ):
+        raise ValueError("min_torsional_patch_radius must be finite and nonnegative.")
+    if (
+        isinstance(torsional_patch_radius, bool)
+        or not math.isfinite(patch_r)
+        or patch_r < 0.0
+    ):
+        raise ValueError("torsional_patch_radius must be finite and nonnegative.")
+    if multidof_limits is not None:
+        if not isinstance(multidof_limits, PreparedD6JointLimits):
+            raise TypeError("multidof_limits must be PreparedD6JointLimits or None.")
+        if multidof_limits.nq != articulation.nq or multidof_limits.nv != articulation.nv:
+            raise ValueError("multidof_limits belong to another articulation.")
+    if fixed_tendons is not None:
+        if not isinstance(fixed_tendons, PreparedFixedTendon):
+            raise TypeError("fixed_tendons must be PreparedFixedTendon or None.")
+        if fixed_tendons.articulation_id != articulation.prepared_id:
+            raise ValueError("fixed_tendons belong to another articulation.")
+    if spatial_tendons is not None:
+        if not isinstance(spatial_tendons, PreparedSpatialTendon):
+            raise TypeError("spatial_tendons must be PreparedSpatialTendon or None.")
+        if spatial_tendons.articulation.prepared_id != articulation.prepared_id:
+            raise ValueError("spatial_tendons belong to another articulation.")
+    return min_r, patch_r
+
+
+def _normalize_certified_torsional_table(
+    torsional_friction: ConvertibleToArray | None,
+    shape: tuple[int, int],
+    dtype: np.dtype,
+    /,
+) -> Array:
+    if torsional_friction is None:
+        return jnp.zeros(shape, dtype=dtype)
+    raw = np.asarray(torsional_friction, dtype=np.float64)
+    if raw.ndim == 0:
+        table = np.full(shape, float(raw), dtype=np.float64)
+    elif raw.shape == shape:
+        table = raw
+    else:
+        raise ValueError(
+            "torsional_friction must be scalar or match material table shape."
+        )
+    if np.any(~np.isfinite(table)) or np.any(table < 0.0):
+        raise ValueError("torsional_friction entries must be finite and nonnegative.")
+    return jnp.asarray(table, dtype=dtype)
+
+
 def _stop_block_layout(
-    contact_capacity: int, stops: PreparedReducedJointStops | None, /
-) -> tuple[int, np.ndarray, ContactBlockLayout | None]:
-    """Stop rows, their hinge flags and the mixed Coulomb/normal-only layout."""
+    contact_capacity: int,
+    stops: PreparedReducedJointStops | None,
+    /,
+    *,
+    multidof_limits: PreparedD6JointLimits | None = None,
+    fixed_tendons: PreparedFixedTendon | None = None,
+    spatial_tendons: PreparedSpatialTendon | None = None,
+    enable_torsional_friction: bool = False,
+) -> tuple[int, np.ndarray, int, int, int, int, ContactBlockLayout | None]:
+    """Stop, multi-DOF, and tendon limit rows plus the mixed cone layout."""
 
     stop_capacity = 0 if stops is None else stops.capacity
     stop_units = () if stops is None else stops.row_units
     stop_hinge = np.asarray([unit == "rad" for unit in stop_units], dtype=np.bool_)
-    if contact_capacity + stop_capacity == 0:
-        return stop_capacity, stop_hinge, None
-    layout = ContactBlockLayout.mixed(
-        contact_capacity,
-        tuple(_HINGE_FAMILY if hinge else _PRISMATIC_FAMILY for hinge in stop_hinge),
-        contact_unit_family=_CONTACT_FAMILY,
-        family_count=len(CERTIFICATE_FAMILIES),
-        width=3,
+    md_cap = 0 if multidof_limits is None else _d6_limit_row_count(multidof_limits)
+    ft_cap = 0 if fixed_tendons is None else 2 * fixed_tendons.tendon_count
+    st_cap = 0 if spatial_tendons is None else 2 * spatial_tendons.tendon_count
+    use_tors = enable_torsional_friction and contact_capacity > 0
+    width = 4 if use_tors else 3
+    total = contact_capacity + stop_capacity + md_cap + ft_cap + st_cap
+    if total == 0:
+        return stop_capacity, stop_hinge, md_cap, ft_cap, st_cap, width, None
+    if md_cap == 0 and ft_cap == 0 and st_cap == 0 and not use_tors:
+        layout = ContactBlockLayout.mixed(
+            contact_capacity,
+            tuple(_HINGE_FAMILY if hinge else _PRISMATIC_FAMILY for hinge in stop_hinge),
+            contact_unit_family=_CONTACT_FAMILY,
+            family_count=len(CERTIFICATE_FAMILIES),
+            width=3,
+        )
+        return stop_capacity, stop_hinge, md_cap, ft_cap, st_cap, width, layout
+
+    scalar_mask = (True,) + (False,) * (width - 1)
+    contact_law = (
+        int(ContactBlockLaw.COULOMB_TORSIONAL)
+        if use_tors
+        else int(ContactBlockLaw.COULOMB)
     )
-    return stop_capacity, stop_hinge, layout
+    contact_mask = (True, True, True, True) if use_tors else (True, True, True)
+    laws: list[int] = []
+    identities: list[int] = []
+    masks: list[tuple[bool, ...]] = []
+    families: list[int] = []
+    for _ in range(contact_capacity):
+        laws.append(contact_law)
+        identities.append(int(ContactBlockIdentity.CONTACT_ROUTE))
+        masks.append(contact_mask)
+        families.append(_CONTACT_FAMILY)
+    for hinge in stop_hinge.tolist():
+        laws.append(int(ContactBlockLaw.NORMAL_ONLY))
+        identities.append(int(ContactBlockIdentity.JOINT_STOP))
+        masks.append(scalar_mask)
+        families.append(_HINGE_FAMILY if hinge else _PRISMATIC_FAMILY)
+    if multidof_limits is not None and md_cap > 0:
+        lin_count = 6 * multidof_limits.plan.count
+        for row_idx in range(md_cap):
+            laws.append(int(ContactBlockLaw.NORMAL_ONLY))
+            identities.append(int(ContactBlockIdentity.JOINT_STOP))
+            masks.append(scalar_mask)
+            families.append(_PRISMATIC_FAMILY if row_idx < lin_count else _HINGE_FAMILY)
+    for _ in range(ft_cap + st_cap):
+        laws.append(int(ContactBlockLaw.NORMAL_ONLY))
+        identities.append(int(ContactBlockIdentity.JOINT_STOP))
+        masks.append(scalar_mask)
+        families.append(_PRISMATIC_FAMILY)
+    layout = ContactBlockLayout(
+        np.asarray(laws, dtype=np.int32),
+        np.asarray(identities, dtype=np.int32),
+        np.asarray(masks, dtype=np.bool_),
+        np.asarray(families, dtype=np.int32),
+        family_count=len(CERTIFICATE_FAMILIES),
+    )
+    return stop_capacity, stop_hinge, md_cap, ft_cap, st_cap, width, layout
 
 
 class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
@@ -1438,12 +1612,16 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
     feature_material_rank: Array
     static_friction_table: Array
     dynamic_friction_table: Array
+    torsional_friction_table: Array
     material_available: Array
     stop_hinge: Array
     armature: PreparedJointArmature | None
     drives: PreparedImplicitJointDrives | None
     joint_friction: PreparedJointFriction | None
     velocity_limits: PreparedJointVelocityLimits | None
+    multidof_limits: PreparedD6JointLimits | None
+    fixed_tendons: PreparedFixedTendon | None
+    spatial_tendons: PreparedSpatialTendon | None
     loop_graph: PreparedRigidJointGraph | None
     mimics: MimicJointCouplingPlan | None
     bilateral_policy: BilateralSchurPolicy | None
@@ -1451,6 +1629,13 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
     actuation_mode: ArticulatedActuationMode = eqx.field(static=True)
     contact_capacity: int = eqx.field(static=True)
     stop_capacity: int = eqx.field(static=True)
+    multidof_limit_capacity: int = eqx.field(static=True)
+    fixed_tendon_limit_capacity: int = eqx.field(static=True)
+    spatial_tendon_limit_capacity: int = eqx.field(static=True)
+    block_width: int = eqx.field(static=True)
+    enable_torsional_friction: bool = eqx.field(static=True)
+    min_torsional_patch_radius: float = eqx.field(static=True)
+    torsional_patch_radius: float = eqx.field(static=True)
     history_capacity: int = eqx.field(static=True)
     use_sparse_mass: bool = eqx.field(static=True)
     loop_row_indices: tuple[int, ...] | None = eqx.field(static=True)
@@ -1470,6 +1655,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         material_pairs: ConvertibleToArray | None = None,
         static_friction: ConvertibleToArray | None = None,
         dynamic_friction: ConvertibleToArray | None = None,
+        torsional_friction: ConvertibleToArray | None = None,
         stops: PreparedReducedJointStops | None = None,
         motors: PreparedScalarJointMotors | None = None,
         damping: PreparedScalarJointDamping | None = None,
@@ -1477,6 +1663,12 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         drives: PreparedImplicitJointDrives | None = None,
         joint_friction: PreparedJointFriction | None = None,
         velocity_limits: PreparedJointVelocityLimits | None = None,
+        multidof_limits: PreparedD6JointLimits | None = None,
+        fixed_tendons: PreparedFixedTendon | None = None,
+        spatial_tendons: PreparedSpatialTendon | None = None,
+        enable_torsional_friction: bool = False,
+        min_torsional_patch_radius: float = 0.0,
+        torsional_patch_radius: float = 0.0,
         loop_graph: PreparedRigidJointGraph | None = None,
         mimics: MimicJointCouplingPlan | None = None,
         bilateral_policy: BilateralSchurPolicy | None = None,
@@ -1503,6 +1695,15 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             bilateral_policy,
             use_sparse_mass,
         )
+        min_r_tors, r_patch = _validate_extended_certified_laws(
+            articulation,
+            multidof_limits,
+            fixed_tendons,
+            spatial_tendons,
+            enable_torsional_friction,
+            min_torsional_patch_radius,
+            torsional_patch_radius,
+        )
         dtype = np.dtype(articulation.reference_position.dtype)
         contact = _prepare_contact(
             articulation,
@@ -1520,7 +1721,22 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         geometry = contact.geometry
         search = contact.search
         contact_capacity = contact.contact_capacity
-        stop_capacity, stop_hinge, layout = _stop_block_layout(contact_capacity, stops)
+        (
+            stop_capacity,
+            stop_hinge,
+            md_cap,
+            ft_cap,
+            st_cap,
+            block_width,
+            layout,
+        ) = _stop_block_layout(
+            contact_capacity,
+            stops,
+            multidof_limits=multidof_limits,
+            fixed_tendons=fixed_tendons,
+            spatial_tendons=spatial_tendons,
+            enable_torsional_friction=enable_torsional_friction,
+        )
         history = (
             0
             if geometry is None
@@ -1546,12 +1762,20 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         self.feature_material_rank = jnp.asarray(contact.feature_rank)
         self.static_friction_table = jnp.asarray(contact.static_table, dtype=dtype)
         self.dynamic_friction_table = jnp.asarray(contact.dynamic_table, dtype=dtype)
+        self.torsional_friction_table = _normalize_certified_torsional_table(
+            torsional_friction,
+            (contact.dynamic_table.shape[0], contact.dynamic_table.shape[1]),
+            dtype,
+        )
         self.material_available = jnp.asarray(contact.available)
         self.stop_hinge = jnp.asarray(stop_hinge)
         self.armature = armature
         self.drives = drives
         self.joint_friction = joint_friction
         self.velocity_limits = velocity_limits
+        self.multidof_limits = multidof_limits
+        self.fixed_tendons = fixed_tendons
+        self.spatial_tendons = spatial_tendons
         self.loop_graph = loop_graph
         self.mimics = mimics
         self.bilateral_policy = bilateral_policy
@@ -1559,6 +1783,13 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         self.actuation_mode = mode
         self.contact_capacity = contact_capacity
         self.stop_capacity = stop_capacity
+        self.multidof_limit_capacity = md_cap
+        self.fixed_tendon_limit_capacity = ft_cap
+        self.spatial_tendon_limit_capacity = st_cap
+        self.block_width = block_width
+        self.enable_torsional_friction = enable_torsional_friction
+        self.min_torsional_patch_radius = min_r_tors
+        self.torsional_patch_radius = r_patch
         self.history_capacity = history
         self.use_sparse_mass = use_sparse_mass
         self.loop_row_indices = (
@@ -1585,7 +1816,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             "history_capacity": history,
             "law": "position-level-inelastic-coulomb-hard-contact-coupled-stops",
         }
-        if (
+        has_extended = (
             any(
                 item is not None
                 for item in (
@@ -1596,11 +1827,16 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                     loop_graph,
                     mimics,
                     bilateral_policy,
+                    multidof_limits,
+                    fixed_tendons,
+                    spatial_tendons,
                 )
             )
             or use_sparse_mass
-        ):
-            step_payload["extended_laws"] = {
+            or enable_torsional_friction
+        )
+        if has_extended:
+            ext_payload: dict[str, Any] = {
                 "armature": None if armature is None else armature.prepared_id,
                 "drives": None if drives is None else drives.prepared_id,
                 "joint_friction": (
@@ -1616,6 +1852,33 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 ),
                 "use_sparse_mass": use_sparse_mass,
             }
+            if (
+                multidof_limits is not None
+                or fixed_tendons is not None
+                or spatial_tendons is not None
+                or enable_torsional_friction
+            ):
+                ext_payload.update(
+                    {
+                        "multidof_limits": (
+                            None
+                            if multidof_limits is None
+                            else multidof_limits.prepared_id
+                        ),
+                        "fixed_tendons": (
+                            None if fixed_tendons is None else fixed_tendons.prepared_id
+                        ),
+                        "spatial_tendons": (
+                            None
+                            if spatial_tendons is None
+                            else spatial_tendons.prepared_id
+                        ),
+                        "enable_torsional_friction": enable_torsional_friction,
+                        "min_torsional_patch_radius": float(min_r_tors).hex(),
+                        "torsional_patch_radius": float(r_patch).hex(),
+                    }
+                )
+            step_payload["extended_laws"] = ext_payload
         self.step_id = canonical_fingerprint(step_payload)
         self.program_id = canonical_fingerprint(
             {"kind": "articulated-contact-step-program", "step": self.step_id}
@@ -1661,7 +1924,13 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
 
     @property
     def block_count(self) -> int:
-        return self.contact_capacity + self.stop_capacity
+        return (
+            self.contact_capacity
+            + self.stop_capacity
+            + self.multidof_limit_capacity
+            + self.fixed_tendon_limit_capacity
+            + self.spatial_tendon_limit_capacity
+        )
 
     @property
     def actuation_size(self) -> int:
@@ -1711,28 +1980,45 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             ),
         )
 
-    def effort(self, actuation: Array, velocity: Array, /) -> tuple[Array, Array]:
-        """Held generalized source effort and its success (motors/direct + damping)."""
+    def effort(
+        self,
+        actuation: Array,
+        velocity: Array,
+        /,
+        *,
+        configuration: Array | None = None,
+    ) -> tuple[Array, Array]:
+        """Held generalized source effort and its success (motors/direct + damping + tendons)."""
 
         nv = self.articulation.nv
-        effort = jnp.zeros((nv,), dtype=velocity.dtype)
+        dtype = velocity.dtype
+        effort = jnp.zeros((nv,), dtype=dtype)
         successful = jnp.asarray(True)
         match self.actuation_mode:
             case ArticulatedActuationMode.MAPPED_MOTORS:
                 if self.motors is None:
                     raise RuntimeError("Mapped actuation has no prepared motor law.")
                 motor = self.motors.evaluate(actuation, velocity)
-                effort = effort + motor.generalized_effort.astype(velocity.dtype)
+                effort = effort + motor.generalized_effort.astype(dtype)
                 successful = successful & motor.successful
             case ArticulatedActuationMode.GENERALIZED_EFFORT:
-                effort = effort + actuation.astype(velocity.dtype)
+                effort = effort + actuation.astype(dtype)
                 successful = successful & jnp.all(jnp.isfinite(actuation))
             case _:
                 pass
         if self.damping is not None:
             damping = self.damping.evaluate(velocity)
-            effort = effort + damping.generalized_effort.astype(velocity.dtype)
+            effort = effort + damping.generalized_effort.astype(dtype)
             successful = successful & damping.successful
+        if configuration is not None:
+            if self.fixed_tendons is not None:
+                ft_eff, _ = self.fixed_tendons.evaluate_forces(configuration, velocity)
+                effort = effort + ft_eff.astype(dtype)
+                successful = successful & jnp.all(jnp.isfinite(ft_eff))
+            if self.spatial_tendons is not None:
+                st_eff, _ = self.spatial_tendons.evaluate_forces(configuration, velocity)
+                effort = effort + st_eff.astype(dtype)
+                successful = successful & jnp.all(jnp.isfinite(st_eff))
         return effort, successful
 
     # --------------------------------------------------------------- geometry
@@ -1902,7 +2188,20 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         relative = left - right
         normal = jnp.sum(rows.normal * relative, axis=-1)
         tangent = (jnp.swapaxes(rows.tangent_basis, -1, -2) @ relative[..., None])[..., 0]
-        local = jnp.concatenate((normal[:, None], tangent), axis=-1)
+        if self.block_width == 4:
+            omega = self.articulation.body_velocity_action(configuration, velocity)[:, 3:]
+            cap = omega.shape[0]
+            zero = jnp.asarray(0.0, dtype=velocity.dtype)
+            l_ok = (rows.left_body >= 0) & (rows.left_body < cap)
+            r_ok = (rows.right_body >= 0) & (rows.right_body < cap)
+            l_safe = jnp.clip(rows.left_body, 0, max(cap - 1, 0))
+            r_safe = jnp.clip(rows.right_body, 0, max(cap - 1, 0))
+            w_l = jnp.where(l_ok[:, None], omega[l_safe], zero)
+            w_r = jnp.where(r_ok[:, None], omega[r_safe], zero)
+            spin = jnp.sum(rows.normal * (w_l - w_r), axis=-1)
+            local = jnp.concatenate((normal[:, None], tangent, spin[:, None]), axis=-1)
+        else:
+            local = jnp.concatenate((normal[:, None], tangent), axis=-1)
         return jnp.where(rows.valid[:, None], local, 0.0)
 
     def _contact_pullback(
@@ -1912,26 +2211,109 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             raise RuntimeError("Contact pullback requires prepared geometry.")
         local = jnp.where(rows.valid[:, None], impulse, 0.0)
         force = (
-            rows.normal * local[:, :1] + (rows.tangent_basis @ local[:, 1:, None])[..., 0]
+            rows.normal * local[:, :1]
+            + (rows.tangent_basis @ local[:, 1:3, None])[..., 0]
         )
-        return self.geometry.point_force_pullback(
+        effort = self.geometry.point_force_pullback(
             self.articulation,
             configuration,
             jnp.concatenate((rows.left_body, rows.right_body)),
             jnp.concatenate((rows.left_point, rows.right_point)),
             jnp.concatenate((force, -force)),
         )
+        if self.block_width == 4:
+            tau_spin = rows.normal * local[:, 3:4]
+            cap = self.articulation.graph.bodies.capacity
+            zero = jnp.asarray(0.0, dtype=impulse.dtype)
+            l_ok = (rows.left_body >= 0) & (rows.left_body < cap)
+            r_ok = (rows.right_body >= 0) & (rows.right_body < cap)
+            l_safe = jnp.clip(rows.left_body, 0, max(cap - 1, 0))
+            r_safe = jnp.clip(rows.right_body, 0, max(cap - 1, 0))
+            wrenches = jnp.zeros((cap, 6), dtype=impulse.dtype)
+            wrenches = wrenches.at[l_safe, 3:].add(
+                jnp.where(l_ok[:, None], tau_spin, zero)
+            )
+            wrenches = wrenches.at[r_safe, 3:].add(
+                jnp.where(r_ok[:, None], -tau_spin, zero)
+            )
+            effort = effort + self.articulation.body_jacobian_operator(
+                configuration
+            ).transpose_mv(wrenches)
+        return effort
+
+    def _tendon_limit_jacobian_and_gaps(
+        self, configuration: Array, /
+    ) -> tuple[
+        Array | None, Array | None, Array | None, Array | None, Array | None, Array | None
+    ]:
+        dtype = configuration.dtype
+        zero = jnp.asarray(0.0, dtype=dtype)
+        nv = self.articulation.nv
+        ft_jac: Array | None = None
+        ft_gaps: Array | None = None
+        ft_valid: Array | None = None
+        if self.fixed_tendons is not None:
+            t_cnt = self.fixed_tendons.tendon_count
+            u = self.fixed_tendons.lengths(configuration).astype(dtype)
+            lo = self.fixed_tendons.plan.lower_limit.astype(dtype)
+            hi = self.fixed_tendons.plan.upper_limit.astype(dtype)
+            lo_v = jnp.isfinite(lo)
+            hi_v = jnp.isfinite(hi)
+            gap_lo = jnp.where(lo_v, u - jnp.where(lo_v, lo, zero), zero)
+            gap_hi = jnp.where(hi_v, jnp.where(hi_v, hi, zero) - u, zero)
+            ft_gaps = jnp.stack((gap_lo, gap_hi), axis=-1).reshape((2 * t_cnt,))
+            ft_valid = jnp.stack((lo_v, hi_v), axis=-1).reshape((2 * t_cnt,))
+            j_base = self.fixed_tendons.jacobian_matrix.astype(dtype)
+            ft_jac = jnp.where(
+                ft_valid[:, None],
+                jnp.stack((j_base, -j_base), axis=1).reshape((2 * t_cnt, nv)),
+                zero,
+            )
+        st_jac: Array | None = None
+        st_gaps: Array | None = None
+        st_valid: Array | None = None
+        if self.spatial_tendons is not None:
+            t_cnt = self.spatial_tendons.tendon_count
+            u = self.spatial_tendons.lengths(configuration).astype(dtype)
+            route_mask = jnp.asarray(
+                self.spatial_tendons.plan.route_plan.route_mask, dtype=jnp.bool_
+            )
+            lo = self.spatial_tendons.plan.lower_limit.astype(dtype)
+            hi = self.spatial_tendons.plan.upper_limit.astype(dtype)
+            lo_v = route_mask & jnp.isfinite(lo)
+            hi_v = route_mask & jnp.isfinite(hi)
+            gap_lo = jnp.where(lo_v, u - jnp.where(lo_v, lo, zero), zero)
+            gap_hi = jnp.where(hi_v, jnp.where(hi_v, hi, zero) - u, zero)
+            st_gaps = jnp.stack((gap_lo, gap_hi), axis=-1).reshape((2 * t_cnt,))
+            st_valid = jnp.stack((lo_v, hi_v), axis=-1).reshape((2 * t_cnt,))
+            j_base = self.spatial_tendons.length_jacobian(configuration).astype(dtype)
+            st_jac = jnp.where(
+                st_valid[:, None],
+                jnp.stack((j_base, -j_base), axis=1).reshape((2 * t_cnt, nv)),
+                zero,
+            )
+        return ft_jac, ft_gaps, ft_valid, st_jac, st_gaps, st_valid
 
     def row_operator(
         self, rows: ArticulatedRouteGeometry | None, configuration: Array, /
     ) -> FunctionLinearOperator:
-        """Mixed ``G(q)``: generalized velocity to contact blocks then stop rows."""
+        """Mixed ``G(q)``: generalized velocity to contact, stop, D6, and tendon limit rows."""
 
         dtype = self.dtype
         nv = self.articulation.nv
+        width = self.block_width
         contacts = self.contact_capacity
         stops = self.stop_capacity
-        space = contact_cone_space(self.block_count, 3, dtype)
+        md_cap = self.multidof_limit_capacity
+        ft_cap = self.fixed_tendon_limit_capacity
+        st_cap = self.spatial_tendon_limit_capacity
+        space = contact_cone_space(self.block_count, width, dtype)
+        d6_jac = (
+            None
+            if self.multidof_limits is None
+            else self.multidof_limits.evaluate(configuration).jacobian.astype(dtype)
+        )
+        ft_jac, _, _, st_jac, _, _ = self._tendon_limit_jacobian_and_gaps(configuration)
 
         def action(velocity: Array) -> Array:
             blocks: list[Array] = []
@@ -1940,18 +2322,52 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             if self.stops is not None:
                 rate = self.stops.row_velocity(velocity)
                 blocks.append(
-                    jnp.zeros((stops, 3), dtype=velocity.dtype).at[:, 0].set(rate)
+                    jnp.zeros((stops, width), dtype=velocity.dtype).at[:, 0].set(rate)
+                )
+            if d6_jac is not None and md_cap > 0:
+                rate = contract("mn,n->m", d6_jac, velocity)
+                blocks.append(
+                    jnp.zeros((md_cap, width), dtype=velocity.dtype).at[:, 0].set(rate)
+                )
+            if ft_jac is not None and ft_cap > 0:
+                rate = contract("mn,n->m", ft_jac, velocity)
+                blocks.append(
+                    jnp.zeros((ft_cap, width), dtype=velocity.dtype).at[:, 0].set(rate)
+                )
+            if st_jac is not None and st_cap > 0:
+                rate = contract("mn,n->m", st_jac, velocity)
+                blocks.append(
+                    jnp.zeros((st_cap, width), dtype=velocity.dtype).at[:, 0].set(rate)
                 )
             return jnp.concatenate(blocks, axis=0)
 
         def transpose_action(impulse: Array) -> Array:
             effort = jnp.zeros((nv,), dtype=impulse.dtype)
+            cursor = 0
             if rows is not None:
                 effort = effort + self._contact_pullback(
-                    rows, configuration, impulse[:contacts]
+                    rows, configuration, impulse[cursor : cursor + contacts]
                 )
+                cursor += contacts
             if self.stops is not None:
-                effort = effort + self.stops.generalized_impulse(impulse[contacts:, 0])
+                effort = effort + self.stops.generalized_impulse(
+                    impulse[cursor : cursor + stops, 0]
+                )
+                cursor += stops
+            if d6_jac is not None and md_cap > 0:
+                effort = effort + contract(
+                    "mn,m->n", d6_jac, impulse[cursor : cursor + md_cap, 0]
+                )
+                cursor += md_cap
+            if ft_jac is not None and ft_cap > 0:
+                effort = effort + contract(
+                    "mn,m->n", ft_jac, impulse[cursor : cursor + ft_cap, 0]
+                )
+                cursor += ft_cap
+            if st_jac is not None and st_cap > 0:
+                effort = effort + contract(
+                    "mn,m->n", st_jac, impulse[cursor : cursor + st_cap, 0]
+                )
             return effort
 
         return FunctionLinearOperator(
@@ -1961,6 +2377,28 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             transpose_action=transpose_action,
             operator_id=f"{self.program_id}:rows",
         )
+
+    def _torsional_friction_vector(
+        self, rows: ArticulatedRouteGeometry | None, dynamic_friction: Array, /
+    ) -> Array:
+        dtype = self.dtype
+        zero = jnp.asarray(0.0, dtype=dtype)
+        one = jnp.asarray(1.0, dtype=dtype)
+        total = self.block_count
+        if self.block_width < 4 or rows is None:
+            return jnp.zeros((total,), dtype=dtype)
+        c_cap = self.contact_capacity
+        mu_d = dynamic_friction[:c_cap]
+        mu_tbl = self.torsional_friction_table[rows.left_material, rows.right_material]
+        pen = jnp.maximum(-rows.gap.astype(dtype), zero)
+        r_p = jnp.maximum(jnp.asarray(self.torsional_patch_radius, dtype=dtype), zero)
+        prod = pen * r_p
+        hertz = jnp.where(prod > zero, jnp.sqrt(jnp.where(prod > zero, prod, one)), zero)
+        r_tors = jnp.maximum(
+            jnp.asarray(self.min_torsional_patch_radius, dtype=dtype), hertz
+        )
+        c_tors = jnp.where(mu_tbl > zero, mu_tbl, mu_d * r_tors)
+        return jnp.zeros((total,), dtype=dtype).at[:c_cap].set(c_tors)
 
     def _block_arrays(
         self, rows: ArticulatedRouteGeometry | None, configuration: Array, /
@@ -1995,6 +2433,34 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             static.append(jnp.zeros((count,), dtype=dtype))
             dynamic.append(jnp.zeros((count,), dtype=dtype))
             available.append(jnp.ones((count,), dtype=jnp.bool_))
+        if self.multidof_limits is not None and self.multidof_limit_capacity > 0:
+            d6_eval = self.multidof_limits.evaluate(configuration)
+            count = self.multidof_limit_capacity
+            keys.append(jnp.arange(count, dtype=jnp.int64))
+            valid.append(d6_eval.valid)
+            gaps.append(d6_eval.gap.astype(dtype))
+            static.append(jnp.zeros((count,), dtype=dtype))
+            dynamic.append(jnp.zeros((count,), dtype=dtype))
+            available.append(jnp.ones((count,), dtype=jnp.bool_))
+        _, ft_gaps, ft_valid, _, st_gaps, st_valid = self._tendon_limit_jacobian_and_gaps(
+            configuration
+        )
+        if ft_gaps is not None and ft_valid is not None:
+            count = self.fixed_tendon_limit_capacity
+            keys.append(jnp.arange(count, dtype=jnp.int64))
+            valid.append(ft_valid)
+            gaps.append(ft_gaps)
+            static.append(jnp.zeros((count,), dtype=dtype))
+            dynamic.append(jnp.zeros((count,), dtype=dtype))
+            available.append(jnp.ones((count,), dtype=jnp.bool_))
+        if st_gaps is not None and st_valid is not None:
+            count = self.spatial_tendon_limit_capacity
+            keys.append(jnp.arange(count, dtype=jnp.int64))
+            valid.append(st_valid)
+            gaps.append(st_gaps)
+            static.append(jnp.zeros((count,), dtype=dtype))
+            dynamic.append(jnp.zeros((count,), dtype=dtype))
+            available.append(jnp.ones((count,), dtype=jnp.bool_))
         return (
             jnp.concatenate(keys),
             jnp.concatenate(valid),
@@ -2005,7 +2471,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         )
 
     def block_gap_tolerance(self, /) -> Array:
-        """Per-block geometric gap floor (m for contacts, rad/m for stops)."""
+        """Per-block geometric gap floor (m for contacts/prismatic/tendons, rad for angular)."""
 
         certificate = self.policy.certificate
         dtype = self.dtype
@@ -2025,6 +2491,25 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                     certificate.hinge_gap_tolerance,
                     certificate.prismatic_gap_tolerance,
                 ).astype(dtype)
+            )
+        if self.multidof_limits is not None and self.multidof_limit_capacity > 0:
+            lin_count = 6 * self.multidof_limits.plan.count
+            ang_count = self.multidof_limit_capacity - lin_count
+            parts.append(
+                jnp.full((lin_count,), certificate.prismatic_gap_tolerance, dtype=dtype)
+            )
+            if ang_count > 0:
+                parts.append(
+                    jnp.full((ang_count,), certificate.hinge_gap_tolerance, dtype=dtype)
+                )
+        extra_tendons = (
+            self.fixed_tendon_limit_capacity + self.spatial_tendon_limit_capacity
+        )
+        if extra_tendons > 0:
+            parts.append(
+                jnp.full(
+                    (extra_tendons,), certificate.prismatic_gap_tolerance, dtype=dtype
+                )
             )
         return jnp.concatenate(parts)
 
@@ -2059,6 +2544,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         keys, valid, gaps, static, dynamic, available = self._block_arrays(
             rows, relinearization
         )
+        torsional = self._torsional_friction_vector(rows, dynamic)
         free = operator.mv(free_velocity)
         displacement = operator.mv(self._lifted_tangent_delta(start, relinearization))[
             :, 0
@@ -2075,6 +2561,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             certificate,
             self.program_id,
             static_friction=static,
+            torsional_friction=torsional,
             normal_bias=bias,
             mechanical_available=available,
             response_binding=mass.binding,
@@ -2199,10 +2686,27 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         stop_ok = jnp.asarray(True)
         if self.stops is not None:
             gaps = self.stops.gaps(lifted)
-            tolerance = self.block_gap_tolerance()[self.contact_capacity :]
+            c_end = self.contact_capacity
+            tolerance = self.block_gap_tolerance()[c_end : c_end + self.stop_capacity]
             stop_ok = jnp.all(~self.stops.row_valid | (gaps >= -tolerance))
             stop_gap = jnp.min(
                 jnp.where(self.stops.row_valid, gaps, jnp.inf), initial=jnp.inf
+            )
+        extra_start = self.contact_capacity + self.stop_capacity
+        extra_cap = (
+            self.multidof_limit_capacity
+            + self.fixed_tendon_limit_capacity
+            + self.spatial_tendon_limit_capacity
+        )
+        if extra_cap > 0:
+            _, ex_valid, ex_gaps, _, _, _ = self._block_arrays(None, lifted)
+            ex_v = ex_valid[self.stop_capacity :]
+            ex_g = ex_gaps[self.stop_capacity :]
+            ex_tol = self.block_gap_tolerance()[extra_start:]
+            stop_ok = stop_ok & jnp.all(~ex_v | (ex_g >= -ex_tol))
+            stop_gap = jnp.minimum(
+                stop_gap,
+                jnp.min(jnp.where(ex_v, ex_g, jnp.inf), initial=jnp.inf),
             )
         status = _first_failure(
             (
@@ -2326,15 +2830,23 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 cone_iters,
             )
 
+        width = self.block_width
+        extra_limit_cap = (
+            self.multidof_limit_capacity
+            + self.fixed_tendon_limit_capacity
+            + self.spatial_tendon_limit_capacity
+        )
         stop_warm = (
-            jnp.zeros((self.stop_capacity, 3), dtype=dtype)
+            jnp.zeros((self.stop_capacity, width), dtype=dtype)
             .at[:, 0]
             .set(source.stop_impulse)
         )
+        extra_warm = jnp.zeros((extra_limit_cap, width), dtype=dtype)
+        tail_warm = jnp.concatenate((stop_warm, extra_warm), axis=0)
 
         def warm_start(epoch: ContactCandidateEpoch | None) -> tuple[Array, Array, Array]:
             if epoch is None:
-                return stop_warm, jnp.asarray(True), jnp.asarray(True)
+                return tail_warm, jnp.asarray(True), jnp.asarray(True)
             if source.contact_history is None:
                 raise ValueError("A contact source requires its complete history.")
             rows = self.route_geometry(epoch, start)
@@ -2345,7 +2857,11 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 ),
                 policy=policy.manifold,
             )
-            warm = jnp.concatenate((transition.warm_start.astype(dtype), stop_warm))
+            warm3 = transition.warm_start.astype(dtype)
+            contact_warm = (
+                jnp.pad(warm3, ((0, 0), (0, width - 3))) if width > 3 else warm3
+            )
+            warm = jnp.concatenate((contact_warm, tail_warm), axis=0)
             narrow = ~jnp.any(rows.failed) & rows.finite
             return warm, narrow, transition.successful
 
@@ -2383,7 +2899,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             free_epoch,
             free_epoch,
             free_velocity,
-            jnp.zeros((blocks, 3), dtype=dtype),
+            jnp.zeros((blocks, width), dtype=dtype),
             jnp.asarray(int(NonlinearStatus.ITERATING), dtype=jnp.int32),
             jnp.asarray(0, dtype=jnp.int32),
             jnp.asarray(0.0, dtype=dtype),
@@ -2459,6 +2975,205 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             final.peak_cone_iterations,
         )
 
+    def _segment_free_bypass_attempt(
+        self,
+        start: Array,
+        free_end: Array,
+        free_velocity: Array,
+        step_size: Array,
+        mass: PreparedArticulatedMass,
+        inv_mass_op: AbstractLinearOperator,
+        certificate: ContactCertificatePolicy,
+        block_tolerance: Array,
+        zero_impulse: Array,
+        /,
+    ) -> tuple[
+        ContactCandidateEpoch | None,
+        ContactCapacityWatermarks | None,
+        AdmissiblePathEvidence | None,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+        Array,
+    ]:
+        """Run the exact contact-free path & limit admissibility check for one segment."""
+
+        policy = self.policy
+        free_epoch: ContactCandidateEpoch | None = None
+        free_watermarks: ContactCapacityWatermarks | None = None
+        free_path: AdmissiblePathEvidence | None = None
+        search_ok = jnp.asarray(True)
+        narrow_ok = jnp.asarray(True)
+        free_path_ok = jnp.asarray(True)
+        initially_inadmissible = jnp.asarray(False)
+        invalid_geometry = jnp.asarray(False)
+        free_rows: ArticulatedRouteGeometry | None = None
+        if self.geometry is not None:
+            if self.scene is None:
+                raise RuntimeError("Contact geometry has no prepared scene.")
+            trajectory = self._trajectory(
+                start, free_velocity, step_size, jnp.asarray(0, dtype=jnp.int64)
+            )
+            free_epoch, free_watermarks = self._search(trajectory)
+            free_path = certify_admissible_path(
+                policy.path, self.scene, free_epoch, trajectory
+            )
+            source_rows = self.route_geometry(free_epoch, start)
+            free_rows = self.route_geometry(free_epoch, free_end)
+            search_ok = free_epoch.successful
+            narrow_ok = ~jnp.any(source_rows.failed) & source_rows.finite
+            free_path_ok = (
+                free_path.successful & ~jnp.any(free_rows.failed) & free_rows.finite
+            )
+            initially_inadmissible = free_path.status == int(
+                AdmissiblePathStatus.INITIALLY_INADMISSIBLE
+            )
+            invalid_geometry = (
+                free_path.status == int(AdmissiblePathStatus.INVALID_GEOMETRY)
+            ) | (free_path.status == int(AdmissiblePathStatus.NONFINITE_INPUT))
+        stop_initial_ok = jnp.asarray(True)
+        stop_free_ok = jnp.asarray(True)
+        stops_end = self.contact_capacity + self.stop_capacity
+        if self.stops is not None:
+            stop_tolerance = block_tolerance[self.contact_capacity : stops_end]
+            stop_initial_ok = jnp.all(
+                ~self.stops.row_valid | (self.stops.gaps(start) >= -stop_tolerance)
+            )
+            stop_free_ok = jnp.all(
+                ~self.stops.row_valid
+                | (self.stops.path_minimum_gaps(start, free_end) >= -stop_tolerance)
+            )
+        extra_cap = (
+            self.multidof_limit_capacity
+            + self.fixed_tendon_limit_capacity
+            + self.spatial_tendon_limit_capacity
+        )
+        if extra_cap > 0:
+            ex_tol = block_tolerance[stops_end:]
+            _, ex_v0, ex_g0, _, _, _ = self._block_arrays(None, start)
+            _, ex_vf, ex_gf, _, _, _ = self._block_arrays(None, free_end)
+            stop_initial_ok = stop_initial_ok & jnp.all(
+                ~ex_v0[self.stop_capacity :] | (ex_g0[self.stop_capacity :] >= -ex_tol)
+            )
+            stop_free_ok = stop_free_ok & jnp.all(
+                ~ex_vf[self.stop_capacity :] | (ex_gf[self.stop_capacity :] >= -ex_tol)
+            )
+        if self.block_count:
+            free_program, _ = self.program(
+                free_rows,
+                free_end,
+                start,
+                step_size,
+                free_velocity,
+                mass,
+                certificate,
+                inverse_mass_operator=inv_mass_op,
+            )
+            free_law_ok = certify_contact_cone_impulse(
+                free_program, zero_impulse
+            ).successful
+        else:
+            free_law_ok = jnp.asarray(True)
+        return (
+            free_epoch,
+            free_watermarks,
+            free_path,
+            search_ok,
+            narrow_ok,
+            free_path_ok,
+            initially_inadmissible,
+            invalid_geometry,
+            stop_initial_ok,
+            stop_free_ok,
+            free_law_ok,
+        )
+
+    def _segment_update_history(
+        self,
+        source: ArticulatedContactSource,
+        rows: ArticulatedRouteGeometry | None,
+        end: Array,
+        impulse: Array,
+        branch: Array,
+        physical: Array,
+        step_size: Array,
+        geometry_revision: Array,
+        material_revision: Array,
+        warm_history_successful: Array,
+        /,
+    ) -> tuple[ContactManifoldState | None, Array, Array, Array, Array, Array]:
+        """Update contact manifold history and unilateral stop branches for one segment."""
+
+        dtype = self.dtype
+        contacts = self.contact_capacity
+        stops_end = contacts + self.stop_capacity
+        history_ok = warm_history_successful
+        target_history = source.contact_history
+        activation = jnp.zeros((self.block_count,), dtype=jnp.bool_)
+        feature_margin = jnp.zeros((contacts,), dtype=dtype)
+        if rows is not None:
+            if source.contact_history is None:
+                raise ValueError("A contact source requires its complete history.")
+            transition = update_contact_manifold(
+                source.contact_history,
+                self._observation(
+                    rows, geometry_revision, material_revision, configuration=end
+                ),
+                policy=self.policy.manifold,
+            )
+            found, origin, _, _ = match_route_keys(
+                rows.route_keys.astype(jnp.int64),
+                rows.valid,
+                source.contact_history.route_keys,
+                source.contact_history.occupied,
+            )
+            inherited = jnp.where(
+                found,
+                source.contact_history.branch[origin],
+                int(ContactConeBranch.UNCLASSIFIED),
+            )
+            contact_branch_ = branch[:contacts]
+            new_active = _is_active(contact_branch_)
+            old_active = _is_active(inherited)
+            activation = activation.at[:contacts].set(
+                rows.valid & (new_active | old_active) & (contact_branch_ != inherited)
+            )
+            target_history = record_contact_response(
+                transition.candidate,
+                rows.route_keys.astype(jnp.int64),
+                impulse[:contacts, :3],
+                contact_branch_,
+                physical[:contacts, 1:3],
+                step_size=step_size,
+                valid=rows.valid,
+            )
+            history_ok = history_ok & transition.successful
+            feature_margin = rows.feature_margin
+        if self.stops is not None:
+            stop_branch = branch[contacts:stops_end]
+            activation = activation.at[contacts:stops_end].set(
+                self.stops.row_valid
+                & (_is_active(stop_branch) | _is_active(source.stop_branch))
+                & (stop_branch != source.stop_branch)
+            )
+            target_stop_impulse = impulse[contacts:stops_end, 0]
+            target_stop_branch = stop_branch.astype(jnp.int8)
+        else:
+            target_stop_impulse = source.stop_impulse
+            target_stop_branch = source.stop_branch
+        return (
+            target_history,
+            history_ok,
+            activation,
+            feature_margin,
+            target_stop_impulse,
+            target_stop_branch,
+        )
+
     def segment(
         self,
         source: ArticulatedContactSource,
@@ -2489,7 +3204,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         velocity0 = source.velocity
         winding = LiftedJointCoordinateState(source.winding)
         start = self.coordinates.lift(principal, winding)
-        effort, effort_ok = self.effort(actuation, velocity0)
+        effort, effort_ok = self.effort(actuation, velocity0, configuration=start)
         diag_aug = self._diagonal_augmentation(step_size)
         has_bilateral = self.loop_graph is not None or self.mimics is not None
         dynamics_q = start if has_bilateral else principal
@@ -2615,66 +3330,31 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         )
 
         # Exact contact-free attempt on the native smooth trajectory.
-        free_epoch: ContactCandidateEpoch | None = None
-        free_watermarks: ContactCapacityWatermarks | None = None
-        free_path: AdmissiblePathEvidence | None = None
-        search_ok = jnp.asarray(True)
-        narrow_ok = jnp.asarray(True)
-        free_path_ok = jnp.asarray(True)
-        initially_inadmissible = jnp.asarray(False)
-        invalid_geometry = jnp.asarray(False)
-        free_rows: ArticulatedRouteGeometry | None = None
-        if self.geometry is not None:
-            if self.scene is None:
-                raise RuntimeError("Contact geometry has no prepared scene.")
-            trajectory = self._trajectory(
-                start, free_velocity, step_size, jnp.asarray(0, dtype=jnp.int64)
-            )
-            free_epoch, free_watermarks = self._search(trajectory)
-            free_path = certify_admissible_path(
-                policy.path, self.scene, free_epoch, trajectory
-            )
-            source_rows = self.route_geometry(free_epoch, start)
-            free_rows = self.route_geometry(free_epoch, free_end)
-            search_ok = free_epoch.successful
-            narrow_ok = ~jnp.any(source_rows.failed) & source_rows.finite
-            free_path_ok = (
-                free_path.successful & ~jnp.any(free_rows.failed) & free_rows.finite
-            )
-            initially_inadmissible = free_path.status == int(
-                AdmissiblePathStatus.INITIALLY_INADMISSIBLE
-            )
-            invalid_geometry = (
-                free_path.status == int(AdmissiblePathStatus.INVALID_GEOMETRY)
-            ) | (free_path.status == int(AdmissiblePathStatus.NONFINITE_INPUT))
-        stop_initial_ok = jnp.asarray(True)
-        stop_free_ok = jnp.asarray(True)
-        if self.stops is not None:
-            stop_tolerance = block_tolerance[self.contact_capacity :]
-            stop_initial_ok = jnp.all(
-                ~self.stops.row_valid | (self.stops.gaps(start) >= -stop_tolerance)
-            )
-            stop_free_ok = jnp.all(
-                ~self.stops.row_valid
-                | (self.stops.path_minimum_gaps(start, free_end) >= -stop_tolerance)
-            )
-        zero_impulse = jnp.zeros((self.block_count, 3), dtype=dtype)
-        if self.block_count:
-            free_program, _ = self.program(
-                free_rows,
-                free_end,
-                start,
-                step_size,
-                free_velocity,
-                mass,
-                certificate,
-                inverse_mass_operator=inv_mass_op,
-            )
-            free_law_ok = certify_contact_cone_impulse(
-                free_program, zero_impulse
-            ).successful
-        else:
-            free_law_ok = jnp.asarray(True)
+        stops_end = self.contact_capacity + self.stop_capacity
+        zero_impulse = jnp.zeros((self.block_count, self.block_width), dtype=dtype)
+        (
+            free_epoch,
+            free_watermarks,
+            free_path,
+            search_ok,
+            narrow_ok,
+            free_path_ok,
+            initially_inadmissible,
+            invalid_geometry,
+            stop_initial_ok,
+            stop_free_ok,
+            free_law_ok,
+        ) = self._segment_free_bypass_attempt(
+            start,
+            free_end,
+            free_velocity,
+            step_size,
+            mass,
+            inv_mass_op,
+            certificate,
+            block_tolerance,
+            zero_impulse,
+        )
         terminal = (
             ~input_ok
             | ~dynamics_ok
@@ -2854,8 +3534,8 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
         else:
             branch = jnp.zeros((0,), dtype=jnp.int8)
             margin = jnp.zeros((0,), dtype=dtype)
-            physical = jnp.zeros((0, 3), dtype=dtype)
-            law = jnp.zeros((0, 3), dtype=dtype)
+            physical = jnp.zeros((0, self.block_width), dtype=dtype)
+            law = jnp.zeros((0, self.block_width), dtype=dtype)
             pullback = jnp.zeros_like(velocity1)
             keys = jnp.zeros((0,), dtype=jnp.int64)
             block_valid = jnp.zeros((0,), dtype=jnp.bool_)
@@ -2898,7 +3578,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             path_gaps = self.stops.path_minimum_gaps(start, end)
             stop_path_ok = jnp.all(
                 ~self.stops.row_valid
-                | (path_gaps >= -block_tolerance[self.contact_capacity :])
+                | (path_gaps >= -block_tolerance[self.contact_capacity : stops_end])
             )
             stop_path_gap = jnp.min(
                 jnp.where(self.stops.row_valid, path_gaps, jnp.inf), initial=jnp.inf
@@ -3016,60 +3696,25 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
 
         # Mechanical history: observe the accepted endpoint, record responses.
         contacts = self.contact_capacity
-        history_ok = root.warm_history_successful
-        target_history = source.contact_history
-        activation = jnp.zeros((self.block_count,), dtype=jnp.bool_)
-        feature_margin = jnp.zeros((contacts,), dtype=dtype)
-        if rows is not None:
-            if source.contact_history is None:
-                raise ValueError("A contact source requires its complete history.")
-            transition = update_contact_manifold(
-                source.contact_history,
-                self._observation(
-                    rows, geometry_revision, material_revision, configuration=end
-                ),
-                policy=policy.manifold,
-            )
-            found, origin, _, _ = match_route_keys(
-                rows.route_keys.astype(jnp.int64),
-                rows.valid,
-                source.contact_history.route_keys,
-                source.contact_history.occupied,
-            )
-            inherited = jnp.where(
-                found,
-                source.contact_history.branch[origin],
-                int(ContactConeBranch.UNCLASSIFIED),
-            )
-            contact_branch_ = branch[:contacts]
-            new_active = _is_active(contact_branch_)
-            old_active = _is_active(inherited)
-            activation = activation.at[:contacts].set(
-                rows.valid & (new_active | old_active) & (contact_branch_ != inherited)
-            )
-            target_history = record_contact_response(
-                transition.candidate,
-                rows.route_keys.astype(jnp.int64),
-                impulse[:contacts],
-                contact_branch_,
-                physical[:contacts, 1:],
-                step_size=step_size,
-                valid=rows.valid,
-            )
-            history_ok = history_ok & transition.successful
-            feature_margin = rows.feature_margin
-        if self.stops is not None:
-            stop_branch = branch[contacts:]
-            activation = activation.at[contacts:].set(
-                self.stops.row_valid
-                & (_is_active(stop_branch) | _is_active(source.stop_branch))
-                & (stop_branch != source.stop_branch)
-            )
-            target_stop_impulse = impulse[contacts:, 0]
-            target_stop_branch = stop_branch.astype(jnp.int8)
-        else:
-            target_stop_impulse = source.stop_impulse
-            target_stop_branch = source.stop_branch
+        (
+            target_history,
+            history_ok,
+            activation,
+            feature_margin,
+            target_stop_impulse,
+            target_stop_branch,
+        ) = self._segment_update_history(
+            source,
+            rows,
+            end,
+            impulse,
+            branch,
+            physical,
+            step_size,
+            geometry_revision,
+            material_revision,
+            root.warm_history_successful,
+        )
 
         finite = (
             jnp.all(jnp.isfinite(velocity1))
@@ -3520,7 +4165,7 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
                 source.winding.astype(start.dtype),
                 jnp.asarray(0.0, dtype=start.dtype),
             )
-            effort, _ = step.effort(actuation, velocity0)
+            effort, _ = step.effort(actuation, velocity0, configuration=start)
             diag_aug = step._diagonal_augmentation(step_size)
             has_bilateral = step.loop_graph is not None or step.mimics is not None
             dynamics_q = start if has_bilateral else principal
@@ -3723,7 +4368,15 @@ class PreparedArticulatedContactStep(StrictModule, NonTrainableState):
             law = operator.mv(velocity)
             law = law.at[:, 0].set(jnp.where(valid, gaps / step_size, law[:, 0]))
             cone = contact_cone_fixed_branch_residual(
-                fixed, scaled_impulse, scale[:, None] * law, friction
+                fixed,
+                scaled_impulse,
+                scale[:, None] * law,
+                friction,
+                torsional_friction=(
+                    step._torsional_friction_vector(rows, friction)
+                    if step.block_width == 4
+                    else None
+                ),
             )
             return jnp.concatenate((momentum, cone.reshape((-1,))))
 

@@ -40,6 +40,7 @@ from ..._identity import ExecutableSignature, NumericRevision, SemanticProvenanc
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._tree_math import tree_where
+from ...discretization.contact._search import ContactCandidateEpoch
 from ...discretization.particle._articulated_bilateral import BilateralSchurPolicy
 from ...discretization.particle._reduced_articulation import (
     PreparedReducedArticulation,
@@ -47,6 +48,7 @@ from ...discretization.particle._reduced_articulation import (
 from ...discretization.particle._rigid_joint_coordinates import (
     LiftedJointCoordinateState,
 )
+from ...discretization.particle._rigid_joint_laws import ElectromechanicalMotorLedger
 from ...dynamics import (
     AbstractDiscretePlant,
     PlantParameters,
@@ -58,6 +60,7 @@ from ...dynamics import (
 )
 from ...typing import ConvertibleToArray, parse
 from ..contact._articulated_step import (
+    _scene_participant,
     ArticulatedActuationMode,
     ArticulatedContactAdmissibility,
     ArticulatedContactSearchBackend,
@@ -69,6 +72,11 @@ from ..contact._articulated_step import (
 )
 from ..contact._manifold import ContactManifoldState
 from ..contact._participant_adapters import ArticulatedPrimitiveContactParticipant
+from ..contact._tgs_step import (
+    PreparedTGSArticulatedStep,
+    TemporalGaussSeidelPolicy,
+    TGSArticulatedStepResult,
+)
 from ..contact._velocity_step import (
     PreparedVelocityArticulatedStep,
     VelocityArticulatedStepResult,
@@ -82,13 +90,19 @@ from ._native_model import (
 
 
 type ArticulatedPlantStepPolicy = (
-    ArticulatedContactStepPolicy | VelocityLevelArticulatedStepPolicy
+    ArticulatedContactStepPolicy
+    | VelocityLevelArticulatedStepPolicy
+    | TemporalGaussSeidelPolicy
 )
 type PreparedPlantContactStep = (
-    PreparedArticulatedContactStep | PreparedVelocityArticulatedStep
+    PreparedArticulatedContactStep
+    | PreparedVelocityArticulatedStep
+    | PreparedTGSArticulatedStep
 )
 type ArticulatedPlantStepResult = (
-    ArticulatedContactStepResult | VelocityArticulatedStepResult
+    ArticulatedContactStepResult
+    | VelocityArticulatedStepResult
+    | TGSArticulatedStepResult
 )
 
 
@@ -110,11 +124,15 @@ def _resolve_plant_plan_policy_options(
 ) -> tuple[bool, BilateralSchurPolicy | None]:
     if not isinstance(
         step_policy,
-        (ArticulatedContactStepPolicy, VelocityLevelArticulatedStepPolicy),
+        (
+            ArticulatedContactStepPolicy,
+            VelocityLevelArticulatedStepPolicy,
+            TemporalGaussSeidelPolicy,
+        ),
     ):
         raise TypeError(
-            "step_policy must be ArticulatedContactStepPolicy or "
-            "VelocityLevelArticulatedStepPolicy."
+            "step_policy must be ArticulatedContactStepPolicy, "
+            "VelocityLevelArticulatedStepPolicy, or TemporalGaussSeidelPolicy."
         )
     if use_sparse_mass is not None and not isinstance(use_sparse_mass, bool):
         raise TypeError("use_sparse_mass must be a bool or None.")
@@ -134,6 +152,18 @@ def _resolve_plant_plan_policy_options(
                 "configure it on step_policy instead of NativeArticulatedPlantPlan."
             )
         return step_policy.use_sparse_mass, None
+    if isinstance(step_policy, TemporalGaussSeidelPolicy):
+        if use_sparse_mass is not None:
+            raise ValueError(
+                "TemporalGaussSeidelPolicy always uses sparse articulated mass; "
+                "omit use_sparse_mass on NativeArticulatedPlantPlan."
+            )
+        if bilateral_policy is not None:
+            raise ValueError(
+                "bilateral_policy is owned by TemporalGaussSeidelPolicy; "
+                "configure it on step_policy instead of NativeArticulatedPlantPlan."
+            )
+        return True, None
     return (False if use_sparse_mass is None else use_sparse_mass), bilateral_policy
 
 
@@ -183,6 +213,7 @@ class NativeArticulatedPlantPlan(StrictModule, NonTrainableState):
     gravity: Array
     initial_lifted_configuration: Array | None
     initial_velocity: Array | None
+    initial_motor_currents: Array | None
     bilateral_policy: BilateralSchurPolicy | None
     actuation_mode: ArticulatedActuationMode = eqx.field(static=True)
     case_ndim: int = eqx.field(static=True)
@@ -208,6 +239,7 @@ class NativeArticulatedPlantPlan(StrictModule, NonTrainableState):
         actuation_mode: ArticulatedActuationMode,
         initial_lifted_configuration: ConvertibleToArray | None = None,
         initial_velocity: ConvertibleToArray | None = None,
+        initial_motor_currents: ConvertibleToArray | None = None,
         case_ndim: int = 0,
         search_backend: ArticulatedContactSearchBackend = "exhaustive",
         activation_distance: float | None = None,
@@ -252,6 +284,11 @@ class NativeArticulatedPlantPlan(StrictModule, NonTrainableState):
         )
         self.initial_velocity = (
             None if initial_velocity is None else jnp.asarray(initial_velocity)
+        )
+        self.initial_motor_currents = (
+            None
+            if initial_motor_currents is None
+            else jnp.asarray(initial_motor_currents)
         )
         self.bilateral_policy = resolved_bilateral
         self.actuation_mode = ArticulatedActuationMode(actuation_mode)
@@ -304,6 +341,7 @@ class ArticulatedPlantState(StrictModule):
     sensors: ArticulatedPlantSensors
     geometry_revision: Array
     material_revision: Array
+    motor_currents: Array | None = None
 
     @property
     def mechanics(self) -> ArticulatedContactSource:
@@ -323,12 +361,26 @@ class ArticulatedPlantCommand(StrictModule):
     ``MAPPED_MOTORS``: actuator commands in model actuator-ID order.
     ``GENERALIZED_EFFORT``: generalized effort (N m hinge, N prismatic) in
     articulation velocity order.
+    ``motor_voltage_commands``: optional terminal voltage commands (V) when
+    the model declares ``electromechanical_motors``.
     """
 
     values: Array
+    motor_voltage_commands: Array | None = None
 
-    def __init__(self, values: ConvertibleToArray, /) -> None:
+    def __init__(
+        self,
+        values: ConvertibleToArray,
+        /,
+        *,
+        motor_voltage_commands: ConvertibleToArray | None = None,
+    ) -> None:
         self.values = jnp.asarray(values)
+        self.motor_voltage_commands = (
+            None
+            if motor_voltage_commands is None
+            else jnp.asarray(motor_voltage_commands)
+        )
 
 
 class ArticulatedPlantParameters(StrictModule):
@@ -394,6 +446,7 @@ class ArticulatedPlantStepEvidence(StrictModule):
     step: ArticulatedPlantStepResult
     revision_valid: Array
     plant_id: str = eqx.field(static=True)
+    motor_ledger: ElectromechanicalMotorLedger | None = None
 
 
 class ArticulatedPlantObservation(StrictModule):
@@ -415,6 +468,7 @@ class ArticulatedPlantObservation(StrictModule):
     sensor_epoch: Array
     fresh: Array
     finite: Array
+    motor_currents: Array | None = None
 
 
 class ArticulatedPlantRefreshResult(StrictModule):
@@ -491,12 +545,67 @@ def _resolve_plant_model(
     return prepared
 
 
+def _torsional_friction_table(
+    prepared: PreparedNativeRobotModel, plan: NativeArticulatedPlantPlan, /
+) -> np.ndarray | None:
+    collision = prepared.model.collision
+    if collision is None or not collision.materials.has_torsional_friction:
+        return None
+    if plan.route_capacities is None or sum(plan.route_capacities) == 0:
+        return None
+    material_ids = np.unique(
+        np.concatenate(
+            (
+                np.asarray(collision.material_ids, dtype=np.int64),
+                np.asarray(collision.plane_material_ids, dtype=np.int64),
+            )
+        )
+    )
+    return collision.materials.square_torsional_table(material_ids)
+
+
+def _validate_certified_step_laws(prepared: PreparedNativeRobotModel, /) -> None:
+    unsupported_laws = tuple(
+        name
+        for name, value in (
+            ("drives", prepared.prepared_drives),
+            ("joint_friction", prepared.prepared_joint_friction),
+            ("velocity_limits", prepared.prepared_velocity_limits),
+            ("multidof_drives", prepared.prepared_multidof_drives),
+            ("multidof_damping", prepared.prepared_multidof_damping),
+            ("multidof_friction", prepared.prepared_multidof_friction),
+            (
+                "multidof_velocity_limits",
+                prepared.prepared_multidof_velocity_limits,
+            ),
+            (
+                "electromechanical_motors",
+                prepared.prepared_electromechanical_motors,
+            ),
+        )
+        if value is not None
+    )
+    if unsupported_laws:
+        joined = " / ".join(unsupported_laws)
+        raise ValueError(
+            f"Model declares {joined}, which are not executed by certified "
+            "PreparedArticulatedContactStep; use VelocityLevelArticulatedStepPolicy "
+            "or TemporalGaussSeidelPolicy."
+        )
+
+
 def _prepare_plant_step(
     prepared: PreparedNativeRobotModel, plan: NativeArticulatedPlantPlan, /
 ) -> PreparedPlantContactStep:
     """Bind the model's owners and the plan's explicit search budgets to the step."""
 
     collision = prepared.model.collision
+    if collision is not None and collision.has_height_fields:
+        raise ValueError(
+            "Model declares static height_fields, which PreparedArticulatedPlant "
+            "does not yet execute in articulated contact steps; refusing to prevent "
+            "silent terrain fall-through."
+        )
     if collision is None and (
         plan.route_capacities is not None
         or plan.activation_distance is not None
@@ -512,23 +621,10 @@ def _prepare_plant_step(
     dynamic_friction = (
         None if materials is None else np.asarray(materials.dynamic_friction)
     )
+    torsional_friction = _torsional_friction_table(prepared, plan)
     match plan.step_policy:
         case ArticulatedContactStepPolicy() as certified_policy:
-            unsupported_laws = tuple(
-                name
-                for name, value in (
-                    ("drives", prepared.prepared_drives),
-                    ("joint_friction", prepared.prepared_joint_friction),
-                    ("velocity_limits", prepared.prepared_velocity_limits),
-                )
-                if value is not None
-            )
-            if unsupported_laws:
-                joined = " / ".join(unsupported_laws)
-                raise ValueError(
-                    f"Model declares {joined}, which are not executed by certified "
-                    "PreparedArticulatedContactStep; use VelocityLevelArticulatedStepPolicy."
-                )
+            _validate_certified_step_laws(prepared)
             return PreparedArticulatedContactStep(
                 prepared.articulation,
                 prepared.coordinates,
@@ -538,10 +634,14 @@ def _prepare_plant_step(
                 material_pairs=material_pairs,
                 static_friction=static_friction,
                 dynamic_friction=dynamic_friction,
+                torsional_friction=torsional_friction,
                 stops=prepared.stops,
                 motors=prepared.motors,
                 damping=prepared.damping,
                 armature=prepared.prepared_armature,
+                multidof_limits=prepared.prepared_multidof_limits,
+                fixed_tendons=prepared.prepared_fixed_tendons,
+                spatial_tendons=prepared.prepared_spatial_tendons,
                 loop_graph=prepared.prepared_loop_joints,
                 mimics=prepared.mimics,
                 bilateral_policy=plan.bilateral_policy,
@@ -563,6 +663,7 @@ def _prepare_plant_step(
                 material_pairs=material_pairs,
                 static_friction=static_friction,
                 dynamic_friction=dynamic_friction,
+                torsional_friction=torsional_friction,
                 stops=prepared.stops,
                 motors=prepared.motors,
                 damping=prepared.damping,
@@ -570,6 +671,14 @@ def _prepare_plant_step(
                 drives=prepared.prepared_drives,
                 joint_friction=prepared.prepared_joint_friction,
                 velocity_limits=prepared.prepared_velocity_limits,
+                multidof_limits=prepared.prepared_multidof_limits,
+                multidof_drives=prepared.prepared_multidof_drives,
+                multidof_damping=prepared.prepared_multidof_damping,
+                multidof_friction=prepared.prepared_multidof_friction,
+                multidof_velocity_limits=prepared.prepared_multidof_velocity_limits,
+                fixed_tendons=prepared.prepared_fixed_tendons,
+                spatial_tendons=prepared.prepared_spatial_tendons,
+                electromechanical_motors=prepared.prepared_electromechanical_motors,
                 loop_graph=prepared.prepared_loop_joints,
                 mimics=prepared.mimics,
                 search_backend=plan.search_backend,
@@ -579,6 +688,146 @@ def _prepare_plant_step(
                 maximum_traversal_visits=plan.maximum_traversal_visits,
                 history_capacity=plan.history_capacity,
             )
+        case TemporalGaussSeidelPolicy() as tgs_policy:
+            return PreparedTGSArticulatedStep(
+                prepared.articulation,
+                prepared.coordinates,
+                tgs_policy,
+                actuation_mode=plan.actuation_mode,
+                geometry=prepared.collision,
+                material_pairs=material_pairs,
+                static_friction=static_friction,
+                dynamic_friction=dynamic_friction,
+                torsional_friction=torsional_friction,
+                stops=prepared.stops,
+                motors=prepared.motors,
+                damping=prepared.damping,
+                armature=prepared.prepared_armature,
+                drives=prepared.prepared_drives,
+                joint_friction=prepared.prepared_joint_friction,
+                velocity_limits=prepared.prepared_velocity_limits,
+                multidof_limits=prepared.prepared_multidof_limits,
+                multidof_drives=prepared.prepared_multidof_drives,
+                multidof_damping=prepared.prepared_multidof_damping,
+                multidof_friction=prepared.prepared_multidof_friction,
+                multidof_velocity_limits=prepared.prepared_multidof_velocity_limits,
+                fixed_tendons=prepared.prepared_fixed_tendons,
+                spatial_tendons=prepared.prepared_spatial_tendons,
+                electromechanical_motors=prepared.prepared_electromechanical_motors,
+                loop_graph=prepared.prepared_loop_joints,
+                mimics=prepared.mimics,
+                search_backend=plan.search_backend,
+                route_capacities=plan.route_capacities,
+                activation_distance=plan.activation_distance,
+                envelope_radius=plan.envelope_radius,
+                maximum_traversal_visits=plan.maximum_traversal_visits,
+                history_capacity=plan.history_capacity,
+            )
+        case unknown:
+            assert_never(unknown)
+
+
+def _initial_motor_currents(
+    prepared: PreparedNativeRobotModel,
+    plan: NativeArticulatedPlantPlan,
+    dtype: np.dtype,
+    /,
+) -> Array | None:
+    em = prepared.prepared_electromechanical_motors
+    if em is None:
+        if plan.initial_motor_currents is not None:
+            raise ValueError(
+                "initial_motor_currents requires electromechanical_motors on the model."
+            )
+        return None
+    count = em.plan.count
+    if plan.initial_motor_currents is None:
+        return jnp.zeros((count,), dtype=dtype)
+    currents = np.asarray(plan.initial_motor_currents, dtype=dtype)
+    if currents.shape != (count,) or not np.all(np.isfinite(currents)):
+        raise ValueError(f"initial_motor_currents must be finite with shape ({count},).")
+    return jnp.asarray(currents, dtype=dtype)
+
+
+def _tgs_admissibility(
+    step: PreparedTGSArticulatedStep, source: ArticulatedContactSource, /
+) -> ArticulatedContactAdmissibility:
+    """Static finiteness, winding, search headroom, and gap checks for TGS steps."""
+
+    dtype = step.dtype
+    principal = source.configuration.astype(dtype)
+    winding = source.winding
+    lifted = step.coordinates.lift(principal, LiftedJointCoordinateState(winding))
+    _, _, in_range = step.coordinates.split(lifted)
+    principal_chart = jnp.all(
+        ~step.coordinates.hinge_mask
+        | (jnp.abs(principal) <= jnp.pi + step.coordinates.lift_resolution)
+    )
+    winding_valid = (
+        in_range
+        & principal_chart
+        & jnp.all(step.coordinates.hinge_mask | (winding == 0))
+        & jnp.all(jnp.abs(winding) <= step.coordinates.maximum_turns)
+    )
+    finite = jnp.all(jnp.isfinite(principal)) & jnp.all(jnp.isfinite(source.velocity))
+    epoch: ContactCandidateEpoch | None = None
+    contact_gap = jnp.asarray(jnp.inf, dtype=dtype)
+    search_ok = jnp.asarray(True)
+    narrow_ok = jnp.asarray(True)
+    if step.geometry is not None and step.scene is not None:
+        trajectory = _scene_participant(step.scene).trajectory(
+            lifted,
+            jnp.zeros_like(source.velocity, dtype=dtype),
+            jnp.asarray(1.0, dtype=dtype),
+            revision=jnp.asarray(0, dtype=jnp.int64),
+        )
+        epoch, watermarks = step._search(trajectory, None)
+        rows = step.route_geometry(epoch, lifted)
+        search_ok = (
+            epoch.successful & ~watermarks.any_overflow & ~watermarks.traversal_exhausted
+        )
+        narrow_ok = ~jnp.any(rows.failed) & rows.finite
+        contact_gap = jnp.min(jnp.where(rows.valid, rows.gap, jnp.inf), initial=jnp.inf)
+    stop_gap = jnp.asarray(jnp.inf, dtype=dtype)
+    if step.stops is not None:
+        gaps = step.stops.gaps(lifted)
+        stop_gap = jnp.min(
+            jnp.where(step.stops.row_valid, gaps, jnp.inf), initial=jnp.inf
+        )
+    status = jnp.asarray(int(ArticulatedContactStepStatus.SUCCESS), dtype=jnp.int32)
+    for ok_flag, code in (
+        (finite, ArticulatedContactStepStatus.INVALID_INPUT),
+        (winding_valid, ArticulatedContactStepStatus.WINDING_RANGE_EXCEEDED),
+        (search_ok, ArticulatedContactStepStatus.SEARCH_INCOMPLETE),
+        (narrow_ok, ArticulatedContactStepStatus.NARROW_PHASE_FAILED),
+    ):
+        status = jnp.where(
+            (status == int(ArticulatedContactStepStatus.SUCCESS)) & ~ok_flag,
+            jnp.asarray(int(code), dtype=jnp.int32),
+            status,
+        )
+    return ArticulatedContactAdmissibility(
+        epoch,
+        None,
+        contact_gap,
+        stop_gap,
+        winding_valid,
+        finite,
+        status == int(ArticulatedContactStepStatus.SUCCESS),
+        status,
+    )
+
+
+def _step_admissibility(
+    step: PreparedPlantContactStep, source: ArticulatedContactSource, /
+) -> ArticulatedContactAdmissibility:
+    match step:
+        case PreparedArticulatedContactStep() as certified_step:
+            return certified_step.admissibility(source)
+        case PreparedVelocityArticulatedStep() as velocity_step:
+            return velocity_step.admissibility(source)
+        case PreparedTGSArticulatedStep() as tgs_step:
+            return _tgs_admissibility(tgs_step, source)
         case unknown:
             assert_never(unknown)
 
@@ -889,8 +1138,36 @@ def _build_plant_identities(
                 "position_iterations": velocity_policy.position_iterations,
                 "cone_iterations": velocity_policy.cone_solver.maximum_iterations,
             }
+        case TemporalGaussSeidelPolicy() as tgs_policy:
+            law = "temporal-gauss-seidel-substepped-contact-coupled-stops"
+            numeric_extra = {"tgs_policy": tgs_policy.policy_id}
+            capacities = {
+                "contact_routes": step.contact_capacity,
+                "stop_rows": step.stop_capacity,
+                "history": step.history_capacity,
+                "substeps": tgs_policy.substeps,
+                "substep_pgs_iterations": tgs_policy.substep_pgs_iterations,
+                "velocity_iterations": tgs_policy.velocity_iterations,
+                "cone_iterations": tgs_policy.cone_solver.maximum_iterations,
+            }
         case unknown:
             assert_never(unknown)
+    has_extended_laws = any(
+        value is not None
+        for value in (
+            prepared.prepared_multidof_limits,
+            prepared.prepared_multidof_drives,
+            prepared.prepared_multidof_damping,
+            prepared.prepared_multidof_friction,
+            prepared.prepared_multidof_velocity_limits,
+            prepared.prepared_fixed_tendons,
+            prepared.prepared_spatial_tendons,
+            prepared.prepared_electromechanical_motors,
+        )
+    )
+    has_non_sphere_capsule = (
+        prepared.collision is not None and not prepared.collision.is_sphere_capsule_only
+    )
     profile = (
         "fixed-base-3d-scalar-joint-sphere-capsule-plane"
         if (
@@ -898,6 +1175,8 @@ def _build_plant_identities(
             and len(articulation.root_indices) == 1
             and prepared.prepared_loop_joints is None
             and prepared.mimics is None
+            and not has_extended_laws
+            and not has_non_sphere_capsule
         )
         else "generalized-3d-articulated-contact"
     )
@@ -933,16 +1212,21 @@ def _build_plant_identities(
     if plan.enable_parameter_overrides or plan.parameter_case_ndim > 0:
         algorithm_facts["parameter_schema"] = parameter_schema.content_id
         algorithm_facts["parameter_case_ndim"] = plan.parameter_case_ndim
+    shapes: dict[str, tuple[int, ...]] = {
+        "configuration": (articulation.nq,),
+        "velocity": (articulation.nv,),
+        "command": (step.actuation_size,),
+        "contact_blocks": (step.contact_capacity,),
+        "stop_rows": (step.stop_capacity,),
+        "history": (step.history_capacity,),
+        "frames": frame_shape,
+    }
+    if prepared.prepared_electromechanical_motors is not None:
+        shapes["motor_currents"] = (
+            prepared.prepared_electromechanical_motors.plan.count,
+        )
     signature = ExecutableSignature(
-        shapes={
-            "configuration": (articulation.nq,),
-            "velocity": (articulation.nv,),
-            "command": (step.actuation_size,),
-            "contact_blocks": (step.contact_capacity,),
-            "stop_rows": (step.stop_capacity,),
-            "history": (step.history_capacity,),
-            "frames": frame_shape,
-        },
+        shapes=shapes,
         dtypes={"mechanics": dtype, "winding": np.dtype(np.int32)},
         space_ids={
             "generalized_velocity": articulation.generalized_velocity_space.space_id,
@@ -995,6 +1279,7 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
         mode = plan.actuation_mode
         step = _prepare_plant_step(prepared, plan)
         mechanics = _initial_mechanics(prepared, step, plan, dtype)
+        motor_currents = _initial_motor_currents(prepared, plan, dtype)
         frame_bodies = _frame_body_indices(articulation, source.frames)
         # The remaining body assembles the complete payload, schemas and the
         # semantic/numeric/executable identity records; it is one record
@@ -1019,6 +1304,7 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             self._sensors(mechanics),
             jnp.asarray(plan.geometry_revision, dtype=jnp.int64),
             jnp.asarray(plan.material_revision, dtype=jnp.int64),
+            motor_currents,
         )
         parameters = _default_plant_parameters(plan, articulation, dtype)
         case_ndim = plan.case_ndim
@@ -1030,13 +1316,24 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             )
 
         state_schema = ArrayPyTreeSchema.from_tree(expanded(initial), case_ndim=case_ndim)
-        control_schema = (
-            None
-            if mode == ArticulatedActuationMode.AUTONOMOUS
-            else ArrayPyTreeSchema.from_tree(
-                expanded(ArticulatedPlantCommand(command)), case_ndim=case_ndim
+        has_em = prepared.prepared_electromechanical_motors is not None
+        if mode == ArticulatedActuationMode.AUTONOMOUS and not has_em:
+            control_schema: ArrayPyTreeSchema | None = None
+        else:
+            zero_voltage = (
+                None
+                if prepared.prepared_electromechanical_motors is None
+                else jnp.zeros(
+                    (prepared.prepared_electromechanical_motors.plan.count,),
+                    dtype=dtype,
+                )
             )
-        )
+            control_schema = ArrayPyTreeSchema.from_tree(
+                expanded(
+                    ArticulatedPlantCommand(command, motor_voltage_commands=zero_voltage)
+                ),
+                case_ndim=case_ndim,
+            )
         parameter_schema = ArrayPyTreeSchema.from_tree(
             expanded(parameters, param_case_ndim), case_ndim=param_case_ndim
         )
@@ -1209,7 +1506,9 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
         validated_params, per_case_params = self._validated_parameters(
             parameters, case_shape
         )
-        admissibility = self.contact_step.admissibility(self.initial_state.mechanics)
+        admissibility = _step_admissibility(
+            self.contact_step, self.initial_state.mechanics
+        )
         if per_case_params:
             params_valid = _casewise(
                 self._validate_reset_parameters_case,
@@ -1249,7 +1548,7 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
     def _transition(
         self,
         source: ArticulatedPlantState,
-        command: Array,
+        command_tree: ArticulatedPlantCommand,
         duration: Array,
         parameters: ArticulatedPlantParameters,
         /,
@@ -1265,6 +1564,8 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
         """Pure single-case transition of one complete payload."""
 
         plan = self.plan
+        command = command_tree.values
+        motor_voltage = command_tree.motor_voltage_commands
         revision_valid = (source.geometry_revision == plan.geometry_revision) & (
             source.material_revision == plan.material_revision
         )
@@ -1273,8 +1574,17 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             self.contact_step, parameters
         )
         result: ArticulatedPlantStepResult
+        candidate_motor_currents: Array | None = source.motor_currents
+        motor_ledger: ElectromechanicalMotorLedger | None = None
+        motor_ok = jnp.asarray(True, dtype=jnp.bool_)
+        em_motors = self.model.prepared_electromechanical_motors
         match active_step:
             case PreparedArticulatedContactStep() as certified_step:
+                if em_motors is not None:
+                    raise RuntimeError(
+                        "PreparedArticulatedContactStep does not execute "
+                        "electromechanical_motors."
+                    )
                 result = certified_step.step(
                     source.mechanics,
                     duration,
@@ -1289,9 +1599,49 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
                     command,
                     gravity,
                     duration,
+                    motor_voltage=motor_voltage,
+                    motor_current=source.motor_currents,
                     geometry_revision=source.geometry_revision,
                     material_revision=source.material_revision,
                 )
+                if (
+                    em_motors is not None
+                    and source.motor_currents is not None
+                    and motor_voltage is not None
+                ):
+                    em_step = em_motors.step_dynamic(
+                        source.motor_currents,
+                        motor_voltage,
+                        source.velocity,
+                        duration,
+                    )
+                    candidate_motor_currents = em_step.accepted_current_a.astype(
+                        source.motor_currents.dtype
+                    )
+                    motor_ledger = em_step.ledger
+                    motor_ok = em_step.successful
+            case PreparedTGSArticulatedStep() as tgs_step:
+                tgs_result = tgs_step.step(
+                    source.mechanics,
+                    command,
+                    gravity,
+                    duration,
+                    motor_voltage=motor_voltage,
+                    motor_current=source.motor_currents,
+                    geometry_revision=source.geometry_revision,
+                    material_revision=source.material_revision,
+                )
+                result = tgs_result
+                if (
+                    tgs_result.motor_currents is not None
+                    and source.motor_currents is not None
+                ):
+                    candidate_motor_currents = tgs_result.motor_currents.astype(
+                        source.motor_currents.dtype
+                    )
+                motor_ledger = tgs_result.motor_ledger
+                if motor_ledger is not None:
+                    motor_ok = motor_ledger.successful
             case unknown:
                 assert_never(unknown)
         mechanics = result.candidate
@@ -1309,19 +1659,22 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             self._sensors(mechanics),
             source.geometry_revision,
             source.material_revision,
+            candidate_motor_currents,
         )
-        successful = result.successful & revision_valid & params_valid
+        successful = result.successful & revision_valid & params_valid & motor_ok
         status = jnp.where(
             ~revision_valid,
             REVISION_MISMATCH_STATUS,
             jnp.where(
-                ~params_valid,
+                ~params_valid | (result.successful & ~motor_ok),
                 int(ArticulatedContactStepStatus.INVALID_INPUT),
                 result.status,
             ),
         ).astype(jnp.int32)
         accepted = tree_where(successful, candidate, source)
-        evidence = ArticulatedPlantStepEvidence(result, revision_valid, self.plant_id)
+        evidence = ArticulatedPlantStepEvidence(
+            result, revision_valid, self.plant_id, motor_ledger
+        )
         return (
             candidate,
             accepted,
@@ -1349,10 +1702,13 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             parameters, case_shape
         )
         dtype = self.contact_step.dtype
+        em_motors = self.model.prepared_electromechanical_motors
         if self.control_schema is None:
             if commands is not None:
                 raise TypeError("An autonomous native plant accepts no commands.")
-            command = jnp.zeros(case_shape + (0,), dtype=dtype)
+            command_tree = ArticulatedPlantCommand(
+                jnp.zeros(case_shape + (0,), dtype=dtype)
+            )
         else:
             if not isinstance(commands, ArticulatedPlantCommand):
                 raise TypeError("commands must be ArticulatedPlantCommand.")
@@ -1360,17 +1716,31 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
                 commands.values.astype(dtype),
                 case_shape + (self.contact_step.actuation_size,),
             )
+            motor_voltage: Array | None = None
+            if em_motors is not None:
+                if commands.motor_voltage_commands is None:
+                    raise TypeError(
+                        "Model declares electromechanical_motors; commands must supply "
+                        "motor_voltage_commands."
+                    )
+                motor_voltage = jnp.broadcast_to(
+                    commands.motor_voltage_commands.astype(dtype),
+                    case_shape + (em_motors.plan.count,),
+                )
+            command_tree = ArticulatedPlantCommand(
+                command, motor_voltage_commands=motor_voltage
+            )
         duration = jnp.broadcast_to(context.duration.astype(dtype), case_shape)
         if per_case_params:
             batched: tuple[PyTree[Any], ...] = (
                 source,
-                command,
+                command_tree,
                 duration,
                 validated_params,
             )
             shared: tuple[PyTree[Any], ...] = ()
         else:
-            batched = (source, command, duration)
+            batched = (source, command_tree, duration)
             shared = (validated_params,)
         candidate, accepted, attempted, successful, status, backend, evidence = _casewise(
             self._transition, case_shape, batched, shared
@@ -1396,6 +1766,8 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             & jnp.all(jnp.isfinite(payload.velocity))
             & jnp.all(jnp.isfinite(payload.sensors.frame_transforms))
         )
+        if payload.motor_currents is not None:
+            finite = finite & jnp.all(jnp.isfinite(payload.motor_currents))
         return ArticulatedPlantObservation(
             time,
             step_index,
@@ -1410,6 +1782,7 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             payload.sensor_epoch,
             payload.sensor_epoch == payload.epoch,
             finite,
+            payload.motor_currents,
         )
 
     def observe(self, state: PlantRuntimeState, /) -> ArticulatedPlantObservation:
@@ -1440,9 +1813,14 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
         Array,
         ArticulatedContactAdmissibility,
     ]:
-        admissibility = self.contact_step.admissibility(payload.mechanics)
+        admissibility = _step_admissibility(self.contact_step, payload.mechanics)
         revision_valid = (payload.geometry_revision == self.plan.geometry_revision) & (
             payload.material_revision == self.plan.material_revision
+        )
+        currents_finite = (
+            jnp.asarray(True, dtype=jnp.bool_)
+            if payload.motor_currents is None
+            else jnp.all(jnp.isfinite(payload.motor_currents))
         )
         candidate = ArticulatedPlantState(
             payload.configuration,
@@ -1457,10 +1835,17 @@ class PreparedArticulatedPlant(AbstractDiscretePlant, NonTrainableState):
             self._sensors(payload.mechanics),
             payload.geometry_revision,
             payload.material_revision,
+            payload.motor_currents,
         )
-        successful = admissibility.successful & revision_valid
+        successful = admissibility.successful & revision_valid & currents_finite
         status = jnp.where(
-            revision_valid, admissibility.status, REVISION_MISMATCH_STATUS
+            ~revision_valid,
+            REVISION_MISMATCH_STATUS,
+            jnp.where(
+                ~currents_finite,
+                int(ArticulatedContactStepStatus.INVALID_INPUT),
+                admissibility.status,
+            ),
         ).astype(jnp.int32)
         accepted = tree_where(successful, candidate, payload)
         return candidate, accepted, successful, status, admissibility

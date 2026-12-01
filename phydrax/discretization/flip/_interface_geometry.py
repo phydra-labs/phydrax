@@ -4,6 +4,9 @@
 
 from __future__ import annotations
 
+from itertools import product
+from math import ceil
+
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
@@ -16,6 +19,13 @@ from ..._trainable import NonTrainableState
 from ...typing import checked
 from .._tensor_support import PreparedTensorGrid
 from ..finite_volume._mac_interface_state import MACFreeSurfaceGeometryState
+from ..particle._surface_extraction import (
+    ExtractedSurfaceMesh,
+    PreparedSparseIsosurfaceExtraction,
+    SparseIsosurfaceExtractionPlan,
+    YuTurkAnisotropyPlan,
+)
+from ..spatial._halo_sparse_blocks import HaloSparseBlockTopologyState
 
 
 def _central(value: Array, axis: int, spacing: float, periodic: bool) -> Array:
@@ -222,4 +232,109 @@ class ParticleLevelSetPlan(StrictModule, NonTrainableState):
         )
 
 
-__all__ = ["MACFreeSurfaceGeometryState", "ParticleLevelSetPlan"]
+def _build_particle_halo_state(
+    plan: SparseIsosurfaceExtractionPlan,
+    positions: Array,
+    active_mask: Array,
+    /,
+) -> HaloSparseBlockTopologyState:
+    """Allocate sparse halo blocks covering every active particle's splat & MC stencil."""
+    halo_plan = plan.halo_plan
+    dtype = positions.dtype
+    lower = halo_plan.domain_lower(dtype=dtype)
+    spacing = halo_plan.voxel_spacing(dtype=dtype)
+    bx, by, bz = halo_plan.block_shape
+    gx, gy, gz = halo_plan.block_grid_shape
+
+    v_ijk = jnp.floor((positions - lower[None, :]) / spacing[None, :]).astype(jnp.int32)
+    b_shape = jnp.asarray((bx, by, bz), dtype=jnp.int32)
+    p_block = v_ijk // b_shape[None, :]
+    # Margin covers particle splatting radius, separable filter passes, and 1-voxel MC cells.
+    voxel_margin = plan.splat_half_width + len(plan.filter_ops) + 1
+    pad_axes = tuple(
+        min(max(1, int(ceil(voxel_margin / b_size))), g_size - 1)
+        for b_size, g_size in zip((bx, by, bz), (gx, gy, gz), strict=True)
+    )
+    offsets = jnp.asarray(
+        tuple(product(*(range(-pad, pad + 1) for pad in pad_axes))),
+        dtype=jnp.int32,
+    )
+    cand_blocks = p_block[:, None, :] + offsets[None, :, :]
+    in_bounds = (
+        active_mask[:, None]
+        & (cand_blocks[..., 0] >= jnp.asarray(0, dtype=jnp.int32))
+        & (cand_blocks[..., 0] < jnp.asarray(gx, dtype=jnp.int32))
+        & (cand_blocks[..., 1] >= jnp.asarray(0, dtype=jnp.int32))
+        & (cand_blocks[..., 1] < jnp.asarray(gy, dtype=jnp.int32))
+        & (cand_blocks[..., 2] >= jnp.asarray(0, dtype=jnp.int32))
+        & (cand_blocks[..., 2] < jnp.asarray(gz, dtype=jnp.int32))
+    )
+    return halo_plan.build_from_block_coordinates(
+        cand_blocks.reshape((-1, 3)),
+        in_bounds.reshape((-1,)),
+        boundary_mode=plan.boundary_mode,
+    )
+
+
+@checked
+def extract_flip_isosurface(
+    positions: ArrayLike,
+    active_mask: ArrayLike,
+    extraction_plan: SparseIsosurfaceExtractionPlan | PreparedSparseIsosurfaceExtraction,
+    /,
+    *,
+    anisotropy_plan: YuTurkAnisotropyPlan | None = None,
+    halo_state: HaloSparseBlockTopologyState | None = None,
+) -> ExtractedSurfaceMesh:
+    """Extract a sparse FLIP free-surface mesh via optional Yu-Turk anisotropy & MC/DC."""
+    pos = jnp.asarray(positions)
+    if pos.ndim != 2 or pos.shape[1] != 3:
+        raise ValueError(
+            f"positions must have shape (particle_count, 3); got {pos.shape}."
+        )
+    if jnp.issubdtype(pos.dtype, jnp.bool_) or jnp.issubdtype(
+        pos.dtype, jnp.complexfloating
+    ):
+        raise TypeError("positions must contain real numerical coordinates.")
+    if not jnp.issubdtype(pos.dtype, jnp.floating):
+        pos = pos.astype(jnp.float64)
+    active = jnp.asarray(active_mask, dtype=jnp.bool_)
+    if active.shape != (pos.shape[0],):
+        raise ValueError(
+            f"active_mask must have shape ({pos.shape[0]},); got {active.shape}."
+        )
+
+    if isinstance(extraction_plan, PreparedSparseIsosurfaceExtraction):
+        prepared = extraction_plan
+        plan = extraction_plan.plan
+    else:
+        plan = extraction_plan
+        prepared = extraction_plan.prepare()
+
+    anisotropy = (
+        None
+        if anisotropy_plan is None
+        else anisotropy_plan.evaluate(pos, active_mask=active)
+    )
+    splat_positions = pos if anisotropy is None else anisotropy.smoothed_positions
+    if halo_state is None:
+        resolved_halo = _build_particle_halo_state(plan, splat_positions, active)
+    else:
+        if halo_state.plan.plan_id != plan.halo_plan.plan_id:
+            raise ValueError("halo_state belongs to another HaloSparseBlockTopologyPlan.")
+        resolved_halo = halo_state
+
+    mesh, _ = prepared.extract_from_particles(
+        resolved_halo,
+        splat_positions,
+        active_mask=active,
+        anisotropy=anisotropy,
+    )
+    return mesh
+
+
+__all__ = [
+    "MACFreeSurfaceGeometryState",
+    "ParticleLevelSetPlan",
+    "extract_flip_isosurface",
+]

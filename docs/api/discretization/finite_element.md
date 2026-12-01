@@ -1144,3 +1144,81 @@ and 3D degree-2 rigid-mode certification, returning
 covariant mapping and native sparse metric/coordinate operators. The exact
 sequence and relative PEC restriction use the same exterior protocol as other
 form elements; material weights are separate from the metric pairing.
+
+## Deformable skinning and unified rigid/articulated attachments
+
+Barycentric tetrahedral skinning (`TetrahedralSkinningPlan`) and
+triangle-surface normal-offset skinning (`SurfaceSkinningPlan`) map coarse
+simulation vertices to finer render or collision meshes while guaranteeing exact
+virtual-work transpose force pullback (`pullback_skinned_forces`,
+`skinning_duality_evidence`). `UnifiedDeformableAttachmentPlan` binds arbitrary
+left/right combinations of world, rigid-body, reduced-articulation link,
+vertex, triangle-barycentric, and tetrahedron-barycentric anchors with
+mass-splitting XPBD/TGS projection and certified action–reaction duality. See
+the [XPBD deformables, skinning, and attachments guide](../../guides_xpbd_deformables.md).
+
+::: phydrax.discretization.fem.TetrahedralSkinningPlan
+
+---
+
+::: phydrax.discretization.fem.PreparedTetrahedralSkinning
+
+---
+
+::: phydrax.discretization.fem.SurfaceSkinningPlan
+
+---
+
+::: phydrax.discretization.fem.PreparedSurfaceSkinning
+
+---
+
+::: phydrax.discretization.fem.evaluate_skinned_positions
+
+---
+
+::: phydrax.discretization.fem.pullback_skinned_forces
+
+---
+
+::: phydrax.discretization.fem.compute_area_weighted_vertex_normals
+
+---
+
+::: phydrax.discretization.fem.skinning_duality_evidence
+
+---
+
+::: phydrax.discretization.fem.SkinningDualityEvidence
+
+---
+
+::: phydrax.discretization.fem.DeformableAttachmentAnchorKind
+
+---
+
+::: phydrax.discretization.fem.DeformableAttachmentAnchorSpec
+
+---
+
+::: phydrax.discretization.fem.UnifiedDeformableAttachmentPlan
+
+---
+
+::: phydrax.discretization.fem.PreparedUnifiedDeformableAttachment
+
+---
+
+::: phydrax.discretization.fem.UnifiedAttachmentSideState
+
+---
+
+::: phydrax.discretization.fem.UnifiedAttachmentSidePullback
+
+---
+
+::: phydrax.discretization.fem.UnifiedAttachmentProjectionResult
+
+---
+
+::: phydrax.discretization.fem.UnifiedAttachmentDualityEvidence

@@ -11,7 +11,6 @@ from math import isfinite
 from numbers import Integral
 
 import equinox as eqx
-import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -22,6 +21,10 @@ from phydrax.ein import contract
 from ..._fingerprint import canonical_fingerprint
 from ..._strict import StrictModule
 from ...discretization.particle import PreparedReducedArticulation
+from ...discretization.particle._articulated_kinematics import (
+    articulated_body_velocity_transpose,
+)
+from ...discretization.particle._rigid_body import quaternion_rotation_matrix
 from ...linalg import ArraySpace, FunctionLinearOperator
 from ...typing import checked
 
@@ -318,16 +321,89 @@ class PreparedFixedBodyRoute(StrictModule):
         """Return the matrix-free map from generalized velocity to route rate."""
 
         point = self._configuration(configuration)
-        source = ArraySpace((self.articulation.nv,), dtype=point.dtype)
-        target = ArraySpace((self.route_capacity,), dtype=point.dtype)
+        dtype = point.dtype
+        articulation = self.articulation
+        source = ArraySpace((articulation.nv,), dtype=dtype)
+        target = ArraySpace((self.route_capacity,), dtype=dtype)
+
+        position, orientation = articulation._poses(point)
+        rotations = quaternion_rotation_matrix(orientation)
+        body_idx = jnp.asarray(self.point_body_indices, dtype=jnp.int32)
+        world_offsets = contract(
+            "pij,pj->pi", rotations[body_idx], self.local_positions_m
+        )
+        world_points = position[body_idx] + world_offsets
+        start = jnp.asarray(self.segment_start_indices, dtype=jnp.int32)
+        stop = jnp.asarray(self.segment_stop_indices, dtype=jnp.int32)
+        owner = jnp.asarray(self.segment_route_indices, dtype=jnp.int32)
+        route_mask = jnp.asarray(self.plan.route_mask, dtype=jnp.bool_)
+
+        segment = world_points[stop] - world_points[start]
+        squared_length = jnp.sum(segment * segment, axis=-1)
+        min_sq = jnp.asarray(self.minimum_segment_length_m**2, dtype=dtype)
+        nondegenerate = squared_length > min_sq
+        one = jnp.asarray(1.0, dtype=dtype)
+        zero = jnp.asarray(0.0, dtype=dtype)
+        safe_length = jnp.sqrt(jnp.where(nondegenerate, squared_length, one))
+        active_segment = route_mask[owner] & nondegenerate
+        unit_directions = jnp.where(
+            active_segment[:, None], segment / safe_length[:, None], zero
+        )
+        capacity = articulation.graph.bodies.capacity
+        topology = articulation._kinematic_topology()
+        frames = None if articulation.is_scalar_fixed_tree else articulation.parent_frames
 
         def action(generalized_velocity: Array) -> Array:
-            return jax.jvp(self.lengths, (point,), (generalized_velocity,))[1]
+            twists = articulation._body_velocity_from_poses(
+                generalized_velocity,
+                position,
+                orientation,
+                configuration=point,
+            )
+            point_twists = twists[body_idx]
+            point_velocities = point_twists[:, :3] + jnp.cross(
+                point_twists[:, 3:], world_offsets
+            )
+            segment_rates = jnp.sum(
+                unit_directions * (point_velocities[stop] - point_velocities[start]),
+                axis=-1,
+            )
+            return (
+                jnp.zeros((self.route_capacity,), dtype=dtype)
+                .at[owner]
+                .add(segment_rates)
+            )
 
         def transpose_action(route_covector: Array) -> Array:
-            return jax.linear_transpose(
-                action, jnp.zeros((self.articulation.nv,), dtype=point.dtype)
-            )(route_covector)[0]
+            segment_forces = route_covector[owner, None] * unit_directions
+            point_forces = (
+                jnp.zeros((self.point_capacity, 3), dtype=dtype)
+                .at[stop]
+                .add(segment_forces)
+                .at[start]
+                .add(-segment_forces)
+            )
+            point_torques = jnp.cross(world_offsets, point_forces)
+            body_forces = (
+                jnp.zeros((capacity, 3), dtype=dtype).at[body_idx].add(point_forces)
+            )
+            body_torques = (
+                jnp.zeros((capacity, 3), dtype=dtype).at[body_idx].add(point_torques)
+            )
+            body_wrench = jnp.concatenate((body_forces, body_torques), axis=-1)
+            return articulated_body_velocity_transpose(
+                topology,
+                articulation.parent_axes,
+                articulation.parent_anchors,
+                position,
+                orientation,
+                body_wrench[None],
+                velocity_size=articulation.nv,
+                velocity_dtype=dtype,
+                frames=frames,
+                configuration=point,
+                child_anchors=articulation.child_anchors,
+            )[0]
 
         return FunctionLinearOperator(
             action,

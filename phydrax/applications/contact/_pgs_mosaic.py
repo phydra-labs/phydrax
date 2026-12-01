@@ -38,6 +38,16 @@ from jax.interpreters import ad, batching, mlir
 from jax.typing import ArrayLike, DTypeLike
 
 from ...backends._mosaic import lower_mosaic_or_reference
+from ...ein import contract
+from ...typing import parse
+from ._cone import _elliptic_friction_diagonal, ContactBlockLaw
+from ._cone_pgs import (
+    _solve_coulomb_general,
+    PGSLocalSolverKind,
+    solve_bilateral_block_subproblem,
+    solve_box_block_subproblem,
+    solve_elliptic_cone_block_subproblem,
+)
 
 
 if TYPE_CHECKING:
@@ -1251,6 +1261,722 @@ def _validate_pgs_operands(
     )
 
 
+_SUPPORTED_BLOCK_WIDTHS = (3, 4, 6)
+
+
+def _default_component_mask(law_kinds: Array, width: int, /) -> Array:
+    """Derive default ``(contacts, width)`` component masks from block laws."""
+    cols = jnp.arange(width, dtype=jnp.int32)[None, :]
+    is_normal = law_kinds == int(ContactBlockLaw.NORMAL_ONLY)
+    is_coulomb = law_kinds == int(ContactBlockLaw.COULOMB)
+    is_torsional = law_kinds == int(ContactBlockLaw.COULOMB_TORSIONAL)
+    active_width = jnp.where(
+        is_normal,
+        1,
+        jnp.where(
+            is_coulomb, min(3, width), jnp.where(is_torsional, min(4, width), width)
+        ),
+    )
+    return cols < active_width[:, None]
+
+
+def _project_general_block(
+    candidate: Array,
+    law_i: Array,
+    mask_i: Array,
+    mu_t_i: Array,
+    mu_comp_i: Array,
+    adhesion_i: Array,
+    box_lo_i: Array,
+    box_hi_i: Array,
+    /,
+) -> Array:
+    """Project an over-relaxed generalized block impulse onto its exact feasible set."""
+
+    width = candidate.shape[-1]
+    dtype = candidate.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    p_n = jnp.maximum(candidate[0], -adhesion_i)
+    s_n = p_n + adhesion_i
+    normal_proj = jnp.zeros((width,), dtype=dtype).at[0].set(p_n)
+    t1, t2 = _project_2d_disk_scalar(candidate[1], candidate[2], mu_t_i * s_n)
+    coulomb_proj = (
+        jnp.zeros((width,), dtype=dtype).at[0].set(p_n).at[1].set(t1).at[2].set(t2)
+    )
+    box_proj = jnp.clip(candidate, box_lo_i, box_hi_i)
+    is_coulomb = law_i == int(ContactBlockLaw.COULOMB)
+    is_bilateral = law_i == int(ContactBlockLaw.BILATERAL)
+    is_box = law_i == int(ContactBlockLaw.BOX)
+    proj = jnp.where(
+        is_coulomb,
+        coulomb_proj,
+        jnp.where(is_bilateral, candidate, jnp.where(is_box, box_proj, normal_proj)),
+    )
+    if width >= 4:
+        is_elliptic = (law_i == int(ContactBlockLaw.COULOMB_TORSIONAL)) | (
+            law_i == int(ContactBlockLaw.COULOMB_SPATIAL)
+        )
+        f_raw = candidate[1:]
+        f_mask = mask_i[1:] & (mu_comp_i > zero)
+        safe_mu = jnp.where(f_mask, mu_comp_i, one)
+        scaled = jnp.where(f_mask, f_raw / safe_mu, zero)
+        rho_sq = jnp.sum(scaled * scaled)
+        rho_pos = rho_sq > zero
+        rho = jnp.where(rho_pos, jnp.sqrt(jnp.where(rho_pos, rho_sq, one)), zero)
+        exceeds = rho > s_n
+        scale = jnp.where(
+            exceeds,
+            jnp.where((s_n > zero) & rho_pos, s_n / jnp.where(rho_pos, rho, one), zero),
+            one,
+        )
+        f_proj = jnp.where(f_mask, f_raw * scale, zero)
+        elliptic_proj = jnp.concatenate((p_n[None], f_proj), axis=0)
+        proj = jnp.where(is_elliptic, elliptic_proj, proj)
+    return proj
+
+
+def _general_block_local_solve(
+    G_i: Array,
+    r_i: Array,
+    p_old: Array,
+    law_i: Array,
+    mask_i: Array,
+    valid_i: Array,
+    mu_t_i: Array,
+    mu_comp_i: Array,
+    adhesion_i: Array,
+    box_lo_i: Array,
+    box_hi_i: Array,
+    omega: Array,
+    local_solver: PGSLocalSolverKind,
+    /,
+    *,
+    over_relaxed: bool = False,
+) -> Array:
+    """Solve one generalized padded block (width 3, 4, or 6) across all 6 laws."""
+    width = G_i.shape[-1]
+    dtype = G_i.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    g00 = jnp.maximum(G_i[0, 0], zero)
+    safe_g00 = jnp.where(g00 > zero, g00, jnp.asarray(1.0, dtype=dtype))
+    normal_sol = (
+        jnp.zeros((width,), dtype=dtype)
+        .at[0]
+        .set(jnp.maximum(-r_i[0] / safe_g00, -adhesion_i))
+    )
+    coulomb_sol = _solve_coulomb_general(
+        G_i,
+        r_i,
+        p_old,
+        mu_t_i,
+        adhesion_i,
+        mask_i,
+        mu_comp_i,
+        local_solver,
+        0.0,
+    )
+    bilateral_sol = solve_bilateral_block_subproblem(G_i, r_i, mask_i, regularization=0.0)
+    box_sol = solve_box_block_subproblem(
+        G_i, r_i, box_lo_i, box_hi_i, mask_i, regularization=0.0
+    )
+    is_coulomb = law_i == int(ContactBlockLaw.COULOMB)
+    is_bilateral = law_i == int(ContactBlockLaw.BILATERAL)
+    is_box = law_i == int(ContactBlockLaw.BOX)
+    sol = jnp.where(
+        is_coulomb,
+        coulomb_sol,
+        jnp.where(is_bilateral, bilateral_sol, jnp.where(is_box, box_sol, normal_sol)),
+    )
+    if width >= 4:
+        is_elliptic = (law_i == int(ContactBlockLaw.COULOMB_TORSIONAL)) | (
+            law_i == int(ContactBlockLaw.COULOMB_SPATIAL)
+        )
+        elliptic_sol = solve_elliptic_cone_block_subproblem(
+            G_i, r_i, mu_comp_i, adhesion_i, mask_i, regularization=0.0
+        )
+        sol = jnp.where(is_elliptic, elliptic_sol, sol)
+    relaxed = p_old + omega * (sol - p_old)
+    if over_relaxed:
+        relaxed = _project_general_block(
+            relaxed,
+            law_i,
+            mask_i,
+            mu_t_i,
+            mu_comp_i,
+            adhesion_i,
+            box_lo_i,
+            box_hi_i,
+        )
+    return jnp.where(mask_i & valid_i, relaxed, zero)
+
+
+def _pgs_whitened_general_stage(
+    masked_z: Array,
+    safe_dofs: Array,
+    diagonal_blocks: Array,
+    free_velocity: Array,
+    compliance: Array,
+    law_kinds: Array,
+    component_mask: Array,
+    friction_t: Array,
+    torsional_friction: Array,
+    rolling_friction: Array,
+    adhesion: Array,
+    box_lower: Array,
+    box_upper: Array,
+    valid: Array,
+    initial_impulse: Array,
+    block_order: Array,
+    slab_scale: Array,
+    schur_coupling: Array | None,
+    schur_solved: Array | None,
+    /,
+    *,
+    dof_count: int,
+    iterations: int,
+    relaxation: float,
+    regularization: float,
+    symmetric: bool,
+    local_solver: PGSLocalSolverKind,
+) -> tuple[Array, Array, Array]:
+    """Run one generalized whitened PGS stage supporting widths (3,4,6), mixed laws & Schur."""
+    contact_count, width, row_nnz = masked_z.shape
+    dtype = masked_z.dtype
+    reg = jnp.asarray(regularization, dtype=dtype)
+    omega = jnp.asarray(relaxation, dtype=dtype)
+    zero = jnp.asarray(0.0, dtype=dtype)
+    eye = jnp.eye(width, dtype=dtype)
+
+    has_dofs = dof_count > 0 and row_nnz > 0
+    has_schur = (
+        schur_coupling is not None
+        and schur_solved is not None
+        and schur_coupling.shape[2] > 0
+    )
+    r_b = 0 if (not has_schur or schur_coupling is None) else schur_coupling.shape[2]
+
+    impulse0 = jnp.where(component_mask & valid[:, None], initial_impulse, zero)
+    y0 = jnp.zeros((dof_count,), dtype=dtype)
+    if contact_count > 0 and has_dofs:
+        contrib = jnp.sum(masked_z * impulse0[:, :, None], axis=1)
+        y0 = y0.at[safe_dofs.reshape((-1,))].add(contrib.reshape((-1,)))
+    s0 = jnp.zeros((r_b,), dtype=dtype)
+    if contact_count > 0 and has_schur and schur_solved is not None:
+        s0 = contract("mwr,mw->r", schur_solved, impulse0)
+
+    if contact_count == 0 or iterations == 0 or block_order.shape[0] == 0:
+        return impulse0, y0, s0
+
+    mu_comp = _elliptic_friction_diagonal(
+        width,
+        law_kinds,
+        friction_t,
+        torsional_friction,
+        rolling_friction,
+    )
+    G_all = (
+        slab_scale[:, None, None] * diagonal_blocks
+        + compliance[:, :, None] * eye[None, :, :]
+        + reg * eye[None, :, :]
+    )
+    over_relaxed = relaxation > 1.0
+    pass_len = block_order.shape[0]
+
+    type _GenCarry = tuple[Array, Array, Array]
+
+    def update_block(idx: Array, carry: _GenCarry) -> _GenCarry:
+        p, y, s_bil = carry
+        p_old = p[idx]
+        z_i = masked_z[idx]
+        if has_dofs:
+            dofs_i = safe_dofs[idx]
+            zy_i = jnp.sum(z_i * y[dofs_i][None, :], axis=-1)
+        else:
+            zy_i = jnp.zeros((width,), dtype=dtype)
+        if has_schur and schur_coupling is not None:
+            zy_i = zy_i - contract("wr,r->w", schur_coupling[idx], s_bil)
+        w_i = free_velocity[idx] + compliance[idx] * p_old + zy_i
+        G_i = G_all[idx]
+        r_i = w_i - G_i @ p_old
+        p_new = _general_block_local_solve(
+            G_i,
+            r_i,
+            p_old,
+            law_kinds[idx],
+            component_mask[idx],
+            valid[idx],
+            friction_t[idx],
+            mu_comp[idx],
+            adhesion[idx],
+            box_lower[idx],
+            box_upper[idx],
+            omega,
+            local_solver,
+            over_relaxed=over_relaxed,
+        )
+        dp = p_new - p_old
+        if has_dofs:
+            y_next = y.at[safe_dofs[idx]].add(jnp.sum(z_i * dp[:, None], axis=0))
+        else:
+            y_next = y
+        if has_schur and schur_solved is not None:
+            s_next = s_bil + contract("wr,w->r", schur_solved[idx], dp)
+        else:
+            s_next = s_bil
+        return p.at[idx].set(p_new), y_next, s_next
+
+    def sweep(_: Array, carry: _GenCarry) -> _GenCarry:
+        def fwd_step(pos: Array, inner: _GenCarry) -> _GenCarry:
+            return update_block(block_order[pos], inner)
+
+        state = jax.lax.fori_loop(0, pass_len, fwd_step, carry)
+        if symmetric:
+
+            def rev_step(pos: Array, inner: _GenCarry) -> _GenCarry:
+                return update_block(block_order[pass_len - 1 - pos], inner)
+
+            state = jax.lax.fori_loop(0, pass_len, rev_step, state)
+        return state
+
+    return jax.lax.fori_loop(0, iterations, sweep, (impulse0, y0, s0))
+
+
+def _two_stage_sticking_mask(
+    w_raw: Array,
+    free_velocity: Array,
+    component_mask: Array,
+    valid: Array,
+    static_friction: Array,
+    torsional_friction: Array,
+    rolling_friction: Array,
+    /,
+) -> Array:
+    """Compute masked, unit-consistent ``[m/s]`` stick classification for 2-stage PGS."""
+
+    dtype = w_raw.dtype
+    width = w_raw.shape[-1]
+    zero = jnp.asarray(0.0, dtype=dtype)
+    one = jnp.asarray(1.0, dtype=dtype)
+    active_mask = component_mask & valid[:, None]
+    w_masked = jnp.where(active_mask, w_raw, zero)
+    free_masked = jnp.where(active_mask, free_velocity, zero)
+
+    ones_col = jnp.ones((w_raw.shape[0],), dtype=dtype)
+    safe_mu_s = jnp.where(static_friction > zero, static_friction, one)
+    r_spin = jnp.where(
+        static_friction > zero, torsional_friction / safe_mu_s, torsional_friction
+    )
+    r_roll = jnp.where(
+        static_friction > zero, rolling_friction / safe_mu_s, rolling_friction
+    )
+    scale_cols: list[Array] = [ones_col, ones_col, ones_col]
+    if width >= 4:
+        scale_cols.append(r_spin)
+    if width >= 6:
+        scale_cols.extend((r_roll, r_roll))
+    unit_scale = jnp.stack(scale_cols[:width], axis=-1)
+
+    w_scaled = w_masked * unit_scale
+    free_scaled = free_masked * unit_scale
+    tang_sq = jnp.sum(w_scaled[:, 1:] * w_scaled[:, 1:], axis=-1)
+    tang_slip = jnp.where(
+        tang_sq > zero, jnp.sqrt(jnp.where(tang_sq > zero, tang_sq, one)), zero
+    )
+    free_sq = jnp.sum(free_scaled * free_scaled, axis=-1)
+    free_mag = jnp.where(
+        free_sq > zero, jnp.sqrt(jnp.where(free_sq > zero, free_sq, one)), zero
+    )
+    slip_tol = jnp.asarray(1.0e-6, dtype=dtype) * (one + free_mag)
+    return tang_slip <= slip_tol
+
+
+def _pgs_whitened_general_world(
+    z_values: Array,
+    z_dofs: Array,
+    z_mask: Array,
+    diagonal_blocks: Array,
+    free_velocity: Array,
+    compliance: Array,
+    friction: Array,
+    adhesion: Array,
+    valid: Array,
+    initial_impulse: Array,
+    law_kinds: Array,
+    component_mask: Array,
+    box_lower: Array,
+    box_upper: Array,
+    static_friction: Array | None,
+    torsional_friction: Array,
+    rolling_friction: Array,
+    block_order: Array,
+    slab_scale: Array,
+    schur_coupling: Array | None,
+    schur_solved: Array | None,
+    /,
+    *,
+    dof_count: int,
+    iterations: int,
+    relaxation: float,
+    regularization: float,
+    symmetric: bool,
+    local_solver: PGSLocalSolverKind,
+) -> tuple[Array, Array]:
+    """Single-world generalized whitened PGS with optional 2-stage stick/slip."""
+    dtype = z_values.dtype
+    zero = jnp.asarray(0.0, dtype=dtype)
+    safe_dofs = jnp.clip(z_dofs, 0, max(dof_count - 1, 0))
+    active_entries = z_mask & valid[:, None]
+    masked_z = jnp.where(active_entries[:, None, :], z_values, zero)
+
+    if static_friction is None:
+        imp, mom, _s = _pgs_whitened_general_stage(
+            masked_z,
+            safe_dofs,
+            diagonal_blocks,
+            free_velocity,
+            compliance,
+            law_kinds,
+            component_mask,
+            friction,
+            torsional_friction,
+            rolling_friction,
+            adhesion,
+            box_lower,
+            box_upper,
+            valid,
+            initial_impulse,
+            block_order,
+            slab_scale,
+            schur_coupling,
+            schur_solved,
+            dof_count=dof_count,
+            iterations=iterations,
+            relaxation=relaxation,
+            regularization=regularization,
+            symmetric=symmetric,
+            local_solver=local_solver,
+        )
+        return imp, mom
+
+    is_frictional = (
+        (law_kinds == int(ContactBlockLaw.COULOMB))
+        | (law_kinds == int(ContactBlockLaw.COULOMB_TORSIONAL))
+        | (law_kinds == int(ContactBlockLaw.COULOMB_SPATIAL))
+    )
+    has_two_stage = jnp.any((static_friction > friction) & valid & is_frictional)
+
+    def two_stage_branch(_unused: None) -> tuple[Array, Array]:
+        p_st, y_st, s_st = _pgs_whitened_general_stage(
+            masked_z,
+            safe_dofs,
+            diagonal_blocks,
+            free_velocity,
+            compliance,
+            law_kinds,
+            component_mask,
+            static_friction,
+            torsional_friction,
+            rolling_friction,
+            adhesion,
+            box_lower,
+            box_upper,
+            valid,
+            initial_impulse,
+            block_order,
+            slab_scale,
+            schur_coupling,
+            schur_solved,
+            dof_count=dof_count,
+            iterations=iterations,
+            relaxation=relaxation,
+            regularization=regularization,
+            symmetric=symmetric,
+            local_solver=local_solver,
+        )
+        has_dofs = dof_count > 0 and masked_z.shape[2] > 0
+        zy = (
+            contract("mwk,mk->mw", masked_z, y_st[safe_dofs])
+            if (masked_z.shape[0] > 0 and has_dofs)
+            else jnp.zeros_like(free_velocity)
+        )
+        if schur_coupling is not None and schur_coupling.shape[2] > 0:
+            zy = zy - contract("mwr,r->mw", schur_coupling, s_st)
+        w_st = free_velocity + compliance * p_st + zy
+        sticking = _two_stage_sticking_mask(
+            w_st,
+            free_velocity,
+            component_mask,
+            valid,
+            static_friction,
+            torsional_friction,
+            rolling_friction,
+        )
+        selected_mu = jnp.where(sticking, static_friction, friction)
+        p_fin, y_fin, _s_fin = _pgs_whitened_general_stage(
+            masked_z,
+            safe_dofs,
+            diagonal_blocks,
+            free_velocity,
+            compliance,
+            law_kinds,
+            component_mask,
+            selected_mu,
+            torsional_friction,
+            rolling_friction,
+            adhesion,
+            box_lower,
+            box_upper,
+            valid,
+            p_st,
+            block_order,
+            slab_scale,
+            schur_coupling,
+            schur_solved,
+            dof_count=dof_count,
+            iterations=iterations,
+            relaxation=relaxation,
+            regularization=regularization,
+            symmetric=symmetric,
+            local_solver=local_solver,
+        )
+        return p_fin, y_fin
+
+    def single_stage_branch(_unused: None) -> tuple[Array, Array]:
+        p_fin, y_fin, _s_fin = _pgs_whitened_general_stage(
+            masked_z,
+            safe_dofs,
+            diagonal_blocks,
+            free_velocity,
+            compliance,
+            law_kinds,
+            component_mask,
+            friction,
+            torsional_friction,
+            rolling_friction,
+            adhesion,
+            box_lower,
+            box_upper,
+            valid,
+            initial_impulse,
+            block_order,
+            slab_scale,
+            schur_coupling,
+            schur_solved,
+            dof_count=dof_count,
+            iterations=iterations,
+            relaxation=relaxation,
+            regularization=regularization,
+            symmetric=symmetric,
+            local_solver=local_solver,
+        )
+        return p_fin, y_fin
+
+    return jax.lax.cond(has_two_stage, two_stage_branch, single_stage_branch, None)
+
+
+def _validate_general_pgs_operands(
+    z_values: ArrayLike,
+    z_dofs: ArrayLike,
+    z_mask: ArrayLike,
+    diagonal_blocks: ArrayLike,
+    free_velocity: ArrayLike,
+    compliance: ArrayLike,
+    friction: ArrayLike,
+    adhesion: ArrayLike,
+    valid: ArrayLike,
+    initial_impulse: ArrayLike,
+    /,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    int,
+    int,
+    np.dtype,
+]:
+    z_val = jnp.asarray(z_values)
+    if z_val.dtype == jnp.bool_ or jnp.issubdtype(z_val.dtype, jnp.complexfloating):
+        raise TypeError("z_values must have a real numeric dtype.")
+    if z_val.ndim != 3 or z_val.shape[1] not in _SUPPORTED_BLOCK_WIDTHS:
+        raise ValueError(
+            "z_values must have shape (contacts, width, row_nnz) with width in (3, 4, 6)."
+        )
+    dtype = np.dtype(
+        z_val.dtype if jnp.issubdtype(z_val.dtype, jnp.floating) else jnp.float64
+    )
+    contacts, width, row_nnz = z_val.shape
+    z_dofs_arr = jnp.asarray(z_dofs)
+    if not jnp.issubdtype(z_dofs_arr.dtype, jnp.integer):
+        raise TypeError("z_dofs must have an integer dtype.")
+    if z_dofs_arr.shape != (contacts, row_nnz):
+        raise ValueError(f"z_dofs must have shape {(contacts, row_nnz)}.")
+    return (
+        z_val.astype(dtype),
+        z_dofs_arr.astype(jnp.int32),
+        _validate_bool_operand(z_mask, (contacts, row_nnz), "z_mask"),
+        _validate_real_operand(
+            diagonal_blocks, (contacts, width, width), dtype, "diagonal_blocks"
+        ),
+        _validate_real_operand(free_velocity, (contacts, width), dtype, "free_velocity"),
+        _validate_real_operand(compliance, (contacts, width), dtype, "compliance"),
+        _validate_real_operand(friction, (contacts,), dtype, "friction"),
+        _validate_real_operand(adhesion, (contacts,), dtype, "adhesion"),
+        _validate_bool_operand(valid, (contacts,), "valid"),
+        _validate_real_operand(
+            initial_impulse, (contacts, width), dtype, "initial_impulse"
+        ),
+        contacts,
+        width,
+        dtype,
+    )
+
+
+def _normalize_general_pgs_options(
+    contacts: int,
+    width: int,
+    dtype: np.dtype,
+    *,
+    law_kinds: ArrayLike | None,
+    component_mask: ArrayLike | None,
+    box_lower: ArrayLike | None,
+    box_upper: ArrayLike | None,
+    static_friction: ArrayLike | None,
+    torsional_friction: ArrayLike | None,
+    rolling_friction: ArrayLike | None,
+    block_order: ArrayLike | None,
+    slab_scale: ArrayLike | None,
+    schur_coupling: ArrayLike | None,
+    schur_solved: ArrayLike | None,
+) -> tuple[
+    Array,
+    Array,
+    Array,
+    Array,
+    Array | None,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array | None,
+    Array | None,
+]:
+    """Validate and materialize optional generalized PGS block-law arrays."""
+
+    if law_kinds is None:
+        laws = jnp.full((contacts,), int(ContactBlockLaw.COULOMB), dtype=jnp.int8)
+    else:
+        laws = jnp.asarray(law_kinds, dtype=jnp.int8)
+        if laws.shape != (contacts,):
+            raise ValueError(f"law_kinds must have shape {(contacts,)}.")
+    if component_mask is None:
+        comp_mask = _default_component_mask(laws, width)
+    else:
+        comp_mask = _validate_bool_operand(
+            component_mask, (contacts, width), "component_mask"
+        )
+    lo_arr = (
+        jnp.full((contacts, width), -jnp.inf, dtype=dtype)
+        if box_lower is None
+        else _validate_real_operand(box_lower, (contacts, width), dtype, "box_lower")
+    )
+    hi_arr = (
+        jnp.full((contacts, width), jnp.inf, dtype=dtype)
+        if box_upper is None
+        else _validate_real_operand(box_upper, (contacts, width), dtype, "box_upper")
+    )
+    static_arr = (
+        None
+        if static_friction is None
+        else _validate_real_operand(
+            static_friction, (contacts,), dtype, "static_friction"
+        )
+    )
+    tors_arr = (
+        jnp.zeros((contacts,), dtype=dtype)
+        if torsional_friction is None
+        else _validate_real_operand(
+            torsional_friction, (contacts,), dtype, "torsional_friction"
+        )
+    )
+    roll_arr = (
+        jnp.zeros((contacts,), dtype=dtype)
+        if rolling_friction is None
+        else _validate_real_operand(
+            rolling_friction, (contacts,), dtype, "rolling_friction"
+        )
+    )
+    if block_order is None:
+        order_arr = jnp.arange(contacts, dtype=jnp.int32)
+    else:
+        order_arr = jnp.asarray(block_order, dtype=jnp.int32)
+        if order_arr.ndim != 1:
+            raise ValueError("block_order must be a 1D integer array.")
+    if slab_scale is None:
+        slab_arr = jnp.ones((contacts,), dtype=dtype)
+    else:
+        slab_arr = jnp.maximum(
+            _validate_real_operand(slab_scale, (contacts,), dtype, "slab_scale"),
+            jnp.asarray(1.0, dtype=dtype),
+        )
+    if (schur_coupling is None) != (schur_solved is None):
+        raise ValueError(
+            "schur_coupling and schur_solved must be both provided or both None."
+        )
+    schur_u: Array | None = None
+    schur_s: Array | None = None
+    if schur_coupling is not None and schur_solved is not None:
+        schur_u = jnp.asarray(schur_coupling, dtype=dtype)
+        schur_s = jnp.asarray(schur_solved, dtype=dtype)
+        if schur_u.ndim != 3 or schur_u.shape[:2] != (contacts, width):
+            raise ValueError(
+                f"schur_coupling must have shape ({contacts}, {width}, bilateral_rows)."
+            )
+        if schur_s.shape != schur_u.shape:
+            raise ValueError("schur_solved must match schur_coupling shape.")
+    return (
+        laws,
+        comp_mask,
+        lo_arr,
+        hi_arr,
+        static_arr,
+        tors_arr,
+        roll_arr,
+        order_arr,
+        slab_arr,
+        schur_u,
+        schur_s,
+    )
+
+
+def _validate_pgs_sweep_controls(
+    dof_count: int,
+    iterations: int,
+    relaxation: float,
+    regularization: float,
+    local_solver: PGSLocalSolverKind,
+    /,
+) -> tuple[float, float, PGSLocalSolverKind]:
+    if isinstance(dof_count, bool) or not isinstance(dof_count, int) or dof_count < 0:
+        raise ValueError("dof_count must be a nonnegative integer.")
+    if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 0:
+        raise ValueError("iterations must be a nonnegative integer.")
+    omega = float(relaxation)
+    reg = float(regularization)
+    if not (math.isfinite(omega) and 0.0 < omega < 2.0):
+        raise ValueError("relaxation must lie in (0, 2).")
+    if not (math.isfinite(reg) and reg > 0.0):
+        raise ValueError("regularization must be finite and positive.")
+    return omega, reg, parse(local_solver, PGSLocalSolverKind, "local_solver")
+
+
 def pgs_whitened_sweep(
     z_values: ArrayLike,
     z_dofs: ArrayLike,
@@ -1269,19 +1995,78 @@ def pgs_whitened_sweep(
     relaxation: float = 1.0,
     regularization: float = 1.0e-12,
     symmetric: bool = False,
+    law_kinds: ArrayLike | None = None,
+    component_mask: ArrayLike | None = None,
+    box_lower: ArrayLike | None = None,
+    box_upper: ArrayLike | None = None,
+    static_friction: ArrayLike | None = None,
+    torsional_friction: ArrayLike | None = None,
+    rolling_friction: ArrayLike | None = None,
+    block_order: ArrayLike | None = None,
+    slab_scale: ArrayLike | None = None,
+    schur_coupling: ArrayLike | None = None,
+    schur_solved: ArrayLike | None = None,
+    local_solver: PGSLocalSolverKind = "split-2d-disk",
 ) -> tuple[Array, Array]:
-    """Run one single-world (vmap-friendly) whitened Matrix-Free Block-PGS solve."""
-    if isinstance(dof_count, bool) or not isinstance(dof_count, int) or dof_count < 0:
-        raise ValueError("dof_count must be a nonnegative integer.")
-    if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations < 0:
-        raise ValueError("iterations must be a nonnegative integer.")
-    omega = float(relaxation)
-    reg = float(regularization)
-    if not (math.isfinite(omega) and 0.0 < omega < 2.0):
-        raise ValueError("relaxation must lie in (0, 2).")
-    if not (math.isfinite(reg) and reg > 0.0):
-        raise ValueError("regularization must be finite and positive.")
-    operands = _validate_pgs_operands(
+    """Run one single-world (vmap-friendly) whitened Matrix-Free Block-PGS solve.
+
+    Pure width-3 Coulomb ``split-2d-disk`` calls without generalized options
+    bind the dedicated Mosaic GPU primitive ``_pgs_whitened_p`` directly;
+    ``coupled-3d`` / ``elliptic`` local solvers, mixed laws, widths in
+    ``(3, 4, 6)``, two-stage static/dynamic friction, staged block orders,
+    Tonge active-slab scaling, and Woodbury bilateral Schur coupling dispatch
+    deterministically to the exact smooth-differentiable generalized whitened
+    PGS kernel.
+    """
+    omega, reg, local_solver_ = _validate_pgs_sweep_controls(
+        dof_count, iterations, relaxation, regularization, local_solver
+    )
+    z_shape = jnp.asarray(z_values).shape
+    is_general = (
+        local_solver_ != "split-2d-disk"
+        or any(
+            opt is not None
+            for opt in (
+                law_kinds,
+                component_mask,
+                box_lower,
+                box_upper,
+                static_friction,
+                torsional_friction,
+                rolling_friction,
+                block_order,
+                slab_scale,
+                schur_coupling,
+                schur_solved,
+            )
+        )
+        or len(z_shape) != 3
+        or z_shape[1] != 3
+    )
+    if not is_general:
+        operands = _validate_pgs_operands(
+            z_values,
+            z_dofs,
+            z_mask,
+            diagonal_blocks,
+            free_velocity,
+            compliance,
+            friction,
+            adhesion,
+            valid,
+            initial_impulse,
+        )
+        imp, mom = _pgs_whitened_p.bind(
+            *operands,
+            dof_count=dof_count,
+            iterations=iterations,
+            relaxation=omega,
+            regularization=reg,
+            symmetric=bool(symmetric),
+        )
+        return imp[0], mom[0]
+
+    base = _validate_general_pgs_operands(
         z_values,
         z_dofs,
         z_mask,
@@ -1293,15 +2078,33 @@ def pgs_whitened_sweep(
         valid,
         initial_impulse,
     )
-    imp, mom = _pgs_whitened_p.bind(
-        *operands,
+    contacts, width, dtype = base[10], base[11], base[12]
+    opts = _normalize_general_pgs_options(
+        contacts,
+        width,
+        dtype,
+        law_kinds=law_kinds,
+        component_mask=component_mask,
+        box_lower=box_lower,
+        box_upper=box_upper,
+        static_friction=static_friction,
+        torsional_friction=torsional_friction,
+        rolling_friction=rolling_friction,
+        block_order=block_order,
+        slab_scale=slab_scale,
+        schur_coupling=schur_coupling,
+        schur_solved=schur_solved,
+    )
+    return _pgs_whitened_general_world(
+        *base[:10],
+        *opts,
         dof_count=dof_count,
         iterations=iterations,
         relaxation=omega,
         regularization=reg,
         symmetric=bool(symmetric),
+        local_solver=local_solver_,
     )
-    return imp[0], mom[0]
 
 
 __all__ = ["pgs_whitened_sweep"]

@@ -735,3 +735,40 @@ def test_velocity_step_winding_refusal_mosaic_gates_patches_and_energy_defect() 
     assert not bool(ov_res.successful)
     assert int(ov_res.status) == int(VelocityLevelArticulatedStepStatus.NONFINITE_OUTPUT)
     assert int(ov_res.accepted.winding[0]) == 1
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("use_sparse_mass", [True, False], ids=["whitened", "probed"])
+def test_velocity_step_patch_anchor_sor_relaxation_preserves_friction_cone(
+    use_sparse_mass: bool,
+) -> None:
+    radius = 0.05
+    mu = 0.4
+    dt = 0.01
+    policy = VelocityLevelArticulatedStepPolicy(
+        position_iterations=4,
+        velocity_iterations=10,
+        cone_solver=MatrixFreePGSContactSolverPlan(
+            maximum_iterations=10,
+            relaxation=1.6,
+            local_solver="split-2d-disk",
+            sweep_order="gauss-seidel",
+        ),
+        friction_patches=ContactFrictionPatchPolicy(max_patches=8),
+        use_sparse_mass=use_sparse_mass,
+    )
+    step = _floating_sphere_step(
+        policy,
+        radius=radius,
+        multi_sphere_foot=True,
+        static_friction=mu,
+        dynamic_friction=mu,
+    )
+    src = _free_source(step, (0.0, 0.0, radius), (3.0, -1.5, -0.5, 0.0, 0.0, 2.0))
+    res = step.step(src, jnp.zeros((0,)), standard_gravity(), dt)
+    assert bool(res.successful)
+    assert int(res.evidence.patch_count) == 1
+    total_pn = float(jnp.sum(res.contact_impulses[:, 0]))
+    total_pt = float(jnp.linalg.norm(jnp.sum(res.contact_impulses[:, 1:3], axis=0)))
+    assert total_pn > 0.0
+    assert total_pt <= mu * total_pn + 1.0e-9
