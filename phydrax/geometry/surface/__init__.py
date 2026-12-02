@@ -46,6 +46,16 @@ _EXPORT_GROUPS = (
         ),
     ),
     (
+        "._conditioning",
+        (
+            "MeshConditioningEvidence",
+            "MeshConditioningPolicy",
+            "condition_surface_for_wave_propagation",
+            "condition_triangles_for_wave_propagation",
+            "extrude_footprint_surface",
+        ),
+    ),
+    (
         "._g1_multipatch",
         (
             "BiquinticGluingBasis",
@@ -161,6 +171,13 @@ from ._model import SurfaceModel, SurfaceRealization
 
 
 if TYPE_CHECKING:
+    from ._conditioning import (
+        condition_surface_for_wave_propagation as condition_surface_for_wave_propagation,
+        condition_triangles_for_wave_propagation as condition_triangles_for_wave_propagation,
+        extrude_footprint_surface as extrude_footprint_surface,
+        MeshConditioningEvidence as MeshConditioningEvidence,
+        MeshConditioningPolicy as MeshConditioningPolicy,
+    )
     from ._selectors import (
         map_quadrature_to_surface_selection as map_quadrature_to_surface_selection,
         select_surface_facets_by_box as select_surface_facets_by_box,

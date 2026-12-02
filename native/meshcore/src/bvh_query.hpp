@@ -97,4 +97,35 @@ int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes,
                            int64_t count, const double* points, int32_t capacity,
                            const LocateOutput& output, int32_t parallelism);
 
+struct RayQueryConfig {
+  bool any_hit;
+  int32_t stack_capacity;
+  int32_t max_traversal_steps;
+  double determinant_tolerance;
+  double barycentric_tolerance;
+  double forward_tolerance;
+  double tie_tolerance;
+};
+
+struct RayOutput {
+  int32_t* triangles;
+  int32_t* entity_ids;
+  double* distances;
+  double* points;
+  double* barycentric;
+  double* normals;
+  uint8_t* front_facing;
+  int32_t* tie_count;
+  double* uniqueness_margin;
+  int32_t* traversal_steps;
+  int32_t* triangle_tests;
+  int32_t* status;
+};
+
+int32_t triangle_ray_intersect(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup,
+                               const int32_t* entity_ids, int64_t count, const double* origins,
+                               const double* directions, const double* max_distances,
+                               const RayQueryConfig& config, const RayOutput& output,
+                               int32_t parallelism);
+
 }  // namespace phx::mc::bvh

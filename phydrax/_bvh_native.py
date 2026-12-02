@@ -509,14 +509,223 @@ class AffineTetrahedronLocator:
         )
 
 
+class TriangleRayHits(NamedTuple):
+    """Native oriented-triangle ray intersection results and traversal evidence."""
+
+    triangles: np.ndarray
+    entity_ids: np.ndarray
+    distances: np.ndarray
+    points: np.ndarray
+    barycentric: np.ndarray
+    normals: np.ndarray
+    front_facing: np.ndarray
+    tie_count: np.ndarray
+    uniqueness_margin: np.ndarray
+    traversal_steps: np.ndarray
+    triangle_tests: np.ndarray
+    status: np.ndarray
+
+
+def _validate_ray_entity_ids(
+    entity_ids: np.ndarray | None, face_count: int, /
+) -> np.ndarray | None:
+    if entity_ids is None:
+        return None
+    raw = np.asarray(entity_ids)
+    if np.issubdtype(raw.dtype, np.bool_) or not np.issubdtype(raw.dtype, np.integer):
+        raise TypeError("entity_ids must be an integer array.")
+    if raw.shape != (face_count,):
+        raise ValueError("entity_ids must have shape (faces,).")
+    if raw.size:
+        if raw.dtype.kind == "i" and np.any(raw < 0):
+            raise ValueError("entity_ids must be non-negative.")
+        if np.any(raw > int(np.iinfo(np.int32).max)):
+            raise OverflowError("entity_ids exceed the native int32 range.")
+    return np.ascontiguousarray(raw, dtype=np.int32)
+
+
+def _validate_ray_parameters(
+    any_hit: bool,
+    stack_capacity: int,
+    max_traversal_steps: int,
+    determinant_tolerance: float,
+    barycentric_tolerance: float,
+    forward_tolerance: float,
+    tie_tolerance: float,
+    parallelism: int | None,
+    /,
+) -> tuple[int, int, int, float, float, float, float, int]:
+    from ._exact_kernels import exact_kernel_parallelism
+
+    if not isinstance(any_hit, bool):
+        raise TypeError("any_hit must be a bool.")
+    for name, value in (
+        ("stack_capacity", stack_capacity),
+        ("max_traversal_steps", max_traversal_steps),
+    ):
+        if isinstance(value, bool) or not isinstance(value, (int, np.integer)):
+            raise TypeError(f"{name} must be an integer.")
+    stack_cap = int(stack_capacity)
+    max_steps = int(max_traversal_steps)
+    if stack_cap < 1 or stack_cap > int(np.iinfo(np.int32).max):
+        raise ValueError("stack_capacity must lie in [1, int32.max].")
+    if max_steps < 0 or max_steps > int(np.iinfo(np.int32).max):
+        raise ValueError("max_traversal_steps must lie in [0, int32.max].")
+    det_tol = float(determinant_tolerance)
+    bary_tol = float(barycentric_tolerance)
+    fwd_tol = float(forward_tolerance)
+    tie_tol = float(tie_tolerance)
+    if not np.isfinite(det_tol) or det_tol <= 0.0:
+        raise ValueError("determinant_tolerance must be finite and positive.")
+    if any(not np.isfinite(v) or v < 0.0 for v in (bary_tol, fwd_tol, tie_tol)):
+        raise ValueError("Ray tolerances must be finite and non-negative.")
+    if parallelism is None:
+        workers = exact_kernel_parallelism()
+    else:
+        if isinstance(parallelism, bool) or not isinstance(
+            parallelism, (int, np.integer)
+        ):
+            raise TypeError("parallelism must be an integer.")
+        workers = int(parallelism)
+        if workers < 1 or workers > int(np.iinfo(np.int32).max):
+            raise ValueError("parallelism must be positive and fit in int32.")
+    return (
+        1 if any_hit else 0,
+        stack_cap,
+        max_steps,
+        det_tol,
+        bary_tol,
+        fwd_tol,
+        tie_tol,
+        workers,
+    )
+
+
+def triangle_ray_intersect(
+    tree: HostTree,
+    vertices: np.ndarray,
+    triangles: np.ndarray,
+    origins: np.ndarray,
+    directions: np.ndarray,
+    max_distances: np.ndarray | None = None,
+    /,
+    *,
+    entity_ids: np.ndarray | None = None,
+    any_hit: bool = False,
+    stack_capacity: int = 64,
+    max_traversal_steps: int = 0,
+    determinant_tolerance: float = 1e-12,
+    barycentric_tolerance: float = 1e-10,
+    forward_tolerance: float = 1e-9,
+    tie_tolerance: float = 1e-9,
+    parallelism: int | None = None,
+) -> TriangleRayHits:
+    """Native BVH ray intersection over oriented triangles in binary64."""
+    view, arrays = tree_view(tree, point_query=True)
+    vertex_values, face_values = _simplices(vertices, triangles, 3, tree[6].shape[0])
+    entity_values = _validate_ray_entity_ids(entity_ids, face_values.shape[0])
+    origin_values = _points(origins)
+    direction_values = _points(directions)
+    if direction_values.shape != origin_values.shape:
+        raise ValueError("origins and directions must share shape (queries, 3).")
+    count = origin_values.shape[0]
+    max_dist_values: np.ndarray | None = None
+    if max_distances is not None:
+        max_dist_values = np.ascontiguousarray(max_distances, dtype=np.float64)
+        if max_dist_values.shape != (count,):
+            raise ValueError("max_distances must have shape (queries,).")
+    (
+        any_flag,
+        stack_cap,
+        max_steps,
+        det_tol,
+        bary_tol,
+        fwd_tol,
+        tie_tol,
+        workers,
+    ) = _validate_ray_parameters(
+        any_hit,
+        stack_capacity,
+        max_traversal_steps,
+        determinant_tolerance,
+        barycentric_tolerance,
+        forward_tolerance,
+        tie_tolerance,
+        parallelism,
+    )
+
+    triangles_out = np.empty((count,), dtype=np.int32)
+    entity_ids_out = np.empty((count,), dtype=np.int32)
+    distances_out = np.empty((count,), dtype=np.float64)
+    points_out = np.empty((count, 3), dtype=np.float64)
+    barycentric_out = np.empty((count, 3), dtype=np.float64)
+    normals_out = np.empty((count, 3), dtype=np.float64)
+    front_facing_raw = np.empty((count,), dtype=np.uint8)
+    tie_count_out = np.empty((count,), dtype=np.int32)
+    uniqueness_margin_out = np.empty((count,), dtype=np.float64)
+    traversal_steps_out = np.empty((count,), dtype=np.int32)
+    triangle_tests_out = np.empty((count,), dtype=np.int32)
+    status_out = np.empty((count,), dtype=np.int32)
+
+    status = load_meshcore()["phx_mc_bvh_query_rays"](
+        ctypes.addressof(view),
+        vertex_values.shape[0],
+        _pointer(vertex_values),
+        _pointer(face_values),
+        None if entity_values is None else _pointer(entity_values),
+        count,
+        _pointer(origin_values),
+        _pointer(direction_values),
+        None if max_dist_values is None else _pointer(max_dist_values),
+        any_flag,
+        stack_cap,
+        max_steps,
+        det_tol,
+        bary_tol,
+        fwd_tol,
+        tie_tol,
+        _pointer(triangles_out),
+        _pointer(entity_ids_out),
+        _pointer(distances_out),
+        _pointer(points_out),
+        _pointer(barycentric_out),
+        _pointer(normals_out),
+        _pointer(front_facing_raw),
+        _pointer(tie_count_out),
+        _pointer(uniqueness_margin_out),
+        _pointer(traversal_steps_out),
+        _pointer(triangle_tests_out),
+        _pointer(status_out),
+        workers,
+    )
+    del arrays
+    _raise_for_call(status, "bvh_query_rays")
+    return TriangleRayHits(
+        triangles_out,
+        entity_ids_out,
+        distances_out,
+        points_out,
+        barycentric_out,
+        normals_out,
+        front_facing_raw.astype(np.bool_),
+        tie_count_out,
+        uniqueness_margin_out,
+        traversal_steps_out,
+        triangle_tests_out,
+        status_out,
+    )
+
+
 __all__ = [
     "AffineTetrahedronLocator",
     "HostTree",
     "TetrahedronLocation",
     "TriangleNearest",
+    "TriangleRayHits",
     "native_point_queries",
     "tree_view",
     "triangle_nearest",
+    "triangle_ray_intersect",
     "triangle_signed_distance",
     "triangle_winding_dipole",
     "triangle_winding_exact",

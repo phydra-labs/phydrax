@@ -24,6 +24,7 @@ from phydrax.geometry._scene_query import (
     _REASON_NONCONVERGED,
     HeightFieldGeometrySpec,
     prepare_scene_query,
+    SceneActorVelocities,
     SceneQueryFilter,
     SceneQueryPlan,
     SceneQueryStatus,
@@ -1333,3 +1334,185 @@ def test_identity_fingerprints_and_heightfield_slab_thickness() -> None:
         np.asarray(pd.closest_point[2]), (1.0, 1.0, -2.0), atol=1.0e-6
     )
     np.testing.assert_allclose(np.asarray(pd.normal[2]), (0.0, 0.0, -1.0), atol=1.0e-6)
+
+
+@pytest.mark.strict_jax
+def test_raycast_actor_velocities_and_inside_parity_guard() -> None:
+    box_a = ConvexCoreParameters.box((0.5, 0.5, 0.5))
+    box_b = ConvexCoreParameters.box((0.5, 0.5, 0.5))
+    entries = (
+        SceneShapeEntry.from_convex_core(box_a, actor_index=0, shape_id=10),
+        SceneShapeEntry.from_convex_core(box_b, actor_index=1, shape_id=20),
+    )
+    poses = jnp.asarray(
+        (_identity_pose((0.0, 0.0, 0.0)), _identity_pose((10.0, 0.0, 0.0))),
+        dtype=jnp.float64,
+    )
+    scene = prepare_scene_query(SceneQueryPlan(entries, initial_poses=poses))
+    velocities = SceneActorVelocities(
+        jnp.asarray([[1.0, -2.0, 0.5], [0.0, 3.0, 0.0]], dtype=jnp.float64),
+        jnp.asarray([[0.0, 0.0, 4.0], [2.0, -1.0, 0.5]], dtype=jnp.float64),
+        jnp.asarray([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=jnp.float64),
+    )
+    # Ray 0 hits actor 0 at (-0.5, 0.25, 0.0); Ray 1 hits actor 1 at (9.5, 0.0, 0.2); Ray 2 misses.
+    origins = jnp.asarray(
+        [[-3.0, 0.25, 0.0], [7.0, 0.0, 0.2], [0.0, 5.0, 0.0]], dtype=jnp.float64
+    )
+    directions = jnp.asarray(
+        [[1.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64
+    )
+    max_dists = jnp.full((3,), 10.0, dtype=jnp.float64)
+
+    res = eqx.filter_jit(scene.raycast)(
+        origins, directions, max_dists, poses, actor_velocities=velocities
+    )
+    p0 = np.asarray([-0.5, 0.25, 0.0])
+    v0_expected = np.asarray([1.0, -2.0, 0.5]) + np.cross([0.0, 0.0, 4.0], p0)
+    p1 = np.asarray([9.5, 0.0, 0.2]) - np.asarray([10.0, 0.0, 0.0])
+    v1_expected = np.asarray([0.0, 3.0, 0.0]) + np.cross([2.0, -1.0, 0.5], p1)
+    np.testing.assert_allclose(np.asarray(res.hit_velocities[0]), v0_expected, atol=1e-6)
+    np.testing.assert_allclose(np.asarray(res.hit_velocities[1]), v1_expected, atol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(res.hit_velocities[2]), np.zeros((3,)), atol=1e-12
+    )
+
+    # Differentiable wrt linear and angular velocities.
+    def vel_objective(lin: Array, ang: Array) -> Array:
+        v_state = SceneActorVelocities(lin, ang, velocities.reference_points)
+        r = scene.raycast(
+            origins[:1], directions[:1], max_dists[:1], poses, actor_velocities=v_state
+        )
+        return jnp.sum(r.hit_velocities)
+
+    grad_lin, grad_ang = jax.grad(vel_objective, argnums=(0, 1))(
+        velocities.linear_velocities, velocities.angular_velocities
+    )
+    np.testing.assert_allclose(np.asarray(grad_lin[0]), [1.0, 1.0, 1.0], atol=1e-12)
+    assert bool(jnp.all(jnp.isfinite(grad_ang)))
+
+    # Abutting party wall deduplication under inside_parity_guard=True.
+    verts_a, tris_a = _unit_cube_mesh(0.5)
+    verts_a = verts_a + np.asarray([0.5, 0.0, 0.0])  # x in [0, 1]
+    verts_b, tris_b = _unit_cube_mesh(0.5)
+    verts_b = verts_b + np.asarray(
+        [1.5, 0.0, 0.0]
+    )  # x in [1, 2], shares party wall x = 1
+    abutting_entries = (
+        SceneShapeEntry.from_triangle_mesh(
+            TriangleRayQueryPlan(
+                verts_a, tris_a, entity_ids=np.zeros((12,), dtype=np.int32)
+            ),
+            actor_index=0,
+            shape_id=101,
+        ),
+        SceneShapeEntry.from_triangle_mesh(
+            TriangleRayQueryPlan(
+                verts_b, tris_b, entity_ids=np.zeros((12,), dtype=np.int32)
+            ),
+            actor_index=1,
+            shape_id=102,
+        ),
+    )
+    abutting_poses = jnp.asarray((_identity_pose(), _identity_pose()), dtype=jnp.float64)
+    plan_raw = SceneQueryPlan(
+        abutting_entries,
+        initial_poses=abutting_poses,
+        max_touches=4,
+        inside_parity_guard=False,
+    )
+    plan_guarded = SceneQueryPlan(
+        abutting_entries,
+        initial_poses=abutting_poses,
+        max_touches=4,
+        inside_parity_guard=True,
+    )
+    assert plan_raw.plan_id != plan_guarded.plan_id
+
+    # Ray starting inside Building A (x = 0.5) hits Building A exit (x=1) and Building B entry (x=1).
+    ray_o = jnp.asarray([[0.5, 0.1, 0.1], [-1.0, 0.1, 0.1]], dtype=jnp.float64)
+    ray_d = jnp.asarray([[1.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=jnp.float64)
+    ray_m = jnp.asarray([5.0, 5.0], dtype=jnp.float64)
+    res_raw = eqx.filter_jit(prepare_scene_query(plan_raw).raycast)(
+        ray_o, ray_d, ray_m, abutting_poses, mode="multi-touch"
+    )
+    res_guarded = eqx.filter_jit(prepare_scene_query(plan_guarded).raycast)(
+        ray_o, ray_d, ray_m, abutting_poses, mode="multi-touch"
+    )
+    assert int(res_raw.touch_count[0]) == 2
+    assert int(res_guarded.touch_count[0]) == 1
+    np.testing.assert_allclose(float(res_guarded.touch_distances[0, 0]), 0.5, atol=1e-6)
+    # Second ray hits x=0 then x=1 (separated by 1.0 m) -> both touches preserved!
+    assert int(res_guarded.touch_count[1]) == 2
+
+
+@pytest.mark.strict_jax
+def test_frame_timeline_evaluate_kinematics_matches_finite_differences() -> None:
+    from phydrax.geometry._frame_timeline import FrameTransformTimeline
+    from phydrax.geometry.analytic import RigidFrame
+    from phydrax.measurement._time import SampleTimeAxis
+    from phydrax.units import SECOND
+
+    def rot_axis_angle(axis: np.ndarray, angle: float) -> np.ndarray:
+        u = axis / np.linalg.norm(axis)
+        k = np.asarray(
+            [[0.0, -u[2], u[1]], [u[2], 0.0, -u[0]], [-u[1], u[0], 0.0]],
+            dtype=np.float64,
+        )
+        return np.eye(3) + np.sin(angle) * k + (1.0 - np.cos(angle)) * (k @ k)
+
+    axis1 = np.asarray([0.3, -0.5, 0.8], dtype=np.float64)
+    axis2 = np.asarray([-0.6, 0.4, 0.2], dtype=np.float64)
+    r0 = np.eye(3, dtype=np.float64)
+    r1 = rot_axis_angle(axis1, 0.9) @ r0
+    r2 = rot_axis_angle(axis2, 0.7) @ r1
+
+    frames = (
+        RigidFrame(r0, np.asarray([1.0, -2.0, 0.5], dtype=np.float64)),
+        RigidFrame(r1, np.asarray([3.5, 0.5, -1.0], dtype=np.float64)),
+        RigidFrame(r2, np.asarray([2.0, 4.0, 2.5], dtype=np.float64)),
+    )
+    time_axis = SampleTimeAxis(
+        "frame-time", np.asarray([0.0, 2.0, 5.0], dtype=np.float64), SECOND
+    )
+    timeline = FrameTransformTimeline(
+        "body", "world", time_axis, frames, "cal-1"
+    ).prepare()
+
+    t_eval = jnp.asarray([0.75, 3.25], dtype=jnp.float64)
+    rot, trans, lin_v, ang_v, ev = timeline.evaluate_kinematics(t_eval)
+    assert bool(ev.successful)
+
+    eps = 1.0e-6
+    rot_p, trans_p, _ = timeline.evaluate(t_eval + eps)
+    rot_m, trans_m, _ = timeline.evaluate(t_eval - eps)
+    dtrans_fd = (trans_p - trans_m) / (2.0 * eps)
+    drot_fd = (rot_p - rot_m) / (2.0 * eps)
+    np.testing.assert_allclose(np.asarray(lin_v), np.asarray(dtrans_fd), atol=1e-7)
+
+    # Verify dR/dt = [ω]× R and rigid point velocity v + ω × (p - T) = dp/dt.
+    p_local = np.asarray([0.4, -1.2, 0.7], dtype=np.float64)
+    for i in range(2):
+        w = np.asarray(ang_v[i])
+        skew_w = np.asarray([[0.0, -w[2], w[1]], [w[2], 0.0, -w[0]], [-w[1], w[0], 0.0]])
+        np.testing.assert_allclose(
+            skew_w @ np.asarray(rot[i]), np.asarray(drot_fd[i]), atol=1e-6
+        )
+        p_t = np.asarray(rot[i]) @ p_local + np.asarray(trans[i])
+        p_plus = np.asarray(rot_p[i]) @ p_local + np.asarray(trans_p[i])
+        p_minus = np.asarray(rot_m[i]) @ p_local + np.asarray(trans_m[i])
+        dp_fd = (p_plus - p_minus) / (2.0 * eps)
+        dp_kin = np.asarray(lin_v[i]) + np.cross(w, p_t - np.asarray(trans[i]))
+        np.testing.assert_allclose(dp_kin, dp_fd, atol=1e-6)
+
+    # Out-of-domain refuses by default and succeeds when allow_extrapolation=True.
+    _, _, lv_oob, av_oob, ev_oob = timeline.evaluate_kinematics(
+        jnp.asarray(-0.5, dtype=jnp.float64)
+    )
+    assert not bool(ev_oob.successful)
+    assert bool(jnp.all(jnp.isnan(lv_oob))) and bool(jnp.all(jnp.isnan(av_oob)))
+
+    _, _, lv_ext, av_ext, ev_ext = timeline.evaluate_kinematics(
+        jnp.asarray(-0.5, dtype=jnp.float64), allow_extrapolation=True
+    )
+    assert bool(ev_ext.successful)
+    assert bool(jnp.all(jnp.isfinite(lv_ext))) and bool(jnp.all(jnp.isfinite(av_ext)))
