@@ -88,3 +88,170 @@ Tukey windows and mean or bias-corrected median periodogram averaging.
 ::: phydrax.signal.DiscreteWaveletTransform
 
 ::: phydrax.signal.MultiresolutionCoefficients
+
+## Complex baseband, sidelobe windows, and covariance
+
+See the [RF Sensing & SAR Guide](../guides_rf_sensing_sar.md) for complex spectral
+estimation, RKHS Matching Pursuit, pulse compression, and OFDM workflows.
+
+::: phydrax.signal.WindowNormalization
+
+---
+
+::: phydrax.signal.WelchWindowKind
+
+---
+
+::: phydrax.signal.WelchAverageKind
+
+---
+
+::: phydrax.signal.WelchDetrendKind
+
+---
+
+::: phydrax.signal.blackman_harris_window
+
+---
+
+::: phydrax.signal.dolph_chebyshev_window
+
+---
+
+::: phydrax.signal.taylor_window
+
+---
+
+::: phydrax.signal.normalize_window
+
+---
+
+::: phydrax.signal.window_enbw
+
+---
+
+::: phydrax.signal.analytic_signal
+
+---
+
+::: phydrax.signal.nco_mix
+
+---
+
+::: phydrax.signal.sample_covariance_matrix
+
+---
+
+::: phydrax.signal.STFTPlan
+
+## Separable 1D–3D RKHS spectral estimation
+
+::: phydrax.signal.RKHSSpectralPlan
+
+---
+
+::: phydrax.signal.PreparedRKHSSpectral
+
+---
+
+::: phydrax.signal.RKHSSpectralResult
+
+---
+
+::: phydrax.signal.prepare_rkhs_spectral
+
+---
+
+::: phydrax.signal.estimate_rkhs_spectrum
+
+## Pulse compression and ambiguity functions
+
+::: phydrax.signal.PulseCompressionMode
+
+---
+
+::: phydrax.signal.PulseCompressionScaling
+
+---
+
+::: phydrax.signal.PulseCompressionMethod
+
+---
+
+::: phydrax.signal.AmbiguityKind
+
+---
+
+::: phydrax.signal.PulseCompressionPlan
+
+---
+
+::: phydrax.signal.PreparedPulseCompression
+
+---
+
+::: phydrax.signal.PulseCompressionResult
+
+---
+
+::: phydrax.signal.prepare_pulse_compression
+
+---
+
+::: phydrax.signal.design_spectral_weighting_fir
+
+---
+
+::: phydrax.signal.ambiguity_function
+
+## Differentiable OFDM and delay-domain filtering
+
+::: phydrax.signal.OFDMInterpolationKind
+
+---
+
+::: phydrax.signal.OFDMResourceGrid
+
+---
+
+::: phydrax.signal.OFDMPlan
+
+---
+
+::: phydrax.signal.ofdm_modulate
+
+---
+
+::: phydrax.signal.ofdm_demodulate
+
+---
+
+::: phydrax.signal.DelayDomainTukeyFilter
+
+---
+
+::: phydrax.signal.OFDMChannelEstimatorPlan
+
+---
+
+::: phydrax.signal.OFDMChannelEstimateResult
+
+## Digital constellations and soft demapping
+
+::: phydrax.signal.ConstellationKind
+
+---
+
+::: phydrax.signal.DemappingMode
+
+---
+
+::: phydrax.signal.Constellation
+
+---
+
+::: phydrax.signal.ModulationMapperPlan
+
+---
+
+::: phydrax.signal.SoftDemapperPlan

@@ -266,6 +266,29 @@ Most workflows are composing a few primitives:
   homology, rational Betti dimensions, validated filtrations, persistent homology,
   fixed-capacity diagrams, and independently verified topology–Hodge evidence over
   canonical discretization complexes.
+- **High-frequency wave propagation, RF sensing, SAR, and ISAC**: bounded `while_loop`
+  and Layer-0 native BVH ray queries, manifold/coplanar wave-mesh conditioning,
+  wedge extraction, 64-bit octahedral Morton spatial surface hashing, deterministic
+  path discovery and implicit-Fermat refinement, coherent polarized electromagnetic
+  ray tracing (ITU-R P.2040/P.833 dispersive materials, thin-slab Fresnel, UTD
+  wedge diffraction, Duffy/Gordon physical optics, programmable metasurfaces bridged
+  from Fourier-modal RCWA, antenna arrays bridged from Maxwell far fields, radio
+  maps, and ray-bulk Bayesian calibration), scalar acoustic ray tracing, error-free
+  carrier-phase arithmetic, complex spectral/RKHS/OFDM/RBLW–OAS shrinkage DSP,
+  seven differentiable radar waveform families, ordered eight-stage RF front-end
+  chains, zero-host-sync device-sparse CFAR/STAP/DOA/DBSCAN, two-leg Taylor and
+  NUFFT-accelerated PFA/range-migration SAR with PGA autofocus, LLR-space parity /
+  QC-LDPC / Polar / trellis / expectation-propagation inference, contiguous-interval
+  and dynamic orthogonality resource allocation, alpha-fair and WMMSE optimization,
+  urban GIS / OpenUSD RF / Mitsuba XML / Parquet / CPHD / SigMF interchange,
+  navmesh-free BVH RRT mobility, nonlinear bound ocean waves, port-negotiated
+  five-tier compiled GPU pipelines, GPU-target IREE, and optional AST-based
+  MLIR-TensorRT export. See the
+  [wave-propagation guide](docs/guides_wave_propagation.md),
+  [RF-sensing and SAR guide](docs/guides_rf_sensing_sar.md),
+  [factor-graph coding and allocation guide](docs/guides_factor_graph_coding_allocation.md),
+  [compiled GPU pipelines guide](docs/guides_compiled_gpu_pipelines.md), and
+  [urban digital-twins guide](docs/guides_urban_digital_twins.md).
 - **Component**: a subset like interior/boundary/initial slice where a term lives.
 - **Metrix**: differentiable coordinate and Riemannian geometry—charts, tensor
   transformations, metrics, connections, curvature, embedded charts, and

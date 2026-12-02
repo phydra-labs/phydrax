@@ -332,3 +332,71 @@ intensity status. Simulation is fixed-capacity and never discards overflow.
 ---
 
 ::: phydrax.stochastic.simulate_hawkes
+
+## Stochastic RF fading, clutter, and multipath channels
+
+See the [RF Sensing & SAR Guide](../../guides_rf_sensing_sar.md) for Swerling RCS,
+clutter laws, Doppler processes, Kronecker MIMO correlation, TDL/CDL multipath channels,
+and differentiable discrete memoryless channels.
+
+::: phydrax.stochastic.SwerlingCase
+
+---
+
+::: phydrax.stochastic.ClutterDistributionKind
+
+---
+
+::: phydrax.stochastic.ClutterDomain
+
+---
+
+::: phydrax.stochastic.FadingKind
+
+---
+
+::: phydrax.stochastic.SwerlingRCSLaw
+
+---
+
+::: phydrax.stochastic.RadarClutterLaw
+
+---
+
+::: phydrax.stochastic.FadingEnvelopeLaw
+
+---
+
+::: phydrax.stochastic.JakesDopplerProcess
+
+---
+
+::: phydrax.stochastic.exponential_correlation_matrix
+
+---
+
+::: phydrax.stochastic.KroneckerSpatialCorrelation
+
+---
+
+::: phydrax.stochastic.TappedDelayLineChannel
+
+---
+
+::: phydrax.stochastic.ClusteredDelayLineChannel
+
+## Differentiable discrete memoryless channels
+
+::: phydrax.stochastic.BinarySymmetricChannel
+
+---
+
+::: phydrax.stochastic.BinaryZChannel
+
+---
+
+::: phydrax.stochastic.BinaryErasureChannel
+
+---
+
+::: phydrax.stochastic.DiscreteMemorylessChannel

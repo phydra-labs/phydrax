@@ -948,3 +948,63 @@ model through `read_result_archive`.
 ---
 
 ::: phydrax.uq.read_ensemble_filter_checkpoint
+
+## Multi-target Bayesian tracking (IMM, JPDA, and GM-PHD)
+
+See the [RF Sensing & SAR Guide](../../guides_rf_sensing_sar.md) for multi-mode
+kinematic filtering, Joint Probabilistic Data Association, and fixed-capacity Random
+Finite Set GM-PHD tracking.
+
+::: phydrax.uq.IMM_STATE_DIM
+
+---
+
+::: phydrax.uq.KinematicModelKind
+
+---
+
+::: phydrax.uq.JPDAAssociationMethod
+
+---
+
+::: phydrax.uq.KinematicModeSpec
+
+---
+
+::: phydrax.uq.IMMFilterState
+
+---
+
+::: phydrax.uq.IMMFilterResult
+
+---
+
+::: phydrax.uq.IMMFilterPlan
+
+---
+
+::: phydrax.uq.JPDATrackerState
+
+---
+
+::: phydrax.uq.JPDAStepResult
+
+---
+
+::: phydrax.uq.JPDATrackerPlan
+
+---
+
+::: phydrax.uq.label_tracks_hungarian
+
+---
+
+::: phydrax.uq.GMPhdState
+
+---
+
+::: phydrax.uq.GMPhdExtraction
+
+---
+
+::: phydrax.uq.GaussianMixturePHDPlan

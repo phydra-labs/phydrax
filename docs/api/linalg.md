@@ -5167,3 +5167,24 @@ The producer structure is not an empirical timing claim before execution.
 ::: phydrax.linalg.prepare_hodge_decomposition
 
 ::: phydrax.linalg.hodge_decomposition
+
+## Covariance shrinkage
+
+`CovarianceShrinkagePlan` and `shrink_covariance` provide closed-form Rao–Blackwell
+Ledoit–Wolf (`"rblw"`), Oracle Approximating Shrinkage (`"oas"`), and
+`"diagonal-loading"` Hermitian covariance regularization with optional native Cholesky
+factors and whitening. See the [RF Sensing & SAR Guide](../guides_rf_sensing_sar.md).
+
+::: phydrax.linalg.ShrinkageEstimatorKind
+
+---
+
+::: phydrax.linalg.CovarianceShrinkagePlan
+
+---
+
+::: phydrax.linalg.CovarianceShrinkageResult
+
+---
+
+::: phydrax.linalg.shrink_covariance
