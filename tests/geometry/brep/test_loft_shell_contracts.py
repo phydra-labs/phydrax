@@ -1411,11 +1411,7 @@ def test_thicken_revolved_cylinder_preserves_height_frame_and_sense() -> None:
     )
 
 
-def test_thicken_curved_sheets_holes_neg_cone_periodic_bspline_and_global_collision() -> (
-    None
-):
-    """Holes refused, neg-oriented cone positive, periodic no baffle, global check."""
-    # 1. Cylinder sheet with interior hole loop -> MUST refuse (unsupported)
+def test_thicken_refuses_cylindrical_sheet_with_interior_trim() -> None:
     cyl_patch = CylinderPatch(
         (0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0), 2.0
     )
@@ -1532,7 +1528,8 @@ def test_thicken_curved_sheets_holes_neg_cone_periodic_bspline_and_global_collis
     assert res_hc.status == "unsupported"
     assert res_hc.model is None
 
-    # 2. BSplineSurfacePatch sheet with interior hole -> MUST refuse (unsupported)
+
+def test_thicken_refuses_bspline_sheet_with_interior_trim() -> None:
     u_k = (0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
     ctrl_flat = np.asarray(
         [
@@ -1552,7 +1549,8 @@ def test_thicken_curved_sheets_holes_neg_cone_periodic_bspline_and_global_collis
     assert res_hb.status == "unsupported"
     assert res_hb.model is None
 
-    # 3. Negatively oriented full-turn ConePatch sheet -> certifies with positive volume!
+
+def test_thicken_negative_orientation_cone_certifies_positive_volume() -> None:
     semi = math.atan2(-0.5, 2.0)
     cone_patch = ConePatch(
         (0.0, 0.0, 0.0),
@@ -1681,7 +1679,8 @@ def test_thicken_curved_sheets_holes_neg_cone_periodic_bspline_and_global_collis
     assert mp_nc.status == ("certified",)
     assert float(mp_nc.volume[0]) > 0.0
 
-    # 4. Periodic u-closed BSplineSurfacePatch tube -> 4 faces (ZERO internal baffles!)
+
+def test_thicken_periodic_bspline_tube_has_no_internal_baffles() -> None:
     r_tube = 2.0
     n_seg = 12
     angles = np.linspace(0.0, 2.0 * math.pi, n_seg + 1, dtype=np.float64)
@@ -1738,7 +1737,8 @@ def test_thicken_curved_sheets_holes_neg_cone_periodic_bspline_and_global_collis
     expected_tube = math.pi * (2.2**2 - 2.0**2) * 2.0
     np.testing.assert_allclose(float(mp_per.volume[0]), expected_tube, rtol=1.0e-2)
 
-    # 5. Deep omega/keyhole BSplineSurfacePatch with small local curvature but global arm clash
+
+def test_thicken_refuses_global_self_intersection_despite_small_curvature() -> None:
     omega_xy = np.asarray(
         (
             (-0.25, 2.5),

@@ -231,7 +231,10 @@ class NILSSPlan(AbstractShadowingSolvePlan):
             if basis.shape != (self.state_dimension, self.basis_dimension):
                 raise ValueError("initial_basis has an incompatible shape.")
             if problem.time_dilation == "flow":
-                assert problem.neutral_direction is not None
+                if problem.neutral_direction is None:
+                    raise RuntimeError(
+                        "NILSS flow dilation requires a neutral direction."
+                    )
                 neutral = jnp.asarray(
                     problem.neutral_direction(
                         trajectory.grid.coordinates[0],
@@ -405,7 +408,10 @@ class PreparedNILSS(StrictModule, NonTrainableState):
                     & (endpoint_defect <= 100.0 * plan.rank_tolerance * scale)
                 )
                 if problem.time_dilation == "flow":
-                    assert problem.neutral_direction is not None
+                    if problem.neutral_direction is None:
+                        raise RuntimeError(
+                            "NILSS flow dilation requires a neutral direction."
+                        )
                     neutral = jnp.asarray(
                         problem.neutral_direction(
                             target,

@@ -31,6 +31,7 @@ from benchmarks._runtime import (
 )
 from phydrax.chemistry.electronic_structure._mean_field import RestrictedMeanFieldState
 from phydrax.chemistry.electronic_structure._molecular_hf import MolecularGradientResult
+from phydrax.operators.quantum.gaussian._basis_layout import CuestBasisLayout
 from phydrax.operators.quantum.gaussian._cuest import _density_factors, CuestGeometry
 from phydrax.operators.quantum.gaussian._provider import (
     MolecularDensityFactorizationEvidence,
@@ -102,6 +103,121 @@ def _validate_outputs(
 def _optional_measured(value: Array, /) -> float | None:
     result = float(value)
     return result if isfinite(result) else None
+
+
+type _KernelConfiguration = tuple[
+    str,
+    str,
+    tuple[jax.ShapeDtypeStruct, ...],
+    tuple[Array, ...],
+    tuple[str, ...],
+    tuple[Array, ...],
+    tuple[str, ...],
+    float,
+    float,
+]
+
+
+def _measure_kernel_configuration(
+    configuration: _KernelConfiguration,
+    layout: CuestBasisLayout,
+    gradient: MolecularGradientResult,
+    attributes: _Attributes,
+    repeats: int,
+    /,
+) -> tuple[str, dict[str, Any]]:
+    (
+        name,
+        target,
+        shapes,
+        arguments,
+        input_names,
+        references,
+        names,
+        rtol,
+        atol,
+    ) = configuration
+    kernel = jax.jit(_make_kernel(target, shapes, attributes))
+    executable, timing = measure_lower_and_compile(
+        lambda: kernel.lower(arguments), lambda lowered: lowered.compile()
+    )
+    memory = executable.memory_analysis()
+    cost = executable.cost_analysis()
+    missing = []
+    if cost is None:
+        missing.append("Compiled.cost_analysis() returned None")
+    else:
+        for field in ("flops", "bytes accessed"):
+            if field not in cost:
+                missing.append(f"Compiled.cost_analysis() omitted {field!r}")
+    if memory is None:
+        missing.append("Compiled.memory_analysis() returned None")
+    evidence = compiler_evidence(
+        cost,
+        memory,
+        source="JAX compiled raw cuEST FFI executable cost_analysis/memory_analysis",
+        unavailable_reason="; ".join(missing) if missing else None,
+    )
+    expected = tuple(np.asarray(value) for value in references)
+
+    def validate(sample: tuple[Array, ...]) -> dict[str, Any]:
+        values = sample[:-1]
+        if name == "gradient":
+            actual = tuple(np.asarray(value) for value in values)
+            total = actual[0] + actual[1] + actual[2] + np.asarray(gradient.nuclear)
+            actual += (total, -total)
+        else:
+            actual = tuple(
+                np.asarray(layout.matrix_from_vendor(value)) for value in values
+            )
+        return _validate_outputs(
+            int(sample[-1]), actual, expected, names, rtol=rtol, atol=atol
+        )
+
+    sample, first_seconds = measure_synchronized(lambda: executable(arguments))
+    first_validation = validate(sample)
+    warm_seconds: list[float] = []
+    warm_validation: list[dict[str, Any]] = []
+    for _ in range(repeats):
+        sample, elapsed = measure_synchronized(lambda: executable(arguments))
+        warm_seconds.append(elapsed)
+        warm_validation.append(validate(sample))
+    return name, {
+        "target": target,
+        "timings_seconds": {
+            "lowering": timing.lowering_seconds,
+            "compile": timing.compilation_seconds,
+            "first_execution": first_seconds,
+            "warm": DurationDistribution(tuple(warm_seconds)).to_seconds_dict(),
+        },
+        "compiler": {
+            **asdict(evidence),
+            "raw_cost_analysis": None if cost is None else dict(cost),
+            "estimated_device_memory_bytes": evidence.estimated_device_memory_bytes,
+            "scope": "XLA-visible executable buffers and estimates only",
+            "excludes": [
+                "opaque vendor arithmetic and data traffic",
+                "vendor/private workspaces",
+                "native geometry caches",
+                "CUDA driver/JIT and process allocations",
+            ],
+            "zero_xla_temporary_bytes_is_not_zero_vendor_memory": True,
+        },
+        "dynamic_inputs": [
+            {
+                "name": label,
+                "shape": list(value.shape),
+                "dtype": str(value.dtype),
+                "logical_bytes": logical_array_bytes(value),
+            }
+            for label, value in zip(input_names, arguments, strict=True)
+        ],
+        "dynamic_input_logical_bytes": logical_array_bytes(arguments),
+        "output_logical_bytes": logical_array_bytes(sample),
+        "tolerances": {"relative": rtol, "absolute": atol},
+        "first_validation": first_validation,
+        "warm_validation": warm_validation,
+    }
 
 
 def measure_cuest_kernels(
@@ -227,99 +343,12 @@ def measure_cuest_kernels(
             _DF_FORCE_ATOL,
         ),
     )
-    results: dict[str, Any] = {}
-    for (
-        name,
-        target,
-        shapes,
-        arguments,
-        input_names,
-        references,
-        names,
-        rtol,
-        atol,
-    ) in configurations:
-        kernel = jax.jit(_make_kernel(target, shapes, attributes))
-        executable, timing = measure_lower_and_compile(
-            lambda: kernel.lower(arguments), lambda lowered: lowered.compile()
+    results = dict(
+        _measure_kernel_configuration(
+            configuration, layout, gradient, attributes, repeats
         )
-        memory = executable.memory_analysis()
-        cost = executable.cost_analysis()
-        missing = []
-        if cost is None:
-            missing.append("Compiled.cost_analysis() returned None")
-        else:
-            for field in ("flops", "bytes accessed"):
-                if field not in cost:
-                    missing.append(f"Compiled.cost_analysis() omitted {field!r}")
-        if memory is None:
-            missing.append("Compiled.memory_analysis() returned None")
-        evidence = compiler_evidence(
-            cost,
-            memory,
-            source="JAX compiled raw cuEST FFI executable cost_analysis/memory_analysis",
-            unavailable_reason="; ".join(missing) if missing else None,
-        )
-        expected = tuple(np.asarray(value) for value in references)
-
-        def validate(sample: tuple[Array, ...]) -> dict[str, Any]:
-            values = sample[:-1]
-            if name == "gradient":
-                actual = tuple(np.asarray(value) for value in values)
-                total = actual[0] + actual[1] + actual[2] + np.asarray(gradient.nuclear)
-                actual += (total, -total)
-            else:
-                actual = tuple(
-                    np.asarray(layout.matrix_from_vendor(value)) for value in values
-                )
-            return _validate_outputs(
-                int(sample[-1]), actual, expected, names, rtol=rtol, atol=atol
-            )
-
-        sample, first_seconds = measure_synchronized(lambda: executable(arguments))
-        first_validation = validate(sample)
-        warm_seconds: list[float] = []
-        warm_validation: list[dict[str, Any]] = []
-        for _ in range(repeats):
-            sample, elapsed = measure_synchronized(lambda: executable(arguments))
-            warm_seconds.append(elapsed)
-            warm_validation.append(validate(sample))
-        results[name] = {
-            "target": target,
-            "timings_seconds": {
-                "lowering": timing.lowering_seconds,
-                "compile": timing.compilation_seconds,
-                "first_execution": first_seconds,
-                "warm": DurationDistribution(tuple(warm_seconds)).to_seconds_dict(),
-            },
-            "compiler": {
-                **asdict(evidence),
-                "raw_cost_analysis": None if cost is None else dict(cost),
-                "estimated_device_memory_bytes": evidence.estimated_device_memory_bytes,
-                "scope": "XLA-visible executable buffers and estimates only",
-                "excludes": [
-                    "opaque vendor arithmetic and data traffic",
-                    "vendor/private workspaces",
-                    "native geometry caches",
-                    "CUDA driver/JIT and process allocations",
-                ],
-                "zero_xla_temporary_bytes_is_not_zero_vendor_memory": True,
-            },
-            "dynamic_inputs": [
-                {
-                    "name": label,
-                    "shape": list(value.shape),
-                    "dtype": str(value.dtype),
-                    "logical_bytes": logical_array_bytes(value),
-                }
-                for label, value in zip(input_names, arguments, strict=True)
-            ],
-            "dynamic_input_logical_bytes": logical_array_bytes(arguments),
-            "output_logical_bytes": logical_array_bytes(sample),
-            "tolerances": {"relative": rtol, "absolute": atol},
-            "first_validation": first_validation,
-            "warm_validation": warm_validation,
-        }
+        for configuration in configurations
+    )
 
     return {
         "scope": "representative raw FFI kernels; not whole-SCF JIT or end-to-end speedup",

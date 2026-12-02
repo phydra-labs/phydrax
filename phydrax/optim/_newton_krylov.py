@@ -190,23 +190,30 @@ class NewtonKrylov(AbstractScalarIterativeMethod):
         linear_refresh_state = state.linear_refresh_state
         _, static_state = eqx.partition(state, eqx.is_array)
 
-        custom_action = (
+        if (
             isinstance(value_function, _PreparedMinimizationValue)
             and value_function.problem.hessian_action is not None
-        )
-        if custom_action:
-            assert isinstance(value_function, _PreparedMinimizationValue)
+        ):
             (value, _), gradient = value_function.problem.value_and_gradient(
                 parameters,
                 value_function.args,
             )
-            linearized = None
+
+            def hessian_action(vector: PyTree[Any]) -> PyTree[Any]:
+                return value_function.problem.apply_hessian(
+                    parameters, vector, value_function.args
+                )
         else:
             value_and_gradient = jax.value_and_grad(value_function)
             (value, gradient), linearized = jax.linearize(
                 value_and_gradient,
                 parameters,
             )
+
+            def hessian_action(vector: PyTree[Any]) -> PyTree[Any]:
+                _, action = linearized(vector)
+                return action
+
         optimality = _tree_norm(gradient)
         initial_optimality = jnp.where(
             state.iteration == 0,
@@ -257,18 +264,6 @@ class NewtonKrylov(AbstractScalarIterativeMethod):
             return parameters, dynamic_updated, value
 
         def newton_step(_: None) -> _StepOutput:
-            def hessian_action(vector: PyTree[Any]) -> PyTree[Any]:
-                if custom_action:
-                    assert isinstance(value_function, _PreparedMinimizationValue)
-                    return value_function.problem.apply_hessian(
-                        parameters,
-                        vector,
-                        value_function.args,
-                    )
-                assert linearized is not None
-                _, hessian_vector = linearized(vector)
-                return hessian_vector
-
             system = _hessian_system(parameters, hessian_action)
             prepared, refresh_state = linear_refresh_state.refresh(system)
             relative_optimality = optimality / jnp.maximum(initial_optimality, 1e-30)

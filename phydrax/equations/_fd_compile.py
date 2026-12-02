@@ -468,6 +468,157 @@ class _FiniteDifferenceExpressionEvaluator(StrictModule):
             )
         return result
 
+    def _evaluate_conservative_divergence(
+        self,
+        expression: PDEExpression,
+        fields: Mapping[str, Array],
+        args: Any,
+        context: Any,
+        workspaces: Mapping[str, BoundaryWorkspace],
+        /,
+    ) -> Array | None:
+        """Apply a prepared conservative template before evaluating child values."""
+        diffusion_parts = _conservative_diffusion_parts(expression)
+        if diffusion_parts is not None:
+            field_name, coefficient_expression = diffusion_parts
+            diffusion = self._diffusion_template(field_name)
+            if diffusion is not None:
+                coefficient = self.evaluate(
+                    coefficient_expression, fields, args, context, workspaces
+                )
+                return diffusion.apply_with_coefficient(
+                    fields[field_name],
+                    coefficient,
+                    boundary_values=self._boundary_values(field_name, workspaces),
+                )
+        advection_parts = _conservative_advection_parts(expression)
+        if advection_parts is not None:
+            field_name, velocity_expression = advection_parts
+            advection = self._advection_template(field_name)
+            if advection is not None:
+                velocity = self.evaluate(
+                    velocity_expression, fields, args, context, workspaces
+                )
+                return advection.apply_with_velocity(
+                    fields[field_name],
+                    velocity,
+                    boundary_values=self._boundary_values(field_name, workspaces),
+                )
+        return None
+
+    def _evaluate_laplacian(
+        self,
+        expression: PDEExpression,
+        value: Array,
+        direct_field: str | None,
+        context: Any,
+        workspaces: Mapping[str, BoundaryWorkspace],
+        /,
+    ) -> Array:
+        axes = _expression_axes(expression, self.coordinate_axes)
+        result = jnp.zeros_like(value)
+        if self.policy.laplacian == "direct_second_derivative":
+            for axis in axes:
+                result = result + self._differentiate(
+                    axis, 2, value, direct_field, context, workspaces
+                )
+        else:
+            # Only the first derivative acts on the original field and uses
+            # its boundary workspace; the second acts on an intermediate.
+            for axis in axes:
+                first = self._differentiate(
+                    axis, 1, value, direct_field, context, workspaces
+                )
+                result = result + self._differentiate(
+                    axis, 1, first, None, context, workspaces
+                )
+        return result
+
+    def _evaluate_vector_derivative(
+        self,
+        expression: PDEExpression,
+        value: Array,
+        context: Any,
+        workspaces: Mapping[str, BoundaryWorkspace],
+        /,
+    ) -> Array:
+        """Differentiate vector components as intermediates, not direct fields."""
+        axes = _expression_axes(expression, self.coordinate_axes)
+        if expression.op == "divergence":
+            if value.shape[-1] != len(axes):
+                raise ValueError("FD divergence input must match coordinate rank.")
+            result = jnp.zeros_like(value[..., 0])
+            for index, axis in enumerate(axes):
+                result = result + self._differentiate(
+                    axis, 1, value[..., index], None, context, workspaces
+                )
+            return result
+        if len(axes) != 2 or value.shape[-1] != 2:
+            raise ValueError("Initial native FD curl supports two-dimensional vectors.")
+        return self._differentiate(
+            axes[0], 1, value[..., 1], None, context, workspaces
+        ) - self._differentiate(axes[1], 1, value[..., 0], None, context, workspaces)
+
+    def _evaluate_scalar_derivative(
+        self,
+        expression: PDEExpression,
+        value: Array,
+        direct_field: str | None,
+        context: Any,
+        workspaces: Mapping[str, BoundaryWorkspace],
+        /,
+    ) -> Array:
+        axes = _expression_axes(expression, self.coordinate_axes)
+        if expression.op == "derivative":
+            return self._differentiate(
+                axes[0], int(expression.order), value, direct_field, context, workspaces
+            )
+        return jnp.stack(
+            [
+                self._differentiate(axis, 1, value, direct_field, context, workspaces)
+                for axis in axes
+            ],
+            axis=-1,
+        )
+
+    def _evaluate_pointwise(
+        self, expression: PDEExpression, values: tuple[Array, ...], /
+    ) -> Array:
+        op = expression.op
+        if op == "negate":
+            return -values[0]
+        if op == "add":
+            result = values[0]
+            for value in values[1:]:
+                result = result + value
+            return result
+        if op == "multiply":
+            result = values[0]
+            for value in values[1:]:
+                result = result * value
+            return result
+        if op == "divide":
+            return values[0] / values[1]
+        if op == "power":
+            return _evaluate_power(expression, values[0], values[1])
+        if op == "sin":
+            return jnp.sin(values[0])
+        if op == "cos":
+            return jnp.cos(values[0])
+        if op == "exp":
+            return jnp.exp(values[0])
+        if op == "log":
+            return jnp.log(values[0])
+        if op == "sqrt":
+            return jnp.sqrt(values[0])
+        if op == "dot":
+            return jnp.sum(values[0] * values[1], axis=-1)
+        if op == "component":
+            if expression.axis is None:
+                raise ValueError("FD component expression requires an axis.")
+            return values[0][..., int(expression.axis)]
+        raise ValueError(f"Unsupported native FD expression operation {op!r}.")
+
     def evaluate(
         self,
         expression: PDEExpression,
@@ -496,46 +647,11 @@ class _FiniteDifferenceExpressionEvaluator(StrictModule):
         if op == "divergence" and set(
             _expression_axes(expression, self.coordinate_axes)
         ) == set(self.spatial_axes):
-            diffusion_parts = _conservative_diffusion_parts(expression)
-            if diffusion_parts is not None:
-                field_name, coefficient_expression = diffusion_parts
-                template = self._diffusion_template(field_name)
-                if template is not None:
-                    coefficient = self.evaluate(
-                        coefficient_expression,
-                        fields,
-                        args,
-                        context,
-                        workspaces,
-                    )
-                    return template.apply_with_coefficient(
-                        fields[field_name],
-                        coefficient,
-                        boundary_values=self._boundary_values(
-                            field_name,
-                            workspaces,
-                        ),
-                    )
-            advection_parts = _conservative_advection_parts(expression)
-            if advection_parts is not None:
-                field_name, velocity_expression = advection_parts
-                template = self._advection_template(field_name)
-                if template is not None:
-                    velocity = self.evaluate(
-                        velocity_expression,
-                        fields,
-                        args,
-                        context,
-                        workspaces,
-                    )
-                    return template.apply_with_velocity(
-                        fields[field_name],
-                        velocity,
-                        boundary_values=self._boundary_values(
-                            field_name,
-                            workspaces,
-                        ),
-                    )
+            conservative = self._evaluate_conservative_divergence(
+                expression, fields, args, context, workspaces
+            )
+            if conservative is not None:
+                return conservative
         values = tuple(
             self.evaluate(argument, fields, args, context, workspaces)
             for argument in expression.args
@@ -547,132 +663,19 @@ class _FiniteDifferenceExpressionEvaluator(StrictModule):
             and expression.args[0].symbol
             else None
         )
-        if op == "negate":
-            return -values[0]
-        if op == "add":
-            result = values[0]
-            for value in values[1:]:
-                result = result + value
-            return result
-        if op == "multiply":
-            result = values[0]
-            for value in values[1:]:
-                result = result * value
-            return result
-        if op == "divide":
-            return values[0] / values[1]
-        if op == "power":
-            return _evaluate_power(expression, values[0], values[1])
-        if op == "sin":
-            return jnp.sin(values[0])
-        if op == "cos":
-            return jnp.cos(values[0])
-        if op == "exp":
-            return jnp.exp(values[0])
-        if op == "log":
-            return jnp.log(values[0])
-        if op == "sqrt":
-            return jnp.sqrt(values[0])
-        if op == "derivative":
-            axis = _expression_axes(expression, self.coordinate_axes)[0]
-            return self._differentiate(
-                axis,
-                int(expression.order),
-                values[0],
-                direct_field,
-                context,
-                workspaces,
+        if op in ("derivative", "gradient"):
+            return self._evaluate_scalar_derivative(
+                expression, values[0], direct_field, context, workspaces
             )
         if op == "laplacian":
-            axes = _expression_axes(expression, self.coordinate_axes)
-            if self.policy.laplacian == "direct_second_derivative":
-                result = jnp.zeros_like(values[0])
-                for axis in axes:
-                    result = result + self._differentiate(
-                        axis,
-                        2,
-                        values[0],
-                        direct_field,
-                        context,
-                        workspaces,
-                    )
-                return result
-            result = jnp.zeros_like(values[0])
-            for axis in axes:
-                first = self._differentiate(
-                    axis,
-                    1,
-                    values[0],
-                    direct_field,
-                    context,
-                    workspaces,
-                )
-                result = result + self._differentiate(
-                    axis,
-                    1,
-                    first,
-                    None,
-                    context,
-                    workspaces,
-                )
-            return result
-        if op == "gradient":
-            axes = _expression_axes(expression, self.coordinate_axes)
-            return jnp.stack(
-                [
-                    self._differentiate(
-                        axis,
-                        1,
-                        values[0],
-                        direct_field,
-                        context,
-                        workspaces,
-                    )
-                    for axis in axes
-                ],
-                axis=-1,
+            return self._evaluate_laplacian(
+                expression, values[0], direct_field, context, workspaces
             )
-        if op == "divergence":
-            axes = _expression_axes(expression, self.coordinate_axes)
-            if values[0].shape[-1] != len(axes):
-                raise ValueError("FD divergence input must match coordinate rank.")
-            result = jnp.zeros_like(values[0][..., 0])
-            for index, axis in enumerate(axes):
-                result = result + self._differentiate(
-                    axis,
-                    1,
-                    values[0][..., index],
-                    None,
-                    context,
-                    workspaces,
-                )
-            return result
-        if op == "curl":
-            axes = _expression_axes(expression, self.coordinate_axes)
-            if len(axes) == 2 and values[0].shape[-1] == 2:
-                return self._differentiate(
-                    axes[0],
-                    1,
-                    values[0][..., 1],
-                    None,
-                    context,
-                    workspaces,
-                ) - self._differentiate(
-                    axes[1],
-                    1,
-                    values[0][..., 0],
-                    None,
-                    context,
-                    workspaces,
-                )
-            raise ValueError("Initial native FD curl supports two-dimensional vectors.")
-        if op == "dot":
-            return jnp.sum(values[0] * values[1], axis=-1)
-        if op == "component":
-            if expression.axis is None:
-                raise ValueError("FD component expression requires an axis.")
-            return values[0][..., int(expression.axis)]
-        raise ValueError(f"Unsupported native FD expression operation {op!r}.")
+        if op in ("divergence", "curl"):
+            return self._evaluate_vector_derivative(
+                expression, values[0], context, workspaces
+            )
+        return self._evaluate_pointwise(expression, values)
 
     def __call__(self, time: Array, state: Array, args: Any) -> Array:
         fields = self.layout.unpack(state)

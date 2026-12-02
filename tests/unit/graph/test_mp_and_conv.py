@@ -25,7 +25,7 @@ def _add_message(
     return source if target is None else source + target
 
 
-def test_mp_and_conv_scenario_1() -> None:
+def test_graph_message_passing_applies_receiver_updates() -> None:
     passing = vx.MessagePassing(
         aggr="add",
         flow="source_to_target",
@@ -37,6 +37,9 @@ def test_mp_and_conv_scenario_1() -> None:
     compiled = jax.jit(passing)(features, edges)
     assert eager.shape == (3, 1)
     assert jnp.array_equal(compiled, eager)
+
+
+def test_graph_message_passing_uses_declared_aggregation() -> None:
     source = jnp.asarray([[10.0], [20.0]])
     target = jnp.asarray([[1.0], [2.0], [3.0]])
     edges = jnp.asarray([[0, 1, 0], [2, 0, 1]], dtype=jnp.int32)
@@ -47,6 +50,9 @@ def test_mp_and_conv_scenario_1() -> None:
     )
     result = passing((source, target), edges)
     assert jnp.array_equal(result, jnp.asarray([[70.0], [30.0]]))
+
+
+def test_graph_convolution_layers_preserve_heterogeneous_output_support() -> None:
     features = jnp.asarray([[1.0], [2.0], [3.0]])
     edges = jnp.asarray([[0, 1, 2], [1, 2, 0]], dtype=jnp.int32)
     cases: tuple[tuple[str, _GraphConvolution, tuple[int, int]], ...] = (

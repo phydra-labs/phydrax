@@ -98,7 +98,7 @@ def _tetrahedral_tissue() -> Any:
     return plan.prepare(positions)
 
 
-def test_vertex_tissue_scenario_1() -> None:
+def test_regular_polygon_and_polyhedron_have_target_energy() -> None:
     square = _square_tissue()
     square_evaluation = square.evaluate(square.initialize_state())
     tetrahedron = _tetrahedral_tissue()
@@ -117,12 +117,18 @@ def test_vertex_tissue_scenario_1() -> None:
         0.5 * (3.0 + 3.0**0.5)
     )
     assert tetrahedron_evaluation.potential_energy == pytest.approx(0.0, abs=2.0e-6)
+
+
+def test_line_tension_and_contractility_contribute_declared_scalar_energy() -> None:
     tissue = _square_tissue(interface_tension=0.25, active_contractility=0.125)
     evaluation = tissue.evaluate(tissue.initialize_state())
 
     assert evaluation.interface_energy == pytest.approx(1.0)
     assert evaluation.contractile_energy == pytest.approx(1.0)
     assert evaluation.potential_energy == pytest.approx(2.0)
+
+
+def test_cell_traction_is_distributed_as_a_cell_resultant() -> None:
     tissue = _square_tissue(cell_traction=jnp.asarray(((2.0, -1.0),)))
     evaluation = tissue.evaluate(tissue.initialize_state())
 
@@ -131,12 +137,18 @@ def test_vertex_tissue_scenario_1() -> None:
     assert jnp.allclose(
         jnp.sum(evaluation.active_forces, axis=0), jnp.asarray((2.0, -1.0))
     )
+
+
+def test_cell_type_adhesion_routes_only_the_shared_interface() -> None:
     tissue = _two_square_tissue()
     evaluation = tissue.evaluate(tissue.initialize_state())
 
     assert evaluation.adhesion_routed_tension[-1] == pytest.approx(-0.25)
     assert jnp.allclose(evaluation.adhesion_routed_tension[:-1], 0.0)
     assert evaluation.interface_energy == pytest.approx(-0.25)
+
+
+def test_cell_field_and_particle_coupling_is_force_conservative() -> None:
     tissue = _square_tissue(field_names=("signal", "mass"))
     state = tissue.initialize_state(jnp.asarray(((2.0, 3.0),)))
     coupling = couple_vertex_tissue_particles(
@@ -156,7 +168,7 @@ def test_vertex_tissue_scenario_1() -> None:
     assert jnp.allclose(spread, jnp.asarray(((4.0, 4.0),)))
 
 
-def test_vertex_tissue_scenario_2() -> None:
+def test_conservative_force_matches_centered_finite_difference() -> None:
     tissue = _square_tissue(target_area=0.82, target_perimeter=3.7)
     positions = tissue.reference_positions.at[2].set(jnp.asarray((1.15, 0.92)))
     state = VertexTissueState(positions, jnp.zeros((1, 0)), 0.0, tissue.prepared_id)
@@ -176,6 +188,9 @@ def test_vertex_tissue_scenario_2() -> None:
     assert jnp.allclose(
         evaluation.conservative_forces, finite_difference, rtol=3.0e-3, atol=3.0e-3
     )
+
+
+def test_energy_is_translation_and_rotation_invariant() -> None:
     tissue = _square_tissue(
         target_area=0.8,
         target_perimeter=3.5,
@@ -203,6 +218,9 @@ def test_vertex_tissue_scenario_2() -> None:
         rtol=3.0e-6,
         atol=3.0e-6,
     )
+
+
+def test_overdamped_step_dissipates_passive_energy() -> None:
     tissue = _square_tissue(target_area=0.72, target_perimeter=3.55)
     state = tissue.initialize_state()
     dynamics = VertexTissueDynamicsPlan(1.0e-3, maximum_displacement=0.1).prepare(tissue)
@@ -215,7 +233,7 @@ def test_vertex_tissue_scenario_2() -> None:
     assert result.after.potential_energy < result.before.potential_energy
 
 
-def test_vertex_tissue_scenario_3() -> None:
+def test_nonfinite_state_fails_closed_with_zero_loads() -> None:
     tissue = _square_tissue()
     positions = tissue.reference_positions.at[0, 0].set(jnp.nan)
     state = VertexTissueState(positions, jnp.zeros((1, 0)), 0.0, tissue.prepared_id)
@@ -224,6 +242,9 @@ def test_vertex_tissue_scenario_3() -> None:
     assert not evaluation.finite
     assert not evaluation.valid
     assert jnp.all(evaluation.total_forces == 0.0)
+
+
+def test_polygonal_orientation_and_undirected_edge_uniqueness_are_enforced() -> None:
     with pytest.raises(ValueError, match="traverse"):
         polygonal_vertex_tissue_plan(
             jnp.arange(4),
@@ -253,6 +274,9 @@ def test_vertex_tissue_scenario_3() -> None:
             4.0,
             1.0,
         )
+
+
+def test_concave_polyhedral_faces_use_oriented_polygon_area() -> None:
     tissue = _concave_prism_tissue()
     evaluation = tissue.evaluate(tissue.initialize_state())
 

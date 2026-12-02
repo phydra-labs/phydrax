@@ -117,7 +117,7 @@ def _tetra_surface() -> Any:
     return ChamberSurfacePlan("left-ventricle", coordinates, triangles).prepare()
 
 
-def test_cardiovascular_mechanics_passive_scenario_1() -> None:
+def test_guccione_passive_response_matches_declared_anatomical_frame() -> None:
     frame = _anatomy_frame()
     parameters = Guccione1991Parameters(2.0, 3.0, 5.0, 7.0)
     energy = Guccione1991Energy(parameters, frame, cell_index=0)
@@ -140,6 +140,9 @@ def test_cardiovascular_mechanics_passive_scenario_1() -> None:
             frame.matrix[0],
         ),
     )
+
+
+def test_holzapfel_ogden_passive_response_uses_tension_only_branches() -> None:
     frame = _anatomy_frame()
     full = HolzapfelOgden2009TensionOnlyEnergy(
         HolzapfelOgden2009Parameters(0.2, 3.0, 2.0, 7.0, 1.0, 6.0, 0.4, 5.0),
@@ -180,6 +183,9 @@ def test_cardiovascular_mechanics_passive_scenario_1() -> None:
         )
         assert jnp.allclose(response.first_piola, energy_gradient, atol=2.0e-5)
         assert jnp.allclose(response.tangent, stress_tangent, atol=2.0e-5)
+
+
+def test_cardiac_finite_bulk_material_preserves_split_energy_contract() -> None:
     material = _energies()[0].finite_bulk(75.0, material_id="passive-material")
     functional = cardiac_passive_functional(
         "u",
@@ -192,7 +198,7 @@ def test_cardiovascular_mechanics_passive_scenario_1() -> None:
     assert functional.terms[0].region == "myocardium"
 
 
-def test_cardiovascular_mechanics_passive_scenario_2() -> None:
+def test_cardiac_exact_incompressibility_keeps_constraint_energy_separate() -> None:
     for energy_index in (0, 1):
         energy = _energies()[energy_index]
         exact = energy.exact_incompressible()
@@ -269,6 +275,9 @@ def test_cardiovascular_mechanics_passive_scenario_2() -> None:
         assert jnp.allclose(response.energy_gradient, gradient)
         assert jnp.allclose(response.restoring_traction, -gradient)
         assert jnp.allclose(response.traction_tangent, tangent)
+
+
+def test_cardiac_pericardial_support_reports_work() -> None:
     displacement = jnp.asarray((1.0, -2.0, 3.0))
     # ty: ignore[invalid-argument-type]
     support = PericardialSupport((0.0, 0.0, 1.0), 0.0, 0.0)
@@ -276,6 +285,9 @@ def test_cardiovascular_mechanics_passive_scenario_2() -> None:
     assert jnp.allclose(response.energy_density, 0.0)
     assert jnp.allclose(response.restoring_traction, jnp.zeros((3,)))
     assert jnp.allclose(response.traction_tangent, jnp.zeros((3, 3)))
+
+
+def test_cardiac_basal_support_functional_has_consistent_density() -> None:
     # ty: ignore[invalid-argument-type]
     support = BasalSupport((0.0, 0.0, 1.0), 3.0, 2.0, support_id="base")
     functional = cardiac_support_functional("u", support, region="base-surface")

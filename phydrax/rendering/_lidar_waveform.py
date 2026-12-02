@@ -100,7 +100,10 @@ def _response_kernel(
         raise ValueError("Waveform convolution requires a uniform multi-bin delay axis.")
     times, values = _pulse_in_support_unit(response, support.delay_axis.time_unit)
     interval = support.delay_axis.interval_in(support.delay_axis.time_unit)
-    assert interval is not None
+    if interval is None:
+        raise RuntimeError(
+            "The validated uniform delay axis did not supply a sample interval."
+        )
     lower = int(np.floor(times[0] / interval))
     upper = int(np.ceil(times[-1] / interval))
     lags = interval * np.arange(lower, upper + 1)

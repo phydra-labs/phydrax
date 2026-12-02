@@ -49,7 +49,7 @@ def _campaign(
     )
 
 
-def test_scientific_campaign_scenario_1() -> None:
+def test_related_wild_type_and_mutation_cannot_cross_roles() -> None:
     wild_type = _case("wild-type", "family-background", "preparation-wt")
     mutation = _case(
         "mutation-a7v",
@@ -60,11 +60,17 @@ def test_scientific_campaign_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="independent_unit_id cannot cross"):
         _campaign((wild_type, mutation), (wild_type.case_id,), (mutation.case_id,))
+
+
+def test_technical_replicates_from_one_preparation_cannot_cross_roles() -> None:
     first = _case("replicate-1", "unit-1", "shared-preparation")
     second = _case("replicate-2", "unit-2", "shared-preparation")
 
     with pytest.raises(ValueError, match="preparation_id cannot cross"):
         _campaign((first, second), (first.case_id,), (second.case_id,))
+
+
+def test_acquisitions_from_one_batch_cannot_cross_roles() -> None:
     first = _case(
         "acquisition-1",
         "unit-1",
@@ -82,7 +88,7 @@ def test_scientific_campaign_scenario_1() -> None:
         _campaign((first, second), (first.case_id,), (second.case_id,))
 
 
-def test_scientific_campaign_scenario_2() -> None:
+def test_indirect_source_ancestry_is_closed_within_one_role() -> None:
     source = _case("source", "unit-source", "preparation-source")
     repaired = _case(
         "repaired", "unit-repaired", "preparation-repaired", parent_case_ids=("source",)
@@ -97,6 +103,9 @@ def test_scientific_campaign_scenario_2() -> None:
             (source.case_id,),
             (repaired.case_id, derived.case_id),
         )
+
+
+def test_locked_observation_cannot_supply_preprocessing() -> None:
     calibration = _case("calibration", "unit-calibration", "preparation-calibration")
     locked = _case("locked", "unit-locked", "preparation-locked")
 
@@ -107,6 +116,9 @@ def test_scientific_campaign_scenario_2() -> None:
             (locked.case_id,),
             preprocessing_source_ids=(locked.case_id,),
         )
+
+
+def test_campaign_identity_is_order_independent_and_content_verified() -> None:
     calibration = _case("calibration", "unit-calibration", "preparation-calibration")
     locked = _case("locked", "unit-locked", "preparation-locked")
     first = _campaign(
@@ -143,7 +155,7 @@ def test_scientific_campaign_scenario_2() -> None:
         ScientificCampaign.from_record(corrupted)
 
 
-def test_scientific_campaign_scenario_3() -> None:
+def test_distinct_preparations_may_share_a_construct_by_campaign_design() -> None:
     calibration = _case("calibration", "unit-calibration", "preparation-calibration")
     locked = _case("locked", "unit-locked", "preparation-locked")
 
@@ -155,6 +167,9 @@ def test_scientific_campaign_scenario_3() -> None:
 
     assert campaign.independent_unit_ids == ("unit-calibration", "unit-locked")
     assert {case.construct_id for case in campaign.cases} == {"construct-shared"}
+
+
+def test_duplicate_role_declarations_are_rejected() -> None:
     calibration = _case("calibration", "unit-calibration", "preparation-calibration")
     locked = _case("locked", "unit-locked", "preparation-locked")
 

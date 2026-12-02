@@ -7,7 +7,7 @@ import pytest
 import phydrax as phx
 
 
-def test_fbsde_scenario_1() -> None:
+def test_coupled_fbsde_explicit_replays_one_wiener_realization() -> None:
     problem = phx.solver.CoupledFBSDEProblem(
         jnp.linspace(0.0, 1.0, 9),
         jnp.asarray([0.0]),
@@ -47,6 +47,9 @@ def test_fbsde_scenario_1() -> None:
     assert jnp.array_equal(first.paths.states, replay.paths.states)
     assert first.paths.realization.realization_id == realization.realization_id
     assert jnp.all(first.successful)
+
+
+def test_coupled_fbsde_rejects_scalar_state_shape() -> None:
     with pytest.raises(ValueError, match="state_shape"):
         phx.solver.CoupledFBSDEProblem(
             jnp.asarray([0.0, 1.0]),
@@ -62,6 +65,9 @@ def test_fbsde_scenario_1() -> None:
             problem_id="scalar-state",
             process_id="wiener",
         )
+
+
+def test_compensated_poisson_bsde_is_exact_on_grid() -> None:
     problem, paths = _jump_problem()
     evaluation = phx.stochastic.evaluate_jump_bsde(
         problem,
@@ -78,6 +84,9 @@ def test_fbsde_scenario_1() -> None:
     diagnostics = phx.stochastic.jump_bsde_diagnostics(evaluation)
     assert diagnostics.passed
     assert diagnostics.num_valid == 2
+
+
+def test_jump_bsde_propagates_event_failure_status() -> None:
     problem, paths = _jump_problem(
         status=jnp.asarray([phx.stochastic.JUMP_SUCCESS, phx.stochastic.JUMP_MAX_EVENTS])
     )
@@ -103,6 +112,9 @@ def test_fbsde_scenario_1() -> None:
             raise_on_failure=True,
             **kwargs,
         )
+
+
+def test_jump_bsde_requires_composite_provenance_when_present() -> None:
     wiener = phx.stochastic.WienerRealization(
         jr.key(53),
         (1,),
@@ -122,6 +134,9 @@ def test_fbsde_scenario_1() -> None:
             _jump_control,
             control_predictor=lambda time, state: jnp.zeros((1, 1)),
         )
+
+
+def test_jump_bsde_accepts_matching_composite_realization() -> None:
     wiener = phx.stochastic.WienerRealization(
         jr.key(54),
         (1,),

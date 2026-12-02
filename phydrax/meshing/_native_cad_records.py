@@ -1665,69 +1665,22 @@ def _split_point(
     return point
 
 
-def retarget_native_cad_surface(
-    witness: NativeCadSurfaceWitness,
-    source: CellMesh,
+type _CadRetargetPiece = tuple[int, list[int], list[tuple[Fraction, Fraction, Fraction]]]
+
+
+def _prove_cad_retarget_face_pieces(
     target: CellMesh,
-    stencil: VertexInterpolationStencil | None,
+    regional: tuple[np.ndarray, np.ndarray] | None,
+    weights: list[dict[int, Fraction]],
+    chart_triangles: np.ndarray,
+    chart_patches: np.ndarray,
+    rows_by_corners: dict[frozenset[int], int],
+    source_points: np.ndarray,
+    target_points: np.ndarray,
     /,
-    *,
-    regional: tuple[np.ndarray, np.ndarray] | None = None,
-) -> NativeCadSurfaceWitness:
-    """The chart realization of ``witness`` on an adapted ``target``.
-
-    The native chart realizes each exterior or material-interface triangle
-    as the affine image of its chart triangle (V3 bounds that correspondence).
-    A target chart vertex is an exact rational combination of its source
-    triangle's corners (e.g. a midpoint with weights 1/2, 1/2). The chart
-    uses those same corner weights; curve edges also split their exact chord
-    intervals. No point is projected. Each target chart vertex must lie at its
-    stencil combination, and the native verifiers re-prove the target
-    realization from scratch. Refused, with the reason: ancestry that is not
-    rational or not within one source chart row, a vertex off its stencil
-    combination, and a split pole segment (a pole sliver's P-Q edge; its
-    midpoint would need a collapsed chart edge off the pole, which the chart
-    model does not admit).
-
-    For multiple solids, ``regional`` is the target cell labels and the
-    source patch-side table. The chart and chord subdivisions are emitted from
-    one ordered exact piece bank: that shared order determines witness identity.
-    """
+) -> list[_CadRetargetPiece]:
+    """Require one source chart and exact barycentric ancestry for every target facet."""
     from ..discretization._topology import simplex_volume_entities
-
-    witness.require_binding(source)
-    weights = _stencil_weights(source, target, stencil)
-    source_points = np.asarray(source.coordinates, dtype=np.float64)
-    target_points = np.asarray(target.coordinates, dtype=np.float64)
-    chart_triangles = np.asarray(witness.chart_triangles, dtype=np.int64)
-    chart_uv = np.asarray(witness.chart_uv, dtype=np.float64)
-    chart_patches = np.asarray(witness.chart_patches, dtype=np.int64)
-    chart_to_mesh = np.asarray(witness.chart_to_mesh, dtype=np.int64)
-    edge_chord = np.asarray(witness.edge_chord, dtype=np.int64)
-    chord_uv = np.asarray(witness.chord_uv, dtype=np.float64)
-    chord_range = np.asarray(witness.chord_range, dtype=np.float64)
-    surface_triangles = np.asarray(witness.surface_triangles, dtype=np.int64)
-    for corners, mesh_row in zip(
-        chart_triangles.tolist(), chart_to_mesh.tolist(), strict=True
-    ):
-        if mesh_row < 0:
-            continue
-        triangle = surface_triangles[mesh_row].tolist()
-        if corners not in (
-            triangle,
-            triangle[1:] + triangle[:1],
-            triangle[2:] + triangle[:2],
-        ):
-            raise ValueError(
-                "A native CAD chart row does not follow its boundary triangle."
-            )
-    rows_by_corners = {
-        frozenset(corners): row
-        for row, (corners, mesh_row) in enumerate(
-            zip(chart_triangles.tolist(), chart_to_mesh.tolist(), strict=True)
-        )
-        if mesh_row >= 0
-    }
 
     _, faces = simplex_volume_entities(target)
     exterior = _exterior_facets(target)
@@ -1804,56 +1757,20 @@ def retarget_native_cad_surface(
             vertices[1], vertices[2] = vertices[2], vertices[1]
             barycentric[1], barycentric[2] = barycentric[2], barycentric[1]
         pieces.append((row, vertices, barycentric))
-    surface_count = len(pieces)
-    for row in np.flatnonzero(chart_to_mesh < 0).tolist():
-        corners = chart_triangles[row].tolist()
-        single = next(k for k in range(3) if corners.count(corners[k]) == 1)
-        p, q = corners[(single + 1) % 3], corners[single]
-        # A sliver pairs two chart images of the pole P with Q; its segment
-        # PQ is one mesh edge. Splitting it at M would give M two chart
-        # points joined by a collapsed edge off the pole, which the chart
-        # model (V3's chart-mesh link) does not admit.
-        on_segment = [
-            vertex
-            for vertex, vertex_weights in enumerate(weights)
-            if set(vertex_weights) <= {p, q} and len(vertex_weights) == 2
-        ]
-        if on_segment:
-            raise ValueError(
-                "Native CAD chart transfer refuses a split pole segment: target "
-                f"vertex rows {on_segment} lie inside the sliver segment of source "
-                f"vertices {sorted((p, q))}, and a non-pole point has no collapsed "
-                "chart image."
-            )
-        vertices = []
-        for corner in corners:
-            (target_row,) = (
-                vertex
-                for vertex, vertex_weights in enumerate(weights)
-                if vertex_weights == {corner: Fraction(1)}
-            )
-            vertices.append(target_row)
-        identity = (Fraction(1), Fraction(0), Fraction(0))
-        pieces.append(
-            (
-                row,
-                vertices,
-                [identity, identity[2:] + identity[:2], identity[1:] + identity[:1]],
-            )
-        )
+    return pieces
 
-    triangles = np.empty((len(pieces), 3), dtype=np.int64)
-    uv = np.empty((len(pieces), 3, 2), dtype=np.float64)
-    patches = np.empty((len(pieces),), dtype=np.int32)
-    to_mesh = np.full((len(pieces),), -1, dtype=np.int64)
-    to_mesh[:surface_count] = np.arange(surface_count, dtype=np.int64)
-    for index, (row, vertices, barycentric) in enumerate(pieces):
-        order = sorted(range(3), key=lambda k: int(chart_triangles[row, k]))
-        triangles[index] = vertices
-        patches[index] = chart_patches[row]
-        for k in range(3):
-            uv[index, k] = _split_point(chart_uv[row], barycentric[k], order)
 
+def _retarget_cad_piece_chords(
+    witness: NativeCadSurfaceWitness,
+    pieces: list[_CadRetargetPiece],
+    uv: np.ndarray,
+    chart_uv: np.ndarray,
+    edge_chord: np.ndarray,
+    chord_uv: np.ndarray,
+    chord_range: np.ndarray,
+    /,
+) -> tuple[np.ndarray, list[int], list[int], list[np.ndarray], list[np.ndarray]]:
+    """Subdivide exact source chord intervals in their preserved directional order."""
     # Split points of every chord (fractions along its direction) with the
     # chart point of each, and the chord of every piece edge on it.
     chord_points: dict[int, dict[Fraction, np.ndarray]] = {}
@@ -1912,6 +1829,135 @@ def retarget_native_cad_surface(
     chords = np.full((len(pieces), 3), -1, dtype=np.int64)
     for index, piece_edge, chord, left in piece_chords:
         chords[index, piece_edge] = chord_rows[(chord, left)]
+    return chords, new_use, new_loop, new_uv, new_range
+
+
+def retarget_native_cad_surface(
+    witness: NativeCadSurfaceWitness,
+    source: CellMesh,
+    target: CellMesh,
+    stencil: VertexInterpolationStencil | None,
+    /,
+    *,
+    regional: tuple[np.ndarray, np.ndarray] | None = None,
+) -> NativeCadSurfaceWitness:
+    """The chart realization of ``witness`` on an adapted ``target``.
+
+    The native chart realizes each exterior or material-interface triangle
+    as the affine image of its chart triangle (V3 bounds that correspondence).
+    A target chart vertex is an exact rational combination of its source
+    triangle's corners (e.g. a midpoint with weights 1/2, 1/2). The chart
+    uses those same corner weights; curve edges also split their exact chord
+    intervals. No point is projected. Each target chart vertex must lie at its
+    stencil combination, and the native verifiers re-prove the target
+    realization from scratch. Refused, with the reason: ancestry that is not
+    rational or not within one source chart row, a vertex off its stencil
+    combination, and a split pole segment (a pole sliver's P-Q edge; its
+    midpoint would need a collapsed chart edge off the pole, which the chart
+    model does not admit).
+
+    For multiple solids, ``regional`` is the target cell labels and the
+    source patch-side table. The chart and chord subdivisions are emitted from
+    one ordered exact piece bank: that shared order determines witness identity.
+    """
+
+    witness.require_binding(source)
+    weights = _stencil_weights(source, target, stencil)
+    source_points = np.asarray(source.coordinates, dtype=np.float64)
+    target_points = np.asarray(target.coordinates, dtype=np.float64)
+    chart_triangles = np.asarray(witness.chart_triangles, dtype=np.int64)
+    chart_uv = np.asarray(witness.chart_uv, dtype=np.float64)
+    chart_patches = np.asarray(witness.chart_patches, dtype=np.int64)
+    chart_to_mesh = np.asarray(witness.chart_to_mesh, dtype=np.int64)
+    edge_chord = np.asarray(witness.edge_chord, dtype=np.int64)
+    chord_uv = np.asarray(witness.chord_uv, dtype=np.float64)
+    chord_range = np.asarray(witness.chord_range, dtype=np.float64)
+    surface_triangles = np.asarray(witness.surface_triangles, dtype=np.int64)
+    for corners, mesh_row in zip(
+        chart_triangles.tolist(), chart_to_mesh.tolist(), strict=True
+    ):
+        if mesh_row < 0:
+            continue
+        triangle = surface_triangles[mesh_row].tolist()
+        if corners not in (
+            triangle,
+            triangle[1:] + triangle[:1],
+            triangle[2:] + triangle[:2],
+        ):
+            raise ValueError(
+                "A native CAD chart row does not follow its boundary triangle."
+            )
+    rows_by_corners = {
+        frozenset(corners): row
+        for row, (corners, mesh_row) in enumerate(
+            zip(chart_triangles.tolist(), chart_to_mesh.tolist(), strict=True)
+        )
+        if mesh_row >= 0
+    }
+
+    pieces = _prove_cad_retarget_face_pieces(
+        target,
+        regional,
+        weights,
+        chart_triangles,
+        chart_patches,
+        rows_by_corners,
+        source_points,
+        target_points,
+    )
+    surface_count = len(pieces)
+    for row in np.flatnonzero(chart_to_mesh < 0).tolist():
+        corners = chart_triangles[row].tolist()
+        single = next(k for k in range(3) if corners.count(corners[k]) == 1)
+        p, q = corners[(single + 1) % 3], corners[single]
+        # A sliver pairs two chart images of the pole P with Q; its segment
+        # PQ is one mesh edge. Splitting it at M would give M two chart
+        # points joined by a collapsed edge off the pole, which the chart
+        # model (V3's chart-mesh link) does not admit.
+        on_segment = [
+            vertex
+            for vertex, vertex_weights in enumerate(weights)
+            if set(vertex_weights) <= {p, q} and len(vertex_weights) == 2
+        ]
+        if on_segment:
+            raise ValueError(
+                "Native CAD chart transfer refuses a split pole segment: target "
+                f"vertex rows {on_segment} lie inside the sliver segment of source "
+                f"vertices {sorted((p, q))}, and a non-pole point has no collapsed "
+                "chart image."
+            )
+        vertices = []
+        for corner in corners:
+            (target_row,) = (
+                vertex
+                for vertex, vertex_weights in enumerate(weights)
+                if vertex_weights == {corner: Fraction(1)}
+            )
+            vertices.append(target_row)
+        identity = (Fraction(1), Fraction(0), Fraction(0))
+        pieces.append(
+            (
+                row,
+                vertices,
+                [identity, identity[2:] + identity[:2], identity[1:] + identity[:1]],
+            )
+        )
+
+    triangles = np.empty((len(pieces), 3), dtype=np.int64)
+    uv = np.empty((len(pieces), 3, 2), dtype=np.float64)
+    patches = np.empty((len(pieces),), dtype=np.int32)
+    to_mesh = np.full((len(pieces),), -1, dtype=np.int64)
+    to_mesh[:surface_count] = np.arange(surface_count, dtype=np.int64)
+    for index, (row, vertices, barycentric) in enumerate(pieces):
+        order = sorted(range(3), key=lambda k: int(chart_triangles[row, k]))
+        triangles[index] = vertices
+        patches[index] = chart_patches[row]
+        for k in range(3):
+            uv[index, k] = _split_point(chart_uv[row], barycentric[k], order)
+
+    chords, new_use, new_loop, new_uv, new_range = _retarget_cad_piece_chords(
+        witness, pieces, uv, chart_uv, edge_chord, chord_uv, chord_range
+    )
     chart = CadChartResult(
         triangles,
         patches,

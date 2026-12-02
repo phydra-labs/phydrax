@@ -84,13 +84,19 @@ from ._source import NativePeriodicSource
 
 if TYPE_CHECKING:
     from ...._execution_runtime import ExecutionGroup
+    from ....discretization._cell_mesh import CellMesh
     from ....discretization._exact_power_geometry import ExactPowerCellGeometrySource
+    from ....discretization._periodic_cell import PeriodicCell
     from ....discretization._view_support import OwnerLocalCellGeometry
     from ....graph._partition import GraphPartitionPlan
+    from ....lifecycle import Composition, CompositionEntry
+    from ....meshing._controls import RegionControl
     from ..._assembly import MeshAssembly
     from ..._device_adaptation import OwnerLocalPeriodicAdaptiveExecution
     from ..._distribution import OwnerLocalGraphMigrationEvidence
     from ..._lineage import VertexInterpolationStencil
+    from ..._periodic import OwnerLocalPeriodicCandidate
+    from ._source import _OwnerLocalPeriodicMeshAuthority
 
 
 @final
@@ -128,13 +134,22 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
             }
         )
 
-    def _execute_owner_local(
+    def _admit_owner_local_periodic_request(
         self,
         execution_group: ExecutionGroup,
+        graph_partition_plan: GraphPartitionPlan | None,
         /,
-        *,
-        graph_partition_plan: GraphPartitionPlan | None = None,
-    ) -> MeshAssembly:
+    ) -> tuple[
+        tuple[int, ...],
+        int,
+        PeriodicPointOrbits,
+        np.ndarray,
+        str,
+        CompositionEntry,
+        Composition,
+        str,
+    ]:
+        """Require one registered group and agree on the authored common request."""
         import jax
 
         from ...._execution_runtime import ExecutionGroup
@@ -145,9 +160,10 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
         )
         from ..._periodic import PeriodicPointOrbits
 
+        point_owners = self.source.point_owner_ranks
         if (
             not isinstance(execution_group, ExecutionGroup)
-            or self.source.point_owner_ranks is None
+            or point_owners is None
             or not isinstance(self.source.domain, PeriodicPointOrbits)
         ):
             raise TypeError(
@@ -172,7 +188,6 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
         owner_local_route = self.options.route
         if owner_local_route not in ("periodic_delaunay", "periodic_power"):
             raise ValueError("Owner-local periodic execution requires a periodic route.")
-        dimension = domain.ambient_dimension
         common_request = canonical_fingerprint(
             {
                 "source_id": self.source.source_id,
@@ -210,6 +225,42 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                 self.source, execution_group, "periodic_owner_source"
             )
         )
+        return (
+            members,
+            rank,
+            domain,
+            point_owners,
+            owner_local_route,
+            source_entry,
+            source_composition,
+            source_content_id,
+        )
+
+    def _bootstrap_owner_local_periodic_geometry(
+        self,
+        domain: PeriodicPointOrbits,
+        point_owners: np.ndarray,
+        owner_local_route: str,
+        source_content_id: str,
+        rank: int,
+        execution_group: ExecutionGroup,
+        /,
+    ) -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        NativePeriodicSource | ExactPowerCellGeometrySource,
+        str | None,
+        str,
+        NativePeriodicSource,
+        tuple[Any, ...],
+        VertexInterpolationStencil | None,
+        tuple[tuple[Fraction, ...], ...] | None,
+        tuple[tuple[int, tuple[Fraction, ...]], ...],
+    ]:
+        """Construct exact local closure or power cells before accepting the common mesh."""
+        from ..._distribution import _owner_group_allgather, _owner_group_fail_if_any
+
+        controls = ()
         source_coordinate_stencil: VertexInterpolationStencil | None = None
         exact_vertex_coordinate_offsets: tuple[tuple[Fraction, ...], ...] | None = None
         coordinate_root_bank: tuple[tuple[int, tuple[Fraction, ...]], ...] = ()
@@ -229,8 +280,8 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                 )
             candidate = _owner_local_periodic_delaunay_candidate(
                 self.source,
-                self.source.point_owner_ranks,
-                np.asarray(self.source.point_owner_ranks, dtype=np.int32) == rank,
+                point_owners,
+                np.asarray(point_owners, dtype=np.int32) == rank,
                 rank,
                 execution_group,
                 source_content_id,
@@ -330,9 +381,10 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                 axis_name="periodic_owner_power",
             )
             candidate = power["candidate"]
+            final_source = power["source"]
             source_map = power["source_map"]
             if source_map is None:
-                source_authority_value = power["source"]
+                source_authority_value = final_source
                 source_map_id = None
                 source_context_id = source_authority_value.binding_id
             else:
@@ -349,6 +401,35 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
             # Delaunay coordinate ancestry.
             source_coordinate_stencil = None
             exact_vertex_coordinate_offsets = None
+        return (
+            candidate,
+            mesh_data,
+            source_authority_value,
+            source_map_id,
+            source_context_id,
+            final_source,
+            controls,
+            source_coordinate_stencil,
+            exact_vertex_coordinate_offsets,
+            coordinate_root_bank,
+        )
+
+    def _accept_bootstrapped_periodic_mesh(
+        self,
+        source_entry: CompositionEntry,
+        source_content_id: str,
+        candidate: dict[str, Any],
+        mesh_data: dict[str, Any],
+        owner_local_route: str,
+        source_map_id: str | None,
+        source_context_id: str,
+        rank: int,
+        execution_group: ExecutionGroup,
+        /,
+    ) -> _OwnerLocalPeriodicMeshAuthority:
+        """Check local site coverage before collectively proving initial mesh authority."""
+        from ..._distribution import _owner_group_fail_if_any
+
         cell_ids = np.asarray(mesh_data["cell_ids"], dtype=np.int64)
         cell_owner_ranks = np.asarray(mesh_data["cell_owner_ranks"], dtype=np.int32)
         if owner_local_route == "periodic_delaunay":
@@ -380,7 +461,7 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
             "periodic_owner_acceptance",
             "periodic source coverage",
         )
-        mesh_authority = _owner_local_periodic_mesh_authority(
+        return _owner_local_periodic_mesh_authority(
             mesh_data,
             self.source,
             candidate,
@@ -394,6 +475,515 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
             rank,
             execution_group,
             "periodic_owner_acceptance",
+        )
+
+    def _stage_owner_local_delaunay_graph(
+        self,
+        final_source: NativePeriodicSource,
+        candidate: dict[str, Any],
+        local_periodic_candidate: OwnerLocalPeriodicCandidate,
+        mesh_data: dict[str, Any],
+        mesh_authority: _OwnerLocalPeriodicMeshAuthority,
+        source_entry: CompositionEntry,
+        source_content_id: str,
+        graph_partition_plan: GraphPartitionPlan,
+        rank: int,
+        execution_group: ExecutionGroup,
+        periodic_cell: PeriodicCell,
+        /,
+    ) -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        NativePeriodicSource,
+        _OwnerLocalPeriodicMeshAuthority,
+        VertexInterpolationStencil | None,
+        tuple[tuple[Fraction, ...], ...] | None,
+        tuple[tuple[int, tuple[Fraction, ...]], ...],
+        OwnerLocalGraphMigrationEvidence,
+        OwnerLocalPeriodicCandidate,
+    ]:
+        """Migrate exact Delaunay rows and reprove invariant quotient authority."""
+        from ..._distribution import _owner_group_fail_if_any
+
+        members = execution_group.spec.process_indices
+        dimension = periodic_cell.ambient_dimension
+        owner_local_route = "periodic_delaunay"
+        source_map_id = None
+        from ..._distribution import (
+            _partition_owner_local_periodic_candidate,
+            OwnerLocalGraphMigrationEvidence,
+        )
+
+        source_candidate_id = local_periodic_candidate.candidate_id
+        source_mesh_authority = mesh_authority
+        graph_result = _partition_owner_local_periodic_candidate(
+            local_periodic_candidate,
+            graph_partition_plan,
+            execution_group,
+            axis_name="periodic_owner_graph_partition",
+        )
+        final_source, mesh_data, target_cell_ids = (
+            _migrate_owner_local_periodic_delaunay_data(
+                final_source,
+                local_periodic_candidate,
+                mesh_data,
+                graph_result,
+                rank,
+                execution_group,
+                "periodic_owner_graph_migration",
+            )
+        )
+        if not isinstance(final_source.domain, PeriodicPointOrbits):
+            raise TypeError("Periodic graph migration lost its point-orbit source.")
+        final_domain = final_source.domain
+        candidate = dict(candidate)
+        candidate["points"] = np.asarray(final_domain.points, dtype=np.float64)
+        candidate["point_ids"] = np.asarray(final_domain.point_ids, dtype=np.int64)
+        candidate["point_owner_ranks"] = np.asarray(
+            final_source.point_owner_ranks, dtype=np.int32
+        )
+        candidate["source_owned"] = candidate["point_owner_ranks"] == rank
+        source_context_id = final_source.binding_id
+        # The compact view keeps the authored source as its source value;
+        # migration lives only in the actual geometry authority. The
+        # migrated bank must still carry the same authored content.
+        _, _, renewed_source_content_id = _owner_local_periodic_source_authority(
+            final_source,
+            execution_group,
+            "periodic_owner_graph_source",
+        )
+        if renewed_source_content_id != source_content_id:
+            raise ValueError(
+                "Graph repartition changed authored periodic source identity."
+            )
+        source_coordinate_stencil = mesh_data["source_coordinate_stencil"]
+        exact_vertex_coordinate_offsets = mesh_data["exact_vertex_coordinate_offsets"]
+        point_ids = np.asarray(final_domain.point_ids, dtype=np.int64)
+        point_coordinates = np.asarray(final_domain.points, dtype=np.float64)
+        coordinate_root_bank = tuple(
+            (
+                int(point_ids[row]),
+                tuple(
+                    Fraction.from_float(float(value)) for value in point_coordinates[row]
+                ),
+            )
+            for row in np.argsort(point_ids, kind="stable")
+        )
+        migrated_authority = _owner_local_periodic_mesh_authority(
+            mesh_data,
+            self.source,
+            candidate,
+            source_entry,
+            source_content_id,
+            self.coordinate_contract.spatial_id,
+            self.specification.specification_id,
+            owner_local_route,
+            source_map_id,
+            source_context_id,
+            rank,
+            execution_group,
+            "periodic_owner_graph_migration_authority",
+        )
+        final_source = mesh_data.get("expanded_source_authority", final_source)
+        source_coordinate_stencil = mesh_data.get(
+            "source_coordinate_stencil", source_coordinate_stencil
+        )
+        exact_vertex_coordinate_offsets = mesh_data.get(
+            "exact_vertex_coordinate_offsets", exact_vertex_coordinate_offsets
+        )
+        local_error = (
+            None
+            if migrated_authority.topology_id == source_mesh_authority.topology_id
+            and migrated_authority.geometry_id == source_mesh_authority.geometry_id
+            and migrated_authority.face_coverage_id
+            == source_mesh_authority.face_coverage_id
+            else "Graph migration changed periodic topology, exact geometry, or facet coverage."
+        )
+        _owner_group_fail_if_any(
+            local_error,
+            execution_group,
+            "periodic_owner_graph_migration_identity",
+            "periodic graph migration identity",
+        )
+        mesh_authority = migrated_authority
+        owner_directory = mesh_authority.owner_directory
+        graph_migration_evidence = OwnerLocalGraphMigrationEvidence(
+            graph_result,
+            source_candidate_id,
+            source_mesh_authority.part_id,
+            source_mesh_authority.face_coverage_id,
+            source_mesh_authority.owner_directory.directory_id,
+            mesh_authority.part_id,
+            owner_directory.directory_id,
+            execution_group.spec.group_id,
+            rank,
+            len(members),
+            target_cell_ids,
+        )
+        local_periodic_candidate = _owner_local_periodic_candidate_from_mesh_data(
+            final_source,
+            candidate["candidate_revision_id"],
+            mesh_data,
+            mesh_authority,
+            source_entry,
+            source_content_id,
+            self.coordinate_contract.spatial_id,
+            rank,
+            len(members),
+            dimension,
+            periodic_cell,
+        )
+        return (
+            candidate,
+            mesh_data,
+            final_source,
+            mesh_authority,
+            source_coordinate_stencil,
+            exact_vertex_coordinate_offsets,
+            coordinate_root_bank,
+            graph_migration_evidence,
+            local_periodic_candidate,
+        )
+
+    def _stage_owner_local_periodic_size_adaptation(
+        self,
+        local_periodic_candidate: OwnerLocalPeriodicCandidate,
+        final_source: NativePeriodicSource,
+        candidate: dict[str, Any],
+        source_entry: CompositionEntry,
+        source_content_id: str,
+        source_map_id: str | None,
+        source_context_id: str,
+        source_coordinate_stencil: VertexInterpolationStencil | None,
+        exact_vertex_coordinate_offsets: tuple[tuple[Fraction, ...], ...] | None,
+        coordinate_root_bank: tuple[tuple[int, tuple[Fraction, ...]], ...],
+        graph_partition_plan: GraphPartitionPlan | None,
+        rank: int,
+        execution_group: ExecutionGroup,
+        periodic_cell: PeriodicCell,
+        /,
+    ) -> tuple[
+        OwnerLocalPeriodicAdaptiveExecution,
+        dict[str, Any],
+        _OwnerLocalPeriodicMeshAuthority,
+        NativePeriodicSource,
+        VertexInterpolationStencil | None,
+        tuple[tuple[Fraction, ...], ...] | None,
+    ]:
+        """Bind adapted quotient size and exact coordinate ancestry before publication."""
+        owner_local_route = "periodic_delaunay"
+        from ..._device_adaptation import _adapt_owner_local_periodic
+
+        adaptive_execution = _adapt_owner_local_periodic(
+            local_periodic_candidate,
+            self.specification,
+            execution_group,
+            rank,
+            axis_name="periodic_owner_adaptation",
+            graph_partition_plan=graph_partition_plan,
+        )
+        (
+            mesh_data,
+            mesh_authority,
+            source_coordinate_stencil,
+            exact_vertex_coordinate_offsets,
+        ) = _owner_local_periodic_adaptive_target(
+            adaptive_execution,
+            source_coordinate_stencil,
+            exact_vertex_coordinate_offsets,
+            coordinate_root_bank,
+            self.source,
+            candidate,
+            source_entry,
+            source_content_id,
+            self.coordinate_contract.spatial_id,
+            self.specification.specification_id,
+            owner_local_route,
+            source_map_id,
+            source_context_id,
+            rank,
+            execution_group,
+            periodic_cell,
+        )
+        final_source = mesh_data.get("expanded_source_authority", final_source)
+        face_coverage_id = mesh_authority.face_coverage_id
+        shell_certificate = dict(candidate["periodic_shell_certificate"])
+        shell_certificate["exact_fundamental_volume"] = (
+            mesh_authority.exact_volume.numerator,
+            mesh_authority.exact_volume.denominator,
+        )
+        shell_certificate["expected_fundamental_volume"] = (
+            mesh_authority.expected_volume.numerator,
+            mesh_authority.expected_volume.denominator,
+        )
+        shell_certificate["quotient_face_coverage_id"] = face_coverage_id
+        shell_certificate["size_evidence_id"] = (
+            adaptive_execution.size_evidence.evidence_id
+        )
+        candidate["periodic_shell_certificate"] = shell_certificate
+        return (
+            adaptive_execution,
+            mesh_data,
+            mesh_authority,
+            final_source,
+            source_coordinate_stencil,
+            exact_vertex_coordinate_offsets,
+        )
+
+    def _stage_owner_local_power_graph(
+        self,
+        final_source: NativePeriodicSource,
+        candidate: dict[str, Any],
+        mesh_data: dict[str, Any],
+        mesh_authority: _OwnerLocalPeriodicMeshAuthority,
+        source_content_id: str,
+        graph_partition_plan: GraphPartitionPlan,
+        rank: int,
+        execution_group: ExecutionGroup,
+        /,
+    ) -> tuple[
+        dict[str, Any],
+        dict[str, Any],
+        NativePeriodicSource | ExactPowerCellGeometrySource,
+        str | None,
+        str,
+        _OwnerLocalPeriodicMeshAuthority,
+        CompositionEntry,
+        Composition,
+        str,
+        OwnerLocalGraphMigrationEvidence,
+    ]:
+        """Migrate authored power sites, then reprove regenerated cells and authority."""
+        from ..._distribution import _owner_group_fail_if_any
+        from .._native_periodic_power import (
+            _owner_local_periodic_power_candidate,
+            _owner_local_periodic_power_mesh_data,
+        )
+
+        members = execution_group.spec.process_indices
+        owner_local_route = "periodic_power"
+        from ..._distribution import OwnerLocalGraphMigrationEvidence
+
+        source_mesh_authority = mesh_authority
+        source_candidate_id = str(candidate["candidate_revision_id"])
+        graph_result = _partition_owner_local_periodic_power_cells(
+            mesh_data,
+            graph_partition_plan,
+            execution_group,
+            axis_name="periodic_owner_power_graph_partition",
+        )
+        migrated_source, target_site_ids, target_active_cell_ids = (
+            _migrate_owner_local_periodic_power_source(
+                final_source,
+                candidate["point_ids"],
+                candidate["point_owner_ranks"],
+                candidate["source_owned"],
+                graph_result,
+                rank,
+                execution_group,
+                axis_name="periodic_owner_power_source_migration",
+            )
+        )
+        power = _owner_local_periodic_power_candidate(
+            migrated_source,
+            rank,
+            execution_group,
+            source_content_id,
+            axis_name="periodic_owner_power_graph_regeneration",
+        )
+        candidate = power["candidate"]
+        final_power_source = power["source"]
+        regenerated_owned_ids = np.asarray(
+            final_power_source.domain.point_ids, dtype=np.int64
+        )[np.asarray(final_power_source.point_owner_ranks, dtype=np.int32) == rank]
+        local_error = (
+            None
+            if np.array_equal(
+                np.sort(regenerated_owned_ids),
+                np.sort(target_site_ids),
+            )
+            else "Rebuilt periodic power source omitted or duplicated an authored site."
+        )
+        _owner_group_fail_if_any(
+            local_error,
+            execution_group,
+            "periodic_owner_power_source_rows",
+            "periodic power source row coverage",
+        )
+        renewed_source_entry, renewed_source_composition, renewed_content_id = (
+            _owner_local_periodic_source_authority(
+                final_power_source,
+                execution_group,
+                "periodic_owner_power_source_rebind",
+            )
+        )
+        local_error = (
+            None
+            if renewed_content_id == source_content_id
+            else "Periodic power ownership migration changed authored source identity."
+        )
+        _owner_group_fail_if_any(
+            local_error,
+            execution_group,
+            "periodic_owner_power_source_rebind",
+            "periodic power source identity",
+        )
+        source_entry = renewed_source_entry
+        source_composition = renewed_source_composition
+        source_content_id = renewed_content_id
+        source_map = power["source_map"]
+        if source_map is None:
+            source_authority_value = final_power_source
+            source_map_id = None
+            source_context_id = final_power_source.binding_id
+        else:
+            source_authority_value = source_map
+            source_map_id = source_map.source_map_id
+            context = source_map.periodic_source_context
+            if context is None:
+                raise ValueError(
+                    "Repartitioned periodic power lost its exact source context."
+                )
+            source_context_id = context.context_id
+        mesh_data = _owner_local_periodic_power_mesh_data(power, rank)
+        local_error = (
+            None
+            if np.array_equal(
+                np.sort(
+                    np.asarray(mesh_data["cell_ids"], dtype=np.int64)[
+                        np.asarray(mesh_data["owned"], dtype=np.bool_)
+                    ]
+                ),
+                np.sort(np.asarray(target_active_cell_ids, dtype=np.int64)),
+            )
+            else "Rebuilt periodic power cells differ from graph target ownership."
+        )
+        _owner_group_fail_if_any(
+            local_error,
+            execution_group,
+            "periodic_owner_power_graph_cells",
+            "periodic power graph cell ownership",
+        )
+        migrated_authority = _owner_local_periodic_mesh_authority(
+            mesh_data,
+            self.source,
+            candidate,
+            source_entry,
+            source_content_id,
+            self.coordinate_contract.spatial_id,
+            self.specification.specification_id,
+            owner_local_route,
+            source_map_id,
+            source_context_id,
+            rank,
+            execution_group,
+            "periodic_owner_power_graph_authority",
+        )
+        local_error = (
+            None
+            if migrated_authority.topology_id == source_mesh_authority.topology_id
+            and migrated_authority.geometry_id == source_mesh_authority.geometry_id
+            and migrated_authority.periodic_topology_id
+            == source_mesh_authority.periodic_topology_id
+            and migrated_authority.face_coverage_id
+            == source_mesh_authority.face_coverage_id
+            else "Periodic power graph repartition changed quotient geometry or coverage."
+        )
+        _owner_group_fail_if_any(
+            local_error,
+            execution_group,
+            "periodic_owner_power_graph_identity",
+            "periodic power graph identity",
+        )
+        mesh_authority = migrated_authority
+        face_coverage_id = mesh_authority.face_coverage_id
+        owner_directory = mesh_authority.owner_directory
+        graph_migration_evidence = OwnerLocalGraphMigrationEvidence(
+            graph_result,
+            source_candidate_id,
+            source_mesh_authority.part_id,
+            source_mesh_authority.face_coverage_id,
+            source_mesh_authority.owner_directory.directory_id,
+            mesh_authority.part_id,
+            owner_directory.directory_id,
+            execution_group.spec.group_id,
+            rank,
+            len(members),
+            mesh_data["graph_cell_ids"],
+        )
+        shell_certificate = dict(candidate["periodic_shell_certificate"])
+        shell_certificate["exact_fundamental_volume"] = (
+            mesh_authority.exact_volume.numerator,
+            mesh_authority.exact_volume.denominator,
+        )
+        shell_certificate["expected_fundamental_volume"] = (
+            mesh_authority.expected_volume.numerator,
+            mesh_authority.expected_volume.denominator,
+        )
+        shell_certificate["quotient_face_coverage_id"] = face_coverage_id
+        candidate["periodic_shell_certificate"] = shell_certificate
+        return (
+            candidate,
+            mesh_data,
+            source_authority_value,
+            source_map_id,
+            source_context_id,
+            mesh_authority,
+            source_entry,
+            source_composition,
+            source_content_id,
+            graph_migration_evidence,
+        )
+
+    def _execute_owner_local(
+        self,
+        execution_group: ExecutionGroup,
+        /,
+        *,
+        graph_partition_plan: GraphPartitionPlan | None = None,
+    ) -> MeshAssembly:
+        (
+            members,
+            rank,
+            domain,
+            point_owners,
+            owner_local_route,
+            source_entry,
+            source_composition,
+            source_content_id,
+        ) = self._admit_owner_local_periodic_request(
+            execution_group, graph_partition_plan
+        )
+        dimension = domain.ambient_dimension
+        (
+            candidate,
+            mesh_data,
+            source_authority_value,
+            source_map_id,
+            source_context_id,
+            final_source,
+            controls,
+            source_coordinate_stencil,
+            exact_vertex_coordinate_offsets,
+            coordinate_root_bank,
+        ) = self._bootstrap_owner_local_periodic_geometry(
+            domain,
+            point_owners,
+            owner_local_route,
+            source_content_id,
+            rank,
+            execution_group,
+        )
+        mesh_authority = self._accept_bootstrapped_periodic_mesh(
+            source_entry,
+            source_content_id,
+            candidate,
+            mesh_data,
+            owner_local_route,
+            source_map_id,
+            source_context_id,
+            rank,
+            execution_group,
         )
         if owner_local_route == "periodic_delaunay":
             # The Delaunay neighbor halo may have grown the resident source bank.
@@ -420,7 +1010,6 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                 for row in np.argsort(point_ids, kind="stable")
             )
         face_coverage_id = mesh_authority.face_coverage_id
-        owner_directory = mesh_authority.owner_directory
         shell_certificate = dict(candidate["periodic_shell_certificate"])
         shell_certificate["exact_fundamental_volume"] = (
             mesh_authority.exact_volume.numerator,
@@ -449,143 +1038,31 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                 domain.cell,
             )
             if graph_partition_plan is not None:
-                from ..._distribution import (
-                    _partition_owner_local_periodic_candidate,
-                    OwnerLocalGraphMigrationEvidence,
-                )
-
-                source_candidate_id = local_periodic_candidate.candidate_id
-                source_mesh_authority = mesh_authority
-                graph_result = _partition_owner_local_periodic_candidate(
-                    local_periodic_candidate,
-                    graph_partition_plan,
-                    execution_group,
-                    axis_name="periodic_owner_graph_partition",
-                )
-                final_source, mesh_data, target_cell_ids = (
-                    _migrate_owner_local_periodic_delaunay_data(
-                        final_source,
-                        local_periodic_candidate,
-                        mesh_data,
-                        graph_result,
-                        rank,
-                        execution_group,
-                        "periodic_owner_graph_migration",
-                    )
-                )
-                if not isinstance(final_source.domain, PeriodicPointOrbits):
-                    raise TypeError(
-                        "Periodic graph migration lost its point-orbit source."
-                    )
-                final_domain = final_source.domain
-                candidate = dict(candidate)
-                candidate["points"] = np.asarray(final_domain.points, dtype=np.float64)
-                candidate["point_ids"] = np.asarray(
-                    final_domain.point_ids, dtype=np.int64
-                )
-                candidate["point_owner_ranks"] = np.asarray(
-                    final_source.point_owner_ranks, dtype=np.int32
-                )
-                candidate["source_owned"] = candidate["point_owner_ranks"] == rank
-                source_authority_value = final_source
-                source_context_id = final_source.binding_id
-                # The compact view keeps the authored source as its source value;
-                # migration lives only in the actual geometry authority. The
-                # migrated bank must still carry the same authored content.
-                _, _, renewed_source_content_id = _owner_local_periodic_source_authority(
-                    final_source,
-                    execution_group,
-                    "periodic_owner_graph_source",
-                )
-                if renewed_source_content_id != source_content_id:
-                    raise ValueError(
-                        "Graph repartition changed authored periodic source identity."
-                    )
-                source_coordinate_stencil = mesh_data["source_coordinate_stencil"]
-                exact_vertex_coordinate_offsets = mesh_data[
-                    "exact_vertex_coordinate_offsets"
-                ]
-                point_ids = np.asarray(final_domain.point_ids, dtype=np.int64)
-                point_coordinates = np.asarray(final_domain.points, dtype=np.float64)
-                coordinate_root_bank = tuple(
-                    (
-                        int(point_ids[row]),
-                        tuple(
-                            Fraction.from_float(float(value))
-                            for value in point_coordinates[row]
-                        ),
-                    )
-                    for row in np.argsort(point_ids, kind="stable")
-                )
-                migrated_authority = _owner_local_periodic_mesh_authority(
-                    mesh_data,
-                    self.source,
+                (
                     candidate,
-                    source_entry,
-                    source_content_id,
-                    self.coordinate_contract.spatial_id,
-                    self.specification.specification_id,
-                    owner_local_route,
-                    source_map_id,
-                    source_context_id,
-                    rank,
-                    execution_group,
-                    "periodic_owner_graph_migration_authority",
-                )
-                final_source = mesh_data.get("expanded_source_authority", final_source)
-                source_authority_value = final_source
-                source_context_id = final_source.binding_id
-                final_domain = final_source.domain
-                source_coordinate_stencil = mesh_data.get(
-                    "source_coordinate_stencil", source_coordinate_stencil
-                )
-                exact_vertex_coordinate_offsets = mesh_data.get(
-                    "exact_vertex_coordinate_offsets", exact_vertex_coordinate_offsets
-                )
-                local_error = (
-                    None
-                    if migrated_authority.topology_id == source_mesh_authority.topology_id
-                    and migrated_authority.geometry_id
-                    == source_mesh_authority.geometry_id
-                    and migrated_authority.face_coverage_id
-                    == source_mesh_authority.face_coverage_id
-                    else "Graph migration changed periodic topology, exact geometry, or facet coverage."
-                )
-                _owner_group_fail_if_any(
-                    local_error,
-                    execution_group,
-                    "periodic_owner_graph_migration_identity",
-                    "periodic graph migration identity",
-                )
-                mesh_authority = migrated_authority
-                face_coverage_id = mesh_authority.face_coverage_id
-                owner_directory = mesh_authority.owner_directory
-                graph_migration_evidence = OwnerLocalGraphMigrationEvidence(
-                    graph_result,
-                    source_candidate_id,
-                    source_mesh_authority.part_id,
-                    source_mesh_authority.face_coverage_id,
-                    source_mesh_authority.owner_directory.directory_id,
-                    mesh_authority.part_id,
-                    owner_directory.directory_id,
-                    execution_group.spec.group_id,
-                    rank,
-                    len(members),
-                    target_cell_ids,
-                )
-                local_periodic_candidate = _owner_local_periodic_candidate_from_mesh_data(
+                    mesh_data,
                     final_source,
-                    candidate["candidate_revision_id"],
+                    mesh_authority,
+                    source_coordinate_stencil,
+                    exact_vertex_coordinate_offsets,
+                    coordinate_root_bank,
+                    graph_migration_evidence,
+                    local_periodic_candidate,
+                ) = self._stage_owner_local_delaunay_graph(
+                    final_source,
+                    candidate,
+                    local_periodic_candidate,
                     mesh_data,
                     mesh_authority,
                     source_entry,
                     source_content_id,
-                    self.coordinate_contract.spatial_id,
+                    graph_partition_plan,
                     rank,
-                    len(members),
-                    dimension,
+                    execution_group,
                     domain.cell,
                 )
+                source_authority_value = final_source
+                source_context_id = final_source.binding_id
             shell_certificate = dict(candidate["periodic_shell_certificate"])
             shell_certificate["owner_local_candidate_id"] = (
                 local_periodic_candidate.candidate_id
@@ -594,224 +1071,53 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
             # A base specification without size controls publishes the exact
             # owner-local Delaunay candidate; size controls request adaptation.
             if controls:
-                from ..._device_adaptation import _adapt_owner_local_periodic
-
-                adaptive_execution = _adapt_owner_local_periodic(
-                    local_periodic_candidate,
-                    self.specification,
-                    execution_group,
-                    rank,
-                    axis_name="periodic_owner_adaptation",
-                    graph_partition_plan=graph_partition_plan,
-                )
                 (
+                    adaptive_execution,
                     mesh_data,
                     mesh_authority,
+                    final_source,
                     source_coordinate_stencil,
                     exact_vertex_coordinate_offsets,
-                ) = _owner_local_periodic_adaptive_target(
-                    adaptive_execution,
-                    source_coordinate_stencil,
-                    exact_vertex_coordinate_offsets,
-                    coordinate_root_bank,
-                    self.source,
+                ) = self._stage_owner_local_periodic_size_adaptation(
+                    local_periodic_candidate,
+                    final_source,
                     candidate,
                     source_entry,
                     source_content_id,
-                    self.coordinate_contract.spatial_id,
-                    self.specification.specification_id,
-                    owner_local_route,
                     source_map_id,
                     source_context_id,
+                    source_coordinate_stencil,
+                    exact_vertex_coordinate_offsets,
+                    coordinate_root_bank,
+                    graph_partition_plan,
                     rank,
                     execution_group,
                     domain.cell,
                 )
-                final_source = mesh_data.get("expanded_source_authority", final_source)
                 source_authority_value = final_source
                 source_context_id = final_source.binding_id
-                face_coverage_id = mesh_authority.face_coverage_id
-                owner_directory = mesh_authority.owner_directory
-                shell_certificate = dict(candidate["periodic_shell_certificate"])
-                shell_certificate["exact_fundamental_volume"] = (
-                    mesh_authority.exact_volume.numerator,
-                    mesh_authority.exact_volume.denominator,
-                )
-                shell_certificate["expected_fundamental_volume"] = (
-                    mesh_authority.expected_volume.numerator,
-                    mesh_authority.expected_volume.denominator,
-                )
-                shell_certificate["quotient_face_coverage_id"] = face_coverage_id
-                shell_certificate["size_evidence_id"] = (
-                    adaptive_execution.size_evidence.evidence_id
-                )
-                candidate["periodic_shell_certificate"] = shell_certificate
-        else:
-            if graph_partition_plan is not None:
-                from ..._distribution import OwnerLocalGraphMigrationEvidence
-
-                source_mesh_authority = mesh_authority
-                source_candidate_id = str(candidate["candidate_revision_id"])
-                graph_result = _partition_owner_local_periodic_power_cells(
-                    mesh_data,
-                    graph_partition_plan,
-                    execution_group,
-                    axis_name="periodic_owner_power_graph_partition",
-                )
-                migrated_source, target_site_ids, target_active_cell_ids = (
-                    _migrate_owner_local_periodic_power_source(
-                        power["source"],
-                        candidate["point_ids"],
-                        candidate["point_owner_ranks"],
-                        candidate["source_owned"],
-                        graph_result,
-                        rank,
-                        execution_group,
-                        axis_name="periodic_owner_power_source_migration",
-                    )
-                )
-                power = _owner_local_periodic_power_candidate(
-                    migrated_source,
-                    rank,
-                    execution_group,
-                    source_content_id,
-                    axis_name="periodic_owner_power_graph_regeneration",
-                )
-                candidate = power["candidate"]
-                final_power_source = power["source"]
-                regenerated_owned_ids = np.asarray(
-                    final_power_source.domain.point_ids, dtype=np.int64
-                )[
-                    np.asarray(final_power_source.point_owner_ranks, dtype=np.int32)
-                    == rank
-                ]
-                local_error = (
-                    None
-                    if np.array_equal(
-                        np.sort(regenerated_owned_ids),
-                        np.sort(target_site_ids),
-                    )
-                    else "Rebuilt periodic power source omitted or duplicated an authored site."
-                )
-                _owner_group_fail_if_any(
-                    local_error,
-                    execution_group,
-                    "periodic_owner_power_source_rows",
-                    "periodic power source row coverage",
-                )
-                renewed_source_entry, renewed_source_composition, renewed_content_id = (
-                    _owner_local_periodic_source_authority(
-                        final_power_source,
-                        execution_group,
-                        "periodic_owner_power_source_rebind",
-                    )
-                )
-                local_error = (
-                    None
-                    if renewed_content_id == source_content_id
-                    else "Periodic power ownership migration changed authored source identity."
-                )
-                _owner_group_fail_if_any(
-                    local_error,
-                    execution_group,
-                    "periodic_owner_power_source_rebind",
-                    "periodic power source identity",
-                )
-                source_entry = renewed_source_entry
-                source_composition = renewed_source_composition
-                source_content_id = renewed_content_id
-                source_map = power["source_map"]
-                if source_map is None:
-                    source_authority_value = final_power_source
-                    source_map_id = None
-                    source_context_id = final_power_source.binding_id
-                else:
-                    source_authority_value = source_map
-                    source_map_id = source_map.source_map_id
-                    context = source_map.periodic_source_context
-                    if context is None:
-                        raise ValueError(
-                            "Repartitioned periodic power lost its exact source context."
-                        )
-                    source_context_id = context.context_id
-                mesh_data = _owner_local_periodic_power_mesh_data(power, rank)
-                local_error = (
-                    None
-                    if np.array_equal(
-                        np.sort(
-                            np.asarray(mesh_data["cell_ids"], dtype=np.int64)[
-                                np.asarray(mesh_data["owned"], dtype=np.bool_)
-                            ]
-                        ),
-                        np.sort(np.asarray(target_active_cell_ids, dtype=np.int64)),
-                    )
-                    else "Rebuilt periodic power cells differ from graph target ownership."
-                )
-                _owner_group_fail_if_any(
-                    local_error,
-                    execution_group,
-                    "periodic_owner_power_graph_cells",
-                    "periodic power graph cell ownership",
-                )
-                migrated_authority = _owner_local_periodic_mesh_authority(
-                    mesh_data,
-                    self.source,
-                    candidate,
-                    source_entry,
-                    source_content_id,
-                    self.coordinate_contract.spatial_id,
-                    self.specification.specification_id,
-                    owner_local_route,
-                    source_map_id,
-                    source_context_id,
-                    rank,
-                    execution_group,
-                    "periodic_owner_power_graph_authority",
-                )
-                local_error = (
-                    None
-                    if migrated_authority.topology_id == source_mesh_authority.topology_id
-                    and migrated_authority.geometry_id
-                    == source_mesh_authority.geometry_id
-                    and migrated_authority.periodic_topology_id
-                    == source_mesh_authority.periodic_topology_id
-                    and migrated_authority.face_coverage_id
-                    == source_mesh_authority.face_coverage_id
-                    else "Periodic power graph repartition changed quotient geometry or coverage."
-                )
-                _owner_group_fail_if_any(
-                    local_error,
-                    execution_group,
-                    "periodic_owner_power_graph_identity",
-                    "periodic power graph identity",
-                )
-                mesh_authority = migrated_authority
-                face_coverage_id = mesh_authority.face_coverage_id
-                owner_directory = mesh_authority.owner_directory
-                graph_migration_evidence = OwnerLocalGraphMigrationEvidence(
-                    graph_result,
-                    source_candidate_id,
-                    source_mesh_authority.part_id,
-                    source_mesh_authority.face_coverage_id,
-                    source_mesh_authority.owner_directory.directory_id,
-                    mesh_authority.part_id,
-                    owner_directory.directory_id,
-                    execution_group.spec.group_id,
-                    rank,
-                    len(members),
-                    mesh_data["graph_cell_ids"],
-                )
-                shell_certificate = dict(candidate["periodic_shell_certificate"])
-                shell_certificate["exact_fundamental_volume"] = (
-                    mesh_authority.exact_volume.numerator,
-                    mesh_authority.exact_volume.denominator,
-                )
-                shell_certificate["expected_fundamental_volume"] = (
-                    mesh_authority.expected_volume.numerator,
-                    mesh_authority.expected_volume.denominator,
-                )
-                shell_certificate["quotient_face_coverage_id"] = face_coverage_id
-                candidate["periodic_shell_certificate"] = shell_certificate
+        elif graph_partition_plan is not None:
+            (
+                candidate,
+                mesh_data,
+                source_authority_value,
+                source_map_id,
+                source_context_id,
+                mesh_authority,
+                source_entry,
+                source_composition,
+                source_content_id,
+                graph_migration_evidence,
+            ) = self._stage_owner_local_power_graph(
+                final_source,
+                candidate,
+                mesh_data,
+                mesh_authority,
+                source_content_id,
+                graph_partition_plan,
+                rank,
+                execution_group,
+            )
         return _owner_local_periodic_assembly_from_state(
             self.source,
             self.specification,
@@ -835,55 +1141,18 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
             axis_name="periodic_owner",
         )
 
-    @overload
-    def execute(self, /) -> NativeMeshConstruction: ...
-
-    @overload
-    def execute(
-        self,
-        /,
-        *,
-        execution_group: ExecutionGroup,
-        graph_partition_plan: GraphPartitionPlan | None = None,
-    ) -> MeshAssembly: ...
-
-    def execute(
-        self,
-        /,
-        *,
-        execution_group: ExecutionGroup | None = None,
-        graph_partition_plan: GraphPartitionPlan | None = None,
-    ) -> NativeMeshConstruction | MeshAssembly:
-        from ...._execution_runtime import ExecutionGroup
-        from ....graph._partition import GraphPartitionPlan
-
-        if execution_group is not None and not isinstance(
-            execution_group, ExecutionGroup
-        ):
-            raise TypeError("execution_group must be the current ExecutionGroup.")
-        if graph_partition_plan is not None and not isinstance(
-            graph_partition_plan, GraphPartitionPlan
-        ):
-            raise TypeError("graph_partition_plan must be GraphPartitionPlan or None.")
-        if graph_partition_plan is not None and execution_group is None:
-            raise ValueError("graph_partition_plan requires an ExecutionGroup.")
-        if self.source.point_owner_ranks is not None:
-            if execution_group is None:
-                raise ValueError(
-                    "Owner-local periodic plans require the current ExecutionGroup."
-                )
-            return self._execute_owner_local(
-                execution_group,
-                graph_partition_plan=graph_partition_plan,
-            )
-        if execution_group is not None:
-            raise ValueError(
-                "execution_group applies only to an owner-local periodic source."
-            )
-        if graph_partition_plan is not None:
-            raise ValueError(
-                "graph_partition_plan applies only to an owner-local periodic source."
-            )
+    def _prepare_serial_periodic_carrier(
+        self, /
+    ) -> tuple[
+        CellMesh,
+        CellGeometrySpec | None,
+        CellMesh | None,
+        CellGeometrySpec | None,
+        np.ndarray,
+        str,
+        np.ndarray | None,
+    ]:
+        """Construct authored points or bind the canonical represented quotient carrier."""
         constructed_geometry = None
         if isinstance(self.source.domain, PeriodicPointOrbits):
             constructed = (
@@ -952,6 +1221,30 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                     ],
                     dtype=np.int64,
                 )
+        return (
+            mesh,
+            constructed_geometry,
+            source_mesh,
+            source_geometry,
+            source_ids,
+            source_size_entity_set_id,
+            source_regions,
+        )
+
+    def _adapt_serial_periodic_carrier(
+        self,
+        mesh: CellMesh,
+        constructed_geometry: CellGeometrySpec | None,
+        source_regions: np.ndarray | None,
+        /,
+    ) -> tuple[
+        CellMesh,
+        CellGeometrySpec | None,
+        tuple[np.ndarray, ...] | None,
+        np.ndarray | None,
+        dict[int, RegionControl],
+    ]:
+        """Apply the exact algebraic or dimension-specific metric route before certification."""
         target_scope_ids = None
         if self.options.route == "periodic_power":
             region_by_code = {}
@@ -1028,6 +1321,77 @@ class PreparedNativePeriodic(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Periodic Delaunay metric adaptation requires dimension two or three."
                 )
+        return (
+            mesh,
+            constructed_geometry,
+            target_scope_ids,
+            target_regions,
+            region_by_code,
+        )
+
+    @overload
+    def execute(self, /) -> NativeMeshConstruction: ...
+
+    @overload
+    def execute(
+        self,
+        /,
+        *,
+        execution_group: ExecutionGroup,
+        graph_partition_plan: GraphPartitionPlan | None = None,
+    ) -> MeshAssembly: ...
+
+    def execute(
+        self,
+        /,
+        *,
+        execution_group: ExecutionGroup | None = None,
+        graph_partition_plan: GraphPartitionPlan | None = None,
+    ) -> NativeMeshConstruction | MeshAssembly:
+        from ...._execution_runtime import ExecutionGroup
+        from ....graph._partition import GraphPartitionPlan
+
+        if execution_group is not None and not isinstance(
+            execution_group, ExecutionGroup
+        ):
+            raise TypeError("execution_group must be the current ExecutionGroup.")
+        if graph_partition_plan is not None and not isinstance(
+            graph_partition_plan, GraphPartitionPlan
+        ):
+            raise TypeError("graph_partition_plan must be GraphPartitionPlan or None.")
+        if graph_partition_plan is not None and execution_group is None:
+            raise ValueError("graph_partition_plan requires an ExecutionGroup.")
+        if self.source.point_owner_ranks is not None:
+            if execution_group is None:
+                raise ValueError(
+                    "Owner-local periodic plans require the current ExecutionGroup."
+                )
+            return self._execute_owner_local(
+                execution_group,
+                graph_partition_plan=graph_partition_plan,
+            )
+        if execution_group is not None:
+            raise ValueError(
+                "execution_group applies only to an owner-local periodic source."
+            )
+        if graph_partition_plan is not None:
+            raise ValueError(
+                "graph_partition_plan applies only to an owner-local periodic source."
+            )
+        (
+            mesh,
+            constructed_geometry,
+            source_mesh,
+            source_geometry,
+            source_ids,
+            source_size_entity_set_id,
+            source_regions,
+        ) = self._prepare_serial_periodic_carrier()
+        mesh, constructed_geometry, target_scope_ids, target_regions, region_by_code = (
+            self._adapt_serial_periodic_carrier(
+                mesh, constructed_geometry, source_regions
+            )
+        )
         region_by_target_id = None
         if target_regions is not None:
             old_cell_ids = np.asarray(
@@ -1350,6 +1714,246 @@ def prepare_native_periodic(
     return PreparedNativePeriodic(source, specification, options, coordinate_contract)
 
 
+def _periodic_archive_shard_banks(
+    shard: OwnerLocalCellGeometry | None,
+    power_request: bool,
+    /,
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
+    """Resolve current native source authority and the authored archive header."""
+    from ....discretization._view_support import OwnerLocalCellGeometry
+
+    if not isinstance(shard, OwnerLocalCellGeometry):
+        raise TypeError("Shard stream values must be OwnerLocalCellGeometry.")
+    authored_source = shard.source_value
+    if (
+        not isinstance(authored_source, NativePeriodicSource)
+        or not isinstance(authored_source.domain, PeriodicPointOrbits)
+        or authored_source.source_id != shard.source_id
+        or authored_source.source_revision != shard.source_revision
+    ):
+        raise TypeError("Archived periodic shard lacks its typed authored source.")
+    source, source_map = _owner_local_periodic_source_from_view(shard)
+    source_authority = shard.source_geometry_authority
+    if source_map is not None:
+        if not power_request:
+            raise ValueError("Archived exact power map differs from its typed request.")
+        route = "periodic_power"
+    elif isinstance(source_authority, NativePeriodicSource):
+        if power_request:
+            if (
+                shard.source_map_id is not None
+                or np.asarray(shard.vertex_ids).size
+                or shard.blocks
+            ):
+                raise ValueError(
+                    "Nonempty periodic power geometry lacks its exact power map."
+                )
+            route = "periodic_power"
+        else:
+            route = "periodic_delaunay"
+    else:
+        raise TypeError(
+            "Archived periodic shard has no concrete source geometry authority."
+        )
+    if route == "periodic_power":
+        _require_stored_power_face_evidence(shard)
+    if (
+        not isinstance(source.domain, PeriodicPointOrbits)
+        or source.point_owner_ranks is None
+        or shard.serial_source_view
+        or shard.periodic_topology_id is None
+    ):
+        raise TypeError("Archived shard must retain its exact periodic point source.")
+    periodic_cell = source.domain.cell
+    points = np.asarray(source.domain.points, dtype=np.float64)
+    point_ids = np.asarray(source.domain.point_ids, dtype=np.int64)
+    point_owners = np.asarray(source.point_owner_ranks, dtype=np.int32)
+    shard_site_ids = np.asarray(shard.source_point_ids, dtype=np.int64)
+    shard_site_owners = np.asarray(shard.source_owner_ranks, dtype=np.int32)
+    shard_site_owned = np.asarray(shard.source_owned, dtype=np.bool_)
+    owner_by_id = {
+        int(identifier): int(owner)
+        for identifier, owner in zip(
+            shard_site_ids.tolist(),
+            shard_site_owners.tolist(),
+            strict=True,
+        )
+    }
+    owned_by_id = {
+        int(identifier): bool(owned_value)
+        for identifier, owned_value in zip(
+            shard_site_ids.tolist(),
+            shard_site_owned.tolist(),
+            strict=True,
+        )
+    }
+    if (
+        points.shape != (point_ids.size, source.ambient_dimension)
+        or point_owners.shape != point_ids.shape
+        or shard_site_owners.shape != shard_site_ids.shape
+        or shard_site_owned.shape != shard_site_ids.shape
+        or set(point_ids.tolist()) != set(shard_site_ids.tolist())
+        or any(
+            owner_by_id[int(identifier)] != int(owner)
+            or owned_by_id[int(identifier)] != (int(owner) == shard.owner_rank)
+            for identifier, owner in zip(
+                point_ids.tolist(), point_owners.tolist(), strict=True
+            )
+        )
+    ):
+        raise ValueError("Archived source point ownership rows are malformed.")
+    owned = np.asarray(
+        [owned_by_id[int(identifier)] for identifier in point_ids.tolist()],
+        dtype=np.bool_,
+    )
+    weights = (
+        None
+        if source.site_weights is None
+        else np.asarray(source.site_weights, dtype=np.float64)
+    )
+    if authored_source.site_weights is not None and weights is None:
+        authored_weights = np.asarray(authored_source.site_weights, dtype=np.float64)
+        if np.any(authored_weights != 0.0):
+            raise ValueError("Periodic source authority dropped nonzero site weights.")
+        weights = np.zeros(point_ids.shape, dtype=np.float64)
+    if weights is not None and weights.shape != point_ids.shape:
+        raise ValueError("Archived source weights differ from site IDs.")
+    if route == "periodic_delaunay" and weights is not None and np.any(weights != 0.0):
+        raise ValueError("Weighted periodic sources require exact power geometry.")
+    adaptive = shard.adaptive_result
+    specification_id = shard.specification_id
+    if (
+        not isinstance(specification_id, str)
+        or not specification_id
+        or adaptive is not None
+        and adaptive.specification_id != specification_id
+    ):
+        raise ValueError("Archived periodic specification identity is missing or stale.")
+    graph_plan_id = (
+        None
+        if adaptive is None or adaptive.graph_partition_plan is None
+        else adaptive.graph_partition_plan.plan_id
+    )
+    if shard.graph_migration_evidence is not None:
+        evidence_plan_id = shard.graph_migration_evidence.result.plan_id
+        if graph_plan_id is not None and evidence_plan_id != graph_plan_id:
+            raise ValueError("Archived graph evidence differs from its plan.")
+        graph_plan_id = evidence_plan_id
+    vectors = np.asarray(periodic_cell.vectors, dtype=np.float64)
+    origin = np.asarray(periodic_cell.origin, dtype=np.float64)
+    header: dict[str, Any] = {
+        "source_content_id": shard.owner_directory_data.source_manifest_id,
+        "source_id": source.source_id,
+        "source_revision": source.source_revision,
+        "source_mesh_id": shard.source_mesh_id,
+        "source_topology_id": shard.source_topology_id,
+        "source_geometry_id": shard.source_geometry_id,
+        "periodic_topology_id": shard.periodic_topology_id,
+        "coordinate_contract": shard.coordinate_contract.to_dict(),
+        "coordinate_contract_id": shard.coordinate_contract_id,
+        "specification_id": specification_id,
+        "graph_partition_plan_id": graph_plan_id,
+        "route": route,
+        "weighted": weights is not None,
+        "periodic_cell": {
+            "cell_id": periodic_cell.cell_id,
+            "vectors_shape": list(vectors.shape),
+            "vectors_bits": [int(value) for value in vectors.view(np.uint64).reshape(-1)],
+            "origin_bits": [int(value) for value in origin.view(np.uint64).reshape(-1)],
+            "periodic_axes": list(periodic_cell.periodic_axes),
+            "condition": float(periodic_cell.certified_condition_number).hex(),
+        },
+    }
+    return header, points, point_ids, owned, weights
+
+
+def _read_periodic_archive_shards(
+    stored_shards: Iterable[OwnerLocalCellGeometry],
+    power_request: bool,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[dict[str, Any] | None, dict[int, tuple[tuple[int, ...], int | None]], int]:
+    """Read the archived stream collectively and retain only authenticated owned rows."""
+    import json
+
+    from ..._distribution import _owner_group_allgather, _owner_group_fail_if_any
+
+    members = execution_group.spec.process_indices
+    iterator = iter(stored_shards)
+    local_header: dict[str, Any] | None = None
+    local_point_records: dict[int, tuple[tuple[int, ...], int | None]] = {}
+    local_shard_count = 0
+    while True:
+        shard: OwnerLocalCellGeometry | None = None
+        local_error = None
+        try:
+            shard = next(iterator)
+        except StopIteration:
+            pass
+        except Exception as error:
+            local_error = f"{type(error).__name__}: {error}"
+        present = shard is not None
+        presence = np.asarray(
+            _owner_group_allgather(
+                np.asarray([int(present)], dtype=np.int32),
+                execution_group,
+                f"{axis_name}_shard_presence",
+            ),
+            dtype=np.int32,
+        ).reshape(-1)
+        _owner_group_fail_if_any(
+            local_error,
+            execution_group,
+            f"{axis_name}_shard_read",
+            "periodic archived shard stream",
+        )
+        if presence.shape != (len(members),) or np.any(presence < 0):
+            raise ValueError("Periodic shard stream presence record is malformed.")
+        if not np.any(presence):
+            break
+        local_error = None
+        try:
+            if present:
+                header, points, point_ids, owned, weights = _periodic_archive_shard_banks(
+                    shard, power_request
+                )
+                header_bytes = json.dumps(
+                    header, sort_keys=True, separators=(",", ":")
+                ).encode("ascii")
+                if local_header is not None:
+                    prior_bytes = json.dumps(
+                        local_header, sort_keys=True, separators=(",", ":")
+                    ).encode("ascii")
+                    if prior_bytes != header_bytes:
+                        raise ValueError("Archived periodic source shards disagree.")
+                else:
+                    local_header = header
+                point_bits = points.view(np.uint64)
+                weight_bits = None if weights is None else weights.view(np.uint64)
+                for row in np.flatnonzero(owned).tolist():
+                    identifier = int(point_ids[row])
+                    record = (
+                        tuple(int(value) for value in point_bits[row].tolist()),
+                        None if weight_bits is None else int(weight_bits[row]),
+                    )
+                    if identifier in local_point_records:
+                        raise ValueError(
+                            "An authored source site occurs in multiple stored owner shards."
+                        )
+                    local_point_records[identifier] = record
+                local_shard_count += 1
+        except Exception as error:
+            local_error = f"{type(error).__name__}: {error}"
+        _owner_group_fail_if_any(
+            local_error,
+            execution_group,
+            f"{axis_name}_shard_validation",
+            "periodic archived source shard",
+        )
+    return local_header, local_point_records, local_shard_count
+
+
 def rebuild_owner_local_periodic_assembly_from_shards(
     stored_shards: Iterable[OwnerLocalCellGeometry],
     execution_group: ExecutionGroup,
@@ -1415,245 +2019,9 @@ def rebuild_owner_local_periodic_assembly_from_shards(
         and current_specification.fill_strategy is VolumeFillStrategy.POLYHEDRAL
         and set(current_specification.target.cell_families.required) == {"polyhedron"}
     )
-    iterator = iter(stored_shards)
-    local_header: dict[str, Any] | None = None
-    local_point_records: dict[int, tuple[tuple[int, ...], int | None]] = {}
-    local_shard_count = 0
-    while True:
-        shard: OwnerLocalCellGeometry | None = None
-        local_error = None
-        try:
-            shard = next(iterator)
-        except StopIteration:
-            pass
-        except Exception as error:
-            local_error = f"{type(error).__name__}: {error}"
-        present = shard is not None
-        presence = np.asarray(
-            _owner_group_allgather(
-                np.asarray([int(present)], dtype=np.int32),
-                execution_group,
-                f"{axis_name}_shard_presence",
-            ),
-            dtype=np.int32,
-        ).reshape(-1)
-        _owner_group_fail_if_any(
-            local_error,
-            execution_group,
-            f"{axis_name}_shard_read",
-            "periodic archived shard stream",
-        )
-        if presence.shape != (len(members),) or np.any(presence < 0):
-            raise ValueError("Periodic shard stream presence record is malformed.")
-        if not np.any(presence):
-            break
-        local_error = None
-        try:
-            if present:
-                from ..._periodic import PeriodicPointOrbits
-
-                if not isinstance(shard, OwnerLocalCellGeometry):
-                    raise TypeError("Shard stream values must be OwnerLocalCellGeometry.")
-                authored_source = shard.source_value
-                if (
-                    not isinstance(authored_source, NativePeriodicSource)
-                    or not isinstance(authored_source.domain, PeriodicPointOrbits)
-                    or authored_source.source_id != shard.source_id
-                    or authored_source.source_revision != shard.source_revision
-                ):
-                    raise TypeError(
-                        "Archived periodic shard lacks its typed authored source."
-                    )
-                source, source_map = _owner_local_periodic_source_from_view(shard)
-                source_authority = shard.source_geometry_authority
-                if source_map is not None:
-                    if not power_request:
-                        raise ValueError(
-                            "Archived exact power map differs from its typed request."
-                        )
-                    route = "periodic_power"
-                elif isinstance(source_authority, NativePeriodicSource):
-                    if power_request:
-                        if (
-                            shard.source_map_id is not None
-                            or np.asarray(shard.vertex_ids).size
-                            or shard.blocks
-                        ):
-                            raise ValueError(
-                                "Nonempty periodic power geometry lacks its exact power map."
-                            )
-                        route = "periodic_power"
-                    else:
-                        route = "periodic_delaunay"
-                else:
-                    raise TypeError(
-                        "Archived periodic shard has no concrete source geometry authority."
-                    )
-                if route == "periodic_power":
-                    _require_stored_power_face_evidence(shard)
-                if (
-                    not isinstance(source.domain, PeriodicPointOrbits)
-                    or source.point_owner_ranks is None
-                    or shard.serial_source_view
-                    or shard.periodic_topology_id is None
-                ):
-                    raise TypeError(
-                        "Archived shard must retain its exact periodic point source."
-                    )
-                periodic_cell = source.domain.cell
-                points = np.asarray(source.domain.points, dtype=np.float64)
-                point_ids = np.asarray(source.domain.point_ids, dtype=np.int64)
-                point_owners = np.asarray(source.point_owner_ranks, dtype=np.int32)
-                shard_site_ids = np.asarray(shard.source_point_ids, dtype=np.int64)
-                shard_site_owners = np.asarray(shard.source_owner_ranks, dtype=np.int32)
-                shard_site_owned = np.asarray(shard.source_owned, dtype=np.bool_)
-                owner_by_id = {
-                    int(identifier): int(owner)
-                    for identifier, owner in zip(
-                        shard_site_ids.tolist(),
-                        shard_site_owners.tolist(),
-                        strict=True,
-                    )
-                }
-                owned_by_id = {
-                    int(identifier): bool(owned_value)
-                    for identifier, owned_value in zip(
-                        shard_site_ids.tolist(),
-                        shard_site_owned.tolist(),
-                        strict=True,
-                    )
-                }
-                if (
-                    points.shape != (point_ids.size, source.ambient_dimension)
-                    or point_owners.shape != point_ids.shape
-                    or shard_site_owners.shape != shard_site_ids.shape
-                    or shard_site_owned.shape != shard_site_ids.shape
-                    or set(point_ids.tolist()) != set(shard_site_ids.tolist())
-                    or any(
-                        owner_by_id[int(identifier)] != int(owner)
-                        or owned_by_id[int(identifier)]
-                        != (int(owner) == shard.owner_rank)
-                        for identifier, owner in zip(
-                            point_ids.tolist(), point_owners.tolist(), strict=True
-                        )
-                    )
-                ):
-                    raise ValueError(
-                        "Archived source point ownership rows are malformed."
-                    )
-                owned = np.asarray(
-                    [owned_by_id[int(identifier)] for identifier in point_ids.tolist()],
-                    dtype=np.bool_,
-                )
-                weights = (
-                    None
-                    if source.site_weights is None
-                    else np.asarray(source.site_weights, dtype=np.float64)
-                )
-                if authored_source.site_weights is not None and weights is None:
-                    authored_weights = np.asarray(
-                        authored_source.site_weights, dtype=np.float64
-                    )
-                    if np.any(authored_weights != 0.0):
-                        raise ValueError(
-                            "Periodic source authority dropped nonzero site weights."
-                        )
-                    weights = np.zeros(point_ids.shape, dtype=np.float64)
-                if weights is not None and weights.shape != point_ids.shape:
-                    raise ValueError("Archived source weights differ from site IDs.")
-                if (
-                    route == "periodic_delaunay"
-                    and weights is not None
-                    and np.any(weights != 0.0)
-                ):
-                    raise ValueError(
-                        "Weighted periodic sources require exact power geometry."
-                    )
-                adaptive = shard.adaptive_result
-                specification_id = shard.specification_id
-                if (
-                    not isinstance(specification_id, str)
-                    or not specification_id
-                    or adaptive is not None
-                    and adaptive.specification_id != specification_id
-                ):
-                    raise ValueError(
-                        "Archived periodic specification identity is missing or stale."
-                    )
-                graph_plan_id = (
-                    None
-                    if adaptive is None or adaptive.graph_partition_plan is None
-                    else adaptive.graph_partition_plan.plan_id
-                )
-                if shard.graph_migration_evidence is not None:
-                    evidence_plan_id = shard.graph_migration_evidence.result.plan_id
-                    if graph_plan_id is not None and evidence_plan_id != graph_plan_id:
-                        raise ValueError("Archived graph evidence differs from its plan.")
-                    graph_plan_id = evidence_plan_id
-                vectors = np.asarray(periodic_cell.vectors, dtype=np.float64)
-                origin = np.asarray(periodic_cell.origin, dtype=np.float64)
-                header: dict[str, Any] = {
-                    "source_content_id": shard.owner_directory_data.source_manifest_id,
-                    "source_id": source.source_id,
-                    "source_revision": source.source_revision,
-                    "source_mesh_id": shard.source_mesh_id,
-                    "source_topology_id": shard.source_topology_id,
-                    "source_geometry_id": shard.source_geometry_id,
-                    "periodic_topology_id": shard.periodic_topology_id,
-                    "coordinate_contract": shard.coordinate_contract.to_dict(),
-                    "coordinate_contract_id": shard.coordinate_contract_id,
-                    "specification_id": specification_id,
-                    "graph_partition_plan_id": graph_plan_id,
-                    "route": route,
-                    "weighted": weights is not None,
-                    "periodic_cell": {
-                        "cell_id": periodic_cell.cell_id,
-                        "vectors_shape": list(vectors.shape),
-                        "vectors_bits": [
-                            int(value) for value in vectors.view(np.uint64).reshape(-1)
-                        ],
-                        "origin_bits": [
-                            int(value) for value in origin.view(np.uint64).reshape(-1)
-                        ],
-                        "periodic_axes": list(periodic_cell.periodic_axes),
-                        "condition": float(
-                            periodic_cell.certified_condition_number
-                        ).hex(),
-                    },
-                }
-                header_bytes = json.dumps(
-                    header, sort_keys=True, separators=(",", ":")
-                ).encode("ascii")
-                if local_header is not None:
-                    prior_bytes = json.dumps(
-                        local_header, sort_keys=True, separators=(",", ":")
-                    ).encode("ascii")
-                    if prior_bytes != header_bytes:
-                        raise ValueError("Archived periodic source shards disagree.")
-                else:
-                    local_header = header
-                point_bits = points.view(np.uint64)
-                weight_bits = None if weights is None else weights.view(np.uint64)
-                for row in np.flatnonzero(owned).tolist():
-                    identifier = int(point_ids[row])
-                    record = (
-                        tuple(int(value) for value in point_bits[row].tolist()),
-                        None if weight_bits is None else int(weight_bits[row]),
-                    )
-                    if identifier in local_point_records:
-                        raise ValueError(
-                            "An authored source site occurs in multiple stored owner shards."
-                        )
-                    local_point_records[identifier] = record
-                local_shard_count += 1
-        except Exception as error:
-            local_error = f"{type(error).__name__}: {error}"
-        _owner_group_fail_if_any(
-            local_error,
-            execution_group,
-            f"{axis_name}_shard_validation",
-            "periodic archived source shard",
-        )
+    local_header, local_point_records, local_shard_count = _read_periodic_archive_shards(
+        stored_shards, power_request, execution_group, axis_name
+    )
     shard_counts = np.asarray(
         _owner_group_allgather(
             np.asarray([local_shard_count], dtype=np.int64),

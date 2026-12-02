@@ -550,6 +550,265 @@ def from_openff_interchange(
     )
 
 
+def _openmm_export_topology(
+    openmm: Any,
+    app: Any,
+    system_plan: AtomisticSystemPlan,
+    factors: _OpenMMUnitFactors,
+    /,
+) -> tuple[Any, Any, dict[int, int]]:
+    exported = openmm.System()
+    for mass in np.asarray(system_plan.masses):
+        exported.addParticle(float(mass) * factors["mass_to_dalton"] * openmm.unit.dalton)
+    topology = app.Topology()
+    chain = topology.addChain("A")
+    residues = {}
+    atoms = []
+    for index, (particle_id, atomic_number, molecule_id) in enumerate(
+        zip(
+            np.asarray(system_plan.particle_ids),
+            np.asarray(system_plan.atomic_numbers),
+            np.asarray(system_plan.molecule_ids),
+            strict=True,
+        )
+    ):
+        molecule = int(molecule_id)
+        if molecule not in residues:
+            residues[molecule] = topology.addResidue(
+                f"M{molecule}", chain, id=str(molecule)
+            )
+        element = app.element.Element.getByAtomicNumber(int(atomic_number))
+        atoms.append(
+            topology.addAtom(
+                f"{element.symbol}{index + 1}",
+                element,
+                residues[molecule],
+                id=str(int(particle_id)),
+            )
+        )
+    slot_by_id = {
+        int(identifier): index
+        for index, identifier in enumerate(np.asarray(system_plan.particle_ids))
+    }
+    topology_plan = system_plan.topology
+    for left_id, right_id in np.asarray(topology_plan.bonds):
+        topology.addBond(
+            atoms[slot_by_id[int(left_id)]], atoms[slot_by_id[int(right_id)]]
+        )
+
+    length_to_nm = factors["length_to_nanometer"]
+    if system_plan.cell is not None:
+        vectors = np.asarray(system_plan.cell.vectors) * length_to_nm
+        box = tuple(openmm.Vec3(*row) for row in vectors) * openmm.unit.nanometer
+        exported.setDefaultPeriodicBoxVectors(*box)
+        topology.setPeriodicBoxVectors(box)
+    return exported, topology, slot_by_id
+
+
+def _openmm_export_bonded(
+    openmm: Any,
+    exported: Any,
+    topology_plan: MolecularTopologyPlan,
+    slot_by_id: dict[int, int],
+    bonded: list[tuple[HarmonicBondPotential, np.floating]],
+    angles: list[tuple[HarmonicAnglePotential, np.floating]],
+    torsions: list[tuple[PeriodicTorsionPotential | GeneralForceFieldTerm, np.floating]],
+    factors: _OpenMMUnitFactors,
+    /,
+) -> None:
+    length_to_nm = factors["length_to_nanometer"]
+    energy_to_kj = factors["energy_to_kilojoule"]
+    for term, coefficient in bonded:
+        force = openmm.HarmonicBondForce()
+        for route, type_id in zip(
+            np.asarray(topology_plan.bonds),
+            np.asarray(topology_plan.bond_type_ids),
+            strict=True,
+        ):
+            force.addBond(
+                slot_by_id[int(route[0])],
+                slot_by_id[int(route[1])],
+                float(term.equilibrium_distance[type_id])
+                * length_to_nm
+                * openmm.unit.nanometer,
+                float(term.stiffness[type_id])
+                * coefficient
+                * energy_to_kj
+                / length_to_nm**2
+                * openmm.unit.kilojoule_per_mole
+                / openmm.unit.nanometer**2,
+            )
+        force.setForceGroup(term.force_group)
+        exported.addForce(force)
+    for term, coefficient in angles:
+        force = openmm.HarmonicAngleForce()
+        for route, type_id in zip(
+            np.asarray(topology_plan.angles),
+            np.asarray(topology_plan.angle_type_ids),
+            strict=True,
+        ):
+            force.addAngle(
+                *(slot_by_id[int(value)] for value in route),
+                float(term.equilibrium_angle[type_id]) * openmm.unit.radian,
+                float(term.stiffness[type_id])
+                * coefficient
+                * energy_to_kj
+                * openmm.unit.kilojoule_per_mole
+                / openmm.unit.radian**2,
+            )
+        force.setForceGroup(term.force_group)
+        exported.addForce(force)
+    for term, coefficient in torsions:
+        force = openmm.PeriodicTorsionForce()
+        if isinstance(term, GeneralForceFieldTerm):
+            amplitude, periodicity, phase, mask = map(np.asarray, term.arrays)
+            for route_index, route in enumerate(np.asarray(term.route_indices)):
+                row = 0 if amplitude.shape[0] == 1 else route_index
+                for column in np.flatnonzero(mask[row]):
+                    force.addTorsion(
+                        *(int(slot) for slot in route),
+                        int(periodicity[row, column]),
+                        float(phase[row, column]) * openmm.unit.radian,
+                        float(amplitude[row, column] * mask[row, column])
+                        * coefficient
+                        * energy_to_kj
+                        * openmm.unit.kilojoule_per_mole,
+                    )
+        else:
+            routes = topology_plan.impropers if term.improper else topology_plan.torsions
+            type_ids = (
+                topology_plan.improper_type_ids
+                if term.improper
+                else topology_plan.torsion_type_ids
+            )
+            for route, type_id in zip(
+                np.asarray(routes), np.asarray(type_ids), strict=True
+            ):
+                force.addTorsion(
+                    *(slot_by_id[int(value)] for value in route),
+                    int(term.periodicity[type_id]),
+                    float(term.phase[type_id]) * openmm.unit.radian,
+                    float(term.amplitude[type_id])
+                    * coefficient
+                    * energy_to_kj
+                    * openmm.unit.kilojoule_per_mole,
+                )
+        force.setForceGroup(term.force_group)
+        exported.addForce(force)
+    for route, distance in zip(
+        np.asarray(topology_plan.constraints),
+        np.asarray(topology_plan.constraint_distances),
+        strict=True,
+    ):
+        exported.addConstraint(
+            slot_by_id[int(route[0])],
+            slot_by_id[int(route[1])],
+            float(distance) * length_to_nm * openmm.unit.nanometer,
+        )
+
+
+def _openmm_export_nonbonded(
+    openmm: Any,
+    exported: Any,
+    plan: AtomisticForceFieldPlan,
+    slot_by_id: dict[int, int],
+    active: np.ndarray,
+    lennard_jones: list[tuple[LennardJonesPotential, np.floating]],
+    electrostatic: list[
+        tuple[
+            DirectCoulombPotential
+            | EwaldReferencePotential
+            | ParticleMeshEwaldPotential
+            | GeneralForceFieldTerm,
+            np.floating,
+        ]
+    ],
+    factors: _OpenMMUnitFactors,
+    /,
+) -> None:
+    system_plan = plan.system
+    topology_plan = system_plan.topology
+    length_to_nm = factors["length_to_nanometer"]
+    energy_to_kj = factors["energy_to_kilojoule"]
+    if lennard_jones or electrostatic:
+        force = openmm.NonbondedForce()
+        lj_term, lj_coefficient = lennard_jones[0] if lennard_jones else (None, 0.0)
+        atom_types = np.asarray(system_plan.atom_type_ids)
+        charges = (
+            np.asarray(system_plan.charges) * factors["charge_to_elementary"]
+            if electrostatic
+            else np.zeros(active.shape)
+        )
+        if lj_term is None:
+            epsilon = np.zeros(active.shape)
+            sigma = np.ones(active.shape)
+        else:
+            epsilon = (
+                np.asarray(lj_term.epsilon)[atom_types] * lj_coefficient * energy_to_kj
+            )
+            sigma = np.asarray(lj_term.sigma)[atom_types] * length_to_nm
+        for charge, sigma_value, epsilon_value in zip(
+            charges, sigma, epsilon, strict=True
+        ):
+            force.addParticle(
+                float(charge) * openmm.unit.elementary_charge,
+                float(sigma_value) * openmm.unit.nanometer,
+                float(epsilon_value) * openmm.unit.kilojoule_per_mole,
+            )
+        cutoff_nm = plan.nonbonded.cutoff * length_to_nm
+        if system_plan.cell is None:
+            if electrostatic and plan.nonbonded.electrostatics == "direct":
+                if lennard_jones:
+                    raise UnsupportedAtomisticContentError(
+                        "OpenMM cannot represent finite-cutoff Lennard-Jones together with uncut nonperiodic direct electrostatics in one native nonbonded force."
+                    )
+                method = openmm.NonbondedForce.NoCutoff
+            else:
+                method = openmm.NonbondedForce.CutoffNonPeriodic
+        else:
+            method = {
+                "pme": openmm.NonbondedForce.PME,
+                "ewald": openmm.NonbondedForce.Ewald,
+                "reaction-field": openmm.NonbondedForce.CutoffPeriodic,
+                "direct": openmm.NonbondedForce.CutoffPeriodic,
+            }[plan.nonbonded.electrostatics]
+        force.setNonbondedMethod(method)
+        if method != openmm.NonbondedForce.NoCutoff:
+            force.setCutoffDistance(cutoff_nm * openmm.unit.nanometer)
+        if lennard_jones and plan.nonbonded.switch_distance is not None:
+            force.setUseSwitchingFunction(True)
+            force.setSwitchingDistance(
+                plan.nonbonded.switch_distance * length_to_nm * openmm.unit.nanometer
+            )
+        if electrostatic and isinstance(electrostatic[0][0], GeneralForceFieldTerm):
+            force.setReactionFieldDielectric(float(electrostatic[0][0].arrays[0]))
+        for route, lj_scale, electrostatic_scale in zip(
+            np.asarray(topology_plan.pair_exceptions),
+            np.asarray(topology_plan.lennard_jones_scales),
+            np.asarray(topology_plan.electrostatic_scales),
+            strict=True,
+        ):
+            left, right = (slot_by_id[int(value)] for value in route)
+            mixed_sigma = 0.5 * (sigma[left] + sigma[right])
+            mixed_epsilon = np.sqrt(epsilon[left] * epsilon[right]) * lj_scale
+            force.addException(
+                left,
+                right,
+                charges[left]
+                * charges[right]
+                * electrostatic_scale
+                * openmm.unit.elementary_charge**2,
+                mixed_sigma * openmm.unit.nanometer,
+                mixed_epsilon * openmm.unit.kilojoule_per_mole,
+            )
+        force.setForceGroup(
+            lennard_jones[0][0].force_group
+            if lennard_jones
+            else electrostatic[0][0].force_group
+        )
+        exported.addForce(force)
+
+
 def to_openmm_system(
     bundle: AtomisticInterchangeBundle, /
 ) -> tuple[Any, Any, AtomisticInterchangeReport]:
@@ -652,217 +911,22 @@ def to_openmm_system(
     )
     report.require_complete()
 
-    exported = openmm.System()
-    for mass in np.asarray(system_plan.masses):
-        exported.addParticle(float(mass) * factors["mass_to_dalton"] * openmm.unit.dalton)
-    topology = app.Topology()
-    chain = topology.addChain("A")
-    residues = {}
-    atoms = []
-    for index, (particle_id, atomic_number, molecule_id) in enumerate(
-        zip(
-            np.asarray(system_plan.particle_ids),
-            np.asarray(system_plan.atomic_numbers),
-            np.asarray(system_plan.molecule_ids),
-            strict=True,
-        )
-    ):
-        molecule = int(molecule_id)
-        if molecule not in residues:
-            residues[molecule] = topology.addResidue(
-                f"M{molecule}", chain, id=str(molecule)
-            )
-        element = app.element.Element.getByAtomicNumber(int(atomic_number))
-        atoms.append(
-            topology.addAtom(
-                f"{element.symbol}{index + 1}",
-                element,
-                residues[molecule],
-                id=str(int(particle_id)),
-            )
-        )
-    slot_by_id = {
-        int(identifier): index
-        for index, identifier in enumerate(np.asarray(system_plan.particle_ids))
-    }
-    topology_plan = system_plan.topology
-    for left_id, right_id in np.asarray(topology_plan.bonds):
-        topology.addBond(
-            atoms[slot_by_id[int(left_id)]], atoms[slot_by_id[int(right_id)]]
-        )
-
-    length_to_nm = factors["length_to_nanometer"]
-    energy_to_kj = factors["energy_to_kilojoule"]
-    if system_plan.cell is not None:
-        vectors = np.asarray(system_plan.cell.vectors) * length_to_nm
-        box = tuple(openmm.Vec3(*row) for row in vectors) * openmm.unit.nanometer
-        exported.setDefaultPeriodicBoxVectors(*box)
-        topology.setPeriodicBoxVectors(box)
-    for term, coefficient in bonded:
-        force = openmm.HarmonicBondForce()
-        for route, type_id in zip(
-            np.asarray(topology_plan.bonds),
-            np.asarray(topology_plan.bond_type_ids),
-            strict=True,
-        ):
-            force.addBond(
-                slot_by_id[int(route[0])],
-                slot_by_id[int(route[1])],
-                float(term.equilibrium_distance[type_id])
-                * length_to_nm
-                * openmm.unit.nanometer,
-                float(term.stiffness[type_id])
-                * coefficient
-                * energy_to_kj
-                / length_to_nm**2
-                * openmm.unit.kilojoule_per_mole
-                / openmm.unit.nanometer**2,
-            )
-        force.setForceGroup(term.force_group)
-        exported.addForce(force)
-    for term, coefficient in angles:
-        force = openmm.HarmonicAngleForce()
-        for route, type_id in zip(
-            np.asarray(topology_plan.angles),
-            np.asarray(topology_plan.angle_type_ids),
-            strict=True,
-        ):
-            force.addAngle(
-                *(slot_by_id[int(value)] for value in route),
-                float(term.equilibrium_angle[type_id]) * openmm.unit.radian,
-                float(term.stiffness[type_id])
-                * coefficient
-                * energy_to_kj
-                * openmm.unit.kilojoule_per_mole
-                / openmm.unit.radian**2,
-            )
-        force.setForceGroup(term.force_group)
-        exported.addForce(force)
-    for term, coefficient in torsions:
-        force = openmm.PeriodicTorsionForce()
-        if isinstance(term, GeneralForceFieldTerm):
-            amplitude, periodicity, phase, mask = map(np.asarray, term.arrays)
-            for route_index, route in enumerate(np.asarray(term.route_indices)):
-                row = 0 if amplitude.shape[0] == 1 else route_index
-                for column in np.flatnonzero(mask[row]):
-                    force.addTorsion(
-                        *(int(slot) for slot in route),
-                        int(periodicity[row, column]),
-                        float(phase[row, column]) * openmm.unit.radian,
-                        float(amplitude[row, column] * mask[row, column])
-                        * coefficient
-                        * energy_to_kj
-                        * openmm.unit.kilojoule_per_mole,
-                    )
-        else:
-            routes = topology_plan.impropers if term.improper else topology_plan.torsions
-            type_ids = (
-                topology_plan.improper_type_ids
-                if term.improper
-                else topology_plan.torsion_type_ids
-            )
-            for route, type_id in zip(
-                np.asarray(routes), np.asarray(type_ids), strict=True
-            ):
-                force.addTorsion(
-                    *(slot_by_id[int(value)] for value in route),
-                    int(term.periodicity[type_id]),
-                    float(term.phase[type_id]) * openmm.unit.radian,
-                    float(term.amplitude[type_id])
-                    * coefficient
-                    * energy_to_kj
-                    * openmm.unit.kilojoule_per_mole,
-                )
-        force.setForceGroup(term.force_group)
-        exported.addForce(force)
-    for route, distance in zip(
-        np.asarray(topology_plan.constraints),
-        np.asarray(topology_plan.constraint_distances),
-        strict=True,
-    ):
-        exported.addConstraint(
-            slot_by_id[int(route[0])],
-            slot_by_id[int(route[1])],
-            float(distance) * length_to_nm * openmm.unit.nanometer,
-        )
-
-    if lennard_jones or electrostatic:
-        force = openmm.NonbondedForce()
-        lj_term, lj_coefficient = lennard_jones[0] if lennard_jones else (None, 0.0)
-        atom_types = np.asarray(system_plan.atom_type_ids)
-        charges = (
-            np.asarray(system_plan.charges) * factors["charge_to_elementary"]
-            if electrostatic
-            else np.zeros(active.shape)
-        )
-        if lj_term is None:
-            epsilon = np.zeros(active.shape)
-            sigma = np.ones(active.shape)
-        else:
-            epsilon = (
-                np.asarray(lj_term.epsilon)[atom_types] * lj_coefficient * energy_to_kj
-            )
-            sigma = np.asarray(lj_term.sigma)[atom_types] * length_to_nm
-        for charge, sigma_value, epsilon_value in zip(
-            charges, sigma, epsilon, strict=True
-        ):
-            force.addParticle(
-                float(charge) * openmm.unit.elementary_charge,
-                float(sigma_value) * openmm.unit.nanometer,
-                float(epsilon_value) * openmm.unit.kilojoule_per_mole,
-            )
-        cutoff_nm = plan.nonbonded.cutoff * length_to_nm
-        if system_plan.cell is None:
-            if electrostatic and plan.nonbonded.electrostatics == "direct":
-                if lennard_jones:
-                    raise UnsupportedAtomisticContentError(
-                        "OpenMM cannot represent finite-cutoff Lennard-Jones together with uncut nonperiodic direct electrostatics in one native nonbonded force."
-                    )
-                method = openmm.NonbondedForce.NoCutoff
-            else:
-                method = openmm.NonbondedForce.CutoffNonPeriodic
-        else:
-            method = {
-                "pme": openmm.NonbondedForce.PME,
-                "ewald": openmm.NonbondedForce.Ewald,
-                "reaction-field": openmm.NonbondedForce.CutoffPeriodic,
-                "direct": openmm.NonbondedForce.CutoffPeriodic,
-            }[plan.nonbonded.electrostatics]
-        force.setNonbondedMethod(method)
-        if method != openmm.NonbondedForce.NoCutoff:
-            force.setCutoffDistance(cutoff_nm * openmm.unit.nanometer)
-        if lennard_jones and plan.nonbonded.switch_distance is not None:
-            force.setUseSwitchingFunction(True)
-            force.setSwitchingDistance(
-                plan.nonbonded.switch_distance * length_to_nm * openmm.unit.nanometer
-            )
-        if electrostatic and isinstance(electrostatic[0][0], GeneralForceFieldTerm):
-            force.setReactionFieldDielectric(float(electrostatic[0][0].arrays[0]))
-        for route, lj_scale, electrostatic_scale in zip(
-            np.asarray(topology_plan.pair_exceptions),
-            np.asarray(topology_plan.lennard_jones_scales),
-            np.asarray(topology_plan.electrostatic_scales),
-            strict=True,
-        ):
-            left, right = (slot_by_id[int(value)] for value in route)
-            mixed_sigma = 0.5 * (sigma[left] + sigma[right])
-            mixed_epsilon = np.sqrt(epsilon[left] * epsilon[right]) * lj_scale
-            force.addException(
-                left,
-                right,
-                charges[left]
-                * charges[right]
-                * electrostatic_scale
-                * openmm.unit.elementary_charge**2,
-                mixed_sigma * openmm.unit.nanometer,
-                mixed_epsilon * openmm.unit.kilojoule_per_mole,
-            )
-        force.setForceGroup(
-            lennard_jones[0][0].force_group
-            if lennard_jones
-            else electrostatic[0][0].force_group
-        )
-        exported.addForce(force)
+    exported, topology, slot_by_id = _openmm_export_topology(
+        openmm, app, system_plan, factors
+    )
+    _openmm_export_bonded(
+        openmm,
+        exported,
+        system_plan.topology,
+        slot_by_id,
+        bonded,
+        angles,
+        torsions,
+        factors,
+    )
+    _openmm_export_nonbonded(
+        openmm, exported, plan, slot_by_id, active, lennard_jones, electrostatic, factors
+    )
     return exported, topology, report
 
 
@@ -913,6 +977,133 @@ class _OpenMMForceData:
     periodic_method: bool
 
 
+def _openmm_nonbonded_method(
+    force: Any,
+    openmm: Any,
+    length_factor: float,
+    data: _OpenMMForceData,
+    unsupported: list[str],
+    warnings: list[str],
+    /,
+) -> _OpenMMForceData:
+    cutoff_value = data.cutoff
+    switch_distance = data.switch_distance
+    reaction_field_dielectric = data.reaction_field_dielectric
+    ewald_alpha = data.ewald_alpha
+    grid_shape = data.grid_shape
+    reciprocal_extent = data.reciprocal_extent
+    method = force.getNonbondedMethod()
+    periodic_method = method in (
+        openmm.NonbondedForce.CutoffPeriodic,
+        openmm.NonbondedForce.Ewald,
+        openmm.NonbondedForce.PME,
+        openmm.NonbondedForce.LJPME,
+    )
+    if method == openmm.NonbondedForce.NoCutoff:
+        electrostatics = "direct"
+        warnings.append(
+            "OpenMM NoCutoff Lennard-Jones interactions are bounded by the explicit adapter cutoff in PhydraX."
+        )
+    elif method in (
+        openmm.NonbondedForce.CutoffNonPeriodic,
+        openmm.NonbondedForce.CutoffPeriodic,
+    ):
+        electrostatics = "reaction-field"
+        reaction_field_dielectric = float(force.getReactionFieldDielectric())
+    elif method == openmm.NonbondedForce.Ewald:
+        electrostatics = "ewald"
+    else:
+        electrostatics = "pme"
+        if method == openmm.NonbondedForce.LJPME:
+            unsupported.append("NonbondedForce.LJPME dispersion")
+    if method != openmm.NonbondedForce.NoCutoff:
+        cutoff_value = (
+            force.getCutoffDistance().value_in_unit(openmm.unit.angstrom) * length_factor
+        )
+    if force.getUseSwitchingFunction():
+        switch_distance = (
+            force.getSwitchingDistance().value_in_unit(openmm.unit.angstrom)
+            * length_factor
+        )
+    if electrostatics in ("ewald", "pme"):
+        alpha, nx, ny, nz = force.getPMEParameters()
+        alpha_value = alpha.value_in_unit(openmm.unit.angstrom**-1)
+        if alpha_value > 0.0:
+            ewald_alpha = alpha_value / length_factor
+        else:
+            tolerance = float(force.getEwaldErrorTolerance())
+            ewald_alpha = np.sqrt(-np.log(2.0 * tolerance)) / cutoff_value
+            warnings.append("OpenMM automatic Ewald alpha was reconstructed.")
+        if electrostatics == "pme":
+            requested = (int(nx), int(ny), int(nz))
+            grid_x, grid_y, grid_z = (value if value >= 4 else 32 for value in requested)
+            grid_shape = (grid_x, grid_y, grid_z)
+            if any(value < 4 for value in requested):
+                warnings.append("OpenMM automatic PME grid was reconstructed.")
+        else:
+            reciprocal_extent = 6
+            warnings.append("OpenMM Ewald reciprocal extent was reconstructed.")
+    return _OpenMMForceData(
+        electrostatics,
+        data.dispersion,
+        cutoff_value,
+        switch_distance,
+        reaction_field_dielectric,
+        ewald_alpha,
+        grid_shape,
+        reciprocal_extent,
+        periodic_method,
+    )
+
+
+def _read_openmm_nonbonded_rows(
+    force: Any,
+    openmm: Any,
+    factors: _OpenMMUnitFactors,
+    count: int,
+    length_factor: float,
+    energy_factor: float,
+    charges: np.ndarray,
+    sigma: np.ndarray,
+    epsilon: np.ndarray,
+    exceptions: list[Any],
+    lj_scales: list[Any],
+    electrostatic_scales: list[Any],
+    /,
+) -> None:
+    for index in range(count):
+        charge, sigma_value, epsilon_value = force.getParticleParameters(index)
+        charges[index] = (
+            charge.value_in_unit(openmm.unit.elementary_charge)
+            * factors["charge_from_elementary"]
+        )
+        sigma[index] = sigma_value.value_in_unit(openmm.unit.angstrom) * length_factor
+        epsilon[index] = (
+            epsilon_value.value_in_unit(openmm.unit.kilojoule_per_mole) * energy_factor
+        )
+    for index in range(force.getNumExceptions()):
+        left, right, charge_product, _, epsilon_value = force.getExceptionParameters(
+            index
+        )
+        exceptions.append((left, right))
+        base_charge = charges[left] * charges[right]
+        electrostatic_scales.append(
+            0.0
+            if base_charge == 0.0
+            else charge_product.value_in_unit(openmm.unit.elementary_charge**2)
+            * factors["charge_from_elementary"] ** 2
+            / base_charge
+        )
+        base_epsilon = np.sqrt(epsilon[left] * epsilon[right])
+        lj_scales.append(
+            0.0
+            if base_epsilon == 0.0
+            else epsilon_value.value_in_unit(openmm.unit.kilojoule_per_mole)
+            * energy_factor
+            / base_epsilon
+        )
+
+
 def _adapt_openmm_forces(
     system: Any,
     openmm: Any,
@@ -939,107 +1130,30 @@ def _adapt_openmm_forces(
     warnings: list[str],
     /,
 ) -> _OpenMMForceData:
-    electrostatics: NonbondedElectrostatics = "direct"
-    dispersion: NonbondedDispersion = "cutoff"
-    cutoff_value = float(cutoff)
-    switch_distance = None
-    reaction_field_dielectric = 78.5
-    ewald_alpha = None
-    grid_shape = None
-    reciprocal_extent = None
-    periodic_method = False
+    data = _OpenMMForceData(
+        "direct", "cutoff", float(cutoff), None, 78.5, None, None, None, False
+    )
     for force in system.getForces():
         name = force.__class__.__name__
         if name == "NonbondedForce":
             supported.append(name)
-            method = force.getNonbondedMethod()
-            periodic_method = method in (
-                openmm.NonbondedForce.CutoffPeriodic,
-                openmm.NonbondedForce.Ewald,
-                openmm.NonbondedForce.PME,
-                openmm.NonbondedForce.LJPME,
+            data = _openmm_nonbonded_method(
+                force, openmm, length_factor, data, unsupported, warnings
             )
-            if method == openmm.NonbondedForce.NoCutoff:
-                electrostatics = "direct"
-                warnings.append(
-                    "OpenMM NoCutoff Lennard-Jones interactions are bounded by the explicit adapter cutoff in PhydraX."
-                )
-            elif method in (
-                openmm.NonbondedForce.CutoffNonPeriodic,
-                openmm.NonbondedForce.CutoffPeriodic,
-            ):
-                electrostatics = "reaction-field"
-                reaction_field_dielectric = float(force.getReactionFieldDielectric())
-            elif method == openmm.NonbondedForce.Ewald:
-                electrostatics = "ewald"
-            else:
-                electrostatics = "pme"
-                if method == openmm.NonbondedForce.LJPME:
-                    unsupported.append("NonbondedForce.LJPME dispersion")
-            if method != openmm.NonbondedForce.NoCutoff:
-                cutoff_value = (
-                    force.getCutoffDistance().value_in_unit(openmm.unit.angstrom)
-                    * length_factor
-                )
-            if force.getUseSwitchingFunction():
-                switch_distance = (
-                    force.getSwitchingDistance().value_in_unit(openmm.unit.angstrom)
-                    * length_factor
-                )
-            if electrostatics in ("ewald", "pme"):
-                alpha, nx, ny, nz = force.getPMEParameters()
-                alpha_value = alpha.value_in_unit(openmm.unit.angstrom**-1)
-                if alpha_value > 0.0:
-                    ewald_alpha = alpha_value / length_factor
-                else:
-                    tolerance = float(force.getEwaldErrorTolerance())
-                    ewald_alpha = np.sqrt(-np.log(2.0 * tolerance)) / cutoff_value
-                    warnings.append("OpenMM automatic Ewald alpha was reconstructed.")
-                if electrostatics == "pme":
-                    requested = (int(nx), int(ny), int(nz))
-                    grid_x, grid_y, grid_z = (
-                        value if value >= 4 else 32 for value in requested
-                    )
-                    grid_shape = (grid_x, grid_y, grid_z)
-                    if any(value < 4 for value in requested):
-                        warnings.append("OpenMM automatic PME grid was reconstructed.")
-                else:
-                    reciprocal_extent = 6
-                    warnings.append("OpenMM Ewald reciprocal extent was reconstructed.")
-            for index in range(count):
-                charge, sigma_value, epsilon_value = force.getParticleParameters(index)
-                charges[index] = (
-                    charge.value_in_unit(openmm.unit.elementary_charge)
-                    * factors["charge_from_elementary"]
-                )
-                sigma[index] = (
-                    sigma_value.value_in_unit(openmm.unit.angstrom) * length_factor
-                )
-                epsilon[index] = (
-                    epsilon_value.value_in_unit(openmm.unit.kilojoule_per_mole)
-                    * energy_factor
-                )
-            for index in range(force.getNumExceptions()):
-                left, right, charge_product, _, epsilon_value = (
-                    force.getExceptionParameters(index)
-                )
-                exceptions.append((left, right))
-                base_charge = charges[left] * charges[right]
-                electrostatic_scales.append(
-                    0.0
-                    if base_charge == 0.0
-                    else charge_product.value_in_unit(openmm.unit.elementary_charge**2)
-                    * factors["charge_from_elementary"] ** 2
-                    / base_charge
-                )
-                base_epsilon = np.sqrt(epsilon[left] * epsilon[right])
-                lj_scales.append(
-                    0.0
-                    if base_epsilon == 0.0
-                    else epsilon_value.value_in_unit(openmm.unit.kilojoule_per_mole)
-                    * energy_factor
-                    / base_epsilon
-                )
+            _read_openmm_nonbonded_rows(
+                force,
+                openmm,
+                factors,
+                count,
+                length_factor,
+                energy_factor,
+                charges,
+                sigma,
+                epsilon,
+                exceptions,
+                lj_scales,
+                electrostatic_scales,
+            )
         elif name == "HarmonicBondForce":
             supported.append(name)
             for index in range(force.getNumBonds()):
@@ -1083,17 +1197,7 @@ def _adapt_openmm_forces(
             supported.append(name)
         else:
             unsupported.append(name)
-    return _OpenMMForceData(
-        electrostatics,
-        dispersion,
-        cutoff_value,
-        switch_distance,
-        reaction_field_dielectric,
-        ewald_alpha,
-        grid_shape,
-        reciprocal_extent,
-        periodic_method,
-    )
+    return data
 
 
 def _finalize_parmed_bundle(

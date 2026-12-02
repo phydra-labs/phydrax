@@ -77,7 +77,7 @@ def _solver(
     )
 
 
-def test_core_scenario_1() -> None:
+def test_named_measure_lowering_preserves_mass_masks_events_and_provenance() -> None:
     points = cx.AxisArray(
         jnp.asarray(
             [
@@ -114,6 +114,9 @@ def test_core_scenario_1() -> None:
     assert jnp.allclose(problem.mass, 3.0)
     assert problem.provenance.source == "source-grid"
     assert problem.provenance.target == "target-grid"
+
+
+def test_ground_costs_have_explicit_component_and_periodic_semantics() -> None:
     left = jnp.asarray([0.9, 2.0])
     right = jnp.asarray([0.1, 4.0])
 
@@ -133,6 +136,9 @@ def test_core_scenario_1() -> None:
         jnp.asarray([[1.0], [3.0]]),
     )
     assert jnp.array_equal(matrix, jnp.asarray([[1.0, 9.0], [1.0, 1.0]]))
+
+
+def test_symmetric_two_atom_problem_matches_analytic_entropic_plan() -> None:
     problem = _problem(
         [[0.0], [1.0]],
         [[0.0], [1.0]],
@@ -156,7 +162,7 @@ def test_core_scenario_1() -> None:
     assert result.diagnostics.residual_history.ndim == 1
 
 
-def test_core_scenario_2() -> None:
+def test_entropic_transport_plan_marginals_and_dense_budget() -> None:
     problem = _problem(
         [[0.0], [1.0], [2.0]],
         [[0.5], [1.5]],
@@ -225,6 +231,9 @@ def test_core_scenario_2() -> None:
             rtol=1e-8,
             atol=1e-9,
         )
+
+
+def test_transport_prepared_and_direct_value_oracles_agree() -> None:
     source = _target(jnp.asarray([[0.0], [1.0], [2.0]]), [0.2, 0.3, 0.5])
     target = _target(jnp.asarray([[0.3], [1.4], [2.4]]), [0.4, 0.2, 0.4])
     problem = phx.transport.discrete_problem(

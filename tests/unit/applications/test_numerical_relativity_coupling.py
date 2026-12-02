@@ -365,7 +365,7 @@ def _runtime(
     )
 
 
-def test_numerical_relativity_coupling_scenario_1() -> None:
+def test_numerical_relativity_coupled_runtime_advances_coherent_epoch() -> None:
     runtime = _runtime()
     start = runtime.initialize(jnp.asarray(0.4), jnp.asarray(0.0))
     result = runtime.advance(start, jnp.asarray(0.1), _controls())
@@ -384,6 +384,9 @@ def test_numerical_relativity_coupling_scenario_1() -> None:
         jnp.stack(tuple(value.stage_id for value in result.addresses)),
         jnp.arange(3, dtype=jnp.int32),
     )
+
+
+def test_numerical_relativity_runge_kutta_stability_and_failed_stage_rollback() -> None:
     runtime = _runtime(z4c_proposal=_propose_fixed_flat_z4c)
     start = runtime.initialize(jnp.asarray(0.0), jnp.asarray(1.0))
     result = runtime.advance(start, jnp.asarray(0.1), _controls())
@@ -416,7 +419,7 @@ def test_numerical_relativity_coupling_scenario_1() -> None:
         assert result.accepted.rejected_steps == 1
 
 
-def test_numerical_relativity_coupling_scenario_2() -> None:
+def test_numerical_relativity_controls_bind_lifecycle_identity() -> None:
     for controls in (
         _controls(stage_offset=1),
         _controls(time_offset=0.01),
@@ -429,6 +432,9 @@ def test_numerical_relativity_coupling_scenario_2() -> None:
         assert int(result.status) & int(CoupledEvolutionStatus.STAGE_IDENTITY_MISMATCH)
         assert jnp.array_equal(result.accepted.z4c, start.z4c)
         assert jnp.array_equal(result.accepted.matter, start.matter)
+
+
+def test_numerical_relativity_wrong_stage_identity_preserves_accepted_time() -> None:
     runtime = _runtime(projection=_wrong_topology_stress_energy)
     start = runtime.initialize(jnp.asarray(0.2), jnp.asarray(1.0))
     result = runtime.advance(start, jnp.asarray(0.1), _controls())
@@ -436,6 +442,9 @@ def test_numerical_relativity_coupling_scenario_2() -> None:
     assert not result.successful
     assert int(result.status) & int(CoupledEvolutionStatus.STAGE_IDENTITY_MISMATCH)
     assert jnp.array_equal(result.accepted.time, start.time)
+
+
+def test_numerical_relativity_coupling_reports_refusal_status() -> None:
     runtime = _runtime(projection=_wrong_snapshot_stress_energy)
     start = runtime.initialize(jnp.asarray(0.2), jnp.asarray(1.0))
     result = jax.jit(lambda state: runtime.advance(state, jnp.asarray(0.1), _controls()))(
@@ -448,7 +457,7 @@ def test_numerical_relativity_coupling_scenario_2() -> None:
     assert jnp.array_equal(result.accepted.matter, start.matter)
 
 
-def test_numerical_relativity_coupling_scenario_3() -> None:
+def test_stale_reused_stage_snapshot_token_rejects_the_macro_step() -> None:
     runtime = _runtime()
     start = runtime.initialize(jnp.asarray(0.2), jnp.asarray(1.0))
     result = jax.jit(
@@ -465,6 +474,9 @@ def test_numerical_relativity_coupling_scenario_3() -> None:
     assert int(result.status) & int(CoupledEvolutionStatus.STAGE_IDENTITY_MISMATCH)
     assert jnp.array_equal(result.accepted.z4c, start.z4c)
     assert jnp.array_equal(result.accepted.matter, start.matter)
+
+
+def test_only_accepted_stage_ledgers_enter_cumulative_coupled_budgets() -> None:
     runtime = _runtime(maximum_floor=1.0)
     start = runtime.initialize(jnp.asarray(0.0), jnp.asarray(2.0))
     first = runtime.advance(
@@ -499,6 +511,9 @@ def test_numerical_relativity_coupling_scenario_3() -> None:
         rejected.accepted.budget.horizon_rest_mass,
         first.accepted.budget.horizon_rest_mass,
     )
+
+
+def test_ledger_limit_rejects_candidate_and_preserves_all_accepted_budgets() -> None:
     runtime = _runtime()
     start = runtime.initialize(jnp.asarray(0.0), jnp.asarray(1.0))
     result = runtime.advance(
@@ -514,7 +529,7 @@ def test_numerical_relativity_coupling_scenario_3() -> None:
     assert jnp.array_equal(result.accepted.matter, start.matter)
 
 
-def test_numerical_relativity_coupling_scenario_4() -> None:
+def test_numerical_relativity_invalid_step_preserves_accepted_matter_and_time() -> None:
     runtime = _runtime()
     start = runtime.initialize(jnp.asarray(0.0), jnp.asarray(1.0))
     result = runtime.advance(start, jnp.asarray(0.0), _controls())
@@ -527,6 +542,9 @@ def test_numerical_relativity_coupling_scenario_4() -> None:
     assert jnp.array_equal(result.accepted.z4c, start.z4c)
     assert jnp.array_equal(result.accepted.matter, start.matter)
     assert jnp.array_equal(result.accepted.time, start.time)
+
+
+def test_numerical_relativity_runtime_enforces_changed_controls() -> None:
     runtime = _runtime(maximum_failures=2)
     controls = _controls(matter_reject_stage=1)
     start = runtime.initialize(jnp.asarray(0.0), jnp.asarray(1.0))

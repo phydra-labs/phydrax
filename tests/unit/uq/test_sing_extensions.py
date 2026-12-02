@@ -19,7 +19,7 @@ from phydrax.uq._sing_transition import (
 )
 
 
-def test_sing_extensions_scenario_1() -> None:
+def test_affine_sing_support_is_hausdorff_and_constant_rank() -> None:
     support = SINGSupportPlan(
         jnp.asarray([[0.0, 1.0]]),
         jnp.asarray([[1.0], [0.0]]),
@@ -34,6 +34,9 @@ def test_sing_extensions_scenario_1() -> None:
     plan = SINGTransitionPlan(support=support)
     # ty: ignore[unresolved-attribute]
     assert plan.support.support_id == "horizontal-line"
+
+
+def test_affine_sing_support_rejects_misaligned_or_rank_changing_basis() -> None:
     with pytest.raises(ValueError, match="tangent_basis"):
         SINGSupportPlan(
             jnp.asarray([[0.0, 1.0]]),
@@ -41,6 +44,9 @@ def test_sing_extensions_scenario_1() -> None:
             rank=1,
             support_id="invalid",
         )
+
+
+def test_affine_hausdorff_smoother_has_normalized_objective_and_solve_evidence() -> None:
     problem = _affine_singular_problem()
     support = SINGSupportPlan(
         jnp.asarray([[0.0, 1.0]]),
@@ -83,6 +89,9 @@ def test_sing_extensions_scenario_1() -> None:
     assert transition_evidence.rank == 1
     assert transition_evidence.valid
     assert jnp.isfinite(transition_evidence.log_density)
+
+
+def test_affine_hausdorff_smoother_rejects_nontangent_diffusion() -> None:
     problem = _affine_singular_problem()
     bad_support = SINGSupportPlan(
         jnp.asarray([[1.0, 0.0]]),
@@ -98,6 +107,9 @@ def test_sing_extensions_scenario_1() -> None:
             key=jr.key(42),
             max_iterations=2,
         )
+
+
+def test_affine_hausdorff_smoother_rejects_non_gaussian_prior() -> None:
     base = _affine_singular_problem()
     model = phx.stochastic.StateSpaceModel(
         phx.stochastic.CategoricalStatePrior(
@@ -127,6 +139,9 @@ def test_sing_extensions_scenario_1() -> None:
             key=jr.key(43),
             max_iterations=2,
         )
+
+
+def test_sparse_gp_drift_has_fixed_inducing_topology_and_exact_whitened_kl() -> None:
     points = jnp.asarray([[-1.0], [0.0], [1.0]])
     kernel = phx.kernels.SquaredExponentialKernel(length_scale=0.7)
     drift = SINGSparseGPDrift(
@@ -142,6 +157,9 @@ def test_sing_extensions_scenario_1() -> None:
     assert jnp.allclose(drift(jnp.asarray([0.2])), jnp.asarray([0.0]))
     assert jnp.allclose(drift.kl_divergence(), 0.0)
     assert jnp.all(drift.fitc_variance(jnp.asarray([0.2])) >= 0.0)
+
+
+def test_solver_backed_sing_requires_explicit_surrogate_provider() -> None:
     with pytest.raises(TypeError, match="surrogate_provider"):
         SINGTransitionPlan("local-linearization")
 

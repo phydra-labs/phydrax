@@ -23,7 +23,7 @@ def _epochs(count: int) -> Any:
     }
 
 
-def test_member_network_energy_evidence_scenario_1() -> None:
+def test_member_port_energy_evidence_uses_power_sign_and_quadrature() -> None:
     conservative = mn.member_energy_work_evidence(
         jnp.asarray((0.5, 0.25, 0.0)),
         jnp.asarray((0.5, 0.75, 1.0)),
@@ -52,6 +52,8 @@ def test_member_network_energy_evidence_scenario_1() -> None:
     assert damped.balanced
     assert jnp.allclose(damped.damping_work, exact_damping)
 
+
+def test_member_port_energy_evidence_rejects_inconsistent_epochs() -> None:
     inelastic = mn.member_energy_work_evidence(
         jnp.asarray((1.0, 0.0)),
         jnp.zeros((2,)),
@@ -95,6 +97,9 @@ def test_member_network_energy_evidence_scenario_1() -> None:
     )
     assert not evidence.available
     assert not evidence.balanced
+
+
+def test_member_traction_velocity_history_binds_exchange_work() -> None:
     port = mn.TractionVelocityPortHistory(
         jnp.ones((1, 1, 1)),
         jnp.ones((1, 1, 1)),

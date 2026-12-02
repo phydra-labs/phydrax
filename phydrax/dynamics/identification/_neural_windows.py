@@ -165,8 +165,10 @@ class _NeuralWindowSource:
         if trajectory.inputs is None:
             gathered_inputs = None
         else:
-            assert trajectory.input_layout is not None
-            assert trajectory.input_valid is not None
+            if trajectory.input_layout is None or trajectory.input_valid is None:
+                raise RuntimeError(
+                    "Trajectory inputs require their layout and validity mask."
+                )
             input_count = (
                 capacity if trajectory.input_alignment == "samples" else capacity - 1
             )

@@ -20,7 +20,7 @@ def _single_leaf_geometry(parameters: Any, manifold: Any) -> Any:
     )
 
 
-def test_riemannian_first_order_scenario_1() -> None:
+def test_riemannian_sgd_reduces_exactly_to_optax_sgd_in_euclidean_space() -> None:
     parameters = {"point": jnp.array([1.5, -2.0])}
     gradients = {"point": jnp.array([0.25, -0.75])}
     geometry = _single_leaf_geometry(
@@ -40,6 +40,9 @@ def test_riemannian_first_order_scenario_1() -> None:
     assert int(state.step) == 1
     assert jnp.allclose(state.metrics.gradient_norm, jnp.sqrt(0.625))
     assert jnp.allclose(state.metrics.tangent_step_norm, 0.2 * jnp.sqrt(0.625))
+
+
+def test_riemannian_sgd_mixed_update_and_global_clipping() -> None:
     parameters = {
         "offset": jnp.array(1.0),
         "point": jnp.array([1.0, 0.0, 0.0]),
@@ -68,6 +71,9 @@ def test_riemannian_first_order_scenario_1() -> None:
     assert jnp.allclose(state.metrics.tangent_step_norm, 0.5)
     assert jnp.allclose(jnp.linalg.norm(destination["point"]), 1.0)
     assert destination["offset"] == parameters["offset"]
+
+
+def test_riemannian_sgd_schedule_and_jit_use_logical_step() -> None:
     parameters = {"point": jnp.array([1.0, 0.0, 0.0])}
     geometry = _single_leaf_geometry(parameters, phx.metrix.SphereManifold(3))
     optimizer = phx.optim.riemannian_sgd(
@@ -83,6 +89,9 @@ def test_riemannian_first_order_scenario_1() -> None:
     parameters, state = update(gradients, state, parameters)
     assert jnp.allclose(state.metrics.learning_rate, 0.1)
     assert bool(geometry.contains(parameters))
+
+
+def test_riemannian_optimizer_configuration_and_nonfinite_failures() -> None:
     parameters = {"point": jnp.array([1.0, 0.0, 0.0])}
     geometry = _single_leaf_geometry(parameters, phx.metrix.SphereManifold(3))
     invalid_learning_rate: Any = []
@@ -103,6 +112,9 @@ def test_riemannian_first_order_scenario_1() -> None:
             optimizer.init(parameters),
             parameters,
         )
+
+
+def test_riemannian_momentum_reduces_to_heavy_ball_in_euclidean_space() -> None:
     parameters = {"point": jnp.array([1.0, -2.0])}
     geometry = _single_leaf_geometry(
         parameters,
@@ -126,6 +138,9 @@ def test_riemannian_first_order_scenario_1() -> None:
         )
         assert jnp.allclose(parameters["point"], expected_parameters)
         assert jnp.allclose(state.momentum["point"], expected_momentum)
+
+
+def test_simplex_riemannian_sgd_is_exact_entropy_mirror_descent() -> None:
     probability = jnp.asarray([0.2, 0.3, 0.5])
     gradient = jnp.asarray([1.2, -0.4, 0.7])
     learning_rate = 0.15
@@ -154,6 +169,9 @@ def test_riemannian_first_order_scenario_1() -> None:
 
     assert jnp.allclose(actual["point"], expected)
     assert jnp.allclose(shifted["point"], expected)
+
+
+def test_transported_momentum_remains_tangent_at_new_point() -> None:
     parameters = {"point": jnp.array([1.0, 0.0, 0.0])}
     geometry = _single_leaf_geometry(parameters, phx.metrix.SphereManifold(3))
     optimizer = phx.optim.riemannian_momentum(

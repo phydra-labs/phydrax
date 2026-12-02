@@ -1130,6 +1130,415 @@ def _fraction_rows_fingerprint(rows: tuple[tuple[Fraction, ...] | None, ...], /)
     return rational_chart_bank_fingerprint(tuple(map(tokens.__getitem__, rows)))
 
 
+class _AssociationSourceRows(NamedTuple):
+    dimensions: np.ndarray
+    indices: np.ndarray
+    roles: tuple[GeometrySourceEntityRole | None, ...]
+    occurrences: tuple[tuple[str, ...], ...]
+    region_sides: tuple[tuple[str | None, str | None], ...]
+    parameter_intervals: tuple[tuple[Fraction, Fraction] | None, ...]
+    target_intervals: tuple[tuple[Fraction, Fraction] | None, ...]
+    target_pieces: tuple[SourceBoundaryTargetPieceRow | None, ...]
+    parameter_points: tuple[Fraction | None, ...]
+    has_param_intervals: bool
+    has_target_intervals: bool
+    has_param_points: bool
+
+
+def _admit_association_strata(
+    association_kind: GeometryAssociationKind,
+    source: str,
+    revision: str,
+    sources: tuple[str, ...],
+    /,
+    *,
+    source_roles: tuple[GeometrySourceEntityRole | None, ...] | None,
+    source_occurrence_paths: tuple[tuple[str, ...], ...] | None,
+    source_dimensions: ArrayLike | None,
+    source_indices: ArrayLike | None,
+) -> tuple[
+    tuple[GeometrySourceEntityRole | None, ...],
+    tuple[tuple[str, ...], ...],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Resolve occurrence-qualified source entities and the row-role masks."""
+    count = len(sources)
+    if source_roles is None:
+        roles: tuple[GeometrySourceEntityRole | None, ...] = (None,) * count
+        edge = np.zeros((count,), dtype=np.bool_)
+        facet = np.zeros((count,), dtype=np.bool_)
+        role_present = np.zeros((count,), dtype=np.bool_)
+    else:
+        roles = source_roles if type(source_roles) is tuple else tuple(source_roles)
+        if len(roles) != count or not set(map(type, roles)) <= {
+            type(None),
+            GeometrySourceEntityRole,
+        }:
+            raise ValueError("Source roles must align with target association rows.")
+        edge = _rows_are(roles, GeometrySourceEntityRole.EDGE)
+        facet = _rows_are(roles, GeometrySourceEntityRole.FACET)
+        role_present = _present_rows(roles)
+    if source_occurrence_paths is None:
+        occurrences: tuple[tuple[str, ...], ...] = ((),) * count
+    else:
+        occurrences = (
+            source_occurrence_paths
+            if type(source_occurrence_paths) is tuple
+            else tuple(source_occurrence_paths)
+        )
+        if len(occurrences) != count or not _canonical_name_paths(occurrences):
+            raise ValueError("Source occurrence paths must be aligned immutable tuples.")
+    dimensions, indices = _source_entities(
+        association_kind,
+        source,
+        revision,
+        sources,
+        source_dimensions,
+        source_indices,
+        occurrences,
+    )
+    return roles, occurrences, dimensions, indices, edge, facet, role_present
+
+
+def _admit_association_target_pieces(
+    target_reference_pieces: tuple[SourceBoundaryTargetPieceRow | None, ...] | None,
+    source_boundary_witness_id: str | None,
+    roles: tuple[GeometrySourceEntityRole | None, ...],
+    resolved_: np.ndarray,
+    edge: np.ndarray,
+    facet: np.ndarray,
+    interval_rows: np.ndarray,
+    /,
+) -> tuple[SourceBoundaryTargetPieceRow | None, ...]:
+    """Require witness-bound exact target pieces or resolved facet edge support."""
+    count = len(roles)
+    if target_reference_pieces is None:
+        target_pieces: tuple[SourceBoundaryTargetPieceRow | None, ...] = (None,) * count
+        pieces = np.zeros((count,), dtype=np.bool_)
+    else:
+        target_pieces = (
+            target_reference_pieces
+            if type(target_reference_pieces) is tuple
+            else tuple(target_reference_pieces)
+        )
+        _validate_target_reference_piece_rows(target_pieces, roles, count)
+        pieces = _present_rows(target_pieces)
+    if source_boundary_witness_id is not None and (
+        not isinstance(source_boundary_witness_id, str)
+        or not source_boundary_witness_id
+        or source_boundary_witness_id != source_boundary_witness_id.strip()
+    ):
+        raise ValueError("Source boundary witness identity must be nonempty.")
+    if np.any(pieces):
+        if source_boundary_witness_id is None or not np.all(pieces):
+            raise ValueError("Every witness-bound face row needs exact target pieces.")
+        if np.any(~resolved_ | ~(facet | edge) | (edge & ~interval_rows)):
+            raise ValueError(
+                "Exact target face pieces need resolved source facets or parameterized edges."
+            )
+    elif source_boundary_witness_id is not None and np.any(~resolved_ | ~facet):
+        raise ValueError("Witness-bound edge support requires resolved source facets.")
+    return target_pieces
+
+
+def _admit_association_source_rows(
+    association_kind: GeometryAssociationKind,
+    source: str,
+    revision: str,
+    sources: tuple[str, ...],
+    resolved_: np.ndarray,
+    /,
+    *,
+    source_roles: tuple[GeometrySourceEntityRole | None, ...] | None,
+    source_occurrence_paths: tuple[tuple[str, ...], ...] | None,
+    source_dimensions: ArrayLike | None,
+    source_indices: ArrayLike | None,
+    source_region_sides: tuple[tuple[str | None, str | None], ...] | None,
+    source_parameter_intervals: tuple[tuple[Fraction, Fraction] | None, ...] | None,
+    target_parameter_intervals: tuple[tuple[Fraction, Fraction] | None, ...] | None,
+    target_reference_pieces: tuple[SourceBoundaryTargetPieceRow | None, ...] | None,
+    source_boundary_witness_id: str | None,
+    source_parameter_points: tuple[Fraction | None, ...] | None,
+) -> _AssociationSourceRows:
+    """Admit exact chart, stratum and regional metadata for each resolved row."""
+    count = len(sources)
+    roles, occurrences, dimensions, indices, edge, facet, role_present = (
+        _admit_association_strata(
+            association_kind,
+            source,
+            revision,
+            sources,
+            source_roles=source_roles,
+            source_occurrence_paths=source_occurrence_paths,
+            source_dimensions=source_dimensions,
+            source_indices=source_indices,
+        )
+    )
+    if source_region_sides is None:
+        region_sides: tuple[tuple[str | None, str | None], ...] = ((None, None),) * count
+        unsided = np.ones((count,), dtype=np.bool_)
+    else:
+        region_sides = (
+            source_region_sides
+            if type(source_region_sides) is tuple
+            else tuple(source_region_sides)
+        )
+        if len(region_sides) != count or not _region_side_pairs(region_sides):
+            raise ValueError(
+                "Source region sides must be aligned (minus, plus) ID pairs."
+            )
+        unsided = _rows_equal(region_sides, (None, None))
+    if source_parameter_intervals is None:
+        parameter_intervals: tuple[tuple[Fraction, Fraction] | None, ...] = (
+            None,
+        ) * count
+        interval_rows = np.zeros((count,), dtype=np.bool_)
+        has_param_intervals = False
+    else:
+        parameter_intervals = (
+            source_parameter_intervals
+            if type(source_parameter_intervals) is tuple
+            else tuple(source_parameter_intervals)
+        )
+        if len(parameter_intervals) != count or not _fraction_pairs(
+            parameter_intervals, lambda first, second: first < second
+        ):
+            raise ValueError(
+                "Source parameter intervals must be exact increasing Fraction pairs."
+            )
+        interval_rows = _present_rows(parameter_intervals)
+        has_param_intervals = bool(np.any(interval_rows))
+    if target_parameter_intervals is None:
+        target_intervals: tuple[tuple[Fraction, Fraction] | None, ...] = (None,) * count
+        target_interval_rows = np.zeros((count,), dtype=np.bool_)
+        has_target_intervals = False
+    else:
+        target_intervals = (
+            target_parameter_intervals
+            if type(target_parameter_intervals) is tuple
+            else tuple(target_parameter_intervals)
+        )
+        if len(target_intervals) != count or not _fraction_pairs(
+            target_intervals, lambda first, second: 0 <= first < second <= 1
+        ):
+            raise ValueError(
+                "Target edge intervals must be exact increasing Fraction pairs in [0, 1]."
+            )
+        whole = (Fraction(0), Fraction(1))
+        if target_intervals.count(whole):
+            target_intervals = tuple(
+                None if interval == whole else interval for interval in target_intervals
+            )
+        target_interval_rows = _present_rows(target_intervals)
+        has_target_intervals = bool(np.any(target_interval_rows))
+    target_pieces = _admit_association_target_pieces(
+        target_reference_pieces,
+        source_boundary_witness_id,
+        roles,
+        resolved_,
+        edge,
+        facet,
+        interval_rows,
+    )
+    if source_parameter_points is None:
+        parameter_points: tuple[Fraction | None, ...] = (None,) * count
+        point_rows = np.zeros((count,), dtype=np.bool_)
+        has_param_points = False
+    else:
+        parameter_points = (
+            source_parameter_points
+            if type(source_parameter_points) is tuple
+            else tuple(source_parameter_points)
+        )
+        if len(parameter_points) != count or not all(
+            issubclass(kind, Fraction)
+            for kind in set(map(type, parameter_points)) - {type(None)}
+        ):
+            raise ValueError("Source parameter points must be exact Fraction scalars.")
+        point_rows = _present_rows(parameter_points)
+        has_param_points = bool(np.any(point_rows))
+    _require_exact_parameter_rows(
+        association_kind,
+        edge,
+        facet if source_boundary_witness_id is not None else np.zeros_like(facet),
+        resolved_,
+        interval_rows,
+        point_rows,
+        target_interval_rows,
+    )
+    if association_kind is GeometryAssociationKind.PIECEWISE_LINEAR and np.any(
+        resolved_ & facet & unsided
+    ):
+        raise ValueError(
+            "Resolved piecewise-linear facets need at least one incident source region."
+        )
+    if association_kind is GeometryAssociationKind.PIECEWISE_LINEAR and np.any(
+        resolved_ & ~role_present
+    ):
+        raise ValueError("Resolved piecewise-linear associations need source roles.")
+    if np.any(~resolved_ & ~unsided):
+        raise ValueError("Unresolved rows cannot claim source region sides.")
+    if (
+        association_kind is GeometryAssociationKind.BREP
+        or source_dimensions is not None
+        or source_indices is not None
+    ) and np.any((dimensions < 0) & resolved_):
+        raise ValueError("Resolved source-stratum rows must name a source entity.")
+    return _AssociationSourceRows(
+        dimensions,
+        indices,
+        roles,
+        occurrences,
+        region_sides,
+        parameter_intervals,
+        target_intervals,
+        target_pieces,
+        parameter_points,
+        has_param_intervals,
+        has_target_intervals,
+        has_param_points,
+    )
+
+
+def _association_identity(
+    rows: _AssociationSourceRows,
+    association_kind: GeometryAssociationKind,
+    source: str,
+    revision: str,
+    entity_set: str,
+    targets: np.ndarray,
+    sources: tuple[str, ...],
+    /,
+    *,
+    resolved_: np.ndarray,
+    ambiguous_: np.ndarray,
+    parameters_: np.ndarray,
+    orientations_: np.ndarray,
+    parent_dimensions_: np.ndarray,
+    parent_ids_: np.ndarray,
+    roles_declared: bool,
+    source_boundary_witness_id: str | None,
+    exact: bool,
+    provenance: GeometryAssociationProvenance,
+    parent: str | None,
+) -> str:
+    """Hash exact host rows, not residuals or device-represented arrays."""
+    count = targets.size
+    roles = rows.roles
+    empty_fraction_fp = (
+        rational_chart_bank_fingerprint(((),) * count)
+        if not rows.has_param_intervals or not rows.has_param_points
+        else ""
+    )
+    param_intervals_fp = (
+        _fraction_rows_fingerprint(rows.parameter_intervals)
+        if rows.has_param_intervals
+        else empty_fraction_fp
+    )
+    param_points_fp = (
+        _fraction_rows_fingerprint(
+            tuple(
+                map(
+                    {
+                        point: None if point is None else (point,)
+                        for point in set(rows.parameter_points)
+                    }.__getitem__,
+                    rows.parameter_points,
+                )
+            )
+        )
+        if rows.has_param_points
+        else empty_fraction_fp
+    )
+    role_tokens = (
+        (None,) * count
+        if not roles_declared
+        else (roles[0].value,) * count
+        if roles.count(roles[0]) == count and roles[0] is not None
+        else tuple(
+            map(
+                {
+                    role: None if role is None else role.value for role in set(roles)
+                }.__getitem__,
+                roles,
+            )
+        )
+    )
+    return canonical_fingerprint(
+        {
+            "kind": "geometry-association",
+            "association_kind": association_kind.value,
+            "source_id": source,
+            "source_revision": revision,
+            "target_entity_set_id": entity_set,
+            "target_global_ids": array_tree_fingerprint(targets),
+            "source_entity_ids": sources,
+            "source_dimensions": array_tree_fingerprint(rows.dimensions),
+            "source_indices": array_tree_fingerprint(rows.indices),
+            "resolved": array_tree_fingerprint(resolved_),
+            "ambiguous": array_tree_fingerprint(ambiguous_),
+            "parameters": array_tree_fingerprint(parameters_),
+            "source_roles": role_tokens,
+            "source_occurrence_paths": rows.occurrences,
+            "source_region_sides": rows.region_sides,
+            "source_parameter_intervals": param_intervals_fp,
+            **(
+                {
+                    "target_parameter_intervals": _fraction_rows_fingerprint(
+                        rows.target_intervals
+                    )
+                }
+                if rows.has_target_intervals
+                else {}
+            ),
+            **(
+                {
+                    "target_reference_pieces": tuple(
+                        None
+                        if pieces is None
+                        else tuple(
+                            {
+                                "kind": "source-boundary-image-pullback",
+                                "cell_global_id": piece.cell_global_id,
+                                "local_entity_index": piece.local_entity_index,
+                                "source_chart_id": piece.source_chart_id,
+                            }
+                            if isinstance(piece, SourceBoundaryImagePullback)
+                            else piece[:3]
+                            for piece in pieces
+                        )
+                        for pieces in rows.target_pieces
+                    ),
+                    "target_reference_charts": rational_chart_bank_fingerprint(
+                        tuple(
+                            piece.image_rational_tokens
+                            if isinstance(piece, SourceBoundaryImagePullback)
+                            else piece[3]
+                            for pieces in rows.target_pieces
+                            if pieces is not None
+                            for piece in pieces
+                        )
+                    ),
+                    "source_boundary_witness_id": source_boundary_witness_id,
+                }
+                if source_boundary_witness_id is not None
+                else {}
+            ),
+            "source_parameter_points": param_points_fp,
+            "orientations": array_tree_fingerprint(orientations_),
+            "parent_dimensions": array_tree_fingerprint(parent_dimensions_),
+            "parent_ids": array_tree_fingerprint(parent_ids_),
+            "exact": bool(exact),
+            "provenance": provenance.value,
+            "parent_association_id": parent,
+        }
+    )
+
+
 @final
 class GeometryAssociation(AbstractGeometryAssociation):
     """Audited map from exact mesh entities to authoritative geometry entities.
@@ -1293,182 +1702,23 @@ class GeometryAssociation(AbstractGeometryAssociation):
                     "Exact geometry associations require zero residuals",
                     target_id=int(targets[rejected[0]]),
                 )
-        if source_roles is None:
-            roles: tuple[GeometrySourceEntityRole | None, ...] = (None,) * count
-            edge = np.zeros((count,), dtype=np.bool_)
-            facet = np.zeros((count,), dtype=np.bool_)
-            role_present = np.zeros((count,), dtype=np.bool_)
-        else:
-            roles = source_roles if type(source_roles) is tuple else tuple(source_roles)
-            if len(roles) != count or not set(map(type, roles)) <= {
-                type(None),
-                GeometrySourceEntityRole,
-            }:
-                raise ValueError("Source roles must align with target association rows.")
-            edge = _rows_are(roles, GeometrySourceEntityRole.EDGE)
-            facet = _rows_are(roles, GeometrySourceEntityRole.FACET)
-            role_present = _present_rows(roles)
-        if source_occurrence_paths is None:
-            occurrences: tuple[tuple[str, ...], ...] = ((),) * count
-        else:
-            occurrences = (
-                source_occurrence_paths
-                if type(source_occurrence_paths) is tuple
-                else tuple(source_occurrence_paths)
-            )
-            if len(occurrences) != count or not _canonical_name_paths(occurrences):
-                raise ValueError(
-                    "Source occurrence paths must be aligned immutable tuples."
-                )
-        dimensions, indices = _source_entities(
+        rows = _admit_association_source_rows(
             association_kind,
             source,
             revision,
             sources,
-            source_dimensions,
-            source_indices,
-            occurrences,
-        )
-        if source_region_sides is None:
-            region_sides: tuple[tuple[str | None, str | None], ...] = (
-                (None, None),
-            ) * count
-            unsided = np.ones((count,), dtype=np.bool_)
-        else:
-            region_sides = (
-                source_region_sides
-                if type(source_region_sides) is tuple
-                else tuple(source_region_sides)
-            )
-            if len(region_sides) != count or not _region_side_pairs(region_sides):
-                raise ValueError(
-                    "Source region sides must be aligned (minus, plus) ID pairs."
-                )
-            unsided = _rows_equal(region_sides, (None, None))
-        if source_parameter_intervals is None:
-            parameter_intervals: tuple[tuple[Fraction, Fraction] | None, ...] = (
-                None,
-            ) * count
-            interval_rows = np.zeros((count,), dtype=np.bool_)
-            has_param_intervals = False
-        else:
-            parameter_intervals = (
-                source_parameter_intervals
-                if type(source_parameter_intervals) is tuple
-                else tuple(source_parameter_intervals)
-            )
-            if len(parameter_intervals) != count or not _fraction_pairs(
-                parameter_intervals, lambda first, second: first < second
-            ):
-                raise ValueError(
-                    "Source parameter intervals must be exact increasing Fraction pairs."
-                )
-            interval_rows = _present_rows(parameter_intervals)
-            has_param_intervals = bool(np.any(interval_rows))
-        if target_parameter_intervals is None:
-            target_intervals: tuple[tuple[Fraction, Fraction] | None, ...] = (
-                None,
-            ) * count
-            target_interval_rows = np.zeros((count,), dtype=np.bool_)
-            has_target_intervals = False
-        else:
-            target_intervals = (
-                target_parameter_intervals
-                if type(target_parameter_intervals) is tuple
-                else tuple(target_parameter_intervals)
-            )
-            if len(target_intervals) != count or not _fraction_pairs(
-                target_intervals, lambda first, second: 0 <= first < second <= 1
-            ):
-                raise ValueError(
-                    "Target edge intervals must be exact increasing Fraction pairs in [0, 1]."
-                )
-            whole = (Fraction(0), Fraction(1))
-            if target_intervals.count(whole):
-                target_intervals = tuple(
-                    None if interval == whole else interval
-                    for interval in target_intervals
-                )
-            target_interval_rows = _present_rows(target_intervals)
-            has_target_intervals = bool(np.any(target_interval_rows))
-        if target_reference_pieces is None:
-            target_pieces: tuple[SourceBoundaryTargetPieceRow | None, ...] = (
-                None,
-            ) * count
-            pieces = np.zeros((count,), dtype=np.bool_)
-        else:
-            target_pieces = (
-                target_reference_pieces
-                if type(target_reference_pieces) is tuple
-                else tuple(target_reference_pieces)
-            )
-            _validate_target_reference_piece_rows(target_pieces, roles, count)
-            pieces = _present_rows(target_pieces)
-        if source_boundary_witness_id is not None and (
-            not isinstance(source_boundary_witness_id, str)
-            or not source_boundary_witness_id
-            or source_boundary_witness_id != source_boundary_witness_id.strip()
-        ):
-            raise ValueError("Source boundary witness identity must be nonempty.")
-        if np.any(pieces):
-            if source_boundary_witness_id is None or not np.all(pieces):
-                raise ValueError(
-                    "Every witness-bound face row needs exact target pieces."
-                )
-            if np.any(~resolved_ | ~(facet | edge) | (edge & ~interval_rows)):
-                raise ValueError(
-                    "Exact target face pieces need resolved source facets or parameterized edges."
-                )
-        elif source_boundary_witness_id is not None and np.any(~resolved_ | ~facet):
-            raise ValueError(
-                "Witness-bound edge support requires resolved source facets."
-            )
-        if source_parameter_points is None:
-            parameter_points: tuple[Fraction | None, ...] = (None,) * count
-            point_rows = np.zeros((count,), dtype=np.bool_)
-            has_param_points = False
-        else:
-            parameter_points = (
-                source_parameter_points
-                if type(source_parameter_points) is tuple
-                else tuple(source_parameter_points)
-            )
-            if len(parameter_points) != count or not all(
-                issubclass(kind, Fraction)
-                for kind in set(map(type, parameter_points)) - {type(None)}
-            ):
-                raise ValueError(
-                    "Source parameter points must be exact Fraction scalars."
-                )
-            point_rows = _present_rows(parameter_points)
-            has_param_points = bool(np.any(point_rows))
-        _require_exact_parameter_rows(
-            association_kind,
-            edge,
-            facet if source_boundary_witness_id is not None else np.zeros_like(facet),
             resolved_,
-            interval_rows,
-            point_rows,
-            target_interval_rows,
+            source_roles=source_roles,
+            source_occurrence_paths=source_occurrence_paths,
+            source_dimensions=source_dimensions,
+            source_indices=source_indices,
+            source_region_sides=source_region_sides,
+            source_parameter_intervals=source_parameter_intervals,
+            target_parameter_intervals=target_parameter_intervals,
+            target_reference_pieces=target_reference_pieces,
+            source_boundary_witness_id=source_boundary_witness_id,
+            source_parameter_points=source_parameter_points,
         )
-        if association_kind is GeometryAssociationKind.PIECEWISE_LINEAR and np.any(
-            resolved_ & facet & unsided
-        ):
-            raise ValueError(
-                "Resolved piecewise-linear facets need at least one incident source region."
-            )
-        if association_kind is GeometryAssociationKind.PIECEWISE_LINEAR and np.any(
-            resolved_ & ~role_present
-        ):
-            raise ValueError("Resolved piecewise-linear associations need source roles.")
-        if np.any(~resolved_ & ~unsided):
-            raise ValueError("Unresolved rows cannot claim source region sides.")
-        if (
-            association_kind is GeometryAssociationKind.BREP
-            or source_dimensions is not None
-            or source_indices is not None
-        ) and np.any((dimensions < 0) & resolved_):
-            raise ValueError("Resolved source-stratum rows must name a source entity.")
         parameters_, orientations_, parent_dimensions_, parent_ids_ = _row_metadata(
             count, parameters, orientations, parent_dimensions, parent_ids
         )
@@ -1487,8 +1737,8 @@ class GeometryAssociation(AbstractGeometryAssociation):
         self.residuals = jax.device_put(distances)
         self.resolved = jax.device_put(resolved_)
         self.ambiguous = jax.device_put(ambiguous_)
-        self.source_dimensions = jax.device_put(dimensions)
-        self.source_indices = jax.device_put(indices)
+        self.source_dimensions = jax.device_put(rows.dimensions)
+        self.source_indices = jax.device_put(rows.indices)
         self.parameters = jax.device_put(parameters_)
         self.orientations = jax.device_put(orientations_)
         self.parent_dimensions = jax.device_put(parent_dimensions_)
@@ -1496,121 +1746,33 @@ class GeometryAssociation(AbstractGeometryAssociation):
         self.exact = bool(exact)
         self.provenance = provenance
         self.parent_association_id = parent
-        self.source_roles = StaticRows(roles)
-        self.source_occurrence_paths = StaticRows(occurrences)
-        self.source_region_sides = StaticRows(region_sides)
-        self.source_parameter_intervals = StaticRows(parameter_intervals)
-        self.target_parameter_intervals = StaticRows(target_intervals)
-        self.target_reference_pieces = StaticRows(target_pieces)
+        self.source_roles = StaticRows(rows.roles)
+        self.source_occurrence_paths = StaticRows(rows.occurrences)
+        self.source_region_sides = StaticRows(rows.region_sides)
+        self.source_parameter_intervals = StaticRows(rows.parameter_intervals)
+        self.target_parameter_intervals = StaticRows(rows.target_intervals)
+        self.target_reference_pieces = StaticRows(rows.target_pieces)
         self.source_boundary_witness_id = source_boundary_witness_id
-        self.source_parameter_points = StaticRows(parameter_points)
-        empty_fraction_fp = (
-            rational_chart_bank_fingerprint(((),) * count)
-            if not has_param_intervals or not has_param_points
-            else ""
-        )
-        param_intervals_fp = (
-            _fraction_rows_fingerprint(parameter_intervals)
-            if has_param_intervals
-            else empty_fraction_fp
-        )
-        param_points_fp = (
-            _fraction_rows_fingerprint(
-                tuple(
-                    map(
-                        {
-                            point: None if point is None else (point,)
-                            for point in set(parameter_points)
-                        }.__getitem__,
-                        parameter_points,
-                    )
-                )
-            )
-            if has_param_points
-            else empty_fraction_fp
-        )
-        role_tokens = (
-            (None,) * count
-            if source_roles is None
-            else (roles[0].value,) * count
-            if roles.count(roles[0]) == count and roles[0] is not None
-            else tuple(
-                map(
-                    {
-                        role: None if role is None else role.value for role in set(roles)
-                    }.__getitem__,
-                    roles,
-                )
-            )
-        )
-        self.association_id = canonical_fingerprint(
-            {
-                "kind": "geometry-association",
-                "association_kind": association_kind.value,
-                "source_id": source,
-                "source_revision": revision,
-                "target_entity_set_id": entity_set,
-                "target_global_ids": array_tree_fingerprint(targets),
-                "source_entity_ids": sources,
-                "source_dimensions": array_tree_fingerprint(dimensions),
-                "source_indices": array_tree_fingerprint(indices),
-                "resolved": array_tree_fingerprint(resolved_),
-                "ambiguous": array_tree_fingerprint(ambiguous_),
-                "parameters": array_tree_fingerprint(parameters_),
-                "source_roles": role_tokens,
-                "source_occurrence_paths": occurrences,
-                "source_region_sides": region_sides,
-                "source_parameter_intervals": param_intervals_fp,
-                **(
-                    {
-                        "target_parameter_intervals": _fraction_rows_fingerprint(
-                            target_intervals
-                        )
-                    }
-                    if has_target_intervals
-                    else {}
-                ),
-                **(
-                    {
-                        "target_reference_pieces": tuple(
-                            None
-                            if pieces is None
-                            else tuple(
-                                {
-                                    "kind": "source-boundary-image-pullback",
-                                    "cell_global_id": piece.cell_global_id,
-                                    "local_entity_index": piece.local_entity_index,
-                                    "source_chart_id": piece.source_chart_id,
-                                }
-                                if isinstance(piece, SourceBoundaryImagePullback)
-                                else piece[:3]
-                                for piece in pieces
-                            )
-                            for pieces in target_pieces
-                        ),
-                        "target_reference_charts": rational_chart_bank_fingerprint(
-                            tuple(
-                                piece.image_rational_tokens
-                                if isinstance(piece, SourceBoundaryImagePullback)
-                                else piece[3]
-                                for pieces in target_pieces
-                                if pieces is not None
-                                for piece in pieces
-                            )
-                        ),
-                        "source_boundary_witness_id": source_boundary_witness_id,
-                    }
-                    if source_boundary_witness_id is not None
-                    else {}
-                ),
-                "source_parameter_points": param_points_fp,
-                "orientations": array_tree_fingerprint(orientations_),
-                "parent_dimensions": array_tree_fingerprint(parent_dimensions_),
-                "parent_ids": array_tree_fingerprint(parent_ids_),
-                "exact": bool(exact),
-                "provenance": provenance.value,
-                "parent_association_id": parent,
-            }
+        self.source_parameter_points = StaticRows(rows.parameter_points)
+        self.association_id = _association_identity(
+            rows,
+            association_kind,
+            source,
+            revision,
+            entity_set,
+            targets,
+            sources,
+            resolved_=resolved_,
+            ambiguous_=ambiguous_,
+            parameters_=parameters_,
+            orientations_=orientations_,
+            parent_dimensions_=parent_dimensions_,
+            parent_ids_=parent_ids_,
+            roles_declared=source_roles is not None,
+            source_boundary_witness_id=source_boundary_witness_id,
+            exact=exact,
+            provenance=provenance,
+            parent=parent,
         )
 
     @property

@@ -89,7 +89,9 @@ def _matrix_free_generalized_problem(operator_matrix: Any, metric_matrix: Any) -
     )
 
 
-def test_linalg_spectral_functions_scenario_1() -> None:
+def test_polynomial_spectral_operator_matches_direct_matrix_polynomial_and_reuses_spectrum() -> (
+    None
+):
     matrix = jnp.asarray(
         [
             [2.0, 0.4, 0.0, 0.0],
@@ -116,6 +118,9 @@ def test_linalg_spectral_functions_scenario_1() -> None:
     assert jnp.allclose(result.trace, jnp.trace(reference), atol=1e-11)
     assert result.diagnostics.reconstruction_residual < 1e-10
     assert result.provenance.spectrum_plan_id == prepared.plan.plan_id
+
+
+def test_builtin_spectral_functions_match_scipy_references() -> None:
     matrix = jnp.asarray(
         [
             [2.0, 0.3, 0.0],
@@ -148,6 +153,9 @@ def test_linalg_spectral_functions_scenario_1() -> None:
         )
         assert bool(result.successful)
         assert jnp.allclose(result.operator, reference, rtol=1e-10, atol=1e-10)
+
+
+def test_invalid_spectral_domains_report_status_without_clipping() -> None:
     matrix = jnp.diag(jnp.asarray([-1.0, 1.0, 3.0]))
     logarithm = eigen.self_adjoint_spectral_operator(
         _standard_problem(matrix),

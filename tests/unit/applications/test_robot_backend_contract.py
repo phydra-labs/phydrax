@@ -65,7 +65,7 @@ def _profile() -> Any:
     )
 
 
-def test_robot_backend_contract_scenario_1() -> None:
+def test_capability_negotiation_accepts_only_declared_operation_conditions() -> None:
     profile = _profile()
     accepted = profile.negotiate(
         (
@@ -103,6 +103,9 @@ def test_robot_backend_contract_scenario_1() -> None:
         rejected.require()
     with pytest.raises(BackendUnavailableError, match="closed support set"):
         profile.require((RoboticsOperationRequirement("step", solver="pgs"),))
+
+
+def test_profiles_are_per_operation_and_never_claim_universal_differentiability() -> None:
     assert tuple(capability.operation for capability in MJX_JAX_PROFILE.operations) == (
         ROBOTICS_OPERATIONS
     )
@@ -131,6 +134,9 @@ def test_robot_backend_contract_scenario_1() -> None:
     assert not any(capability.supported for capability in MJX_WARP_PROFILE.operations)
     with pytest.raises(BackendUnavailableError, match="automatic differentiation"):
         MJX_WARP_PROFILE.require((RoboticsOperationRequirement("vjp"),))
+
+
+def test_projection_maps_are_complete_stable_and_immutable() -> None:
     index_map = RoboticsProjectionMap(
         "qpos",
         4,
@@ -204,6 +210,7 @@ def test_robot_backend_contract_scenario_2() -> None:
     ]
     assert evidence.successful.tolist() == [True, False]
     assert projection.freshness.tolist() == [True, False]
+
     length_map = RoboticsProjectionMap(
         "length",
         1,

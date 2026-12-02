@@ -40,9 +40,11 @@ from phydrax.geometry.brep import (
 )
 from phydrax.geometry.surface import repair_surface_mesh
 from phydrax.interchange import (
+    BRepHealingEvidence,
     BRepHealingFailure,
     BRepHealingPolicy,
     CadImportPolicy,
+    CadImportResult,
     CadInterchangeError,
     handoff_unhealed_brep_to_surface_mesh,
     read_step,
@@ -1009,52 +1011,8 @@ def run_benchmark(
         )
         total_parts = len(healable)
 
-        # Warm up every distinct category (planar, curved, cavity, cap, real) across
-        # strict decode, healing, and verification before starting warm iterations.
-        warmed_categories: list[str] = []
-        seen_categories: set[str] = set()
-        cold_strict_decode_ms = 0.0
-        cold_strict_verify_ms = 0.0
-        cold_heal_ms = 0.0
-        cold_heal_verify_ms = 0.0
-        for case in healable:
-            if case.category in seen_categories:
-                continue
-            seen_categories.add(case.category)
-            warmed_categories.append(case.category)
-            t0 = time.perf_counter()
-            s_warm = None
-            try:
-                s_warm = read_step(
-                    case.path, strict_policy, trusted_root=case.path.parent
-                )
-            except (CadInterchangeError, ValueError):
-                pass
-            cold_strict_decode_ms += (time.perf_counter() - t0) * 1000.0
-            t1 = time.perf_counter()
-            if s_warm is not None:
-                _verify_oriented_watertight_solid(s_warm.model)
-            cold_strict_verify_ms += (time.perf_counter() - t1) * 1000.0
-
-            t2 = time.perf_counter()
-            h_warm = None
-            try:
-                h_warm = read_step(case.path, heal_policy, trusted_root=case.path.parent)
-            except (CadInterchangeError, ValueError):
-                pass
-            cold_heal_ms += (time.perf_counter() - t2) * 1000.0
-            t3 = time.perf_counter()
-            if h_warm is not None:
-                _verify_oriented_watertight_solid(h_warm.model)
-            cold_heal_verify_ms += (time.perf_counter() - t3) * 1000.0
-
-        cold_warmup = ColdWarmupSummary(
-            warmed_categories=tuple(warmed_categories),
-            strict_decode_ms=cold_strict_decode_ms,
-            strict_verify_ms=cold_strict_verify_ms,
-            heal_ms=cold_heal_ms,
-            heal_verify_ms=cold_heal_verify_ms,
-        )
+        # Measure cold phases once per category before the warmed iterations.
+        cold_warmup = _warm_corpus_categories(healable, strict_policy, heal_policy)
 
         strict_ok = 0
         heal_ok = 0
@@ -1101,28 +1059,20 @@ def run_benchmark(
                 if iteration == 0:
                     entry.count += 1
 
-                t0 = time.perf_counter()
+                started = time.perf_counter()
                 s_res = None
-                s_err: str | None = None
-                try:
-                    s_res = read_step(
-                        case.path, strict_policy, trusted_root=case.path.parent
-                    )
-                except (CadInterchangeError, ValueError) as exc:
-                    s_err = f"{type(exc).__name__}: {exc}"
-                dt_strict_decode = (time.perf_counter() - t0) * 1000.0
+                s_res, s_err, dt_strict_decode = _measure_corpus_decode(
+                    case, strict_policy, started
+                )
                 iter_strict_decode += dt_strict_decode
                 strict_decode_samples.append(dt_strict_decode)
                 iter_cat_strict_decode[case.category] = (
                     iter_cat_strict_decode.get(case.category, 0.0) + dt_strict_decode
                 )
 
-                t1 = time.perf_counter()
-                s_valid = False
-                s_verify_err: str | None = None
-                if s_res is not None:
-                    s_valid, s_verify_err = _verify_oriented_watertight_solid(s_res.model)
-                dt_strict_verify = (time.perf_counter() - t1) * 1000.0
+                s_valid, s_verify_err, dt_strict_verify = _measure_corpus_verification(
+                    s_res
+                )
                 iter_strict_verify += dt_strict_verify
                 strict_verify_samples.append(dt_strict_verify)
                 iter_cat_strict_verify[case.category] = (
@@ -1140,28 +1090,18 @@ def run_benchmark(
                         strict_errors[case.name] = f"verify: {s_verify_err}"
                         entry.strict_errors += 1
 
-                t2 = time.perf_counter()
+                started = time.perf_counter()
                 h_res = None
-                h_err: str | None = None
-                try:
-                    h_res = read_step(
-                        case.path, heal_policy, trusted_root=case.path.parent
-                    )
-                except (CadInterchangeError, ValueError) as exc:
-                    h_err = f"{type(exc).__name__}: {exc}"
-                dt_heal = (time.perf_counter() - t2) * 1000.0
+                h_res, h_err, dt_heal = _measure_corpus_decode(case, heal_policy, started)
                 iter_heal += dt_heal
                 heal_samples.append(dt_heal)
                 iter_cat_heal[case.category] = (
                     iter_cat_heal.get(case.category, 0.0) + dt_heal
                 )
 
-                t3 = time.perf_counter()
-                h_valid = False
-                h_verify_err: str | None = None
-                if h_res is not None:
-                    h_valid, h_verify_err = _verify_oriented_watertight_solid(h_res.model)
-                dt_heal_verify = (time.perf_counter() - t3) * 1000.0
+                h_valid, h_verify_err, dt_heal_verify = _measure_corpus_verification(
+                    h_res
+                )
                 iter_heal_verify += dt_heal_verify
                 heal_verify_samples.append(dt_heal_verify)
                 iter_cat_heal_verify[case.category] = (
@@ -1175,36 +1115,7 @@ def run_benchmark(
                         entry.phydrax_ok += 1
                         if ev.displacements.maximum <= tolerance:
                             heal_certified_ok += 1
-                        totals["recovered_pcurves"] = (
-                            int(totals["recovered_pcurves"]) + ev.counts.recovered_pcurves
-                        )
-                        totals["stitched_edges"] = (
-                            int(totals["stitched_edges"]) + ev.counts.stitched_edges
-                        )
-                        totals["merged_vertices"] = (
-                            int(totals["merged_vertices"]) + ev.counts.merged_vertices
-                        )
-                        totals["collapsed_micro_edges"] = (
-                            int(totals["collapsed_micro_edges"])
-                            + ev.counts.collapsed_micro_edges
-                        )
-                        totals["removed_sliver_faces"] = (
-                            int(totals["removed_sliver_faces"])
-                            + ev.counts.removed_sliver_faces
-                        )
-                        totals["normalized_seams"] = (
-                            int(totals["normalized_seams"]) + ev.counts.normalized_seams
-                        )
-                        totals["flipped_shells"] = (
-                            int(totals["flipped_shells"]) + ev.counts.flipped_shells
-                        )
-                        totals["capped_faces"] = (
-                            int(totals["capped_faces"]) + ev.counts.capped_faces
-                        )
-                        totals["max_displacement_observed"] = max(
-                            float(totals["max_displacement_observed"]),
-                            ev.displacements.maximum,
-                        )
+                        _accumulate_healing_evidence(totals, ev)
                     elif h_err is not None:
                         heal_errors[case.name] = h_err
                         entry.phydrax_errors += 1
@@ -1231,63 +1142,24 @@ def run_benchmark(
                     iter_cat_heal_verify.get(cat, 0.0)
                 )
 
-        for cat, entry in cat_stats.items():
-            entry.strict_decode_ms = float(
-                np.median(np.asarray(cat_strict_decode_iters[cat], dtype=np.float64))
-            )
-            entry.strict_verify_ms = float(
-                np.median(np.asarray(cat_strict_verify_iters[cat], dtype=np.float64))
-            )
-            entry.phydrax_heal_ms = float(
-                np.median(np.asarray(cat_heal_iters[cat], dtype=np.float64))
-            )
-            entry.phydrax_verify_ms = float(
-                np.median(np.asarray(cat_heal_verify_iters[cat], dtype=np.float64))
-            )
+        _summarize_category_timings(
+            cat_stats,
+            cat_strict_decode_iters,
+            cat_strict_verify_iters,
+            cat_heal_iters,
+            cat_heal_verify_iters,
+        )
 
         # Shattered rejection & surface-mesh fallback subset (proportional weld tolerance).
-        shattered_refused = 0
-        shattered_handoff_watertight = 0
-        for idx, case in enumerate(shattered):
-            gap = 0.04 + 0.01 * idx
-            handoff_tol = 1.6 * gap
-            try:
-                read_step(case.path, heal_policy, trusted_root=case.path.parent)
-            except BRepHealingFailure as err:
-                shattered_refused += 1
-                if err.stage is not None:
-                    handoff = handoff_unhealed_brep_to_surface_mesh(
-                        err.stage, tolerance=handoff_tol
-                    )
-                    repaired = repair_surface_mesh(
-                        (handoff.vertices, handoff.triangles),
-                        policy=handoff.recommended_repair_policy,
-                    )
-                    if repaired.evidence.closure.boundary_edges == 0:
-                        shattered_handoff_watertight += 1
+        shattered_refused, shattered_handoff_watertight = _shattered_handoff_counts(
+            shattered, heal_policy
+        )
 
         # Optional Gmsh OCCT subprocess benchmark on the exact same healable corpus.
         gmsh_rows, gmsh_status = _run_gmsh_occt(
             healable, tolerance, gmsh_python=gmsh_python
         )
-        gmsh_ok: int | None = None
-        gmsh_crashes: int | None = None
-        gmsh_total_ms: float | None = None
-        if gmsh_rows is not None:
-            gmsh_ok = 0
-            gmsh_crashes = 0
-            gmsh_total_ms = 0.0
-            for row in gmsh_rows:
-                cat = str(row["category"])
-                raw_ms = row["time_ms"]
-                dt = float(raw_ms) if isinstance(raw_ms, (int, float)) else 0.0
-                gmsh_total_ms += dt
-                cat_stats[cat].gmsh_ms += dt
-                if bool(row.get("crashed", False)):
-                    gmsh_crashes += 1
-                if bool(row["watertight"]):
-                    gmsh_ok += 1
-                    cat_stats[cat].gmsh_ok += 1
+        gmsh_ok, gmsh_crashes, gmsh_total_ms = _aggregate_gmsh_rows(gmsh_rows, cat_stats)
 
         return BenchmarkSummary(
             total_healable_parts=total_parts,
@@ -1314,6 +1186,177 @@ def run_benchmark(
             shattered_handoff_watertight=shattered_handoff_watertight,
             by_category=cat_stats,
         )
+
+
+def _measure_corpus_decode(
+    case: CorpusCase, policy: CadImportPolicy, started: float
+) -> tuple[CadImportResult | None, str | None, float]:
+    result = None
+    error = None
+    try:
+        result = read_step(case.path, policy, trusted_root=case.path.parent)
+    except (CadInterchangeError, ValueError) as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    elapsed = (time.perf_counter() - started) * 1000.0
+    return result, error, elapsed
+
+
+def _measure_corpus_verification(
+    result: CadImportResult | None,
+) -> tuple[bool, str | None, float]:
+    started = time.perf_counter()
+    valid, error = False, None
+    if result is not None:
+        valid, error = _verify_oriented_watertight_solid(result.model)
+    elapsed = (time.perf_counter() - started) * 1000.0
+    return valid, error, elapsed
+
+
+def _summarize_category_timings(
+    cat_stats: dict[str, CategoryStats],
+    cat_strict_decode_iters: dict[str, list[float]],
+    cat_strict_verify_iters: dict[str, list[float]],
+    cat_heal_iters: dict[str, list[float]],
+    cat_heal_verify_iters: dict[str, list[float]],
+) -> None:
+    for cat, entry in cat_stats.items():
+        entry.strict_decode_ms = float(
+            np.median(np.asarray(cat_strict_decode_iters[cat], dtype=np.float64))
+        )
+        entry.strict_verify_ms = float(
+            np.median(np.asarray(cat_strict_verify_iters[cat], dtype=np.float64))
+        )
+        entry.phydrax_heal_ms = float(
+            np.median(np.asarray(cat_heal_iters[cat], dtype=np.float64))
+        )
+        entry.phydrax_verify_ms = float(
+            np.median(np.asarray(cat_heal_verify_iters[cat], dtype=np.float64))
+        )
+
+
+def _warm_corpus_categories(
+    healable: Sequence[CorpusCase],
+    strict_policy: CadImportPolicy,
+    heal_policy: CadImportPolicy,
+) -> ColdWarmupSummary:
+    # Warm up every distinct category (planar, curved, cavity, cap, real) across
+    # strict decode, healing, and verification before starting warm iterations.
+    warmed_categories: list[str] = []
+    seen_categories: set[str] = set()
+    cold_strict_decode_ms = 0.0
+    cold_strict_verify_ms = 0.0
+    cold_heal_ms = 0.0
+    cold_heal_verify_ms = 0.0
+    for case in healable:
+        if case.category in seen_categories:
+            continue
+        seen_categories.add(case.category)
+        warmed_categories.append(case.category)
+        t0 = time.perf_counter()
+        s_warm = None
+        try:
+            s_warm = read_step(case.path, strict_policy, trusted_root=case.path.parent)
+        except (CadInterchangeError, ValueError):
+            pass
+        cold_strict_decode_ms += (time.perf_counter() - t0) * 1000.0
+        t1 = time.perf_counter()
+        if s_warm is not None:
+            _verify_oriented_watertight_solid(s_warm.model)
+        cold_strict_verify_ms += (time.perf_counter() - t1) * 1000.0
+
+        t2 = time.perf_counter()
+        h_warm = None
+        try:
+            h_warm = read_step(case.path, heal_policy, trusted_root=case.path.parent)
+        except (CadInterchangeError, ValueError):
+            pass
+        cold_heal_ms += (time.perf_counter() - t2) * 1000.0
+        t3 = time.perf_counter()
+        if h_warm is not None:
+            _verify_oriented_watertight_solid(h_warm.model)
+        cold_heal_verify_ms += (time.perf_counter() - t3) * 1000.0
+
+    return ColdWarmupSummary(
+        warmed_categories=tuple(warmed_categories),
+        strict_decode_ms=cold_strict_decode_ms,
+        strict_verify_ms=cold_strict_verify_ms,
+        heal_ms=cold_heal_ms,
+        heal_verify_ms=cold_heal_verify_ms,
+    )
+
+
+def _accumulate_healing_evidence(
+    totals: dict[str, int | float], ev: BRepHealingEvidence
+) -> None:
+    totals["recovered_pcurves"] = (
+        int(totals["recovered_pcurves"]) + ev.counts.recovered_pcurves
+    )
+    totals["stitched_edges"] = int(totals["stitched_edges"]) + ev.counts.stitched_edges
+    totals["merged_vertices"] = int(totals["merged_vertices"]) + ev.counts.merged_vertices
+    totals["collapsed_micro_edges"] = (
+        int(totals["collapsed_micro_edges"]) + ev.counts.collapsed_micro_edges
+    )
+    totals["removed_sliver_faces"] = (
+        int(totals["removed_sliver_faces"]) + ev.counts.removed_sliver_faces
+    )
+    totals["normalized_seams"] = (
+        int(totals["normalized_seams"]) + ev.counts.normalized_seams
+    )
+    totals["flipped_shells"] = int(totals["flipped_shells"]) + ev.counts.flipped_shells
+    totals["capped_faces"] = int(totals["capped_faces"]) + ev.counts.capped_faces
+    totals["max_displacement_observed"] = max(
+        float(totals["max_displacement_observed"]),
+        ev.displacements.maximum,
+    )
+
+
+def _shattered_handoff_counts(
+    shattered: Sequence[CorpusCase], heal_policy: CadImportPolicy
+) -> tuple[int, int]:
+    shattered_refused = 0
+    shattered_handoff_watertight = 0
+    for idx, case in enumerate(shattered):
+        gap = 0.04 + 0.01 * idx
+        handoff_tol = 1.6 * gap
+        try:
+            read_step(case.path, heal_policy, trusted_root=case.path.parent)
+        except BRepHealingFailure as err:
+            shattered_refused += 1
+            if err.stage is not None:
+                handoff = handoff_unhealed_brep_to_surface_mesh(
+                    err.stage, tolerance=handoff_tol
+                )
+                repaired = repair_surface_mesh(
+                    (handoff.vertices, handoff.triangles),
+                    policy=handoff.recommended_repair_policy,
+                )
+                if repaired.evidence.closure.boundary_edges == 0:
+                    shattered_handoff_watertight += 1
+    return shattered_refused, shattered_handoff_watertight
+
+
+def _aggregate_gmsh_rows(
+    gmsh_rows: list[dict[str, object]] | None, cat_stats: dict[str, CategoryStats]
+) -> tuple[int | None, int | None, float | None]:
+    gmsh_ok: int | None = None
+    gmsh_crashes: int | None = None
+    gmsh_total_ms: float | None = None
+    if gmsh_rows is not None:
+        gmsh_ok = 0
+        gmsh_crashes = 0
+        gmsh_total_ms = 0.0
+        for row in gmsh_rows:
+            cat = str(row["category"])
+            raw_ms = row["time_ms"]
+            dt = float(raw_ms) if isinstance(raw_ms, (int, float)) else 0.0
+            gmsh_total_ms += dt
+            cat_stats[cat].gmsh_ms += dt
+            if bool(row.get("crashed", False)):
+                gmsh_crashes += 1
+            if bool(row["watertight"]):
+                gmsh_ok += 1
+                cat_stats[cat].gmsh_ok += 1
+    return gmsh_ok, gmsh_crashes, gmsh_total_ms
 
 
 def _format_markdown(summary: BenchmarkSummary) -> str:

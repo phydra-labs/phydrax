@@ -69,7 +69,7 @@ def _program() -> Any:
     return system, lj, program
 
 
-def test_dynamics_hybrid_scenario_1() -> None:
+def test_atomistic_masked_hybrid_energy_stays_finite() -> None:
     system, lj, program = _program()
     positions = jnp.asarray([[0.0, 0.0, 0.0], [1.3, 0.0, 0.0]])
     masked = prepare_program(
@@ -84,6 +84,9 @@ def test_dynamics_hybrid_scenario_1() -> None:
     )
     assert bool(masked_value.successful)
     assert bool(jnp.isfinite(masked_value.energy))
+
+
+def test_atomistic_semigrand_transitions_preserve_species_support() -> None:
     system, _, program = _program()
     positions = jnp.asarray([[0.0, 0.0, 0.0], [1.3, 0.0, 0.0]])
     neighborhoods = bundle_state(program, positions)
@@ -107,6 +110,9 @@ def test_dynamics_hybrid_scenario_1() -> None:
     )
     assert bool(transition.successful)
     assert transition.species.shape == (2,)
+
+
+def test_ring_polymer_step_preserves_native_spring_state_contract() -> None:
     system, _, program = _program()
     ring = phx.atomistic.PreparedRingPolymerDynamics(
         phx.atomistic.RingPolymerPlan(1, 1.0, 1.0e-4),

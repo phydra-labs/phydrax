@@ -299,7 +299,7 @@ def _array_leaves(tree: Any) -> Any:
     )
 
 
-def test_kinetic_rollout_training_scenario_1() -> None:
+def test_training_objective_has_no_holdout_split_dependence() -> None:
     runtime = _runtime()
     binding = _binding(runtime)
     clean = _dataset(runtime, binding)
@@ -328,6 +328,9 @@ def test_kinetic_rollout_training_scenario_1() -> None:
         clean.statistics.U_mean, changed_holdout.statistics.U_mean
     )
     np.testing.assert_array_equal(clean_value, changed_value)
+
+
+def test_vmap_isolates_one_failed_trajectory_without_shortening_other_scans() -> None:
     runtime = _runtime()
     binding = _binding(runtime)
     dataset = _dataset(runtime, binding)
@@ -346,6 +349,9 @@ def test_kinetic_rollout_training_scenario_1() -> None:
     np.testing.assert_array_equal(evidence.successful, np.asarray((True, False)))
     assert evidence.total_loss.shape == (2,)
     assert evidence.maximum_conservation_residual.shape == (2,)
+
+
+def test_rejected_proposal_rolls_back_model_and_optimizer_together() -> None:
     runtime = _runtime()
     binding = _binding(runtime)
     dataset = _dataset(runtime, binding)
@@ -415,7 +421,7 @@ def test_checkpoint_resume_matches_uninterrupted_next_update(tmp_path: Any) -> N
     )
 
 
-def test_kinetic_rollout_training_scenario_2() -> None:
+def test_best_model_snapshot_is_immutable_across_rejection() -> None:
     runtime = _runtime()
     binding = _binding(runtime)
     dataset = _dataset(runtime, binding)
@@ -431,6 +437,9 @@ def test_kinetic_rollout_training_scenario_2() -> None:
     assert array_tree_fingerprint(state.best_model) == best_before
     assert array_tree_fingerprint(rejected.state.best_model) == best_before
     np.testing.assert_array_equal(rejected.state.best_loss, state.best_loss)
+
+
+def test_curriculum_advances_only_after_each_accepted_guard() -> None:
     runtime = _runtime()
     binding = _binding(runtime)
     dataset = _dataset(runtime, binding)

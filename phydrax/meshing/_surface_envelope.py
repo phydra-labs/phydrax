@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from fractions import Fraction
 from numbers import Integral
-from typing import final
+from typing import final, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -946,34 +946,15 @@ def _envelope_target_boundary(
     return vertex_ids, facet_ids
 
 
-def _envelope_boundary_chart_witness(
-    source: SurfaceEnvelopeSource,
-    source_query: PiecewiseLinearBoundarySource,
-    construction: NativeMeshConstruction,
-    geometry: CellGeometrySpec,
-    vertex_ids: np.ndarray,
-    facet_ids: np.ndarray,
-    /,
-) -> SourceBoundaryChartWitness:
-    """Bind each selected derived PWL facet to its exact target cell-reference face."""
-    mesh = construction.mesh
-    source_facet_ids = np.asarray(source.scope_entity_ids_by_mesh_row[2], dtype=np.int64)
-    source_vertex_ids = np.asarray(vertex_ids, dtype=np.int64)
-    if (
-        source_query.domain.domain_id != source.domain.domain_id
-        or (source_query.source_id, source_query.source_revision)
-        != (source.source_id, source.source_revision)
-        or source_query.entity_dimension != 2
-        or not set(source_query.entity_ids.tolist()) <= set(source_facet_ids.tolist())
-        or source_facet_ids.shape != (source.domain.facets.shape[0],)
-        or source_vertex_ids.shape != (source.domain.vertices.shape[0],)
-    ):
-        raise _failure(
-            "The derived PWL boundary query lost its source-to-facet identity bank.",
-            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-            stage="source_witness",
-        )
+if TYPE_CHECKING:
+    from ._envelope_ancestry import EnvelopeAncestry
 
+
+def _envelope_target_face_charts(
+    mesh: CellMesh,
+    /,
+) -> tuple[dict[int, tuple[int, int, np.ndarray, tuple[int, int, int]]], np.ndarray]:
+    """Prove every boundary face has exactly one real local triangular reference chart."""
     face_global_ids = np.asarray(mesh.entity_set(2).entity_ids, dtype=np.int64)
     cell_global_ids = np.sort(np.asarray(mesh.entity_set(3).entity_ids, dtype=np.int64))
     _, cell_face_rows = volume_cell_entity_rows(mesh, cell_global_ids)
@@ -1063,15 +1044,101 @@ def _envelope_boundary_chart_witness(
             category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
             stage="source_witness",
         )
+    return target_faces, mesh_vertex_global_ids
 
-    groups = _association_target_groups(
-        source, construction, 2, source_facet_ids, GeometrySourceEntityRole.FACET
-    )
-    target_face_by_source_id = dict(zip(source_facet_ids.tolist(), groups, strict=True))
-    vertex_row_by_id = {
-        int(identifier): row
-        for row, identifier in enumerate(mesh_vertex_global_ids.tolist())
+
+def _envelope_target_edge_charts(
+    mesh: CellMesh,
+    /,
+) -> tuple[
+    dict[int, tuple[int, int, np.ndarray, tuple[int, int]]],
+    dict[int, int],
+    np.ndarray,
+    np.ndarray,
+]:
+    """Choose the canonical local chart of each actual two-vertex boundary edge."""
+    mesh_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
+    mesh_edge_rows = {
+        int(identifier): row for row, identifier in enumerate(mesh_edge_ids.tolist())
     }
+    boundary_edges = np.asarray(mesh.boundary_masks[1], dtype=np.bool_)
+    cell_ids = np.sort(np.asarray(mesh.entity_set(3).entity_ids, dtype=np.int64))
+    cell_row_by_id = {
+        int(identifier): row for row, identifier in enumerate(cell_ids.tolist())
+    }
+    cell_edge_rows, _ = volume_cell_entity_rows(mesh, cell_ids)
+    if (
+        boundary_edges.shape != mesh_edge_ids.shape
+        or cell_edge_rows.ndim != 2
+        or cell_edge_rows.shape[0] != cell_ids.size
+    ):
+        raise _failure(
+            "The envelope fill omitted canonical target edge incidence.",
+            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            stage="source_witness",
+        )
+    target_edge_charts: dict[int, tuple[int, int, np.ndarray, tuple[int, int]]] = {}
+    mesh_vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    for block in mesh.blocks:
+        topology = reference_cell_topology(block.cell_kind)
+        local_edges = tuple(
+            tuple(int(value) for value in row) for row in topology.entities[1]
+        )
+        reference_vertices = np.asarray(topology.vertices, dtype=np.float64)
+        block_vertices = np.asarray(block.vertices, dtype=np.int64)
+        for block_row, raw_cell_id in enumerate(
+            np.asarray(block.global_ids, dtype=np.int64).tolist()
+        ):
+            cell_id = int(raw_cell_id)
+            cell_position = cell_row_by_id.get(cell_id)
+            if cell_position is None or len(local_edges) > cell_edge_rows.shape[1]:
+                raise _failure(
+                    "An envelope cell lost its canonical local-edge ancestry.",
+                    category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                    stage="source_witness",
+                )
+            for local_edge_index, local_edge in enumerate(local_edges):
+                edge_row = int(cell_edge_rows[cell_position, local_edge_index])
+                if (
+                    edge_row < 0
+                    or edge_row >= mesh_edge_ids.size
+                    or not boundary_edges[edge_row]
+                ):
+                    continue
+                edge_id = int(mesh_edge_ids[edge_row])
+                local_vertex_rows = block_vertices[
+                    block_row, np.asarray(local_edge, dtype=np.int64)
+                ]
+                target_vertices = tuple(
+                    int(value) for value in mesh_vertex_ids[local_vertex_rows].tolist()
+                )
+                if len(target_vertices) != 2 or target_vertices[0] == target_vertices[1]:
+                    raise _failure(
+                        "An envelope target edge chart must have two distinct persistent vertices.",
+                        category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+                        stage="source_witness",
+                    )
+                candidate = (
+                    cell_id,
+                    local_edge_index,
+                    reference_vertices[np.asarray(local_edge, dtype=np.int64)],
+                    target_vertices,
+                )
+                previous = target_edge_charts.get(edge_id)
+                if previous is None or candidate[:2] < previous[:2]:
+                    target_edge_charts[edge_id] = candidate
+    return target_edge_charts, mesh_edge_rows, boundary_edges, mesh_vertex_ids
+
+
+def _require_envelope_target_point_ancestry(
+    source: SurfaceEnvelopeSource,
+    construction: NativeMeshConstruction,
+    mesh_vertex_global_ids: np.ndarray,
+    /,
+) -> EnvelopeAncestry | None:
+    """Authenticate retained PLC points against the exact actual target vertex bank."""
+    from ._envelope_ancestry import EnvelopeAncestry
+
     point_witness = construction.certification.source_coverage_witness
     ancestry = None
     if point_witness is not None:
@@ -1087,9 +1154,51 @@ def _envelope_boundary_chart_witness(
                 category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
                 stage="source_witness",
             )
-        from ._envelope_ancestry import EnvelopeAncestry
-
         ancestry = EnvelopeAncestry(source, point_witness)
+    return ancestry
+
+
+def _envelope_boundary_chart_witness(
+    source: SurfaceEnvelopeSource,
+    source_query: PiecewiseLinearBoundarySource,
+    construction: NativeMeshConstruction,
+    geometry: CellGeometrySpec,
+    vertex_ids: np.ndarray,
+    facet_ids: np.ndarray,
+    /,
+) -> SourceBoundaryChartWitness:
+    """Bind each selected derived PWL facet to its exact target cell-reference face."""
+    mesh = construction.mesh
+    source_facet_ids = np.asarray(source.scope_entity_ids_by_mesh_row[2], dtype=np.int64)
+    source_vertex_ids = np.asarray(vertex_ids, dtype=np.int64)
+    if (
+        source_query.domain.domain_id != source.domain.domain_id
+        or (source_query.source_id, source_query.source_revision)
+        != (source.source_id, source.source_revision)
+        or source_query.entity_dimension != 2
+        or not set(source_query.entity_ids.tolist()) <= set(source_facet_ids.tolist())
+        or source_facet_ids.shape != (source.domain.facets.shape[0],)
+        or source_vertex_ids.shape != (source.domain.vertices.shape[0],)
+    ):
+        raise _failure(
+            "The derived PWL boundary query lost its source-to-facet identity bank.",
+            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            stage="source_witness",
+        )
+
+    target_faces, mesh_vertex_global_ids = _envelope_target_face_charts(mesh)
+
+    groups = _association_target_groups(
+        source, construction, 2, source_facet_ids, GeometrySourceEntityRole.FACET
+    )
+    target_face_by_source_id = dict(zip(source_facet_ids.tolist(), groups, strict=True))
+    vertex_row_by_id = {
+        int(identifier): row
+        for row, identifier in enumerate(mesh_vertex_global_ids.tolist())
+    }
+    ancestry = _require_envelope_target_point_ancestry(
+        source, construction, mesh_vertex_global_ids
+    )
     standard_triangle = (
         (Fraction(0), Fraction(0)),
         (Fraction(1), Fraction(0)),
@@ -1188,7 +1297,7 @@ def _envelope_boundary_chart_witness(
         orientations.append(1 if signed_area > 0 else -1)
 
     expected_query_face_ids = (
-        expected_boundary_ids
+        target_faces.keys()
         if source_query.is_full_scope
         else {
             target
@@ -1291,76 +1400,9 @@ def _envelope_feature_witness(
         source_edge_ids,
         GeometrySourceEntityRole.EDGE,
     )
-    mesh_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
-    mesh_edge_rows = {
-        int(identifier): row for row, identifier in enumerate(mesh_edge_ids.tolist())
-    }
-    boundary_edges = np.asarray(mesh.boundary_masks[1], dtype=np.bool_)
-    cell_ids = np.sort(np.asarray(mesh.entity_set(3).entity_ids, dtype=np.int64))
-    cell_row_by_id = {
-        int(identifier): row for row, identifier in enumerate(cell_ids.tolist())
-    }
-    cell_edge_rows, _ = volume_cell_entity_rows(mesh, cell_ids)
-    if (
-        boundary_edges.shape != mesh_edge_ids.shape
-        or cell_edge_rows.ndim != 2
-        or cell_edge_rows.shape[0] != cell_ids.size
-    ):
-        raise _failure(
-            "The envelope fill omitted canonical target edge incidence.",
-            category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-            stage="source_witness",
-        )
-    target_edge_charts: dict[int, tuple[int, int, np.ndarray, tuple[int, int]]] = {}
-    mesh_vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
-    for block in mesh.blocks:
-        topology = reference_cell_topology(block.cell_kind)
-        local_edges = tuple(
-            tuple(int(value) for value in row) for row in topology.entities[1]
-        )
-        reference_vertices = np.asarray(topology.vertices, dtype=np.float64)
-        block_vertices = np.asarray(block.vertices, dtype=np.int64)
-        for block_row, raw_cell_id in enumerate(
-            np.asarray(block.global_ids, dtype=np.int64).tolist()
-        ):
-            cell_id = int(raw_cell_id)
-            cell_position = cell_row_by_id.get(cell_id)
-            if cell_position is None or len(local_edges) > cell_edge_rows.shape[1]:
-                raise _failure(
-                    "An envelope cell lost its canonical local-edge ancestry.",
-                    category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                    stage="source_witness",
-                )
-            for local_edge_index, local_edge in enumerate(local_edges):
-                edge_row = int(cell_edge_rows[cell_position, local_edge_index])
-                if (
-                    edge_row < 0
-                    or edge_row >= mesh_edge_ids.size
-                    or not boundary_edges[edge_row]
-                ):
-                    continue
-                edge_id = int(mesh_edge_ids[edge_row])
-                local_vertex_rows = block_vertices[
-                    block_row, np.asarray(local_edge, dtype=np.int64)
-                ]
-                target_vertices = tuple(
-                    int(value) for value in mesh_vertex_ids[local_vertex_rows].tolist()
-                )
-                if len(target_vertices) != 2 or target_vertices[0] == target_vertices[1]:
-                    raise _failure(
-                        "An envelope target edge chart must have two distinct persistent vertices.",
-                        category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                        stage="source_witness",
-                    )
-                candidate = (
-                    cell_id,
-                    local_edge_index,
-                    reference_vertices[np.asarray(local_edge, dtype=np.int64)],
-                    target_vertices,
-                )
-                previous = target_edge_charts.get(edge_id)
-                if previous is None or candidate[:2] < previous[:2]:
-                    target_edge_charts[edge_id] = candidate
+    target_edge_charts, mesh_edge_rows, boundary_edges, mesh_vertex_ids = (
+        _envelope_target_edge_charts(mesh)
+    )
 
     target_cell_ids: list[int] = []
     target_entity_ids: list[int] = []
@@ -1376,24 +1418,9 @@ def _envelope_feature_witness(
     vertex_row_by_id = {
         int(identifier): row for row, identifier in enumerate(mesh_vertex_ids.tolist())
     }
-    point_witness = construction.certification.source_coverage_witness
-    ancestry = None
-    if point_witness is not None:
-        if not isinstance(point_witness, PlcSourcePointWitness):
-            raise _failure(
-                "The envelope fill requires a PLC source point witness.",
-                category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                stage="source_witness",
-            )
-        if not np.array_equal(point_witness.vertex_global_ids, mesh_vertex_ids):
-            raise _failure(
-                "The source-point evidence names a different target vertex bank.",
-                category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-                stage="source_witness",
-            )
-        from ._envelope_ancestry import EnvelopeAncestry
-
-        ancestry = EnvelopeAncestry(source, point_witness)
+    ancestry = _require_envelope_target_point_ancestry(
+        source, construction, mesh_vertex_ids
+    )
     for source_id, source_row, target_edge_id in (
         (int(identifier), int(row), int(target))
         for identifier, row in zip(

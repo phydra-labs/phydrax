@@ -79,7 +79,8 @@ def _solve_one(
     )
     parameters = jnp.asarray(inverse_result.value) @ solve_target
     singular_values = inverse_result.diagnostics.singular_values
-    assert singular_values is not None
+    if singular_values is None:
+        raise RuntimeError("The SVD pseudoinverse did not report singular values.")
     rank = jnp.asarray(inverse_result.diagnostics.rank).reshape((-1,))[0]
     condition = jnp.asarray(inverse_result.diagnostics.condition_estimate).reshape((-1,))[
         0

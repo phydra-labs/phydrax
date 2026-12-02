@@ -32,7 +32,7 @@ def _piecewise_exact(times: Any, scale: Any = 1.0) -> Any:
     return jnp.where(times <= 1.0, first, second)
 
 
-def test_diffrax_delay_fixed_scenario_1() -> None:
+def test_fixed_diffrax_delay_solvers_execute_through_unified_api() -> None:
     for solver in [dfx.Euler(), dfx.Heun(), dfx.Tsit5()]:
         times = jnp.linspace(0.0, 2.0, 41)
         solution = phx.solver.solve_diffrax_delay(
@@ -55,6 +55,9 @@ def test_diffrax_delay_fixed_scenario_1() -> None:
             _piecewise_exact(jnp.asarray([0.35, 1.25, 1.9])),
             atol=tolerance,
         )
+
+
+def test_fixed_controller_shortens_a_step_at_propagated_discontinuity() -> None:
     solution = phx.solver.solve_diffrax_delay(
         _piecewise_problem(),
         save_times=jnp.asarray([0.0, 1.0, 2.0]),
@@ -66,6 +69,9 @@ def test_diffrax_delay_fixed_scenario_1() -> None:
     assert solution.stats["num_tracked_discontinuities"] >= 2
     assert solution.stats["num_accepted_steps"] == 8
     assert jnp.allclose(solution.states[:, 0], jnp.asarray([1.0, 2.0, 3.36]))
+
+
+def test_fixed_implicit_delay_solver_uses_explicit_nonlinear_tolerances() -> None:
     delay = 0.2
     problem = phx.solver.DelayDifferentialProblem(
         lambda time, state, memory, args: (
@@ -89,6 +95,9 @@ def test_diffrax_delay_fixed_scenario_1() -> None:
     )
     assert jnp.isclose(solution.states[0, 0], jnp.exp(-0.5), atol=2e-3)
     assert solution.stats["controller_mode"] == "fixed"
+
+
+def test_fixed_history_capacity_counts_only_step_splitting_breakpoints() -> None:
     aligned = phx.solver.fixed_delay_history_capacity(
         1.0,
         0.05,
@@ -104,6 +113,9 @@ def test_diffrax_delay_fixed_scenario_1() -> None:
 
     assert aligned == 22
     assert split == 9
+
+
+def test_fixed_delay_solver_rejects_missing_or_noncausal_step_size() -> None:
     common: dict[str, Any] = {
         "save_times": jnp.asarray([1.0]),
         "solver": dfx.Euler(),
@@ -119,6 +131,9 @@ def test_diffrax_delay_fixed_scenario_1() -> None:
         phx.solver.solve_diffrax_delay(_piecewise_problem(), **common)
     with pytest.raises(Exception, match="causal delay step bound"):
         phx.solver.solve_diffrax_delay(_piecewise_problem(), dt0=1.1, **common)
+
+
+def test_fixed_delay_solver_rejects_unconstrained_fixed_controller() -> None:
     with pytest.raises(ValueError, match="ConstantStepSize"):
         phx.solver.solve_diffrax_delay(
             _piecewise_problem(),
@@ -126,6 +141,9 @@ def test_diffrax_delay_fixed_scenario_1() -> None:
             solver=dfx.Euler(),
             stepsize_controller=dfx.StepTo(ts=jnp.asarray([0.0, 1.0, 2.0])),
         )
+
+
+def test_rolling_whole_solve_matches_full_history_with_bounded_storage() -> None:
     problem = _piecewise_problem(t1=4.0)
     times = jnp.linspace(0.0, 4.0, 41)
     common: dict[str, Any] = {
@@ -158,6 +176,9 @@ def test_diffrax_delay_fixed_scenario_1() -> None:
     )
     with pytest.raises(eqx.EquinoxRuntimeError, match="available solved interval"):
         rolling.evaluate(jnp.asarray([0.5]))
+
+
+def test_rolling_history_capacity_is_explicit_for_adaptive_execution() -> None:
     problem = _piecewise_problem(t1=2.0)
     with pytest.raises(ValueError, match="explicit history_capacity"):
         phx.solver.solve_diffrax_delay(

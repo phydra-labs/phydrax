@@ -30,7 +30,7 @@ def _candidate(capability: str = "core.linear-solve") -> CapabilityProfile:
     )
 
 
-def test_capability_catalog_scenario_1() -> None:
+def test_candidate_catalog_roundtrip_and_lookup() -> None:
     profile = _candidate()
     declaration = CapabilityDeclaration(
         profile.capability,
@@ -56,6 +56,9 @@ def test_capability_catalog_scenario_1() -> None:
         profile.capability
     )
     assert restored.by_disposition("candidate") == restored.declarations
+
+
+def test_candidate_factory_deduplicates_identical_profiles() -> None:
     profile = _candidate()
     declarations = declarations_from_profiles(
         (profile, profile),
@@ -64,6 +67,9 @@ def test_capability_catalog_scenario_1() -> None:
 
     assert len(declarations) == 1
     assert declarations[0].profiles == (profile,)
+
+
+def test_catalog_refuses_duplicate_public_symbol_ownership() -> None:
     first = _candidate("core.first")
     second = _candidate("core.second")
     declarations = tuple(
@@ -80,6 +86,9 @@ def test_capability_catalog_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="owned by both"):
         CapabilityCatalog(declarations)
+
+
+def test_catalog_refuses_unknown_dependency_and_cycle() -> None:
     profile = _candidate("core.first")
     with pytest.raises(ValueError, match="unknown dependencies"):
         CapabilityCatalog(
@@ -117,6 +126,9 @@ def test_capability_catalog_scenario_1() -> None:
                 ),
             )
         )
+
+
+def test_released_declaration_requires_complete_evidence_and_public_surface() -> None:
     support = SupportTuple("core.linear-solve", {"precision": "float64"})
     gates = tuple(dimension.value for dimension in EvidenceDimension)
     release_evidence = tuple(

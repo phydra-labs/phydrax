@@ -20,7 +20,7 @@ from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._physical import SpatialCoordinateContract
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
-from ...discretization import CellMesh
+from ...discretization import CellGeometrySpec, CellMesh
 from ...discretization._cell_mesh import (
     SimplicialConnectivity,
     sorted_tetrahedron_faces,
@@ -902,55 +902,20 @@ def _segment_edge_orientations(
     return np.where(parameters[:, 1] > parameters[:, 0], 1, -1).astype(np.int8)
 
 
-def _source_associations(
-    source: NativePlcSource, construction: VolumeConstruction, /
-) -> tuple[GeometryAssociation, ...]:
-    mesh = construction.mesh
-    complex_ = source.complex
-    source_maps = _source_identity_maps(source)
-    # One authored ID/occurrence pair resolves to one key; the mesh refers to
-    # each source entity from many simplices. Each dimension's pairs resolve
-    # in one pass; the resolver is bound once for the refusals: an Equinox
-    # module method lookup traverses the whole source pytree.
-    key_for_scope = source.source_entity_key_for_scope
-    key_tables: dict[int, dict[tuple[str, tuple[str, ...]], str]] = {}
-
-    def _cached_source_key(
-        dimension: int, identifier: str, occurrence_path: tuple[str, ...], /
-    ) -> str:
-        table = key_tables.get(dimension)
-        if table is None:
-            table = _source_key_table(source, source_maps, dimension)
-            key_tables[dimension] = table
-        key = table.get((identifier, occurrence_path))
-        if key is None:
-            key = _source_key(
-                key_for_scope, source_maps, dimension, identifier, occurrence_path
-            )
-        return key
-
-    vertex_set, edge_set, face_set, cell_set = (
-        mesh.entity_set(dimension) for dimension in (0, 1, 2, 3)
-    )
-    vertex_ids = np.asarray(vertex_set.entity_ids, dtype=np.int64)
-    edge_ids = np.asarray(edge_set.entity_ids, dtype=np.int64)
-    face_ids = np.asarray(face_set.entity_ids, dtype=np.int64)
-    cell_ids = np.asarray(cell_set.entity_ids, dtype=np.int64)
-    roles_by_dimension = object_rows(
-        (
-            GeometrySourceEntityRole.VERTEX,
-            GeometrySourceEntityRole.EDGE,
-            GeometrySourceEntityRole.FACET,
-            GeometrySourceEntityRole.REGION,
-        )
-    )
+def _plc_vertex_ancestry(
+    construction: VolumeConstruction,
+    vertex_ids: np.ndarray,
+    source_vertex_count: int,
+    cached_source_key: Callable[[int, str, tuple[str, ...]], str],
+    /,
+) -> tuple[np.ndarray, tuple[str, ...]]:
     input_vertices = np.asarray(construction.input_vertices, dtype=np.int64)
     witness_strata = np.asarray(construction.witness_strata, dtype=np.int8)
     if (
         input_vertices.shape != vertex_ids.shape
         or witness_strata.shape != vertex_ids.shape
         or np.any(input_vertices < -1)
-        or np.any(input_vertices >= len(complex_.vertex_ids))
+        or np.any(input_vertices >= source_vertex_count)
     ):
         raise ValueError(
             "PLC vertex ancestry must align with the recovered mesh vertex bank."
@@ -967,7 +932,7 @@ def _source_associations(
         0,
     )
     vertex_keys = tuple(
-        _cached_source_key(int(dimension), identity, path)
+        cached_source_key(int(dimension), identity, path)
         for dimension, identity, path in zip(
             vertex_dimensions.tolist(),
             construction.vertex_source_ids,
@@ -975,80 +940,35 @@ def _source_associations(
             strict=True,
         )
     )
-    facet_rows_by_key = {
-        (identity, path): row
-        for row, (identity, path) in enumerate(
-            zip(complex_.facet_ids, complex_.facet_occurrence_paths, strict=True)
-        )
-    }
+    return vertex_dimensions, vertex_keys
 
-    def _facet_region_sides(facet: int, /) -> tuple[str | None, str | None]:
-        region_sides: list[str | None] = []
-        for region in np.asarray(complex_.facet_regions[facet], dtype=np.int64).tolist():
-            if region < 0:
-                region_sides.append(None)
-            else:
-                region_row = int(region)
-                region_sides.append(
-                    _cached_source_key(
-                        3,
-                        complex_.region_ids[region_row],
-                        complex_.region_occurrence_paths[region_row],
-                    )
-                )
-        return region_sides[0], region_sides[1]
 
-    vertex_region_sides = tuple(
-        _facet_region_sides(facet_rows_by_key[(identity, path)])
-        if dimension == 2
-        else (None, None)
-        for dimension, identity, path in zip(
-            vertex_dimensions.tolist(),
-            construction.vertex_source_ids,
-            construction.vertex_source_occurrence_paths,
-            strict=True,
-        )
-    )
-    vertex_association = GeometryAssociation(
-        GeometryAssociationKind.PIECEWISE_LINEAR,
-        source.source_id,
-        source.source_revision,
-        vertex_set.entity_set_id,
-        vertex_ids,
-        vertex_keys,
-        construction.witness_deviations,
-        exact=bool(np.all(construction.witness_deviations == 0.0)),
-        source_roles=tuple(roles_by_dimension[vertex_dimensions].tolist()),
-        source_occurrence_paths=construction.vertex_source_occurrence_paths,
-        source_region_sides=vertex_region_sides,
-    )
+@dataclass(frozen=True, slots=True)
+class _PlcStratumRows:
+    sources: list[str]
+    paths: list[tuple[str, ...]]
+    roles: list[GeometrySourceEntityRole]
+    residuals: np.ndarray
+    region_sides: list[tuple[str | None, str | None]]
+    orientations: np.ndarray
 
-    cells, connectivity_edges, connectivity_faces = _tetrahedron_regions(construction)
-    deviations = np.asarray(construction.witness_deviations, dtype=np.float64)
-    cell_regions = np.asarray(construction.cell_regions, dtype=np.int64)
-    region_keys = object_rows(
-        [
-            _cached_source_key(3, identifier, path)
-            for identifier, path in zip(
-                construction.region_ids,
-                construction.region_occurrence_paths,
-                strict=True,
-            )
-        ]
-    )
-    region_paths = object_rows(construction.region_occurrence_paths)
-    facet_keys = object_rows(
-        [
-            _cached_source_key(2, identifier, path)
-            for identifier, path in zip(
-                construction.facet_ids, construction.facet_occurrence_paths, strict=True
-            )
-        ]
-    )
-    facet_paths = object_rows(construction.facet_occurrence_paths)
-    facet_sides = object_rows(
-        [_facet_region_sides(facet) for facet in range(len(construction.facet_ids))]
-    )
+
+def _plc_edge_and_face_ancestry(
+    construction: VolumeConstruction,
+    cells: np.ndarray,
+    connectivity_edges: np.ndarray,
+    connectivity_faces: np.ndarray,
+    deviations: np.ndarray,
+    cell_regions: np.ndarray,
+    region_keys: np.ndarray,
+    region_paths: np.ndarray,
+    facet_keys: np.ndarray,
+    facet_paths: np.ndarray,
+    facet_sides: np.ndarray,
+    _cached_source_key: Callable[[int, str, tuple[str, ...]], str],
+    /,
+) -> tuple[_PlcStratumRows, _PlcStratumRows]:
+    mesh = construction.mesh
     none_sides = object_rows([(None, None)])
 
     # Edges: a constrained segment, else the one source facet whose recovered
@@ -1174,6 +1094,159 @@ def _source_associations(
     face_roles = face_role_rows.tolist()
     face_residuals = face_residual_values
     face_region_sides = face_side_rows.tolist()
+    return (
+        _PlcStratumRows(
+            edge_sources,
+            edge_paths,
+            edge_roles,
+            edge_residuals,
+            edge_region_sides,
+            edge_orientations,
+        ),
+        _PlcStratumRows(
+            face_sources,
+            face_paths,
+            face_roles,
+            face_residuals,
+            face_region_sides,
+            face_orientations,
+        ),
+    )
+
+
+def _source_associations(
+    source: NativePlcSource, construction: VolumeConstruction, /
+) -> tuple[GeometryAssociation, ...]:
+    mesh = construction.mesh
+    complex_ = source.complex
+    source_maps = _source_identity_maps(source)
+    # One authored ID/occurrence pair resolves to one key; the mesh refers to
+    # each source entity from many simplices. Each dimension's pairs resolve
+    # in one pass; the resolver is bound once for the refusals: an Equinox
+    # module method lookup traverses the whole source pytree.
+    key_for_scope = source.source_entity_key_for_scope
+    key_tables: dict[int, dict[tuple[str, tuple[str, ...]], str]] = {}
+
+    def _cached_source_key(
+        dimension: int, identifier: str, occurrence_path: tuple[str, ...], /
+    ) -> str:
+        table = key_tables.get(dimension)
+        if table is None:
+            table = _source_key_table(source, source_maps, dimension)
+            key_tables[dimension] = table
+        key = table.get((identifier, occurrence_path))
+        if key is None:
+            key = _source_key(
+                key_for_scope, source_maps, dimension, identifier, occurrence_path
+            )
+        return key
+
+    vertex_set, edge_set, face_set, cell_set = (
+        mesh.entity_set(dimension) for dimension in (0, 1, 2, 3)
+    )
+    vertex_ids = np.asarray(vertex_set.entity_ids, dtype=np.int64)
+    edge_ids = np.asarray(edge_set.entity_ids, dtype=np.int64)
+    face_ids = np.asarray(face_set.entity_ids, dtype=np.int64)
+    cell_ids = np.asarray(cell_set.entity_ids, dtype=np.int64)
+    roles_by_dimension = object_rows(
+        (
+            GeometrySourceEntityRole.VERTEX,
+            GeometrySourceEntityRole.EDGE,
+            GeometrySourceEntityRole.FACET,
+            GeometrySourceEntityRole.REGION,
+        )
+    )
+    vertex_dimensions, vertex_keys = _plc_vertex_ancestry(
+        construction, vertex_ids, len(complex_.vertex_ids), _cached_source_key
+    )
+    facet_rows_by_key = {
+        (identity, path): row
+        for row, (identity, path) in enumerate(
+            zip(complex_.facet_ids, complex_.facet_occurrence_paths, strict=True)
+        )
+    }
+
+    def _facet_region_sides(facet: int, /) -> tuple[str | None, str | None]:
+        region_sides: list[str | None] = []
+        for region in np.asarray(complex_.facet_regions[facet], dtype=np.int64).tolist():
+            if region < 0:
+                region_sides.append(None)
+            else:
+                region_row = int(region)
+                region_sides.append(
+                    _cached_source_key(
+                        3,
+                        complex_.region_ids[region_row],
+                        complex_.region_occurrence_paths[region_row],
+                    )
+                )
+        return region_sides[0], region_sides[1]
+
+    vertex_region_sides = tuple(
+        _facet_region_sides(facet_rows_by_key[(identity, path)])
+        if dimension == 2
+        else (None, None)
+        for dimension, identity, path in zip(
+            vertex_dimensions.tolist(),
+            construction.vertex_source_ids,
+            construction.vertex_source_occurrence_paths,
+            strict=True,
+        )
+    )
+    vertex_association = GeometryAssociation(
+        GeometryAssociationKind.PIECEWISE_LINEAR,
+        source.source_id,
+        source.source_revision,
+        vertex_set.entity_set_id,
+        vertex_ids,
+        vertex_keys,
+        construction.witness_deviations,
+        exact=bool(np.all(construction.witness_deviations == 0.0)),
+        source_roles=tuple(roles_by_dimension[vertex_dimensions].tolist()),
+        source_occurrence_paths=construction.vertex_source_occurrence_paths,
+        source_region_sides=vertex_region_sides,
+    )
+
+    cells, connectivity_edges, connectivity_faces = _tetrahedron_regions(construction)
+    deviations = np.asarray(construction.witness_deviations, dtype=np.float64)
+    cell_regions = np.asarray(construction.cell_regions, dtype=np.int64)
+    region_keys = object_rows(
+        [
+            _cached_source_key(3, identifier, path)
+            for identifier, path in zip(
+                construction.region_ids,
+                construction.region_occurrence_paths,
+                strict=True,
+            )
+        ]
+    )
+    region_paths = object_rows(construction.region_occurrence_paths)
+    facet_keys = object_rows(
+        [
+            _cached_source_key(2, identifier, path)
+            for identifier, path in zip(
+                construction.facet_ids, construction.facet_occurrence_paths, strict=True
+            )
+        ]
+    )
+    facet_paths = object_rows(construction.facet_occurrence_paths)
+    facet_sides = object_rows(
+        [_facet_region_sides(facet) for facet in range(len(construction.facet_ids))]
+    )
+    edges, faces = _plc_edge_and_face_ancestry(
+        construction,
+        cells,
+        connectivity_edges,
+        connectivity_faces,
+        deviations,
+        cell_regions,
+        region_keys,
+        region_paths,
+        facet_keys,
+        facet_paths,
+        facet_sides,
+        _cached_source_key,
+    )
 
     cell_sources = tuple(region_keys[cell_regions].tolist())
     cell_paths = tuple(region_paths[cell_regions].tolist())
@@ -1195,13 +1268,13 @@ def _source_associations(
         source.source_revision,
         edge_set.entity_set_id,
         edge_ids,
-        tuple(edge_sources),
-        np.asarray(edge_residuals, dtype=np.float64),
-        exact=bool(np.all(np.asarray(edge_residuals, dtype=np.float64) == 0.0)),
-        source_roles=tuple(edge_roles),
-        source_occurrence_paths=tuple(edge_paths),
-        source_region_sides=tuple(edge_region_sides),
-        orientations=edge_orientations,
+        tuple(edges.sources),
+        np.asarray(edges.residuals, dtype=np.float64),
+        exact=bool(np.all(np.asarray(edges.residuals, dtype=np.float64) == 0.0)),
+        source_roles=tuple(edges.roles),
+        source_occurrence_paths=tuple(edges.paths),
+        source_region_sides=tuple(edges.region_sides),
+        orientations=edges.orientations,
     )
     face_association = GeometryAssociation(
         GeometryAssociationKind.PIECEWISE_LINEAR,
@@ -1209,13 +1282,13 @@ def _source_associations(
         source.source_revision,
         face_set.entity_set_id,
         face_ids,
-        tuple(face_sources),
-        np.asarray(face_residuals, dtype=np.float64),
-        exact=bool(np.all(np.asarray(face_residuals, dtype=np.float64) == 0.0)),
-        source_roles=tuple(face_roles),
-        source_occurrence_paths=tuple(face_paths),
-        source_region_sides=tuple(face_region_sides),
-        orientations=face_orientations,
+        tuple(faces.sources),
+        np.asarray(faces.residuals, dtype=np.float64),
+        exact=bool(np.all(np.asarray(faces.residuals, dtype=np.float64) == 0.0)),
+        source_roles=tuple(faces.roles),
+        source_occurrence_paths=tuple(faces.paths),
+        source_region_sides=tuple(faces.region_sides),
+        orientations=faces.orientations,
     )
     return vertex_association, edge_association, face_association, cell_association
 
@@ -1440,67 +1513,13 @@ class PreparedPlcVolume(StrictModule, NonTrainableState):
             preparation["kept_carrier"] = array_tree_fingerprint(carrier)
         self.prepared_id = canonical_fingerprint(preparation)
 
-    def execute(self) -> NativeMeshConstruction:
-        mapped_geometry = (
-            None
-            if self.source.mapped_domain is None
-            else self.source.mapped_domain.source_geometry
-        )
-        source_map_id = (
-            ""
-            if mapped_geometry is None or mapped_geometry.source_map_id is None
-            else mapped_geometry.source_map_id
-        )
-        if self.global_affine is not None:
-            source_map_id = canonical_fingerprint(
-                {
-                    "kind": "global-affine-plc-map",
-                    "source": self.source.source_id,
-                    "revision": self.source.source_revision,
-                    "matrix": self.global_affine.tolist(),
-                }
-            )
-        construction = generate_plc_volume(
-            self.source.complex,
-            self.specification,
-            self.schedule,
-            source_id=self.source.source_id,
-            source_revision=self.source.source_revision,
-            source_map_id=source_map_id,
-            frame_id=self.coordinate_contract.spatial_id,
-            source_domain=self.source.mapped_domain,
-            global_affine=self.global_affine,
-            affine_source=self.affine_source,
-            carrier=self.carrier,
-        )
-        source_point_witness = _plc_source_point_witness(self.source, construction)
-        if self.global_affine is None:
-            physical = physical_plc_tetrahedra(self.source, construction)
-            geometry = physical.geometry
-            physical_points = physical.points
-            reference_map = mapped_plc_reference_map(self.source, construction)
-        else:
-            if not isinstance(construction.domain, AffinePlcDomain):
-                raise RuntimeError(
-                    "Global affine PLC construction lost its source domain."
-                )
-            physical_mesh, geometry = map_affine_plc_mesh(
-                construction.domain, construction.mesh, witness=source_point_witness
-            )
-            construction = replace(
-                construction,
-                mesh=physical_mesh,
-                face_orientations=(
-                    -construction.face_orientations
-                    if construction.domain.determinant < 0
-                    else construction.face_orientations
-                ),
-            )
-            physical_points = np.asarray(physical_mesh.coordinates, dtype=np.float64)
-            reference_map = None
-        compliance = _volume_compliance(
-            self.source, self.specification, self.schedule, construction, physical_points
-        )
+    def _construction_certification(
+        self,
+        construction: VolumeConstruction,
+        geometry: CellGeometrySpec,
+        source_point_witness: PlcSourcePointWitness | None,
+        /,
+    ) -> NativeCertificationRequest:
         fidelity_source: (
             MappedReferenceBoundarySource | AffinePlcBoundarySource | None
         ) = None
@@ -1634,6 +1653,72 @@ class PreparedPlcVolume(StrictModule, NonTrainableState):
             scoped_fidelity=tuple(scoped_fidelity),
             feature_source=self.source if self.specification.protected_features else None,
             source_coverage_witness=source_point_witness,
+        )
+        return certification
+
+    def execute(self) -> NativeMeshConstruction:
+        mapped_geometry = (
+            None
+            if self.source.mapped_domain is None
+            else self.source.mapped_domain.source_geometry
+        )
+        source_map_id = (
+            ""
+            if mapped_geometry is None or mapped_geometry.source_map_id is None
+            else mapped_geometry.source_map_id
+        )
+        if self.global_affine is not None:
+            source_map_id = canonical_fingerprint(
+                {
+                    "kind": "global-affine-plc-map",
+                    "source": self.source.source_id,
+                    "revision": self.source.source_revision,
+                    "matrix": self.global_affine.tolist(),
+                }
+            )
+        construction = generate_plc_volume(
+            self.source.complex,
+            self.specification,
+            self.schedule,
+            source_id=self.source.source_id,
+            source_revision=self.source.source_revision,
+            source_map_id=source_map_id,
+            frame_id=self.coordinate_contract.spatial_id,
+            source_domain=self.source.mapped_domain,
+            global_affine=self.global_affine,
+            affine_source=self.affine_source,
+            carrier=self.carrier,
+        )
+        source_point_witness = _plc_source_point_witness(self.source, construction)
+        if self.global_affine is None:
+            physical = physical_plc_tetrahedra(self.source, construction)
+            geometry = physical.geometry
+            physical_points = physical.points
+            reference_map = mapped_plc_reference_map(self.source, construction)
+        else:
+            if not isinstance(construction.domain, AffinePlcDomain):
+                raise RuntimeError(
+                    "Global affine PLC construction lost its source domain."
+                )
+            physical_mesh, geometry = map_affine_plc_mesh(
+                construction.domain, construction.mesh, witness=source_point_witness
+            )
+            construction = replace(
+                construction,
+                mesh=physical_mesh,
+                face_orientations=(
+                    -construction.face_orientations
+                    if construction.domain.determinant < 0
+                    else construction.face_orientations
+                ),
+            )
+            physical_points = np.asarray(physical_mesh.coordinates, dtype=np.float64)
+            reference_map = None
+        compliance = _volume_compliance(
+            self.source, self.specification, self.schedule, construction, physical_points
+        )
+        certification = self._construction_certification(
+            construction, geometry, source_point_witness
         )
         return NativeMeshConstruction(
             construction.mesh,

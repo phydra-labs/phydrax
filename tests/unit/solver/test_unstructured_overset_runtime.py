@@ -3,6 +3,7 @@
 #
 
 
+from pathlib import Path
 from typing import Any
 
 import equinox as eqx
@@ -36,6 +37,7 @@ from phydrax.solver._finite_volume_archive_context import (
     _finite_volume_archive_target_receptor_spec,
     _resolve_finite_volume_archive_source,
 )
+from phydrax.solver._finite_volume_runtime import FiniteVolumeRuntimeState
 from tools.meshing_qualification.scenarios.cold_owner_local_fv import (
     _finite_volume_cell_state_bank_revision,
 )
@@ -613,7 +615,7 @@ def _moved_receptor(connectivity: Any) -> tuple[Any, Any, np.ndarray]:
     return advance, monitor, coordinates
 
 
-def test_unstructured_overset_runtime_scenario_1() -> None:
+def test_donor_traces_and_accepted_correction_are_jit_safe_and_conservative() -> None:
     system, discretization, overset, dynamics, runtime = _compiled()
     constant = jnp.ones((discretization.cell_count, system.component_count))
     np.testing.assert_allclose(eqx.filter_jit(overset.remap_to_receptors)(constant), 1.0)
@@ -644,8 +646,14 @@ def test_unstructured_overset_runtime_scenario_1() -> None:
     assert scattered[0, 0] > 0.0
     assert scattered[1, 0] < 0.0
     np.testing.assert_allclose(scattered.sum(axis=0), 0.0, atol=1e-12)
+
+
+def test_holes_cannot_be_donors_and_fail_closed() -> None:
     with pytest.raises(ValueError, match="ineligible|hole"):
         _compiled(hole_mask=np.asarray((True, False), dtype="bool"))
+
+
+def test_overset_map_epoch_and_geometry_are_compiler_identities() -> None:
     system, discretization, overset, dynamics, runtime = _compiled(epoch_id="epoch-a")
     assert dynamics.coupling.overset_epoch_id == "epoch-a"
     assert dynamics.overset_mapping_id == overset.identity
@@ -2041,11 +2049,42 @@ def test_owner_local_periodic_fv_joins_seams_and_matches_serial_residual() -> No
         np.testing.assert_allclose(np.sum(volumes * residual, axis=0), 0.0, atol=1.0e-13)
 
 
+def _restart_owner_local_fv_checkpoint(
+    path: Path,
+    case_id: str,
+    runtime: phx.solver.PreparedFiniteVolumeRuntime,
+    state: FiniteVolumeRuntimeState,
+    *,
+    epoch_id: str,
+) -> FiniteVolumeRuntimeState:
+    case = phx.solver.FiniteVolumeCaseSpec(
+        case_id, runtime, phx.solver.FiniteVolumeExecutionSpec(1.0, 1000)
+    )
+    plan = phx.solver.FiniteVolumeCheckpointPlan(case, runtime=runtime)
+    phx.solver.write_finite_volume_checkpoint(path, plan, state)
+    restored = phx.solver.read_finite_volume_checkpoint(path, plan).runtime_state
+    if not isinstance(restored, FiniteVolumeRuntimeState):
+        raise TypeError(f"{case_id} restored an incompatible finite-volume state.")
+    assert restored.topology_journal.current_epoch_id == epoch_id
+    assert restored.content_state.owned_cell_mask is not None
+    np.testing.assert_array_equal(
+        restored.content_state.owned_cell_mask, state.content_state.owned_cell_mask
+    )
+    np.testing.assert_array_equal(
+        restored.content_state.conservative_content,
+        state.content_state.conservative_content,
+    )
+    return restored
+
+
 def test_native_owner_local_fv_motion_event_restarts_and_advances(
-    tmp_path: Any,
+    tmp_path: Path,
 ) -> None:
-    """Commit moving and repartition events, cold-restore, and continue a real
-    three-process finite-volume solve.
+    """Advance one three-process solve through motion, rollback, and repartition.
+
+    The repartition starts from the restored motion successor after another
+    accepted step and a refused motion, so its journal and state cannot be
+    reproduced by preparing unrelated inputs for a separate test.
     """
     from jax.experimental import multihost_utils
 
@@ -2057,7 +2096,6 @@ def test_native_owner_local_fv_motion_event_restarts_and_advances(
     from phydrax.meshing._assembly import MeshPartManifest
     from phydrax.meshing._motion import advance_owner_local_mesh_motion
     from phydrax.meshing._overset import prepare_overset_field_transfer
-    from phydrax.solver._finite_volume_runtime import FiniteVolumeRuntimeState
     from phydrax.solver._finite_volume_topology_events import TopologyEventStatus
     from tools.meshing_qualification.scenarios.cold_owner_local_fv import (
         _owner_local_periodic_assembly,
@@ -2669,34 +2707,12 @@ def test_native_owner_local_fv_motion_event_restarts_and_advances(
         committed.successor_runtime.owner_local_owned_cell_mask,
     )
 
-    case = phx.solver.FiniteVolumeCaseSpec(
+    restored = _restart_owner_local_fv_checkpoint(
+        tmp_path / f"owner-local-{rank}.fvckpt",
         "native-owner-local-fv-motion-event",
         committed.successor_runtime,
-        phx.solver.FiniteVolumeExecutionSpec(1.0, 1000),
-    )
-    checkpoint_plan = phx.solver.FiniteVolumeCheckpointPlan(
-        case, runtime=committed.successor_runtime
-    )
-    checkpoint_path = tmp_path / f"owner-local-{rank}.fvckpt"
-    phx.solver.write_finite_volume_checkpoint(
-        checkpoint_path, checkpoint_plan, committed_state
-    )
-    restored = phx.solver.read_finite_volume_checkpoint(
-        checkpoint_path, checkpoint_plan
-    ).runtime_state
-    if not isinstance(restored, FiniteVolumeRuntimeState):
-        raise TypeError(
-            "Finite-volume checkpoint restored an incompatible runtime state."
-        )
-    assert restored.content_state.owned_cell_mask is not None
-    assert restored.topology_journal.current_epoch_id == target_epoch.epoch_id
-    np.testing.assert_array_equal(
-        restored.content_state.owned_cell_mask,
-        committed_state.content_state.owned_cell_mask,
-    )
-    np.testing.assert_array_equal(
-        restored.content_state.conservative_content,
-        committed_state.content_state.conservative_content,
+        committed_state,
+        epoch_id=target_epoch.epoch_id,
     )
     continued = committed.successor_runtime.advance(restored)
     continued_flags = np.asarray(
@@ -3277,37 +3293,12 @@ def test_native_owner_local_fv_motion_event_restarts_and_advances(
     assert receptor_owned_counts[2] > 0
     assert np.all(receptor_owned_counts[:2] == 0)
 
-    repartition_case = phx.solver.FiniteVolumeCaseSpec(
+    repartition_restored = _restart_owner_local_fv_checkpoint(
+        tmp_path / f"owner-local-repartition-{rank}.fvckpt",
         "native-owner-local-fv-repartition",
         repartitioned.successor_runtime,
-        phx.solver.FiniteVolumeExecutionSpec(1.0, 1000),
-    )
-    repartition_checkpoint_plan = phx.solver.FiniteVolumeCheckpointPlan(
-        repartition_case, runtime=repartitioned.successor_runtime
-    )
-    repartition_checkpoint_path = tmp_path / f"owner-local-repartition-{rank}.fvckpt"
-    phx.solver.write_finite_volume_checkpoint(
-        repartition_checkpoint_path,
-        repartition_checkpoint_plan,
         repartitioned_state,
-    )
-    repartition_restored = phx.solver.read_finite_volume_checkpoint(
-        repartition_checkpoint_path,
-        repartition_checkpoint_plan,
-    ).runtime_state
-    if not isinstance(repartition_restored, FiniteVolumeRuntimeState):
-        raise TypeError("Repartition checkpoint restored an incompatible FV state.")
-    assert repartition_restored.topology_journal.current_epoch_id == (
-        repartitioned_epoch.epoch_id
-    )
-    assert repartition_restored.content_state.owned_cell_mask is not None
-    np.testing.assert_array_equal(
-        repartition_restored.content_state.owned_cell_mask,
-        repartitioned_state.content_state.owned_cell_mask,
-    )
-    np.testing.assert_array_equal(
-        repartition_restored.content_state.conservative_content,
-        repartitioned_state.content_state.conservative_content,
+        epoch_id=repartitioned_epoch.epoch_id,
     )
     repartition_step = repartitioned.successor_runtime.advance(repartition_restored)
     repartition_step_flags = np.asarray(

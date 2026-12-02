@@ -30,7 +30,7 @@ def _metric_graph(bundle: phx.graph.SimplicialComplexGraph) -> phx.graph.GraphIR
     return graph.replace(nodes={**bundle.graph.nodes, **graph.nodes}, validate=False)
 
 
-def test_graph_simplicial_scenario_1() -> None:
+def test_simplicial_graph_incidence_preserves_oriented_boundary() -> None:
     bundle = _single_triangle()
     graph = bundle.graph
 
@@ -49,6 +49,9 @@ def test_graph_simplicial_scenario_1() -> None:
         )
     }
     assert oriented_boundary == {(0, 1): 1.0, (1, 2): 1.0, (0, 2): -1.0}
+
+
+def test_simplicial_graph_field_batches_preserve_vertex_and_face_support() -> None:
     bundle = _single_triangle()
     domain = phx.domain.GraphDomain(bundle.graph, measure="count")
     structure = phx.domain.SampleLayout((("graph",),))
@@ -69,6 +72,9 @@ def test_graph_simplicial_scenario_1() -> None:
     ) == [-1.0, 1.0, 1.0]
     # ty: ignore[unresolved-attribute]
     assert vertices.mass.value == 3.0
+
+
+def test_simplicial_graph_laplacian_matches_vertex_and_edge_oracles() -> None:
     graph = _metric_graph(_single_triangle())
     graph = graph.replace(nodes={**graph.nodes, "u": jnp.ones((7,))}, validate=False)
 

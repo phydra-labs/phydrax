@@ -259,7 +259,8 @@ class TrajectoryCaseDataTerm(AbstractSamplingTerm):
         )
         times, time_indices = _time_selection(domain, case_indices, self.case_time)
         layout = self.sampling.layout
-        assert layout is not None
+        if layout is None:
+            raise RuntimeError("Trajectory case sampling requires a normalized layout.")
         points = domain.points_from_case_time(
             case_indices,
             times,

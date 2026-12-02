@@ -20,6 +20,53 @@ from .._strict import StrictModule
 from ..linalg import AbstractRealCoordinateMap, RealCoordinateEvidence
 
 
+def _admit_spectral_state_payload(
+    state: ArrayLike,
+    time: ArrayLike,
+    step: int | ArrayLike,
+    step_size: ArrayLike | None,
+    restartable: bool,
+    /,
+) -> tuple[Array, Array, Array, Array | None]:
+    """Validate the numerical seed or fixed-step restart payload before identifying it."""
+    state_ = jnp.asarray(state)
+    raw_time = jnp.asarray(time)
+    raw_step = jnp.asarray(step)
+    raw_step_size = None if step_size is None else jnp.asarray(step_size)
+    if jnp.iscomplexobj(raw_time) or (
+        raw_step_size is not None and jnp.iscomplexobj(raw_step_size)
+    ):
+        raise TypeError("Spectral artifact time and step_size must be real.")
+    if raw_step.shape != () or not jnp.issubdtype(raw_step.dtype, jnp.signedinteger):
+        raise TypeError("Artifact step must be one signed integer scalar.")
+    time_ = raw_time.astype(jnp.result_type(raw_time.dtype, jnp.float32))
+    step_ = raw_step
+    step_size_ = (
+        None
+        if raw_step_size is None
+        else raw_step_size.astype(jnp.result_type(raw_step_size.dtype, jnp.float32))
+    )
+    if not jnp.issubdtype(state_.dtype, jnp.complexfloating):
+        raise TypeError("Spectral artifact state must be full complex coefficients.")
+    if state_.size < 1 or not bool(jnp.all(jnp.isfinite(state_))):
+        raise ValueError("Spectral artifact state must be finite and nonempty.")
+    if time_.shape != () or not bool(jnp.isfinite(time_)):
+        raise ValueError("Artifact time must be one finite scalar.")
+    if int(step_) < 0:
+        raise ValueError("Artifact step must be nonnegative.")
+    if step_size_ is not None and (
+        step_size_.shape != () or not bool(jnp.isfinite(step_size_) & (step_size_ > 0.0))
+    ):
+        raise ValueError("step_size must be one finite positive scalar or None.")
+    if not isinstance(restartable, (bool, np.bool_)):
+        raise TypeError("restartable must be Boolean.")
+    if bool(restartable) != (step_size_ is not None):
+        raise ValueError(
+            "restartable fixed-step artifacts require step_size, and seeds omit it."
+        )
+    return state_, time_, step_, step_size_
+
+
 class SpectralStateArtifact(StrictModule):
     """Portable modal seed or exact fixed-step one-step checkpoint."""
 
@@ -60,42 +107,9 @@ class SpectralStateArtifact(StrictModule):
         fixed_coordinate_count: int | None = None,
         conjugate_pair_count: int | None = None,
     ) -> None:
-        state_ = jnp.asarray(state)
-        raw_time = jnp.asarray(time)
-        raw_step = jnp.asarray(step)
-        raw_step_size = None if step_size is None else jnp.asarray(step_size)
-        if jnp.iscomplexobj(raw_time) or (
-            raw_step_size is not None and jnp.iscomplexobj(raw_step_size)
-        ):
-            raise TypeError("Spectral artifact time and step_size must be real.")
-        if raw_step.shape != () or not jnp.issubdtype(raw_step.dtype, jnp.signedinteger):
-            raise TypeError("Artifact step must be one signed integer scalar.")
-        time_ = raw_time.astype(jnp.result_type(raw_time.dtype, jnp.float32))
-        step_ = raw_step
-        step_size_ = (
-            None
-            if raw_step_size is None
-            else raw_step_size.astype(jnp.result_type(raw_step_size.dtype, jnp.float32))
+        state_, time_, step_, step_size_ = _admit_spectral_state_payload(
+            state, time, step, step_size, restartable
         )
-        if not jnp.issubdtype(state_.dtype, jnp.complexfloating):
-            raise TypeError("Spectral artifact state must be full complex coefficients.")
-        if state_.size < 1 or not bool(jnp.all(jnp.isfinite(state_))):
-            raise ValueError("Spectral artifact state must be finite and nonempty.")
-        if time_.shape != () or not bool(jnp.isfinite(time_)):
-            raise ValueError("Artifact time must be one finite scalar.")
-        if int(step_) < 0:
-            raise ValueError("Artifact step must be nonnegative.")
-        if step_size_ is not None and (
-            step_size_.shape != ()
-            or not bool(jnp.isfinite(step_size_) & (step_size_ > 0.0))
-        ):
-            raise ValueError("step_size must be one finite positive scalar or None.")
-        if not isinstance(restartable, (bool, np.bool_)):
-            raise TypeError("restartable must be Boolean.")
-        if bool(restartable) != (step_size_ is not None):
-            raise ValueError(
-                "restartable fixed-step artifacts require step_size, and seeds omit it."
-            )
         if coordinate_evidence is not None and not isinstance(
             coordinate_evidence, RealCoordinateEvidence
         ):

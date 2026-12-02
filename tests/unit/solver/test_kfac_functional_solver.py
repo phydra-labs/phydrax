@@ -82,7 +82,7 @@ def _linear_solver(
     )
 
 
-def test_kfac_functional_solver_scenario_1() -> None:
+def test_public_kfac_optimizer_decreases_frozen_functional_loss() -> None:
     solver = _linear_solver()
     initial = solver.loss(key=jr.key(20))
     trained = solver.solve(
@@ -99,6 +99,9 @@ def test_kfac_functional_solver_scenario_1() -> None:
     assert trained.training_diagnostics["optimizer/kfac/factor_updates"] == 2
     assert trained.training_diagnostics["optimizer/kfac/step_size"] > 0.0
     assert trained.training_diagnostics["optimizer/kfac/num_affine_blocks"] == 1
+
+
+def test_native_least_squares_method_uses_functional_residual_contract() -> None:
     solver = _linear_solver()
     initial = solver.loss(key=jr.key(20))
     trained = solver.solve(
@@ -117,6 +120,9 @@ def test_kfac_functional_solver_scenario_1() -> None:
         == phx.optim.OptimizationStatus.SUCCESS
     )
     assert trained.training_diagnostics["optimizer/iterative/residual_evaluations"] > 0
+
+
+def test_existing_optax_dispatch_remains_unchanged() -> None:
     solver = _linear_solver()
     trained = solver.solve(
         num_iter=2,
@@ -446,7 +452,7 @@ def test_kfac_honors_training_signal_stop(monkeypatch: Any, phydrax_events: Any)
     }
 
 
-def test_kfac_functional_solver_scenario_2() -> None:
+def test_upstream_optax_lbfgs_decreases_deterministic_functional_loss() -> None:
     solver = _linear_solver()
     initial = solver.loss(key=jr.key(26))
 
@@ -460,6 +466,9 @@ def test_kfac_functional_solver_scenario_2() -> None:
     )
 
     assert trained.loss(key=jr.key(26)) < initial
+
+
+def test_generalized_gauss_newton_supports_residual_and_signed_integral() -> None:
     solver = _linear_solver(extra_terms=(_signed_integral_term(),))
     initial = solver.loss(key=jr.key(31))
     trained = solver.solve(
@@ -477,6 +486,9 @@ def test_kfac_functional_solver_scenario_2() -> None:
     assert jnp.isfinite(
         trained.training_diagnostics["optimizer/iterative/scalar_objective"]
     )
+
+
+def test_generalized_gauss_newton_supports_model_level_scalar_losses() -> None:
     solver = _linear_solver(model_loss=True)
     initial = solver.loss(key=jr.key(32))
     trained = solver.solve(
@@ -493,6 +505,9 @@ def test_kfac_functional_solver_scenario_2() -> None:
         trained.training_diagnostics["optimizer/iterative/scalar_gradient_evaluations"]
         > 0
     )
+
+
+def test_plain_least_squares_method_still_rejects_mixed_scalar_terms() -> None:
     with pytest.raises(TypeError, match="ResidualPenalty training terms only"):
         _linear_solver(extra_terms=(_signed_integral_term(),)).solve(
             num_iter=1,

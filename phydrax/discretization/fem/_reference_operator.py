@@ -421,6 +421,7 @@ class PreparedFiniteElementReference(StrictModule, NonTrainableState):
     facets: tuple[FiniteElementFacetReference, ...]
     tensor_tabulation: TensorProductTabulation | None
     tensor_weights_by_axis: tuple[Array, ...] | None
+    collocated: bool = eqx.field(static=True)
     report: FiniteElementReferenceReport
     prepared_id: str = eqx.field(static=True)
 
@@ -534,6 +535,7 @@ class PreparedFiniteElementReference(StrictModule, NonTrainableState):
 
         tensor_tabulation = None
         tensor_weights = None
+        collocated = False
         if tensor_family is not None:
             if not isinstance(tensor_family, ReferenceNodalFamily):
                 raise TypeError("tensor_family must be ReferenceNodalFamily or None.")
@@ -557,7 +559,11 @@ class PreparedFiniteElementReference(StrictModule, NonTrainableState):
                     "Tensor factors require an explicit tensor-product volume rule."
                 )
             axis_data = interval_rule_data(volume_rule.rule)
-            axis_points = precision.geometry(0.5 * (axis_data.nodes + 1.0))
+            unit_nodes = 0.5 * (axis_data.nodes + 1.0)
+            collocated = all(
+                np.array_equal(nodes, unit_nodes) for nodes in tensor_family.nodes_by_axis
+            )
+            axis_points = precision.geometry(unit_nodes)
             axis_weights = precision.accumulation(0.5 * axis_data.weights)
             points_by_axis = (axis_points,) * element.topological_dimension
             tensor_tabulation = TensorProductTabulation(tensor_family, points_by_axis)
@@ -589,11 +595,13 @@ class PreparedFiniteElementReference(StrictModule, NonTrainableState):
         self.facets = facets
         self.tensor_tabulation = tensor_tabulation
         self.tensor_weights_by_axis = tensor_weights
+        self.collocated = collocated
         self.report = report
         self.prepared_id = canonical_fingerprint(
             {
                 "kind": "prepared-finite-element-reference",
                 "report_id": report.report_id,
+                "collocated": collocated,
                 "basis_values": array_tree_fingerprint(np.asarray(basis_values)),
                 "basis_gradients": array_tree_fingerprint(np.asarray(basis_gradients)),
                 "weights": array_tree_fingerprint(np.asarray(weights)),

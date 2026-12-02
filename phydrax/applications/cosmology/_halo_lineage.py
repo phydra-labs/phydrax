@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from enum import IntEnum
+from typing import NamedTuple
 
 import equinox as eqx
 import jax
@@ -575,181 +576,22 @@ class ParticleCoreLineagePlan(StrictModule, NonTrainableState):
         if np.any(tracer_present & (tracer_ids < 0)):
             raise ValueError("Present core tracers require non-negative particle IDs.")
 
-        track_ids = np.full(shape, -1, dtype=np.int64)
-        states = np.zeros(shape, dtype=np.int8)
-        descendants = np.full(shape, -1, dtype=np.int64)
-        descendant_mask = np.zeros(shape, dtype=np.bool_)
-        sink_tracks = np.full(shape, -1, dtype=np.int64)
-        sink_mask = np.zeros(shape, dtype=np.bool_)
-        candidate_rows = np.full(transition_shape, -1, dtype=np.int32)
-        accepted_rows = np.full(transition_shape, -1, dtype=np.int32)
-        overlaps = np.zeros(transition_shape, dtype=np.int32)
-        merits = np.zeros(transition_shape, dtype=np.float64)
-        matched_mask = np.zeros(transition_shape, dtype=np.bool_)
-        accepted_mask = np.zeros(transition_shape, dtype=np.bool_)
-        transition_success = np.ones(self.snapshot_capacity - 1, dtype=np.bool_)
-        events: list[tuple[int, int, int, int, bool]] = []
-
-        first_rows = np.flatnonzero(active[0])
-        for track, row in enumerate(
-            first_rows[np.argsort(ids[0, first_rows], kind="stable")]
-        ):
-            track_ids[0, row] = track
-            states[0, row] = int(HaloLifecycleState.RESOLVED)
-            events.append((int(HaloLineageEventKind.BIRTH), 0, track, -1, True))
-        next_track = first_rows.size
-
-        for transition, match in enumerate(matches):
-            raw_descendant = np.asarray(match.descendant_indices, dtype=np.int64)
-            raw_merits = np.asarray(match.merits, dtype=np.float64)
-            raw_overlaps = np.asarray(match.overlap_counts, dtype=np.int32)
-            raw_matched = np.asarray(match.matched, dtype=np.bool_)
-            successful = bool(np.asarray(match.successful))
-            if not (
-                raw_descendant.shape == (self.halo_capacity,)
-                and raw_merits.shape == raw_descendant.shape
-                and raw_overlaps.shape == raw_descendant.shape
-                and raw_matched.shape == raw_descendant.shape
-            ):
-                raise ValueError("Merger match arrays must match halo_capacity.")
-            candidate_rows[transition] = raw_descendant
-            overlaps[transition] = raw_overlaps
-            merits[transition] = raw_merits
-            matched_mask[transition] = raw_matched
-            transition_success[transition] = successful and np.all(
-                np.isfinite(raw_merits)
-            )
-            claims: dict[int, list[int]] = {}
-            if transition_success[transition]:
-                for source_row in np.flatnonzero(active[transition]):
-                    target_row = int(raw_descendant[source_row])
-                    credible = (
-                        raw_matched[source_row]
-                        and raw_overlaps[source_row] > 0
-                        and 0 <= target_row < self.halo_capacity
-                        and active[transition + 1, target_row]
-                    )
-                    if credible:
-                        claims.setdefault(target_row, []).append(int(source_row))
-            winners: dict[int, int] = {}
-            for target_row, source_rows in claims.items():
-                winners[target_row] = min(
-                    source_rows,
-                    key=lambda row: (
-                        -int(raw_overlaps[row]),
-                        -float(raw_merits[row]),
-                        int(track_ids[transition, row]),
-                    ),
-                )
-            for target_row, source_row in winners.items():
-                track = int(track_ids[transition, source_row])
-                track_ids[transition + 1, target_row] = track
-                states[transition + 1, target_row] = int(HaloLifecycleState.RESOLVED)
-                descendants[transition, source_row] = track
-                descendant_mask[transition, source_row] = True
-                accepted_rows[transition, source_row] = target_row
-                accepted_mask[transition, source_row] = True
-                events.append(
-                    (
-                        int(HaloLineageEventKind.DESCENDANT),
-                        transition + 1,
-                        track,
-                        track,
-                        True,
-                    )
-                )
-
-            known_prior = set(
-                track_ids[: transition + 1][track_ids[: transition + 1] >= 0].tolist()
-            )
-            for target_row in np.flatnonzero(active[transition + 1]):
-                if track_ids[transition + 1, target_row] >= 0:
-                    continue
-                requested_track = int(reresolved[transition + 1, target_row])
-                if requested_track >= 0:
-                    if requested_track not in known_prior or requested_track in set(
-                        track_ids[transition + 1][track_ids[transition + 1] >= 0].tolist()
-                    ):
-                        raise ValueError(
-                            "Re-resolution must identify one absent prior track."
-                        )
-                    track_ids[transition + 1, target_row] = requested_track
-                    states[transition + 1, target_row] = int(
-                        HaloLifecycleState.RERESOLVED
-                    )
-                    events.append(
-                        (
-                            int(HaloLineageEventKind.RERESOLUTION),
-                            transition + 1,
-                            requested_track,
-                            -1,
-                            True,
-                        )
-                    )
-            new_rows = np.asarray(
-                [
-                    row
-                    for row in np.flatnonzero(active[transition + 1])
-                    if track_ids[transition + 1, row] < 0
-                ],
-                dtype=np.int64,
-            )
-            if new_rows.size:
-                for target_row in new_rows[
-                    np.argsort(ids[transition + 1, new_rows], kind="stable")
-                ]:
-                    track_ids[transition + 1, target_row] = next_track
-                    states[transition + 1, target_row] = int(HaloLifecycleState.RESOLVED)
-                    if transition_success[transition]:
-                        events.append(
-                            (
-                                int(HaloLineageEventKind.BIRTH),
-                                transition + 1,
-                                next_track,
-                                -1,
-                                True,
-                            )
-                        )
-                    next_track += 1
-
-            for source_row in np.flatnonzero(active[transition]):
-                source_track = int(track_ids[transition, source_row])
-                sink_row = int(sinks[transition, source_row])
-                if sink_row >= 0:
-                    if (
-                        sink_row >= self.halo_capacity
-                        or not active[transition + 1, sink_row]
-                    ):
-                        raise ValueError(
-                            "Sink target rows must refer to an active target halo."
-                        )
-                    sink_track = int(track_ids[transition + 1, sink_row])
-                    sink_tracks[transition, source_row] = sink_track
-                    sink_mask[transition, source_row] = True
-                    events.append(
-                        (
-                            int(HaloLineageEventKind.SINK),
-                            transition + 1,
-                            source_track,
-                            sink_track,
-                            True,
-                        )
-                    )
-                if not descendant_mask[transition, source_row]:
-                    kind = (
-                        HaloLineageEventKind.DISRUPTION
-                        if transition_success[transition]
-                        else HaloLineageEventKind.MATCH_FAILURE
-                    )
-                    events.append(
-                        (
-                            int(kind),
-                            transition + 1,
-                            source_track,
-                            -1,
-                            transition_success[transition],
-                        )
-                    )
+        (
+            track_ids,
+            states,
+            descendants,
+            descendant_mask,
+            sink_tracks,
+            sink_mask,
+            candidate_rows,
+            accepted_rows,
+            overlaps,
+            merits,
+            matched_mask,
+            accepted_mask,
+            transition_success,
+            events,
+        ) = _assemble_lineage_transitions(ids, active, matches, reresolved, sinks)
 
         host_tracks = np.full(shape, -1, dtype=np.int64)
         for snapshot in range(self.snapshot_capacity):
@@ -827,6 +669,198 @@ class ParticleCoreLineagePlan(StrictModule, NonTrainableState):
             sink_mask,
             np.all(transition_success),
         )
+
+
+type _LineageEvent = tuple[int, int, int, int, bool | np.bool_]
+
+
+class _LineageBanks(NamedTuple):
+    track_ids: np.ndarray
+    states: np.ndarray
+    descendants: np.ndarray
+    descendant_mask: np.ndarray
+    sink_tracks: np.ndarray
+    sink_mask: np.ndarray
+    candidate_rows: np.ndarray
+    accepted_rows: np.ndarray
+    overlaps: np.ndarray
+    merits: np.ndarray
+    matched_mask: np.ndarray
+    accepted_mask: np.ndarray
+    transition_success: np.ndarray
+    events: list[_LineageEvent]
+
+
+def _assemble_lineage_transitions(
+    ids: np.ndarray,
+    active: np.ndarray,
+    matches: Sequence[MergerMatchResult],
+    reresolved: np.ndarray,
+    sinks: np.ndarray,
+) -> _LineageBanks:
+    shape = active.shape
+    transition_shape = (shape[0] - 1, shape[1])
+    banks = _LineageBanks(
+        np.full(shape, -1, dtype=np.int64),
+        np.zeros(shape, dtype=np.int8),
+        np.full(shape, -1, dtype=np.int64),
+        np.zeros(shape, dtype=np.bool_),
+        np.full(shape, -1, dtype=np.int64),
+        np.zeros(shape, dtype=np.bool_),
+        np.full(transition_shape, -1, dtype=np.int32),
+        np.full(transition_shape, -1, dtype=np.int32),
+        np.zeros(transition_shape, dtype=np.int32),
+        np.zeros(transition_shape, dtype=np.float64),
+        np.zeros(transition_shape, dtype=np.bool_),
+        np.zeros(transition_shape, dtype=np.bool_),
+        np.ones(shape[0] - 1, dtype=np.bool_),
+        [],
+    )
+    first_rows = np.flatnonzero(active[0])
+    for track, row in enumerate(
+        first_rows[np.argsort(ids[0, first_rows], kind="stable")]
+    ):
+        banks.track_ids[0, row] = track
+        banks.states[0, row] = int(HaloLifecycleState.RESOLVED)
+        banks.events.append((int(HaloLineageEventKind.BIRTH), 0, track, -1, True))
+    next_track = first_rows.size
+    for transition, match in enumerate(matches):
+        _apply_lineage_winners(transition, match, active, banks)
+        next_track = _assign_lineage_arrivals(
+            transition, ids, active, reresolved, banks, next_track
+        )
+        _record_lineage_departures(transition, active, sinks, banks)
+    return banks
+
+
+def _apply_lineage_winners(
+    transition: int,
+    match: MergerMatchResult,
+    active: np.ndarray,
+    banks: _LineageBanks,
+) -> None:
+    halo_capacity = active.shape[1]
+    raw_descendant = np.asarray(match.descendant_indices, dtype=np.int64)
+    raw_merits = np.asarray(match.merits, dtype=np.float64)
+    raw_overlaps = np.asarray(match.overlap_counts, dtype=np.int32)
+    raw_matched = np.asarray(match.matched, dtype=np.bool_)
+    successful = bool(np.asarray(match.successful))
+    if not (
+        raw_descendant.shape == (halo_capacity,)
+        and raw_merits.shape == raw_descendant.shape
+        and raw_overlaps.shape == raw_descendant.shape
+        and raw_matched.shape == raw_descendant.shape
+    ):
+        raise ValueError("Merger match arrays must match halo_capacity.")
+    banks.candidate_rows[transition] = raw_descendant
+    banks.overlaps[transition] = raw_overlaps
+    banks.merits[transition] = raw_merits
+    banks.matched_mask[transition] = raw_matched
+    banks.transition_success[transition] = successful and np.all(np.isfinite(raw_merits))
+    if not banks.transition_success[transition]:
+        return
+
+    claims: dict[int, list[int]] = {}
+    for source_row in np.flatnonzero(active[transition]):
+        target_row = int(raw_descendant[source_row])
+        credible = (
+            raw_matched[source_row]
+            and raw_overlaps[source_row] > 0
+            and 0 <= target_row < halo_capacity
+            and active[transition + 1, target_row]
+        )
+        if credible:
+            claims.setdefault(target_row, []).append(int(source_row))
+    # Each score is from the unchanged source row, so publication to the next
+    # row cannot change any other winner. Dict iteration retains claim order.
+    for target_row, source_rows in claims.items():
+        source_row = min(
+            source_rows,
+            key=lambda row: (
+                -int(raw_overlaps[row]),
+                -float(raw_merits[row]),
+                int(banks.track_ids[transition, row]),
+            ),
+        )
+        track = int(banks.track_ids[transition, source_row])
+        banks.track_ids[transition + 1, target_row] = track
+        banks.states[transition + 1, target_row] = int(HaloLifecycleState.RESOLVED)
+        banks.descendants[transition, source_row] = track
+        banks.descendant_mask[transition, source_row] = True
+        banks.accepted_rows[transition, source_row] = target_row
+        banks.accepted_mask[transition, source_row] = True
+        banks.events.append(
+            (int(HaloLineageEventKind.DESCENDANT), transition + 1, track, track, True)
+        )
+
+
+def _assign_lineage_arrivals(
+    transition: int,
+    ids: np.ndarray,
+    active: np.ndarray,
+    reresolved: np.ndarray,
+    banks: _LineageBanks,
+    next_track: int,
+) -> int:
+    snapshot = transition + 1
+    track_ids = banks.track_ids
+    known_prior = set(track_ids[:snapshot][track_ids[:snapshot] >= 0].tolist())
+    for target_row in np.flatnonzero(active[snapshot]):
+        if track_ids[snapshot, target_row] >= 0:
+            continue
+        requested_track = int(reresolved[snapshot, target_row])
+        if requested_track >= 0:
+            if requested_track not in known_prior or requested_track in set(
+                track_ids[snapshot][track_ids[snapshot] >= 0].tolist()
+            ):
+                raise ValueError("Re-resolution must identify one absent prior track.")
+            track_ids[snapshot, target_row] = requested_track
+            banks.states[snapshot, target_row] = int(HaloLifecycleState.RERESOLVED)
+            banks.events.append(
+                (
+                    int(HaloLineageEventKind.RERESOLUTION),
+                    snapshot,
+                    requested_track,
+                    -1,
+                    True,
+                )
+            )
+    new_rows = np.flatnonzero(active[snapshot] & (track_ids[snapshot] < 0))
+    for target_row in new_rows[np.argsort(ids[snapshot, new_rows], kind="stable")]:
+        track_ids[snapshot, target_row] = next_track
+        banks.states[snapshot, target_row] = int(HaloLifecycleState.RESOLVED)
+        if banks.transition_success[transition]:
+            banks.events.append(
+                (int(HaloLineageEventKind.BIRTH), snapshot, next_track, -1, True)
+            )
+        next_track += 1
+    return next_track
+
+
+def _record_lineage_departures(
+    transition: int, active: np.ndarray, sinks: np.ndarray, banks: _LineageBanks
+) -> None:
+    snapshot = transition + 1
+    for source_row in np.flatnonzero(active[transition]):
+        source_track = int(banks.track_ids[transition, source_row])
+        sink_row = int(sinks[transition, source_row])
+        if sink_row >= 0:
+            if sink_row >= active.shape[1] or not active[snapshot, sink_row]:
+                raise ValueError("Sink target rows must refer to an active target halo.")
+            sink_track = int(banks.track_ids[snapshot, sink_row])
+            banks.sink_tracks[transition, source_row] = sink_track
+            banks.sink_mask[transition, source_row] = True
+            banks.events.append(
+                (int(HaloLineageEventKind.SINK), snapshot, source_track, sink_track, True)
+            )
+        if not banks.descendant_mask[transition, source_row]:
+            success = banks.transition_success[transition]
+            kind = (
+                HaloLineageEventKind.DISRUPTION
+                if success
+                else HaloLineageEventKind.MATCH_FAILURE
+            )
+            banks.events.append((int(kind), snapshot, source_track, -1, success))
 
 
 __all__ = [

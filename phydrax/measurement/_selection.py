@@ -70,14 +70,16 @@ class MeasurementSelectionPlan:
         result_assets = tuple(
             _slice_asset(value, self.start, self.stop, self.plan_id) for value in selected
         )
-        masks = tuple(value.field.valid_mask for value in result_assets)
-        assert all(value is not None for value in masks)
-        sample_count = sum(value.size for value in masks if value is not None)
-        decoded_bytes = sum(
-            asset.field.values.nbytes + mask.nbytes
-            for asset, mask in zip(result_assets, masks, strict=True)
-            if mask is not None
-        )
+        sample_count = 0
+        decoded_bytes = 0
+        for asset in result_assets:
+            mask = asset.field.valid_mask
+            if mask is None:
+                raise RuntimeError(
+                    "Selected measurements require a materialized validity mask."
+                )
+            sample_count += mask.size
+            decoded_bytes += asset.field.values.nbytes + mask.nbytes
         if sample_count > self.maximum_samples:
             raise MemoryError("Selection exceeds maximum_samples.")
         if decoded_bytes > self.maximum_decoded_bytes:

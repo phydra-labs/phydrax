@@ -1855,8 +1855,9 @@ def test_embedded_polygon_norm_enclosure_handles_downward_rounding() -> None:
     assert Fraction(float(certificate.determinant_upper[0])) >= exact_determinant
 
 
-def test_cell_geometry_validity_scenario_1() -> None:
-    for points, expected in (
+@pytest.mark.parametrize(
+    ("points", "expected"),
+    (
         (CONVEX, Status.CERTIFIED_VALID),
         (CONCAVE, Status.CERTIFIED_VALID),
         (CONVEX[::-1], Status.INVALID),
@@ -1869,13 +1870,36 @@ def test_cell_geometry_validity_scenario_1() -> None:
         (((0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (2.0, 0.0), (0.0, 4.0)), Status.INVALID),
         # Adjacent edges doubling back along one line.
         (((0.0, 0.0), (4.0, 0.0), (2.0, 0.0), (2.0, 3.0), (0.0, 3.0)), Status.INVALID),
-    ):
-        assert _polygon_status(points) == expected
+    ),
+    ids=(
+        "convex",
+        "concave",
+        "clockwise",
+        "bow-tie",
+        "pentagram",
+        "repeated-vertex",
+        "endpoint-touch",
+        "collinear-overlap",
+    ),
+)
+def test_planar_polygon_validity_is_simplicity_orientation_and_area(
+    points: Any, expected: Any
+) -> None:
+    assert _polygon_status(points) == expected
+
+
+def test_polygon_edge_must_clear_the_scale_aware_floor() -> None:
     points = np.asarray(((0.0, 0.0), (1.0e-10, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)))
     policy = D.CellValidityPolicy(relative_determinant_floor=1.0e-8)
 
     assert _polygon_status(points, policy) == Status.INVALID
+
+
+def test_embedded_planar_concave_polygon_is_valid() -> None:
     assert _polygon_status(_embedded(CONCAVE)) == Status.CERTIFIED_VALID
+
+
+def test_embedded_polygon_must_be_planar_within_policy_tolerance() -> None:
     bent = _embedded(CONCAVE, bend=0.1)
     loose = D.CellValidityPolicy(relative_planarity_tolerance=0.5)
 
@@ -1907,7 +1931,7 @@ def test_filtered_simplicity_is_uncertain_where_exact_decides() -> None:
         assert _polygon_status(points) == expected
 
 
-def test_cell_geometry_validity_scenario_2() -> None:
+def test_segment_intersection_classes() -> None:
     a = np.asarray(((0.0, 0.0),) * 5)
     b = np.asarray(((2.0, 2.0), (1.0, 0.0), (2.0, 0.0), (1.0, 1.0), (1.0, 0.0)))
     c = np.asarray(((0.0, 2.0), (1.0, 0.0), (1.0, 0.0), (2.0, 2.0), (2.0, 0.0)))
@@ -1925,6 +1949,9 @@ def test_cell_geometry_validity_scenario_2() -> None:
     )
     with pytest.raises(ValueError):
         G.segment_intersections_2d(a, b, c, d, mode=G.PredicateMode.FILTERED_DEVICE)
+
+
+def test_certify_cell_mesh_rejects_self_intersecting_polygon() -> None:
     points = np.asarray(((0.0, 0.0), (2.0, 2.0), (2.0, 0.0), (1.0, -1.0), (0.0, 2.0)))
     mesh = D.CellMesh(
         points, (D.CellBlock("cells", "polygon", np.arange(5, dtype=np.int32)[None]),)

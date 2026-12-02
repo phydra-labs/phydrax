@@ -84,7 +84,6 @@ class NoiseCouplingWitness(StrictModule):
         tolerance: float,
     ) -> None:
         identifier = _identifier(basis_map_id, "basis_map_id", required=True)
-        assert identifier is not None
         covariance = float(covariance_residual)
         increment = float(increment_residual)
         threshold = float(tolerance)
@@ -152,7 +151,6 @@ class StochasticLevelSpec(StrictModule):
         metadata: Mapping[str, str] | None = None,
     ) -> None:
         identifier = _identifier(level_id, "level_id", required=True)
-        assert identifier is not None
         index = int(refinement_index)
         if index < 0:
             raise ValueError("refinement_index must be non-negative.")
@@ -193,7 +191,6 @@ class StochasticLevelSpec(StrictModule):
                 required=True,
             )
         )
-        assert observable_contract is not None
         parent = _identifier(parent_level_id, "parent_level_id", required=False)
         discretization = _identifier(
             discretization_id, "discretization_id", required=False
@@ -337,7 +334,6 @@ class StochasticCouplingPlan(StrictModule):
         ):
             raise ValueError("StochasticCouplingPlan requires valid non-empty levels.")
         identifier = _identifier(hierarchy_id, "hierarchy_id", required=True)
-        assert identifier is not None
         expected_indices = tuple(range(len(values)))
         indices = tuple(level.refinement_index for level in values)
         if indices != expected_indices:

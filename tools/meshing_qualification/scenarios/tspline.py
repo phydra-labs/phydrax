@@ -282,12 +282,9 @@ def _solve_poisson(
     return float(residual / jnp.maximum(rhs_norm, 1.0)), np.asarray(solution).tolist()
 
 
-def _produce(archive: Path) -> dict[str, object]:
-    meshcore = require_meshcore()
-    contract = SpatialCoordinateContract.si()
-    surface = _source_patch()
-    model = _brep_model(surface, contract)
-    save_brep_archive(model, archive)
+def _prove_tspline_cad_source(
+    model: BRepModel, contract: SpatialCoordinateContract, /
+) -> tuple[str, dict[str, object], str, str]:
     projection = phx.geometry.prepare_brep_projection(model)
     vertex_query = projection.project(
         np.asarray(((0.0, 0.0, 0.0),), dtype=np.float64),
@@ -351,7 +348,23 @@ def _produce(archive: Path) -> dict[str, object]:
         )
     if any(len(piece) != 3 for piece in surface_source.source_piece_ids):
         raise RuntimeError("T-spline meshing lost patch/cell/extraction-piece ancestry.")
+    return (
+        plan.route,
+        accepted,
+        certification.fidelity.certificate_id,
+        fidelity.certificate_id,
+    )
 
+
+def _prepare_tspline_transfer(
+    surface: TSplineSurfacePatch, archive: Path, /
+) -> tuple[
+    iga.PreparedTSplineIsogeometricDiscretization,
+    iga.PreparedTSplineIsogeometricDiscretization,
+    jax.Array,
+    jax.Array,
+    dict[str, object],
+]:
     trim = iga.UVTrimmedSurface(
         iga.UVTrimLoop(((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)))
     )
@@ -435,19 +448,29 @@ def _produce(archive: Path) -> dict[str, object]:
         marked_cell_id=marked.cell_id,
     )
     prepared = target_plan.prepare(numeric_version="native-tspline-qualification-poisson")
-    query_points = np.asarray(((0.117, 0.223), (0.529, 0.681), (0.883, 0.347)))
-    source_route = source_prepared.prepare_query_route(query_points)
-    target_route = prepared.prepare_query_route(query_points)
-    source_geometry = source_prepared.evaluate_geometry_route(source_route).values
-    target_geometry = prepared.evaluate_geometry_route(target_route).values
-    np.testing.assert_allclose(target_geometry, source_geometry, rtol=2e-12, atol=2e-12)
-    source_values = source_prepared.evaluate_field_route(
-        "u", source_route, source_coefficients
+    return (
+        source_prepared,
+        prepared,
+        source_coefficients,
+        target_coefficients,
+        {
+            "iga_cell_count": target_mesh.cell_count,
+            "iga_t_junction_count": target_mesh.t_junction_count,
+            "full_tensor_cell_count": full_tensor_count,
+            "exact_geometry_certificate_id": target_plan.exact_geometry_certificate.certificate_id,
+            "refinement_id": refinement.refinement_id,
+            "marked_cell_id": marked.cell_id,
+            "target_mesh_id": target_mesh.mesh_id,
+            "distant_cell_count": len(distant),
+        },
     )
-    target_values = prepared.evaluate_field_route("u", target_route, target_coefficients)
-    np.testing.assert_allclose(target_values, source_values, rtol=2e-12, atol=2e-12)
-    if float(jnp.ptp(source_values)) < 1e-4:
-        raise RuntimeError("T-spline transferred field is not meaningfully nonconstant.")
+
+
+def _prove_tspline_route_derivative(
+    prepared: iga.PreparedTSplineIsogeometricDiscretization,
+    target_route: iga.TSplineQueryRoute,
+    /,
+) -> tuple[jax.Array, jax.Array]:
     runtime = prepared.default_runtime
     source_points = runtime.surface_patch.control_points
     source_weights = runtime.surface_patch.weights
@@ -497,15 +520,12 @@ def _produce(archive: Path) -> dict[str, object]:
     )
     if float(jnp.linalg.norm(tangent)) == 0.0:
         raise RuntimeError("T-spline fixed-route derivative is zero.")
-    check_axis = np.linspace(0.037, 0.963, 11)
-    check_points = np.asarray([(u, v) for u in check_axis for v in check_axis])
-    source_check_route = source_prepared.prepare_query_route(check_points)
-    target_check_route = prepared.prepare_query_route(check_points)
-    coarse_error, _ = _solve_manufactured(source_prepared, source_check_route)
-    normalized_residual, solution = _solve_poisson(prepared)
-    manufactured_error, manufactured_solution = _solve_manufactured(
-        prepared, target_check_route
-    )
+    return tangent, difference
+
+
+def _prove_tspline_exchange_refusals(
+    model: BRepModel, archive: Path, /
+) -> dict[str, str]:
     refusals = {}
     for name, writer in (("step", write_step), ("iges", write_iges)):
         try:
@@ -519,25 +539,65 @@ def _produce(archive: Path) -> dict[str, object]:
             refusals[name] = error.refusal.message
         else:
             raise RuntimeError(f"{name} unexpectedly accepted a multi-piece T-spline.")
+    return refusals
+
+
+def _produce(archive: Path) -> dict[str, object]:
+    meshcore = require_meshcore()
+    contract = SpatialCoordinateContract.si()
+    surface = _source_patch()
+    model = _brep_model(surface, contract)
+    save_brep_archive(model, archive)
+    route, accepted, accepted_fidelity_id, renewed_fidelity_id = (
+        _prove_tspline_cad_source(model, contract)
+    )
+
+    source_prepared, prepared, source_coefficients, target_coefficients, transfer = (
+        _prepare_tspline_transfer(surface, archive)
+    )
+    query_points = np.asarray(((0.117, 0.223), (0.529, 0.681), (0.883, 0.347)))
+    source_route = source_prepared.prepare_query_route(query_points)
+    target_route = prepared.prepare_query_route(query_points)
+    source_geometry = source_prepared.evaluate_geometry_route(source_route).values
+    target_geometry = prepared.evaluate_geometry_route(target_route).values
+    np.testing.assert_allclose(target_geometry, source_geometry, rtol=2e-12, atol=2e-12)
+    source_values = source_prepared.evaluate_field_route(
+        "u", source_route, source_coefficients
+    )
+    target_values = prepared.evaluate_field_route("u", target_route, target_coefficients)
+    np.testing.assert_allclose(target_values, source_values, rtol=2e-12, atol=2e-12)
+    if float(jnp.ptp(source_values)) < 1e-4:
+        raise RuntimeError("T-spline transferred field is not meaningfully nonconstant.")
+    tangent, difference = _prove_tspline_route_derivative(prepared, target_route)
+    check_axis = np.linspace(0.037, 0.963, 11)
+    check_points = np.asarray([(u, v) for u in check_axis for v in check_axis])
+    source_check_route = source_prepared.prepare_query_route(check_points)
+    target_check_route = prepared.prepare_query_route(check_points)
+    coarse_error, _ = _solve_manufactured(source_prepared, source_check_route)
+    normalized_residual, solution = _solve_poisson(prepared)
+    manufactured_error, manufactured_solution = _solve_manufactured(
+        prepared, target_check_route
+    )
+    refusals = _prove_tspline_exchange_refusals(model, archive)
     return {
         "producer_pid": os.getpid(),
         "status": "passed",
-        "route": plan.route,
+        "route": route,
         "cad_source_revision": model.source_revision,
         "source_t_mesh_id": surface.source_mesh.mesh_id,
         "native_result": accepted,
-        "source_fidelity_certificate_id": certification.fidelity.certificate_id,
-        "source_fidelity_revalidation_id": fidelity.certificate_id,
-        "iga_cell_count": target_mesh.cell_count,
-        "iga_t_junction_count": target_mesh.t_junction_count,
-        "full_tensor_cell_count": full_tensor_count,
-        "exact_geometry_certificate_id": target_plan.exact_geometry_certificate.certificate_id,
+        "source_fidelity_certificate_id": accepted_fidelity_id,
+        "source_fidelity_revalidation_id": renewed_fidelity_id,
+        "iga_cell_count": transfer["iga_cell_count"],
+        "iga_t_junction_count": transfer["iga_t_junction_count"],
+        "full_tensor_cell_count": transfer["full_tensor_cell_count"],
+        "exact_geometry_certificate_id": transfer["exact_geometry_certificate_id"],
         "source_model_id": model.model_id,
         "source_definition_id": surface.source_definition_id,
-        "refinement_id": refinement.refinement_id,
-        "marked_cell_id": marked.cell_id,
-        "target_mesh_id": target_mesh.mesh_id,
-        "distant_cell_count": len(distant),
+        "refinement_id": transfer["refinement_id"],
+        "marked_cell_id": transfer["marked_cell_id"],
+        "target_mesh_id": transfer["target_mesh_id"],
+        "distant_cell_count": transfer["distant_cell_count"],
         "weighted_field_values": np.asarray(source_values).tolist(),
         "weighted_field_transfer_max_error": float(
             jnp.max(jnp.abs(target_values - source_values))

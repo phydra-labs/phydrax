@@ -131,7 +131,7 @@ def _smooth_evaluator(parameters: Any) -> Any:
     )
 
 
-def test_cosmology_dark_matter_inference_scenario_1() -> None:
+def test_smooth_fixed_grid_wave_jvp_matches_known_derivative() -> None:
     plan = SmoothFixedGridDarkMatterInferencePlan(
         _smooth_evaluator,
         jnp.asarray((3, 7)),
@@ -156,6 +156,9 @@ def test_cosmology_dark_matter_inference_scenario_1() -> None:
     np.testing.assert_allclose(result.jvp, jnp.asarray((2.0, -0.5)))
     np.testing.assert_allclose(result.finite_difference, result.jvp, atol=1e-8)
     assert bool(result.successful)
+
+
+def test_soliton_and_vortex_topology_products_refuse_gradients() -> None:
     plan = SmoothFixedGridDarkMatterInferencePlan(
         _smooth_evaluator,
         jnp.asarray((3, 7)),
@@ -170,6 +173,9 @@ def test_cosmology_dark_matter_inference_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="Topology-sensitive"):
         plan.sensitivity(jnp.asarray((2.0, 3.0)), jnp.asarray((1.0, 0.0)))
+
+
+def test_fixed_tape_score_and_common_random_difference_report_uncertainty() -> None:
     result = _stochastic_plan(1.0).sensitivity(
         jnp.asarray((2.0,)), jnp.asarray((1.0,)), epsilon=1e-4
     )
@@ -244,7 +250,7 @@ def _stochastic_plan(score_multiplier: Any, tape: Any = None) -> Any:
     )
 
 
-def test_cosmology_dark_matter_inference_scenario_2() -> None:
+def test_stochastic_sensitivity_flags_biased_score_estimator() -> None:
     result = _stochastic_plan(0.0).sensitivity(
         jnp.asarray((2.0,)), jnp.asarray((1.0,)), epsilon=1e-4
     )
@@ -253,6 +259,9 @@ def test_cosmology_dark_matter_inference_scenario_2() -> None:
     np.testing.assert_allclose(result.common_random_finite_difference, 1.0, atol=1e-10)
     assert bool(jnp.all(result.bias_flag))
     assert not bool(result.successful)
+
+
+def test_discrepancy_budget_preserves_decomposition_and_exact_standardization() -> None:
     layout = CoordinateLayout(("density", "dispersion"))
     coordinates = DarkMatterCoordinateContract(
         layout,

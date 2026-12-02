@@ -124,6 +124,68 @@ def _numeric_bank_id(control_points: object, weights: object, /) -> str:
     )
 
 
+def _certify_tspline_coefficient_realization(
+    exact_points: tuple[tuple[Fraction, ...], ...],
+    exact_weight_values: tuple[Fraction, ...],
+    control_values: np.ndarray,
+    weight_values: np.ndarray,
+    plans: tuple[ASTSTransferPlan, ...],
+    mesh_chain: tuple[TMesh2D, ...],
+    transfer_certificates: tuple[ASTSCertificate, ...],
+) -> tuple[tuple[tuple[Fraction, ...], ...], float]:
+    exact_points_current = exact_points
+    exact_weights_current = exact_weight_values
+    for index, plan in enumerate(plans):
+        homogeneous = plan.apply_exact_homogeneous_geometry(
+            exact_points_current, exact_weights_current
+        )
+        plan.verify_exact_homogeneous_geometry_preservation(
+            mesh_chain[index],
+            mesh_chain[index + 1],
+            exact_points_current,
+            exact_weights_current,
+            homogeneous,
+            source_certificate=transfer_certificates[index],
+            target_certificate=transfer_certificates[index + 1],
+        )
+        exact_weights_current = tuple(row[-1] for row in homogeneous)
+        exact_points_current = tuple(
+            tuple(value / weight for value in row[:-1])
+            for row, weight in zip(homogeneous, exact_weights_current, strict=True)
+        )
+    exact_homogeneous = tuple(
+        tuple(weight * value for value in point) + (weight,)
+        for point, weight in zip(exact_points_current, exact_weights_current, strict=True)
+    )
+    numeric_points = jnp.asarray(control_values, dtype=jnp.float64)
+    numeric_weights = jnp.asarray(weight_values, dtype=jnp.float64)
+    for plan in plans:
+        numeric_points, numeric_weights = plan.apply_homogeneous_geometry(
+            numeric_points, numeric_weights
+        )
+    numeric_homogeneous = np.concatenate(
+        (
+            np.asarray(numeric_points) * np.asarray(numeric_weights)[:, None],
+            np.asarray(numeric_weights)[:, None],
+        ),
+        axis=1,
+    )
+    if not np.all(np.isfinite(numeric_homogeneous)):
+        raise ValueError(
+            "Numerical T-spline homogeneous coefficients must remain finite."
+        )
+    errors = tuple(
+        abs(Fraction.from_float(float(numeric_homogeneous[row, column])) - value)
+        for row, values in enumerate(exact_homogeneous)
+        for column, value in enumerate(values)
+    )
+    maximum_error = max(errors, default=Fraction(0))
+    error_float = float(maximum_error)
+    if Fraction.from_float(error_float) < maximum_error:
+        error_float = nextafter(error_float, inf)
+    return exact_homogeneous, error_float
+
+
 @final
 class TSplineSurfacePatch(AbstractSurfacePatch):
     """One source-parametric ASTS surface backed by the shared spline substrate."""
@@ -350,58 +412,15 @@ class TSplineSurfacePatch(AbstractSurfacePatch):
             raise ValueError(
                 "Retained transfer certificates must cover their exact mesh chain."
             )
-        exact_points_current = exact_points
-        exact_weights_current = exact_weight_values
-        for index, plan in enumerate(plans):
-            homogeneous = plan.apply_exact_homogeneous_geometry(
-                exact_points_current, exact_weights_current
-            )
-            plan.verify_exact_homogeneous_geometry_preservation(
-                mesh_chain[index],
-                mesh_chain[index + 1],
-                exact_points_current,
-                exact_weights_current,
-                homogeneous,
-                source_certificate=transfer_certificates[index],
-                target_certificate=transfer_certificates[index + 1],
-            )
-            exact_weights_current = tuple(row[-1] for row in homogeneous)
-            exact_points_current = tuple(
-                tuple(value / weight for value in row[:-1])
-                for row, weight in zip(homogeneous, exact_weights_current, strict=True)
-            )
-        exact_homogeneous = tuple(
-            tuple(weight * value for value in point) + (weight,)
-            for point, weight in zip(
-                exact_points_current, exact_weights_current, strict=True
-            )
+        exact_homogeneous, error_float = _certify_tspline_coefficient_realization(
+            exact_points,
+            exact_weight_values,
+            control_values,
+            weight_values,
+            plans,
+            mesh_chain,
+            transfer_certificates,
         )
-        numeric_points = jnp.asarray(control_values, dtype=jnp.float64)
-        numeric_weights = jnp.asarray(weight_values, dtype=jnp.float64)
-        for plan in plans:
-            numeric_points, numeric_weights = plan.apply_homogeneous_geometry(
-                numeric_points, numeric_weights
-            )
-        numeric_homogeneous = np.concatenate(
-            (
-                np.asarray(numeric_points) * np.asarray(numeric_weights)[:, None],
-                np.asarray(numeric_weights)[:, None],
-            ),
-            axis=1,
-        )
-        if not np.all(np.isfinite(numeric_homogeneous)):
-            raise ValueError(
-                "Numerical T-spline homogeneous coefficients must remain finite."
-            )
-        errors = tuple(
-            abs(Fraction.from_float(float(numeric_homogeneous[row, column])) - value)
-            for row, values in enumerate(exact_homogeneous)
-            for column, value in enumerate(values)
-        )
-        maximum_error = max(errors, default=Fraction(0))
-        error_float = float(maximum_error)
-        if Fraction.from_float(error_float) < maximum_error:
-            error_float = nextafter(error_float, inf)
         exact_identity = _surface_definition_id(
             source_mesh_.mesh_id,
             mesh.mesh_id,

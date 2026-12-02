@@ -105,25 +105,22 @@ def materialize_operator_fields(
     bound: list[tuple[str, FunctionSamples]] = []
     for field in specs:
         if field.is_source:
-            assert field.source_name is not None
-            if field.source_name not in batch.inputs:
+            source_name = field._source_binding()
+            if source_name not in batch.inputs:
                 if field.required:
-                    raise KeyError(
-                        f"Missing required source field {field.source_name!r}."
-                    )
+                    raise KeyError(f"Missing required source field {source_name!r}.")
             else:
-                bound.append((field.name, batch.function_input(field.source_name)))
+                bound.append((field.name, batch.function_input(source_name)))
         if field.is_target:
-            assert field.query_name is not None
-            if field.query_name not in batch.queries:
+            query_name, _ = field._target_binding()
+            if query_name not in batch.queries:
                 if field.required:
-                    raise KeyError(f"Missing required query {field.query_name!r}.")
+                    raise KeyError(f"Missing required query {query_name!r}.")
             else:
-                bound.append((f"query:{field.name}", batch.query(field.query_name)))
-    if not bound or bound[0][1].topology is None:
+                bound.append((f"query:{field.name}", batch.query(query_name)))
+    first_topology = bound[0][1].topology if bound else None
+    if first_topology is None:
         raise ValueError("Named operator fields require attached native topology.")
-    first_topology = bound[0][1].topology
-    assert first_topology is not None
     if first_topology.entity != "node":
         raise ValueError("Named cochain fields must be represented by graph nodes.")
     for name, samples in bound:
@@ -144,10 +141,10 @@ def materialize_operator_fields(
     for field in specs:
         if not field.is_source:
             continue
-        assert field.source_name is not None
-        if field.source_name not in batch.inputs:
+        source_name = field._source_binding()
+        if source_name not in batch.inputs:
             continue
-        samples = batch.function_input(field.source_name)
+        samples = batch.function_input(source_name)
         if samples.values is None:
             raise ValueError(f"Source field {field.name!r} has no sampled values.")
         nodes[f"field:{field.name}"] = scatter_operator_graph_entities(

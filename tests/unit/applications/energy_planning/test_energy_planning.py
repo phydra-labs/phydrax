@@ -29,7 +29,7 @@ def _single(
     )
 
 
-def test_energy_planning_scenario_1() -> None:
+def test_unrelated_energy_basis_cannot_authorize_converter_energy_creation() -> None:
     from phydrax.units import KILOGRAM
 
     with pytest.raises(ValueError):
@@ -57,6 +57,9 @@ def test_energy_planning_scenario_1() -> None:
                 ),
             ),
         )
+
+
+def test_energy_charge_and_discharge_capacities_are_independent() -> None:
     results = []
     # Each case activates a different physical limit, without imposing E = P * dt.
     for energy, charge, discharge in ((0.5, 3.0, 3.0), (3.0, 0.2, 3.0), (3.0, 3.0, 0.3)):
@@ -75,6 +78,9 @@ def test_energy_planning_scenario_1() -> None:
             np.diff(inventory), (charging - discharging) * (2.0, 1.0), atol=2e-5
         )
     np.testing.assert_allclose(results, (0.5, 0.4, 0.3), atol=2e-5)
+
+
+def test_exact_storage_does_not_create_negative_price_loss_cycles() -> None:
     store = ep.Inventory(
         "battery",
         "bus",
@@ -103,7 +109,7 @@ def _solve(spec: Any, **kwargs: Any) -> Any:
     return compiled, solution
 
 
-def test_energy_planning_scenario_2() -> None:
+def test_physical_retention_and_irregular_duration_ignore_accounting_weights() -> None:
     chronology = ep.Chronology(
         (ep.Horizon("day", (0.5, 2.0), multiplicity=200, probability=0.25, year=3),),
         discount_rate=0.1,
@@ -126,6 +132,9 @@ def test_energy_planning_scenario_2() -> None:
     np.testing.assert_allclose(
         chronology.objective_weight, np.asarray((0.5, 2.0)) * 50 / 1.1**3
     )
+
+
+def test_fixed_free_periodic_and_linked_terminal_inventory() -> None:
     fixed = ep.Inventory(
         "battery", "bus", 2.0, 2.0, 2.0, (ep.InventoryBoundary("day", target=1.0),)
     )
@@ -175,6 +184,9 @@ def test_energy_planning_scenario_2() -> None:
     np.testing.assert_allclose(
         linked_solution.plan.values("inventory/battery/state/use"), (1, 0), atol=2e-5
     )
+
+
+def test_vintage_retirement_is_distinct_from_financial_lifetime() -> None:
     chronology = ep.Chronology(
         (
             ep.Horizon("build-year", (1,), year=0),
@@ -344,7 +356,7 @@ def test_scenario_contracts() -> None:
     )
 
 
-def test_energy_planning_scenario_3() -> None:
+def test_build_and_commitment_use_exact_native_integer_decisions() -> None:
     spec = ep.EnergySystem(
         ep.Chronology((ep.Horizon("day", (1, 1)),)),
         (ep.Carrier("electricity"),),
@@ -381,6 +393,9 @@ def test_energy_planning_scenario_3() -> None:
     np.testing.assert_allclose(solution.plan.values("startup/plant"), (0, 1), atol=2e-5)
     np.testing.assert_allclose(solution.plan.values("build/build"), (1,), atol=2e-5)
     np.testing.assert_allclose(solution.replay.cost, 6, atol=2e-4)
+
+
+def test_replay_detects_corrupted_inventory_balance_and_reported_cost() -> None:
     compiled, solution = _solve(ep.electricity_heat_storage_example())
     damaged = tuple(
         ep.EnergyDispatch(entry.name, entry.values + 0.2)
@@ -406,6 +421,9 @@ def test_energy_planning_scenario_3() -> None:
             compiled.spec, ep.EnergyPlan(damaged, solution.plan.objective)
         ).failures
     )
+
+
+def test_marginal_prices_remove_duration_weights_discount_and_solver_scaling() -> None:
     chronology = ep.Chronology(
         (ep.Horizon("day", (0.5, 2), multiplicity=7, probability=0.2, year=2),),
         discount_rate=0.1,
@@ -426,7 +444,7 @@ def test_energy_planning_scenario_3() -> None:
     assert not solution.prices.unique
 
 
-def test_energy_planning_scenario_4() -> None:
+def test_multioutput_hydrogen_and_explicit_heat_pump_energy_closure() -> None:
     _, solution = _solve(ep.electricity_hydrogen_example())
     np.testing.assert_allclose(
         solution.plan.values("converter/fuel-cell")[1], 1, atol=2e-5
@@ -442,6 +460,9 @@ def test_energy_planning_scenario_4() -> None:
     )
     with pytest.raises(ValueError, match="environmental"):
         ep.EnergySystem(spec.chronology, spec.carriers, spec.points, converters=(bad,))
+
+
+def test_strict_balance_requires_explicit_unserved_or_spill() -> None:
     spec = ep.EnergySystem(
         ep.Chronology((ep.Horizon("day", (1,)),)),
         (ep.Carrier("electricity"),),
@@ -452,6 +473,9 @@ def test_energy_planning_scenario_4() -> None:
     _, solution = _solve(spec)
     np.testing.assert_allclose(solution.plan.values("unserved/load"), (1,), atol=2e-5)
     np.testing.assert_allclose(solution.replay.cost, 102, atol=2e-4)
+
+
+def test_quadratic_dispatch_has_physical_cost_and_continuous_prices() -> None:
     spec = ep.EnergySystem(
         ep.Chronology((ep.Horizon("day", (1,)),)),
         (ep.Carrier("electricity"),),

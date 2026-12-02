@@ -88,6 +88,16 @@ def _event_finite(array: Array, event_shape: tuple[int, ...]) -> Array:
     )
 
 
+def _state_space_case_key(root_key: PRNGKey, namespace: str, case_id: str, /) -> Array:
+    _name(namespace, owner="namespace")
+    _name(case_id, owner="case_id")
+    digest = hashlib.sha256(f"{namespace}\0{case_id}".encode()).digest()
+    return jr.fold_in(
+        jr.fold_in(root_key, int.from_bytes(digest[:4], "little")),
+        int.from_bytes(digest[4:8], "little"),
+    )
+
+
 def state_space_key(
     root_key: PRNGKey,
     namespace: str,
@@ -98,13 +108,7 @@ def state_space_key(
     member: ArrayLike = 0,
 ) -> Array:
     """Derive a stable state-space key from semantic identities, not batch position."""
-    _name(namespace, owner="namespace")
-    _name(case_id, owner="case_id")
-    digest = hashlib.sha256(f"{namespace}\0{case_id}".encode()).digest()
-    first = int.from_bytes(digest[:4], "little")
-    second = int.from_bytes(digest[4:8], "little")
-    key = jr.fold_in(root_key, first)
-    key = jr.fold_in(key, second)
+    key = _state_space_case_key(root_key, namespace, case_id)
     key = jr.fold_in(key, jnp.asarray(step, dtype=jnp.uint32))
     return jr.fold_in(key, jnp.asarray(member, dtype=jnp.uint32))
 
@@ -560,10 +564,10 @@ class AbstractTransitionKernel(AbstractComponentSlot):
 class CallableTransitionKernel(AbstractTransitionKernel, NonTrainableState):
     sample_fn: Callable[
         [Array, Array, Array, Array, StateSpaceStepContext], Array | TransitionSample
-    ] = eqx.field(static=True)
+    ] = fixed_field()
     log_prob_fn: (
         Callable[[Array, Array, Array, Array, StateSpaceStepContext], Array] | None
-    ) = eqx.field(static=True)
+    ) = fixed_field()
     state_shape: tuple[int, ...] = eqx.field(static=True)
     process_id: str = eqx.field(static=True)
     approximation_id: str = eqx.field(static=True)

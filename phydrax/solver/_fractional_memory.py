@@ -136,13 +136,17 @@ def solve_caputo_fractional(
         .set(problem.initial_state)
     )
     normalization = jsp.special.gamma(problem.order + 1.0)
+    initial_derivative = None
+    if problem.order_interval == 2:
+        initial_derivative = problem.initial_derivative
+        if initial_derivative is None:
+            raise ValueError("orders above one require initial_derivative.")
 
     def outer(index: Array, state_buffer: Array) -> Array:
         target = grid[index]
         base = problem.initial_state
-        if problem.order_interval == 2:
-            assert problem.initial_derivative is not None
-            base = base + (target - problem.t0) * problem.initial_derivative
+        if initial_derivative is not None:
+            base = base + (target - problem.t0) * initial_derivative
 
         def inner(source_index: Array, total: Array) -> Array:
             def contribute(accumulator: Array) -> Array:

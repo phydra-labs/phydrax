@@ -37,7 +37,7 @@ def _interface(*, orientation: Any = None) -> Any:
     )
 
 
-def test_multiblock_fd_scenario_1() -> None:
+def test_conforming_multiblock_topology_certifies_physical_trace_coincidence() -> None:
     left = _block(((0.0, 0.0), (0.5, 1.0)))
     right = _block(((0.5, 0.0), (1.0, 1.0)))
     prepared = phx.discretization.MultiblockGridPlan(
@@ -51,6 +51,9 @@ def test_multiblock_fd_scenario_1() -> None:
     assert report.conforming
     assert report.geometry_residual < 1e-14
     assert prepared.block("left").prepared_id == left.prepared_id
+
+
+def test_reflected_tangential_orientation_aligns_reversed_mapped_block() -> None:
     left_reference = _block(((0.0, 0.0), (1.0, 1.0)), shape=(17, 17))
     right_reference = _block(((0.0, 0.0), (1.0, 1.0)), shape=(17, 17))
     left = phx.discretization.MappedTensorGridPlan(
@@ -80,6 +83,9 @@ def test_multiblock_fd_scenario_1() -> None:
 
     assert prepared.interface_reports[0].passed
     assert prepared.interface_reports[0].geometry_residual < 2e-12
+
+
+def test_nonconforming_nested_interface_and_norm_compatible_mortar() -> None:
     left = _block(((0.0, 0.0), (0.5, 1.0)), shape=(33, 9))
     right = _block(((0.5, 0.0), (1.0, 1.0)), shape=(33, 17))
     prepared = phx.discretization.MultiblockGridPlan(
@@ -112,6 +118,9 @@ def test_multiblock_fd_scenario_1() -> None:
         rtol=2e-12,
         atol=2e-12,
     )
+
+
+def test_nonconforming_multiblock_sat_uses_norm_adjoint_mortar_transfer() -> None:
     left_grid = _block(((0.0, 0.0), (0.5, 1.0)), shape=(33, 9))
     right_grid = _block(((0.5, 0.0), (1.0, 1.0)), shape=(33, 17))
     multiblock = phx.discretization.MultiblockGridPlan(
@@ -156,7 +165,7 @@ def test_multiblock_fd_scenario_1() -> None:
     np.testing.assert_allclose(energy_rate, 0.0, rtol=0.0, atol=2e-9)
 
 
-def test_multiblock_fd_scenario_2() -> None:
+def test_multiblock_sat_central_flux_conserves_energy_and_upwind_dissipates() -> None:
     left_grid = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformAxisSpec(33),),
         axis_names=("x",),
@@ -218,6 +227,9 @@ def test_multiblock_fd_scenario_2() -> None:
 
     np.testing.assert_allclose(rates[0], 0.0, rtol=0.0, atol=2e-10)
     assert rates[1] < rates[0]
+
+
+def test_duplicate_physical_face_connections_are_rejected() -> None:
     left = _block(((0.0, 0.0), (0.5, 1.0)))
     right = _block(((0.5, 0.0), (1.0, 1.0)))
 

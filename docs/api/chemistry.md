@@ -249,3 +249,11 @@ Variable-cell NEB is not provided. See
 ::: phydrax.chemistry.interchange.electronic_calculation_to_qcschema
 
 ::: phydrax.chemistry.interchange.electronic_evaluation_from_qcschema
+
+Reaction networks prepare one Taylor exponential action for their generator. The
+result exposes per-time action status and numerical diagnostics in addition to
+population positivity and conservation. Times need not be sorted or unique.
+
+Spectral profiles use a finite `max_workspace_bytes` for line broadening. A
+single line that cannot fit is refused; pure line shapes use only their active
+width for the grid-resolution decision.

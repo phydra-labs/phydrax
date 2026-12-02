@@ -89,7 +89,7 @@ def test_kernel_families_are_adjoint_deterministic_and_fixed_route_differentiabl
         assert jnp.isfinite(tangent)
 
 
-def test_marker_flow_closure_scenario_1() -> None:
+def test_nonuniform_cartesian_transfer_reproduces_affine_velocity() -> None:
     grid = phx.discretization.TensorGridPlan(
         (
             phx.discretization.NonuniformCellAxisSpec(
@@ -122,6 +122,9 @@ def test_marker_flow_closure_scenario_1() -> None:
 
     assert relation.successful
     assert jnp.allclose(gathered, expected, atol=1.0e-10)
+
+
+def test_bounded_truncated_support_fails_closed() -> None:
     grid = phx.discretization.TensorGridPlan(
         tuple(phx.discretization.UniformCellAxisSpec(6) for _ in range(2)),
         axis_names=("x", "y"),
@@ -138,6 +141,9 @@ def test_marker_flow_closure_scenario_1() -> None:
 
     assert not relation.successful
     assert jnp.any(relation.support_truncated)
+
+
+def test_exact_coupling_honors_inflow_outflow_boundary_descriptor() -> None:
     grid = phx.discretization.TensorGridPlan(
         tuple(phx.discretization.UniformCellAxisSpec(5) for _ in range(2)),
         axis_names=("x", "y"),
@@ -208,7 +214,7 @@ def test_marker_flow_closure_scenario_1() -> None:
     assert dfib_diagnostics.successful
 
 
-def test_marker_flow_closure_scenario_2() -> None:
+def test_nonzero_exact_core_qualifies_in_two_and_three_dimensions() -> None:
     for dimension in (2, 3):
         names = tuple("xyz"[:dimension])
         grid = phx.discretization.TensorGridPlan(
@@ -246,6 +252,9 @@ def test_marker_flow_closure_scenario_2() -> None:
         assert result.marker_rank_certified
         assert jnp.linalg.norm(result.divergence_after) < 1.0e-8
         assert jnp.linalg.norm(result.marker_slip) < 1.0e-8
+
+
+def test_composite_projection_enforces_compatible_constraint() -> None:
     space = phx.linalg.ArraySpace((2,))
     identity = phx.linalg.FunctionLinearOperator(
         lambda value: value,
@@ -284,6 +293,9 @@ def test_marker_flow_closure_scenario_2() -> None:
     assert result.accepted
     assert jnp.allclose(result.velocity, 0.0, atol=1.0e-9)
     assert result.divergence_norm < 1.0e-9
+
+
+def test_mapped_composite_and_distributed_transfers_preserve_virtual_work() -> None:
     finite_volume, operators, _ = _periodic_mac()
     position = jnp.asarray([[0.31, 0.37], [0.63, 0.58]])
     markers = _markers(position)
@@ -376,7 +388,7 @@ def test_marker_flow_closure_scenario_2() -> None:
     assert jnp.all(multi_rank.owner_mask(0) | multi_rank.owner_mask(1))
 
 
-def test_marker_flow_closure_scenario_3() -> None:
+def test_geometry_epochs_lubrication_and_qualification_contracts() -> None:
     atlas = phx.geometry.circle_boundary_atlas(
         jnp.asarray([0.5, 0.5]),
         jnp.asarray(0.2),
@@ -463,6 +475,9 @@ def test_marker_flow_closure_scenario_3() -> None:
     assert jnp.all(lubrication.dissipation_rate >= 0.0)
     assert jnp.isclose(order, 2.0)
     assert qualified.successful
+
+
+def test_periodic_dfib_preserves_divergence_free_no_slip_state() -> None:
     finite_volume, operators, boundaries = _periodic_mac(count=6)
     position = jnp.asarray([[0.31, 0.37], [0.63, 0.58]])
     markers = _markers(position)
@@ -491,6 +506,9 @@ def test_marker_flow_closure_scenario_3() -> None:
     assert result.accepted
     assert result.divergence_norm < 1.0e-9
     assert result.slip_norm < 1.0e-9
+
+
+def test_deformable_contact_residual_uses_canonical_participant_transpose() -> None:
     contact = phx.applications.contact
     collision = phx.discretization.contact
     query_space = phx.linalg.ArraySpace((1, 2), dtype=np.float64)
@@ -566,7 +584,9 @@ def test_marker_flow_closure_scenario_3() -> None:
     assert residual.residual[0, 1] < 0.0
 
 
-def test_marker_flow_closure_scenario_4() -> None:
+def test_sharp_projection_and_variable_density_stage_inverse_preserve_zero_state() -> (
+    None
+):
     finite_volume, operators, boundaries = _periodic_mac(count=4)
     zero = tuple(jnp.zeros(layout.shape) for layout in finite_volume.face_layouts)
     one = tuple(jnp.ones(layout.shape) for layout in finite_volume.face_layouts)
@@ -676,6 +696,9 @@ def test_marker_flow_closure_scenario_4() -> None:
     assert selector.plan is interface
     assert operators.velocity_space.inner(one, viscous_action) > 0.0
     assert jnp.allclose(traction.force, jnp.asarray([-0.1, 0.0]))
+
+
+def test_overdamped_fib_matches_free_diffusion_covariance() -> None:
     space = phx.linalg.ArraySpace((2048,))
     identity = phx.linalg.FunctionLinearOperator(
         lambda value: value,
@@ -712,6 +735,9 @@ def test_marker_flow_closure_scenario_4() -> None:
 
     assert result.accepted
     assert jnp.abs(variance - 2.0 * step) / (2.0 * step) < 0.15
+
+
+def test_marker_trajectory_rejects_nonfinite_accepted_state() -> None:
     trajectory = phx.solver.MarkerFlowTrajectoryAdapter(
         lambda state, step, _event, _counter, _route: (
             jnp.asarray(jnp.nan),

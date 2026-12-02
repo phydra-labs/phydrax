@@ -1067,6 +1067,32 @@ def admit_prepared_strand_displacement_csv(
     trace_source_ids = tuple(
         sorted((*raw_source_ids, prepared_trace_manifest.manifest_id))
     )
+    traces_ = _decode_admitted_trace_wells(
+        source, wells, grouped, case_order, raw_source_ids, trace_source_ids
+    )
+    return StrandDisplacementAdmission(
+        source,
+        traces_,
+        canonical_fingerprint(
+            {
+                "kind": "prepared-strand-displacement-csv-admission",
+                "source": source.manifest_id,
+                "prepared_trace_manifest": prepared_trace_manifest.manifest_id,
+                "traces": [trace.trace_id for trace in traces_],
+            }
+        ),
+    )
+
+
+def _decode_admitted_trace_wells(
+    source: StrandDisplacementSourceManifest,
+    wells: Mapping[str, StrandDisplacementWellManifest],
+    grouped: Mapping[str, list[dict[str, str]]],
+    case_order: Sequence[str],
+    raw_source_ids: tuple[str, ...],
+    trace_source_ids: tuple[str, ...],
+) -> tuple[FluorescenceTimeTrace, ...]:
+    """Check existing per-well measurements against admitted source records."""
     traces: list[FluorescenceTimeTrace] = []
     seen_wells: set[str] = set()
     for case_id in case_order:
@@ -1145,33 +1171,7 @@ def admit_prepared_strand_displacement_csv(
             raise ValueError(
                 "Prepared trace saturation threshold disagrees with its source well."
             )
-        times: list[float] = []
-        intensities: list[float] = []
-        saturated: list[bool] = []
-        for row in case_rows:
-            time = float(row["time_seconds"])
-            if not math.isfinite(time):
-                raise ValueError("Prepared trace times must be finite.")
-            state = row["saturation_state"]
-            if state == "observed":
-                value = float(row["intensity"])
-                if not math.isfinite(value):
-                    raise ValueError("Observed prepared fluorescence must be finite.")
-                is_saturated = False
-            elif state == "right-censored":
-                if row["intensity"] != "" or threshold is None:
-                    raise ValueError(
-                        "Right-censored fluorescence must be blank and have a threshold."
-                    )
-                value = float("nan")
-                is_saturated = True
-            else:
-                raise ValueError(
-                    "Prepared saturation_state must be observed or right-censored."
-                )
-            times.append(time)
-            intensities.append(value)
-            saturated.append(is_saturated)
+        times, intensities, saturated = _decode_trace_measurements(case_rows, threshold)
         traces.append(
             FluorescenceTimeTrace(
                 case_id,
@@ -1200,19 +1200,40 @@ def admit_prepared_strand_displacement_csv(
                 ),
             )
         )
-    traces_ = tuple(traces)
-    return StrandDisplacementAdmission(
-        source,
-        traces_,
-        canonical_fingerprint(
-            {
-                "kind": "prepared-strand-displacement-csv-admission",
-                "source": source.manifest_id,
-                "prepared_trace_manifest": prepared_trace_manifest.manifest_id,
-                "traces": [trace.trace_id for trace in traces_],
-            }
-        ),
-    )
+    return tuple(traces)
+
+
+def _decode_trace_measurements(
+    rows: Sequence[Mapping[str, str]], threshold: float | None
+) -> tuple[list[float], list[float], list[bool]]:
+    times: list[float] = []
+    intensities: list[float] = []
+    saturated: list[bool] = []
+    for row in rows:
+        time = float(row["time_seconds"])
+        if not math.isfinite(time):
+            raise ValueError("Prepared trace times must be finite.")
+        state = row["saturation_state"]
+        if state == "observed":
+            value = float(row["intensity"])
+            if not math.isfinite(value):
+                raise ValueError("Observed prepared fluorescence must be finite.")
+            is_saturated = False
+        elif state == "right-censored":
+            if row["intensity"] != "" or threshold is None:
+                raise ValueError(
+                    "Right-censored fluorescence must be blank and have a threshold."
+                )
+            value = float("nan")
+            is_saturated = True
+        else:
+            raise ValueError(
+                "Prepared saturation_state must be observed or right-censored."
+            )
+        times.append(time)
+        intensities.append(value)
+        saturated.append(is_saturated)
+    return times, intensities, saturated
 
 
 def prepare_strand_displacement_cohort(

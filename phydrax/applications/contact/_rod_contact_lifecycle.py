@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from enum import IntEnum
 from math import isfinite
 from typing import Any
@@ -830,9 +830,7 @@ def _objective_tangent_basis(
     return np.stack((first, second), axis=-1)
 
 
-def _ordered_rows(
-    keys: np.ndarray, capacity: int, /
-) -> np.ndarray:
+def _ordered_rows(keys: np.ndarray, capacity: int, /) -> np.ndarray:
     return np.argsort(keys, kind="stable")[:capacity]
 
 
@@ -1103,7 +1101,12 @@ def _pack_plane_witnesses(
             )
         ).astype(np.int64)
         ordered = [
-            (records[index][0], records[index][1], int(axial_slots[index]), int(keys[index]))
+            (
+                records[index][0],
+                records[index][1],
+                int(axial_slots[index]),
+                int(keys[index]),
+            )
             for index in _ordered_rows(keys, capacity)
         ]
     else:
@@ -1148,7 +1151,9 @@ def _pack_plane_witnesses(
         axis = positions[edge[1]] - positions[edge[0]]
         axis_norm = float(np.linalg.norm(axis))
         finite_ = bool(
-            np.all(np.isfinite(distances)) and np.all(np.isfinite(axis)) and axis_norm > 0.0
+            np.all(np.isfinite(distances))
+            and np.all(np.isfinite(axis))
+            and axis_norm > 0.0
         )
         indices[slot] = (edge[0], edge[1], -1, -1)
         left_features[slot] = edge_features[edge_index]
@@ -1358,27 +1363,28 @@ def _merge_witnesses(
     )
 
 
-def _search_rod_capsules(
+def _rod_edge_candidates(
     prepared: PreparedRodContactSearch,
-    positions: ArrayLike,
-    end_positions: ArrayLike | None,
+    start: np.ndarray,
+    end: np.ndarray,
+    swept: bool,
+    edges: np.ndarray,
+    feature_ids: np.ndarray,
+    participants: np.ndarray,
+    static: np.ndarray,
+    extents: np.ndarray,
     /,
-) -> RodContactSearchResult:
-    start = np.asarray(positions)
-    if not np.issubdtype(start.dtype, np.floating):
-        start = start.astype(np.float64)
-    end = start if end_positions is None else np.asarray(end_positions, dtype=start.dtype)
-    swept = end_positions is not None
-    expected = (prepared.surface_plan.vertex_count, 3)
-    if start.shape != expected or end.shape != expected:
-        raise ValueError(f"Rod contact positions must have shape {expected}.")
-    if np.any(~np.isfinite(start)) or np.any(~np.isfinite(end)):
-        raise ValueError("Rod contact positions must be finite.")
-    edges = np.asarray(prepared.edges, dtype=np.int32)
-    feature_ids = np.asarray(prepared.edge_feature_ids, dtype=np.int64)
-    participants = np.asarray(prepared.edge_participant_ids, dtype=np.int64)
-    static = np.asarray(prepared.edge_static_mask, dtype=np.bool_)
-    extents = np.asarray(prepared.edge_contact_extent, dtype=start.dtype)
+) -> tuple[
+    list[tuple[int, int]],
+    int,
+    int,
+    int,
+    int,
+    int,
+    int,
+    RodContactSearchFailure,
+    np.ndarray,
+]:
     start_segments = start[edges]
     end_segments = end[edges]
     expansion = extents + 0.5 * prepared.plan.activation_distance
@@ -1460,6 +1466,32 @@ def _search_rod_capsules(
             )
             if distance <= threshold:
                 pair_records.append((first, second))
+    return (
+        pair_records,
+        adjacency_filtered,
+        policy_filtered,
+        aabb_tests,
+        narrow_tests,
+        traversal_visits,
+        tree_depth,
+        failure,
+        allowed_pairs,
+    )
+
+
+def _rod_plane_candidates(
+    prepared: PreparedRodContactSearch,
+    start: np.ndarray,
+    end: np.ndarray,
+    edges: np.ndarray,
+    participants: np.ndarray,
+    static: np.ndarray,
+    extents: np.ndarray,
+    allowed_pairs: np.ndarray,
+    policy_filtered: int,
+    narrow_tests: int,
+    /,
+) -> tuple[list[tuple[int, int]], int, int]:
     plane_records: list[tuple[int, int]] = []
     for plane_index, plane in enumerate(prepared.planes):
         normal = np.asarray(plane.unit_normal, dtype=start.dtype)
@@ -1499,6 +1531,55 @@ def _search_rod_capsules(
             narrow_tests += 1
             if signed <= threshold:
                 plane_records.append((edge_index, plane_index))
+    return plane_records, policy_filtered, narrow_tests
+
+
+def _search_rod_capsules(
+    prepared: PreparedRodContactSearch,
+    positions: ArrayLike,
+    end_positions: ArrayLike | None,
+    /,
+) -> RodContactSearchResult:
+    start = np.asarray(positions)
+    if not np.issubdtype(start.dtype, np.floating):
+        start = start.astype(np.float64)
+    end = start if end_positions is None else np.asarray(end_positions, dtype=start.dtype)
+    swept = end_positions is not None
+    expected = (prepared.surface_plan.vertex_count, 3)
+    if start.shape != expected or end.shape != expected:
+        raise ValueError(f"Rod contact positions must have shape {expected}.")
+    if np.any(~np.isfinite(start)) or np.any(~np.isfinite(end)):
+        raise ValueError("Rod contact positions must be finite.")
+    edges = np.asarray(prepared.edges, dtype=np.int32)
+    feature_ids = np.asarray(prepared.edge_feature_ids, dtype=np.int64)
+    participants = np.asarray(prepared.edge_participant_ids, dtype=np.int64)
+    static = np.asarray(prepared.edge_static_mask, dtype=np.bool_)
+    extents = np.asarray(prepared.edge_contact_extent, dtype=start.dtype)
+    (
+        pair_records,
+        adjacency_filtered,
+        policy_filtered,
+        aabb_tests,
+        narrow_tests,
+        traversal_visits,
+        tree_depth,
+        failure,
+        allowed_pairs,
+    ) = _rod_edge_candidates(
+        prepared, start, end, swept, edges, feature_ids, participants, static, extents
+    )
+    plane_records, policy_filtered, narrow_tests = _rod_plane_candidates(
+        prepared,
+        start,
+        end,
+        edges,
+        participants,
+        static,
+        extents,
+        allowed_pairs,
+        policy_filtered,
+        narrow_tests,
+    )
     edge_edge, pair_witnesses, pair_failure = _pack_witnesses(
         prepared, start, pair_records, failure
     )
@@ -1511,8 +1592,8 @@ def _search_rod_capsules(
     overflow = pair_overflow + plane_overflow
     if overflow and failure == RodContactSearchFailure.NONE:
         failure = RodContactSearchFailure.CAPACITY_OVERFLOW
-    contact_extents, plane_normals, plane_offsets, geometry_valid = (
-        scene_route_geometry(prepared.scene, jnp.dtype(start.dtype))
+    contact_extents, plane_normals, plane_offsets, geometry_valid = scene_route_geometry(
+        prepared.scene, jnp.dtype(start.dtype)
     )
     if not bool(geometry_valid) and failure == RodContactSearchFailure.NONE:
         failure = RodContactSearchFailure.INVALID_ROUTE_GEOMETRY
@@ -1550,9 +1631,7 @@ def _search_rod_capsules(
         reference_positions=jnp.asarray(start),
         coverage_lower=jnp.asarray(np.minimum(start, end)),
         coverage_upper=jnp.asarray(np.maximum(start, end)),
-        envelope_radius=jnp.asarray(
-            0.5 * prepared.plan.activation_distance, dtype=dtype
-        ),
+        envelope_radius=jnp.asarray(0.5 * prepared.plan.activation_distance, dtype=dtype),
         lower_time=jnp.asarray(0.0, dtype=dtype),
         upper_time=jnp.asarray(1.0, dtype=dtype),
         revision=jnp.asarray(0, dtype=jnp.int64),
@@ -1807,6 +1886,48 @@ def _plane_gap_at_fraction(
     return float(np.min(signed)) - radius
 
 
+def _certify_rod_contact_witness(
+    plan: RodContactCCDPlan,
+    gap_action: Callable[[float], float],
+    speed: float,
+    position_dtype: np.dtype[np.floating],
+    admitted_initial_plane: bool | np.bool_,
+) -> tuple[float, float, bool, int, int, float]:
+    """Bound one witness path, reporting safe/impact fractions and actual work."""
+    time = 0.0
+    gap = gap_action(time)
+    if admitted_initial_plane and gap <= plan.distance_tolerance:
+        end_gap = gap_action(1.0)
+        minimum_gap = min(np.inf, gap, end_gap)
+        if end_gap >= -plan.distance_tolerance:
+            return 1.0, np.inf, False, 0, 2, minimum_gap
+        return 0.0, time, False, 0, 2, minimum_gap
+    minimum_gap = min(np.inf, gap)
+    if gap <= plan.distance_tolerance:
+        return 0.0, time, False, 0, 1, minimum_gap
+    if speed <= np.finfo(position_dtype).eps:
+        return 1.0, np.inf, False, 0, 1, minimum_gap
+
+    safe_time = 0.0
+    evaluations = 1
+    for iteration in range(1, plan.maximum_iterations + 1):
+        certified_increment = max((gap - plan.distance_tolerance) / speed, 0.0)
+        if certified_increment >= 1.0 - time:
+            return 1.0, np.inf, False, iteration, evaluations, minimum_gap
+        increment = plan.safety_fraction * certified_increment
+        next_time = time + increment
+        if next_time <= time:
+            return safe_time, np.inf, True, iteration, evaluations, minimum_gap
+        safe_time = time
+        time += increment
+        gap = gap_action(time)
+        evaluations += 1
+        minimum_gap = min(minimum_gap, gap)
+        if gap <= plan.distance_tolerance:
+            return safe_time, time, False, iteration, evaluations, minimum_gap
+    return safe_time, np.inf, True, plan.maximum_iterations, evaluations, minimum_gap
+
+
 def _rod_contact_ccd(
     plan: RodContactCCDPlan,
     search: PreparedRodContactSearch,
@@ -1921,54 +2042,23 @@ def _rod_contact_ccd(
                 fraction,
             )
         maximum_speed = max(maximum_speed, speed)
-        time = 0.0
-        safe_time = 0.0
-        gap = gap_action(time)
-        evaluations += 1
-        minimum_gap = min(minimum_gap, gap)
-        pair_impact = False
-        supported_initial_plane = (
-            int(route_keys[slot]) in supported_plane_route_keys
-            and stencil_kinds[slot] == int(ContactStencilKind.EDGE_PLANE)
-            and gap <= plan.distance_tolerance
+        safe_time, impact_time, prefix, iterations, work, witness_gap = (
+            _certify_rod_contact_witness(
+                plan,
+                gap_action,
+                speed,
+                start.dtype,
+                int(route_keys[slot]) in supported_plane_route_keys
+                and stencil_kinds[slot] == int(ContactStencilKind.EDGE_PLANE),
+            )
         )
-        if supported_initial_plane:
-            end_gap = gap_action(1.0)
-            evaluations += 1
-            minimum_gap = min(minimum_gap, end_gap)
-            if end_gap >= -plan.distance_tolerance:
-                safe_time = 1.0
-            else:
-                pair_impact = True
-        elif gap <= plan.distance_tolerance:
-            pair_impact = True
-        elif speed <= np.finfo(start.dtype).eps:
-            safe_time = 1.0
-        else:
-            for _ in range(plan.maximum_iterations):
-                total_iterations += 1
-                certified_increment = max((gap - plan.distance_tolerance) / speed, 0.0)
-                if certified_increment >= 1.0 - time:
-                    safe_time = 1.0
-                    break
-                increment = plan.safety_fraction * certified_increment
-                next_time = time + increment
-                if next_time <= time:
-                    any_prefix = True
-                    break
-                safe_time = time
-                time += increment
-                gap = gap_action(time)
-                evaluations += 1
-                minimum_gap = min(minimum_gap, gap)
-                if gap <= plan.distance_tolerance:
-                    pair_impact = True
-                    break
-            else:
-                any_prefix = True
+        total_iterations += iterations
+        evaluations += work
+        any_prefix |= prefix
+        minimum_gap = min(minimum_gap, witness_gap)
         global_safe = min(global_safe, safe_time)
-        if pair_impact and time < earliest_impact:
-            earliest_impact = time
+        if impact_time < earliest_impact:
+            earliest_impact = impact_time
             impact_key = int(route_keys[slot])
     if not np.any(active):
         minimum_gap = np.inf
@@ -2520,9 +2610,7 @@ def _apply_composite_response(
         update = block.inverse_mass_operator.mv(effort)
         local_update = block.velocity_operator.mv(update)
         contact_power = contact_dual.pair(accepted, local_update)
-        generalized_power = DualSpace(block.velocity_operator.source).pair(
-            effort, update
-        )
+        generalized_power = DualSpace(block.velocity_operator.source).pair(effort, update)
         residuals.append(jnp.abs(contact_power - generalized_power))
         scales.append(
             jnp.maximum(

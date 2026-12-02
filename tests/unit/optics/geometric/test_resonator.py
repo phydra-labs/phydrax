@@ -69,7 +69,7 @@ def _canonical_rotation(angle: Any) -> Any:
     return jnp.block([[transverse, zero], [zero, transverse]])
 
 
-def test_resonator_scenario_1() -> None:
+def test_affine_map_composition_recovers_analytic_closed_orbit() -> None:
     first_jacobian = _stable_map(phases=(0.19, 0.31), curvatures=(1.2, 0.8))
     second_jacobian = _stable_map(phases=(0.23, 0.17), curvatures=(1.2, 0.8))
     round_trip = second_jacobian @ first_jacobian
@@ -106,6 +106,9 @@ def test_resonator_scenario_1() -> None:
     )
     assert jnp.allclose(result.closed_orbit, fixed_point, atol=2e-11)
     assert float(result.evidence.closed_orbit_residual) < 1e-11
+
+
+def test_rotated_coupled_astigmatic_mode_is_positive_lagrangian_and_invariant() -> None:
     uncoupled = _stable_map()
     rotation = _canonical_rotation(0.43)
     coupled = rotation @ uncoupled @ rotation.T
@@ -145,6 +148,9 @@ def test_resonator_scenario_1() -> None:
     assert jnp.allclose(invariant, jnp.eye(2), atol=3e-9)
     assert jnp.all(jnp.linalg.eigvalsh(jnp.imag(mode.curvature)) > 0.0)
     assert float(mode.invariance_residual) < 3e-9
+
+
+def test_unstable_and_marginal_round_trips_are_explicit_and_have_no_mode() -> None:
     unstable_jacobian = jnp.diag(jnp.asarray((1.4, 1.2, 1.0 / 1.4, 1.0 / 1.2)))
     unstable = prepare_paraxial_resonator(
         ParaxialResonatorPlan((_map(unstable_jacobian),))
@@ -163,7 +169,7 @@ def test_resonator_scenario_1() -> None:
     assert not bool(marginal.mode.valid)
 
 
-def test_resonator_scenario_2() -> None:
+def test_paraxial_resonator_distinguishes_stable_and_unstable_modes() -> None:
     singular = prepare_paraxial_resonator(
         ParaxialResonatorPlan((_map(jnp.eye(4)),))
     ).execute()
@@ -175,6 +181,9 @@ def test_resonator_scenario_2() -> None:
     assert int(nonsymplectic.status) == int(ParaxialResonatorStatus.NONSYMPLECTIC)
     assert not bool(singular.successful)
     assert not bool(nonsymplectic.successful)
+
+
+def test_paraxial_resonator_rejects_invalid_ray_transfer_map() -> None:
     jacobian = _stable_map().at[0, 0].set(jnp.nan)
 
     result = prepare_paraxial_resonator(

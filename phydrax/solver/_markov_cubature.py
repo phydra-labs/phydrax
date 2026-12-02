@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from enum import IntEnum
 from numbers import Integral
 from typing import Literal, TYPE_CHECKING, TypeAlias
@@ -13,6 +14,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.typing import DTypeLike
 
 import phydrax.ein as ein
 
@@ -255,6 +257,78 @@ class MarkovCubatureSolution(StrictModule):
         )
 
 
+def _advance_cubature_controlled_flow(
+    plan: MarkovCubaturePlan,
+    evaluate_parent: Callable[[Array, Array, Array], tuple[Array, Array]],
+    time: Array,
+    width: Array,
+    current: Array,
+    active: Array,
+    path_count: int,
+    state_size: int,
+    reference_dtype: DTypeLike,
+    /,
+) -> Array:
+    """Integrate the admitted piecewise-linear cubature controls in their declared order."""
+    path = plan.path
+    if path is None:
+        raise RuntimeError("stratonovich-flow is missing cubature path data.")
+    path_increments = jnp.asarray(path.increments, dtype=reference_dtype)
+    segment_widths = path.segment_widths
+    segment_starts = jnp.cumsum(segment_widths) - segment_widths
+    substep = 1.0 / float(plan.flow_substeps)
+
+    def one_path(state: Array, increments: Array) -> Array:
+        def segment_body(segment_index: Array, segment_state: Array) -> Array:
+            increment = increments[segment_index]
+            segment_width = segment_widths[segment_index]
+            segment_start = segment_starts[segment_index]
+
+            def rhs(fraction: Array, value: Array) -> Array:
+                drift, diffusion = evaluate_parent(
+                    time + width * (segment_start + fraction * segment_width),
+                    value,
+                    jnp.asarray(True),
+                )
+                state_width = jnp.asarray(width, dtype=value.dtype)
+                state_segment_width = jnp.asarray(segment_width, dtype=value.dtype)
+                return state_width * state_segment_width * drift + jnp.sqrt(
+                    state_width
+                ) * (diffusion @ increment)
+
+            def substep_body(index: Array, value: Array) -> Array:
+                start = jnp.asarray(index, dtype=width.dtype) * substep
+                time_step = jnp.asarray(substep, dtype=width.dtype)
+                state_step = jnp.asarray(substep, dtype=value.dtype)
+                k1 = rhs(start, value)
+                k2 = rhs(
+                    start + 0.5 * time_step,
+                    value + 0.5 * state_step * k1,
+                )
+                k3 = rhs(
+                    start + 0.5 * time_step,
+                    value + 0.5 * state_step * k2,
+                )
+                k4 = rhs(start + time_step, value + state_step * k3)
+                return value + state_step * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
+
+            return jax.lax.fori_loop(0, plan.flow_substeps, substep_body, segment_state)
+
+        return jax.lax.fori_loop(0, path.segment_count, segment_body, state)
+
+    def one_parent(state: Array, enabled: Array) -> Array:
+        return jax.lax.cond(
+            enabled,
+            lambda value: jax.vmap(lambda increments: one_path(value, increments))(
+                path_increments
+            ),
+            lambda value: jnp.broadcast_to(value, (path_count, state_size)),
+            state,
+        )
+
+    return jax.vmap(one_parent)(current, active)
+
+
 def solve_markov_cubature(
     problem: DifferentialProblem,
     plan: MarkovCubaturePlan,
@@ -377,67 +451,6 @@ def solve_markov_cubature(
             + jnp.sqrt(state_width) * noise
         )
 
-    def flow_step(time: Array, width: Array, current: Array, active: Array) -> Array:
-        path = plan.path
-        if path is None:
-            raise RuntimeError("stratonovich-flow is missing cubature path data.")
-        path_increments = jnp.asarray(path.increments, dtype=points.dtype)
-        segment_widths = path.segment_widths
-        segment_starts = jnp.cumsum(segment_widths) - segment_widths
-        substep = 1.0 / float(plan.flow_substeps)
-
-        def one_path(state: Array, increments: Array) -> Array:
-            def segment_body(segment_index: Array, segment_state: Array) -> Array:
-                increment = increments[segment_index]
-                segment_width = segment_widths[segment_index]
-                segment_start = segment_starts[segment_index]
-
-                def rhs(fraction: Array, value: Array) -> Array:
-                    drift, diffusion = evaluate_parent(
-                        time + width * (segment_start + fraction * segment_width),
-                        value,
-                        jnp.asarray(True),
-                    )
-                    state_width = jnp.asarray(width, dtype=value.dtype)
-                    state_segment_width = jnp.asarray(segment_width, dtype=value.dtype)
-                    return state_width * state_segment_width * drift + jnp.sqrt(
-                        state_width
-                    ) * (diffusion @ increment)
-
-                def substep_body(index: Array, value: Array) -> Array:
-                    start = jnp.asarray(index, dtype=width.dtype) * substep
-                    time_step = jnp.asarray(substep, dtype=width.dtype)
-                    state_step = jnp.asarray(substep, dtype=value.dtype)
-                    k1 = rhs(start, value)
-                    k2 = rhs(
-                        start + 0.5 * time_step,
-                        value + 0.5 * state_step * k1,
-                    )
-                    k3 = rhs(
-                        start + 0.5 * time_step,
-                        value + 0.5 * state_step * k2,
-                    )
-                    k4 = rhs(start + time_step, value + state_step * k3)
-                    return value + state_step * (k1 + 2.0 * k2 + 2.0 * k3 + k4) / 6.0
-
-                return jax.lax.fori_loop(
-                    0, plan.flow_substeps, substep_body, segment_state
-                )
-
-            return jax.lax.fori_loop(0, path.segment_count, segment_body, state)
-
-        def one_parent(state: Array, enabled: Array) -> Array:
-            return jax.lax.cond(
-                enabled,
-                lambda value: jax.vmap(lambda increments: one_path(value, increments))(
-                    path_increments
-                ),
-                lambda value: jnp.broadcast_to(value, (path_count, state_size)),
-                state,
-            )
-
-        return jax.vmap(one_parent)(current, active)
-
     def one_interval(
         carry: _MarkovCubatureCarry, inputs: _MarkovCubatureInterval
     ) -> tuple[_MarkovCubatureCarry, _MarkovCubatureStepOutput]:
@@ -455,7 +468,17 @@ def solve_markov_cubature(
             propagated = (
                 weak_euler_step(start, width, source_points, source_mask)
                 if plan.method == "weak-euler"
-                else flow_step(start, width, source_points, source_mask)
+                else _advance_cubature_controlled_flow(
+                    plan,
+                    evaluate_parent,
+                    start,
+                    width,
+                    source_points,
+                    source_mask,
+                    path_count,
+                    state_size,
+                    points.dtype,
+                )
             )
             expanded_points = propagated.reshape((expanded_capacity, state_size))
             expanded_mask = jnp.repeat(source_mask, path_count)

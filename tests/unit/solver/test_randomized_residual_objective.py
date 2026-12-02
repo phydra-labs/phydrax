@@ -39,7 +39,7 @@ def _noisy_evaluator(*, num_realizations: Any, scale: Any) -> Any:
     return evaluate
 
 
-def test_randomized_residual_objective_scenario_1() -> None:
+def test_independent_product_and_plugin_have_distinct_bias_and_gradients() -> None:
     parameter = jnp.asarray(0.7)
     realizations = jnp.asarray(tuple(product((-1.0, 1.0), repeat=2)))
 
@@ -89,6 +89,9 @@ def test_randomized_residual_objective_scenario_1() -> None:
         jax.grad(lambda value: enumerated_loss(value, biased))(parameter),
         3.0 * parameter,
     )
+
+
+def test_signed_randomized_objective_rejects_best_sample_selection() -> None:
     objective = RandomizedResidualTerm(
         _noisy_evaluator(num_realizations=2, scale=1.0),
         collocation={"count": 1},

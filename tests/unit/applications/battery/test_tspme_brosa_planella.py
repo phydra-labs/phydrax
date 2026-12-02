@@ -323,7 +323,9 @@ def _nonuniform_electrolyte_state(prepared: Any, state: Any) -> Any:
     )
 
 
-def test_tspme_brosa_planella_scenario_1() -> None:
+def test_exact_section_three_identity_zero_current_and_isothermal_spme_reduction() -> (
+    None
+):
     adapter, prepared, parameters = _adapter()
     state = _state(adapter, prepared, parameters)
     evaluation = prepared.evaluate(state, parameters, 0.0)
@@ -360,6 +362,9 @@ def test_tspme_brosa_planella_scenario_1() -> None:
         != parameters.thermal_property_support_id
     )
     assert adapter.plan.applicability_support_id != adapter.plan.spme_plan.plan_id
+
+
+def test_temperature_is_two_way_coupled_to_every_property_family_and_ocp() -> None:
     adapter, prepared, parameters = _adapter()
     initial = _state(adapter, prepared, parameters)
     cold = prepared.evaluate(
@@ -399,6 +404,9 @@ def test_tspme_brosa_planella_scenario_1() -> None:
     assert float(hot.boundary_cooling_w_m3) > 0.0
     assert float(cold.boundary_cooling_w_m3) < 0.0
     assert float(prepared.evaluate(initial, parameters, 0.2).temperature_rate_k_s) != 0.0
+
+
+def test_every_section_three_heat_term_sign_and_power_identity_is_explicit() -> None:
     adapter, prepared, parameters = _adapter()
     state = _nonuniform_electrolyte_state(prepared, _state(adapter, prepared, parameters))
     state = BrosaPlanellaTspmeState(state.spme_state, 305.0)
@@ -512,7 +520,7 @@ def test_tspme_brosa_planella_scenario_1() -> None:
     )
 
 
-def test_tspme_brosa_planella_scenario_2() -> None:
+def test_section_three_applicability_is_independent_and_refuses_bad_regimes() -> None:
     adapter, prepared, parameters = _adapter()
     state = _state(adapter, prepared, parameters)
     accepted = prepared.evaluate(state, parameters, 0.1)
@@ -540,6 +548,11 @@ def test_tspme_brosa_planella_scenario_2() -> None:
     assert not bool(refused_thermal.thermal_applicability_satisfied)
     assert not bool(refused_thermal.applicability_conditions_satisfied)
     assert bool(refused_thermal.domain_valid)
+
+
+def test_protocol_orchestration_returns_separate_thermal_and_electrochemical_ledgers() -> (
+    None
+):
     parameters = _parameters()
     adapter = BrosaPlanellaTspmeAdapter(
         BrosaPlanellaTspmePlan(

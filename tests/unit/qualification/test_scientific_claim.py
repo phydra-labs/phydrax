@@ -122,11 +122,14 @@ def _evaluate(
     )
 
 
-def test_scientific_claim_scenario_1() -> None:
+def test_metric_pass_cannot_replace_missing_measurement_calibration() -> None:
     evidence = _evaluate(_profile(), (_stage("locked-prediction"),))
 
     assert evidence.inconclusive
     assert "measurement-calibration" in evidence.reason
+
+
+def test_metric_threshold_uses_declared_unit_and_aggregation() -> None:
     profile = _profile()
     stages = (
         _stage("measurement-calibration"),
@@ -136,6 +139,9 @@ def test_scientific_claim_scenario_1() -> None:
     assert _evaluate(profile, stages, value=1.0).passed
     assert _evaluate(profile, stages, value=1.01).failed
     assert _evaluate(profile, stages, unit="kJ/mol").inconclusive
+
+
+def test_metric_criterion_identity_binds_exact_threshold_and_is_verified() -> None:
     criterion = _criterion()
     reconstructed = ScientificMetricCriterion.from_record(criterion.to_record())
     changed_threshold = _criterion(0.9)
@@ -147,8 +153,14 @@ def test_scientific_claim_scenario_1() -> None:
     corrupted["criterion_id"] = "not-the-content-address"
     with pytest.raises(ValueError, match="invalid content address"):
         ScientificMetricCriterion.from_record(corrupted)
+
+
+def test_metric_criterion_rejects_ambiguous_bounds() -> None:
     with pytest.raises(ValueError, match="requires only an upper"):
         ScientificMetricCriterion("mae", "at_most", 0.0, 1.0, "kcal/mol", "pooled")
+
+
+def test_failed_required_stage_fails_but_absent_stage_is_inconclusive() -> None:
     profile = _profile()
     failed = _evaluate(
         profile,
@@ -163,6 +175,9 @@ def test_scientific_claim_scenario_1() -> None:
     assert "measurement-calibration" in failed.reason
     assert absent.inconclusive
     assert "locked-prediction" in absent.reason
+
+
+def test_family_macro_criterion_rejects_pooled_value_with_same_metric_id() -> None:
     evidence = _evaluate(
         _profile(),
         (

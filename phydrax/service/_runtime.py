@@ -341,8 +341,8 @@ class InProcessReferenceService:
         self._repository = repository
         self._audit: list[AuditRecord] = []
         self._lock = threading.RLock()
-        if self._durable_store is not None:
-            self._rehydrate_durable_jobs()
+        if durable_store is not None:
+            self._rehydrate_durable_jobs(durable_store)
 
     def _request_digest(
         self, submission: JobSubmission, provider_tuple_id: str, /
@@ -552,9 +552,8 @@ class InProcessReferenceService:
             failure,
         )
 
-    def _rehydrate_durable_jobs(self) -> None:
-        assert self._durable_store is not None
-        for record in self._durable_store.jobs():
+    def _rehydrate_durable_jobs(self, store: DurableServiceStore, /) -> None:
+        for record in store.jobs():
             job = self._job_from_durable(record)
             key = (job.tenant_id, job.job_id)
             if key in self._jobs:
@@ -676,10 +675,13 @@ class InProcessReferenceService:
                         stored.request_digest,
                     )
                 return self._status(existing)
+            if audit_record is None:
+                raise IntegrityError(
+                    "New job was not accompanied by a committed audit record."
+                )
             self._jobs[(job.tenant_id, job_id)] = job
             if submission.request_id:
                 self._requests[request_key] = (job_id, request_digest)
-            assert audit_record is not None
             self._audit.append(audit_record)
             status = self._status(job)
         emit(
@@ -737,7 +739,8 @@ class InProcessReferenceService:
                     "",
                 ),
             )[1]
-            assert audit_record is not None
+            if audit_record is None:
+                raise IntegrityError("Job cancellation has no committed audit record.")
             status = self._status(job)
         emit(
             "WARNING",
@@ -793,7 +796,8 @@ class InProcessReferenceService:
                     "",
                 ),
             )[1]
-            assert audit_record is not None
+            if audit_record is None:
+                raise IntegrityError("Job restart has no committed audit record.")
             status = self._status(job)
         emit(
             "INFO",
@@ -1095,7 +1099,8 @@ class InProcessReferenceService:
                     "",
                 ),
             )[1]
-            assert audit_record is not None
+            if audit_record is None:
+                raise IntegrityError("Artifact storage has no committed audit record.")
             self._artifacts[(job.tenant_id, artifact_id)] = stored_artifact
         emit(
             "INFO",
@@ -1646,6 +1651,8 @@ class InProcessReferenceService:
             )
             transaction.enqueue(message)
             committed_audit = transaction.append_audit(audit)
+            if committed_audit is None:
+                raise IntegrityError("New job has no durable audit receipt.")
         return stored, committed_audit
 
     @staticmethod
@@ -1844,6 +1851,8 @@ class InProcessReferenceService:
             for message in outbox_messages:
                 transaction.enqueue(message)
             committed_audit = None if audit is None else transaction.append_audit(audit)
+            if audit is not None and committed_audit is None:
+                raise IntegrityError("Job update has no durable audit receipt.")
         return updated.version, committed_audit
 
     def _record_checkpoint(

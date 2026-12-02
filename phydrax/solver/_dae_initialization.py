@@ -318,7 +318,8 @@ def _fixed_masks(
             fixed_state = np.ones(system.state_shape, dtype=np.bool_)
             fixed_rate = np.ones(system.state_shape, dtype=np.bool_)
         case "custom":
-            assert spec.fixed_state is not None and spec.fixed_rate is not None
+            if spec.fixed_state is None or spec.fixed_rate is None:
+                raise ValueError("Custom initialization requires both fixed masks.")
             if len(spec.fixed_state) != system.state_size:
                 raise ValueError(
                     f"Custom DAE initialization masks must contain exactly {system.state_size} entries."
@@ -600,8 +601,10 @@ def _initialize_dae(
             jnp.ones(prepared.system.state_shape, dtype=jnp.bool_),
         )
     else:
-        assert prepared.nonlinear_problem is not None
-        assert prepared.nonlinear_solve is not None
+        if prepared.nonlinear_problem is None or prepared.nonlinear_solve is None:
+            raise RuntimeError(
+                "Prepared DAE initialization is missing its nonlinear solve."
+            )
         unknown = _unknown_guess(
             state_guess,
             rate_guess,

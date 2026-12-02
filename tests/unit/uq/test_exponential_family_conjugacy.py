@@ -15,7 +15,7 @@ import scipy.stats as stats
 import phydrax as phx
 
 
-def test_exponential_family_conjugacy_scenario_1() -> None:
+def test_gamma_poisson_update_evidence_predictive_and_merge_are_exact() -> None:
     pair = phx.uq.GammaPoissonConjugacy(2.5, 1.7)
     counts = jnp.asarray([0.0, 3.0, 1.0, 4.0])
     exposure = jnp.asarray([0.5, 1.2, 2.0, 0.7])
@@ -54,6 +54,9 @@ def test_exponential_family_conjugacy_scenario_1() -> None:
     )
     np.testing.assert_allclose(merged.log_evidence, update.log_evidence, atol=2e-15)
     assert bool(update.valid)
+
+
+def test_gamma_poisson_sequential_updates_and_predictive_sampling() -> None:
     pair = phx.uq.GammaPoissonConjugacy(1.8, 2.2)
     first = pair.update(jnp.asarray([1, 0, 2]), exposure=jnp.asarray([0.5, 1.0, 1.5]))
     first_shape, first_rate = first.posterior_shape_rate
@@ -76,6 +79,9 @@ def test_exponential_family_conjugacy_scenario_1() -> None:
         jnp.mean(samples), 1.3 * direct_shape / direct_rate, atol=0.025
     )
     assert samples.shape == (80_000,)
+
+
+def test_gamma_poisson_batched_jit_and_invalid_observations() -> None:
     pair = phx.uq.GammaPoissonConjugacy(jnp.asarray([1.0, 2.0]), 3.0)
     counts = jnp.asarray([[0.0, 1.0, 2.0], [3.0, 1.0, 0.0]])
     update = jax.jit(lambda values: pair.update(values, sample_axes=1))(counts)
@@ -110,6 +116,9 @@ def test_exponential_family_conjugacy_scenario_1() -> None:
     assert jnp.all(jnp.isnan(malformed.posterior_natural.values))
     assert not jnp.any(compensated.valid)
     assert jnp.all(jnp.isnan(compensated.posterior_natural.values))
+
+
+def test_dirichlet_categorical_sequential_updates_and_predictive_sampling() -> None:
     concentration = jnp.asarray([1.0, 2.0, 1.5])
     pair = phx.uq.DirichletCategoricalConjugacy(concentration)
     first = pair.update(jnp.asarray([0, 2, 2, 1]))
@@ -127,6 +136,9 @@ def test_exponential_family_conjugacy_scenario_1() -> None:
     )
     np.testing.assert_allclose(frequencies, direct.predictive_probabilities, atol=0.008)
     assert samples.shape == (100_000,)
+
+
+def test_dirichlet_categorical_batched_jit_and_invalid_labels() -> None:
     pair = phx.uq.DirichletCategoricalConjugacy(jnp.asarray([1.0, 1.0, 1.0]))
     labels = jnp.asarray([[0, 1, 2, 2], [1, 1, 0, 1]])
     update = jax.jit(lambda values: pair.update(values, sample_axes=1))(labels)

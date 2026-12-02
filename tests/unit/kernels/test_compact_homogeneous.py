@@ -37,7 +37,7 @@ def _so2_spectrum() -> Any:
     )
 
 
-def test_compact_homogeneous_scenario_1() -> None:
+def test_compact_heat_and_matern_kernels_have_psd_grams_and_tail_evidence() -> None:
     spectrum = _so2_spectrum()
     points = jnp.stack(tuple(_rotation(angle) for angle in (0.0, 0.3, 0.8, 1.4)))
     for kernel in (
@@ -55,6 +55,9 @@ def test_compact_homogeneous_scenario_1() -> None:
         assert bool(kernel.evidence(gram).positive_definite_capability)
         assert kernel.evidence(gram).truncation_tail_bound == spectrum.tail_bound
         assert jnp.allclose(kernel.diagonal(points), 1.0, atol=1e-6)
+
+
+def test_geodesic_exponential_exposes_branch_evidence_and_no_default_psd_claim() -> None:
     kernel = phx.kernels.GeodesicExponentialKernel(space="so", length_scale=0.8)
     left = _rotation(0.2)
     right = _rotation(0.7)
@@ -69,6 +72,9 @@ def test_compact_homogeneous_scenario_1() -> None:
     assert not bool(cut.branch_valid)
     with pytest.raises(Exception):
         kernel.pairwise(_rotation(0.0), _rotation(jnp.pi))
+
+
+def test_uncertified_spectral_tail_fails_preparation() -> None:
     with pytest.raises(ValueError, match="certified truncation tail"):
         phx.kernels.PreparedCompactHomogeneousSpectrum(
             jnp.asarray([[0]]),

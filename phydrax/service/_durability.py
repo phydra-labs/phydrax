@@ -386,7 +386,10 @@ class _SQLiteTransaction:
             "SELECT * FROM outbox WHERE tenant_id=? AND topic=? AND idempotency_key=?",
             (message.tenant_id, message.topic, message.idempotency_key),
         ).fetchone()
-        assert row is not None
+        if row is None:
+            raise IntegrityError(
+                "Enqueued outbox message is missing from the transaction."
+            )
         existing = _outbox_from_row(row)
         if dict(existing.payload) != dict(message.payload):
             raise IntegrityError(
@@ -485,7 +488,8 @@ class _SQLiteTransaction:
                COALESCE(SUM(gpu_count),0) FROM quota_reservations WHERE tenant_id=?""",
             (tenant_id,),
         ).fetchone()
-        assert row is not None
+        if row is None:
+            raise IntegrityError("Quota usage aggregate returned no row.")
         return TenantUsage(int(row[0]), int(row[1]), int(row[2]), int(row[3]), 0)
 
 
@@ -672,7 +676,10 @@ class SQLiteServiceStore:
                    WHERE provider_id=? AND idempotency_key=?""",
                 (provider_id, key),
             ).fetchone()
-            assert row is not None
+            if row is None:
+                raise IntegrityError(
+                    "Scheduler reservation is missing from the transaction."
+                )
             if str(row["request_digest"]) != request_digest:
                 raise IntegrityError(
                     "Scheduler idempotency key was reused for a different request."

@@ -831,6 +831,176 @@ def _policy_context(paths: ControlledPathBatch, time: Array, /) -> DiscreteStepC
     return DiscreteStepContext(times[index], times[index + 1], index.astype(jnp.int32))
 
 
+def _select_fitted_bsde_paths(
+    result: FittedBellmanResult,
+    controlled_problem: ControlledTransitionProblem,
+    paths: ControlledPathBatch | None,
+    path_role: str,
+    /,
+) -> ControlledPathBatch:
+    if path_role not in ("training", "holdout"):
+        raise ValueError("path_role must be 'training' or 'holdout'.")
+    source = (
+        result.problem.training_paths
+        if path_role == "training"
+        else result.problem.holdout_paths
+    )
+    selected = source if paths is None else paths
+    if not isinstance(selected, ControlledPathBatch):
+        raise TypeError("paths must be a ControlledPathBatch or None.")
+    if not bool(jnp.any(selected.successful)):
+        raise ValueError("paths must contain at least one successful path.")
+    if (
+        selected.problem_id != controlled_problem.problem_id
+        or selected.problem_id != result.problem.training_paths.problem_id
+    ):
+        raise ValueError("Controlled, fitted, and selected path problem IDs must match.")
+    if selected.policy_id != result.policy_id:
+        raise ValueError("Selected paths do not use the fitted frozen-policy ID.")
+    if (
+        selected.state_shape != controlled_problem.state_shape
+        or selected.action_shape != controlled_problem.action_shape
+        or selected.noise_shape != controlled_problem.noise_shape
+    ):
+        raise ValueError(
+            "Selected path event shapes do not match the controlled problem."
+        )
+    if (
+        selected.time_grid.time_id != result.time_id
+        or selected.time_grid.time_id != controlled_problem.time_grid.time_id
+        or not bool(
+            jnp.array_equal(selected.time_grid.times, controlled_problem.time_grid.times)
+        )
+    ):
+        raise ValueError("Selected, fitted, and controlled time grids must match.")
+    return selected
+
+
+def _require_frozen_action_replay(
+    selected: ControlledPathBatch,
+    action_at: Callable[[Array, Array], Array],
+    tolerance: float,
+    /,
+) -> None:
+    count = selected.path_count
+    left_states = selected.states[:, :-1]
+    flat_states = left_states.reshape((-1,) + selected.state_shape)
+    flat_times = jnp.broadcast_to(
+        selected.time_grid.times[:-1], (count, selected.time_grid.num_steps)
+    ).reshape((-1,))
+    policy_actions = jax.vmap(action_at)(flat_times, flat_states).reshape(
+        selected.actions.shape
+    )
+    comparable = selected.successful.reshape(
+        (count,) + (1,) * (selected.actions.ndim - 1)
+    )
+    action_error = jnp.max(
+        jnp.where(comparable, jnp.abs(policy_actions - selected.actions), 0.0),
+        initial=0.0,
+    )
+    if not bool(jnp.isfinite(action_error)) or float(action_error) > tolerance:
+        raise ValueError(
+            "frozen_policy does not reproduce the selected physical actions."
+        )
+
+
+def _lift_fitted_bsde_paths(
+    selected: ControlledPathBatch,
+    process_id: str,
+    path_role: str,
+    /,
+) -> BSDEPathBatch:
+    state_axes = tuple(range(2, selected.states.ndim))
+    state_finite = jnp.all(jnp.isfinite(selected.states), axis=state_axes)
+    node_valid = selected.successful[:, None] & state_finite
+    batch_path_id = selected.coupling_id
+    return BSDEPathBatch(
+        selected.time_grid.times,
+        selected.states,
+        selected.noise_paths,
+        sample_shape=(selected.path_count,),
+        state_shape=selected.state_shape,
+        noise_shape=selected.noise_shape,
+        path_id=batch_path_id,
+        process_id=process_id,
+        valid=node_valid,
+        metadata={
+            "time_id": selected.time_grid.time_id,
+            "realization_ids": selected.realization_ids,
+            "coupling_id": selected.coupling_id,
+            "policy_id": selected.policy_id,
+            "independence_labels": selected.independence_labels,
+            "sample_role": path_role,
+            "physical_actions": selected.actions,
+            "physical_action_shape": selected.action_shape,
+        },
+    )
+
+
+def _label_fitted_bsde_paths(
+    selected: ControlledPathBatch,
+    result: FittedBellmanResult,
+    bsde_problem: BSDEProblem,
+    bsde_paths: BSDEPathBatch,
+    value_predictor: Callable[[Array, Array], Array],
+    z_predictor: BSDEControlPredictor | None,
+    path_role: str,
+    /,
+) -> FeynmanKacLabelBatch:
+    sampling_plan = FeynmanKacSamplingPlan(
+        initial_time=float(selected.time_grid.times[0]),
+        terminal_time=float(selected.time_grid.times[-1]),
+        sampling_mode="trajectory_nodes",
+        num_paths_per_query=1,
+        num_time_steps=selected.time_grid.num_steps,
+        quadrature="left",
+        control_target_mode="none",
+        antithetic=False,
+        time_weighting="uniform",
+        refresh_mode="fixed",
+        plan_id=f"{result.plan_id}:current:{path_role}",
+    )
+    raw_labels = trajectory_node_feynman_kac_labels(
+        bsde_problem,
+        bsde_paths,
+        sampling_plan,
+        source_value=value_predictor,
+        source_control=z_predictor,
+    )
+    label_metadata = dict(raw_labels.metadata)
+    label_metadata.update(
+        {
+            "time_id": selected.time_grid.time_id,
+            "realization_ids": selected.realization_ids,
+            "coupling_id": selected.coupling_id,
+            "policy_id": selected.policy_id,
+            "sample_role": path_role,
+        }
+    )
+    return FeynmanKacLabelBatch(
+        raw_labels.query_times,
+        raw_labels.query_states,
+        raw_labels.value_targets,
+        state_shape=raw_labels.state_shape,
+        noise_shape=raw_labels.noise_shape,
+        output_shape=raw_labels.output_shape,
+        problem_id=raw_labels.problem_id,
+        process_id=raw_labels.process_id,
+        plan_id=raw_labels.plan_id,
+        value_standard_errors=raw_labels.value_standard_errors,
+        control_targets=raw_labels.control_targets,
+        control_standard_errors=raw_labels.control_standard_errors,
+        valid=raw_labels.valid,
+        control_valid=raw_labels.control_valid,
+        sample_weights=raw_labels.sample_weights,
+        cluster_ids=jnp.repeat(
+            selected.independence_labels, selected.time_grid.num_times
+        ),
+        source_path_count=selected.path_count,
+        metadata=label_metadata,
+    )
+
+
 def bridge_fitted_bellman_to_bsde(
     result: FittedBellmanResult,
     controlled_problem: ControlledTransitionProblem,
@@ -867,41 +1037,7 @@ def bridge_fitted_bellman_to_bsde(
     if z_predictor is not None and not callable(z_predictor):
         raise TypeError("z_predictor must be callable or None.")
     tolerance = _nonnegative(action_tolerance, "action_tolerance")
-    if path_role not in ("training", "holdout"):
-        raise ValueError("path_role must be 'training' or 'holdout'.")
-    source = (
-        result.problem.training_paths
-        if path_role == "training"
-        else result.problem.holdout_paths
-    )
-    selected = source if paths is None else paths
-    if not isinstance(selected, ControlledPathBatch):
-        raise TypeError("paths must be a ControlledPathBatch or None.")
-    if not bool(jnp.any(selected.successful)):
-        raise ValueError("paths must contain at least one successful path.")
-    if (
-        selected.problem_id != controlled_problem.problem_id
-        or selected.problem_id != result.problem.training_paths.problem_id
-    ):
-        raise ValueError("Controlled, fitted, and selected path problem IDs must match.")
-    if selected.policy_id != result.policy_id:
-        raise ValueError("Selected paths do not use the fitted frozen-policy ID.")
-    if (
-        selected.state_shape != controlled_problem.state_shape
-        or selected.action_shape != controlled_problem.action_shape
-        or selected.noise_shape != controlled_problem.noise_shape
-    ):
-        raise ValueError(
-            "Selected path event shapes do not match the controlled problem."
-        )
-    if (
-        selected.time_grid.time_id != result.time_id
-        or selected.time_grid.time_id != controlled_problem.time_grid.time_id
-        or not bool(
-            jnp.array_equal(selected.time_grid.times, controlled_problem.time_grid.times)
-        )
-    ):
-        raise ValueError("Selected, fitted, and controlled time grids must match.")
+    selected = _select_fitted_bsde_paths(result, controlled_problem, paths, path_role)
 
     def action_at(time: Array, state: Array) -> Array:
         context = _policy_context(selected, time)
@@ -910,53 +1046,10 @@ def bridge_fitted_bellman_to_bsde(
             raise ValueError("frozen_policy returned an incompatible action shape.")
         return value
 
-    count = selected.path_count
-    left_states = selected.states[:, :-1]
-    flat_states = left_states.reshape((-1,) + selected.state_shape)
-    flat_times = jnp.broadcast_to(
-        selected.time_grid.times[:-1], (count, selected.time_grid.num_steps)
-    ).reshape((-1,))
-    policy_actions = jax.vmap(action_at)(flat_times, flat_states).reshape(
-        selected.actions.shape
-    )
-    comparable = selected.successful.reshape(
-        (count,) + (1,) * (selected.actions.ndim - 1)
-    )
-    action_error = jnp.max(
-        jnp.where(comparable, jnp.abs(policy_actions - selected.actions), 0.0),
-        initial=0.0,
-    )
-    if not bool(jnp.isfinite(action_error)) or float(action_error) > tolerance:
-        raise ValueError(
-            "frozen_policy does not reproduce the selected physical actions."
-        )
-
-    state_axes = tuple(range(2, selected.states.ndim))
-    state_finite = jnp.all(jnp.isfinite(selected.states), axis=state_axes)
-    node_valid = selected.successful[:, None] & state_finite
+    _require_frozen_action_replay(selected, action_at, tolerance)
     batch_path_id = selected.coupling_id
     process_id = controlled_problem.problem_id
-    bsde_paths = BSDEPathBatch(
-        selected.time_grid.times,
-        selected.states,
-        selected.noise_paths,
-        sample_shape=(selected.path_count,),
-        state_shape=selected.state_shape,
-        noise_shape=selected.noise_shape,
-        path_id=batch_path_id,
-        process_id=process_id,
-        valid=node_valid,
-        metadata={
-            "time_id": selected.time_grid.time_id,
-            "realization_ids": selected.realization_ids,
-            "coupling_id": selected.coupling_id,
-            "policy_id": selected.policy_id,
-            "independence_labels": selected.independence_labels,
-            "sample_role": path_role,
-            "physical_actions": selected.actions,
-            "physical_action_shape": selected.action_shape,
-        },
-    )
+    bsde_paths = _lift_fitted_bsde_paths(selected, process_id, path_role)
 
     def closed_drift(time: Array, state: Array, args: object) -> Array:
         del args
@@ -1038,57 +1131,14 @@ def bridge_fitted_bellman_to_bsde(
         control_mode=control_mode,
         quadrature="left",
     )
-    sampling_plan = FeynmanKacSamplingPlan(
-        initial_time=float(selected.time_grid.times[0]),
-        terminal_time=float(selected.time_grid.times[-1]),
-        sampling_mode="trajectory_nodes",
-        num_paths_per_query=1,
-        num_time_steps=selected.time_grid.num_steps,
-        quadrature="left",
-        control_target_mode="none",
-        antithetic=False,
-        time_weighting="uniform",
-        refresh_mode="fixed",
-        plan_id=f"{result.plan_id}:current:{path_role}",
-    )
-    raw_labels = trajectory_node_feynman_kac_labels(
+    labels = _label_fitted_bsde_paths(
+        selected,
+        result,
         bsde_problem,
         bsde_paths,
-        sampling_plan,
-        source_value=value_predictor,
-        source_control=z_predictor,
-    )
-    label_metadata = dict(raw_labels.metadata)
-    label_metadata.update(
-        {
-            "time_id": selected.time_grid.time_id,
-            "realization_ids": selected.realization_ids,
-            "coupling_id": selected.coupling_id,
-            "policy_id": selected.policy_id,
-            "sample_role": path_role,
-        }
-    )
-    labels = FeynmanKacLabelBatch(
-        raw_labels.query_times,
-        raw_labels.query_states,
-        raw_labels.value_targets,
-        state_shape=raw_labels.state_shape,
-        noise_shape=raw_labels.noise_shape,
-        output_shape=raw_labels.output_shape,
-        problem_id=raw_labels.problem_id,
-        process_id=raw_labels.process_id,
-        plan_id=raw_labels.plan_id,
-        value_standard_errors=raw_labels.value_standard_errors,
-        control_targets=raw_labels.control_targets,
-        control_standard_errors=raw_labels.control_standard_errors,
-        valid=raw_labels.valid,
-        control_valid=raw_labels.control_valid,
-        sample_weights=raw_labels.sample_weights,
-        cluster_ids=jnp.repeat(
-            selected.independence_labels, selected.time_grid.num_times
-        ),
-        source_path_count=selected.path_count,
-        metadata=label_metadata,
+        value_predictor,
+        z_predictor,
+        path_role,
     )
     return FittedBellmanBSDEBridge(
         fitted_result=result,

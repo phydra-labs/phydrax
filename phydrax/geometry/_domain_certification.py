@@ -1612,6 +1612,92 @@ def _tetrahedral_degree_coverage(
     )
 
 
+def _revalidate_coverage_fidelity(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    source: SourceBoundaryQuery | None,
+    fidelity: SourceFidelityCertificate | None,
+    source_identity: tuple[str, str],
+    findings: list[MeshCertificateFinding],
+    /,
+) -> SourceFidelityCertificate | None:
+    """Require the bound proof or record a replay failure without using its claims."""
+    if fidelity is None:
+        return None
+    if not isinstance(fidelity, SourceFidelityCertificate):
+        raise TypeError("fidelity must be SourceFidelityCertificate.")
+    if source is None:
+        raise ValueError(
+            "A source fidelity certificate requires its source boundary query."
+        )
+    if (fidelity.binding.source_id, fidelity.binding.source_revision) != source_identity:
+        raise ValueError("Source fidelity must bind the actual coverage domain revision.")
+    try:
+        fidelity.require_current(mesh, geometry, source)
+    except (
+        TypeError,
+        ValueError,
+        IndexError,
+        ArithmeticError,
+        FloatingPointError,
+    ) as error:
+        findings.append(
+            _coverage_finding(
+                "source_fidelity_premise",
+                "violated",
+                "mesh",
+                detail=f"Retained source fidelity does not reproduce its witness: {error}",
+            )
+        )
+        return None
+    return fidelity
+
+
+def _prove_region_measures(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    domain: CoverageDomain,
+    preparation: DomainCoveragePreparation,
+    boundary: _BoundaryCoverageProof,
+    requested: tuple[ExactScalar | None, ...],
+    findings: list[MeshCertificateFinding],
+    /,
+) -> tuple[ExactScalar | None, ...]:
+    """Check exact source/target conservation using proved source-corner substitutions."""
+    cell_measures = exact_block_cell_measures(mesh, geometry)
+    if boundary.cell_measures is not None:
+        cell_measures.update(boundary.cell_measures)
+    required = boundary.coverage_method != "source_boundary_homotopy"
+    achieved = _target_region_measures(
+        mesh,
+        geometry,
+        domain,
+        preparation,
+        findings,
+        required=required,
+        cell_measures=cell_measures,
+    )
+    if required:
+        for region, (source_measure, target_measure) in enumerate(
+            zip(requested, achieved, strict=True)
+        ):
+            if (
+                source_measure is not None
+                and target_measure is not None
+                and target_measure != source_measure
+            ):
+                findings.append(
+                    _coverage_finding(
+                        "region_measure",
+                        "violated",
+                        "source_region",
+                        (region,),
+                        detail="Exact target-cell measure differs from the source-authoritative region measure.",
+                    )
+                )
+    return achieved
+
+
 def _prove_coverage(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
@@ -1676,39 +1762,9 @@ def _prove_coverage(
         )
     source_revision = _coverage_source_revision(domain, source)
     findings: list[MeshCertificateFinding] = []
-    fidelity_for_coverage = fidelity
-    if fidelity is not None:
-        if not isinstance(fidelity, SourceFidelityCertificate):
-            raise TypeError("fidelity must be SourceFidelityCertificate.")
-        if source is None:
-            raise ValueError(
-                "A source fidelity certificate requires its source boundary query."
-            )
-        if (fidelity.binding.source_id, fidelity.binding.source_revision) != (
-            domain.source_id,
-            source_revision,
-        ):
-            raise ValueError(
-                "Source fidelity must bind the actual coverage domain revision."
-            )
-        try:
-            fidelity.require_current(mesh, geometry, source)
-        except (
-            TypeError,
-            ValueError,
-            IndexError,
-            ArithmeticError,
-            FloatingPointError,
-        ) as error:
-            fidelity_for_coverage = None
-            findings.append(
-                _coverage_finding(
-                    "source_fidelity_premise",
-                    "violated",
-                    "mesh",
-                    detail=f"Retained source fidelity does not reproduce its witness: {error}",
-                )
-            )
+    fidelity_for_coverage = _revalidate_coverage_fidelity(
+        mesh, geometry, source, fidelity, (domain.source_id, source_revision), findings
+    )
     embedding.binding.require(mesh, geometry)
     dimension = (
         3
@@ -1782,38 +1838,9 @@ def _prove_coverage(
         chart_parent=chart_parent,
         validated_parent_embedding=_validated_parent_embedding,
     )
-    # Block measures come straight from the shared basis and the coordinate
-    # bank; cells with substituted exact source corners keep their own measure.
-    cell_measures = exact_block_cell_measures(mesh, geometry)
-    if boundary.cell_measures is not None:
-        cell_measures.update(boundary.cell_measures)
-    achieved = _target_region_measures(
-        mesh,
-        geometry,
-        domain,
-        preparation,
-        findings,
-        required=boundary.coverage_method != "source_boundary_homotopy",
-        cell_measures=cell_measures,
+    achieved = _prove_region_measures(
+        mesh, geometry, domain, preparation, boundary, requested, findings
     )
-    if boundary.coverage_method != "source_boundary_homotopy":
-        for region, (source_measure, target_measure) in enumerate(
-            zip(requested, achieved, strict=True)
-        ):
-            if (
-                source_measure is not None
-                and target_measure is not None
-                and target_measure != source_measure
-            ):
-                findings.append(
-                    _coverage_finding(
-                        "region_measure",
-                        "violated",
-                        "source_region",
-                        (region,),
-                        detail="Exact target-cell measure differs from the source-authoritative region measure.",
-                    )
-                )
     binding = MeshCertificateBinding(
         mesh,
         geometry,

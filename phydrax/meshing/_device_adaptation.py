@@ -3786,13 +3786,15 @@ def _owner_local_periodic_coarsen_orbit(
         )
         if update is None:
             raise ValueError("Periodic orbit coarsening failed collectively.")
-        flags = int(np.asarray(jax.device_get(update.report.status)))
+        # Qualification, root routing and canonical reindexing share one host
+        # snapshot of the trial. Nothing from a refused trial is published.
+        report_flags, host_state = jax.device_get((update.report.status, update.state))
+        flags = int(np.asarray(report_flags))
         failure_flags = int(
             AdaptiveSimplexStatus.PROTECTED_CONFLICT
             | AdaptiveSimplexStatus.INVALID_GEOMETRY
         )
         local_invalid = bool(flags & failure_flags)
-        host_state = jax.device_get(update.state)
         vertex_count, cell_count = map(
             int, np.asarray(host_state.cursors, dtype=np.int64)[:2]
         )
@@ -3823,9 +3825,8 @@ def _owner_local_periodic_coarsen_orbit(
                 False,
                 "A derived periodic midpoint orbit fails coarsening quality.",
             )
-        trial_state = update.state
         active_after = _owner_local_periodic_active_midpoint_roots(
-            trial_state, vertex_root_ids
+            host_state, vertex_root_ids
         )
         before_counts: dict[int, int] = {}
         after_counts: dict[int, int] = {}
@@ -3861,8 +3862,8 @@ def _owner_local_periodic_coarsen_orbit(
             dtype=np.int64,
         ).reshape((-1,))
         if not np.any(pending_counts):
-            return collective_reindex(trial_state), changed_any, None
-        trial_state = collective_reindex(trial_state)
+            return collective_reindex(host_state), changed_any, None
+        trial_state = collective_reindex(host_state)
 
 
 def _owner_local_periodic_mark_edges(
@@ -3931,6 +3932,61 @@ def _owner_local_periodic_mark_edges(
             (jnp.asarray(tuples), jnp.asarray(tags)),
         )
     return state, jnp.asarray(marks), changed
+
+
+def _owner_local_periodic_bisection(
+    layout: AdaptiveSimplexLayout,
+    state: AdaptiveSimplexState,
+    marks: Array,
+    /,
+    *,
+    has_active_cells: bool,
+    marked: bool,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+) -> tuple[AdaptiveSimplexLayout, AdaptiveSimplexState]:
+    """Run a local device edit and collectively admit its exact host geometry."""
+    from ._distribution import _owner_group_fail_if_any
+
+    local_error = None
+    try:
+        if has_active_cells:
+            update = refine_adaptive_simplex(layout, state, marks)
+            layout, tentative = update.layout, update.state
+            applied_status = update.report.status
+        else:
+            if marked:
+                raise ValueError("An empty periodic owner cannot mark a cell.")
+            tentative = state
+            applied_status = state.status_flags
+        # Empty owners also qualify their epoch before any rank allocates IDs.
+        applied, committed, cursors, coordinates, cells, cell_active = jax.device_get(
+            (
+                applied_status,
+                tentative.status_flags,
+                tentative.cursors,
+                tentative.mesh.coordinates,
+                tentative.mesh.cells,
+                tentative.mesh.cell_active,
+            )
+        )
+        require_applied_status(int(applied), DeviceEpoch.BISECTION)
+        vertex_count, cell_count = map(int, cursors[:2])
+        require_committed_status(
+            int(committed),
+            coordinates[:vertex_count],
+            cells[:cell_count][cell_active[:cell_count]],
+            DeviceEpoch.BISECTION,
+        )
+    except Exception as error:
+        local_error = f"{type(error).__name__}: {error}"
+        tentative = None
+    _owner_group_fail_if_any(
+        local_error, execution_group, axis_name, "periodic bisection acceptance"
+    )
+    if tentative is None:
+        raise ValueError("Periodic bisection failed collectively.")
+    return layout, tentative
 
 
 def _owner_local_periodic_current_mesh(
@@ -6483,21 +6539,19 @@ def _adapt_owner_local_periodic(
                         graph_partition_plan=graph_partition_plan,
                     )
                 break
-            old_vertex_count, old_cell_count = map(
-                int, np.asarray(state.cursors, dtype=np.int64)[:2]
+            # The rank-local topology transaction snapshots ID slots for the
+            # subsequent exact allocation; no full mesh payload leaves this rank.
+            cursors, vertex_ids, local_cell_ids, active_cells = jax.device_get(
+                (
+                    state.cursors,
+                    state.mesh.vertex_ids,
+                    state.mesh.cell_ids,
+                    state.mesh.cell_active,
+                )
             )
-            old_vertex_ids = set(
-                int(value)
-                for value in np.asarray(state.mesh.vertex_ids, dtype=np.int64)[
-                    :old_vertex_count
-                ].tolist()
-            )
-            old_cell_ids = set(
-                int(value)
-                for value in np.asarray(state.mesh.cell_ids, dtype=np.int64)[
-                    :old_cell_count
-                ].tolist()
-            )
+            old_vertex_count, old_cell_count = map(int, cursors[:2])
+            old_vertex_ids = set(vertex_ids[:old_vertex_count].tolist())
+            old_cell_ids = set(local_cell_ids[:old_cell_count].tolist())
             local_error = None
             try:
                 state, marks, marked = _owner_local_periodic_mark_edges(
@@ -6518,48 +6572,15 @@ def _adapt_owner_local_periodic(
             _owner_group_fail_if_any(
                 local_error, execution_group, axis_name, "periodic edge marking"
             )
-            local_error = None
-            try:
-                # Empty owners still participate in every collective and
-                # validate the accepted epoch, but have no local bisection.
-                active_cells = np.asarray(state.mesh.cell_active, dtype=np.bool_)
-                if np.any(active_cells):
-                    update = refine_adaptive_simplex(layout, state, marks)
-                    require_applied_status(
-                        int(np.asarray(jax.device_get(update.report.status))),
-                        DeviceEpoch.BISECTION,
-                    )
-                    next_layout, next_state = update.layout, update.state
-                else:
-                    if np.any(np.asarray(marks, dtype=np.bool_)):
-                        raise ValueError("An empty periodic owner cannot mark a cell.")
-                    require_applied_status(
-                        int(np.asarray(state.status_flags)), DeviceEpoch.BISECTION
-                    )
-                    next_layout, next_state = layout, state
-                host_state = jax.device_get(next_state)
-                vertex_count, cell_count = map(
-                    int, np.asarray(host_state.cursors, dtype=np.int64)[:2]
-                )
-                active = np.asarray(
-                    host_state.mesh.cell_active[:cell_count], dtype=np.bool_
-                )
-                require_committed_status(
-                    int(np.asarray(host_state.status_flags)),
-                    np.asarray(host_state.mesh.coordinates[:vertex_count]),
-                    np.asarray(host_state.mesh.cells[:cell_count])[active],
-                    DeviceEpoch.BISECTION,
-                )
-            except Exception as error:
-                local_error = f"{type(error).__name__}: {error}"
-                next_state = None
-            _owner_group_fail_if_any(
-                local_error, execution_group, axis_name, "periodic bisection acceptance"
+            layout, state = _owner_local_periodic_bisection(
+                layout,
+                state,
+                marks,
+                has_active_cells=bool(np.any(active_cells)),
+                marked=marked,
+                execution_group=execution_group,
+                axis_name=axis_name,
             )
-            if next_state is None:
-                raise ValueError("Periodic bisection failed collectively.")
-            layout = next_layout
-            state = next_state
             local_error = None
             try:
                 assigned = _owner_local_periodic_assign_new_ids(

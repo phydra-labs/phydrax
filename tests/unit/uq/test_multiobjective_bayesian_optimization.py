@@ -87,7 +87,7 @@ def _plan(**kwargs: Any) -> Any:
     return GaussianProcessMultiObjectiveBayesianOptimization(5, **options)
 
 
-def test_multiobjective_bayesian_optimization_scenario_1() -> None:
+def test_exact_hypervolume_and_tied_finite_minimization_dominance() -> None:
     front = jnp.asarray([[1.0, 4.0], [2.0, 2.0], [4.0, 1.0]])
     reference = jnp.asarray([5.0, 5.0])
     assert float(hypervolume(front, reference)) == 11.0
@@ -103,6 +103,9 @@ def test_multiobjective_bayesian_optimization_scenario_1() -> None:
     assert not bool(dominance_matrix(rows)[0, 3])
     assert bool(dominance_matrix(rows)[1, 6])
     assert float(hypervolume(jnp.empty((0, 2)), reference)) == 0.0
+
+
+def test_exact_3d_hypervolume_matches_box_inclusion_exclusion() -> None:
     points = np.asarray(
         [[1.0, 4.0, 1.0], [2.0, 2.0, 2.0], [4.0, 1.0, 1.0], [2.0, 2.0, 2.0]]
     )
@@ -114,6 +117,9 @@ def test_multiobjective_bayesian_optimization_scenario_1() -> None:
             expected += (-1) ** (count + 1) * intersection
     assert float(hypervolume(points, reference)) == expected
     assert float(jax.jit(hypervolume)(points, reference)) == expected
+
+
+def test_qhvi_filters_each_member_instead_of_rejecting_a_partly_feasible_batch() -> None:
     baseline = jnp.asarray([[[1.0, 4.0], [2.0, 2.0], [4.0, 1.0]]])
     candidates = jnp.asarray([[[1.0, 1.0], [0.0, 0.0]]])
     gains = _sample_hvi(
@@ -133,6 +139,11 @@ def test_multiobjective_bayesian_optimization_scenario_1() -> None:
         jnp.asarray([5.0, 5.0]),
     )
     assert float(gains[0]) == 6.0
+
+
+def test_pending_is_in_the_sampled_attained_set_not_only_a_conditioning_location() -> (
+    None
+):
     point = _domain().decode(jnp.asarray([0.9]))
     plan = _plan(fantasy_count=64)
     encoded = jnp.asarray([[0.1]])
@@ -153,7 +164,7 @@ def test_multiobjective_bayesian_optimization_scenario_1() -> None:
     assert float(without_pending[0]) > 0.1
 
 
-def test_multiobjective_bayesian_optimization_scenario_2() -> None:
+def test_historical_baseline_is_joint_latent_not_the_noisy_observed_front() -> None:
     plan = _plan(objective_surrogate=_state(noise=1.0), fantasy_count=64)
     # A candidate already in B cannot improve B, despite high observation noise.
     # Plugging the noisy observed vector into the baseline gives spurious gain.
@@ -169,6 +180,11 @@ def test_multiobjective_bayesian_optimization_scenario_2() -> None:
     )
     assert float(estimates[0]) < 1e-4
     assert float(errors[0]) < 1e-4
+
+
+def test_correlated_latent_draws_preserve_output_covariance_and_exclude_observation_noise() -> (
+    None
+):
     state = _state(noise=2.0)
     plan = _plan(objective_surrogate=state, fantasy_count=8192)
     gp = _PreparedGP(
@@ -193,6 +209,9 @@ def test_multiobjective_bayesian_optimization_scenario_2() -> None:
     )
     with pytest.raises((RuntimeError, ValueError), match="positive semidefinite"):
         _psd_factors(jnp.asarray([[1.0, 2.0], [2.0, 1.0]]), 1e-6)
+
+
+def test_unsupported_geometry_and_hypervolume_capacity_are_explicit() -> None:
     with pytest.raises(ValueError, match="two or three"):
         hypervolume(jnp.zeros((2, 4)), jnp.ones((4,)))
     with pytest.raises(ValueError, match="capacity"):

@@ -90,7 +90,7 @@ def _sample(
     )
 
 
-def test_closure_data_scenario_1() -> None:
+def test_state_dimensionalization_series_and_lineage_are_exact() -> None:
     schema = _schema()
     values = jnp.ones((4, 5))
     first = ClosureSnapshot(
@@ -125,6 +125,9 @@ def test_closure_data_scenario_1() -> None:
     assert series.stack().shape == (2, 4, 5)
     with pytest.raises(ValueError, match="strictly increasing"):
         ClosureSeries((second, first))
+
+
+def test_box_filter_preserves_constants_affines_and_linear_algebra() -> None:
     prepared = FilterSpec.box((5,), boundary="linear").prepare((17,))
     x = jnp.arange(17.0)
     constant = jnp.full((17,), 3.25)
@@ -135,6 +138,9 @@ def test_closure_data_scenario_1() -> None:
         2.0 * prepared(x) + 3.0 * prepared(constant),
         atol=1e-12,
     )
+
+
+def test_favre_identities_and_nonpositive_density_rejection() -> None:
     prepared = FilterSpec.box((3,), boundary="periodic").prepare((16,))
     favre = FavreFilter(prepared)
     x = jnp.arange(16.0)
@@ -153,7 +159,7 @@ def test_closure_data_scenario_1() -> None:
         jax.block_until_ready(favre(field, density.at[3].set(0.0)))
 
 
-def test_closure_data_scenario_2() -> None:
+def test_filter_commutes_with_periodic_difference_and_reports_refinement_defect() -> None:
     fine = FilterSpec.box((3,), boundary="periodic").prepare((24,))
     x = 2.0 * jnp.pi * jnp.arange(24.0) / 24.0
     field = jnp.sin(x) + 0.25 * jnp.cos(2.0 * x)
@@ -163,6 +169,9 @@ def test_closure_data_scenario_2() -> None:
     coarse = FilterSpec.box((3,), boundary="periodic").prepare((12,))
     refinement = filter_refinement_commutation(fine, coarse, constant, (2,))
     np.testing.assert_allclose(refinement.defect, 0.0, atol=1e-12)
+
+
+def test_restriction_prolongation_and_prepared_alignment_are_conservative() -> None:
     fine = jnp.arange(24.0).reshape((6, 4, 1))
     restricted = conservative_restrict(fine, (2, 2))
     np.testing.assert_allclose(
@@ -174,6 +183,9 @@ def test_closure_data_scenario_2() -> None:
     result = prepared.execute(fine)
     np.testing.assert_allclose(result.source_integral, result.target_integral, atol=1e-12)
     np.testing.assert_allclose(result.values, restricted, atol=1e-12)
+
+
+def test_analysis_dag_target_units_and_lineage_are_deterministic() -> None:
     velocity = ClosureField(
         jnp.stack((jnp.arange(8.0), 2.0 * jnp.arange(8.0)), axis=-1),
         name="velocity",
@@ -394,7 +406,7 @@ def test_chunk_manifest_rejects_holes_and_overlaps_and_uses_repository_protocol(
         )
 
 
-def test_closure_data_scenario_3() -> None:
+def test_leakage_safe_partition_keeps_related_samples_together() -> None:
     for level in ("case", "trajectory", "realization", "time_block"):
         samples = tuple(_sample(index) for index in range(5))
         plan = LeakageSafePartitionPlan(
@@ -407,6 +419,9 @@ def test_closure_data_scenario_3() -> None:
         partition = plan.assign(samples)
         assert len({assignment.split for assignment in partition.assignments}) == 1
         assert len({assignment.group_key for assignment in partition.assignments}) == 1
+
+
+def test_closure_normalizer_uses_only_training_partition() -> None:
     samples = (_sample(0), _sample(2), _sample(100))
     assignments = (
         PartitionAssignment(
@@ -438,6 +453,9 @@ def test_closure_data_scenario_3() -> None:
     np.testing.assert_allclose(
         normalizer.denormalize(normalizer.normalize(values)), values
     )
+
+
+def test_learned_closure_preserves_constrained_energy_and_divergence() -> None:
     _, projector, coordinates, dealiasing, state, schema = _spectral_contract()
     binding = LearnedClosureBindingPlan(
         lambda value, args: args * value,
@@ -457,6 +475,9 @@ def test_closure_data_scenario_3() -> None:
     assert result.evidence.dealiasing_id == dealiasing.prepared_id
     assert result.evidence.dealiasing_exact
     assert not bool(result.fallback.used)
+
+
+def test_learned_closure_invalid_candidate_uses_declared_fallback() -> None:
     _, projector, coordinates, dealiasing, state, schema = _spectral_contract()
     binding = LearnedClosureBindingPlan(
         lambda value, args: jnp.full_like(value, jnp.nan + 0.0j),

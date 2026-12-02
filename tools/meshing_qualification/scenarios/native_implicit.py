@@ -268,6 +268,185 @@ def _volume_case(
     ``accepted_minimum_metric_length`` is the profile's declared completion
     bound for its metric epochs; ``None`` requires the unit band.
     """
+    plan, result, level_tolerance, ladder, convergence = (
+        _measure_implicit_fidelity_ladder(
+            name,
+            profile,
+            exact_volume,
+            size,
+            tolerance,
+            fidelity_levels,
+            witness,
+            enclosure,
+            policy,
+        )
+    )
+    accepted = accepted_result_record(result)
+    measured_volume = float(
+        np.sum(np.asarray(result.quality.evaluation.measures, dtype=np.float64))
+    )
+    relative_volume_error = abs(measured_volume - exact_volume) / exact_volume
+    if relative_volume_error > 0.15:
+        raise RuntimeError(
+            f"{name} native implicit volume has {relative_volume_error:.6g} relative error; tolerance is 0.15."
+        )
+    component_count, euler = _check_tetrahedral_boundary(
+        name, result, required_components, required_genus
+    )
+    if discovery is not None and discovery.mesh is None:
+        raise RuntimeError(f"{name} adaptive discovery omitted its triangle carrier.")
+    record: dict[str, object] = {
+        "status": "passed",
+        "case": name,
+        "source_id": profile.source_id,
+        "source_revision": profile.source_revision,
+        "route": plan.route,
+        "analytic_volume_m3": exact_volume,
+        "measured_volume_m3": measured_volume,
+        "relative_volume_error": relative_volume_error,
+        "volume_relative_tolerance": 0.15,
+        "discovered_components": component_count,
+        "boundary_euler_characteristic": euler,
+        "required_genus": required_genus,
+        "required_components": required_components,
+        "accepted": accepted,
+        "fidelity_ladder": ladder,
+        "fidelity_ladder_convergence": convergence,
+    }
+    del plan
+    if adaptation_rounds:
+        if not isinstance(profile, AnalyticImplicitProfile):
+            raise ValueError(
+                "Metric adaptation requires the retained analytic authoring profile."
+            )
+        epochs = []
+        current = result
+        del result
+        adaptation_errors = [relative_volume_error]
+        physical_error, vertex_values, initial_physics = _solve_physical_epoch(current)
+        physical_errors = [physical_error]
+        carrier_sizes = [
+            (measured_volume / sum(block.cell_count for block in current.mesh.blocks))
+            ** (1.0 / 3.0)
+        ]
+        physical_epochs = [initial_physics]
+        for epoch in range(adaptation_rounds):
+            previous_certification = current.certification
+            if previous_certification is None or previous_certification.fidelity is None:
+                raise RuntimeError(
+                    f"{name} metric source lacks source-fidelity certification."
+                )
+            sizes, tensors, metric, adaptation = _generate_implicit_metric_epoch(
+                current, profile, epoch, size, anisotropy, accepted_minimum_metric_length
+            )
+            if not adaptation.status.converged or adaptation.target is current:
+                raise RuntimeError(
+                    f"{name} metric epoch {epoch} did not complete: {adaptation.status.value}."
+                )
+            if not isinstance(adaptation.evidence, TetraMetricEvidence):
+                raise RuntimeError(
+                    f"{name} metric epoch {epoch} omitted tetrahedral metric evidence."
+                )
+            if adaptation.transfer is None or adaptation.metric is None:
+                raise RuntimeError(
+                    f"{name} metric epoch {epoch} omitted field transfer or target metric."
+                )
+            carried = np.asarray(
+                adaptation.transfer.apply(vertex_values), dtype=np.float64
+            )
+            constant = np.asarray(
+                adaptation.transfer.apply(np.ones_like(vertex_values)), dtype=np.float64
+            )
+            if not np.all(np.isfinite(carried)) or not np.allclose(
+                constant, 1.0, rtol=0.0, atol=1.0e-12
+            ):
+                raise RuntimeError(
+                    f"{name} metric epoch {epoch} failed P1 field transfer."
+                )
+            current = adaptation.target
+            if current.certification is None or current.certification.fidelity is None:
+                raise RuntimeError(
+                    f"{name} metric adaptation dropped source-fidelity certification."
+                )
+            if current.certification.inputs.fidelity_tolerance != level_tolerance:
+                raise RuntimeError(
+                    f"{name} metric adaptation changed the requested fidelity."
+                )
+            if (
+                current.certification.fidelity.certificate_id
+                == previous_certification.fidelity.certificate_id
+            ):
+                raise RuntimeError(
+                    f"{name} metric adaptation reused a stale fidelity certificate."
+                )
+            volume = float(
+                np.sum(np.asarray(current.quality.evaluation.measures, dtype=np.float64))
+            )
+            error = abs(volume - exact_volume) / exact_volume
+            adaptation_errors.append(error)
+            if error > 0.15:
+                raise RuntimeError(
+                    f"{name} metric adaptation exceeded the volume tolerance: {error}."
+                )
+            # Every tensor is the same broadcast diagonal constructed above.
+            eigenvalues = np.linalg.eigvalsh(tensors[0])
+            epochs.append(
+                {
+                    "status": adaptation.status.value,
+                    "metric_id": metric.metric_id,
+                    "axis_sizes": sizes.tolist(),
+                    "tensor_anisotropy": float(np.sqrt(eigenvalues[-1] / eigenvalues[0])),
+                    "minimum_metric_quality": adaptation.evidence.minimum_metric_quality,
+                    "minimum_metric_length": adaptation.evidence.minimum_metric_length,
+                    "maximum_metric_length": adaptation.evidence.maximum_metric_length,
+                    "out_of_range_edges": adaptation.evidence.out_of_range_edges,
+                    "accepted_minimum_metric_length": accepted_minimum_metric_length,
+                    "target_metric_id": adaptation.metric.metric_id,
+                    "result": accepted_result_record(current),
+                    "measured_volume_m3": volume,
+                    "relative_volume_error": error,
+                    "source_fidelity_certificate_id": current.certification.fidelity.certificate_id,
+                }
+            )
+            # The completed transfer and source field are not inputs to the
+            # target solve; retain the target, carried field, and scalar evidence.
+            del adaptation, metric, tensors, eigenvalues
+            del vertex_values, constant, previous_certification
+            physical_error, vertex_values, physical_record = _solve_physical_epoch(
+                current, carried
+            )
+            del carried
+            physical_errors.append(physical_error)
+            carrier_sizes.append(
+                (volume / sum(block.cell_count for block in current.mesh.blocks))
+                ** (1.0 / 3.0)
+            )
+            physical_epochs.append(physical_record)
+        record["physical_error_convergence"] = _implicit_physics_convergence(
+            name, adaptation_rounds, physical_errors, carrier_sizes, physical_epochs
+        )
+        record["adaptation_volume_errors"] = adaptation_errors
+        record["adaptation"] = epochs
+    return record
+
+
+def _measure_implicit_fidelity_ladder(
+    name: str,
+    profile: AnalyticImplicitProfile | NativeImplicitSource,
+    exact_volume: float,
+    size: float,
+    tolerance: float,
+    fidelity_levels: int,
+    witness: np.ndarray | None,
+    enclosure: Callable[[float], tuple[float, float]] | None,
+    policy: AdaptiveImplicitSurfacePolicy | None,
+) -> tuple[
+    phx.meshing.NativeMeshingPlan,
+    phx.meshing.CellMeshingResult,
+    float,
+    list[dict[str, object]],
+    dict[str, object],
+]:
     if fidelity_levels < 1:
         raise ValueError("The fidelity ladder must contain at least one level.")
     if fidelity_levels > 1 and enclosure is None:
@@ -350,15 +529,28 @@ def _volume_case(
             f"{name} fidelity ladder did not strictly shrink its certified fidelity "
             f"bounds {fidelity_uppers} and volume enclosures {enclosure_widths}."
         )
-    accepted = accepted_result_record(result)
-    measured_volume = float(
-        np.sum(np.asarray(result.quality.evaluation.measures, dtype=np.float64))
+    return (
+        plan,
+        result,
+        level_tolerance,
+        ladder,
+        {
+            "relative_volume_errors": ladder_errors,
+            "certified_fidelity_uppers_m": fidelity_uppers,
+            "certified_enclosure_widths_m3": enclosure_widths,
+            "certified_fidelity_strictly_decreasing": fidelity_decreasing,
+            "certified_enclosure_strictly_shrinking": enclosure_shrinking,
+            "volume_inside_certified_enclosure_every_level": enclosure is not None,
+        },
     )
-    relative_volume_error = abs(measured_volume - exact_volume) / exact_volume
-    if relative_volume_error > 0.15:
-        raise RuntimeError(
-            f"{name} native implicit volume has {relative_volume_error:.6g} relative error; tolerance is 0.15."
-        )
+
+
+def _check_tetrahedral_boundary(
+    name: str,
+    result: phx.meshing.CellMeshingResult,
+    required_components: int,
+    required_genus: int,
+) -> tuple[int, int]:
     blocks = tuple(
         np.asarray(block.vertices, dtype=np.int64) for block in result.mesh.blocks
     )
@@ -414,209 +606,93 @@ def _volume_case(
         edge_counts,
     )
     del first_by_vertex, find, parents, face
-    if discovery is not None and discovery.mesh is None:
-        raise RuntimeError(f"{name} adaptive discovery omitted its triangle carrier.")
-    record: dict[str, object] = {
-        "status": "passed",
-        "case": name,
-        "source_id": profile.source_id,
-        "source_revision": profile.source_revision,
-        "route": plan.route,
-        "analytic_volume_m3": exact_volume,
-        "measured_volume_m3": measured_volume,
-        "relative_volume_error": relative_volume_error,
-        "volume_relative_tolerance": 0.15,
-        "discovered_components": component_count,
-        "boundary_euler_characteristic": euler,
-        "required_genus": required_genus,
-        "required_components": required_components,
-        "accepted": accepted,
-        "fidelity_ladder": ladder,
-        "fidelity_ladder_convergence": {
-            "relative_volume_errors": ladder_errors,
-            "certified_fidelity_uppers_m": fidelity_uppers,
-            "certified_enclosure_widths_m3": enclosure_widths,
-            "certified_fidelity_strictly_decreasing": fidelity_decreasing,
-            "certified_enclosure_strictly_shrinking": enclosure_shrinking,
-            "volume_inside_certified_enclosure_every_level": enclosure is not None,
-        },
+    return component_count, euler
+
+
+def _generate_implicit_metric_epoch(
+    current: phx.meshing.CellMeshingResult,
+    profile: AnalyticImplicitProfile,
+    epoch: int,
+    size: float,
+    anisotropy: float,
+    accepted_minimum_metric_length: float | None,
+) -> tuple[
+    np.ndarray, np.ndarray, phx.meshing.MeshMetricField, phx.meshing.MeshAdaptationResult
+]:
+    h = size / 2.0 ** ((epoch + 1) / 3.0)
+    sizes = np.asarray((h, h, h / anisotropy), dtype=np.float64)
+    vertices = current.mesh.entity_set(0)
+    scope = phx.meshing.MeshingScope(
+        current.mesh.mesh_id,
+        current.mesh.numeric_version,
+        phx.meshing.MeshingEntityKind.MESH,
+        0,
+        vertices.entity_set_id,
+        vertices.entity_ids,
+    )
+    tensors = np.broadcast_to(
+        np.diag(1.0 / sizes**2), (current.mesh.coordinates.shape[0], 3, 3)
+    ).copy()
+    metric = phx.meshing.MeshMetricField(
+        scope,
+        tensors,
+        minimum_size=float(np.min(sizes)),
+        maximum_size=h,
+        maximum_anisotropy=anisotropy,
+    )
+    adaptation = phx.meshing.execute_mesh_adaptation(
+        phx.meshing.prepare_mesh_adaptation(
+            current,
+            phx.meshing.MetricMeshAdaptation(
+                metric,
+                accepted_minimum_length=accepted_minimum_metric_length,
+            ),
+            policy=phx.meshing.MeshAdaptationPolicy(
+                phx.meshing.MeshAdaptationRoute.NATIVE_METRIC_3D,
+                association_transfer=phx.meshing.ImplicitAssociationTransfer(profile),
+            ),
+        )
+    )
+    return sizes, tensors, metric, adaptation
+
+
+def _implicit_physics_convergence(
+    name: str,
+    adaptation_rounds: int,
+    physical_errors: list[float],
+    carrier_sizes: list[float],
+    physical_epochs: list[dict[str, object]],
+) -> dict[str, object]:
+    if any(b >= a for a, b in zip(physical_errors, physical_errors[1:])):
+        raise RuntimeError(
+            f"{name} manufactured diffusion error did not strictly decrease."
+        )
+    orders = [
+        math.log(a / b) / math.log(coarse / fine)
+        if a > 0.0 and b > 0.0 and coarse > fine
+        else None
+        for a, b, coarse, fine in zip(
+            physical_errors,
+            physical_errors[1:],
+            carrier_sizes,
+            carrier_sizes[1:],
+            strict=False,
+        )
+    ]
+    if physical_errors[-1] > 0.05 or (
+        adaptation_rounds > 1 and any(order is None or order < 1.0 for order in orders)
+    ):
+        raise RuntimeError(
+            f"{name} manufactured diffusion failed its error/order target: {orders}."
+        )
+    return {
+        "epochs": physical_epochs,
+        "errors": physical_errors,
+        "realized_carrier_sizes": carrier_sizes,
+        "observed_orders": orders,
+        "target_error": 0.05,
+        "minimum_order": 1.0 if adaptation_rounds > 1 else None,
     }
-    del plan
-    if adaptation_rounds:
-        if not isinstance(profile, AnalyticImplicitProfile):
-            raise ValueError(
-                "Metric adaptation requires the retained analytic authoring profile."
-            )
-        epochs = []
-        current = result
-        del result
-        adaptation_errors = [relative_volume_error]
-        physical_error, vertex_values, initial_physics = _solve_physical_epoch(current)
-        physical_errors = [physical_error]
-        carrier_sizes = [
-            (measured_volume / sum(block.cell_count for block in current.mesh.blocks))
-            ** (1.0 / 3.0)
-        ]
-        physical_epochs = [initial_physics]
-        for epoch in range(adaptation_rounds):
-            previous_certification = current.certification
-            if previous_certification is None or previous_certification.fidelity is None:
-                raise RuntimeError(
-                    f"{name} metric source lacks source-fidelity certification."
-                )
-            h = size / 2.0 ** ((epoch + 1) / 3.0)
-            sizes = np.asarray((h, h, h / anisotropy), dtype=np.float64)
-            vertices = current.mesh.entity_set(0)
-            scope = phx.meshing.MeshingScope(
-                current.mesh.mesh_id,
-                current.mesh.numeric_version,
-                phx.meshing.MeshingEntityKind.MESH,
-                0,
-                vertices.entity_set_id,
-                vertices.entity_ids,
-            )
-            tensors = np.broadcast_to(
-                np.diag(1.0 / sizes**2), (current.mesh.coordinates.shape[0], 3, 3)
-            ).copy()
-            metric = phx.meshing.MeshMetricField(
-                scope,
-                tensors,
-                minimum_size=float(np.min(sizes)),
-                maximum_size=h,
-                maximum_anisotropy=anisotropy,
-            )
-            adaptation = phx.meshing.execute_mesh_adaptation(
-                phx.meshing.prepare_mesh_adaptation(
-                    current,
-                    phx.meshing.MetricMeshAdaptation(
-                        metric,
-                        accepted_minimum_length=accepted_minimum_metric_length,
-                    ),
-                    policy=phx.meshing.MeshAdaptationPolicy(
-                        phx.meshing.MeshAdaptationRoute.NATIVE_METRIC_3D,
-                        association_transfer=phx.meshing.ImplicitAssociationTransfer(
-                            profile
-                        ),
-                    ),
-                )
-            )
-            if not adaptation.status.converged or adaptation.target is current:
-                raise RuntimeError(
-                    f"{name} metric epoch {epoch} did not complete: {adaptation.status.value}."
-                )
-            if not isinstance(adaptation.evidence, TetraMetricEvidence):
-                raise RuntimeError(
-                    f"{name} metric epoch {epoch} omitted tetrahedral metric evidence."
-                )
-            if adaptation.transfer is None or adaptation.metric is None:
-                raise RuntimeError(
-                    f"{name} metric epoch {epoch} omitted field transfer or target metric."
-                )
-            carried = np.asarray(
-                adaptation.transfer.apply(vertex_values), dtype=np.float64
-            )
-            constant = np.asarray(
-                adaptation.transfer.apply(np.ones_like(vertex_values)), dtype=np.float64
-            )
-            if not np.all(np.isfinite(carried)) or not np.allclose(
-                constant, 1.0, rtol=0.0, atol=1.0e-12
-            ):
-                raise RuntimeError(
-                    f"{name} metric epoch {epoch} failed P1 field transfer."
-                )
-            current = adaptation.target
-            if current.certification is None or current.certification.fidelity is None:
-                raise RuntimeError(
-                    f"{name} metric adaptation dropped source-fidelity certification."
-                )
-            if current.certification.inputs.fidelity_tolerance != level_tolerance:
-                raise RuntimeError(
-                    f"{name} metric adaptation changed the requested fidelity."
-                )
-            if (
-                current.certification.fidelity.certificate_id
-                == previous_certification.fidelity.certificate_id
-            ):
-                raise RuntimeError(
-                    f"{name} metric adaptation reused a stale fidelity certificate."
-                )
-            volume = float(
-                np.sum(np.asarray(current.quality.evaluation.measures, dtype=np.float64))
-            )
-            error = abs(volume - exact_volume) / exact_volume
-            adaptation_errors.append(error)
-            if error > 0.15:
-                raise RuntimeError(
-                    f"{name} metric adaptation exceeded the volume tolerance: {error}."
-                )
-            # Every tensor is the same broadcast diagonal constructed above.
-            eigenvalues = np.linalg.eigvalsh(tensors[0])
-            epochs.append(
-                {
-                    "status": adaptation.status.value,
-                    "metric_id": metric.metric_id,
-                    "axis_sizes": sizes.tolist(),
-                    "tensor_anisotropy": float(np.sqrt(eigenvalues[-1] / eigenvalues[0])),
-                    "minimum_metric_quality": adaptation.evidence.minimum_metric_quality,
-                    "minimum_metric_length": adaptation.evidence.minimum_metric_length,
-                    "maximum_metric_length": adaptation.evidence.maximum_metric_length,
-                    "out_of_range_edges": adaptation.evidence.out_of_range_edges,
-                    "accepted_minimum_metric_length": accepted_minimum_metric_length,
-                    "target_metric_id": adaptation.metric.metric_id,
-                    "result": accepted_result_record(current),
-                    "measured_volume_m3": volume,
-                    "relative_volume_error": error,
-                    "source_fidelity_certificate_id": current.certification.fidelity.certificate_id,
-                }
-            )
-            # The completed transfer and source field are not inputs to the
-            # target solve; retain the target, carried field, and scalar evidence.
-            del adaptation, metric, tensors, vertices, scope, eigenvalues
-            del vertex_values, constant, previous_certification
-            physical_error, vertex_values, physical_record = _solve_physical_epoch(
-                current, carried
-            )
-            del carried
-            physical_errors.append(physical_error)
-            carrier_sizes.append(
-                (volume / sum(block.cell_count for block in current.mesh.blocks))
-                ** (1.0 / 3.0)
-            )
-            physical_epochs.append(physical_record)
-        if any(b >= a for a, b in zip(physical_errors, physical_errors[1:])):
-            raise RuntimeError(
-                f"{name} manufactured diffusion error did not strictly decrease."
-            )
-        orders = [
-            math.log(a / b) / math.log(coarse / fine)
-            if a > 0.0 and b > 0.0 and coarse > fine
-            else None
-            for a, b, coarse, fine in zip(
-                physical_errors,
-                physical_errors[1:],
-                carrier_sizes,
-                carrier_sizes[1:],
-                strict=False,
-            )
-        ]
-        if physical_errors[-1] > 0.05 or (
-            adaptation_rounds > 1
-            and any(order is None or order < 1.0 for order in orders)
-        ):
-            raise RuntimeError(
-                f"{name} manufactured diffusion failed its error/order target: {orders}."
-            )
-        record["physical_error_convergence"] = {
-            "epochs": physical_epochs,
-            "errors": physical_errors,
-            "realized_carrier_sizes": carrier_sizes,
-            "observed_orders": orders,
-            "target_error": 0.05,
-            "minimum_order": 1.0 if adaptation_rounds > 1 else None,
-        }
-        record["adaptation_volume_errors"] = adaptation_errors
-        record["adaptation"] = epochs
-    return record
 
 
 _PROFILE_IDS = (

@@ -42,7 +42,7 @@ def _problem(paths: Any) -> Any:
     )
 
 
-def test_deep_splitting_scenario_1() -> None:
+def test_deep_splitting_labels_use_explicit_right_endpoint_source() -> None:
     paths = _paths()
     problem = _problem(paths)
     labels = deep_splitting_labels(
@@ -65,6 +65,9 @@ def test_deep_splitting_scenario_1() -> None:
     assert jnp.allclose(labels.source_controls, 0.0)
     assert jnp.allclose(labels.value_targets, 0.5)
     assert jnp.allclose(objective.loss({"value": exact}, batch=labels), 0.0)
+
+
+def test_solve_deep_splitting_trains_distinct_slices_and_interpolates_field() -> None:
     paths = _paths()
     problem = _problem(paths)
     domain = phx.domain.Interval1d(-1.0, 1.0)

@@ -60,7 +60,7 @@ def _compile(problem: Any, domain: Any, plan: Any, *, num_points: Any = 32) -> A
     )
 
 
-def test_randomized_pde_compiler_scenario_1() -> None:
+def test_analysis_rejects_biased_nonlinear_and_product_lowerings() -> None:
     field = phx.equations.PDEExpression.field("u")
     expressions = (
         field.laplacian("x").exp(),
@@ -76,6 +76,9 @@ def test_randomized_pde_compiler_scenario_1() -> None:
         )
         assert not report.supported
         assert report.rejection_reasons
+
+
+def test_hutchinson_compilation_evaluates_laplacian_without_dense_hessian() -> None:
     dimension = 20
     field = phx.equations.PDEExpression.field("u")
     problem = _problem(dimension, field.laplacian("x"), rhs=2.0 * dimension)
@@ -95,6 +98,9 @@ def test_randomized_pde_compiler_scenario_1() -> None:
     assert compiled.report.supported
     assert jnp.allclose(loss, 0.0)
     assert jnp.allclose(jitted, 0.0)
+
+
+def test_dimension_compilation_runs_in_dimension_1000_with_independent_products() -> None:
     dimension = 1000
     field = phx.equations.PDEExpression.field("u")
     problem = _problem(dimension, field.laplacian("x"), rhs=2.0 * dimension)
@@ -112,6 +118,9 @@ def test_randomized_pde_compiler_scenario_1() -> None:
     assert diagnostics.num_realizations == 8
     assert diagnostics.finite
     assert jnp.allclose(diagnostics.objective, 0.0)
+
+
+def test_dimension_u_statistic_rejects_dependent_without_replacement_draws() -> None:
     with pytest.raises(ValueError):
         RandomizedDifferentialPlan(
             "dimension",
@@ -148,7 +157,7 @@ def test_randomized_compiler_preserves_parameter_gradients() -> None:
     )
 
 
-def test_randomized_pde_compiler_scenario_2() -> None:
+def test_exact_first_report_rejects_objectives_with_no_randomized_node() -> None:
     coordinate = phx.equations.PDEExpression.coordinate_value("x")
     expression = coordinate.dot(coordinate).laplacian("x")
     problem = _problem(3, expression, rhs=6.0)
@@ -159,6 +168,9 @@ def test_randomized_pde_compiler_scenario_2() -> None:
     )
 
     assert not report.supported
+
+
+def test_randomized_product_keeps_realizations_before_deterministic_event_axes() -> None:
     dimension = 3
     field = phx.equations.PDEExpression.field("u")
     coordinate = phx.equations.PDEExpression.coordinate_value("x")

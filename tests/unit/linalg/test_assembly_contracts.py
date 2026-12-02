@@ -41,7 +41,7 @@ def _materialized_diagonal(operator: la.AbstractLinearOperator) -> jax.Array:
     return jnp.diagonal(matrix, axis1=-2, axis2=-1)
 
 
-def test_assembly_contracts_scenario_1() -> None:
+def test_composed_operator_diagonals_match_dense_reference() -> None:
     factor_space = la.ArraySpace((2,), dtype=jnp.float64)
     left = la.DiagonalLinearOperator(jnp.asarray([2.0, 3.0]), space=factor_space)
     right = la.DenseLinearOperator(
@@ -66,6 +66,9 @@ def test_assembly_contracts_scenario_1() -> None:
     ):
         actual = jax.jit(la.assemble_diagonal)(operator)
         assert jnp.allclose(actual, _materialized_diagonal(operator))
+
+
+def test_function_operator_diagonal_requires_sufficient_materialization() -> None:
     space = la.ArraySpace((2,), dtype=jnp.float64)
     matrix = jnp.asarray([[2.0, 1.0], [3.0, 4.0]])
     operator = la.FunctionLinearOperator(
@@ -87,6 +90,9 @@ def test_assembly_contracts_scenario_1() -> None:
         materialization=la.MaterializationPolicy(max_entries=4, max_bytes=32),
     )
     assert jnp.array_equal(diagonal, jnp.asarray([2.0, 4.0]))
+
+
+def test_jacobi_uses_direct_diagonal_without_materialization() -> None:
     space = la.ArraySpace((3,), dtype=jnp.float64)
     left = la.DiagonalLinearOperator(jnp.asarray([2.0, 4.0, 5.0]), space=space)
     right = la.DiagonalLinearOperator(jnp.asarray([1.0, 2.0, 5.0]), space=space)
@@ -425,6 +431,24 @@ def test_local_contracts() -> None:
     assert jnp.allclose(matrix[0] @ solution[0], right_hand_side[0])
 
 
+@pytest.mark.parametrize("positive", [False, True], ids=["lu", "weighted-cholesky"])
+def test_local_pivot_admission_respects_units_and_condition(positive: bool) -> None:
+    matrix = jnp.asarray([[2.0, 1.0], [1.0, 3.0]], dtype=jnp.float64)
+    scales = jnp.asarray([1e-80, 1.0, 1e80], dtype=jnp.float64)
+    blocks = scales[:, None, None] * matrix[None, :, :]
+    rhs = scales[:, None] * jnp.asarray([[1.0, 2.0]])
+    factors = la.prepare_local_block_factorization(blocks, positive_definite=positive)
+    result = la.solve_local_blocks_detailed(factors, rhs)
+    assert not jnp.any(result.failed_blocks)
+    assert jnp.allclose(
+        result.value, jnp.broadcast_to(jnp.asarray([0.2, 0.6]), (3, 2)), atol=1e-12
+    )
+    rank_lost = la.prepare_local_block_factorization(
+        jnp.diag(jnp.asarray([1.0, 1e-25]))[None, :, :], positive_definite=positive
+    )
+    assert bool(rank_lost.failed_blocks[0])
+
+
 def test_structured_local_block_solve_is_exact_resource_bounded_and_differentiable() -> (
     None
 ):
@@ -537,7 +561,7 @@ def test_sparse_assembly_refresh_reuses_structure_and_rejects_route_changes() ->
             )
 
 
-def test_assembly_contracts_scenario_2() -> None:
+def test_cudss_csr_admission_rejects_complex_storage() -> None:
     from phydrax.linalg.backends._cudss import _storage
 
     space = la.ArraySpace((2,), dtype=jnp.complex128)
@@ -556,6 +580,9 @@ def test_assembly_contracts_scenario_2() -> None:
 
     with pytest.raises(ValueError, match="real-valued CSR"):
         _storage(la.LinearSystem(operator))
+
+
+def test_sparse_sum_assembles_uniform_diagonal_blocks() -> None:
     space = la.ArraySpace((4,), dtype=jnp.float64)
     relation = phx.sparse.EdgeRelation(
         jnp.asarray([0, 1, 2, 3, 2, 0]),
@@ -590,6 +617,9 @@ def test_assembly_contracts_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="divide"):
         la.assemble_uniform_blocks(operator, 3)
+
+
+def test_block_jacobi_refreshes_and_solves_under_materialization_policy() -> None:
     properties = la.OperatorProperties(
         self_adjoint=True,
         positive_definite=True,

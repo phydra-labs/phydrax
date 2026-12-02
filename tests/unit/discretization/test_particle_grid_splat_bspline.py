@@ -90,7 +90,7 @@ def _periodic_grid(
     ).prepare(jnp.stack((jnp.zeros((dimension,)), jnp.ones((dimension,)))))
 
 
-def test_particle_grid_splat_bspline_scenario_1() -> None:
+def test_spline_degrees_partition_support_and_reproduce_periodic_mass() -> None:
     for degree in [1, 2, 3, 4, 5]:
         for dimension in [1, 2, 3]:
             grid = _periodic_grid(dimension)
@@ -121,6 +121,9 @@ def test_particle_grid_splat_bspline_scenario_1() -> None:
             assert jnp.all(jnp.diagonal(state.second_moments, axis1=-2, axis2=-1) > 0.0)
             assert jnp.allclose(jnp.sum(result.content), 10.0)
             assert result.balance.closed_domain_conservation_valid
+
+
+def test_degree_one_bspline_matches_multilinear_on_uniform_nodal_grid() -> None:
     grid = _periodic_grid(2)
     particles = _particles(3, 2)
     position = jnp.asarray([[0.12, 0.27], [0.61, 0.83], [0.91, 0.06]])
@@ -138,6 +141,9 @@ def test_particle_grid_splat_bspline_scenario_1() -> None:
     assert jnp.allclose(result.content, reference.content)
     assert jnp.allclose(result.density, reference.density)
     assert jnp.allclose(result.balance.balance_defect, reference.balance.balance_defect)
+
+
+def test_uniform_cell_face_and_edge_layouts_are_supported() -> None:
     grid = _periodic_grid(2, points=8, cell_primary=True)
     particles = _particles(2, 2)
     position = jnp.asarray([[0.11, 0.23], [0.71, 0.82]])
@@ -157,7 +163,7 @@ def test_particle_grid_splat_bspline_scenario_1() -> None:
         assert result.balance.closed_domain_conservation_valid
 
 
-def test_particle_grid_splat_bspline_scenario_2() -> None:
+def test_bounded_bspline_rejects_or_accounts_for_partial_support() -> None:
     grid = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformCellAxisSpec(8),), axis_names=("x",)
     ).prepare(jnp.asarray([[0.0], [1.0]]))
@@ -188,6 +194,9 @@ def test_particle_grid_splat_bspline_scenario_2() -> None:
     )
     assert result.balance.maximum_absolute_balance_defect < 1e-12
     assert not result.balance.closed_domain_conservation_valid
+
+
+def test_route_weight_gradients_match_jax_jacobian() -> None:
     grid = _periodic_grid(1)
     particles = _particles(1, 1)
     prepared = phx.discretization.ParticleGridSplatPlan(
@@ -200,6 +209,9 @@ def test_particle_grid_splat_bspline_scenario_2() -> None:
 
     assert jnp.allclose(state.weight_gradients[..., 0], jacobian[:, :, 0, 0], atol=1e-12)
     assert jnp.max(jnp.abs(state.gradient_sums)) < 1e-12
+
+
+def test_bspline_rejects_nonuniform_axes() -> None:
     axis = phx.discretization.AxisDiscretization(
         nodes=jnp.asarray([0.0, 0.1, 0.4, 1.0]),
         quad_weights=None,
@@ -215,6 +227,8 @@ def test_particle_grid_splat_bspline_scenario_2() -> None:
             _particles(1, 1)
         )
 
+
+def test_bspline_refuses_undersized_route_budget() -> None:
     periodic = _periodic_grid(3)
     tiny = phx.discretization.ParticleGridSplatBudget(maximum_routes=10)
     with pytest.raises(ValueError, match="routes"):

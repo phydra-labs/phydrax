@@ -1359,6 +1359,91 @@ def _prepare_deterministic_delay_execution(
     return selected_solver, execution_plan
 
 
+def _whole_delay_discontinuities(
+    problem: DelayDifferentialProblem | NeutralDelayProblem,
+    solver: dfx.AbstractSolver,
+    terms: Any,
+    initial_discontinuities: ArrayLike | Sequence[float] | None,
+    discontinuity_depth: int | None,
+    max_discontinuities: int,
+    constant_lags: tuple[Array, ...],
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, int | None, int]:
+    """Resolve declared sources and distinct retarded/neutral tracker horizons."""
+    neutral = problem.neutral
+    depth = (
+        None
+        if neutral
+        else _resolved_discontinuity_depth(solver, terms, discontinuity_depth)
+    )
+    if initial_discontinuities is None:
+        declared_sources = (
+            jnp.empty((0,), dtype=problem.t0.dtype)
+            if neutral
+            else problem.t0.reshape((1,))
+        )
+    else:
+        declared_sources = jnp.asarray(initial_discontinuities, dtype=problem.t0.dtype)
+        if declared_sources.ndim != 1:
+            raise ValueError("initial_discontinuities must be a rank-1 array or None.")
+        declared_sources = eqx.error_if(
+            declared_sources,
+            ~jnp.all(jnp.isfinite(declared_sources)),
+            "initial_discontinuities must be finite.",
+        )
+    if neutral:
+        compatibility_source = jnp.where(
+            problem.initial_derivative_compatible,
+            jnp.asarray(jnp.inf, dtype=problem.t0.dtype),
+            problem.t0,
+        ).reshape((1,))
+        sources = jnp.concatenate((declared_sources, compatibility_source))
+    else:
+        sources = declared_sources
+    schedule_lags = (
+        jnp.stack(constant_lags)
+        if constant_lags
+        else jnp.empty((0,), dtype=problem.t0.dtype)
+    )
+    if depth is None:
+        discontinuities = _neutral_discontinuity_times(
+            schedule_lags,
+            sources,
+            problem.t1,
+            max_discontinuities=max_discontinuities,
+        )
+        tracker_initial_times = sources
+        tracker_initial_generations = jnp.zeros(sources.shape, dtype=jnp.int32)
+        tracker_depth = max_discontinuities
+    else:
+        discontinuities, discontinuity_generations = constant_discontinuity_schedule(
+            schedule_lags,
+            sources,
+            depth=depth,
+            max_discontinuities=max_discontinuities,
+        )
+        tracker_initial_times = discontinuities
+        tracker_initial_generations = discontinuity_generations
+        tracker_depth = depth
+    controller_discontinuities = jnp.sort(
+        jnp.where(
+            (discontinuities > problem.t0) & (discontinuities < problem.t1),
+            discontinuities,
+            jnp.asarray(jnp.inf, dtype=problem.t0.dtype),
+        )
+    )
+    return (
+        declared_sources,
+        controller_discontinuities,
+        discontinuities,
+        schedule_lags,
+        tracker_initial_times,
+        tracker_initial_generations,
+        depth,
+        tracker_depth,
+    )
+
+
 def solve_diffrax_delay(
     problem: DelayDifferentialProblem | NeutralDelayProblem,
     /,
@@ -1403,7 +1488,8 @@ def solve_diffrax_delay(
         state_coordinates=state_coordinates,
     )
     if problem.stochastic:
-        assert isinstance(problem, DelayDifferentialProblem)
+        if not isinstance(problem, DelayDifferentialProblem):
+            raise ValueError("Stochastic neutral delay terms are not supported.")
         from ._diffrax_delay_stochastic import _solve_diffrax_delay_stochastic
 
         return _solve_diffrax_delay_stochastic(
@@ -1483,77 +1569,25 @@ def solve_diffrax_delay(
     else:
         vector_field = history_context
         terms = _deterministic_delay_terms(selected_solver, vector_field)
-    if problem.neutral:
-        depth = None
-    else:
-        depth = _resolved_discontinuity_depth(
-            selected_solver,
-            terms,
-            discontinuity_depth,
-        )
-    if initial_discontinuities is None:
-        declared_sources = (
-            jnp.empty((0,), dtype=problem.t0.dtype)
-            if problem.neutral
-            else problem.t0.reshape((1,))
-        )
-    else:
-        declared_sources = jnp.asarray(initial_discontinuities, dtype=problem.t0.dtype)
-        if declared_sources.ndim != 1:
-            raise ValueError("initial_discontinuities must be a rank-1 array or None.")
-        declared_sources = eqx.error_if(
-            declared_sources,
-            ~jnp.all(jnp.isfinite(declared_sources)),
-            "initial_discontinuities must be finite.",
-        )
-    if problem.neutral:
-        compatibility_source = jnp.where(
-            problem.initial_derivative_compatible,
-            jnp.asarray(jnp.inf, dtype=problem.t0.dtype),
-            problem.t0,
-        ).reshape((1,))
-        sources = jnp.concatenate((declared_sources, compatibility_source))
-    else:
-        sources = declared_sources
-    constant_lags = execution_plan.constant_lags
+    (
+        declared_sources,
+        controller_discontinuities,
+        discontinuities,
+        schedule_lags,
+        tracker_initial_times,
+        tracker_initial_generations,
+        depth,
+        tracker_depth,
+    ) = _whole_delay_discontinuities(
+        problem,
+        selected_solver,
+        terms,
+        initial_discontinuities,
+        discontinuity_depth,
+        max_discontinuities,
+        execution_plan.constant_lags,
+    )
     dynamic_delays = execution_plan.state_dependent_delays
-    schedule_lags = (
-        jnp.stack(constant_lags)
-        if constant_lags
-        else jnp.empty((0,), dtype=problem.t0.dtype)
-    )
-    tracker_depth: int
-    if problem.neutral:
-        discontinuities = _neutral_discontinuity_times(
-            schedule_lags,
-            sources,
-            problem.t1,
-            max_discontinuities=max_discontinuities,
-        )
-        tracker_initial_times = sources
-        tracker_initial_generations = jnp.zeros(
-            sources.shape,
-            dtype=jnp.int32,
-        )
-        tracker_depth = max_discontinuities
-    else:
-        assert depth is not None
-        discontinuities, discontinuity_generations = constant_discontinuity_schedule(
-            schedule_lags,
-            sources,
-            depth=depth,
-            max_discontinuities=max_discontinuities,
-        )
-        tracker_initial_times = discontinuities
-        tracker_initial_generations = discontinuity_generations
-        tracker_depth = depth
-    controller_discontinuities = jnp.sort(
-        jnp.where(
-            (discontinuities > problem.t0) & (discontinuities < problem.t1),
-            discontinuities,
-            jnp.asarray(jnp.inf, dtype=problem.t0.dtype),
-        )
-    )
     if stepsize_controller is None:
         base_controller = (
             dfx.PIDController(rtol=float(rtol), atol=float(atol))
@@ -1636,7 +1670,8 @@ def solve_diffrax_delay(
         else:
             controller = StateDependentFixedController(controller, dynamic_tracker)
     if history_mode == "full":
-        assert max_steps is not None
+        if max_steps is None:
+            raise ValueError("Full delay history requires finite max_steps.")
         resolved_history_capacity = max_steps
         retained_maximum_lag = None
     else:

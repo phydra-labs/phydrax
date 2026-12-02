@@ -51,7 +51,7 @@ def _assert_finite_nonzero(array: Any) -> None:
     assert jnp.any(jnp.abs(array) > 1e-8)
 
 
-def test_deterministic_embeddings_scenario_1() -> None:
+def test_every_lle_variant_has_declared_schema_and_exact_transform_support() -> None:
     for variant in ["standard", "modified", "hessian", "ltsa"]:
         recipe = LocallyLinearEmbeddingRecipe(1, n_neighbors=3, variant=variant)
         result = recipe.fit_batch(MLBatch(_features()))
@@ -107,6 +107,11 @@ def test_deterministic_embeddings_scenario_1() -> None:
             )
             with pytest.raises(ValueError, match="not mathematically defined"):
                 model(jnp.array([0.2, -0.1, 0.4]))
+
+
+def test_lle_preserves_case_sample_feature_and_target_axes_and_statistical_weight_policy() -> (
+    None
+):
     base = _features()
     features = jnp.stack((base, base * jnp.array([1.2, 0.8, 1.1])), axis=0)
     targets = jnp.stack(
@@ -148,6 +153,11 @@ def test_deterministic_embeddings_scenario_1() -> None:
         # ty: ignore[unresolved-attribute]
         jnp.abs(second.as_trainable().training_embedding),
     )
+
+
+def test_spectral_embedding_is_jittable_vmappable_and_conditionally_differentiable() -> (
+    None
+):
     features = _features()
     weights = jnp.array([1.0, 1.4, 0.8, 1.7, 1.2, 0.9, 1.5, 1.1])
     recipe = SpectralEmbeddingRecipe(2, n_neighbors=3, bandwidth=1.4)
@@ -193,7 +203,7 @@ def test_deterministic_embeddings_scenario_1() -> None:
     assert contract.route is DerivativeRoute.SPECTRAL
 
 
-def test_deterministic_embeddings_scenario_2() -> None:
+def test_classical_mds_preserves_planar_distances_and_smacof_rejects_transform() -> None:
     planar = _features()[:, :2]
     classical = MultidimensionalScalingRecipe(2, method="classical").fit_batch(
         MLBatch(planar)
@@ -241,6 +251,9 @@ def test_deterministic_embeddings_scenario_2() -> None:
     ).fit_batch(MLBatch(planar))
     assert not nonconverged.valid
     assert nonconverged.status == ML_NONCONVERGED
+
+
+def test_isomap_exposes_geodesic_invariants_capacity_and_connectivity_status() -> None:
     features = _features()
     result = IsomapRecipe(2, n_neighbors=3, max_samples=8).fit_batch(MLBatch(features))
     model = result.as_trainable()
@@ -283,6 +296,9 @@ def test_deterministic_embeddings_scenario_2() -> None:
     assert not invalid.valid
     assert invalid.status == ML_INFEASIBLE
     assert invalid.diagnostics.connected_components == 2
+
+
+def test_complex_manifold_coordinates_use_hermitian_geometry() -> None:
     real = _features()
     complex_features = real + 0.2j * jnp.flip(real, axis=-1)
     graph = build_neighbor_graph(

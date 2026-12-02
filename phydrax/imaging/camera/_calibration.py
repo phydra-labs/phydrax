@@ -429,7 +429,8 @@ def _calibration_evidence(
         ),
     )
     singular_values = linear.diagnostics.singular_values
-    assert singular_values is not None
+    if singular_values is None:
+        raise RuntimeError("Dense SVD calibration requires singular-value evidence.")
     rank = jnp.asarray(linear.diagnostics.rank).reshape(-1)[0]
     condition = jnp.asarray(linear.diagnostics.condition_estimate).reshape(-1)[0]
     free_count = len(plan.free_parameter_indices)

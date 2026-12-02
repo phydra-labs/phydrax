@@ -11,7 +11,7 @@ from tools.check_public_api_manifest import public_api_manifest_errors
 from tools.generate_public_api_manifest import public_api_record
 
 
-def test_public_api_manifest_scenario_1() -> None:
+def test_checked_public_api_manifest_matches_exports() -> None:
     root = Path(__file__).parents[2]
 
     errors = public_api_manifest_errors(
@@ -20,6 +20,9 @@ def test_public_api_manifest_scenario_1() -> None:
     )
 
     assert errors == ()
+
+
+def test_public_api_record_does_not_depend_on_import_history() -> None:
     before = public_api_record()
 
     # Resolve every export that loads without optional providers, as unrelated

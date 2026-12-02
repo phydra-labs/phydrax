@@ -38,6 +38,8 @@ one runtime ``layout_id`` therefore reuses the same executable.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from enum import IntEnum, IntFlag
 from typing import Any, TypeAlias
 
@@ -117,6 +119,7 @@ from ._thermal import (
     VelocityRescalingPlan,
 )
 from ._thermodynamic import (
+    _ThermodynamicStateRows,
     AtomisticThermodynamicStatePlan,
     PreparedThermodynamicStateTable,
 )
@@ -890,6 +893,39 @@ class _Transition(StrictModule):
     thermostat_successful: Array
     barostat_successful: Array
     cell_successful: Array
+
+
+@dataclass(slots=True)
+class _AtomicScheduleWork:
+    """Trace-local work state for one provisional splitting schedule."""
+
+    unwrapped: Array
+    vectors: Array
+    momentum: Array
+    port_forces: Array
+    forces: Array
+    ports: AtomisticForcePortEvaluation | None
+    boundary_unwrapped: Array
+    nonconservative_work: Array
+    strain: Array
+    position: Array
+    images: Array
+    neighborhoods: AtomisticNeighborhoodBundleState
+    controllers: AtomisticControllerState
+    evaluation: Any
+    position_dirty: bool
+    thermostat_heat: Array
+    reservoir_heat: Array
+    constraint_work: Array
+    constraint_lagrange: Array
+    constraint_position_residual: Array
+    constraint_velocity_residual: Array
+    constraint_successful: Array
+    thermostat_successful: Array
+    barostat_successful: Array
+    cell_successful: Array
+    thermostat_phase: int
+    boundary_valid: Array
 
 
 class PreparedAtomisticDynamics(StrictModule):
@@ -2427,7 +2463,7 @@ class PreparedAtomisticDynamics(StrictModule):
         self,
         state: AtomisticDynamicsState,
         thermodynamic: PreparedThermodynamicStateTable,
-        row: Any,
+        row: _ThermodynamicStateRows,
         /,
     ) -> _Transition:
         """Execute the declared schedule on candidate values only."""
@@ -2479,330 +2515,557 @@ class PreparedAtomisticDynamics(StrictModule):
         # Operators before any failed boundary keep their own attribution.
         boundary_valid = jnp.asarray(True)
 
+        work = _AtomicScheduleWork(
+            unwrapped,
+            vectors,
+            momentum,
+            port_forces,
+            forces,
+            ports,
+            boundary_unwrapped,
+            nonconservative_work,
+            strain,
+            position,
+            images,
+            neighborhoods,
+            controllers,
+            evaluation,
+            position_dirty,
+            thermostat_heat,
+            reservoir_heat,
+            constraint_work,
+            constraint_lagrange,
+            constraint_position_residual,
+            constraint_velocity_residual,
+            constraint_successful,
+            thermostat_successful,
+            barostat_successful,
+            cell_successful,
+            thermostat_phase,
+            boundary_valid,
+        )
+
         def attributed(successful: Array) -> Array:
-            return successful | ~boundary_valid
+            return successful | ~work.boundary_valid
 
         def gradient(cell: AtomisticCellControllerState | None) -> Array:
             if not isinstance(integrator, _CELL_METHODS) or cell is None or mass is None:
                 raise RuntimeError("Cell schedule lacks an MTK cell controller.")
             return cell_velocity_gradient(integrator.barostat.chart, cell.momentum, mass)
 
+        self._advance_atomic_operators(
+            state,
+            row,
+            work,
+            previous_unwrapped,
+            dt,
+            force_rate,
+            mobile,
+            inverse_mass,
+            dof,
+            thermal,
+            mass,
+            cell_method,
+            gradient,
+            attributed,
+        )
+        if work.position_dirty or work.evaluation is None:
+            (
+                work.position,
+                work.images,
+                work.neighborhoods,
+                work.evaluation,
+                work.ports,
+                _,
+                work.nonconservative_work,
+            ) = self._schedule_force_boundary(
+                state,
+                row,
+                work.unwrapped,
+                work.vectors,
+                work.images,
+                work.port_forces,
+                work.boundary_unwrapped,
+                work.nonconservative_work,
+            )
+        return _Transition(
+            positions=work.position,
+            unwrapped=work.unwrapped,
+            images=work.images,
+            momenta=work.momentum,
+            cell_vectors=work.vectors,
+            neighborhoods=work.neighborhoods,
+            evaluation=work.evaluation,
+            ports=work.ports,
+            nonconservative_work=work.nonconservative_work,
+            controllers=work.controllers,
+            constraint_lagrange=work.constraint_lagrange,
+            constraint_position_residual=work.constraint_position_residual,
+            constraint_velocity_residual=work.constraint_velocity_residual,
+            thermostat_heat=work.thermostat_heat,
+            reservoir_heat=work.reservoir_heat,
+            constraint_work=work.constraint_work,
+            constraint_successful=work.constraint_successful,
+            thermostat_successful=work.thermostat_successful,
+            barostat_successful=work.barostat_successful,
+            cell_successful=work.cell_successful,
+        )
+
+    def _advance_atomic_operators(
+        self,
+        state: AtomisticDynamicsState,
+        row: _ThermodynamicStateRows,
+        work: _AtomicScheduleWork,
+        previous_unwrapped: Array,
+        dt: Array,
+        force_rate: float,
+        mobile: Array,
+        inverse_mass: Array,
+        dof: Array,
+        thermal: Array,
+        mass: Array | None,
+        cell_method: bool,
+        gradient: Callable[[AtomisticCellControllerState | None], Array],
+        attributed: Callable[[Array], Array],
+        /,
+    ) -> None:
+        dtype = state.kinematics.positions.dtype
         for operator, coefficient in zip(
             self.schedule.operators, self.schedule.coefficients, strict=True
         ):
             duration = jnp.asarray(coefficient, dtype=dtype) * dt
             if operator is SplittingOperatorKind.FORCE_KICK:
-                if position_dirty:
-                    position, images, neighborhoods, evaluation, ports = (
-                        self._evaluate_at(
-                            unwrapped,
-                            vectors,
-                            images,
-                            state.neighborhoods,
-                            state.species,
-                            row.controls,
-                            state.term_states,
-                        )
+                if work.position_dirty:
+                    (
+                        work.position,
+                        work.images,
+                        work.neighborhoods,
+                        work.evaluation,
+                        work.ports,
+                        current_port,
+                        work.nonconservative_work,
+                    ) = self._schedule_force_boundary(
+                        state,
+                        row,
+                        work.unwrapped,
+                        work.vectors,
+                        work.images,
+                        work.port_forces,
+                        work.boundary_unwrapped,
+                        work.nonconservative_work,
                     )
-                    current_port = (
-                        jnp.zeros_like(port_forces) if ports is None else ports.forces
-                    )
-                    # Trapezoidal work of the port forces along the path segment
-                    # between consecutive force boundaries.
-                    nonconservative_work = nonconservative_work + 0.5 * jnp.sum(
-                        (port_forces + current_port) * (unwrapped - boundary_unwrapped)
-                    )
-                    port_forces = current_port
-                    boundary_unwrapped = unwrapped
-                    forces = evaluation.forces + current_port
-                    boundary_valid = boundary_valid & evaluation.successful
-                    if evaluation.strain_derivative is not None:
-                        strain = evaluation.strain_derivative
-                    position_dirty = False
+                    work.port_forces = current_port
+                    work.boundary_unwrapped = work.unwrapped
+                    work.forces = work.evaluation.forces + current_port
+                    work.boundary_valid = work.boundary_valid & work.evaluation.successful
+                    if work.evaluation.strain_derivative is not None:
+                        work.strain = work.evaluation.strain_derivative
+                    work.position_dirty = False
                 if cell_method:
-                    momentum, flow_ok = mtk_momentum_kick(
-                        gradient(controllers.cell),
+                    work.momentum, flow_ok = mtk_momentum_kick(
+                        gradient(work.controllers.cell),
                         dof,
-                        momentum,
-                        force_rate * forces,
+                        work.momentum,
+                        force_rate * work.forces,
                         duration,
                         mobile,
                     )
-                    cell_successful = cell_successful & attributed(flow_ok)
+                    work.cell_successful = work.cell_successful & attributed(flow_ok)
                 else:
-                    momentum = jnp.where(
-                        mobile[:, None], momentum + duration * force_rate * forces, 0.0
+                    work.momentum = jnp.where(
+                        mobile[:, None],
+                        work.momentum + duration * force_rate * work.forces,
+                        0.0,
                     )
             elif operator is SplittingOperatorKind.DRIFT:
-                unwrapped = jnp.where(
+                work.unwrapped = jnp.where(
                     mobile[:, None],
-                    unwrapped + duration * momentum * inverse_mass,
-                    unwrapped,
+                    work.unwrapped + duration * work.momentum * inverse_mass,
+                    work.unwrapped,
                 )
-                position_dirty = True
-            elif operator is SplittingOperatorKind.CELL_UPDATE:
-                if self.system.cell is None:
-                    raise RuntimeError("Cell update requires a periodic cell.")
-                if not isinstance(integrator, _CELL_METHODS):
-                    raise RuntimeError("Cell schedule lacks an MTK cell controller.")
-                drift = mtk_drift(
-                    gradient(controllers.cell),
-                    self.system.cell.origin.astype(dtype),
-                    unwrapped,
-                    momentum * inverse_mass,
-                    vectors,
+                work.position_dirty = True
+            elif operator in (
+                SplittingOperatorKind.CELL_UPDATE,
+                SplittingOperatorKind.BAROSTAT,
+                SplittingOperatorKind.CELL_THERMOSTAT,
+            ):
+                (
+                    work.unwrapped,
+                    work.vectors,
+                    work.controllers,
+                    work.position_dirty,
+                    work.cell_successful,
+                    work.barostat_successful,
+                    work.thermostat_successful,
+                ) = self._cell_schedule_stage(
+                    operator,
+                    row,
                     duration,
+                    work.unwrapped,
+                    work.vectors,
+                    work.controllers,
+                    work.position_dirty,
+                    work.cell_successful,
+                    work.barostat_successful,
+                    work.thermostat_successful,
+                    work.momentum,
+                    inverse_mass,
                     mobile,
-                )
-                unwrapped = drift.unwrapped_positions
-                vectors = drift.cell_vectors
-                cell_successful = cell_successful & attributed(
-                    drift.successful
-                    & cell_admissible(vectors, integrator.barostat.maximum_condition)
-                )
-                position_dirty = True
-            elif operator is SplittingOperatorKind.BAROSTAT:
-                if not isinstance(integrator, _CELL_METHODS) or controllers.cell is None:
-                    raise RuntimeError("Barostat schedule lacks an MTK cell controller.")
-                force = barostat_force(
-                    kinetic_tensor(
-                        momentum,
-                        self.system.inverse_masses,
-                        mobile,
-                        units.kinetic_to_energy,
-                    ),
-                    strain,
-                    cell_volume(vectors),
-                    row.pressure,
+                    work.strain,
                     dof,
-                )
-                updated = controllers.cell.momentum + duration * project_cell_force(
-                    integrator.barostat.chart, force
-                )
-                barostat_successful = barostat_successful & attributed(
-                    jnp.all(jnp.isfinite(updated))
-                )
-                controllers = eqx.tree_at(
-                    lambda value: value.cell.momentum, controllers, updated
-                )
-            elif operator is SplittingOperatorKind.CELL_THERMOSTAT:
-                if (
-                    not isinstance(integrator, MTKNPTPlan)
-                    or controllers.cell is None
-                    or controllers.cell_chain is None
-                    or mass is None
-                ):
-                    raise RuntimeError("Cell thermostat requires an MTK NPT cell chain.")
-                chart = integrator.barostat.chart
-                cell_kinetic = cell_kinetic_energy(chart, controllers.cell.momentum, mass)
-                chain = propagate_nose_hoover_chain(
-                    integrator.cell_chain,
-                    controllers.cell_chain,
-                    2.0 * cell_kinetic,
-                    chart.dimension,
                     thermal,
-                    duration,
-                )
-                controllers = eqx.tree_at(
-                    lambda value: (value.cell_chain, value.cell.momentum),
-                    controllers,
-                    (chain.state, controllers.cell.momentum * chain.scale),
-                )
-                thermostat_successful = thermostat_successful & attributed(
-                    chain.successful
+                    mass,
+                    gradient,
+                    attributed,
                 )
             elif operator is SplittingOperatorKind.THERMOSTAT:
-                kinetic_before = self.kinetic_energy(momentum)
-                if isinstance(integrator, BAOABLangevinPlan):
-                    ornstein = apply_baoab_ornstein_uhlenbeck(
-                        integrator,
-                        state.random_key,
-                        self.system.plan.particle_ids,
-                        momentum,
-                        self.system.plan.masses,
-                        mobile,
-                        state.step_index,
-                        row.temperature,
-                        boltzmann_constant=units.boltzmann_constant,
-                        kinetic_to_energy=units.kinetic_to_energy,
-                    )
-                    momentum = ornstein.momenta
-                    thermostat_successful = thermostat_successful & attributed(
-                        ornstein.successful
-                    )
-                    reservoir_heat = reservoir_heat + ornstein.heat
-                elif isinstance(integrator, (NoseHooverChainPlan, MTKNPTPlan)):
-                    parameters: NoseHooverChainParameters = (
-                        integrator.chain
-                        if isinstance(integrator, NoseHooverChainPlan)
-                        else integrator.particle_chain
-                    )
-                    if controllers.particle_chain is None:
-                        raise RuntimeError(
-                            "Thermostat schedule lacks its particle chain."
-                        )
-                    chain = propagate_nose_hoover_chain(
-                        parameters,
-                        controllers.particle_chain,
-                        2.0 * kinetic_before,
-                        dof,
-                        thermal,
-                        duration,
-                    )
-                    momentum = jnp.where(mobile[:, None], momentum * chain.scale, 0.0)
-                    controllers = eqx.tree_at(
-                        lambda value: value.particle_chain, controllers, chain.state
-                    )
-                    thermostat_successful = thermostat_successful & attributed(
-                        chain.successful
-                    )
-                elif isinstance(integrator, StochasticVelocityRescalingPlan):
-                    scale = stochastic_velocity_rescaling_scale(
-                        integrator,
-                        state.random_key,
-                        state.step_index,
-                        kinetic_before,
-                        dof,
-                        thermal,
-                        duration,
-                        operator_id=(
-                            CSVR_FIRST_OPERATOR_ID
-                            if thermostat_phase == 0
-                            else CSVR_SECOND_OPERATOR_ID
-                        ),
-                    )
-                    momentum = jnp.where(mobile[:, None], momentum * scale.scale, 0.0)
-                    thermostat_successful = thermostat_successful & attributed(
-                        scale.successful
-                    )
-                    reservoir_heat = (
-                        reservoir_heat + self.kinetic_energy(momentum) - kinetic_before
-                    )
-                elif isinstance(integrator, GeneralizedLangevinPlan):
-                    if controllers.gle is None:
-                        raise RuntimeError("GLE schedule lacks its memory state.")
-                    langevin = apply_generalized_langevin(
-                        integrator,
-                        state.random_key,
-                        self.system.plan.particle_ids,
-                        momentum,
-                        controllers.gle,
-                        self.system.plan.masses,
-                        mobile,
-                        state.step_index,
-                        row.temperature,
-                        phase=thermostat_phase,
-                        boltzmann_constant=units.boltzmann_constant,
-                        kinetic_to_energy=units.kinetic_to_energy,
-                    )
-                    momentum = langevin.momenta
-                    controllers = eqx.tree_at(
-                        lambda value: value.gle, controllers, langevin.memory
-                    )
-                    thermostat_successful = thermostat_successful & attributed(
-                        langevin.successful
-                    )
-                    reservoir_heat = reservoir_heat + langevin.heat
-                elif isinstance(integrator, VelocityRescalingPlan):
-                    due = (state.step_index + 1) % integrator.interval == 0
-                    scale = deterministic_velocity_rescaling_scale(
-                        kinetic_before, dof, thermal
-                    )
-                    factor = jnp.where(due, scale.scale, 1.0)
-                    momentum = jnp.where(mobile[:, None], momentum * factor, 0.0)
-                    thermostat_successful = thermostat_successful & attributed(
-                        ~due | scale.successful
-                    )
-                    controllers = eqx.tree_at(
-                        lambda value: value.rescale_events,
-                        controllers,
-                        controllers.rescale_events + due.astype(jnp.int32),
-                    )
-                    reservoir_heat = (
-                        reservoir_heat + self.kinetic_energy(momentum) - kinetic_before
-                    )
-                else:
-                    raise RuntimeError(
-                        f"{type(integrator).__name__} declares no particle thermostat."
-                    )
-                thermostat_heat = (
-                    thermostat_heat + self.kinetic_energy(momentum) - kinetic_before
+                (
+                    work.momentum,
+                    work.controllers,
+                    work.thermostat_successful,
+                    work.reservoir_heat,
+                    work.thermostat_heat,
+                    work.thermostat_phase,
+                ) = self._particle_thermostat_stage(
+                    state,
+                    row,
+                    work.momentum,
+                    work.controllers,
+                    mobile,
+                    dof,
+                    thermal,
+                    duration,
+                    work.thermostat_phase,
+                    work.thermostat_successful,
+                    work.reservoir_heat,
+                    work.thermostat_heat,
+                    attributed,
                 )
-                thermostat_phase += 1
             elif operator is SplittingOperatorKind.POSITION_CONSTRAINT:
                 if self.constraints is None:
                     raise RuntimeError("Position-constraint schedule lacks constraints.")
-                kinetic_before = self.kinetic_energy(momentum)
+                kinetic_before = self.kinetic_energy(work.momentum)
                 projection = self.constraints.project_positions(
-                    previous_unwrapped, unwrapped, momentum
+                    previous_unwrapped, work.unwrapped, work.momentum
                 )
-                unwrapped = projection.positions
-                momentum = projection.momenta
-                constraint_lagrange = projection.multipliers
-                constraint_position_residual = projection.position_residual
-                constraint_velocity_residual = projection.velocity_residual
-                constraint_successful = constraint_successful & attributed(
+                work.unwrapped = projection.positions
+                work.momentum = projection.momenta
+                work.constraint_lagrange = projection.multipliers
+                work.constraint_position_residual = projection.position_residual
+                work.constraint_velocity_residual = projection.velocity_residual
+                work.constraint_successful = work.constraint_successful & attributed(
                     projection.successful
                 )
-                constraint_work = (
-                    constraint_work + self.kinetic_energy(momentum) - kinetic_before
+                work.constraint_work = (
+                    work.constraint_work
+                    + self.kinetic_energy(work.momentum)
+                    - kinetic_before
                 )
-                position_dirty = True
+                work.position_dirty = True
             elif operator is SplittingOperatorKind.MOMENTUM_CONSTRAINT:
                 if self.constraints is None:
                     raise RuntimeError("Momentum-constraint schedule lacks constraints.")
-                kinetic_before = self.kinetic_energy(momentum)
-                momentum, velocity_residual = self.constraints.project_momenta(
-                    unwrapped, momentum
+                kinetic_before = self.kinetic_energy(work.momentum)
+                work.momentum, velocity_residual = self.constraints.project_momenta(
+                    work.unwrapped, work.momentum
                 )
-                constraint_work = (
-                    constraint_work + self.kinetic_energy(momentum) - kinetic_before
+                work.constraint_work = (
+                    work.constraint_work
+                    + self.kinetic_energy(work.momentum)
+                    - kinetic_before
                 )
-                constraint_velocity_residual = jnp.maximum(
-                    constraint_velocity_residual, velocity_residual
+                work.constraint_velocity_residual = jnp.maximum(
+                    work.constraint_velocity_residual, velocity_residual
                 )
-                constraint_successful = constraint_successful & attributed(
+                work.constraint_successful = work.constraint_successful & attributed(
                     velocity_residual <= self.constraints.plan.tolerance
                 )
             else:
                 raise RuntimeError(
                     f"Dynamics schedule cannot execute {operator.value!r}."
                 )
-        if position_dirty or evaluation is None:
-            position, images, neighborhoods, evaluation, ports = self._evaluate_at(
+
+    def _schedule_force_boundary(
+        self,
+        state: AtomisticDynamicsState,
+        row: _ThermodynamicStateRows,
+        unwrapped: Array,
+        vectors: Array,
+        images: Array,
+        port_forces: Array,
+        boundary_unwrapped: Array,
+        nonconservative_work: Array,
+        /,
+    ) -> tuple[
+        Array,
+        Array,
+        AtomisticNeighborhoodBundleState,
+        Any,
+        AtomisticForcePortEvaluation | None,
+        Array,
+        Array,
+    ]:
+        position, images, neighborhoods, evaluation, ports = self._evaluate_at(
+            unwrapped,
+            vectors,
+            images,
+            state.neighborhoods,
+            state.species,
+            row.controls,
+            state.term_states,
+        )
+        current_port = jnp.zeros_like(port_forces) if ports is None else ports.forces
+        nonconservative_work = nonconservative_work + 0.5 * jnp.sum(
+            (port_forces + current_port) * (unwrapped - boundary_unwrapped)
+        )
+        return (
+            position,
+            images,
+            neighborhoods,
+            evaluation,
+            ports,
+            current_port,
+            nonconservative_work,
+        )
+
+    def _cell_schedule_stage(
+        self,
+        operator: SplittingOperatorKind,
+        row: _ThermodynamicStateRows,
+        duration: Array,
+        unwrapped: Array,
+        vectors: Array,
+        controllers: AtomisticControllerState,
+        position_dirty: bool,
+        cell_successful: Array,
+        barostat_successful: Array,
+        thermostat_successful: Array,
+        momentum: Array,
+        inverse_mass: Array,
+        mobile: Array,
+        strain: Array,
+        dof: Array,
+        thermal: Array,
+        mass: Array | None,
+        gradient: Callable[[AtomisticCellControllerState | None], Array],
+        attributed: Callable[[Array], Array],
+        /,
+    ) -> tuple[Array, Array, AtomisticControllerState, bool, Array, Array, Array]:
+        integrator = self.integrator
+        dtype = unwrapped.dtype
+        units = self.system.plan.units
+        if operator is SplittingOperatorKind.CELL_UPDATE:
+            if self.system.cell is None:
+                raise RuntimeError("Cell update requires a periodic cell.")
+            if not isinstance(integrator, _CELL_METHODS):
+                raise RuntimeError("Cell schedule lacks an MTK cell controller.")
+            drift = mtk_drift(
+                gradient(controllers.cell),
+                self.system.cell.origin.astype(dtype),
                 unwrapped,
+                momentum * inverse_mass,
                 vectors,
-                images,
-                state.neighborhoods,
-                state.species,
-                row.controls,
-                state.term_states,
+                duration,
+                mobile,
             )
-            current_port = jnp.zeros_like(port_forces) if ports is None else ports.forces
-            nonconservative_work = nonconservative_work + 0.5 * jnp.sum(
-                (port_forces + current_port) * (unwrapped - boundary_unwrapped)
+            unwrapped = drift.unwrapped_positions
+            vectors = drift.cell_vectors
+            cell_successful = cell_successful & attributed(
+                drift.successful
+                & cell_admissible(vectors, integrator.barostat.maximum_condition)
             )
-        return _Transition(
-            positions=position,
-            unwrapped=unwrapped,
-            images=images,
-            momenta=momentum,
-            cell_vectors=vectors,
-            neighborhoods=neighborhoods,
-            evaluation=evaluation,
-            ports=ports,
-            nonconservative_work=nonconservative_work,
-            controllers=controllers,
-            constraint_lagrange=constraint_lagrange,
-            constraint_position_residual=constraint_position_residual,
-            constraint_velocity_residual=constraint_velocity_residual,
-            thermostat_heat=thermostat_heat,
-            reservoir_heat=reservoir_heat,
-            constraint_work=constraint_work,
-            constraint_successful=constraint_successful,
-            thermostat_successful=thermostat_successful,
-            barostat_successful=barostat_successful,
-            cell_successful=cell_successful,
+            position_dirty = True
+        elif operator is SplittingOperatorKind.BAROSTAT:
+            if not isinstance(integrator, _CELL_METHODS) or controllers.cell is None:
+                raise RuntimeError("Barostat schedule lacks an MTK cell controller.")
+            force = barostat_force(
+                kinetic_tensor(
+                    momentum,
+                    self.system.inverse_masses,
+                    mobile,
+                    units.kinetic_to_energy,
+                ),
+                strain,
+                cell_volume(vectors),
+                row.pressure,
+                dof,
+            )
+            updated = controllers.cell.momentum + duration * project_cell_force(
+                integrator.barostat.chart, force
+            )
+            barostat_successful = barostat_successful & attributed(
+                jnp.all(jnp.isfinite(updated))
+            )
+            controllers = eqx.tree_at(
+                lambda value: value.cell.momentum, controllers, updated
+            )
+        else:
+            if (
+                not isinstance(integrator, MTKNPTPlan)
+                or controllers.cell is None
+                or controllers.cell_chain is None
+                or mass is None
+            ):
+                raise RuntimeError("Cell thermostat requires an MTK NPT cell chain.")
+            chart = integrator.barostat.chart
+            cell_kinetic = cell_kinetic_energy(chart, controllers.cell.momentum, mass)
+            chain = propagate_nose_hoover_chain(
+                integrator.cell_chain,
+                controllers.cell_chain,
+                2.0 * cell_kinetic,
+                chart.dimension,
+                thermal,
+                duration,
+            )
+            controllers = eqx.tree_at(
+                lambda value: (value.cell_chain, value.cell.momentum),
+                controllers,
+                (chain.state, controllers.cell.momentum * chain.scale),
+            )
+            thermostat_successful = thermostat_successful & attributed(chain.successful)
+        return (
+            unwrapped,
+            vectors,
+            controllers,
+            position_dirty,
+            cell_successful,
+            barostat_successful,
+            thermostat_successful,
+        )
+
+    def _particle_thermostat_stage(
+        self,
+        state: AtomisticDynamicsState,
+        row: _ThermodynamicStateRows,
+        momentum: Array,
+        controllers: AtomisticControllerState,
+        mobile: Array,
+        dof: Array,
+        thermal: Array,
+        duration: Array,
+        thermostat_phase: int,
+        thermostat_successful: Array,
+        reservoir_heat: Array,
+        thermostat_heat: Array,
+        attributed: Callable[[Array], Array],
+        /,
+    ) -> tuple[Array, AtomisticControllerState, Array, Array, Array, int]:
+        integrator = self.integrator
+        units = self.system.plan.units
+        kinetic_before = self.kinetic_energy(momentum)
+        if isinstance(integrator, BAOABLangevinPlan):
+            ornstein = apply_baoab_ornstein_uhlenbeck(
+                integrator,
+                state.random_key,
+                self.system.plan.particle_ids,
+                momentum,
+                self.system.plan.masses,
+                mobile,
+                state.step_index,
+                row.temperature,
+                boltzmann_constant=units.boltzmann_constant,
+                kinetic_to_energy=units.kinetic_to_energy,
+            )
+            momentum = ornstein.momenta
+            thermostat_successful = thermostat_successful & attributed(
+                ornstein.successful
+            )
+            reservoir_heat = reservoir_heat + ornstein.heat
+        elif isinstance(integrator, (NoseHooverChainPlan, MTKNPTPlan)):
+            parameters: NoseHooverChainParameters = (
+                integrator.chain
+                if isinstance(integrator, NoseHooverChainPlan)
+                else integrator.particle_chain
+            )
+            if controllers.particle_chain is None:
+                raise RuntimeError("Thermostat schedule lacks its particle chain.")
+            chain = propagate_nose_hoover_chain(
+                parameters,
+                controllers.particle_chain,
+                2.0 * kinetic_before,
+                dof,
+                thermal,
+                duration,
+            )
+            momentum = jnp.where(mobile[:, None], momentum * chain.scale, 0.0)
+            controllers = eqx.tree_at(
+                lambda value: value.particle_chain, controllers, chain.state
+            )
+            thermostat_successful = thermostat_successful & attributed(chain.successful)
+        elif isinstance(integrator, StochasticVelocityRescalingPlan):
+            scale = stochastic_velocity_rescaling_scale(
+                integrator,
+                state.random_key,
+                state.step_index,
+                kinetic_before,
+                dof,
+                thermal,
+                duration,
+                operator_id=(
+                    CSVR_FIRST_OPERATOR_ID
+                    if thermostat_phase == 0
+                    else CSVR_SECOND_OPERATOR_ID
+                ),
+            )
+            momentum = jnp.where(mobile[:, None], momentum * scale.scale, 0.0)
+            thermostat_successful = thermostat_successful & attributed(scale.successful)
+            reservoir_heat = (
+                reservoir_heat + self.kinetic_energy(momentum) - kinetic_before
+            )
+        elif isinstance(integrator, GeneralizedLangevinPlan):
+            if controllers.gle is None:
+                raise RuntimeError("GLE schedule lacks its memory state.")
+            langevin = apply_generalized_langevin(
+                integrator,
+                state.random_key,
+                self.system.plan.particle_ids,
+                momentum,
+                controllers.gle,
+                self.system.plan.masses,
+                mobile,
+                state.step_index,
+                row.temperature,
+                phase=thermostat_phase,
+                boltzmann_constant=units.boltzmann_constant,
+                kinetic_to_energy=units.kinetic_to_energy,
+            )
+            momentum = langevin.momenta
+            controllers = eqx.tree_at(
+                lambda value: value.gle, controllers, langevin.memory
+            )
+            thermostat_successful = thermostat_successful & attributed(
+                langevin.successful
+            )
+            reservoir_heat = reservoir_heat + langevin.heat
+        elif isinstance(integrator, VelocityRescalingPlan):
+            due = (state.step_index + 1) % integrator.interval == 0
+            scale = deterministic_velocity_rescaling_scale(kinetic_before, dof, thermal)
+            factor = jnp.where(due, scale.scale, 1.0)
+            momentum = jnp.where(mobile[:, None], momentum * factor, 0.0)
+            thermostat_successful = thermostat_successful & attributed(
+                ~due | scale.successful
+            )
+            controllers = eqx.tree_at(
+                lambda value: value.rescale_events,
+                controllers,
+                controllers.rescale_events + due.astype(jnp.int32),
+            )
+            reservoir_heat = (
+                reservoir_heat + self.kinetic_energy(momentum) - kinetic_before
+            )
+        else:
+            raise RuntimeError(
+                f"{type(integrator).__name__} declares no particle thermostat."
+            )
+        thermostat_heat = thermostat_heat + self.kinetic_energy(momentum) - kinetic_before
+        thermostat_phase += 1
+        return (
+            momentum,
+            controllers,
+            thermostat_successful,
+            reservoir_heat,
+            thermostat_heat,
+            thermostat_phase,
         )
 
     @checked

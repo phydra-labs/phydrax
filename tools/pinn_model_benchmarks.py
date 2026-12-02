@@ -344,25 +344,18 @@ def _array_fingerprint(tree: Any, /) -> str:
     return digest.hexdigest()
 
 
-def run_pinn_model_benchmark(
+def _admit_pinn_workload(
     architecture: str,
     scenario: PINNBenchmarkScenario,
     /,
     *,
-    seed: int,
     width: int,
     depth: int,
     steps: int,
     learning_rate: float,
-    match_parameters: bool = True,
-    dtype: str | None = None,
-    max_preparation_bytes: int = 512 * 1024 * 1024,
-) -> PINNBenchmarkRecord:
-    """Train one capacity-controlled model on a manufactured PDE residual.
-
-    An explicit `dtype` builds the model parameters, training points, boundary
-    points and evaluation grid in that dtype; `None` keeps the default route.
-    """
+    dtype: str | None,
+    max_preparation_bytes: int,
+) -> tuple[str | None, int]:
     if int(width) <= 0 or int(depth) <= 0:
         raise ValueError("width and depth must be positive.")
     if int(steps) < 0 or float(learning_rate) <= 0.0:
@@ -394,8 +387,20 @@ def run_pinn_model_benchmark(
             f"Preparation estimate {preparation_estimate} exceeds budget "
             f"{max_preparation_bytes}; reduce width, depth, points or steps."
         )
-    preparation_started = time.perf_counter()
+    return workload_dtype, preparation_estimate
 
+
+def _prepare_pinn_workload(
+    architecture: str,
+    scenario: PINNBenchmarkScenario,
+    /,
+    *,
+    seed: int,
+    width: int,
+    depth: int,
+    match_parameters: bool,
+    workload_dtype: str | None,
+) -> tuple[eqx.Module, int, int, jax.Array, jax.Array, jax.Array]:
     def prepare() -> tuple[Any, int, int, jax.Array, jax.Array, jax.Array]:
         root_key = jr.key(int(seed))
         baseline_key, model_key, sample_key = jr.split(root_key, 3)
@@ -460,6 +465,93 @@ def run_pinn_model_benchmark(
         model, target_parameters, selected_width, interior, boundary, evaluation = (
             prepare()
         )
+    return model, target_parameters, selected_width, interior, boundary, evaluation
+
+
+def _pinn_manufactured_errors(
+    scenario: PINNBenchmarkScenario,
+    evaluation: jax.Array,
+    prediction: jax.Array,
+    prediction_gradient: jax.Array,
+    /,
+) -> tuple[jax.Array, jax.Array]:
+    truth = _manufactured_solution(evaluation, scenario.frequency)
+    omega = jnp.asarray(float(scenario.frequency) * jnp.pi, dtype=evaluation.dtype)
+    truth_gradient = omega * jnp.cos(omega * evaluation[:, 0])
+    relative_l2 = jnp.linalg.norm(prediction - truth) / jnp.maximum(
+        jnp.linalg.norm(truth), jnp.finfo(truth.dtype).eps
+    )
+    h1_error = jnp.sqrt(
+        jnp.sum((prediction - truth) ** 2)
+        + jnp.sum((prediction_gradient - truth_gradient) ** 2)
+    )
+    h1_truth = jnp.sqrt(jnp.sum(truth**2) + jnp.sum(truth_gradient**2))
+    relative_h1 = h1_error / jnp.maximum(h1_truth, jnp.finfo(truth.dtype).eps)
+    return relative_l2, relative_h1
+
+
+def _pinn_derivative_samples(
+    first: jax.Array,
+    second: jax.Array,
+    prediction: jax.Array,
+    prediction_gradient: jax.Array,
+    prediction_second: jax.Array,
+    /,
+) -> dict[str, tuple[float, ...]]:
+    return {
+        name: tuple(float(value) for value in np.asarray(jax.device_get(array[:8])))
+        for name, array in (
+            ("initial_first", first),
+            ("initial_second", second),
+            ("final_value", prediction),
+            ("final_first", prediction_gradient),
+            ("final_second", prediction_second),
+        )
+    }
+
+
+def run_pinn_model_benchmark(
+    architecture: str,
+    scenario: PINNBenchmarkScenario,
+    /,
+    *,
+    seed: int,
+    width: int,
+    depth: int,
+    steps: int,
+    learning_rate: float,
+    match_parameters: bool = True,
+    dtype: str | None = None,
+    max_preparation_bytes: int = 512 * 1024 * 1024,
+) -> PINNBenchmarkRecord:
+    """Train one capacity-controlled model on a manufactured PDE residual.
+
+    An explicit `dtype` builds the model parameters, training points, boundary
+    points and evaluation grid in that dtype; `None` keeps the default route.
+    """
+    workload_dtype, preparation_estimate = _admit_pinn_workload(
+        architecture,
+        scenario,
+        width=width,
+        depth=depth,
+        steps=steps,
+        learning_rate=learning_rate,
+        dtype=dtype,
+        max_preparation_bytes=max_preparation_bytes,
+    )
+    preparation_started = time.perf_counter()
+
+    model, target_parameters, selected_width, interior, boundary, evaluation = (
+        _prepare_pinn_workload(
+            architecture,
+            scenario,
+            seed=seed,
+            width=width,
+            depth=depth,
+            match_parameters=match_parameters,
+            workload_dtype=workload_dtype,
+        )
+    )
     input_fingerprint = _array_fingerprint((interior, boundary, evaluation))
     initial_model_fingerprint = _array_fingerprint(eqx.filter(model, eqx.is_array))
     initial_total, initial_residual, initial_boundary = _loss_components(
@@ -553,18 +645,9 @@ def run_pinn_model_benchmark(
         measure_synchronized(lambda: _pointwise_derivatives(trained, evaluation))
     )
 
-    truth = _manufactured_solution(evaluation, scenario.frequency)
-    omega = jnp.asarray(float(scenario.frequency) * jnp.pi, dtype=evaluation.dtype)
-    truth_gradient = omega * jnp.cos(omega * evaluation[:, 0])
-    relative_l2 = jnp.linalg.norm(prediction - truth) / jnp.maximum(
-        jnp.linalg.norm(truth), jnp.finfo(truth.dtype).eps
+    relative_l2, relative_h1 = _pinn_manufactured_errors(
+        scenario, evaluation, prediction, prediction_gradient
     )
-    h1_error = jnp.sqrt(
-        jnp.sum((prediction - truth) ** 2)
-        + jnp.sum((prediction_gradient - truth_gradient) ** 2)
-    )
-    h1_truth = jnp.sqrt(jnp.sum(truth**2) + jnp.sum(truth_gradient**2))
-    relative_h1 = h1_error / jnp.maximum(h1_truth, jnp.finfo(truth.dtype).eps)
 
     return PINNBenchmarkRecord(
         scenario=scenario.name,
@@ -617,16 +700,13 @@ def run_pinn_model_benchmark(
         },
         input_fingerprint=input_fingerprint,
         initial_model_fingerprint=initial_model_fingerprint,
-        derivative_samples={
-            name: tuple(float(value) for value in np.asarray(jax.device_get(array[:8])))
-            for name, array in (
-                ("initial_first", initial_first),
-                ("initial_second", initial_second),
-                ("final_value", prediction),
-                ("final_first", prediction_gradient),
-                ("final_second", prediction_second),
-            )
-        },
+        derivative_samples=_pinn_derivative_samples(
+            initial_first,
+            initial_second,
+            prediction,
+            prediction_gradient,
+            prediction_second,
+        ),
         losses=tuple(losses),
     )
 

@@ -32,7 +32,7 @@ def _points(values: Any) -> Any:
     )
 
 
-def test_metrix_domain_functions_scenario_1() -> None:
+def test_domain_function_riemannian_operators_match_polar_identities() -> None:
     domain, metric = _polar_problem()
     scalar = domain.Function("x")(lambda x: x[0] ** 2)
     vector = domain.Function("x")(lambda x: jnp.array([x[0], 0.0]))
@@ -67,6 +67,9 @@ def test_metrix_domain_functions_scenario_1() -> None:
     assert jnp.allclose(jnp.asarray(hessian(points).data)[..., 1, 1], 2.0 * radii**2)
     assert jnp.allclose(jnp.asarray(metric_derivative(points).data), 0.0, atol=1e-9)
     assert jnp.allclose(jnp.asarray(inverse_divergence(points).data), 0.0, atol=1e-9)
+
+
+def test_laplace_beltrami_matches_unit_sphere_eigenfunction() -> None:
     chart = phx.metrix.CoordinateChart("sphere", ("theta", "phi"))
     embedded = phx.metrix.EmbeddedChart(
         chart,
@@ -98,6 +101,9 @@ def test_metrix_domain_functions_scenario_1() -> None:
     with pytest.raises(TypeError, match="RiemannianMetric"):
         # ty: ignore[invalid-argument-type]
         phx.operators.laplace_beltrami(scalar, domain.component(), var="x")
+
+
+def test_riemannian_measure_multiplies_existing_component_weights() -> None:
     domain, metric = _polar_problem()
     component = phx.domain.with_riemannian_measure(
         domain.component(),
@@ -110,6 +116,9 @@ def test_metrix_domain_functions_scenario_1() -> None:
     assert weight is not None
     weights = jnp.asarray(weight(points).data)
     assert jnp.allclose(weights, jnp.array([1.5, 2.0, 2.5]))
+
+
+def test_riemannian_residual_runs_through_functional_solver() -> None:
     domain, metric = _polar_problem()
     field = domain.Function("x")(lambda x: x[0] ** 2)
     condition = phx.conditions.Residual(

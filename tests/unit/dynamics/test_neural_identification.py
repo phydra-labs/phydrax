@@ -151,7 +151,7 @@ def _loss(model: Any, batch: Any, policy: Any, objectives: Any = None) -> Any:
     return contribution.value, components
 
 
-def test_neural_identification_scenario_1() -> None:
+def test_supervised_rollout_matches_manual_value_gradient_and_truncation() -> None:
     data = _trajectory([1.0, 3.0, 7.0])
     batch = _source(data, 2).prepare(jnp.arange(2))
     full = phx.dynamics.identification.DiscreteModelRolloutPolicy(max_horizon=2)
@@ -171,6 +171,9 @@ def test_neural_identification_scenario_1() -> None:
     np.testing.assert_allclose(gradient.scale, -13.0)
     np.testing.assert_allclose(truncated_value, value)
     np.testing.assert_allclose(truncated_gradient.scale, -7.0)
+
+
+def test_rematerialization_and_semantic_chunk_keys_preserve_value_and_gradient() -> None:
     data = _trajectory([1.0, 1.5, 2.0, 2.5, 3.0])
     source = _source(data, 2)
     full_batch = source.prepare(jnp.arange(source.size))
@@ -216,6 +219,9 @@ def test_neural_identification_scenario_1() -> None:
         left_contribution.numerator + right_contribution.numerator,
         plain_pair[0] * (left_contribution.support + right_contribution.support),
     )
+
+
+def test_lazy_windows_align_both_control_conventions_and_endpoint_evidence() -> None:
     transition_data = _trajectory(
         [0.0, 1.0, 3.0, 6.0],
         inputs=jnp.asarray([[1.0], [2.0], [3.0]], dtype=jnp.float32),
@@ -252,7 +258,7 @@ def test_neural_identification_scenario_1() -> None:
     )
 
 
-def test_neural_identification_scenario_2() -> None:
+def test_invalid_reset_nan_padding_is_sanitized_and_has_zero_support() -> None:
     data = _trajectory(
         [1.0, 2.0, jnp.nan, jnp.nan],
         coordinates=[0.0, 1.0, jnp.nan, jnp.nan],
@@ -288,6 +294,9 @@ def test_neural_identification_scenario_2() -> None:
     assert result.completed_steps == 0
     # ty: ignore[unresolved-attribute]
     np.testing.assert_array_equal(result.last_model.scale, jnp.asarray(2.0))
+
+
+def test_reference_branch_and_residual_objectives_match_manual_values() -> None:
     data = _trajectory([1.0, 2.0, 4.0])
     batch = _source(data, 2).prepare(jnp.arange(2))
     policy = phx.dynamics.identification.DiscreteModelRolloutPolicy(max_horizon=2)
@@ -327,6 +336,9 @@ def test_neural_identification_scenario_2() -> None:
         lambda model: _loss(model, batch, policy, (stopped_term,))[0]
     )(_ScaledStep(1.5))
     assert not jnp.allclose(coupled_gradient.scale, stopped_gradient.scale)
+
+
+def test_full_reference_branch_equals_reference_generated_supervision() -> None:
     data = _trajectory([1.0, 2.0, 4.0])
     batch = _source(data, 2).prepare(jnp.arange(2))
     policy = phx.dynamics.identification.DiscreteModelRolloutPolicy(max_horizon=2)
@@ -356,7 +368,7 @@ def test_neural_identification_scenario_2() -> None:
     np.testing.assert_allclose(reference_pair[1].scale, supervised_pair[1].scale)
 
 
-def test_neural_identification_scenario_3() -> None:
+def test_fixed_step_data_rejection_and_batch_accumulation_invariance() -> None:
     bad = _trajectory([1.0, 2.0, 3.0], coordinates=[0.0, 1.0, 2.5])
     with pytest.raises(ValueError, match="step_size"):
         phx.dynamics.identification.fit_discrete_model(
@@ -405,6 +417,9 @@ def test_neural_identification_scenario_3() -> None:
     )
     # ty: ignore[unresolved-attribute]
     np.testing.assert_allclose(full.last_model.scale, accumulated.last_model.scale)
+
+
+def test_rollout_coefficients_require_positive_mass_at_every_reachable_horizon() -> None:
     data = _trajectory([1.0, 2.0, 4.0])
     policy = phx.dynamics.identification.DiscreteModelRolloutPolicy(
         max_horizon=2,
@@ -428,6 +443,9 @@ def test_neural_identification_scenario_3() -> None:
             ),
             steps=0,
         )
+
+
+def test_rollout_transition_binds_port_declaring_models_through_layout_ports() -> None:
     layout = phx.dynamics.StateLayout((2,))
     point = layout.value_port(role="point")
     ports = phx.ModelPorts(inputs=(point,), outputs=(point,))
@@ -451,6 +469,9 @@ def test_neural_identification_scenario_3() -> None:
     assert evidence.outputs == ((point.port_id, point.port_id),)
     result = transition.evaluate(model, context, state, None, key=None, iteration=None)
     np.testing.assert_allclose(result.accepted_state, [2.0, -2.0])
+
+
+def test_fit_rejects_key_required_deployment_and_freezes_dropout_inference() -> None:
     data = _trajectory([1.0, 2.0, 4.0])
     policy = phx.dynamics.identification.DiscreteModelRolloutPolicy(max_horizon=1)
     common = {

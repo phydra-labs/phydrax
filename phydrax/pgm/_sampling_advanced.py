@@ -496,17 +496,15 @@ def parallel_tempering_step(
 ) -> tuple[ParallelTemperingState, ParallelTemperingInfo]:
     """Advance tempered replicas and apply alternating neighboring exchange moves."""
     positions = state.positions
-    changed = jnp.zeros((positions.shape[0],), dtype=jnp.float64)
-    for replica in range(positions.shape[0]):
-        single = GibbsState(
-            positions[replica : replica + 1],
-            state.base_log_score[replica : replica + 1],
-        )
+    replicas = positions.shape[0]
+
+    def update(replica: Array) -> tuple[Array, Array]:
+        position = positions[replica]
+        changed = jnp.zeros((), dtype=jnp.float64)
         # Scaling all factor scores yields the correct tempered scalar conditional.
-        updated = single
         for stage in prepared.stages:
             for variable in stage:
-                logits = _conditional_logits(prepared, updated.positions[0], variable)
+                logits = _conditional_logits(prepared, position, variable)
                 logits = state.inverse_temperatures[replica] * logits
                 subkey = derive_key(
                     key,
@@ -516,52 +514,42 @@ def parallel_tempering_step(
                     variable,
                 )
                 selected = jr.categorical(subkey, logits).astype(jnp.int32)
-                changed = changed.at[replica].add(
-                    (selected != updated.positions[0, variable]).astype("float64")
-                )
-                updated = GibbsState(
-                    updated.positions.at[0, variable].set(selected),
-                    updated.log_score,
-                )
-        positions = positions.at[replica].set(updated.positions[0])
+                changed = changed + (selected != position[variable]).astype(jnp.float64)
+                position = position.at[variable].set(selected)
+        return position, changed
+
+    positions, changed = jax.lax.map(update, jnp.arange(replicas, dtype=jnp.int32))
     scores = prepared.precision.accumulation(
         factor_graph_log_score(prepared.graph, positions)
     )
     parity = state.step_index % 2
-    accepted = []
-    attempted = []
-    for left in range(positions.shape[0] - 1):
-        right = left + 1
-        enabled = (left % 2) == parity
-        log_ratio = (
-            state.inverse_temperatures[left] - state.inverse_temperatures[right]
-        ) * (scores[right] - scores[left])
-        subkey = derive_key(key, _TEMPERING_ADDRESS, state.step_index, left)
-        accept = enabled & (jnp.log(jr.uniform(subkey)) < jnp.minimum(log_ratio, 0.0))
-        left_position, right_position = positions[left], positions[right]
-        left_score, right_score = scores[left], scores[right]
-        positions = positions.at[left].set(
-            jnp.where(accept, right_position, left_position)
+    left = jnp.arange(replicas - 1, dtype=jnp.int32)
+    attempted = left % 2 == parity
+    log_ratio = (state.inverse_temperatures[:-1] - state.inverse_temperatures[1:]) * (
+        scores[1:] - scores[:-1]
+    )
+    draws = jax.vmap(
+        lambda edge: jr.uniform(
+            derive_key(key, _TEMPERING_ADDRESS, state.step_index, edge)
         )
-        positions = positions.at[right].set(
-            jnp.where(accept, left_position, right_position)
-        )
-        scores = scores.at[left].set(jnp.where(accept, right_score, left_score))
-        scores = scores.at[right].set(jnp.where(accept, left_score, right_score))
-        accepted.append(accept)
-        attempted.append(enabled)
+    )(left)
+    accepted = attempted & (jnp.log(draws) < jnp.minimum(log_ratio, 0.0))
+    zero = jnp.zeros((1,), dtype=jnp.int32)
+    partner = (
+        jnp.arange(replicas, dtype=jnp.int32)
+        + jnp.concatenate((accepted.astype(jnp.int32), zero))
+        - jnp.concatenate((zero, accepted.astype(jnp.int32)))
+    )
+    positions = positions[partner]
+    scores = scores[partner]
     return ParallelTemperingState(
         positions=positions,
         inverse_temperatures=state.inverse_temperatures,
         base_log_score=scores,
         step_index=state.step_index + 1,
     ), ParallelTemperingInfo(
-        accepted_swaps=jnp.stack(accepted)
-        if accepted
-        else jnp.zeros((0,), dtype=jnp.bool_),
-        attempted_swaps=jnp.stack(attempted)
-        if attempted
-        else jnp.zeros((0,), dtype=jnp.bool_),
+        accepted_swaps=accepted,
+        attempted_swaps=attempted,
         state_change_fraction=changed / max(prepared.graph.num_variables, 1),
     )
 

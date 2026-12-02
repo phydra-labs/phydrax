@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from math import factorial, isfinite, prod
-from typing import Any, Literal, TypeAlias
+from typing import Any, Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax
@@ -1377,159 +1377,38 @@ def _saved_block_marginals(
     )
 
 
-def solve_probabilistic_ode(
+class _ProbabilisticODEStart(NamedTuple):
+    initial_mean: Array
+    initial_sources: Array
+    initial_sensitivity: Array
+    initial_time: Array
+    initial_quasi_sum: Array
+    initial_quasi_count: Array
+    initial_quasi_log_sum: Array
+    grid_origin: Array
+    initial_step_index: Array
+    nominal_step_size: Array
+
+
+def _bind_probabilistic_filter_start(
     problem: DifferentialProblem,
+    selected: ProbabilisticODEMethod,
+    state: Array,
+    initial_state_covariance: Array,
+    parameter_matrix: Array,
+    parameter_uncertainty: bool,
+    flat_args: Array,
+    unravel_args: Callable[[Array], Any],
+    step_size: ArrayLike | None,
+    checkpoint: _ProbabilisticODECheckpoint | None,
+    checkpoint_compatibility_id: str,
     /,
-    *,
-    save_times: ArrayLike,
-    method: ProbabilisticODEMethod | None = None,
-    step_size: ArrayLike | None = None,
-    initial_covariance: ArrayLike | None = None,
-    process_covariance: ArrayLike | None = None,
-    observation_covariance: ArrayLike | None = None,
-    parameter_covariance: ArrayLike | None = None,
-    checkpoint: _ProbabilisticODECheckpoint | None = None,
-    drift_semantic_id: str | None = None,
-    drift_numeric_id: str | None = None,
-) -> ProbabilisticODESolution:
-    """Solve a deterministic ``DifferentialProblem`` by Gaussian ODE filtering.
-
-    The implementation is native JAX and never dispatches to Diffrax. Numerical
-    IWP diffusion, process discrepancy, residual observation noise, initial
-    condition uncertainty, and parameter uncertainty remain separate covariance
-    components through filtering and Rauch--Tung--Striebel smoothing.
-
-    The checkpoint compatibility identity binds the drift through the canonical
-    callable payload: StrictModule drifts and plain module-level functions are
-    identified by content, while opaque drifts (lambdas, closures, methods,
-    partials) require ``drift_semantic_id`` and ``drift_numeric_id``.
-    """
-    if not isinstance(problem, DifferentialProblem):
-        raise TypeError("problem must be a DifferentialProblem.")
-    drift_identity = callable_payload(
-        problem.drift,
-        semantic_id=drift_semantic_id,
-        numeric_id=drift_numeric_id,
-    )
-    if problem.stochastic:
-        raise ValueError(
-            "Probabilistic ODE integration requires a deterministic problem; "
-            "Wiener process uncertainty must be solved as an SDE."
-        )
-    if problem.state_geometry is not None and not problem.state_geometry.trivial:
-        raise ValueError(
-            "Integrated-Wiener priors currently require Euclidean state geometry."
-        )
-    selected = ProbabilisticODEMethod() if method is None else method
-    if not isinstance(selected, ProbabilisticODEMethod):
-        raise TypeError("method must be a ProbabilisticODEMethod or None.")
-    requested_times = validate_save_times(problem.t0, problem.t1, save_times)
-    state = jnp.asarray(problem.initial_state)
-    if not jnp.issubdtype(state.dtype, jnp.inexact):
-        state = state.astype("float64")
-    if jnp.iscomplexobj(state):
-        raise TypeError("Probabilistic ODE integration requires a real-valued state.")
+) -> _ProbabilisticODEStart:
+    """Bind fresh IWP startup or exact continuation and its covariance representation."""
     state_shape = tuple(state.shape)
     state_size = state.size
     derivative_count = selected.order + 1
     augmented_size = derivative_count * state_size
-    if (
-        selected.factorization == "dense"
-        and augmented_size > selected.max_dense_dimension
-    ):
-        raise ValueError(
-            "Dense probabilistic ODE state exceeds max_dense_dimension; select "
-            "factorization='block_diagonal' explicitly."
-        )
-    if (
-        selected.factorization == "block_diagonal"
-        and selected.covariance_output == "dense"
-        and state_size > selected.max_dense_dimension
-    ):
-        raise ValueError(
-            "Dense covariance output exceeds max_dense_dimension; use "
-            "covariance_output='matrix_free' and dense_covariance() explicitly."
-        )
-
-    initial_state_covariance = _covariance_matrix(
-        initial_covariance,
-        state_size,
-        state.dtype,
-        name="initial_covariance",
-    )
-    model_process_covariance = _covariance_matrix(
-        process_covariance,
-        state_size,
-        state.dtype,
-        name="process_covariance",
-    )
-    residual_observation_covariance = _covariance_matrix(
-        observation_covariance,
-        state_size,
-        state.dtype,
-        name="observation_covariance",
-    )
-    if selected.factorization == "block_diagonal":
-        initial_state_covariance = _diagonal_covariance(
-            initial_state_covariance,
-            name="initial_covariance",
-        )
-        model_process_covariance = _diagonal_covariance(
-            model_process_covariance,
-            name="process_covariance",
-        )
-        residual_observation_covariance = _diagonal_covariance(
-            residual_observation_covariance,
-            name="observation_covariance",
-        )
-    parameter_uncertainty = parameter_covariance is not None
-    flat_args, unravel_args = ravel_pytree(problem.args)
-    if problem.args is None:
-        if parameter_uncertainty:
-            raise ValueError("parameter_covariance requires DifferentialProblem args.")
-        parameter_matrix = jnp.zeros((0, 0), dtype=state.dtype)
-    else:
-        if parameter_uncertainty and not jnp.issubdtype(flat_args.dtype, jnp.inexact):
-            raise TypeError(
-                "parameter uncertainty requires inexact DifferentialProblem args."
-            )
-        parameter_matrix = (
-            _covariance_matrix(
-                parameter_covariance,
-                flat_args.size,
-                state.dtype,
-                name="parameter_covariance",
-            )
-            if parameter_uncertainty
-            else jnp.zeros((0, 0), dtype=state.dtype)
-        )
-    uncertain_flat_args = (
-        flat_args if parameter_uncertainty else jnp.zeros((0,), dtype=state.dtype)
-    )
-    checkpoint_compatibility_id = canonical_fingerprint(
-        {
-            "kind": "probabilistic-ode-checkpoint",
-            "problem": problem.problem_id,
-            "dynamics": {
-                "semantic": drift_identity["semantic_content_id"],
-                "numeric": drift_identity["numeric_content_id"],
-            },
-            "arguments": array_tree_fingerprint(problem.args),
-            "argument_structure": str(jax.tree.structure(problem.args)),
-            "covariances": array_tree_fingerprint(
-                (
-                    initial_state_covariance,
-                    model_process_covariance,
-                    residual_observation_covariance,
-                    parameter_matrix,
-                )
-            ),
-            "method": selected.method_id,
-            "factorization": selected.factorization,
-            "covariance_output": selected.covariance_output,
-        }
-    )
-
     if checkpoint is None:
         initial_mean = _startup_mean(problem, selected.order, problem.args).reshape(
             (derivative_count, state_size)
@@ -1615,7 +1494,41 @@ def solve_probabilistic_ode(
             checkpoint.nominal_step_size != jnp.asarray(step_size, dtype=state.dtype),
             "checkpoint and resume step_size values must match.",
         )
+    return _ProbabilisticODEStart(
+        initial_mean,
+        initial_sources,
+        initial_sensitivity,
+        initial_time,
+        initial_quasi_sum,
+        initial_quasi_count,
+        initial_quasi_log_sum,
+        grid_origin,
+        initial_step_index,
+        nominal_step_size,
+    )
 
+
+def _run_probabilistic_filter(
+    problem: DifferentialProblem,
+    selected: ProbabilisticODEMethod,
+    start: _ProbabilisticODEStart,
+    step_size: ArrayLike | None,
+    residual_observation_covariance: Array,
+    model_process_covariance: Array,
+    uncertain_flat_args: Array,
+    unravel_args: Callable[[Array], Any],
+    /,
+) -> tuple[Array, _FilterCarry, _FilterRecord]:
+    """Run the optional residual pilot, then the effective compiled filter exactly once."""
+    initial_mean = start.initial_mean
+    initial_sources = start.initial_sources
+    initial_sensitivity = start.initial_sensitivity
+    initial_time = start.initial_time
+    initial_quasi_sum = start.initial_quasi_sum
+    initial_quasi_count = start.initial_quasi_count
+    initial_quasi_log_sum = start.initial_quasi_log_sum
+    grid_origin = start.grid_origin
+    initial_step_index = start.initial_step_index
     steps = _fixed_steps(
         initial_time,
         problem.t1,
@@ -1673,61 +1586,26 @@ def solve_probabilistic_ode(
             initial_quasi_log_sum,
         )
     final_carry, records = filter_function(*filter_arguments)
-    (
-        final_mean,
-        final_sources,
-        final_sensitivity,
-        final_time,
-        quasi_sum,
-        quasi_count,
-        quasi_log_sum,
-    ) = final_carry
-    filtered_means = jnp.concatenate((initial_mean[None], records[2]), axis=0)
-    filtered_sources = jnp.concatenate((initial_sources[None], records[3]), axis=0)
-    filtered_sensitivities = jnp.concatenate(
-        (initial_sensitivity[None], records[12]), axis=0
-    )
-    if selected.factorization == "dense":
-        if selected.smoothing:
-            (
-                integrated_means,
-                integrated_sources,
-                integrated_sensitivities,
-            ) = _dense_smooth(
-                initial_mean,
-                initial_sources,
-                initial_sensitivity,
-                records,
-            )
-        else:
-            integrated_means = filtered_means
-            integrated_sources = filtered_sources
-            integrated_sensitivities = filtered_sensitivities
-    else:
-        if selected.smoothing:
-            (
-                integrated_means,
-                integrated_sources,
-                integrated_sensitivities,
-            ) = _block_smooth(
-                initial_mean,
-                initial_sources,
-                initial_sensitivity,
-                records,
-            )
-        else:
-            integrated_means = filtered_means
-            integrated_sources = filtered_sources
-            integrated_sensitivities = filtered_sensitivities
+    return steps, final_carry, records
 
-    active_count = jnp.maximum(quasi_count, jnp.asarray(1, dtype=jnp.int32))
-    diffusion_multiplier = quasi_sum / active_count
-    diffusion_scale = selected.base_diffusion * jnp.where(
-        selected.diffusion_calibration == "quasi_mle",
-        diffusion_multiplier,
-        jnp.ones((), dtype=state.dtype),
-    )
-    grid = jnp.concatenate((initial_time[None], initial_time + jnp.cumsum(steps)))
+
+def _prepare_saved_ode_marginals(
+    selected: ProbabilisticODEMethod,
+    requested_times: Array,
+    grid: Array,
+    integrated_means: Array,
+    integrated_sources: Array,
+    integrated_sensitivities: Array,
+    filtered_means: Array,
+    filtered_sources: Array,
+    filtered_sensitivities: Array,
+    records: _FilterRecord,
+    model_process_covariance: Array,
+    parameter_matrix: Array,
+    diffusion_multiplier: Array,
+    /,
+) -> tuple[Array, Array, Array, GaussianFactor, Array | None]:
+    """Build the requested marginal covariance layout from the same source components."""
     marginal_arguments = (
         requested_times,
         grid,
@@ -1792,6 +1670,104 @@ def solve_probabilistic_ode(
             factor_id=f"{selected.method_id}:posterior",
             resolved_method="block-diagonal-square-root",
         )
+    return saved_means, saved_sources, diagonal, covariance_factor, covariance_value
+
+
+def _publish_probabilistic_ode(
+    problem: DifferentialProblem,
+    selected: ProbabilisticODEMethod,
+    start: _ProbabilisticODEStart,
+    final_carry: _FilterCarry,
+    records: _FilterRecord,
+    requested_times: Array,
+    steps: Array,
+    state: Array,
+    model_process_covariance: Array,
+    parameter_matrix: Array,
+    checkpoint_compatibility_id: str,
+    /,
+) -> ProbabilisticODESolution:
+    """Publish filtered/smoothed marginals, checkpoint, and equivalent residual evidence."""
+    state_shape = tuple(state.shape)
+    initial_mean = start.initial_mean
+    initial_sources = start.initial_sources
+    initial_sensitivity = start.initial_sensitivity
+    initial_time = start.initial_time
+    grid_origin = start.grid_origin
+    initial_step_index = start.initial_step_index
+    nominal_step_size = start.nominal_step_size
+    (
+        final_mean,
+        final_sources,
+        final_sensitivity,
+        final_time,
+        quasi_sum,
+        quasi_count,
+        quasi_log_sum,
+    ) = final_carry
+    filtered_means = jnp.concatenate((initial_mean[None], records[2]), axis=0)
+    filtered_sources = jnp.concatenate((initial_sources[None], records[3]), axis=0)
+    filtered_sensitivities = jnp.concatenate(
+        (initial_sensitivity[None], records[12]), axis=0
+    )
+    if selected.factorization == "dense":
+        if selected.smoothing:
+            (
+                integrated_means,
+                integrated_sources,
+                integrated_sensitivities,
+            ) = _dense_smooth(
+                initial_mean,
+                initial_sources,
+                initial_sensitivity,
+                records,
+            )
+        else:
+            integrated_means = filtered_means
+            integrated_sources = filtered_sources
+            integrated_sensitivities = filtered_sensitivities
+    else:
+        if selected.smoothing:
+            (
+                integrated_means,
+                integrated_sources,
+                integrated_sensitivities,
+            ) = _block_smooth(
+                initial_mean,
+                initial_sources,
+                initial_sensitivity,
+                records,
+            )
+        else:
+            integrated_means = filtered_means
+            integrated_sources = filtered_sources
+            integrated_sensitivities = filtered_sensitivities
+
+    active_count = jnp.maximum(quasi_count, jnp.asarray(1, dtype=jnp.int32))
+    diffusion_multiplier = quasi_sum / active_count
+    diffusion_scale = selected.base_diffusion * jnp.where(
+        selected.diffusion_calibration == "quasi_mle",
+        diffusion_multiplier,
+        jnp.ones((), dtype=state.dtype),
+    )
+    grid = jnp.concatenate((initial_time[None], initial_time + jnp.cumsum(steps)))
+    saved_means, saved_sources, diagonal, covariance_factor, covariance_value = (
+        _prepare_saved_ode_marginals(
+            selected,
+            requested_times,
+            grid,
+            integrated_means,
+            integrated_sources,
+            integrated_sensitivities,
+            filtered_means,
+            filtered_sources,
+            filtered_sensitivities,
+            records,
+            model_process_covariance,
+            parameter_matrix,
+            diffusion_multiplier,
+        )
+    )
     means = saved_means.reshape(requested_times.shape + state_shape)
     standard_deviations = jnp.sqrt(diagonal).reshape(requested_times.shape + state_shape)
     factor_valid = (
@@ -1914,6 +1890,196 @@ def solve_probabilistic_ode(
             else f"fixed:{selected.num_steps}"
         ),
         backend="phydrax-native-jax",
+    )
+
+
+def solve_probabilistic_ode(
+    problem: DifferentialProblem,
+    /,
+    *,
+    save_times: ArrayLike,
+    method: ProbabilisticODEMethod | None = None,
+    step_size: ArrayLike | None = None,
+    initial_covariance: ArrayLike | None = None,
+    process_covariance: ArrayLike | None = None,
+    observation_covariance: ArrayLike | None = None,
+    parameter_covariance: ArrayLike | None = None,
+    checkpoint: _ProbabilisticODECheckpoint | None = None,
+    drift_semantic_id: str | None = None,
+    drift_numeric_id: str | None = None,
+) -> ProbabilisticODESolution:
+    """Solve a deterministic ``DifferentialProblem`` by Gaussian ODE filtering.
+
+    The implementation is native JAX and never dispatches to Diffrax. Numerical
+    IWP diffusion, process discrepancy, residual observation noise, initial
+    condition uncertainty, and parameter uncertainty remain separate covariance
+    components through filtering and Rauch--Tung--Striebel smoothing.
+
+    The checkpoint compatibility identity binds the drift through the canonical
+    callable payload: StrictModule drifts and plain module-level functions are
+    identified by content, while opaque drifts (lambdas, closures, methods,
+    partials) require ``drift_semantic_id`` and ``drift_numeric_id``.
+    """
+    if not isinstance(problem, DifferentialProblem):
+        raise TypeError("problem must be a DifferentialProblem.")
+    drift_identity = callable_payload(
+        problem.drift,
+        semantic_id=drift_semantic_id,
+        numeric_id=drift_numeric_id,
+    )
+    if problem.stochastic:
+        raise ValueError(
+            "Probabilistic ODE integration requires a deterministic problem; "
+            "Wiener process uncertainty must be solved as an SDE."
+        )
+    if problem.state_geometry is not None and not problem.state_geometry.trivial:
+        raise ValueError(
+            "Integrated-Wiener priors currently require Euclidean state geometry."
+        )
+    selected = ProbabilisticODEMethod() if method is None else method
+    if not isinstance(selected, ProbabilisticODEMethod):
+        raise TypeError("method must be a ProbabilisticODEMethod or None.")
+    requested_times = validate_save_times(problem.t0, problem.t1, save_times)
+    state = jnp.asarray(problem.initial_state)
+    if not jnp.issubdtype(state.dtype, jnp.inexact):
+        state = state.astype("float64")
+    if jnp.iscomplexobj(state):
+        raise TypeError("Probabilistic ODE integration requires a real-valued state.")
+    state_size = state.size
+    derivative_count = selected.order + 1
+    augmented_size = derivative_count * state_size
+    if (
+        selected.factorization == "dense"
+        and augmented_size > selected.max_dense_dimension
+    ):
+        raise ValueError(
+            "Dense probabilistic ODE state exceeds max_dense_dimension; select "
+            "factorization='block_diagonal' explicitly."
+        )
+    if (
+        selected.factorization == "block_diagonal"
+        and selected.covariance_output == "dense"
+        and state_size > selected.max_dense_dimension
+    ):
+        raise ValueError(
+            "Dense covariance output exceeds max_dense_dimension; use "
+            "covariance_output='matrix_free' and dense_covariance() explicitly."
+        )
+
+    initial_state_covariance = _covariance_matrix(
+        initial_covariance,
+        state_size,
+        state.dtype,
+        name="initial_covariance",
+    )
+    model_process_covariance = _covariance_matrix(
+        process_covariance,
+        state_size,
+        state.dtype,
+        name="process_covariance",
+    )
+    residual_observation_covariance = _covariance_matrix(
+        observation_covariance,
+        state_size,
+        state.dtype,
+        name="observation_covariance",
+    )
+    if selected.factorization == "block_diagonal":
+        initial_state_covariance = _diagonal_covariance(
+            initial_state_covariance,
+            name="initial_covariance",
+        )
+        model_process_covariance = _diagonal_covariance(
+            model_process_covariance,
+            name="process_covariance",
+        )
+        residual_observation_covariance = _diagonal_covariance(
+            residual_observation_covariance,
+            name="observation_covariance",
+        )
+    parameter_uncertainty = parameter_covariance is not None
+    flat_args, unravel_args = ravel_pytree(problem.args)
+    if problem.args is None:
+        if parameter_uncertainty:
+            raise ValueError("parameter_covariance requires DifferentialProblem args.")
+        parameter_matrix = jnp.zeros((0, 0), dtype=state.dtype)
+    else:
+        if parameter_uncertainty and not jnp.issubdtype(flat_args.dtype, jnp.inexact):
+            raise TypeError(
+                "parameter uncertainty requires inexact DifferentialProblem args."
+            )
+        parameter_matrix = (
+            _covariance_matrix(
+                parameter_covariance,
+                flat_args.size,
+                state.dtype,
+                name="parameter_covariance",
+            )
+            if parameter_uncertainty
+            else jnp.zeros((0, 0), dtype=state.dtype)
+        )
+    uncertain_flat_args = (
+        flat_args if parameter_uncertainty else jnp.zeros((0,), dtype=state.dtype)
+    )
+    checkpoint_compatibility_id = canonical_fingerprint(
+        {
+            "kind": "probabilistic-ode-checkpoint",
+            "problem": problem.problem_id,
+            "dynamics": {
+                "semantic": drift_identity["semantic_content_id"],
+                "numeric": drift_identity["numeric_content_id"],
+            },
+            "arguments": array_tree_fingerprint(problem.args),
+            "argument_structure": str(jax.tree.structure(problem.args)),
+            "covariances": array_tree_fingerprint(
+                (
+                    initial_state_covariance,
+                    model_process_covariance,
+                    residual_observation_covariance,
+                    parameter_matrix,
+                )
+            ),
+            "method": selected.method_id,
+            "factorization": selected.factorization,
+            "covariance_output": selected.covariance_output,
+        }
+    )
+
+    start = _bind_probabilistic_filter_start(
+        problem,
+        selected,
+        state,
+        initial_state_covariance,
+        parameter_matrix,
+        parameter_uncertainty,
+        flat_args,
+        unravel_args,
+        step_size,
+        checkpoint,
+        checkpoint_compatibility_id,
+    )
+    steps, final_carry, records = _run_probabilistic_filter(
+        problem,
+        selected,
+        start,
+        step_size,
+        residual_observation_covariance,
+        model_process_covariance,
+        uncertain_flat_args,
+        unravel_args,
+    )
+    return _publish_probabilistic_ode(
+        problem,
+        selected,
+        start,
+        final_carry,
+        records,
+        requested_times,
+        steps,
+        state,
+        model_process_covariance,
+        parameter_matrix,
+        checkpoint_compatibility_id,
     )
 
 

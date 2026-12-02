@@ -955,3 +955,97 @@ def test_darwin_arm64_real_probe_compiles_and_lists_channels(tmp_path: Path) -> 
         assert report.idle_windows[0].available is True
         assert report.active_windows[0].gpu_active_residency is not None
         assert 0.0 <= report.active_windows[0].gpu_active_residency <= 1.0
+
+
+def test_different_trials_cannot_supply_two_halves_of_a_paired_delta() -> None:
+    present = _make_window_sample(gpu_active_residency=0.9)
+    missing = _make_window_sample(available=False)
+    assert (
+        profiler.classify_bottleneck([present, missing], [missing, present])
+        == "unavailable"
+    )
+    assert profiler.classify_bottleneck([present, present], [present]) == "unavailable"
+
+
+@pytest.mark.parametrize(
+    "field,value,error",
+    [
+        ("available", "false", TypeError),
+        ("not_process_isolated", "true", TypeError),
+        ("not_process_isolated", False, ValueError),
+        ("scope", "process", ValueError),
+        ("channels", [0], TypeError),
+    ],
+)
+def test_malformed_meter_evidence_is_not_a_measurement(
+    field: str, value: object, error: type[Exception]
+) -> None:
+    sample = {"available": True, field: value}
+    with pytest.raises(error):
+        profiler.summarize_gpu_window(sample)
+
+
+def test_other_gpu_state_channel_cannot_claim_gpuph_residency() -> None:
+    result = profiler.summarize_gpu_window(
+        {
+            "available": True,
+            "channels": [
+                {
+                    "group": "GPU Stats",
+                    "subgroup": "GPU Performance States",
+                    "name": "Other",
+                    "format": 2,
+                    "states": {"P1": 100},
+                }
+            ],
+        }
+    )
+    assert result.gpu_active_residency is None
+
+
+@pytest.mark.parametrize(
+    "reply,error",
+    [
+        ("print('NO',flush=True)", RuntimeError),
+        ("print('O',end='',flush=True)", TimeoutError),
+        ("print('O'*65,flush=True)", ValueError),
+        ("os.close(1)", RuntimeError),
+    ],
+    ids=["bad-ack", "partial-line", "oversized", "closed-pipe"],
+)
+def test_bad_reply_from_live_probe_is_bounded_and_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str, error: type[Exception]
+) -> None:
+    marker = tmp_path / "quit"
+    probe = _write_executable_script(
+        tmp_path / "meter",
+        f"import os,sys\nfrom pathlib import Path\nfor cmd in sys.stdin:\n if cmd.strip()=='START': {reply}\n if cmd.strip()=='QUIT': Path({str(marker)!r}).touch(); break\n",
+    )
+    monkeypatch.setattr(profiler, "_METER_REPLY_SECONDS", 0.5)
+    with pytest.raises(error):
+        profiler.profile_command(
+            [sys.executable, "-V"],
+            build_dir=tmp_path,
+            probe_binary=probe,
+            trials=1,
+            settle_seconds=0.0,
+            idle_seconds=0.01,
+        )
+    assert marker.is_file()
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_workload_log_tail_remains_bounded_and_preserves_exit(code: int) -> None:
+    actual, tail = profiler._run_workload(
+        (
+            sys.executable,
+            "-c",
+            f"import sys;sys.stdout.write('x'*200000+'last-message');sys.exit({code})",
+        ),
+        os.environ,
+    )
+    assert actual == code
+    if code:
+        assert len(tail) == 65536 and tail.endswith(b"last-message")
+    else:
+        assert tail == b""

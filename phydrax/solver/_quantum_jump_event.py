@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -75,8 +77,8 @@ class EventDrivenQuantumJumpResult(StrictModule):
         problem_id: str,
         work: NonlinearWork,
         status: int | Array = int(QuantumTrajectoryStatus.SUCCESS),
-        saturated: bool = False,
-        successful: bool = True,
+        saturated: bool | Array = False,
+        successful: bool | Array = True,
     ) -> None:
         self.states = jnp.asarray(states)
         self.times = jnp.asarray(times)
@@ -113,6 +115,272 @@ def _rk4(problem: QuantumJumpProblem, state: Array, step: Array, /) -> Array:
     return state + step * (first + 2 * second + 2 * third + fourth) / 6.0
 
 
+class _EventRun(NamedTuple):
+    state: Array
+    step_index: Array
+    elapsed: Array
+    segments: Array
+    threshold: Array
+    ordinal: Array
+    events: QuantumJumpEventTable
+    states: Array
+    times: Array
+    status: Array
+    work: NonlinearWork
+
+
+def _refuse(run: _EventRun, status: QuantumTrajectoryStatus) -> _EventRun:
+    return run._replace(status=jnp.asarray(int(status), dtype=jnp.int32))
+
+
+def _commit_state(
+    run: _EventRun,
+    state: Array,
+    elapsed: Array,
+    step: Array,
+    precision: GeometryPrecisionPolicy,
+) -> _EventRun:
+    def complete() -> _EventRun:
+        index = run.step_index + 1
+        return run._replace(
+            state=state,
+            elapsed=jnp.zeros_like(step),
+            step_index=index,
+            states=run.states.at[index].set(state / precision.norm(state)),
+            times=run.times.at[index].set(index * step),
+        )
+
+    return jax.lax.cond(
+        elapsed >= step, complete, lambda: run._replace(state=state, elapsed=elapsed)
+    )
+
+
+def _refine_event(
+    problem: QuantumJumpProblem,
+    key: Array,
+    step: Array,
+    run: _EventRun,
+    plan: QuantumTrajectoryPlan,
+    threshold_address: SampleAddress,
+    channel_address: SampleAddress,
+) -> _EventRun:
+    def survival(duration: Array, args: None) -> Array:
+        state = _rk4(problem, run.state, duration)
+        return jnp.real(jnp.vdot(state, state)) - run.threshold
+
+    root = scalar_root(
+        ScalarRootProblem(
+            survival,
+            bracket=(jnp.zeros_like(step), step - run.elapsed),
+            validity=lambda duration, value, args: jnp.isfinite(value),
+            problem_id=f"{problem.problem_id}:survival-root",
+        ),
+        method={"toms748": TOMS748(), "brent": Brent(), "bisection": Bisection()}[
+            plan.root_method
+        ],
+        termination=NonlinearTermination(
+            absolute_residual=plan.root_tolerance,
+            relative_residual=0.0,
+            maximum_steps=plan.root_iterations,
+        ),
+    )
+    diagnostics = root.nonlinear_result.diagnostics
+    work = run.work + NonlinearWork(
+        residual_evaluations=diagnostics.residual_evaluations,
+        validity_evaluations=diagnostics.residual_evaluations,
+        jvp_evaluations=diagnostics.jvp_evaluations,
+    )
+    run = run._replace(work=work)
+    duration = root.nonlinear_result.state
+
+    def collapse() -> _EventRun:
+        if not problem.collapse_operators:
+            return _refuse(run, QuantumTrajectoryStatus.INVALID_RATES)
+        event_state = _rk4(problem, run.state, duration)
+        norm = problem.geometry_precision.norm(event_state)
+        normalized = event_state / jnp.where(norm > 0.0, norm, 1.0)
+        candidates = jnp.stack([op(normalized) for op in problem.collapse_operators])
+        rates = jnp.real(ein.contract("ki,ki->k", jnp.conj(candidates), candidates))
+        total = jnp.sum(rates)
+        channel = jax.random.categorical(
+            derive_key(key, channel_address, run.ordinal),
+            jnp.where(
+                rates > 0.0, jnp.log(rates / jnp.where(total > 0.0, total, 1.0)), -jnp.inf
+            ),
+        ).astype(jnp.int32)
+        selected = candidates[channel]
+        scale = problem.geometry_precision.norm(selected)
+        status = jnp.select(
+            [
+                ~jnp.isfinite(norm) | (norm <= 0.0),
+                ~jnp.all(jnp.isfinite(rates) & (rates >= 0.0))
+                | ~jnp.isfinite(total)
+                | (total <= 0.0),
+                ~jnp.isfinite(scale) | (scale <= 0.0),
+            ],
+            [
+                int(QuantumTrajectoryStatus.INVALID_SURVIVAL),
+                int(QuantumTrajectoryStatus.INVALID_RATES),
+                int(QuantumTrajectoryStatus.ZERO_JUMP_STATE),
+            ],
+            default=int(QuantumTrajectoryStatus.SUCCESS),
+        ).astype(jnp.int32)
+
+        def commit() -> _EventRun:
+            i = run.ordinal
+            elapsed = jnp.minimum(run.elapsed + duration, step)
+            event = run.events
+            table = QuantumJumpEventTable(
+                event.times.at[i].set(run.step_index * step + elapsed),
+                event.channels.at[i].set(channel),
+                event.root_residuals.at[i].set(
+                    jnp.abs(jnp.real(jnp.vdot(event_state, event_state)) - run.threshold)
+                ),
+                event.thresholds.at[i].set(run.threshold),
+                event.active.at[i].set(True),
+            )
+            advanced = run._replace(
+                events=table,
+                ordinal=i + 1,
+                threshold=jax.random.uniform(derive_key(key, threshold_address, i + 1)),
+            )
+            return _commit_state(
+                advanced, selected / scale, elapsed, step, problem.geometry_precision
+            )
+
+        return jax.lax.cond(status == 0, commit, lambda: run._replace(status=status))
+
+    failure = jnp.select(
+        [~plan.work_budget.permits(work), ~root.bracket_valid, ~root.successful],
+        [
+            int(QuantumTrajectoryStatus.TRUNCATION_BUDGET_EXCEEDED),
+            int(QuantumTrajectoryStatus.ROOT_BRACKET_INVALID),
+            int(QuantumTrajectoryStatus.ROOT_NOT_CONVERGED),
+        ],
+        default=0,
+    ).astype(jnp.int32)
+    return jax.lax.cond(failure == 0, collapse, lambda: run._replace(status=failure))
+
+
+@eqx.filter_jit
+def _run_events(
+    problem: QuantumJumpProblem,
+    key: Array,
+    step: Array,
+    count: int,
+    plan: QuantumTrajectoryPlan,
+) -> tuple[_EventRun, Array]:
+    threshold_address = SampleAddress(
+        "quantum-trajectory",
+        "jump-threshold",
+        target=problem.problem_id,
+        role="threshold",
+    )
+    channel_address = SampleAddress(
+        "quantum-trajectory", "jump-channel", target=problem.problem_id, role="channel"
+    )
+    threshold = jax.random.uniform(derive_key(key, threshold_address, 0))
+    capacity = min(count, plan.maximum_segments) + 1
+    state = problem.initial_state
+    if count:
+        state = state.astype(eqx.filter_eval_shape(_rk4, problem, state, step).dtype)
+    zero = jnp.zeros((), jnp.int32)
+    empty = jnp.zeros(plan.maximum_events, step.dtype)
+    initial = _EventRun(
+        state,
+        zero,
+        jnp.zeros_like(step),
+        zero,
+        threshold,
+        zero,
+        QuantumJumpEventTable(
+            empty,
+            jnp.full(plan.maximum_events, -1, jnp.int32),
+            empty,
+            empty,
+            jnp.zeros(plan.maximum_events, jnp.bool_),
+        ),
+        jnp.zeros((capacity, state.size), state.dtype).at[0].set(state),
+        jnp.zeros(capacity, step.dtype),
+        zero,
+        NonlinearWork.zero(),
+    )
+    maximum_root_work = NonlinearWork(
+        residual_evaluations=plan.root_iterations + 3,
+        validity_evaluations=plan.root_iterations + 3,
+    )
+
+    def segment(run: _EventRun) -> _EventRun:
+        run = run._replace(segments=run.segments + 1)
+        candidate = _rk4(problem, run.state, step - run.elapsed)
+        start = jnp.real(jnp.vdot(run.state, run.state))
+        end = jnp.real(jnp.vdot(candidate, candidate))
+        crossing = (start >= run.threshold) & (end <= run.threshold)
+        failure = jnp.select(
+            [
+                ~jnp.isfinite(start)
+                | (start <= 0.0)
+                | ~jnp.isfinite(end)
+                | (end < 0.0)
+                | ((end == 0.0) & ~crossing),
+                crossing & (run.ordinal >= plan.maximum_events),
+                crossing & ~plan.work_budget.permits(run.work + maximum_root_work),
+            ],
+            [
+                int(QuantumTrajectoryStatus.INVALID_SURVIVAL),
+                int(QuantumTrajectoryStatus.EVENT_CAPACITY_EXHAUSTED),
+                int(QuantumTrajectoryStatus.TRUNCATION_BUDGET_EXCEEDED),
+            ],
+            default=0,
+        ).astype(jnp.int32)
+
+        def advance() -> _EventRun:
+            return jax.lax.cond(
+                crossing,
+                lambda: _refine_event(
+                    problem, key, step, run, plan, threshold_address, channel_address
+                ),
+                lambda: _commit_state(
+                    run, candidate, step, step, problem.geometry_precision
+                ),
+            )
+
+        return jax.lax.cond(failure == 0, advance, lambda: run._replace(status=failure))
+
+    run = (
+        jax.lax.while_loop(
+            lambda r: (
+                (r.step_index < count)
+                & (r.segments < plan.maximum_segments)
+                & (r.status == 0)
+            ),
+            segment,
+            initial,
+        )
+        if count
+        else initial
+    )
+    run = jax.lax.cond(
+        (run.step_index < count) & (run.status == 0),
+        lambda: _refuse(run, QuantumTrajectoryStatus.TRUNCATION_BUDGET_EXCEEDED),
+        lambda: run,
+    )
+    partial = run.elapsed > 0.0
+
+    def save_partial() -> _EventRun:
+        i = run.step_index + 1
+        return run._replace(
+            states=run.states.at[i].set(
+                run.state / problem.geometry_precision.norm(run.state)
+            ),
+            times=run.times.at[i].set(run.step_index * step + run.elapsed),
+        )
+
+    return jax.lax.cond(
+        partial, save_partial, lambda: run
+    ), run.step_index + 1 + partial.astype(jnp.int32)
+
+
 def solve_event_driven_quantum_jump(
     problem: QuantumJumpProblem,
     key: Array,
@@ -141,194 +409,20 @@ def solve_event_driven_quantum_jump(
     )
     if not isinstance(plan, QuantumTrajectoryPlan):
         raise TypeError("trajectory_plan must be QuantumTrajectoryPlan or None.")
-    event_capacity = plan.maximum_events
-    unnormalized = problem.initial_state
-    threshold_address = SampleAddress(
-        "quantum-trajectory",
-        "jump-threshold",
-        target=problem.problem_id,
-        role="threshold",
+    run, reached = _run_events(problem, key, step, count, plan)
+    length = int(jax.device_get(reached))
+    saturated = (run.status == int(QuantumTrajectoryStatus.EVENT_CAPACITY_EXHAUSTED)) | (
+        run.status == int(QuantumTrajectoryStatus.TRUNCATION_BUDGET_EXCEEDED)
     )
-    channel_address = SampleAddress(
-        "quantum-trajectory",
-        "jump-channel",
-        target=problem.problem_id,
-        role="channel",
-    )
-    threshold = jax.random.uniform(derive_key(key, threshold_address, 0))
-    saved = [problem.initial_state]
-    event_times = jnp.zeros((event_capacity,), dtype=step.dtype)
-    event_channels = -jnp.ones((event_capacity,), dtype=jnp.int32)
-    root_residuals = jnp.zeros((event_capacity,), dtype=step.dtype)
-    thresholds = jnp.zeros((event_capacity,), dtype=step.dtype)
-    active = jnp.zeros((event_capacity,), dtype=jnp.bool_)
-    event_count = 0
-    saturated = False
-    successful = True
-    segment_count = 0
-    status = QuantumTrajectoryStatus.SUCCESS
-    work = NonlinearWork.zero()
-    budget = plan.work_budget
-    maximum_root_work = NonlinearWork(
-        residual_evaluations=plan.root_iterations + 3,
-        validity_evaluations=plan.root_iterations + 3,
-    )
-
-    precision = GeometryPrecisionPolicy()
-    for index in range(count):
-        current = unnormalized
-        elapsed = jnp.asarray(0.0, dtype=step.dtype)
-        remaining = step
-        while float(jax.device_get(remaining)) > 0.0:
-            segment_count += 1
-            if segment_count > plan.maximum_segments:
-                saturated = True
-                status = QuantumTrajectoryStatus.TRUNCATION_BUDGET_EXCEEDED
-                break
-            candidate = _rk4(problem, current, remaining)
-            start_survival = jnp.real(jnp.vdot(current, current))
-            end_survival = jnp.real(jnp.vdot(candidate, candidate))
-            crossing = (start_survival >= threshold) & (end_survival <= threshold)
-            if not bool(jax.device_get(crossing)):
-                current = candidate
-                remaining = jnp.asarray(0.0, dtype=step.dtype)
-                break
-            if event_count >= event_capacity:
-                saturated = True
-                status = QuantumTrajectoryStatus.EVENT_CAPACITY_EXHAUSTED
-                current = candidate
-                break
-            if not bool(jax.device_get(budget.permits(maximum_root_work))):
-                saturated = True
-                status = QuantumTrajectoryStatus.TRUNCATION_BUDGET_EXCEEDED
-                break
-            root_problem = ScalarRootProblem(
-                lambda duration, args: (
-                    jnp.real(
-                        jnp.vdot(
-                            _rk4(problem, current, duration),
-                            _rk4(problem, current, duration),
-                        )
-                    )
-                    - threshold
-                ),
-                bracket=(jnp.asarray(0.0, dtype=step.dtype), remaining),
-                validity=lambda duration, value, args: jnp.isfinite(value),
-                problem_id=f"{problem.problem_id}:survival-root",
-            )
-            method = {
-                "toms748": TOMS748(),
-                "brent": Brent(),
-                "bisection": Bisection(),
-            }[plan.root_method]
-            root = scalar_root(
-                root_problem,
-                method=method,
-                termination=NonlinearTermination(
-                    absolute_residual=plan.root_tolerance,
-                    relative_residual=0.0,
-                    maximum_steps=plan.root_iterations,
-                ),
-            )
-            diagnostics = root.nonlinear_result.diagnostics
-            root_work = NonlinearWork(
-                residual_evaluations=diagnostics.residual_evaluations,
-                validity_evaluations=diagnostics.residual_evaluations,
-                jvp_evaluations=diagnostics.jvp_evaluations,
-            )
-            if not bool(jax.device_get(budget.permits(root_work))):
-                saturated = True
-                status = QuantumTrajectoryStatus.TRUNCATION_BUDGET_EXCEEDED
-                break
-            work = work + root_work
-            budget = budget.consume(root_work)
-            if not bool(jax.device_get(root.successful)):
-                successful = False
-                status = QuantumTrajectoryStatus.ROOT_NOT_CONVERGED
-                current = candidate
-                break
-            duration = root.nonlinear_result.state
-            event_state = _rk4(problem, current, duration)
-            norm = precision.norm(event_state)
-            if not bool(jax.device_get(jnp.isfinite(norm) & (norm > 0.0))):
-                successful = False
-                status = QuantumTrajectoryStatus.INVALID_SURVIVAL
-                current = candidate
-                break
-            normalized = event_state / norm
-            collapsed = jnp.stack(
-                [operator(normalized) for operator in problem.collapse_operators]
-            )
-            rates = jnp.real(ein.contract("ki,ki->k", jnp.conj(collapsed), collapsed))
-            total_rate = jnp.sum(rates)
-            if not bool(
-                jax.device_get(
-                    jnp.all(jnp.isfinite(rates) & (rates >= 0.0))
-                    & jnp.isfinite(total_rate)
-                    & (total_rate > 0.0)
-                )
-            ):
-                successful = False
-                status = QuantumTrajectoryStatus.INVALID_RATES
-                current = candidate
-                break
-            probabilities = rates / total_rate
-            local_key = derive_key(key, channel_address, event_count)
-            channel = jax.random.categorical(
-                local_key, jnp.log(jnp.maximum(probabilities, 1e-30))
-            )
-            selected = collapsed[channel]
-            selected_norm = precision.norm(selected)
-            if not bool(
-                jax.device_get(jnp.isfinite(selected_norm) & (selected_norm > 0.0))
-            ):
-                successful = False
-                status = QuantumTrajectoryStatus.ZERO_JUMP_STATE
-                current = candidate
-                break
-            current = selected / selected_norm
-            event_times = event_times.at[event_count].set(
-                index * step + elapsed + duration
-            )
-            event_channels = event_channels.at[event_count].set(
-                jnp.asarray(channel, dtype=jnp.int32)
-            )
-            root_residuals = root_residuals.at[event_count].set(
-                jnp.abs(jnp.real(jnp.vdot(event_state, event_state)) - threshold)
-            )
-            thresholds = thresholds.at[event_count].set(threshold)
-            active = active.at[event_count].set(True)
-            event_count += 1
-            elapsed = elapsed + duration
-            remaining = jnp.maximum(remaining - duration, 0.0)
-            threshold = jax.random.uniform(
-                derive_key(key, threshold_address, event_count)
-            )
-        unnormalized = current
-        state_norm = precision.norm(unnormalized)
-        saved.append(
-            unnormalized
-            / jnp.where(
-                jnp.isfinite(state_norm) & (state_norm > 0.0),
-                state_norm,
-                1.0,
-            )
-        )
-        if saturated or not successful:
-            break
-
-    saved_count = len(saved)
     return EventDrivenQuantumJumpResult(
-        jnp.stack(saved),
-        step * jnp.arange(saved_count),
-        QuantumJumpEventTable(
-            event_times, event_channels, root_residuals, thresholds, active
-        ),
+        run.states[:length],
+        run.times[:length],
+        run.events,
         problem_id=problem.problem_id,
         saturated=saturated,
-        successful=successful,
-        status=int(status),
-        work=work,
+        successful=run.status == 0,
+        status=run.status,
+        work=run.work,
     )
 
 

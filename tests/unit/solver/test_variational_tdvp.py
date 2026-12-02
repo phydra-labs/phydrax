@@ -87,7 +87,7 @@ def _exact_energy(model: Any) -> Any:
     return jnp.real(jnp.vdot(state, _HAMILTONIAN @ state) / jnp.vdot(state, state))
 
 
-def test_variational_tdvp_scenario_1() -> None:
+def test_imaginary_time_tdvp_decreases_exact_energy() -> None:
     problem = _problem(jnp.asarray([0.2, -0.1, 0.1, -0.2]))
     policy = phx.solver.VariationalTDVPPolicy(
         "imaginary-time",
@@ -123,6 +123,9 @@ def test_variational_tdvp_scenario_1() -> None:
     )
     assert resumed.completed_steps == 3
     assert jnp.allclose(resumed.times, jnp.asarray([0.06, 0.09]))
+
+
+def test_tdvp_stationary_eigenstate_has_zero_velocity() -> None:
     for mode in ["real-time", "imaginary-time"]:
         _eigenvalues, eigenvectors = jnp.linalg.eigh(_HAMILTONIAN)
         ground = eigenvectors[:, 0]

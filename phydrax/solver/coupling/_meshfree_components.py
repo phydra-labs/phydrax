@@ -42,6 +42,7 @@ from ...discretization import (
 from ...discretization._point_cloud import PreparedPointCloudDiscretization
 from ...discretization._point_cloud_pde import (
     PointBoundaryCondition,
+    PointBoundaryPlan,
     PreparedPointCloudPoisson,
 )
 from ...discretization._point_cloud_view import PointCloudFieldReconstructionKernel
@@ -868,6 +869,180 @@ def _require_trace_condition(
     return rows
 
 
+def _bind_meshfree_ghost_rows(
+    owner: MeshfreeSystemOwner,
+    discretization: PreparedPointCloudDiscretization,
+    boundary: PointBoundaryPlan,
+    operator: AbstractLinearOperator,
+    full_rhs: Array,
+    ghosts: PreparedPointGhostLayer | None,
+    names: tuple[str, ...],
+    reaction: MeshfreeReaction | None,
+    count: int,
+    /,
+) -> tuple[
+    AbstractLinearOperator,
+    Array,
+    tuple[ArraySpace, ...],
+    np.ndarray,
+    tuple[ArraySpace, ...],
+    tuple[Array, ...],
+]:
+    """Bind ghost row swaps and offsets before publishing any per-field trace."""
+    # Boundary ghosts are extra owner unknowns: their rows exchange with the
+    # flux rows so that each point's conormal condition stays at its own row.
+    delta = np.ones(count)
+    ghost_blocks: tuple[ArraySpace, ...] = ()
+    ghost_loads: tuple[Array, ...] = ()
+    if ghosts is None:
+        rhs = full_rhs if full_rhs.ndim == 2 else full_rhs[:, None]
+        spaces = _field_spaces(operator, len(names))
+    else:
+        if reaction is not None:
+            raise ValueError(
+                "A ghost-route owner carries its boundary PDE rows in the ghost "
+                "block; a pointwise reaction on those rows is not published."
+            )
+        members = (
+            owner.plan.space.spaces
+            if isinstance(owner, PreparedPointBlockSystem)
+            else (discretization.field_spaces[0].vector_space,)
+        )
+        cloud_spaces: list[ArraySpace] = []
+        for member in members:
+            if not isinstance(member, ArraySpace):
+                raise TypeError("A point cloud's nominal field space is an ArraySpace.")
+            cloud_spaces.append(member)
+        spaces = tuple(cloud_spaces)
+        flux_rows = tuple(
+            np.concatenate(
+                [
+                    np.asarray(condition.rows)
+                    for condition in boundary.conditions
+                    if condition.component == index
+                    and condition.kind in ("neumann", "robin")
+                ]
+                or [np.zeros((0,), dtype=np.int64)]
+            )
+            for index in range(len(names))
+        )
+        operator, ghost_blocks, loads_ = _ghost_rows(
+            operator, full_rhs, ghosts, spaces, names, flux_rows
+        )
+        rhs = jnp.stack(loads_[: len(names)], axis=1)
+        ghost_loads = loads_[len(names) :]
+        delta[np.asarray(ghosts.plan.rows)] = np.asarray(ghosts.offsets)
+    return operator, rhs, spaces, delta, ghost_blocks, ghost_loads
+
+
+def _prepare_trace_field_rows(
+    boundary: PointBoundaryPlan,
+    traces_: tuple[MeshfreeBoundaryTrace, ...],
+    names: tuple[str, ...],
+    spaces: tuple[ArraySpace, ...],
+    identities: tuple[str, ...],
+    rhs: Array,
+    delta: np.ndarray,
+    measure: np.ndarray,
+    integrated_natural_rows: bool,
+    count: int,
+    /,
+) -> tuple[
+    list[ComponentField],
+    list[Array],
+    list[Array | None],
+    list[Array],
+    list[BoundaryImposition],
+]:
+    """Bind each field's admitted trace impositions, Dirichlet elimination, and weak row measure."""
+    dtype = spaces[0].dtype
+    records: list[ComponentField] = []
+    offsets: list[Array] = []
+    scales: list[Array | None] = []
+    capacities: list[Array] = []
+    impositions: list[BoundaryImposition] = []
+    for index, (field_name, space, identity) in enumerate(
+        zip(names, spaces, identities, strict=True)
+    ):
+        conditions = tuple(
+            condition for condition in boundary.conditions if condition.component == index
+        )
+        dirichlet = np.unique(
+            np.concatenate(
+                [np.asarray(c.rows) for c in conditions if c.kind == "dirichlet"]
+                or [np.zeros((0,), dtype=np.int64)]
+            )
+        ).astype(np.int64)
+        owned = np.zeros(count, dtype=np.bool_)
+        for condition in conditions:
+            owned[condition.owned_rows] = True
+        scale = np.ones(count)
+        coupling: set[str] = set()
+        for trace in traces_:
+            if trace.field != field_name:
+                continue
+            rows = _require_trace_condition(
+                trace, boundary.condition(trace.label), index, dirichlet
+            )
+            if not integrated_natural_rows:
+                # Ghost conormal rows are divided by their offset; scalar
+                # weak rows already carry their integrated boundary load.
+                scale[rows] = (
+                    np.asarray(boundary.condition(trace.label).measure) * delta[rows]
+                )
+            coupling.add(trace.label)
+        for condition in conditions:
+            if condition.kind == "dirichlet" or condition.label in coupling:
+                continue
+            impositions.append(
+                BoundaryImposition(
+                    "robin" if condition.kind == "robin" else "natural",
+                    field_space_id=identity,
+                    source_id=condition.condition_id,
+                    rows=condition.owned_rows,
+                )
+            )
+        lift = np.zeros(count)
+        constraint: ConstraintMap | None = None
+        free_rows: Array | None = None
+        if dirichlet.size:
+            lift[dirichlet] = np.asarray(rhs[:, index])[dirichlet]
+            free = np.setdiff1d(np.arange(count), dirichlet)
+            constraint = _selection_constraint(space, free)
+            free_rows = jnp.asarray(free.astype(np.int32))
+            impositions.append(
+                BoundaryImposition(
+                    "strong",
+                    field_space_id=identity,
+                    source_id=canonical_fingerprint(
+                        {"kind": "meshfree-dirichlet-rows", "field": identity}
+                    ),
+                    rows=dirichlet,
+                )
+            )
+        records.append(
+            ComponentField(
+                field_name,
+                state_block=field_name,
+                row_block=field_name,
+                full_space=space,
+                constraint=constraint,
+                free_rows=free_rows,
+            )
+        )
+        offsets.append(jnp.asarray(lift, dtype=dtype))
+        scales.append(
+            None
+            if not coupling or integrated_natural_rows
+            else jnp.asarray(scale, dtype=dtype)
+        )
+        algebraic = (
+            np.isin(np.arange(count), dirichlet) if integrated_natural_rows else owned
+        )
+        capacities.append(jnp.asarray(np.where(algebraic, 0.0, measure), dtype=dtype))
+    return records, offsets, scales, capacities, impositions
+
+
 @final
 class MeshfreeTraceComponent(_AbstractMeshfreeComponent, AbstractTraceComponent):
     """A prepared point-cloud system owner whose coupling boundaries are chart-authorized.
@@ -988,51 +1163,19 @@ class MeshfreeTraceComponent(_AbstractMeshfreeComponent, AbstractTraceComponent)
                 "A trace component requires a scalar linear nodal reconstruction."
             )
         names = _field_names(default if fields is None else tuple(fields))
-        # Boundary ghosts are extra owner unknowns: their rows exchange with the
-        # flux rows so that each point's conormal condition stays at its own row.
-        delta = np.ones(count)
-        ghost_blocks: tuple[ArraySpace, ...] = ()
-        ghost_loads: tuple[Array, ...] = ()
-        if ghosts is None:
-            rhs = full_rhs if full_rhs.ndim == 2 else full_rhs[:, None]
-            spaces = _field_spaces(operator, len(names))
-        else:
-            if reaction is not None:
-                raise ValueError(
-                    "A ghost-route owner carries its boundary PDE rows in the ghost "
-                    "block; a pointwise reaction on those rows is not published."
-                )
-            members = (
-                owner.plan.space.spaces
-                if isinstance(owner, PreparedPointBlockSystem)
-                else (discretization.field_spaces[0].vector_space,)
+        operator, rhs, spaces, delta, ghost_blocks, ghost_loads = (
+            _bind_meshfree_ghost_rows(
+                owner,
+                discretization,
+                boundary,
+                operator,
+                full_rhs,
+                ghosts,
+                names,
+                reaction,
+                count,
             )
-            cloud_spaces: list[ArraySpace] = []
-            for member in members:
-                if not isinstance(member, ArraySpace):
-                    raise TypeError(
-                        "A point cloud's nominal field space is an ArraySpace."
-                    )
-                cloud_spaces.append(member)
-            spaces = tuple(cloud_spaces)
-            flux_rows = tuple(
-                np.concatenate(
-                    [
-                        np.asarray(condition.rows)
-                        for condition in boundary.conditions
-                        if condition.component == index
-                        and condition.kind in ("neumann", "robin")
-                    ]
-                    or [np.zeros((0,), dtype=np.int64)]
-                )
-                for index in range(len(names))
-            )
-            operator, ghost_blocks, loads_ = _ghost_rows(
-                operator, full_rhs, ghosts, spaces, names, flux_rows
-            )
-            rhs = jnp.stack(loads_[: len(names)], axis=1)
-            ghost_loads = loads_[len(names) :]
-            delta[np.asarray(ghosts.plan.rows)] = np.asarray(ghosts.offsets)
+        )
         traces_ = tuple(traces)
         if not traces_ or not all(isinstance(t, MeshfreeBoundaryTrace) for t in traces_):
             raise TypeError("traces must be nonempty MeshfreeBoundaryTrace values.")
@@ -1052,97 +1195,23 @@ class MeshfreeTraceComponent(_AbstractMeshfreeComponent, AbstractTraceComponent)
             else np.ones(count)
         )
         dtype = spaces[0].dtype
-        records: list[ComponentField] = []
-        offsets: list[Array] = []
-        scales: list[Array | None] = []
-        capacities: list[Array] = []
-        impositions: list[BoundaryImposition] = []
         identities = (
             tuple(space.space_id for space in spaces)
             if len(names) > 1
             else (reconstruction.field_space_id,)
         )
-        for index, (field_name, space, identity) in enumerate(
-            zip(names, spaces, identities, strict=True)
-        ):
-            conditions = tuple(
-                condition
-                for condition in boundary.conditions
-                if condition.component == index
-            )
-            dirichlet = np.unique(
-                np.concatenate(
-                    [np.asarray(c.rows) for c in conditions if c.kind == "dirichlet"]
-                    or [np.zeros((0,), dtype=np.int64)]
-                )
-            ).astype(np.int64)
-            owned = np.zeros(count, dtype=np.bool_)
-            for condition in conditions:
-                owned[condition.owned_rows] = True
-            scale = np.ones(count)
-            coupling: set[str] = set()
-            for trace in traces_:
-                if trace.field != field_name:
-                    continue
-                rows = _require_trace_condition(
-                    trace, boundary.condition(trace.label), index, dirichlet
-                )
-                if not integrated_natural_rows:
-                    # Ghost conormal rows are divided by their offset; scalar
-                    # weak rows already carry their integrated boundary load.
-                    scale[rows] = (
-                        np.asarray(boundary.condition(trace.label).measure) * delta[rows]
-                    )
-                coupling.add(trace.label)
-            for condition in conditions:
-                if condition.kind == "dirichlet" or condition.label in coupling:
-                    continue
-                impositions.append(
-                    BoundaryImposition(
-                        "robin" if condition.kind == "robin" else "natural",
-                        field_space_id=identity,
-                        source_id=condition.condition_id,
-                        rows=condition.owned_rows,
-                    )
-                )
-            lift = np.zeros(count)
-            constraint: ConstraintMap | None = None
-            free_rows: Array | None = None
-            if dirichlet.size:
-                lift[dirichlet] = np.asarray(rhs[:, index])[dirichlet]
-                free = np.setdiff1d(np.arange(count), dirichlet)
-                constraint = _selection_constraint(space, free)
-                free_rows = jnp.asarray(free.astype(np.int32))
-                impositions.append(
-                    BoundaryImposition(
-                        "strong",
-                        field_space_id=identity,
-                        source_id=canonical_fingerprint(
-                            {"kind": "meshfree-dirichlet-rows", "field": identity}
-                        ),
-                        rows=dirichlet,
-                    )
-                )
-            records.append(
-                ComponentField(
-                    field_name,
-                    state_block=field_name,
-                    row_block=field_name,
-                    full_space=space,
-                    constraint=constraint,
-                    free_rows=free_rows,
-                )
-            )
-            offsets.append(jnp.asarray(lift, dtype=dtype))
-            scales.append(
-                None
-                if not coupling or integrated_natural_rows
-                else jnp.asarray(scale, dtype=dtype)
-            )
-            algebraic = (
-                np.isin(np.arange(count), dirichlet) if integrated_natural_rows else owned
-            )
-            capacities.append(jnp.asarray(np.where(algebraic, 0.0, measure), dtype=dtype))
+        records, offsets, scales, capacities, impositions = _prepare_trace_field_rows(
+            boundary,
+            traces_,
+            names,
+            spaces,
+            identities,
+            rhs,
+            delta,
+            measure,
+            integrated_natural_rows,
+            count,
+        )
         loads = [jnp.asarray(rhs[:, index], dtype=dtype) for index in range(len(names))]
         for field_name, extension, ghost_load in zip(
             names[: len(ghost_blocks)], ghost_blocks, ghost_loads, strict=True

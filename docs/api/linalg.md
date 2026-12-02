@@ -440,6 +440,8 @@ Common operators include:
   Schur-complement operators;
 - `TwoSidedScaledLinearOperator` for explicit coordinate scalings and
   `TransformDiagonalLinearOperator` for FFT- or DCT-diagonal actions.
+Local LU and metric-weighted Cholesky compare pivots to the scale of each block, not an absolute unit floor. `relative_pivot_tolerance=0.0` removes numerical rank screening when an application explicitly requires any finite, nonzero pivot; failed solves still report per-block evidence.
+
 `LocalBlockDiagonalLinearOperator` stores one dense local block per disjoint
 canonical block and applies all blocks without constructing a global matrix.
 It supports exact structured solves and fixed-size block extraction.
@@ -777,8 +779,12 @@ factorization, preconditioning, Krylov work, residual certification, and correct
 accumulation. Lowered precision stages must embed in the coordinate format under
 the exact value-set partial order (`format_embeds`: e.g., `float16` and
 `bfloat16` both embed in `float32`, `float32` embeds in `float64`, and
-`float16`/`bfloat16` are mutually incomparable). A provider must either implement
-every requested stage or reject the policy during planning.
+`float16`/`bfloat16` are mutually incomparable). The finite numerical values
+of `float8_e5m2` embed strictly in `float8_e5m2fnuz`; this does not promise
+preservation of signed-zero bits, infinities, or NaN payloads. A provider must
+either implement every requested stage or reject the policy during planning.
+Prepared inverse factors belong to their bound operator instance, not merely its
+structural ID. Rebind or refresh after changing coefficients.
 
 Direct mixed-precision `DenseLU` keeps the operator and certified residual in
 stored precision, forms a lower same-kind LU factor with an `O(n^2)`
@@ -2843,6 +2849,7 @@ for `matrix_exponential_action`. It is not selected by
 operators use native coordinate one-norm bounds without materialization.
 Opaque matrix-free operators use caller-keyed, fixed-capacity block one-norm and
 power-norm estimates and report that the error evidence is not certified.
+Pass a scalar typed key from `jax.random.key`; legacy `uint32[2]` arrays are refused.
 Generated theta values are downward-rounded roots of a finite 1224-term
 backward-error majorant; they do not certify the unbounded series tail.
 

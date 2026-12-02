@@ -59,7 +59,7 @@ def _h2_store() -> Any:
     return state, store
 
 
-def test_correlation_scenario_1() -> None:
+def test_mp2_and_fci_lower_the_same_converged_reference_energy() -> None:
     state, store = _h2_store()
     correlation = phx.chemistry.electronic_structure.correlation
     mp2 = correlation.MP2Plan().evaluate(store)
@@ -72,6 +72,9 @@ def test_correlation_scenario_1() -> None:
         mp2.total_energy, state.total_energy + mp2.correlation_energy
     )
     np.testing.assert_allclose(fci.energies[0], -1.13728383, atol=5.0e-8)
+
+
+def test_full_active_space_casscf_reduces_to_casci_without_external_rotations() -> None:
     _, store = _h2_store()
     correlation = phx.chemistry.electronic_structure.correlation
     casci = correlation.CASCIPlan((0, 1), 1, 1)

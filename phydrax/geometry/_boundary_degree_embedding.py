@@ -667,6 +667,82 @@ def _simplex_face_trace_class(
     return "undecided"
 
 
+def _monotone_planar_edge_trace(
+    cell: EmbeddingCell,
+    left: int,
+    right: int,
+    left_point: Point3,
+    right_point: Point3,
+    /,
+) -> str | None:
+    """Prove the edge trace traverses its corner segment exactly once."""
+    edge_arguments = _trace_arguments(cell, (left, right))
+    if edge_arguments is None:
+        return None
+    edge_trace = tuple(
+        compose_expression(expression, edge_arguments) for expression in cell.coordinates
+    )
+    if len(edge_trace) != 3 or any(
+        not isinstance(expression, dict) for expression in edge_trace
+    ):
+        return None
+    edge_polynomials = tuple(
+        cast(dict[tuple[int, ...], ExactScalar], expression) for expression in edge_trace
+    )
+    edge_start: Point3 = cast(
+        Point3,
+        tuple(
+            evaluate_expression(expression, (Fraction(0),))
+            for expression in edge_polynomials
+        ),
+    )
+    edge_end: Point3 = cast(
+        Point3,
+        tuple(
+            evaluate_expression(expression, (Fraction(1),))
+            for expression in edge_polynomials
+        ),
+    )
+    if not (
+        (edge_start == left_point and edge_end == right_point)
+        or (edge_start == right_point and edge_end == left_point)
+    ):
+        return None
+    direction = _sub3(edge_end, edge_start)
+    length_squared = _dot3(direction, direction)
+    if not length_squared:
+        return None
+    differences = tuple(
+        subtract(expression, constant(edge_start[axis], 1))
+        for axis, expression in enumerate(edge_polynomials)
+    )
+    if any(not isinstance(expression, dict) for expression in differences):
+        return None
+    difference_polynomials = tuple(expression for expression in differences)
+    numerator = linear_combinations(difference_polynomials, (direction,))[0]
+    parameter = scale(numerator, Fraction(1) / length_squared)
+    if not isinstance(parameter, dict):
+        return None
+    if (
+        evaluate_expression(parameter, (Fraction(0),)) != 0
+        or evaluate_expression(parameter, (Fraction(1),)) != 1
+    ):
+        return None
+    for axis in range(3):
+        line_residual = subtract(
+            difference_polynomials[axis], scale(parameter, direction[axis])
+        )
+        if not isinstance(line_residual, dict) or line_residual:
+            return None
+    derivative_controls = bernstein_coefficients(derivative(parameter, 0), "box", 1)
+    if not derivative_controls or any(_sign(value) <= 0 for value in derivative_controls):
+        return None
+    return (
+        f"edge:{left}:{right}:strict-parameter-controls:"
+        f"{tuple(_exact_scalar_identity(value) for value in derivative_controls)}"
+    )
+
+
 def _face_trace_image_evidence(
     cell: EmbeddingCell,
     vertex_ids: tuple[int, ...],
@@ -776,75 +852,12 @@ def _face_trace_image_evidence(
     }
     edge_evidence: list[str] = []
     for left, right in zip(vertex_ids, (*vertex_ids[1:], vertex_ids[0]), strict=True):
-        edge_arguments = _trace_arguments(cell, (left, right))
-        if edge_arguments is None:
-            return None
-        edge_trace = tuple(
-            compose_expression(expression, edge_arguments)
-            for expression in cell.coordinates
+        edge = _monotone_planar_edge_trace(
+            cell, left, right, image_points[left], image_points[right]
         )
-        if len(edge_trace) != 3 or any(
-            not isinstance(expression, dict) for expression in edge_trace
-        ):
+        if edge is None:
             return None
-        edge_polynomials = tuple(
-            cast(dict[tuple[int, ...], ExactScalar], expression)
-            for expression in edge_trace
-        )
-        edge_start: Point3 = cast(
-            Point3,
-            tuple(
-                evaluate_expression(expression, (Fraction(0),))
-                for expression in edge_polynomials
-            ),
-        )
-        edge_end: Point3 = cast(
-            Point3,
-            tuple(
-                evaluate_expression(expression, (Fraction(1),))
-                for expression in edge_polynomials
-            ),
-        )
-        if not (
-            (edge_start == image_points[left] and edge_end == image_points[right])
-            or (edge_start == image_points[right] and edge_end == image_points[left])
-        ):
-            return None
-        direction = _sub3(edge_end, edge_start)
-        length_squared = _dot3(direction, direction)
-        if not length_squared:
-            return None
-        differences = tuple(
-            subtract(expression, constant(edge_start[axis], 1))
-            for axis, expression in enumerate(edge_polynomials)
-        )
-        if any(not isinstance(expression, dict) for expression in differences):
-            return None
-        difference_polynomials = tuple(expression for expression in differences)
-        numerator = linear_combinations(difference_polynomials, (direction,))[0]
-        parameter = scale(numerator, Fraction(1) / length_squared)
-        if not isinstance(parameter, dict):
-            return None
-        if (
-            evaluate_expression(parameter, (Fraction(0),)) != 0
-            or evaluate_expression(parameter, (Fraction(1),)) != 1
-        ):
-            return None
-        for axis in range(3):
-            line_residual = subtract(
-                difference_polynomials[axis], scale(parameter, direction[axis])
-            )
-            if not isinstance(line_residual, dict) or line_residual:
-                return None
-        derivative_controls = bernstein_coefficients(derivative(parameter, 0), "box", 1)
-        if not derivative_controls or any(
-            _sign(value) <= 0 for value in derivative_controls
-        ):
-            return None
-        edge_evidence.append(
-            f"edge:{left}:{right}:strict-parameter-controls:"
-            f"{tuple(_exact_scalar_identity(value) for value in derivative_controls)}"
-        )
+        edge_evidence.append(edge)
     topology = reference_cell_topology(face_kind)
     face_references = tuple(
         tuple(Fraction(float(value)) for value in row) for row in topology.vertices
@@ -1648,68 +1661,22 @@ def _boundary_triangle_contacts(
     return findings
 
 
-def build_oriented_boundary(
-    mesh: CellMesh, cells: tuple[EmbeddingCell, ...], /
-) -> OrientedBoundary:
-    """Certify exact affine exterior traces and their oriented shell degree."""
-    findings: list[BoundaryFinding] = []
-    if mesh.topological_dimension != 3 or mesh.ambient_dimension != 3:
-        finding = BoundaryFinding(
-            "boundary_degree_dimension",
-            (),
-            "Boundary degree requires a full-dimensional 3-D complex.",
-        )
-        return OrientedBoundary("unresolved", (), (), (), (), (), False, (finding,))
-    if not cells or any(cell.dimension != 3 for cell in cells):
-        finding = BoundaryFinding(
-            "curved_volume_boundary",
-            tuple(cell.global_id for cell in cells),
-            "The exact source complex is not a nonempty full-dimensional cell complex.",
-        )
-        return OrientedBoundary("unresolved", (), (), (), (), (), False, (finding,))
-    vertex_images, mismatched_vertices = _vertex_images(cells)
-    try:
-        facet_ids = _facet_identity_map(mesh)
-        occurrences: dict[
-            frozenset[int], list[tuple[int, tuple[int, ...], tuple[Point3, ...]]]
-        ] = defaultdict(list)
-        cell_faces_list: list[tuple[tuple[int, ...], ...]] = []
-        for cell_index, cell in enumerate(cells):
-            spatial_corners = (
-                tuple(vertex_images[identifier] for identifier in cell.vertex_ids)
-                if not mismatched_vertices
-                else tuple(
-                    (point[0], point[1], point[2])
-                    for point in cell.corner_images
-                    if len(point) == 3
-                )
-            )
-            if len(spatial_corners) != len(cell.corner_images):
-                raise ValueError("A volume facet has non-spatial corner images.")
-            cell_faces = []
-            for route in _cell_facets(cell):
-                ids = tuple(cell.vertex_ids[index] for index in route)
-                points = tuple(spatial_corners[index] for index in route)
-                if len(points) != len(ids):
-                    raise ValueError("A volume facet has non-spatial corner images.")
-                cell_faces.append(ids)
-                occurrences[frozenset(ids)].append((cell_index, ids, points))
-            cell_faces_list.append(tuple(cell_faces))
-    except (IndexError, KeyError, ValueError) as error:
-        finding = BoundaryFinding("boundary_facet_preparation", (), str(error))
-        return OrientedBoundary("unresolved", (), (), (), (), (), False, (finding,))
+type _FacetOccurrences = dict[
+    frozenset[int], list[tuple[int, tuple[int, ...], tuple[Point3, ...]]]
+]
 
-    if mismatched_vertices:
-        findings.append(
-            BoundaryFinding(
-                "boundary_vertex_image_mismatch",
-                mismatched_vertices,
-                "A shared global vertex has different exact mapped coordinates.",
-            )
-        )
 
-    faces: list[BoundaryFace] = []
-    exterior_cells: set[int] = set()
+def _batch_boundary_trace_decisions(
+    cells: tuple[EmbeddingCell, ...],
+    occurrences: _FacetOccurrences,
+    facet_ids: dict[frozenset[int], int],
+    /,
+) -> tuple[
+    dict[frozenset[int], bool | None],
+    dict[frozenset[int], tuple[str, ...] | None],
+    TracePointValues,
+]:
+    """Reuse bounded proof banks while screening shared traces and exterior images."""
     # Exact lattice values of the cells' traces, shared by a cell's facets.
     trace_values: TracePointValues = {}
     facet_items = tuple(
@@ -1755,7 +1722,22 @@ def build_oriented_boundary(
             trace_values.clear()
         if len(quadratic_banks) > _QUADRATIC_BANKS:
             quadratic_banks.clear()
-    del simplex_maps, integer_programs, quadratic_banks
+    return batched_traces, exterior_evidence, trace_values
+
+
+def _assemble_boundary_faces(
+    cells: tuple[EmbeddingCell, ...],
+    occurrences: _FacetOccurrences,
+    facet_ids: dict[frozenset[int], int],
+    findings: list[BoundaryFinding],
+    /,
+) -> tuple[tuple[BoundaryFace, ...], set[int]]:
+    """Prove and assemble the facets in source occurrence order."""
+    faces: list[BoundaryFace] = []
+    exterior_cells: set[int] = set()
+    batched_traces, exterior_evidence, trace_values = _batch_boundary_trace_decisions(
+        cells, occurrences, facet_ids
+    )
     # Exterior polyhedral faces beyond triangles, triangulated in one native call.
     polyhedral_loops = {
         key: incident[0][2]
@@ -1863,14 +1845,24 @@ def build_oriented_boundary(
                 () if map_evidence is None else map_evidence,
             )
         )
+    return tuple(faces), exterior_cells
 
-    cell_faces = tuple(cell_faces_list)
-    topology_findings, volume_component_count = _volume_topology_findings(
-        cells, cell_faces, occurrences
-    )
-    del occurrences, cell_faces, cell_faces_list, facet_ids
-    findings.extend(topology_findings)
-    face_tuple = tuple(faces)
+
+def _prove_boundary_shells(
+    face_tuple: tuple[BoundaryFace, ...],
+    vertex_images: dict[int, Point3],
+    volume_component_count: int,
+    findings: list[BoundaryFinding],
+    /,
+) -> tuple[
+    tuple[BoundaryTriangle, ...],
+    tuple[tuple[int, ...], ...],
+    tuple[ExactScalar, ...],
+    list[int],
+    bool,
+]:
+    """Prove closed shell topology and exact exterior degree before status."""
+
     if not face_tuple:
         findings.append(
             BoundaryFinding(
@@ -2012,6 +2004,81 @@ def build_oriented_boundary(
                         f"Exterior degree is {exterior_degree}, not zero.",
                     )
                 )
+    return triangles, components, shell_measures, degrees, single_shell_topology
+
+
+def build_oriented_boundary(
+    mesh: CellMesh, cells: tuple[EmbeddingCell, ...], /
+) -> OrientedBoundary:
+    """Certify exact affine exterior traces and their oriented shell degree."""
+    findings: list[BoundaryFinding] = []
+    if mesh.topological_dimension != 3 or mesh.ambient_dimension != 3:
+        finding = BoundaryFinding(
+            "boundary_degree_dimension",
+            (),
+            "Boundary degree requires a full-dimensional 3-D complex.",
+        )
+        return OrientedBoundary("unresolved", (), (), (), (), (), False, (finding,))
+    if not cells or any(cell.dimension != 3 for cell in cells):
+        finding = BoundaryFinding(
+            "curved_volume_boundary",
+            tuple(cell.global_id for cell in cells),
+            "The exact source complex is not a nonempty full-dimensional cell complex.",
+        )
+        return OrientedBoundary("unresolved", (), (), (), (), (), False, (finding,))
+    vertex_images, mismatched_vertices = _vertex_images(cells)
+    try:
+        facet_ids = _facet_identity_map(mesh)
+        occurrences: _FacetOccurrences = defaultdict(list)
+        cell_faces_list: list[tuple[tuple[int, ...], ...]] = []
+        for cell_index, cell in enumerate(cells):
+            spatial_corners = (
+                tuple(vertex_images[identifier] for identifier in cell.vertex_ids)
+                if not mismatched_vertices
+                else tuple(
+                    (point[0], point[1], point[2])
+                    for point in cell.corner_images
+                    if len(point) == 3
+                )
+            )
+            if len(spatial_corners) != len(cell.corner_images):
+                raise ValueError("A volume facet has non-spatial corner images.")
+            cell_faces = []
+            for route in _cell_facets(cell):
+                ids = tuple(cell.vertex_ids[index] for index in route)
+                points = tuple(spatial_corners[index] for index in route)
+                if len(points) != len(ids):
+                    raise ValueError("A volume facet has non-spatial corner images.")
+                cell_faces.append(ids)
+                occurrences[frozenset(ids)].append((cell_index, ids, points))
+            cell_faces_list.append(tuple(cell_faces))
+    except (IndexError, KeyError, ValueError) as error:
+        finding = BoundaryFinding("boundary_facet_preparation", (), str(error))
+        return OrientedBoundary("unresolved", (), (), (), (), (), False, (finding,))
+
+    if mismatched_vertices:
+        findings.append(
+            BoundaryFinding(
+                "boundary_vertex_image_mismatch",
+                mismatched_vertices,
+                "A shared global vertex has different exact mapped coordinates.",
+            )
+        )
+
+    face_tuple, exterior_cells = _assemble_boundary_faces(
+        cells, occurrences, facet_ids, findings
+    )
+    cell_faces = tuple(cell_faces_list)
+    topology_findings, volume_component_count = _volume_topology_findings(
+        cells, cell_faces, occurrences
+    )
+    del occurrences, cell_faces, cell_faces_list, facet_ids
+    findings.extend(topology_findings)
+    triangles, components, shell_measures, degrees, single_shell_topology = (
+        _prove_boundary_shells(
+            face_tuple, vertex_images, volume_component_count, findings
+        )
+    )
 
     unresolved_checks = {
         "boundary_degree_dimension",

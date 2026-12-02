@@ -24,7 +24,7 @@ from phydrax.solver._open_certificates import (
 )
 
 
-def test_quantum_certificates_capability_closure_scenario_1() -> None:
+def test_finite_subspace_cayley_retains_norm_energy_and_reversibility() -> None:
     overlap = jnp.eye(2, dtype=jnp.complex64)
     hamiltonian = jnp.array([[0, 1], [1, 0]], dtype=jnp.complex64)
     problem = FiniteVariationalSubspaceTDVPProblem(
@@ -39,6 +39,9 @@ def test_quantum_certificates_capability_closure_scenario_1() -> None:
     assert jnp.max(jnp.abs(result.norm_drifts)) < 1e-5
     assert jnp.max(jnp.abs(result.energy_drifts)) < 1e-5
     assert result.claim.startswith("cayley")
+
+
+def test_finite_subspace_cayley_rejects_cross_problem_plan_reuse() -> None:
     overlap = jnp.eye(2, dtype=jnp.complex64)
     hamiltonian = jnp.array([[0, 1], [1, 0]], dtype=jnp.complex64)
     source = FiniteVariationalSubspaceTDVPProblem(
@@ -57,6 +60,9 @@ def test_quantum_certificates_capability_closure_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="different finite-subspace problem"):
         solve_finite_subspace_tdvp(other, plan)
+
+
+def test_finite_steady_state_refinement_and_quotient_identifiability_claims() -> None:
     identity = jnp.eye(2, dtype=jnp.complex64).reshape(-1)
     trace = jnp.array([1, 0, 0, 1], dtype=jnp.complex64)
     liouvillian = 0.5 * identity[:, None] @ trace[None, :] - jnp.eye(
@@ -82,6 +88,9 @@ def test_quantum_certificates_capability_closure_scenario_1() -> None:
     identified = certify_process_identifiability(design, gauge, design_id="finite-design")
     assert bool(identified.valid)
     assert bool(identified.identifiable)
+
+
+def test_detailed_balance_gap_is_scale_invariant_and_rejects_growth() -> None:
     identity = jnp.eye(2, dtype=jnp.complex64).reshape(-1)
     trace = jnp.array([1, 0, 0, 1], dtype=jnp.complex64)
     liouvillian = 0.5 * identity[:, None] @ trace[None, :] - jnp.eye(
@@ -114,6 +123,9 @@ def test_quantum_certificates_capability_closure_scenario_1() -> None:
     assert bool(invalid.unique)
     assert bool(invalid.physical)
     assert jnp.isnan(invalid.certified_gap)
+
+
+def test_resource_admission_and_finite_no_pair_metadata() -> None:
     resource = ElectronicVMCResourcePlan(
         8,
         determinant_count=2,

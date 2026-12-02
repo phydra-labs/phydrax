@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import phydrax as phx
 
 
-def test_open_quantum_production_scenario_1() -> None:
+def test_event_driven_jump_finds_norm_threshold_events() -> None:
     problem = phx.solver.amplitude_damping_trajectory_problem(
         3.0, jnp.asarray([0.0j, 1.0 + 0.0j])
     )
@@ -27,6 +27,9 @@ def test_open_quantum_production_scenario_1() -> None:
     assert (
         jnp.max(jnp.where(result.events.active, result.events.root_residuals, 0.0)) < 1e-5
     )
+
+
+def test_mps_canonicalization_and_tebd_identity() -> None:
     state = phx.tensor_network.product_mps(
         jnp.asarray([[1.0, 0.0], [0.0, 1.0]], dtype="complex128")
     )
@@ -45,6 +48,9 @@ def test_open_quantum_production_scenario_1() -> None:
     )
     assert bool(tebd.valid)
     assert jnp.allclose(evolved.to_dense(), canonical.to_dense())
+
+
+def test_mps_jump_and_locally_purified_channel() -> None:
     state = phx.tensor_network.product_mps(
         jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype="complex128")
     )
@@ -86,6 +92,9 @@ def test_open_quantum_production_scenario_1() -> None:
         maximum_purification_dimension=2,
     )
     assert bool(purified.valid)
+
+
+def test_heom_continuation_and_nonmarkovian_comparison() -> None:
     density = jnp.asarray([[0.6 + 0.0j, 0.0j], [0.0j, 0.4 + 0.0j]])
     expansion = phx.operators.quantum.drude_lorentz_matsubara(0.05, 1.0, 2.0, 1)
     problem = phx.solver.HEOMProblem(
@@ -105,7 +114,7 @@ def test_open_quantum_production_scenario_1() -> None:
     assert bool(comparison.valid)
 
 
-def test_open_quantum_production_scenario_2() -> None:
+def test_map_level_nonmarkovian_physicality() -> None:
     identity = jnp.eye(4, dtype="complex128")
     report = phx.operators.quantum.analyze_dynamical_map_series(
         jnp.stack((identity, identity)), 2
@@ -113,6 +122,9 @@ def test_open_quantum_production_scenario_2() -> None:
     assert bool(report.valid)
     assert bool(report.cp_valid)
     assert bool(report.cp_divisible)
+
+
+def test_process_causality_and_neural_jump_projection() -> None:
     identity = jnp.eye(4, dtype="complex128")
     density = jnp.asarray([[0.7 + 0.0j, 0.0j], [0.0j, 0.3 + 0.0j]])
     process = phx.tensor_network.markov_process_tensor((identity,), density)

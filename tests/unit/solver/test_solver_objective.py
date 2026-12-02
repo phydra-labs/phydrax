@@ -125,7 +125,7 @@ def _root_misfit(owner: Any, case: Any) -> Any:
     )
 
 
-def test_solver_objective_scenario_1() -> None:
+def test_accelerator_under_a_solution_map_is_refused_before_tracing() -> None:
     solve = _Richardson(jnp.eye(2), None)
     refused = phx.solver.SolverObjective(
         solve,
@@ -156,6 +156,9 @@ def test_solver_objective_scenario_1() -> None:
     )
     gradient = jax.grad(lambda tree: work.evaluate(tree).value)(_Relaxation(0.1))
     assert float(jnp.abs(gradient.log_omega)) > 0.0
+
+
+def test_failed_cases_reduce_support_with_exact_zero_derivative() -> None:
     reduced = _gain_objective("reduce-support")
     evaluation = reduced.evaluate(_Gain(0.5))
     assert evaluation.support == 2.0
@@ -171,6 +174,9 @@ def test_solver_objective_scenario_1() -> None:
     rejected = _gain_objective("reject-attempt").evaluate(_Gain(0.5))
     assert jnp.isnan(rejected.value)
     assert rejected.support == 3.0
+
+
+def test_mixed_component_trains_its_admitted_group_and_stops_the_rest() -> None:
     tree = (
         phx.bind_component(_Response(0.5), phx.ComponentAuthority.MODEL),
         _Relaxation(0.5),

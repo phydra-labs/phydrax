@@ -270,11 +270,10 @@ def nth_product_rule(
         right_cache[kk] = out_k
         return out_k
 
-    out: DomainFunction | None = None
-    for k in range(n + 1):
+    out = float(comb(n, 0)) * _d_left(0) * _d_right(n)
+    for k in range(1, n + 1):
         term = float(comb(n, k)) * _d_left(k) * _d_right(n - k)
-        out = term if out is None else (out + term)
-    assert out is not None
+        out = out + term
     return out
 
 
@@ -326,19 +325,17 @@ def nth_quotient_rule(
     inv_den = 1.0 / denominator
     reciprocal_terms: list[DomainFunction] = [inv_den]
     for m in range(1, n + 1):
-        acc: DomainFunction | None = None
-        for k in range(1, m + 1):
+        acc = float(comb(m, 1)) * _d_den(1) * reciprocal_terms[m - 1]
+        for k in range(2, m + 1):
             term = float(comb(m, k)) * _d_den(k) * reciprocal_terms[m - k]
-            acc = term if acc is None else (acc + term)
-        assert acc is not None
+            acc = acc + term
         reciprocal_terms.append((-1.0) * inv_den * acc)
 
     if var is not None and not numerator.depends_on(var):
         return numerator * reciprocal_terms[n]
 
-    out: DomainFunction | None = None
-    for k in range(n + 1):
+    out = float(comb(n, 0)) * _d_num(0) * reciprocal_terms[n]
+    for k in range(1, n + 1):
         term = float(comb(n, k)) * _d_num(k) * reciprocal_terms[n - k]
-        out = term if out is None else (out + term)
-    assert out is not None
+        out = out + term
     return out

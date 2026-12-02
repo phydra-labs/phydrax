@@ -377,6 +377,7 @@ energy, emitted photon energy `2 pi hbar c / lambda` in the relativity scale's
 energy unit, and non-optical step counts. Capacity overflow, incomplete step
 banks, invalid steps, identity exhaustion, or non-finite photons set an
 `OpticalEmissionStatus` flag and refuse the whole bank: no photon is allocated.
+A derived nonfinite yield or a mean outside the count representation refuses before drawing. A `-1` sampled count denotes an unavailable ledger value, not zero emission.
 Launch the bank with `ExplicitPhotonSource(emission.state)`; empty slots carry
 zero weight. `examples/cherenkov_water_detector.py` follows a 3 MeV electron
 through water, transports its Cherenkov light to the walls, and reads it out

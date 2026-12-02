@@ -176,41 +176,23 @@ def _symbol_vocabulary(problem: PDEProblemIR, /) -> tuple[str, ...]:
     return tuple(sorted(names))
 
 
-def tokenize_pde_ir(
-    problem: PDEProblemIR,
-    /,
-    *,
-    dimension_basis: Sequence[str],
-    max_tokens: int | None = None,
-) -> PDETokenBatch:
-    """Encode a PDE using an explicit deterministic dense dimension basis."""
-    validate_pde_ir(problem)
-    basis = tuple(dimension_basis)
-    if any(not isinstance(axis, str) for axis in basis):
-        raise TypeError("PDE token dimension basis entries must be strings.")
-    if len(set(basis)) != len(basis) or any(not axis for axis in basis):
-        raise ValueError(
-            "PDE token dimension basis entries must be non-empty and unique."
-        )
-    rank = len(basis)
-    vocabulary = _symbol_vocabulary(problem)
-    symbols = {name: index for index, name in enumerate(vocabulary)}
-    rows: list[
-        tuple[
-            int,
-            int,
-            int,
-            int,
-            float,
-            tuple[float, ...],
-            int,
-            int,
-            int,
-        ]
-    ] = []
+type _PDETokenRow = tuple[int, int, int, int, float, tuple[float, ...], int, int, int]
+
+
+class _PDETokenWriter:
+    """Assign token indices and emit expression subtrees in canonical order."""
+
+    __slots__ = ("basis", "rows", "symbols")
+
+    def __init__(self, basis: tuple[str, ...], vocabulary: tuple[str, ...], /) -> None:
+        self.basis = basis
+        self.rows: list[_PDETokenRow] = []
+        self.symbols = {name: index for index, name in enumerate(vocabulary)}
 
     def append(
+        self,
         kind: str,
+        /,
         *,
         operator: str = "none",
         attribute: str = "none",
@@ -221,15 +203,15 @@ def tokenize_pde_ir(
         parent: int = -1,
         depth: int = 0,
     ) -> int:
-        index = len(rows)
-        rows.append(
+        index = len(self.rows)
+        self.rows.append(
             (
                 _KIND_INDEX[kind],
                 _OPERATOR_INDEX[operator],
                 _ATTRIBUTE_INDEX[attribute],
-                symbols[symbol],
+                self.symbols[symbol],
                 float(scalar),
-                _dimension(dimension, basis),
+                _dimension(dimension, self.basis),
                 int(slot),
                 int(parent),
                 int(depth),
@@ -238,7 +220,9 @@ def tokenize_pde_ir(
         return index
 
     def append_attribute(
+        self,
         attribute: str,
+        /,
         *,
         parent: int,
         depth: int,
@@ -246,7 +230,7 @@ def tokenize_pde_ir(
         scalar: float = 0.0,
         slot: int = -1,
     ) -> None:
-        append(
+        self.append(
             "attribute",
             attribute=attribute,
             symbol=symbol,
@@ -257,7 +241,9 @@ def tokenize_pde_ir(
         )
 
     def append_expression(
+        self,
         expression: dict[str, Any],
+        /,
         *,
         parent: int,
         depth: int,
@@ -270,7 +256,7 @@ def tokenize_pde_ir(
             or ""
         )
         raw_value = expression.get("value", 0.0)
-        index = append(
+        index = self.append(
             "expression",
             operator=expression["op"],
             symbol=symbol,
@@ -285,34 +271,41 @@ def tokenize_pde_ir(
             depth=depth,
         )
         if expression["op"] == "derivative" or "order" in expression:
-            append_attribute(
+            self.append_attribute(
                 "order",
                 parent=index,
                 depth=depth + 1,
                 scalar=float(expression.get("order", 1)),
             )
         if "axis" in expression:
-            append_attribute(
+            self.append_attribute(
                 "axis",
                 parent=index,
                 depth=depth + 1,
                 scalar=float(expression["axis"]),
             )
         if expression["op"] == "wedge":
-            append_attribute(
+            self.append_attribute(
                 f"product_{expression['product']}",
                 parent=index,
                 depth=depth + 1,
             )
         commutative = expression["op"] in ("add", "multiply")
         for argument_slot, argument in enumerate(expression.get("args", ())):
-            append_expression(
+            self.append_expression(
                 argument,
                 parent=index,
                 depth=depth + 1,
                 slot=-1 if commutative else argument_slot,
             )
 
+
+def _append_pde_coordinate_and_field_tokens(
+    problem: PDEProblemIR, writer: _PDETokenWriter, /
+) -> None:
+    """Declare field representation and the coordinates on which it depends."""
+    append = writer.append
+    append_attribute = writer.append_attribute
     for coordinate in sorted(problem.coordinates, key=lambda item: item.name):
         root = append(
             "coordinate",
@@ -412,6 +405,14 @@ def tokenize_pde_ir(
                 symbol=component_name,
                 slot=slot,
             )
+
+
+def _append_pde_parameter_and_region_tokens(
+    problem: PDEProblemIR, writer: _PDETokenWriter, /
+) -> None:
+    """Bind parameter values and the named regions used by statements."""
+    append = writer.append
+    append_attribute = writer.append_attribute
     for parameter in sorted(problem.parameters, key=lambda item: item.name):
         root = append(
             "parameter",
@@ -475,6 +476,13 @@ def tokenize_pde_ir(
                 depth=1,
                 symbol=region.component,
             )
+
+
+def _append_pde_statements(problem: PDEProblemIR, writer: _PDETokenWriter, /) -> None:
+    """Encode equations, conditions, and nondimensionalization after declarations."""
+    append = writer.append
+    append_attribute = writer.append_attribute
+    append_expression = writer.append_expression
     for equation in sorted(problem.equations, key=lambda item: item.name):
         root = append("equation", symbol=equation.name)
         append_expression(
@@ -530,6 +538,31 @@ def tokenize_pde_ir(
             symbol=name,
             scalar=scale,
         )
+
+
+def tokenize_pde_ir(
+    problem: PDEProblemIR,
+    /,
+    *,
+    dimension_basis: Sequence[str],
+    max_tokens: int | None = None,
+) -> PDETokenBatch:
+    """Encode a PDE using an explicit deterministic dense dimension basis."""
+    validate_pde_ir(problem)
+    basis = tuple(dimension_basis)
+    if any(not isinstance(axis, str) for axis in basis):
+        raise TypeError("PDE token dimension basis entries must be strings.")
+    if len(set(basis)) != len(basis) or any(not axis for axis in basis):
+        raise ValueError(
+            "PDE token dimension basis entries must be non-empty and unique."
+        )
+    rank = len(basis)
+    vocabulary = _symbol_vocabulary(problem)
+    writer = _PDETokenWriter(basis, vocabulary)
+    _append_pde_coordinate_and_field_tokens(problem, writer)
+    _append_pde_parameter_and_region_tokens(problem, writer)
+    _append_pde_statements(problem, writer)
+    rows = writer.rows
 
     count = len(rows)
     capacity = count if max_tokens is None else int(max_tokens)

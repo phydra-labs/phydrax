@@ -299,7 +299,10 @@ class HolomorphicBasisTrunk(AbstractBasisTrunk, NonTrainableState):
         if self.mode == "unconstrained":
             return basis
         operator = self.constraint_operator
-        assert operator is not None
+        if operator is None:
+            raise RuntimeError(
+                "A constrained holomorphic trunk requires its prepared operator."
+            )
         nullspace = basis @ operator.nullspace_basis
         if self.mode == "fixed-target":
             return nullspace
@@ -325,7 +328,10 @@ class HolomorphicBasisTrunk(AbstractBasisTrunk, NonTrainableState):
         if self.mode != "fixed-target":
             return jnp.zeros((certificate.complex_output_size,), dtype=jnp.complex128)
         coefficient_map = self.coefficient_map
-        assert coefficient_map is not None
+        if coefficient_map is None:
+            raise RuntimeError(
+                "A fixed-target holomorphic trunk requires its coefficient map."
+            )
         basis = self.frame.basis_derivative(coordinates, multi_index)
         return basis @ coefficient_map.particular_coefficients
 

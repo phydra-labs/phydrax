@@ -11,7 +11,7 @@ import phydrax as phx
 from phydrax.geometry._interface import _interface_tiles
 
 
-def test_interface_observables_scenario_1() -> None:
+def test_phase_geometry_uses_physical_weights_and_ignores_padding() -> None:
     coordinates = jnp.asarray(
         (
             (0.0, 0.0),
@@ -35,6 +35,9 @@ def test_interface_observables_scenario_1() -> None:
     np.testing.assert_allclose(metrics.measure, 1.0, atol=1.0e-14)
     np.testing.assert_allclose(metrics.centroid, jnp.asarray((0.75, 0.0)), atol=1.0e-14)
     assert bool(metrics.centroid_defined)
+
+
+def test_zero_measure_phase_has_explicitly_undefined_centroid() -> None:
     metrics = phx.geometry.phase_geometry_metrics(
         jnp.zeros((3,)),
         jnp.asarray(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))),
@@ -44,6 +47,9 @@ def test_interface_observables_scenario_1() -> None:
     assert metrics.measure == 0.0
     assert not bool(metrics.centroid_defined)
     assert jnp.isnan(metrics.centroid).all()
+
+
+def test_interface_distances_recover_uniform_translation_with_padding() -> None:
     reference = jnp.asarray(((0.0, 0.0), (1.0, 0.0), (2.0, 0.0), (jnp.nan, jnp.nan)))
     predicted = jnp.asarray(((0.0, 1.0), (1.0, 1.0), (2.0, 1.0), (jnp.nan, jnp.nan)))
     mask = jnp.asarray((True, True, True, False))
@@ -63,6 +69,9 @@ def test_interface_observables_scenario_1() -> None:
         1.0,
         atol=1.0e-14,
     )
+
+
+def test_interface_distances_preserve_case_axes() -> None:
     reference = jnp.asarray(((0.0, 0.0), (1.0, 0.0)))
     predicted = jnp.stack((reference, reference + jnp.asarray((0.0, 2.0))))
 
@@ -74,6 +83,9 @@ def test_interface_observables_scenario_1() -> None:
         jnp.asarray((0.0, 2.0)),
         atol=1.0e-14,
     )
+
+
+def test_interface_observables_reject_complex_geometry() -> None:
     coordinates = jnp.asarray(((0.0 + 1.0j, 0.0), (1.0, 0.0)))
     with pytest.raises(TypeError, match="coordinates must be real-valued"):
         phx.geometry.phase_geometry_metrics(

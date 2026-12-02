@@ -7,7 +7,7 @@ import pytest
 import phydrax as phx
 
 
-def test_generative_compositions_scenario_1() -> None:
+def test_fixed_graph_and_atomistic_diffusion_preserve_structural_invariants() -> None:
     graph = phx.graph.GraphIR(
         nodes={"features": jnp.asarray([[0.2, 0.1], [-0.4, 0.3]])},
         senders=jnp.asarray([0, 1]),
@@ -74,6 +74,9 @@ def test_generative_compositions_scenario_1() -> None:
     )
     assert jnp.allclose(jnp.sum(perturbed_batch.positions, axis=1), 0.0, atol=1e-10)
     assert jnp.all(species >= 0)
+
+
+def test_atomistic_conditional_score_uses_centered_noise_pseudoinverse() -> None:
     masses = jnp.asarray([[1.0, 12.0]])
     batch = phx.atomistic.AtomisticBatch(
         jnp.asarray([[1, 6]], dtype=jnp.int32),
@@ -101,6 +104,9 @@ def test_generative_compositions_scenario_1() -> None:
 
     assert jnp.allclose(score[0], expected, rtol=1e-9, atol=1e-10)
     assert jnp.allclose(jnp.sum(masses[..., None] * score, axis=1), 0.0, atol=1e-10)
+
+
+def test_energy_autoregressive_and_adversarial_contracts_remain_distinct() -> None:
     target = phx.terms.EnergyTarget(
         lambda value: 0.5 * jnp.sum(value**2, axis=-1),
         (1,),

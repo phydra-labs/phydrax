@@ -379,13 +379,40 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     parser.add_argument(
         "--case",
-        choices=("all", "gram", "solve", "branch", "geometry", "noether", "cohomology"),
+        choices=(
+            "all",
+            "gram",
+            "solve",
+            "smale",
+            "branch",
+            "geometry",
+            "noether",
+            "cohomology",
+        ),
         default="all",
     )
     args = parser.parse_args()
     phx.config.configure(phx.config.RuntimeConfig(enable_x64=True))
     selected = args.case
     records: list[Record] = []
+    if selected in ("all", "smale"):
+        for degree in (2, 4, 8):
+            system = algebraic.SparsePolynomialSystem.from_coo(
+                ("x",), ("f",), (0, 0), ((0,), (degree,)), np.asarray([-1.0, 1.0])
+            )
+            result, elapsed = measure_synchronized(
+                lambda: algebraic.smale_alpha_certificate(system, np.array([1.0]))
+            )
+            if not result.approximate_root:
+                raise RuntimeError("The regular exact polynomial root was not certified.")
+            records.append(
+                {
+                    "case": "smale",
+                    "degree": degree,
+                    "seconds": elapsed,
+                    "id": result.certificate_id,
+                }
+            )
     if selected in ("all", "gram"):
         records.extend(_gram(n, bits) for n in (2, 4) for bits in (8, 32))
         records.append(_bootstrap())

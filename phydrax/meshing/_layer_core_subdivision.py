@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
 from numbers import Integral
@@ -272,6 +273,140 @@ class TransverseLayerPartition:
     exact_coordinates: tuple[tuple[Fraction, Fraction, Fraction], ...]
 
 
+def _materialize_transverse_prism_partition(
+    source_ids: np.ndarray,
+    source_points: np.ndarray,
+    source_rows: dict[int, int],
+    exact_points: dict[int, tuple[Fraction, ...]],
+    cells: list[tuple[int, np.ndarray]],
+    new_keys: set[_StencilKey],
+    children: list[tuple[tuple[int, int], tuple[_StencilKey, ...]]],
+) -> TransverseLayerPartition:
+    ordered_keys = tuple(sorted(new_keys))
+    max_vertex = max((int(value) for value in source_ids), default=-1)
+    max_cell = max((identifier for identifier, _ in cells), default=-1)
+    if (
+        max_vertex + len(ordered_keys) > np.iinfo(np.int64).max
+        or max_cell + len(children) > np.iinfo(np.int64).max
+    ):
+        raise OverflowError("Transverse layer subdivision exhausts entity IDs.")
+    new_vertex_ids = np.asarray(
+        [max_vertex + 1 + row for row in range(len(ordered_keys))], dtype=np.int64
+    )
+    vertex_ids = np.concatenate((source_ids, new_vertex_ids))
+    stencils = (
+        tuple(((int(identifier), Fraction(1)),) for identifier in source_ids)
+        + ordered_keys
+    )
+    target_rows: dict[_StencilKey, int] = {
+        ((identifier, Fraction(1)),): row for identifier, row in source_rows.items()
+    }
+    target_rows.update(
+        (item, source_ids.size + row) for row, item in enumerate(ordered_keys)
+    )
+    exact_coordinates = tuple(
+        (values[0], values[1], values[2])
+        for stencil in stencils
+        for values in (
+            tuple(
+                sum(
+                    (
+                        weight * exact_points[identifier][axis]
+                        for identifier, weight in stencil
+                    ),
+                    Fraction(0),
+                )
+                for axis in range(3)
+            ),
+        )
+    )
+    coordinates = np.asarray(
+        [[float(value) for value in point] for point in exact_coordinates],
+        dtype=np.float64,
+    )
+    # Copy original shadows, including signed zero, rather than reconstructing them.
+    coordinates[: source_ids.size] = source_points
+    prism_vertices = np.asarray(
+        [[target_rows[item] for item in child] for _, child in children], dtype=np.int64
+    ).reshape(-1, 6)
+    prism_ids = np.asarray(
+        [max_cell + 1 + row for row in range(len(children))], dtype=np.int64
+    )
+    parents = np.asarray([parent for parent, _ in children], dtype=np.int64).reshape(
+        -1, 2
+    )
+    return TransverseLayerPartition(
+        coordinates,
+        vertex_ids,
+        prism_vertices,
+        prism_ids,
+        parents,
+        stencils,
+        exact_coordinates,
+    )
+
+
+def _append_exact_prism_pair_choices(
+    vertices: np.ndarray,
+    other: np.ndarray,
+    source_ids: np.ndarray,
+    point: Callable[[int], tuple[Fraction, ...]],
+    second: int,
+    second_id: int,
+    choices: list[tuple[Fraction, int, tuple[int, ...], tuple[int, ...], int]],
+) -> None:
+    top = {
+        int(bottom): int(upper)
+        for cell in (vertices, other)
+        for bottom, upper in zip(cell[:3], cell[3:], strict=True)
+    }
+    if any(
+        top[int(bottom)] != int(upper)
+        for cell in (vertices, other)
+        for bottom, upper in zip(cell[:3], cell[3:], strict=True)
+    ):
+        return
+    directed = [
+        (int(cell[i]), int(cell[(i + 1) % 3]))
+        for cell in (vertices, other)
+        for i in range(3)
+    ]
+    boundary = [(u, v) for u, v in directed if (v, u) not in directed]
+    if len(boundary) != 4:
+        return
+    successor = dict(boundary)
+    start = min(successor, key=lambda row: int(source_ids[row]))
+    cycle = (
+        start,
+        successor[start],
+        successor[successor[start]],
+        successor[successor[successor[start]]],
+    )
+    if len(set(cycle)) != 4 or successor.get(cycle[3]) != start:
+        return
+    for rotation in (0, 1):
+        q = cycle[rotation:] + cycle[:rotation]
+        t = tuple(top[row] for row in q)
+        if any(
+            point(q[0])[axis] + point(q[2])[axis] != point(q[1])[axis] + point(q[3])[axis]
+            or point(t[0])[axis] + point(t[2])[axis]
+            != point(t[1])[axis] + point(t[3])[axis]
+            for axis in range(3)
+        ):
+            continue
+        if any(
+            point(t[u])[axis] - point(q[u])[axis] != point(t[v])[axis] - point(q[v])[axis]
+            for u, v in ((0, 1), (3, 2))
+            for axis in range(3)
+        ):
+            continue
+        length = sum(
+            ((point(q[1])[axis] - point(q[0])[axis]) ** 2 for axis in range(3)),
+            Fraction(0),
+        )
+        choices.append((length, -second_id, q, t, second))
+
+
 def subdivide_parallel_prism_pairs(
     mesh: CellMesh,
     layer_indices: np.ndarray,
@@ -376,57 +511,9 @@ def subdivide_parallel_prism_pairs(
                 ):
                     continue
                 other = cells[second][1]
-                top = {
-                    int(bottom): int(upper)
-                    for cell in (vertices, other)
-                    for bottom, upper in zip(cell[:3], cell[3:], strict=True)
-                }
-                if any(
-                    top[int(bottom)] != int(upper)
-                    for cell in (vertices, other)
-                    for bottom, upper in zip(cell[:3], cell[3:], strict=True)
-                ):
-                    continue
-                directed = [
-                    (int(cell[i]), int(cell[(i + 1) % 3]))
-                    for cell in (vertices, other)
-                    for i in range(3)
-                ]
-                boundary = [(u, v) for u, v in directed if (v, u) not in directed]
-                if len(boundary) != 4:
-                    continue
-                successor = dict(boundary)
-                start = min(successor, key=lambda row: int(source_ids[row]))
-                cycle = (
-                    start,
-                    successor[start],
-                    successor[successor[start]],
-                    successor[successor[successor[start]]],
+                _append_exact_prism_pair_choices(
+                    vertices, other, source_ids, point, second, cells[second][0], choices
                 )
-                if len(set(cycle)) != 4 or successor.get(cycle[3]) != start:
-                    continue
-                for rotation in (0, 1):
-                    q = cycle[rotation:] + cycle[:rotation]
-                    t = tuple(top[row] for row in q)
-                    if any(
-                        point(q[0])[axis] + point(q[2])[axis]
-                        != point(q[1])[axis] + point(q[3])[axis]
-                        or point(t[0])[axis] + point(t[2])[axis]
-                        != point(t[1])[axis] + point(t[3])[axis]
-                        for axis in range(3)
-                    ):
-                        continue
-                    if any(
-                        point(t[u])[axis] - point(q[u])[axis]
-                        != point(t[v])[axis] - point(q[v])[axis]
-                        for u, v in ((0, 1), (3, 2))
-                        for axis in range(3)
-                    ):
-                        continue
-                    length = sum(
-                        (point(q[1])[axis] - point(q[0])[axis]) ** 2 for axis in range(3)
-                    )
-                    choices.append((length, -cells[second][0], q, t, second))
         if not choices:
             raise ValueError("No exact equal-displacement prism-pair subdivision exists.")
         _, _, q, t, second = max(choices)
@@ -478,67 +565,8 @@ def subdivide_parallel_prism_pairs(
         raise ValueError(
             "Directed layer partitions do not conform across original pair boundaries."
         )
-    ordered_keys = tuple(sorted(new_keys))
-    max_vertex = max((int(value) for value in source_ids), default=-1)
-    max_cell = max((identifier for identifier, _ in cells), default=-1)
-    if (
-        max_vertex + len(ordered_keys) > np.iinfo(np.int64).max
-        or max_cell + len(children) > np.iinfo(np.int64).max
-    ):
-        raise OverflowError("Transverse layer subdivision exhausts entity IDs.")
-    new_vertex_ids = np.asarray(
-        [max_vertex + 1 + row for row in range(len(ordered_keys))], dtype=np.int64
-    )
-    vertex_ids = np.concatenate((source_ids, new_vertex_ids))
-    stencils = (
-        tuple(((int(identifier), Fraction(1)),) for identifier in source_ids)
-        + ordered_keys
-    )
-    target_rows: dict[_StencilKey, int] = {
-        ((identifier, Fraction(1)),): row for identifier, row in source_rows.items()
-    }
-    target_rows.update(
-        (item, source_ids.size + row) for row, item in enumerate(ordered_keys)
-    )
-    exact_coordinates = tuple(
-        (values[0], values[1], values[2])
-        for stencil in stencils
-        for values in (
-            tuple(
-                sum(
-                    (
-                        weight * exact_points[identifier][axis]
-                        for identifier, weight in stencil
-                    ),
-                    Fraction(0),
-                )
-                for axis in range(3)
-            ),
-        )
-    )
-    coordinates = np.asarray(
-        [[float(value) for value in point] for point in exact_coordinates],
-        dtype=np.float64,
-    )
-    # Copy original shadows, including signed zero, rather than reconstructing them.
-    coordinates[: source_ids.size] = source_points
-    prism_vertices = np.asarray(
-        [[target_rows[item] for item in child] for _, child in children], dtype=np.int64
-    ).reshape(-1, 6)
-    prism_ids = np.asarray(
-        [max_cell + 1 + row for row in range(len(children))], dtype=np.int64
-    )
-    parents = np.asarray([parent for parent, _ in children], dtype=np.int64).reshape(
-        -1, 2
-    )
-    return TransverseLayerPartition(
-        coordinates,
-        vertex_ids,
-        prism_vertices,
-        prism_ids,
-        parents,
-        stencils,
-        exact_coordinates,
+    return _materialize_transverse_prism_partition(
+        source_ids, source_points, source_rows, exact_points, cells, new_keys, children
     )
 
 

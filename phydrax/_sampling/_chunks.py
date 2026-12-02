@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from typing import Any
 
 import equinox as eqx
@@ -132,7 +133,7 @@ def sample_markov_chunked(
     evidences: list[IterationEvidence] = []
     consumed = 0
     stopped = False
-    scope = None
+    report = None
     if session is not None:
         capabilities = IterationCapabilities(
             ("terminal", "segment"),
@@ -145,8 +146,8 @@ def sample_markov_chunked(
             capabilities,
             f"markov-chunks:{kernel.kernel_id}",
         )
-        stopped = session.emit(
-            scope,
+        report = partial(session.emit, scope)
+        stopped = report(
             _chunk_iteration_record(
                 IterationPhase.START,
                 0,
@@ -176,10 +177,8 @@ def sample_markov_chunked(
             evidences.append(result.iteration_evidence)
         current = result.final_state
         consumed += count
-        if session is not None:
-            assert scope is not None
-            stopped = session.emit(
-                scope,
+        if report is not None:
+            stopped = report(
                 _chunk_iteration_record(
                     IterationPhase.COMMIT,
                     consumed,
@@ -221,10 +220,8 @@ def sample_markov_chunked(
     accepted = _pad_draw_axis(accepted, padding)
     target_valid = _pad_draw_axis(target_valid, padding)
     active = jnp.arange(plan.capacity) < consumed
-    if session is not None:
-        assert scope is not None
-        session.emit(
-            scope,
+    if report is not None:
+        report(
             _chunk_iteration_record(
                 IterationPhase.TERMINAL,
                 consumed,

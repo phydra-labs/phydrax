@@ -27,7 +27,7 @@ def _boundary_policy() -> fm.BoundaryCascadePolicy:
     )
 
 
-def test_fourier_modal_maxwell_scenario_1() -> None:
+def test_fresnel_interface_complex_amplitudes_and_power() -> None:
     harmonics = _harmonics()
     vacuum = fm.FrequencyMaxwellMaterial(1.0, material_id="vacuum")
     dielectric = fm.FrequencyMaxwellMaterial(4.0, material_id="dielectric")
@@ -53,6 +53,9 @@ def test_fourier_modal_maxwell_scenario_1() -> None:
     assert float(result.right_outgoing_power[0]) == pytest.approx(
         8.0 / 9.0, rel=2e-6, abs=2e-7
     )
+
+
+def test_reference_distances_are_applied_on_both_sides_of_interface_scattering() -> None:
     harmonics = _harmonics()
     vacuum = fm.FrequencyMaxwellMaterial(1.0, material_id="reference-vacuum")
     left_distance = 0.125
@@ -89,6 +92,9 @@ def test_fourier_modal_maxwell_scenario_1() -> None:
         atol=2.0e-7,
     )
     assert float(result.power_audit_residual[0]) < 1.0e-7
+
+
+def test_periodic_port_reference_phase_cache_is_directional() -> None:
     harmonics = _harmonics()
     material = fm.FrequencyMaxwellMaterial(1.0, material_id="periodic-port-medium")
     factorization = fm.DirectFourierFactorizationPlan()
@@ -135,7 +141,7 @@ def test_fourier_modal_maxwell_scenario_1() -> None:
     )
 
 
-def test_fourier_modal_maxwell_scenario_2() -> None:
+def test_cell_integrated_unit_flux_and_independent_power_audit() -> None:
     harmonics = LatticeHarmonicPlan.parallelogramic((1,), (3,)).prepare(
         jnp.asarray(((3.0, 0.0),))
     )
@@ -193,6 +199,9 @@ def test_fourier_modal_maxwell_scenario_2() -> None:
     assert int(audited.status) == int(
         fm.FourierModalSolveStatus.POWER_AUDIT_TOLERANCE_NOT_MET
     )
+
+
+def test_lossless_film_conserves_power_and_reconstructs_fields() -> None:
     harmonics = _harmonics()
     vacuum = fm.FrequencyMaxwellMaterial(1.0, material_id="vacuum")
     film_material = fm.FrequencyMaxwellMaterial(2.25, material_id="film")
@@ -247,6 +256,9 @@ def test_fourier_modal_maxwell_scenario_2() -> None:
         aperture_field.power_density[1],
         jnp.zeros_like(aperture_field.power_density[1]),
     )
+
+
+def test_full_tensor_layer_operator_matches_finite_contract() -> None:
     harmonics = _harmonics()
     epsilon = jnp.asarray(
         (
@@ -272,7 +284,7 @@ def test_fourier_modal_maxwell_scenario_2() -> None:
     assert float(operator.diagnostics.constitutive_residual) < 1e-10
 
 
-def test_fourier_modal_maxwell_scenario_3() -> None:
+def test_bianisotropic_zero_coupling_parity_and_chiral_operator_are_finite() -> None:
     harmonics = _harmonics()
     factorization = fm.DirectFourierFactorizationPlan()
     baseline = fm.prepare_layer_operator(
@@ -320,6 +332,9 @@ def test_fourier_modal_maxwell_scenario_3() -> None:
     )
     assert bool(chiral.diagnostics.finite)
     assert float(chiral.diagnostics.reciprocity_residual) < 1e-10
+
+
+def test_pml_rejects_complex_off_diagonal_shear() -> None:
     harmonics = _harmonics()
     material = fm.FrequencyMaxwellMaterial(2.0, material_id="complex-shear-medium")
     jacobian = jnp.broadcast_to(
@@ -335,6 +350,9 @@ def test_fourier_modal_maxwell_scenario_3() -> None:
 
     with pytest.raises(eqx.EquinoxRuntimeError, match="complex off-diagonal"):
         fm.transform_fourier_modal_material(material, harmonics, plan)
+
+
+def test_zero_thickness_boundary_is_identity() -> None:
     harmonics = _harmonics()
     material = fm.FrequencyMaxwellMaterial(2.0, material_id="uniform")
     prepared_material = fm.prepare_fourier_material(
@@ -537,7 +555,7 @@ def test_continuous_profile_samples_are_never_aliased_by_material_id() -> None:
     assert len(set(evaluated_coordinates)) >= 3
 
 
-def test_fourier_modal_maxwell_scenario_4() -> None:
+def test_resource_plan_accounts_for_retained_layer_and_global_operators() -> None:
     harmonics = _harmonics()
     material = fm.FrequencyMaxwellMaterial(2.0, material_id="resource-material")
     layer = fm.FourierModalLayer(
@@ -564,6 +582,9 @@ def test_fourier_modal_maxwell_scenario_4() -> None:
     )
     with pytest.raises(ValueError, match="preparation byte budget"):
         fm.plan_fourier_modal_maxwell(problem, constrained)
+
+
+def test_boundary_composition_accumulates_initializer_and_paired_errors() -> None:
     identity = jnp.eye(1, dtype=jnp.complex128)
     zero = jnp.zeros_like(identity)
     relation = fm.BoundaryRelation(

@@ -127,7 +127,9 @@ def _objective(
     return objective, projector
 
 
-def test_incompressible_flow_assimilation_scenario_1() -> None:
+def test_sparse_time_average_operator_uses_declared_windows_and_reports_mismatch() -> (
+    None
+):
     windows = TimeAverageWindows.from_bounds(
         jnp.asarray([0.0, 1.0, 2.0]),
         jnp.asarray([0.0, 1.0]),
@@ -151,6 +153,9 @@ def test_incompressible_flow_assimilation_scenario_1() -> None:
         jnp.asarray([True, True, False]),
     )
     np.testing.assert_allclose(predicted - data.values, jnp.asarray([0.5, -1.0, 5.0]))
+
+
+def test_periodic_model_error_correction_is_exactly_divergence_free_and_real() -> None:
     parameterization, projector = _periodic_parameterization()
     parameters = jnp.linspace(
         -0.4,
@@ -169,6 +174,9 @@ def test_incompressible_flow_assimilation_scenario_1() -> None:
         atol=1.0e-12,
     )
     assert "not-identifiable-as-sgs-stress" in parameterization.model_interpretation
+
+
+def test_quadratic_model_error_regularization_separates_terms() -> None:
     parameters = jnp.asarray([[1.0, -1.0], [3.0, 1.0]])
     regularization = QuadraticModelErrorRegularization(
         amplitude_weight=2.0,
@@ -182,7 +190,7 @@ def test_incompressible_flow_assimilation_scenario_1() -> None:
     np.testing.assert_allclose(evidence.total, expected_amplitude + expected_temporal)
 
 
-def test_incompressible_flow_assimilation_scenario_2() -> None:
+def test_incompressible_flow_assimilation_objective_uses_validated_observations() -> None:
     objective, _ = _objective()
     parameters = jnp.linspace(
         -0.15,
@@ -232,6 +240,9 @@ def test_incompressible_flow_assimilation_scenario_2() -> None:
     ):
         with pytest.raises(ValueError, match=field):
             _objective(runtime_identity_updates={field: value})
+
+
+def test_incompressible_flow_wind_objective_uses_time_average() -> None:
     parameterization, _ = _periodic_parameterization()
     windows = TimeAverageWindows(
         jnp.asarray([0.25, 0.75]),
@@ -280,6 +291,9 @@ def test_incompressible_flow_assimilation_scenario_2() -> None:
             compiler_id="spectral-compiler",
             filter_id="resolved-filter",
         )
+
+
+def test_incompressible_assimilation_objective_binds_parameterization() -> None:
     first, _ = _objective(
         observation_values=(0.2, -0.3),
         amplitude_weight=0.0,
@@ -304,6 +318,9 @@ def test_incompressible_flow_assimilation_scenario_2() -> None:
         first_result.evidence.holdout_data_misfit,
         second_result.evidence.holdout_data_misfit,
     )
+
+
+def test_sparse_observation_time_average_contract() -> None:
     windows = TimeAverageWindows(
         jnp.asarray([0.0, 1.0]),
         jnp.asarray([[1.0, 1.0]]),

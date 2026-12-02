@@ -3,6 +3,7 @@
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import pytest
 
 from phydrax._classification import (
     ordinal_log_prob_from_cumulative_logits,
@@ -31,7 +32,7 @@ from phydrax.nn.parameters import (
 )
 
 
-def test_snm_capability_closure_scenario_1() -> None:
+def test_ordered_cutpoints_and_soft_ordinal_one_hot_parity() -> None:
     # ty: ignore[invalid-argument-type]
     cutpoints = OrderedOrdinalCutpoints(4, initial=(-1.0, 0.0, 2.0))
     values = cutpoints()
@@ -45,10 +46,16 @@ def test_snm_capability_closure_scenario_1() -> None:
         objective="soft_cross_entropy",
     )
     assert jnp.allclose(hard, soft)
+
+
+def test_complex_low_rank_update_preserves_native_dtype() -> None:
     base = jnp.eye(3, dtype=jnp.complex64)
     update = LowRankUpdate(base, rank=1, key=jax.random.key(0))
     assert update.materialize().dtype == jnp.complex64
     assert jnp.allclose(update.materialize(), base)
+
+
+def test_delayed_target_exact_accepted_update_lag() -> None:
     state = TargetParameterState.initialize(
         {"x": jnp.asarray(0.0)},
         DelayedTargetPolicy(1),
@@ -59,7 +66,7 @@ def test_snm_capability_closure_scenario_1() -> None:
     assert state.target["x"] == 1.0
 
 
-def test_snm_capability_closure_scenario_2() -> None:
+def test_constrained_polyconvex_reference_is_fixed_during_parameter_updates() -> None:
     deformation = jnp.asarray(((1.2, 0.1), (0.0, 0.9)))
     reference = ReferenceConfiguration(deformation)
     model = ConstrainedPolyconvexPotential(
@@ -98,9 +105,15 @@ def test_snm_capability_closure_scenario_2() -> None:
     assert updated_report.reference_determinant > 0.0
     assert jnp.allclose(updated_report.reference_energy, 0.0)
     assert updated_report.reference_stress_norm < 1.0e-4
+
+
+def test_static_wavelet_and_nonperiodic_support_policies() -> None:
     assert WaveletDecodePolicy().out_of_support == "error"
     support = ConvolutionSupportPlan(("dirichlet_sine", "neumann_cosine"))
     assert not support.periodic
+
+
+def test_modal_support_has_fixed_capacity_and_stable_top_energy() -> None:
     plan = ModalSupportDiscoveryPlan(_Layout(), 2)
     support = discover_modal_support(plan, jnp.asarray((1.0, 4.0, 2.0, 0.0)))
     assert support.multi_indices.shape == (2, 1)
@@ -112,7 +125,7 @@ class _Layout:
     layout_id = "test-layout"
 
 
-def test_snm_capability_closure_scenario_3() -> None:
+def test_bundled_pretrained_weights_load_and_execute_without_io_in_predict() -> None:
     fno = load_pretrained_operator("fno-diffusion-1d")
     result = jax.jit(lambda values: fno.predict(values, 24))(jnp.ones((16, 1)))
     assert result.shape == (24, 1)
@@ -123,6 +136,9 @@ def test_snm_capability_closure_scenario_3() -> None:
         jnp.linspace(0.0, 1.0, 7)[:, None],
     )
     assert independent.shape == (7,)
+
+
+def test_bundled_pretrained_fno_preserves_retained_modes_across_resolutions() -> None:
     fno = load_pretrained_operator("fno-diffusion-1d")
     source_size = 16
     points = jnp.arange(source_size, dtype=jnp.float32)
@@ -140,6 +156,9 @@ def test_snm_capability_closure_scenario_3() -> None:
             retained_modes
         ]
         assert jnp.allclose(transferred_modes, reference, rtol=1e-5, atol=5e-10)
+
+
+def test_hermitian_support_selection_is_pair_atomic() -> None:
     plan = ModalSupportDiscoveryPlan(
         _Layout(),
         2,
@@ -152,6 +171,9 @@ def test_snm_capability_closure_scenario_3() -> None:
     )
     assert set(map(int, support.multi_indices[:, 0])) == {1, 3}
     assert bool(jnp.all(support.active))
+
+
+def test_hermitian_support_marks_padding_inactive_with_energetic_zero_mode() -> None:
     plan = ModalSupportDiscoveryPlan(
         _Layout(),
         3,
@@ -169,6 +191,9 @@ def test_snm_capability_closure_scenario_3() -> None:
     assert active == (True, True, False)
     assert support.coefficients[-1, 0] == 0.0
     assert support.energies[-1] == 0.0
+
+
+def test_hermitian_support_activates_conjugate_orbits_atomically() -> None:
     plan = ModalSupportDiscoveryPlan(
         _Layout(),
         2,
@@ -187,6 +212,9 @@ def test_snm_capability_closure_scenario_3() -> None:
         if is_active
     }
     assert active_indices == {1, 3}
+
+
+def test_hermitian_omp_never_selects_a_partial_or_over_capacity_orbit() -> None:
     plan = ModalSupportDiscoveryPlan(
         _Layout(),
         3,
@@ -206,6 +234,9 @@ def test_snm_capability_closure_scenario_3() -> None:
     indices = tuple(map(int, support.multi_indices[:, 0]))
     assert indices == (0, 1, 0)
     assert tuple(map(bool, support.active)) == (True, True, False)
+
+
+def test_parameter_subspace_reconstructs_one_canonical_alias_leaf() -> None:
     tree = _AliasedTree(jnp.asarray(1.0), jnp.asarray(1.0))
     subspace = ParameterSubspace.from_leaf_paths(
         tree,
@@ -226,3 +257,26 @@ def test_snm_capability_closure_scenario_3() -> None:
 class _AliasedTree(eqx.Module):
     canonical: jax.Array
     alias: jax.Array
+
+
+def test_modal_conjugate_map_cannot_narrow_invalid_columns_into_an_involution() -> None:
+    import numpy as np
+
+    with pytest.raises(ValueError, match="finite candidate"):
+        ModalSupportDiscoveryPlan(
+            _Layout(), 2, conjugate_indices=np.asarray([2**32, 1, 2, 3], dtype=np.uint64)
+        )
+    with pytest.raises(TypeError, match="integers"):
+        ModalSupportDiscoveryPlan(
+            _Layout(), 2, conjugate_indices=jnp.asarray([0.5, 1.0, 2.0, 3.0])
+        )
+    plan = ModalSupportDiscoveryPlan(_Layout(), 1, method="omp", omp_step_size=0.5)
+    result = discover_modal_support(
+        plan,
+        jnp.zeros(4),
+        measurement=jnp.eye(4, dtype=jnp.int32),
+        observations=jnp.asarray([[0], [2], [0], [0]], dtype=jnp.int32),
+    )
+    assert result.multi_indices[0, 0] == 1 and float(
+        result.coefficients[0, 0]
+    ) == pytest.approx(2.0)

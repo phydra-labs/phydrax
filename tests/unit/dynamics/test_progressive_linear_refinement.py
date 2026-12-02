@@ -35,7 +35,7 @@ def _trajectory() -> Any:
     )
 
 
-def test_progressive_linear_refinement_scenario_1() -> None:
+def test_progressive_policy_refines_on_plateau_then_stops_without_improvement() -> None:
     policy = phx.dynamics.identification.ProgressiveLinearRefinementPolicy(
         initial_steps=1,
         step_increment=2,
@@ -66,6 +66,9 @@ def test_progressive_linear_refinement_scenario_1() -> None:
     assert state.current_steps == 3
     assert not record.refined
     assert record.stopped
+
+
+def test_progressive_policy_records_python_plateau_flag_at_zero_metric() -> None:
     policy = phx.dynamics.identification.ProgressiveLinearRefinementPolicy(
         initial_steps=1,
         step_increment=1,
@@ -79,6 +82,9 @@ def test_progressive_linear_refinement_scenario_1() -> None:
 
     assert record.plateau is True
     assert json.loads(json.dumps(dataclasses.asdict(record)))["plateau"] is True
+
+
+def test_progressive_policy_rejects_invalid_metrics_and_unsupported_transitions() -> None:
     policy = phx.dynamics.identification.ProgressiveLinearRefinementPolicy(
         initial_steps=1,
         step_increment=1,
@@ -108,6 +114,9 @@ def test_progressive_linear_refinement_scenario_1() -> None:
             linear_refinement=policy,
             steps=0,
         )
+
+
+def test_mac_transition_binds_port_declaring_rates_through_layout_ports() -> None:
     dynamics, layout, unmapped = _mac_refinement_case()
     ports = phx.ModelPorts(
         inputs=(layout.value_port(role="point"),),

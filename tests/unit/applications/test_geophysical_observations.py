@@ -152,7 +152,7 @@ def _case(*, stochastic: Any = False, lineage: Any = None, mask: Any = None) -> 
     return problem, truth, layout
 
 
-def test_geophysical_observations_scenario_1() -> None:
+def test_geophysical_tensor_observations_preserve_transfer_and_adjoint() -> None:
     source = _space(("longitude", "pressure"), (4, 3), "longitude-pressure-grid")
     quantity = GeophysicalQuantity("temperature", "temperature", KELVIN)
     operator = prepare_tensor_observation_operator(
@@ -210,6 +210,9 @@ def test_geophysical_observations_scenario_1() -> None:
             source_support_id="different-grid",
             time=GeophysicalTimeSpec(),
         )
+
+
+def test_geophysical_modal_observations_preserve_quantity_support() -> None:
     operator = _operator(GeophysicalQuantity("pressure", "pressure", PASCAL))
     prepared = prepare_geophysical_observations(
         operator,
@@ -238,6 +241,10 @@ def test_geophysical_observations_scenario_1() -> None:
     np.testing.assert_array_equal(prepared.qc_rejected, [[False, False], [True, False]])
     with pytest.raises(ValueError, match="finite"):
         _prepare(_operator(), [[1.0, np.nan]])
+
+
+def test_geophysical_observation_preparation_enforces_record_identity() -> None:
+    operator = _operator(GeophysicalQuantity("pressure", "pressure", PASCAL))
     masked = _prepare(
         _operator(),
         [[1.0, np.nan]],
@@ -285,7 +292,7 @@ def test_geophysical_observations_scenario_1() -> None:
                 )
 
 
-def test_geophysical_observations_scenario_2() -> None:
+def test_linear_gaussian_limit_with_partial_missing_observations() -> None:
     mask = np.array([[True, False], [True, True]])
     problem, truth, _ = _case(mask=mask)
     state = initialize_ensemble_filter(jax.random.key(5), problem, ensemble_size=12)
@@ -321,6 +328,9 @@ def test_geophysical_observations_scenario_2() -> None:
         assert int(record.observed_count) == len(selected)
     assert np.linalg.norm(mean - np.asarray(truth[-1])) < initial_error * 0.1
     assert np.trace(covariance) < 0.03
+
+
+def test_all_missing_keeps_mean_and_native_inflation_scales_covariance() -> None:
     problem, _, _ = _case(mask=np.zeros((2, 2), dtype="bool"))
     state = initialize_ensemble_filter(
         jax.random.key(8), problem, ensemble_size=10, inflation=1.2
@@ -336,6 +346,9 @@ def test_geophysical_observations_scenario_2() -> None:
         atol=1e-12,
     )
     assert int(step.observed_count) == 0
+
+
+def test_analysis_heat_inventory_and_native_smoothing() -> None:
     problem, truth, layout = _case()
     result = ensemble_transform_kalman_filter(
         jax.random.key(9),

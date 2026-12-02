@@ -33,7 +33,7 @@ def _air(thermo: Any, temperature: Any, vapor: Any, volume: Any = 100.0) -> Any:
     return density, mass * (1 - vapor), mass * vapor, energy
 
 
-def test_surface_exchange_scenario_1() -> None:
+def test_surface_exchange_routes_atmospheric_energy_and_moisture() -> None:
     thermo = MoistThermodynamicPlan()
     plan = BulkSurfaceExchangePlan(
         heat_transfer_coefficient=1.5e-3,
@@ -69,6 +69,9 @@ def test_surface_exchange_scenario_1() -> None:
                 jnp.stack((rates.sensible_heat, rates.water_mass, rates.water_enthalpy)),
                 jnp.zeros(3),
             )
+
+
+def test_surface_exchange_adjustments_preserve_total_water_and_energy() -> None:
     thermo = MoistThermodynamicPlan()
     neutral = BulkSurfaceExchangePlan(stability="neutral")
     stability = BulkSurfaceExchangePlan()
@@ -136,7 +139,7 @@ def test_surface_exchange_scenario_1() -> None:
         )
 
 
-def test_surface_exchange_scenario_2() -> None:
+def test_water_inventory_changes_heat_capacity_without_duplicate_temperature() -> None:
     thermo = MoistThermodynamicPlan()
     plan = WetSlabPlan(thermo, dry_heat_capacity=1e5)
     state = plan.initialize(300.0, jnp.asarray((0.0, 100.0)))
@@ -153,6 +156,9 @@ def test_surface_exchange_scenario_2() -> None:
         WetSlabPlan(thermo, minimum_temperature=250.0)
     # ty: ignore[invalid-argument-type]
     assert not plan.admissible(WetSlabState(1.0, -1.0), thermo)
+
+
+def test_batched_exhaustion_rejects_both_inventories_without_capping() -> None:
     thermo = MoistThermodynamicPlan()
     plan = WetSlabPlan(thermo)
     slab = plan.initialize(300.0, jnp.asarray((1.0, 0.001)))
@@ -187,6 +193,9 @@ def test_surface_exchange_scenario_2() -> None:
         energy + slab.energy,
         atol=1e-8,
     )
+
+
+def test_dew_cannot_remove_unavailable_vapor_and_freezing_rejects() -> None:
     thermo = MoistThermodynamicPlan()
     plan = WetSlabPlan(thermo)
     slab = plan.initialize(thermo.reference_temperature, 1.0)
@@ -214,7 +223,7 @@ def test_surface_exchange_scenario_2() -> None:
         assert result.slab_state.water_mass == slab.water_mass
 
 
-def test_surface_exchange_scenario_3() -> None:
+def test_bulk_rejects_boiling_and_nonphysical_ventilation() -> None:
     thermo = MoistThermodynamicPlan()
     plan = BulkSurfaceExchangePlan()
     result = plan.evaluate(
@@ -228,6 +237,9 @@ def test_surface_exchange_scenario_3() -> None:
         jnp.asarray((10.0, 10.0, 0.0)),
     )
     assert not jnp.any(result.successful)
+
+
+def test_nonsmooth_donor_and_calm_branches_do_not_certify_ad() -> None:
     thermo = MoistThermodynamicPlan()
     exchange = BulkSurfaceExchangePlan(stability="neutral")
     vapor = _saturation_humidity(thermo, 300.0)

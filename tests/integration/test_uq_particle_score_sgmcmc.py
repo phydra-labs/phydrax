@@ -74,7 +74,7 @@ def _parameterized_problem() -> Any:
     return stochastic_problem, source, parameterized
 
 
-def test_uq_particle_score_sgmcmc_scenario_1() -> None:
+def test_particle_genealogical_estimator_drives_jitted_sgld_end_to_end() -> None:
     problem, source, parameterized = _parameterized_problem()
     estimator = phx.uq.ParticleGenealogicalGradientEstimator(
         parameterized,
@@ -96,6 +96,9 @@ def test_uq_particle_score_sgmcmc_scenario_1() -> None:
     assert result.samples["drift"].shape == (2, 4)
     assert jnp.all(jnp.isfinite(result.samples["drift"]))
     assert jnp.all(jnp.isfinite(result.gradient_norm))
+
+
+def test_particle_gradient_estimator_rejects_existing_control_variate() -> None:
     problem, source, parameterized = _parameterized_problem()
     control = phx.uq.build_sgmcmc_control_variate(
         problem,
@@ -119,6 +122,9 @@ def test_uq_particle_score_sgmcmc_scenario_1() -> None:
             control_variate=control,
             gradient_estimator=estimator,
         )
+
+
+def test_explicit_autodiff_estimator_preserves_default_sgld_replay() -> None:
     inputs = jnp.linspace(-1.0, 1.0, 6)
     source = phx.uq.ArrayMinibatchSource(inputs, batch_size=3, seed=2)
     space = phx.uq.ParameterSpace(jnp.asarray(0.0), priors=phx.uq.Normal(0.0, 1.0))

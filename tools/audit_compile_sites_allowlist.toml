@@ -165,12 +165,6 @@ kind = "per-call-compile"
 rationale = "Run-scoped program: built once per decode around the model and batch and reused by every query chunk."
 
 [[site]]
-file = "phydrax/optim/_finite.py"
-function = "search_finite"
-kind = "per-call-compile"
-rationale = "Run-scoped program: built once per search around the caller's evaluator and reused by every batch of the search."
-
-[[site]]
 file = "phydrax/solver/_distributed_pic.py"
 function = "AbstractDistributedPICFieldSolver.map"
 kind = "per-call-compile"
@@ -213,12 +207,6 @@ kind = "per-call-compile"
 rationale = "Memoized: compiled once per cache key and stored in the service's executable cache."
 
 [[site]]
-file = "phydrax/uq/_flow_mcmc.py"
-function = "sample_flow_nuts"
-kind = "closure-static-arg"
-rationale = "Run-scoped static callable: the flattened log density is built once per sampling run and reused by every chunk of the run."
-
-[[site]]
 file = "phydrax/uq/_interleaved_nuts.py"
 function = "build_interleaved_nuts_advancer"
 kind = "per-call-compile"
@@ -241,18 +229,6 @@ file = "phydrax/uq/_mcmc.py"
 function = "_build_prepared_mcmc_advancer"
 kind = "per-call-compile"
 rationale = "Run-scoped program: built once per sampling run (warmup or advancer) around the caller's log density and reused by every chunk."
-
-[[site]]
-file = "phydrax/uq/_rao_blackwellized_smoothing.py"
-function = "rao_blackwellized_backward_simulation"
-kind = "per-call-compile"
-rationale = "Run-scoped program: one vectorized program per smoothing call over the caller's model callables."
-
-[[site]]
-file = "phydrax/uq/_rao_blackwellized_smoothing.py"
-function = "rao_blackwellized_particle_smoother"
-kind = "per-call-compile"
-rationale = "Run-scoped program: one vectorized program per smoothing call over the caller's model callables."
 
 [[site]]
 file = "phydrax/uq/_sgmcmc.py"

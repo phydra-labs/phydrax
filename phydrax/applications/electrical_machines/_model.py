@@ -20,6 +20,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
+from numpy.typing import NDArray
 
 from phydrax._physical import ElectromagneticScaleContract
 from phydrax._strict import StrictModule
@@ -75,6 +76,135 @@ class LinearMagneticRegion(StrictModule):
         self.remanence = jnp.asarray(br)
         self.winding_turn_density = jnp.asarray(winding)
         self.rotating = bool(rotating)
+
+
+def _machine_edge_adjacency(
+    cells: NDArray[np.int32],
+) -> dict[tuple[int, int], list[int]]:
+    adjacency: dict[tuple[int, int], list[int]] = {}
+    for cell_index in range(cells.shape[0]):
+        a, b, c = (int(cells[cell_index, j]) for j in range(3))
+        for first, second in ((a, b), (b, c), (c, a)):
+            adjacency.setdefault((min(first, second), max(first, second)), []).append(
+                cell_index
+            )
+    return adjacency
+
+
+def _require_connected_mesh(node_count: int, cells: NDArray[np.int32]) -> None:
+    # A single exterior gauge must not conceal additional nullspaces.
+    adjacency = [set() for _ in range(node_count)]
+    for a, b, c in cells:
+        adjacency[a].update((int(b), int(c)))
+        adjacency[b].update((int(a), int(c)))
+        adjacency[c].update((int(a), int(b)))
+    reached, pending = {0}, [0]
+    while pending:
+        for neighbor in adjacency[pending.pop()]:
+            if neighbor not in reached:
+                reached.add(neighbor)
+                pending.append(neighbor)
+    if len(reached) != node_count:
+        raise ValueError("Machine mesh must be connected without unused vertices.")
+
+
+def _prepare_stress_contour(
+    contour_edges: ArrayLike | Sequence[Sequence[int]],
+    contour_cells: ArrayLike | Sequence[Sequence[int]],
+    points: NDArray[np.floating],
+    cells: NDArray[np.int32],
+    air: NDArray[np.bool_],
+) -> tuple[NDArray[np.int32], NDArray[np.int32]]:
+    raw_edges = np.asarray(contour_edges)
+    raw_neighbors = np.asarray(contour_cells)
+    if raw_edges.size and (
+        raw_edges.ndim != 2
+        or raw_edges.shape[1] != 2
+        or not np.issubdtype(raw_edges.dtype, np.integer)
+    ):
+        raise ValueError("Air contour edges must be integer vertex pairs.")
+    if raw_neighbors.size and (
+        raw_neighbors.ndim != 2
+        or raw_neighbors.shape[1] != 2
+        or not np.issubdtype(raw_neighbors.dtype, np.integer)
+    ):
+        raise ValueError("Air contour neighbors must be integer cell pairs.")
+    edges = raw_edges.astype(np.int32, copy=False).reshape((-1, 2))
+    neighbors = raw_neighbors.astype(np.int32, copy=False).reshape((-1, 2))
+    if edges.shape != neighbors.shape:
+        raise ValueError("Each air contour edge requires its two adjacent cells.")
+    if not edges.size:
+        return edges, neighbors
+    if len(edges) < 3 or len(np.unique(edges[:, 0])) != len(edges):
+        raise ValueError("The air stress contour must be one simple polygon.")
+    if np.any((edges < 0) | (edges >= len(points))) or np.any(
+        (neighbors < 0) | (neighbors >= len(cells))
+    ):
+        raise ValueError("Air contour indices are out of range.")
+    if not np.all(air[neighbors]) or np.any(neighbors[:, 0] == neighbors[:, 1]):
+        raise ValueError("Both distinct sides of a stress contour must be vacuum air.")
+    if not np.array_equal(edges[:, 1], np.roll(edges[:, 0], -1)):
+        raise ValueError("The air stress contour must form an ordered closed loop.")
+    contour_points = points[edges[:, 0]]
+    next_points = np.roll(contour_points, -1, axis=0)
+    signed_area = np.sum(
+        contour_points[:, 0] * next_points[:, 1]
+        - contour_points[:, 1] * next_points[:, 0]
+    )
+    if not signed_area > 0.0:
+        raise ValueError("The air stress contour must be counterclockwise.")
+    adjacency = _machine_edge_adjacency(cells)
+    for edge, adjacent in zip(edges, neighbors, strict=True):
+        actual = adjacency.get(tuple(sorted(map(int, edge))), ())
+        if len(actual) != 2 or set(actual) != set(map(int, adjacent)):
+            raise ValueError(
+                "Stress contour neighbors must be the edge's two actual cells."
+            )
+    return edges, neighbors
+
+
+def _polar_machine_regions(
+    rotor_relative_permeability: float,
+    stator_relative_permeability: float,
+    remanence: float,
+    turns: float,
+    phi: NDArray[np.float64],
+    pitch: float,
+    winding_inner_radius: float,
+    winding_outer_radius: float,
+) -> tuple[list[LinearMagneticRegion], NDArray[np.float64]]:
+    zero = (0.0, 0.0)
+    regions = [
+        LinearMagneticRegion(
+            "rotor",
+            rotor_relative_permeability,
+            remanence=(remanence, 0.0),
+            winding_turn_density=zero,
+            rotating=True,
+        ),
+        LinearMagneticRegion("rotor-air", winding_turn_density=zero, rotating=True),
+        LinearMagneticRegion("airgap", winding_turn_density=zero),
+        LinearMagneticRegion(
+            "stator", stator_relative_permeability, winding_turn_density=zero
+        ),
+    ]
+    # Each winding's positive half carries exactly `turns` integrated turns.
+    sector_midpoints = phi + 0.5 * pitch
+    sector_area = (
+        0.5
+        * np.sin(pitch)
+        * (
+            winding_outer_radius * winding_outer_radius
+            - winding_inner_radius * winding_inner_radius
+        )
+    )
+    densities = np.stack((np.cos(sector_midpoints), np.sin(sector_midpoints)), axis=-1)
+    densities *= turns / (sector_area * np.sum(np.maximum(densities, 0.0), axis=0))
+    regions.extend(
+        LinearMagneticRegion(f"winding-{i}", winding_turn_density=density)
+        for i, density in enumerate(densities)
+    )
+    return regions, sector_midpoints
 
 
 class PlanarMachine(StrictModule):
@@ -218,21 +348,7 @@ class PlanarMachine(StrictModule):
         winding_scale = np.sum(0.5 * determinant[:, None] * np.abs(winding), axis=0)
         if np.any(np.abs(winding_integral) > 2e-6 * np.maximum(winding_scale, 1e-30)):
             raise ValueError("Each winding must have balanced +z and -z signed turns.")
-        # Reject isolated/disconnected components: a single exterior gauge must
-        # not conceal extra nullspaces or an unrelated overlapping component.
-        adjacency = [set() for _ in points]
-        for a, b, c in cells:
-            adjacency[a].update((int(b), int(c)))
-            adjacency[b].update((int(a), int(c)))
-            adjacency[c].update((int(a), int(b)))
-        reached, pending = {0}, [0]
-        while pending:
-            for neighbor in adjacency[pending.pop()]:
-                if neighbor not in reached:
-                    reached.add(neighbor)
-                    pending.append(neighbor)
-        if len(reached) != len(points):
-            raise ValueError("Machine mesh must be connected without unused vertices.")
+        _require_connected_mesh(len(points), cells)
         prepared = FiniteElementPlan(
             mesh, FiniteElementFieldSpec("Az", lagrange_element("triangle", 1))
         ).prepare()
@@ -243,64 +359,9 @@ class PlanarMachine(StrictModule):
             )
         if np.any(weights[boundary] != 0.0) or np.any(radial[boundary] != 0.0):
             raise ValueError("The exterior magnetic boundary must remain stationary.")
-        raw_edges = np.asarray(contour_edges)
-        raw_neighbors = np.asarray(contour_cells)
-        if raw_edges.size and (
-            raw_edges.ndim != 2
-            or raw_edges.shape[1] != 2
-            or not np.issubdtype(raw_edges.dtype, np.integer)
-        ):
-            raise ValueError("Air contour edges must be integer vertex pairs.")
-        if raw_neighbors.size and (
-            raw_neighbors.ndim != 2
-            or raw_neighbors.shape[1] != 2
-            or not np.issubdtype(raw_neighbors.dtype, np.integer)
-        ):
-            raise ValueError("Air contour neighbors must be integer cell pairs.")
-        edges = raw_edges.astype(np.int32, copy=False).reshape((-1, 2))
-        neighbors = raw_neighbors.astype(np.int32, copy=False).reshape((-1, 2))
-        if edges.shape != neighbors.shape:
-            raise ValueError("Each air contour edge requires its two adjacent cells.")
-        if edges.size:
-            if len(edges) < 3 or len(np.unique(edges[:, 0])) != len(edges):
-                raise ValueError("The air stress contour must be one simple polygon.")
-            if np.any((edges < 0) | (edges >= len(points))) or np.any(
-                (neighbors < 0) | (neighbors >= len(cells))
-            ):
-                raise ValueError("Air contour indices are out of range.")
-            if not np.all(air[neighbors]) or np.any(neighbors[:, 0] == neighbors[:, 1]):
-                raise ValueError(
-                    "Both distinct sides of a stress contour must be vacuum air."
-                )
-            if not np.array_equal(edges[:, 1], np.roll(edges[:, 0], -1)):
-                raise ValueError(
-                    "The air stress contour must form an ordered closed loop."
-                )
-            contour_points = points[edges[:, 0]]
-            next_points = np.roll(contour_points, -1, axis=0)
-            signed_area = np.sum(
-                contour_points[:, 0] * next_points[:, 1]
-                - contour_points[:, 1] * next_points[:, 0]
-            )
-            if not signed_area > 0.0:
-                raise ValueError("The air stress contour must be counterclockwise.")
-            edge_adjacency: dict[tuple[int, int], list[int]] = {}
-            for cell_index, triangle in enumerate(cells):
-                for first, second in (
-                    (triangle[0], triangle[1]),
-                    (triangle[1], triangle[2]),
-                    (triangle[2], triangle[0]),
-                ):
-                    first_ = int(first)
-                    second_ = int(second)
-                    key = (min(first_, second_), max(first_, second_))
-                    edge_adjacency.setdefault(key, []).append(cell_index)
-            for edge, adjacent in zip(edges, neighbors, strict=True):
-                actual = edge_adjacency.get(tuple(sorted(map(int, edge))), ())
-                if len(actual) != 2 or set(actual) != set(map(int, adjacent)):
-                    raise ValueError(
-                        "Stress contour neighbors must be the edge's two actual cells."
-                    )
+        edges, neighbors = _prepare_stress_contour(
+            contour_edges, contour_cells, points, cells, air
+        )
         self.discretization = prepared
         self.cell_regions = jnp.asarray(ids, dtype=jnp.int32)
         self.regions = region_values
@@ -444,7 +505,7 @@ def polar_machine(
     whole_sector_shift = int(np.floor(revolution_angle / pitch + 0.5))
     shift = whole_sector_shift % n
     reduced = revolution_angle - whole_sector_shift * pitch
-    phi = np.arange(n) * pitch
+    phi = np.arange(n, dtype=np.float64) * pitch
     radii = [r * (i + 1) / nr for i in range(nr)]
     derivatives = [(i + 1) / nr for i in range(nr)]
     weights = [1.0] * nr
@@ -469,29 +530,15 @@ def polar_machine(
         points.extend(radius * directions)
         radial.extend(derivative * directions)
         rotation.extend([weight] * n)
-    zero = (0.0, 0.0)
-    regions = [
-        LinearMagneticRegion(
-            "rotor",
-            rotor_relative_permeability,
-            remanence=(remanence_value, 0.0),
-            winding_turn_density=zero,
-            rotating=True,
-        ),
-        LinearMagneticRegion("rotor-air", winding_turn_density=zero, rotating=True),
-        LinearMagneticRegion("airgap", winding_turn_density=zero),
-        LinearMagneticRegion(
-            "stator", stator_relative_permeability, winding_turn_density=zero
-        ),
-    ]
-    # Each winding's positive half carries exactly `turns` integrated turns.
-    mid_phi = phi + 0.5 * pitch
-    sector_area = 0.5 * np.sin(pitch) * (rw * rw - rs * rs)
-    densities = np.stack((np.cos(mid_phi), np.sin(mid_phi)), axis=-1)
-    densities *= turns_value / (sector_area * np.sum(np.maximum(densities, 0.0), axis=0))
-    regions.extend(
-        LinearMagneticRegion(f"winding-{i}", winding_turn_density=density)
-        for i, density in enumerate(densities)
+    regions, mid_phi = _polar_machine_regions(
+        rotor_relative_permeability,
+        stator_relative_permeability,
+        remanence_value,
+        turns_value,
+        phi,
+        pitch,
+        rs,
+        rw,
     )
     cells, ids, air = [], [], []
 
@@ -535,16 +582,13 @@ def polar_machine(
         ],
         dtype=np.int32,
     )
-    adjacency = {}
-    for cell_index, triangle in enumerate(cells):
-        for a, b in (
-            (triangle[0], triangle[1]),
-            (triangle[1], triangle[2]),
-            (triangle[2], triangle[0]),
-        ):
-            adjacency.setdefault(tuple(sorted((int(a), int(b)))), []).append(cell_index)
+    adjacency = _machine_edge_adjacency(cells)
     contour_cells = np.asarray(
-        [adjacency[tuple(sorted(edge))] for edge in edges], dtype=np.int32
+        [
+            adjacency[(min(int(first), int(second)), max(int(first), int(second)))]
+            for first, second in edges
+        ],
+        dtype=np.int32,
     )
     return PlanarMachine(
         CellMesh.from_triangles(np.asarray(points), cells),

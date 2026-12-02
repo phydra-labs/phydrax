@@ -28,7 +28,7 @@ def _system(**hooks: Any) -> Any:
     )
 
 
-def test_dae_trial_domain_scenario_1() -> None:
+def test_initialization_rejects_domain_before_physical_evaluation() -> None:
     for initialization in (
         phx.solver.DAEInitializationSpec.index_one(),
         phx.solver.DAEInitializationSpec.check_only(),
@@ -45,6 +45,9 @@ def test_dae_trial_domain_scenario_1() -> None:
         assert result.status == int(phx.solver.DAEInitializationStatus.DOMAIN_FAILURE)
         assert result.domain_failures == 1
         assert jnp.array_equal(result.state, jnp.asarray([-1.0]))
+
+
+def test_invalid_stage_predictor_is_rejected_without_clipping_or_residual_call() -> None:
     problem = phx.solver.DifferentialAlgebraicProblem(
         _system(),
         jnp.ones(1),
@@ -58,6 +61,9 @@ def test_dae_trial_domain_scenario_1() -> None:
     assert result.initialization.valid
     assert result.attempt_history.domain_failures[0] == 1
     assert result.attempt_history.residual_evaluations[0] == 0
+
+
+def test_event_reset_consistency_rejects_invalid_state_without_evaluating_it() -> None:
     problem = phx.solver.DifferentialAlgebraicProblem(
         _system(),
         jnp.ones(1),
@@ -284,7 +290,7 @@ def test_permuted_mapped_stage_setup_is_bound_as_the_stage_matrix() -> None:
     assert jnp.allclose(materialized, reference, rtol=1e-12, atol=1e-12)
 
 
-def test_dae_trial_domain_scenario_2() -> None:
+def test_bordered_event_trials_outside_bracket_are_rejected_not_clipped() -> None:
     from phydrax.solver._dae_events import _DAEEventRootResidual
 
     system = _system()
@@ -319,6 +325,9 @@ def test_dae_trial_domain_scenario_2() -> None:
     assert not result.successful
     assert result.diagnostics.domain_failures > 0
     assert 0.5 < result.state[-1] <= 1.0
+
+
+def test_mapped_native_initialization_keeps_invalid_lane_outside_physics() -> None:
     problem = phx.solver.DifferentialAlgebraicProblem(
         _system(),
         jnp.ones(1),

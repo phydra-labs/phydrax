@@ -150,7 +150,7 @@ CGMES = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def test_interchange_scenario_1() -> None:
+def test_matpower_import_preserves_voltage_solution_and_cost_units() -> None:
     adapted = parse_matpower(MATPOWER)
     result = solve_power_flow(adapted.network, study=adapted.study)
     assert bool(result.converged)
@@ -163,6 +163,9 @@ def test_interchange_scenario_1() -> None:
     assert c2 * 0.3**2 + c1 * 0.3 + c0 == pytest.approx(0.01 * 15**2 + 2 * 15 + 3)
     assert adapted.report.valid
     assert adapted.report.status == AdapterStatus.DECLARED_LOSS
+
+
+def test_matpower_import_preserves_taps_shifts_and_branch_service() -> None:
     source = MATPOWER.replace("2 1 10 0 0 0", "2 1 10 0 1 2").replace(
         "1 2 0 0.1 0 100 0 0 0 0 1", "1 2 0 0.1 0.02 100 0 0 1.05 10 1"
     )
@@ -186,6 +189,9 @@ def test_interchange_scenario_1() -> None:
         with pytest.raises(PowerImportError) as failure:
             parse_matpower(source)
         assert not failure.value.report.valid
+
+
+def test_matpower_generator_ratings_do_not_change_network_and_voltage_setpoint() -> None:
     original = parse_matpower(MATPOWER)
     changed = parse_matpower(
         MATPOWER.replace(
@@ -199,6 +205,9 @@ def test_interchange_scenario_1() -> None:
     result = solve_power_flow(changed.network, study=changed.study)
     assert bool(result.converged)
     assert abs(complex(result.voltage[0])) == pytest.approx(1.04, abs=2e-6)
+
+
+def test_matpower_import_rejects_inconsistent_bus_kind() -> None:
     source = MATPOWER.replace(
         "2 30 5 50 -50 1 50 0 50 0",
         "1 30 5 50 -50 1.02 50 1 50 0",
@@ -218,7 +227,7 @@ def test_matpower_executable_rejected_without_side_effect(tmp_path: Any) -> None
     assert not marker.exists()
 
 
-def test_interchange_scenario_2() -> None:
+def test_psse_import_preserves_branch_and_generator_semantics() -> None:
     adapted = parse_psse(RAW, DYR)
     network = compile_network(adapted.network, adapted.study)
     # Original two-sided ideal winding ratios, not just a normalized field copy.
@@ -265,6 +274,9 @@ def test_interchange_scenario_2() -> None:
         with pytest.raises(PowerImportError) as failure:
             parse_psse(source, DYR)
         assert not failure.value.report.valid
+
+
+def test_cgmes_import_preserves_network_controls_and_rejects_invalid_resources() -> None:
     adapted = parse_cgmes(CGMES)
     network = compile_network(adapted.network, adapted.study)
     series = 1 / (0.01 + 0.1j)

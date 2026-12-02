@@ -2835,144 +2835,7 @@ def compatible_architectures(
             )
         )
     if _geometry_compatible(scenario):
-        candidates.append(
-            OperatorArchitecture(
-                "gino",
-                "geometry_informed",
-                _gino_factory(quick=quick),
-                True,
-                normalization="sourcewise",
-                promotion_scope="general",
-                configuration_factory=_gino_configuration(quick=quick),
-            )
-        )
-        candidates.append(
-            OperatorArchitecture(
-                "geometry_informed_flower",
-                "geometry_informed_warp",
-                _geometry_informed_flower_factory(quick=quick),
-                True,
-                normalization="sourcewise",
-                promotion_scope="general",
-                configuration_factory=_geometry_informed_flower_configuration(
-                    quick=quick
-                ),
-            )
-        )
-        candidates.append(
-            OperatorArchitecture(
-                "geometry_informed_flower_learned",
-                "geometry_informed_warp",
-                _geometry_informed_flower_factory(
-                    quick=quick,
-                    transition_mode="learned",
-                ),
-                True,
-                normalization="sourcewise",
-                promotion_scope="general",
-                configuration_factory=_geometry_informed_flower_configuration(
-                    quick=quick,
-                    transition_mode="learned",
-                ),
-            )
-        )
-        if _domain_support_compatible(scenario):
-            candidates.append(
-                OperatorArchitecture(
-                    "geometry_informed_flower_support",
-                    "geometry_informed_warp",
-                    _geometry_informed_flower_factory(
-                        quick=quick,
-                        domain_support=True,
-                    ),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                    configuration_factory=(
-                        _geometry_informed_flower_configuration(
-                            quick=quick,
-                            domain_support=True,
-                        )
-                    ),
-                )
-            )
-            if _conservative_geometry_compatible(scenario):
-                candidates.append(
-                    OperatorArchitecture(
-                        "geometry_informed_flower_support_conservative",
-                        "geometry_informed_warp",
-                        _geometry_informed_flower_factory(
-                            quick=quick,
-                            domain_support=True,
-                            conserve_mass=True,
-                        ),
-                        True,
-                        normalization="sourcewise",
-                        promotion_scope="specialized",
-                        configuration_factory=(
-                            _geometry_informed_flower_configuration(
-                                quick=quick,
-                                domain_support=True,
-                                conserve_mass=True,
-                            )
-                        ),
-                    )
-                )
-        candidates.append(
-            OperatorArchitecture(
-                "rigno",
-                "regional_graph",
-                _rigno_factory(quick=quick),
-                True,
-                normalization="sourcewise",
-                promotion_scope="general",
-                configuration_factory=_rigno_configuration(quick=quick),
-            )
-        )
-        if _coordinate_dimension(scenario.train_batch.require_single_query()) == 2:
-            candidates.append(
-                OperatorArchitecture(
-                    "gaot",
-                    "geometry_transformer",
-                    _gaot_factory(quick=quick),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="general",
-                    configuration_factory=_gaot_configuration(quick=quick),
-                )
-            )
-        if _field_channels_compatible(scenario):
-            candidates.append(
-                OperatorArchitecture(
-                    "gnot",
-                    "heterogeneous_geometry_transformer",
-                    _gnot_factory(quick=quick),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="general",
-                )
-            )
-            if len(scenario.train_batch.inputs) == 1:
-                candidates.extend(
-                    (
-                        OperatorArchitecture(
-                            "transolver",
-                            "physics_attention",
-                            _transolver_factory(quick=quick),
-                            True,
-                            normalization="sourcewise",
-                            promotion_scope="general",
-                        ),
-                        OperatorArchitecture(
-                            "upt",
-                            "latent_physics_transformer",
-                            _upt_factory(quick=quick),
-                            True,
-                            normalization="sourcewise",
-                            promotion_scope="general",
-                        ),
-                    )
-                )
+        _append_geometry_architectures(candidates, scenario, quick)
     if _coincident(scenario) and len(scenario.train_batch.inputs) == 1:
         candidates.extend(
             (
@@ -2998,156 +2861,9 @@ def compatible_architectures(
             )
         )
     if source.axes and _coincident(scenario):
-        candidates.extend(
-            (
-                OperatorArchitecture(
-                    "fno",
-                    "spectral",
-                    _fno_factory(factorization="dense", quick=quick),
-                    True,
-                    normalization="spectral",
-                    promotion_scope="specialized",
-                    configuration_factory=_fno_configuration(
-                        factorization="dense",
-                        quick=quick,
-                    ),
-                ),
-                OperatorArchitecture(
-                    "tfno",
-                    "spectral",
-                    _fno_factory(factorization="tucker", quick=quick),
-                    True,
-                    normalization="spectral",
-                    promotion_scope="specialized",
-                    configuration_factory=_fno_configuration(
-                        factorization="tucker",
-                        quick=quick,
-                    ),
-                ),
-                OperatorArchitecture(
-                    "cno",
-                    "multiresolution",
-                    _cno_factory(uno=False, quick=quick),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                ),
-                OperatorArchitecture(
-                    "uno",
-                    "multiresolution",
-                    _cno_factory(uno=True, quick=quick),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                ),
-            )
-        )
-        if "spherical_field" in scenario.regimes:
-            candidates.append(
-                OperatorArchitecture(
-                    "sfno",
-                    "spherical_spectral",
-                    _sfno_factory(quick=quick),
-                    True,
-                    normalization="spectral",
-                    promotion_scope="specialized",
-                )
-            )
+        _append_coincident_spectral_architectures(candidates, scenario, quick)
     if _coincident_tensor_grid_compatible(scenario):
-        if _lattice_equivariant_cno_compatible(scenario):
-            candidates.append(
-                OperatorArchitecture(
-                    "lattice_equivariant_cno",
-                    "lattice_equivariant",
-                    _lattice_equivariant_cno_factory(quick=quick),
-                    True,
-                    normalization="none",
-                    promotion_scope="specialized",
-                    configuration_factory=_lattice_equivariant_cno_configuration(
-                        quick=quick
-                    ),
-                )
-            )
-        candidates.append(
-            OperatorArchitecture(
-                "ifno",
-                "implicit_spectral",
-                _implicit_fno_factory(axial=False, quick=quick),
-                True,
-                normalization="spectral",
-                promotion_scope="specialized",
-            )
-        )
-        if len(source.axes) >= 2:
-            candidates.append(
-                OperatorArchitecture(
-                    "axial_factorized_fno",
-                    "axial_spectral",
-                    _implicit_fno_factory(axial=True, quick=quick),
-                    True,
-                    normalization="spectral",
-                    promotion_scope="specialized",
-                )
-            )
-        if "polynomial_nonlinearity" in scenario.regimes:
-            candidates.extend(
-                (
-                    OperatorArchitecture(
-                        "hofno_order1",
-                        "higher_order_spectral",
-                        _hofno_factory(
-                            interaction_order=1,
-                            aliasing="collocation",
-                            quick=quick,
-                        ),
-                        True,
-                        normalization="spectral",
-                        promotion_scope="specialized",
-                        configuration_factory=_hofno_configuration(
-                            interaction_order=1,
-                            aliasing="collocation",
-                            quick=quick,
-                        ),
-                        capability_name="HOFNO",
-                    ),
-                    OperatorArchitecture(
-                        "hofno_order2_collocation",
-                        "higher_order_spectral",
-                        _hofno_factory(
-                            interaction_order=2,
-                            aliasing="collocation",
-                            quick=quick,
-                        ),
-                        True,
-                        normalization="spectral",
-                        promotion_scope="specialized",
-                        configuration_factory=_hofno_configuration(
-                            interaction_order=2,
-                            aliasing="collocation",
-                            quick=quick,
-                        ),
-                        capability_name="HOFNO",
-                    ),
-                    OperatorArchitecture(
-                        "hofno_order2_dealiased",
-                        "higher_order_spectral",
-                        _hofno_factory(
-                            interaction_order=2,
-                            aliasing="dealiased",
-                            quick=quick,
-                        ),
-                        True,
-                        normalization="spectral",
-                        promotion_scope="specialized",
-                        configuration_factory=_hofno_configuration(
-                            interaction_order=2,
-                            aliasing="dealiased",
-                            quick=quick,
-                        ),
-                        capability_name="HOFNO",
-                    ),
-                )
-            )
+        _append_tensor_grid_implicit_architectures(candidates, scenario, source, quick)
         if (
             scenario.symmetry is not None
             and scenario.symmetry.group in ("p4", "p4m")
@@ -3173,149 +2889,477 @@ def compatible_architectures(
                     capability_name="FNO",
                 )
             )
-        if _poseidon_compatible(scenario):
-            candidates.append(
-                OperatorArchitecture(
-                    "poseidon",
-                    "multiscale_transformer",
-                    _poseidon_factory(quick=quick),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                )
-            )
-        wavelet_levels = 2 if quick else 3
-        if _wavelet_tensor_grid_compatible(
-            scenario,
-            levels=wavelet_levels,
-        ):
-            candidates.append(
-                OperatorArchitecture(
-                    "wavelet",
-                    "wavelet",
-                    _wavelet_factory(quick=quick),
-                    True,
-                    normalization="spectral",
-                    promotion_scope="specialized",
-                )
-            )
-            if len(source.sample_shape) == 1:
-                candidates.append(
-                    OperatorArchitecture(
-                        "multiwavelet",
-                        "multiwavelet",
-                        _multiwavelet_factory(quick=quick),
-                        True,
-                        normalization="spectral",
-                        promotion_scope="specialized",
-                    )
-                )
-        flower_levels = 2 if quick else 4
-        if _flower_learned_compatible(scenario, levels=1):
-            candidates.append(
-                OperatorArchitecture(
-                    "flower_one_level",
-                    "learned_warp",
-                    _flower_factory(
-                        quick=quick,
-                        levels=1,
-                        transition_mode="learned",
-                    ),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                    configuration_factory=_flower_configuration(
-                        quick=quick,
-                        levels=1,
-                        transition_mode="learned",
-                    ),
-                )
-            )
-        if _flower_learned_compatible(scenario, levels=flower_levels):
-            candidates.append(
-                OperatorArchitecture(
-                    "flower_multilevel",
-                    "learned_warp",
-                    _flower_factory(
-                        quick=quick,
-                        levels=flower_levels,
-                        transition_mode="learned",
-                    ),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                    configuration_factory=_flower_configuration(
-                        quick=quick,
-                        levels=flower_levels,
-                        transition_mode="learned",
-                    ),
-                )
-            )
-        if _flower_resolution_compatible(scenario, levels=flower_levels):
-            candidates.append(
-                OperatorArchitecture(
-                    "flower_resolution_consistent",
-                    "learned_warp",
-                    _flower_factory(
-                        quick=quick,
-                        levels=flower_levels,
-                        transition_mode="resolution_consistent",
-                    ),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                    configuration_factory=_flower_configuration(
-                        quick=quick,
-                        levels=flower_levels,
-                        transition_mode="resolution_consistent",
-                    ),
-                )
-            )
+        _append_tensor_grid_multiscale_architectures(candidates, scenario, source, quick)
     if (
         "causal_transient" in scenario.regimes
         and len(scenario.train_batch.inputs) == 1
         and len(source.sample_shape) == 1
     ):
-        candidates.append(
-            OperatorArchitecture(
-                "laplace",
-                "laplace_temporal",
-                _laplace_factory(quick=quick),
-                True,
-                normalization="sourcewise",
-                promotion_scope="specialized",
-            )
-        )
-        if _coincident(scenario):
-            candidates.append(
-                OperatorArchitecture(
-                    "linear_recurrent",
-                    "linear_recurrent",
-                    _linear_recurrent_factory(quick=quick),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                    configuration_factory=_linear_recurrent_configuration(quick=quick),
-                )
-            )
-            candidates.append(
-                OperatorArchitecture(
-                    "selective_state_space",
-                    "selective_state_space",
-                    _selective_state_space_factory(quick=quick),
-                    True,
-                    normalization="sourcewise",
-                    promotion_scope="specialized",
-                    configuration_factory=_selective_state_space_configuration(
-                        quick=quick
-                    ),
-                )
-            )
+        _append_causal_architectures(candidates, scenario, quick)
     return tuple(
         architecture
         for architecture in candidates
         if architecture.runtime_compatible(scenario)
     )
+
+
+def _append_geometry_architectures(
+    candidates: list[OperatorArchitecture],
+    scenario: OperatorBenchmarkScenario,
+    quick: bool,
+) -> None:
+    candidates.append(
+        OperatorArchitecture(
+            "gino",
+            "geometry_informed",
+            _gino_factory(quick=quick),
+            True,
+            normalization="sourcewise",
+            promotion_scope="general",
+            configuration_factory=_gino_configuration(quick=quick),
+        )
+    )
+    candidates.append(
+        OperatorArchitecture(
+            "geometry_informed_flower",
+            "geometry_informed_warp",
+            _geometry_informed_flower_factory(quick=quick),
+            True,
+            normalization="sourcewise",
+            promotion_scope="general",
+            configuration_factory=_geometry_informed_flower_configuration(quick=quick),
+        )
+    )
+    candidates.append(
+        OperatorArchitecture(
+            "geometry_informed_flower_learned",
+            "geometry_informed_warp",
+            _geometry_informed_flower_factory(
+                quick=quick,
+                transition_mode="learned",
+            ),
+            True,
+            normalization="sourcewise",
+            promotion_scope="general",
+            configuration_factory=_geometry_informed_flower_configuration(
+                quick=quick,
+                transition_mode="learned",
+            ),
+        )
+    )
+    if _domain_support_compatible(scenario):
+        _append_geometry_support_architectures(candidates, scenario, quick)
+    candidates.append(
+        OperatorArchitecture(
+            "rigno",
+            "regional_graph",
+            _rigno_factory(quick=quick),
+            True,
+            normalization="sourcewise",
+            promotion_scope="general",
+            configuration_factory=_rigno_configuration(quick=quick),
+        )
+    )
+    if _coordinate_dimension(scenario.train_batch.require_single_query()) == 2:
+        candidates.append(
+            OperatorArchitecture(
+                "gaot",
+                "geometry_transformer",
+                _gaot_factory(quick=quick),
+                True,
+                normalization="sourcewise",
+                promotion_scope="general",
+                configuration_factory=_gaot_configuration(quick=quick),
+            )
+        )
+    if _field_channels_compatible(scenario):
+        candidates.append(
+            OperatorArchitecture(
+                "gnot",
+                "heterogeneous_geometry_transformer",
+                _gnot_factory(quick=quick),
+                True,
+                normalization="sourcewise",
+                promotion_scope="general",
+            )
+        )
+        if len(scenario.train_batch.inputs) == 1:
+            candidates.extend(
+                (
+                    OperatorArchitecture(
+                        "transolver",
+                        "physics_attention",
+                        _transolver_factory(quick=quick),
+                        True,
+                        normalization="sourcewise",
+                        promotion_scope="general",
+                    ),
+                    OperatorArchitecture(
+                        "upt",
+                        "latent_physics_transformer",
+                        _upt_factory(quick=quick),
+                        True,
+                        normalization="sourcewise",
+                        promotion_scope="general",
+                    ),
+                )
+            )
+
+
+def _append_geometry_support_architectures(
+    candidates: list[OperatorArchitecture],
+    scenario: OperatorBenchmarkScenario,
+    quick: bool,
+) -> None:
+    candidates.append(
+        OperatorArchitecture(
+            "geometry_informed_flower_support",
+            "geometry_informed_warp",
+            _geometry_informed_flower_factory(
+                quick=quick,
+                domain_support=True,
+            ),
+            True,
+            normalization="sourcewise",
+            promotion_scope="specialized",
+            configuration_factory=(
+                _geometry_informed_flower_configuration(
+                    quick=quick,
+                    domain_support=True,
+                )
+            ),
+        )
+    )
+    if _conservative_geometry_compatible(scenario):
+        candidates.append(
+            OperatorArchitecture(
+                "geometry_informed_flower_support_conservative",
+                "geometry_informed_warp",
+                _geometry_informed_flower_factory(
+                    quick=quick,
+                    domain_support=True,
+                    conserve_mass=True,
+                ),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+                configuration_factory=(
+                    _geometry_informed_flower_configuration(
+                        quick=quick,
+                        domain_support=True,
+                        conserve_mass=True,
+                    )
+                ),
+            )
+        )
+
+
+def _append_coincident_spectral_architectures(
+    candidates: list[OperatorArchitecture],
+    scenario: OperatorBenchmarkScenario,
+    quick: bool,
+) -> None:
+    candidates.extend(
+        (
+            OperatorArchitecture(
+                "fno",
+                "spectral",
+                _fno_factory(factorization="dense", quick=quick),
+                True,
+                normalization="spectral",
+                promotion_scope="specialized",
+                configuration_factory=_fno_configuration(
+                    factorization="dense",
+                    quick=quick,
+                ),
+            ),
+            OperatorArchitecture(
+                "tfno",
+                "spectral",
+                _fno_factory(factorization="tucker", quick=quick),
+                True,
+                normalization="spectral",
+                promotion_scope="specialized",
+                configuration_factory=_fno_configuration(
+                    factorization="tucker",
+                    quick=quick,
+                ),
+            ),
+            OperatorArchitecture(
+                "cno",
+                "multiresolution",
+                _cno_factory(uno=False, quick=quick),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+            ),
+            OperatorArchitecture(
+                "uno",
+                "multiresolution",
+                _cno_factory(uno=True, quick=quick),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+            ),
+        )
+    )
+    if "spherical_field" in scenario.regimes:
+        candidates.append(
+            OperatorArchitecture(
+                "sfno",
+                "spherical_spectral",
+                _sfno_factory(quick=quick),
+                True,
+                normalization="spectral",
+                promotion_scope="specialized",
+            )
+        )
+
+
+def _append_tensor_grid_implicit_architectures(
+    candidates: list[OperatorArchitecture],
+    scenario: OperatorBenchmarkScenario,
+    source: phx.nn.operator.FunctionSamples,
+    quick: bool,
+) -> None:
+    if _lattice_equivariant_cno_compatible(scenario):
+        candidates.append(
+            OperatorArchitecture(
+                "lattice_equivariant_cno",
+                "lattice_equivariant",
+                _lattice_equivariant_cno_factory(quick=quick),
+                True,
+                normalization="none",
+                promotion_scope="specialized",
+                configuration_factory=_lattice_equivariant_cno_configuration(quick=quick),
+            )
+        )
+    candidates.append(
+        OperatorArchitecture(
+            "ifno",
+            "implicit_spectral",
+            _implicit_fno_factory(axial=False, quick=quick),
+            True,
+            normalization="spectral",
+            promotion_scope="specialized",
+        )
+    )
+    if len(source.axes) >= 2:
+        candidates.append(
+            OperatorArchitecture(
+                "axial_factorized_fno",
+                "axial_spectral",
+                _implicit_fno_factory(axial=True, quick=quick),
+                True,
+                normalization="spectral",
+                promotion_scope="specialized",
+            )
+        )
+    if "polynomial_nonlinearity" in scenario.regimes:
+        candidates.extend(
+            (
+                OperatorArchitecture(
+                    "hofno_order1",
+                    "higher_order_spectral",
+                    _hofno_factory(
+                        interaction_order=1,
+                        aliasing="collocation",
+                        quick=quick,
+                    ),
+                    True,
+                    normalization="spectral",
+                    promotion_scope="specialized",
+                    configuration_factory=_hofno_configuration(
+                        interaction_order=1,
+                        aliasing="collocation",
+                        quick=quick,
+                    ),
+                    capability_name="HOFNO",
+                ),
+                OperatorArchitecture(
+                    "hofno_order2_collocation",
+                    "higher_order_spectral",
+                    _hofno_factory(
+                        interaction_order=2,
+                        aliasing="collocation",
+                        quick=quick,
+                    ),
+                    True,
+                    normalization="spectral",
+                    promotion_scope="specialized",
+                    configuration_factory=_hofno_configuration(
+                        interaction_order=2,
+                        aliasing="collocation",
+                        quick=quick,
+                    ),
+                    capability_name="HOFNO",
+                ),
+                OperatorArchitecture(
+                    "hofno_order2_dealiased",
+                    "higher_order_spectral",
+                    _hofno_factory(
+                        interaction_order=2,
+                        aliasing="dealiased",
+                        quick=quick,
+                    ),
+                    True,
+                    normalization="spectral",
+                    promotion_scope="specialized",
+                    configuration_factory=_hofno_configuration(
+                        interaction_order=2,
+                        aliasing="dealiased",
+                        quick=quick,
+                    ),
+                    capability_name="HOFNO",
+                ),
+            )
+        )
+
+
+def _append_tensor_grid_multiscale_architectures(
+    candidates: list[OperatorArchitecture],
+    scenario: OperatorBenchmarkScenario,
+    source: phx.nn.operator.FunctionSamples,
+    quick: bool,
+) -> None:
+    if _poseidon_compatible(scenario):
+        candidates.append(
+            OperatorArchitecture(
+                "poseidon",
+                "multiscale_transformer",
+                _poseidon_factory(quick=quick),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+            )
+        )
+    wavelet_levels = 2 if quick else 3
+    if _wavelet_tensor_grid_compatible(
+        scenario,
+        levels=wavelet_levels,
+    ):
+        candidates.append(
+            OperatorArchitecture(
+                "wavelet",
+                "wavelet",
+                _wavelet_factory(quick=quick),
+                True,
+                normalization="spectral",
+                promotion_scope="specialized",
+            )
+        )
+        if len(source.sample_shape) == 1:
+            candidates.append(
+                OperatorArchitecture(
+                    "multiwavelet",
+                    "multiwavelet",
+                    _multiwavelet_factory(quick=quick),
+                    True,
+                    normalization="spectral",
+                    promotion_scope="specialized",
+                )
+            )
+    flower_levels = 2 if quick else 4
+    if _flower_learned_compatible(scenario, levels=1):
+        candidates.append(
+            OperatorArchitecture(
+                "flower_one_level",
+                "learned_warp",
+                _flower_factory(
+                    quick=quick,
+                    levels=1,
+                    transition_mode="learned",
+                ),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+                configuration_factory=_flower_configuration(
+                    quick=quick,
+                    levels=1,
+                    transition_mode="learned",
+                ),
+            )
+        )
+    if _flower_learned_compatible(scenario, levels=flower_levels):
+        candidates.append(
+            OperatorArchitecture(
+                "flower_multilevel",
+                "learned_warp",
+                _flower_factory(
+                    quick=quick,
+                    levels=flower_levels,
+                    transition_mode="learned",
+                ),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+                configuration_factory=_flower_configuration(
+                    quick=quick,
+                    levels=flower_levels,
+                    transition_mode="learned",
+                ),
+            )
+        )
+    if _flower_resolution_compatible(scenario, levels=flower_levels):
+        candidates.append(
+            OperatorArchitecture(
+                "flower_resolution_consistent",
+                "learned_warp",
+                _flower_factory(
+                    quick=quick,
+                    levels=flower_levels,
+                    transition_mode="resolution_consistent",
+                ),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+                configuration_factory=_flower_configuration(
+                    quick=quick,
+                    levels=flower_levels,
+                    transition_mode="resolution_consistent",
+                ),
+            )
+        )
+
+
+def _append_causal_architectures(
+    candidates: list[OperatorArchitecture],
+    scenario: OperatorBenchmarkScenario,
+    quick: bool,
+) -> None:
+    candidates.append(
+        OperatorArchitecture(
+            "laplace",
+            "laplace_temporal",
+            _laplace_factory(quick=quick),
+            True,
+            normalization="sourcewise",
+            promotion_scope="specialized",
+        )
+    )
+    if _coincident(scenario):
+        candidates.append(
+            OperatorArchitecture(
+                "linear_recurrent",
+                "linear_recurrent",
+                _linear_recurrent_factory(quick=quick),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+                configuration_factory=_linear_recurrent_configuration(quick=quick),
+            )
+        )
+        candidates.append(
+            OperatorArchitecture(
+                "selective_state_space",
+                "selective_state_space",
+                _selective_state_space_factory(quick=quick),
+                True,
+                normalization="sourcewise",
+                promotion_scope="specialized",
+                configuration_factory=_selective_state_space_configuration(quick=quick),
+            )
+        )
 
 
 __all__ = [

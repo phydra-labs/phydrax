@@ -55,7 +55,7 @@ def _compile_mixed(*, points: Any = 8) -> Any:
     return axis, spatial, compiled
 
 
-def test_semidiscrete_dae_scenario_1() -> None:
+def test_semidiscrete_dae_compiles_aligned_residual_and_honest_structure() -> None:
     axis, spatial, compiled = _compile_mixed()
     u = jnp.sin(2.0 * jnp.pi * axis.nodes)
     state = compiled.layout.pack({"u": u, "p": u})
@@ -82,6 +82,9 @@ def test_semidiscrete_dae_scenario_1() -> None:
         compiled.system.state_rate_scale,
         jnp.full(compiled.state_shape, 3.0),
     )
+
+
+def test_semidiscrete_dae_requires_bijective_targets_and_direct_time_rates() -> None:
     _, spatial = _spatial()
     problem = _mixed_problem()
 
@@ -118,6 +121,9 @@ def test_semidiscrete_dae_scenario_1() -> None:
             spatial,
             equation_targets={"diffusion": "u", "constraint": "p"},
         )
+
+
+def test_explicit_and_implicit_compilers_agree_for_eliminable_heat_equation() -> None:
     base = _mixed_problem()
     heat = phx.equations.PDEProblemIR(
         coordinates=base.coordinates,
@@ -137,6 +143,9 @@ def test_semidiscrete_dae_scenario_1() -> None:
 
     assert implicit.structure.component_axis is None
     assert jnp.max(jnp.abs(implicit(0.0, state, rate, None))) < 1e-11
+
+
+def test_dae_trajectory_adapter_retains_rates_validity_and_provenance() -> None:
     axis, _, compiled = _compile_mixed(points=6)
     initial_u = jnp.sin(2.0 * jnp.pi * axis.nodes)
     problem = phx.solver.discretized_dae_problem(

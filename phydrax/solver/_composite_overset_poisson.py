@@ -24,6 +24,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from fractions import Fraction
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -222,45 +223,30 @@ def _require_partition_geometry(
                 )
 
 
-def solve_composite_poisson(
-    partition: OversetPartition,
-    discretizations: Mapping[str, FiniteElementDiscretization],
-    field_name: str,
-    boundary_values: Callable[[Array], Array],
-    /,
-    *,
-    solve_tolerance: float,
-    source: Callable[[Array], Array] | None = None,
-    interfaces: tuple[AtomicEdge, ...] | None = None,
-) -> CompositeOversetPoissonResult:
-    """Solve one coupled system; ``source=None`` denotes a unit source.
+type _CellAddress = tuple[str, int]
+type _AffinePoissonCell = tuple[
+    NDArray[np.float64],
+    NDArray[np.float64],
+    NDArray[np.float64],
+    tuple[int, int, int],
+]
+type _PoissonEntries = dict[tuple[int, int], float | np.float64]
 
-    Data callbacks receive an (n, 2) array of physical coordinates. Three-point
-    triangle and two-point edge Gaussian quadrature are used for data; geometry,
-    P1 stiffness, and polynomial interface products are integrated exactly.
-    Zero-support DOFs are eliminated and returned as zero, not regularized.
-    The equation is -Δu=f. Boundary and interface fluxes are outward
-    Nitsche numerical fluxes, ∂ₙu−gamma(u−g) on the physical boundary;
-    hence source content plus physical flux vanishes in the discrete balance.
-    ``raw_gradient_flux_by_name`` separately reports the uncorrected ∂ₙu.
-    """
-    tolerance = float(solve_tolerance)
-    if not np.isfinite(tolerance) or tolerance <= 0:
-        raise ValueError("solve_tolerance must be positive and finite.")
-    if not callable(boundary_values) or (source is not None and not callable(source)):
-        raise TypeError("Poisson boundary and source data must be callable.")
-    if not discretizations or not partition.pieces:
-        raise ValueError("A nonempty partition and discretizations are required.")
-    names = tuple(discretizations)
-    cells: dict[
-        tuple[str, int],
-        tuple[
-            NDArray[np.float64],
-            NDArray[np.float64],
-            NDArray[np.float64],
-            tuple[int, int, int],
-        ],
-    ] = {}
+
+class _CompositePoissonCells(NamedTuple):
+    cells: dict[_CellAddress, _AffinePoissonCell]
+    triangles: dict[_CellAddress, Polygon]
+    part_counts: dict[str, int]
+    block_gradients: dict[str, list[NDArray[np.float64]]]
+    offsets: dict[str, int]
+    size: int
+
+
+def _prepare_composite_poisson_cells(
+    discretizations: Mapping[str, FiniteElementDiscretization], field_name: str, /
+) -> _CompositePoissonCells:
+    """Bind affine FE geometry and global DOF offsets before using a cut partition."""
+    cells: dict[_CellAddress, _AffinePoissonCell] = {}
     cell_triangles: dict[tuple[str, int], Polygon] = {}
     part_cell_counts: dict[str, int] = {}
     block_gradients_by_part: dict[str, list[NDArray[np.float64]]] = {}
@@ -331,45 +317,27 @@ def solve_composite_poisson(
                 cell_index += 1
         part_cell_counts[name] = cell_index
         block_gradients_by_part[name] = part_gradients
-    areas = {}
-    active = set()
-    for piece in partition.pieces:
-        key = (piece.part_name, piece.cell_index)
-        if key not in cells:
-            raise ValueError("Partition cell does not match the supplied FE spaces.")
-        areas[key] = areas.get(key, 0.0) + float(piece.area)
-        active.update(int(x) for x in cells[key][3])
-    if any(piece.part_name not in names for piece in partition.pieces):
-        raise ValueError("Partition contains an unknown part.")
-    active = np.asarray(sorted(active), dtype=np.int64)
-    route = {int(dof): i for i, dof in enumerate(active)}
-    if interfaces is None:
-        interfaces = partition_overset_interfaces(partition)
-    _require_partition_geometry(partition, interfaces, cell_triangles, part_cell_counts)
-    perimeter = {key: 0.0 for key in areas}
-    for edge in interfaces:
-        if edge.kind in ("physical_boundary", "inter_part"):
-            length = np.sqrt(float(edge.length_squared))
-            for owner in edge.owners:
-                perimeter[owner.part_name, owner.cell_index] += length
-    ratios = {key: perimeter[key] / area for key, area in areas.items()}
-    entries = {}
-    rhs = np.zeros(len(active))
-    source_by_name = {name: 0.0 for name in names}
+    return _CompositePoissonCells(
+        cells, cell_triangles, part_cell_counts, block_gradients_by_part, offsets, size
+    )
 
-    def add_matrix(indices: list[int], matrix: NDArray[np.float64]) -> None:
-        for i, row in enumerate(indices):
-            for j, column in enumerate(indices):
-                key = (route[int(row)], route[int(column)])
-                entries[key] = entries.get(key, 0.0) + matrix[i, j]
 
+def _assemble_poisson_volume(
+    discretizations: Mapping[str, FiniteElementDiscretization],
+    field_name: str,
+    areas: Mapping[_CellAddress, float],
+    geometry: _CompositePoissonCells,
+    route: Mapping[int, int],
+    entries: _PoissonEntries,
+    /,
+) -> None:
     # The exact owned area scales each original P1 cell tensor.  Route those
     # tensors through the prepared FE dof transformations and sparse assembly.
     for name, disc in discretizations.items():
         tensors = []
         cell_index = 0
         for block, block_gradients in zip(
-            disc.mesh.blocks, block_gradients_by_part[name], strict=True
+            disc.mesh.blocks, geometry.block_gradients[name], strict=True
         ):
             block_areas = np.asarray(
                 [areas.get((name, cell_index + i), 0.0) for i in range(block.cell_count)],
@@ -394,7 +362,7 @@ def solve_composite_poisson(
         targets = np.asarray(volume.relation.target_indices, dtype=np.int64)
         coefficients = np.asarray(volume.coefficients, dtype=np.float64)
         nonzero = coefficients != 0.0
-        part_offset = offsets[name]
+        part_offset = geometry.offsets[name]
         for target, source_dof, value in zip(
             targets[nonzero].tolist(),
             sources[nonzero].tolist(),
@@ -403,6 +371,137 @@ def solve_composite_poisson(
         ):
             key = (route[part_offset + target], route[part_offset + source_dof])
             entries[key] = entries.get(key, 0.0) + value
+
+
+def _solve_poisson_partition(
+    entries: _PoissonEntries,
+    rhs: NDArray[np.float64],
+    tolerance: float,
+    /,
+) -> tuple[NDArray[np.float64], float, LinearSolveResult]:
+    """Solve the active system and independently check its physical residual."""
+    ordered = sorted(entries)
+    rows = np.asarray([p[0] for p in ordered], dtype=np.int32)
+    columns = np.asarray([p[1] for p in ordered], dtype=np.int32)
+    values = jnp.asarray([entries[p] for p in ordered])
+    space = ArraySpace((len(rhs),), dtype=values.dtype)
+    operator = SparseCoordinateOperator(
+        EdgeRelation(columns, rows, source_size=len(rhs), target_size=len(rhs)),
+        values,
+        source=space,
+        target=space,
+    )
+    result = solve(
+        LinearSystem(operator),
+        jnp.asarray(rhs, dtype=values.dtype),
+        policy=LinearSolvePolicy(
+            SparseLU(),
+            tolerance=TolerancePolicy(relative=0, absolute=tolerance),
+            differentiation=DifferentiationPolicy("none"),
+        ),
+    )
+    if not bool(jnp.all(result.successful)):
+        raise RuntimeError("Composite Poisson sparse solve failed.")
+    solution = np.asarray(result.value, dtype=np.float64)
+    residual = float(
+        np.max(np.abs(np.asarray(operator.mv(result.value)) - rhs), initial=0.0)
+    )
+    if (
+        not np.all(np.isfinite(solution))
+        or not np.isfinite(residual)
+        or residual > tolerance
+    ):
+        raise RuntimeError("Composite Poisson sparse residual exceeds tolerance.")
+    return solution, residual, result
+
+
+def _bind_poisson_partition(
+    partition: OversetPartition,
+    geometry: _CompositePoissonCells,
+    names: tuple[str, ...],
+    interfaces: tuple[AtomicEdge, ...] | None,
+    /,
+) -> tuple[
+    dict[_CellAddress, float],
+    NDArray[np.int64],
+    dict[int, int],
+    tuple[AtomicEdge, ...],
+    dict[_CellAddress, float],
+]:
+    """Bind the exact cut partition before using its reduced DOFs or penalties."""
+    areas: dict[_CellAddress, float] = {}
+    active_dofs: set[int] = set()
+    for piece in partition.pieces:
+        key = (piece.part_name, piece.cell_index)
+        if key not in geometry.cells:
+            raise ValueError("Partition cell does not match the supplied FE spaces.")
+        areas[key] = areas.get(key, 0.0) + float(piece.area)
+        active_dofs.update(int(x) for x in geometry.cells[key][3])
+    if any(piece.part_name not in names for piece in partition.pieces):
+        raise ValueError("Partition contains an unknown part.")
+    active = np.asarray(sorted(active_dofs), dtype=np.int64)
+    route = {int(dof): i for i, dof in enumerate(active)}
+    if interfaces is None:
+        interfaces = partition_overset_interfaces(partition)
+    _require_partition_geometry(
+        partition, interfaces, geometry.triangles, geometry.part_counts
+    )
+    perimeter = {key: 0.0 for key in areas}
+    for edge in interfaces:
+        if edge.kind in ("physical_boundary", "inter_part"):
+            length = np.sqrt(float(edge.length_squared))
+            for owner in edge.owners:
+                perimeter[owner.part_name, owner.cell_index] += length
+    ratios = {key: perimeter[key] / area for key, area in areas.items()}
+    return areas, active, route, interfaces, ratios
+
+
+def solve_composite_poisson(
+    partition: OversetPartition,
+    discretizations: Mapping[str, FiniteElementDiscretization],
+    field_name: str,
+    boundary_values: Callable[[Array], Array],
+    /,
+    *,
+    solve_tolerance: float,
+    source: Callable[[Array], Array] | None = None,
+    interfaces: tuple[AtomicEdge, ...] | None = None,
+) -> CompositeOversetPoissonResult:
+    """Solve one coupled system; ``source=None`` denotes a unit source.
+
+    Data callbacks receive an (n, 2) array of physical coordinates. Three-point
+    triangle and two-point edge Gaussian quadrature are used for data; geometry,
+    P1 stiffness, and polynomial interface products are integrated exactly.
+    Zero-support DOFs are eliminated and returned as zero, not regularized.
+    The equation is -Δu=f. Boundary and interface fluxes are outward
+    Nitsche numerical fluxes, ∂ₙu−gamma(u−g) on the physical boundary;
+    hence source content plus physical flux vanishes in the discrete balance.
+    ``raw_gradient_flux_by_name`` separately reports the uncorrected ∂ₙu.
+    """
+    tolerance = float(solve_tolerance)
+    if not np.isfinite(tolerance) or tolerance <= 0:
+        raise ValueError("solve_tolerance must be positive and finite.")
+    if not callable(boundary_values) or (source is not None and not callable(source)):
+        raise TypeError("Poisson boundary and source data must be callable.")
+    if not discretizations or not partition.pieces:
+        raise ValueError("A nonempty partition and discretizations are required.")
+    names = tuple(discretizations)
+    geometry = _prepare_composite_poisson_cells(discretizations, field_name)
+    cells = geometry.cells
+    areas, active, route, interfaces, ratios = _bind_poisson_partition(
+        partition, geometry, names, interfaces
+    )
+    entries: _PoissonEntries = {}
+    rhs = np.zeros(len(active))
+    source_by_name = {name: 0.0 for name in names}
+
+    def add_matrix(indices: list[int], matrix: NDArray[np.float64]) -> None:
+        for i, row in enumerate(indices):
+            for j, column in enumerate(indices):
+                key = (route[int(row)], route[int(column)])
+                entries[key] = entries.get(key, 0.0) + matrix[i, j]
+
+    _assemble_poisson_volume(discretizations, field_name, areas, geometry, route, entries)
 
     def basis(key: tuple[str, int], points: NDArray[np.float64]) -> NDArray[np.float64]:
         origin, jac, _, _ = cells[key]
@@ -487,45 +586,14 @@ def solve_composite_poisson(
             )
     if not any(edge[0] is not None for edge in edge_data):
         raise ValueError("Composite Poisson requires a physical Dirichlet boundary.")
-    ordered = sorted(entries)
-    rows = np.asarray([p[0] for p in ordered], dtype=np.int32)
-    columns = np.asarray([p[1] for p in ordered], dtype=np.int32)
-    values = jnp.asarray([entries[p] for p in ordered])
-    space = ArraySpace((len(active),), dtype=values.dtype)
-    operator = SparseCoordinateOperator(
-        EdgeRelation(columns, rows, source_size=len(active), target_size=len(active)),
-        values,
-        source=space,
-        target=space,
-    )
-    result = solve(
-        LinearSystem(operator),
-        jnp.asarray(rhs, dtype=values.dtype),
-        policy=LinearSolvePolicy(
-            SparseLU(),
-            tolerance=TolerancePolicy(relative=0, absolute=tolerance),
-            differentiation=DifferentiationPolicy("none"),
-        ),
-    )
-    if not bool(jnp.all(result.successful)):
-        raise RuntimeError("Composite Poisson sparse solve failed.")
-    solution = np.asarray(result.value, dtype=np.float64)
-    residual = float(
-        np.max(np.abs(np.asarray(operator.mv(result.value)) - rhs), initial=0.0)
-    )
-    if (
-        not np.all(np.isfinite(solution))
-        or not np.isfinite(residual)
-        or residual > tolerance
-    ):
-        raise RuntimeError("Composite Poisson sparse residual exceeds tolerance.")
-    full = np.zeros(size)
+    solution, residual, result = _solve_poisson_partition(entries, rhs, tolerance)
+    full = np.zeros(geometry.size)
     full[active] = solution
     coefficients = {
         name: jax.device_put(
             jnp.asarray(
                 full[
-                    offsets[name] : offsets[name]
+                    geometry.offsets[name] : geometry.offsets[name]
                     + disc.dof_maps[disc._field_index(field_name)].global_dof_count
                 ],
                 dtype=disc.coefficient_dtype,

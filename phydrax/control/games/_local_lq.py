@@ -28,6 +28,7 @@ from ...dynamics import (
     TimeGrid,
 )
 from ...typing import checked
+from .._dynamics import _control_input_layout
 from ._layout import PlayerControlPartition
 from ._linear_quadratic import (
     finite_horizon_lq_feedback_nash,
@@ -636,8 +637,7 @@ def suggest_local_affine_game_policy(
         rank_absolute_tolerance=rank_absolute_tolerance,
         maximum_condition=maximum_condition,
     )
-    system_input_layout = problem.dynamics.system.input_layout
-    assert system_input_layout is not None
+    system_input_layout = _control_input_layout(problem.dynamics.system)
     policy = LocalAffineGamePolicy(
         model.nominal_states,
         model.nominal_controls,

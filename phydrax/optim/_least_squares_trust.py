@@ -25,6 +25,7 @@ from ..linalg import (
     solve as solve_linear,
 )
 from ..typing import checked, parse
+from ._bounds import Bounds
 from ._iterative import (
     AbstractLeastSquaresMethod,
     IterativeStepMetrics,
@@ -41,6 +42,37 @@ from ._least_squares import BoundedLevenbergMarquardt, LeastSquaresState
 
 DoglegMode: TypeAlias = Literal["traditional", "subspace", "dogbox"]
 _ResidualFunction: TypeAlias = Callable[[PyTree[Any]], PyTree[Any]]
+
+
+def _certify_dogleg_endpoint(
+    residual_coordinates: Callable[[Array], Array],
+    optimality_norm: Callable[[Array, PyTree[Any]], Array],
+    coordinates: Array,
+    residual_vector: Array,
+    parameters: PyTree[Any],
+    bounds: Bounds | None,
+    termination: OptimizationTermination,
+    initial_optimality: Array | None,
+    status: int,
+    /,
+) -> tuple[int, Array, Array | float]:
+    budget_exhausted = status == int(OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED)
+    final_jacobian = jax.jacfwd(residual_coordinates)(coordinates)
+    final_gradient = jnp.conj(final_jacobian.T) @ residual_vector
+    final_optimality = optimality_norm(final_gradient, parameters)
+    primal_feasibility = 0.0 if bounds is None else bounds.violation(parameters)
+    if (
+        not budget_exhausted
+        and float(final_optimality)
+        <= float(
+            termination.optimality_threshold(
+                final_optimality if initial_optimality is None else initial_optimality
+            )
+        )
+        and float(primal_feasibility) <= termination.absolute_optimality
+    ):
+        status = int(OptimizationStatus.SUCCESS)
+    return status, final_optimality, primal_feasibility
 
 
 def _inner(left: Array, right: Array, precision: NonlinearPrecisionPolicy, /) -> Array:
@@ -259,6 +291,77 @@ class DoglegLeastSquares(AbstractLeastSquaresMethod):
     def step_metrics(self, state: LeastSquaresState, /) -> IterativeStepMetrics:
         return state.metrics
 
+    def _evaluate_trial(
+        self,
+        problem: NonlinearLeastSquaresProblem,
+        args: Any,
+        space: PyTreeSpace,
+        residual_space: PyTreeSpace,
+        coordinates: Array,
+        gradient: Array,
+        normal: Array,
+        radius: float,
+        history: list[float],
+        /,
+    ) -> tuple[
+        Array,
+        PyTree[Array],
+        PyTree[Array],
+        Any,
+        Array,
+        Array,
+        Array,
+        float,
+        bool,
+        bool | Array,
+    ]:
+        bounds = problem.bounds
+        step = _dogleg_step(
+            gradient,
+            normal,
+            radius,
+            self.mode,
+            self.precision,
+            self.linear,
+        )
+        candidate_coordinates = jnp.asarray(
+            coordinates + step,
+            dtype=coordinates.dtype,
+        )
+        candidate = space.unflatten(candidate_coordinates)
+        if bounds is not None:
+            candidate = bounds.project(candidate)
+            candidate_coordinates = space.flatten(candidate)
+            step = candidate_coordinates - coordinates
+        candidate_residual, candidate_auxiliary = problem.value(candidate, args)
+        candidate_residual = self.precision.residual(candidate_residual)
+        candidate_vector = residual_space.flatten(candidate_residual)
+        candidate_vector_ = self.precision.accumulation(candidate_vector)
+        candidate_objective = self.precision.decision(
+            0.5 * jnp.real(jnp.sum(jnp.conj(candidate_vector_) * candidate_vector_))
+        )
+        predicted = -(
+            _inner(gradient, step, self.precision)
+            + 0.5 * _inner(step, normal @ step, self.precision)
+        )
+        reference = max(history[-self.nonmonotone_window :])
+        actual = reference - float(candidate_objective)
+        ratio = actual / max(float(predicted), 1e-30)
+        finite = bool(jnp.all(jnp.isfinite(candidate_vector)))
+        accept = finite and predicted > 0.0 and ratio >= 1e-4
+        return (
+            candidate_coordinates,
+            candidate,
+            candidate_residual,
+            candidate_auxiliary,
+            candidate_vector,
+            candidate_objective,
+            step,
+            ratio,
+            finite,
+            accept,
+        )
+
     @checked
     def solve(
         self,
@@ -349,39 +452,28 @@ class DoglegLeastSquares(AbstractLeastSquaresMethod):
             ):
                 status = int(OptimizationStatus.SUCCESS)
                 break
-            step = _dogleg_step(
+            (
+                candidate_coordinates,
+                candidate,
+                candidate_residual,
+                candidate_auxiliary,
+                candidate_vector,
+                candidate_objective,
+                step,
+                ratio,
+                finite,
+                accept,
+            ) = self._evaluate_trial(
+                problem,
+                args,
+                space,
+                residual_space,
+                coordinates,
                 gradient,
                 normal,
                 radius,
-                self.mode,
-                self.precision,
-                self.linear,
+                history,
             )
-            candidate_coordinates = jnp.asarray(
-                coordinates + step,
-                dtype=coordinates.dtype,
-            )
-            candidate = space.unflatten(candidate_coordinates)
-            if bounds is not None:
-                candidate = bounds.project(candidate)
-                candidate_coordinates = space.flatten(candidate)
-                step = candidate_coordinates - coordinates
-            candidate_residual, candidate_auxiliary = problem.value(candidate, args)
-            candidate_residual = self.precision.residual(candidate_residual)
-            candidate_vector = residual_space.flatten(candidate_residual)
-            candidate_vector_ = self.precision.accumulation(candidate_vector)
-            candidate_objective = self.precision.decision(
-                0.5 * jnp.real(jnp.sum(jnp.conj(candidate_vector_) * candidate_vector_))
-            )
-            predicted = -(
-                _inner(gradient, step, self.precision)
-                + 0.5 * _inner(step, normal @ step, self.precision)
-            )
-            reference = max(history[-self.nonmonotone_window :])
-            actual = reference - float(candidate_objective)
-            ratio = actual / max(float(predicted), 1e-30)
-            finite = bool(jnp.all(jnp.isfinite(candidate_vector)))
-            accept = finite and predicted > 0.0 and ratio >= 1e-4
             if accept:
                 coordinates = candidate_coordinates
                 parameters = candidate
@@ -417,22 +509,17 @@ class DoglegLeastSquares(AbstractLeastSquaresMethod):
                 )
                 else int(OptimizationStatus.MAXIMUM_STEPS_REACHED)
             )
-        budget_exhausted = status == int(OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED)
-        final_jacobian = jax.jacfwd(residual_coordinates)(coordinates)
-        final_gradient = jnp.conj(final_jacobian.T) @ residual_vector
-        final_optimality = optimality_norm(final_gradient, parameters)
-        primal_feasibility = 0.0 if bounds is None else bounds.violation(parameters)
-        if (
-            not budget_exhausted
-            and float(final_optimality)
-            <= float(
-                termination.optimality_threshold(
-                    final_optimality if initial_optimality is None else initial_optimality
-                )
-            )
-            and float(primal_feasibility) <= termination.absolute_optimality
-        ):
-            status = int(OptimizationStatus.SUCCESS)
+        status, final_optimality, primal_feasibility = _certify_dogleg_endpoint(
+            residual_coordinates,
+            optimality_norm,
+            coordinates,
+            residual_vector,
+            parameters,
+            bounds,
+            termination,
+            initial_optimality,
+            status,
+        )
         diagnostics = OptimizationDiagnostics(
             initial_optimality_norm=(
                 final_optimality if initial_optimality is None else initial_optimality

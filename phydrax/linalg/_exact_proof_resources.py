@@ -6,7 +6,7 @@ from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from math import gcd
 
-from ._exact import matmul_exact
+from ._exact import matmul_exact, solve_exact
 
 
 class ExactProofResourceError(ValueError):
@@ -159,6 +159,26 @@ class ExactProofResources:
         )
         return a / b
 
+    def solve(
+        self,
+        matrix: Sequence[Sequence[Fraction]],
+        right: Sequence[Sequence[Fraction]],
+        /,
+        *,
+        singular_error: type[ValueError] = ValueError,
+    ) -> list[list[Fraction]]:
+        """Reuse pivoted exact LU, guarding every elimination and substitution operation."""
+        n = len(matrix)
+        width = len(right[0]) if right else 0
+        self.require_dimension(n)
+        self.require_workspace(4 * n * (n + width) + 6 * n)
+        operands = [
+            [_ProofRational(self.fraction(x), self) for x in row] for row in matrix
+        ]
+        rhs = [[_ProofRational(self.fraction(x), self) for x in row] for row in right]
+        solution = solve_exact(operands, rhs, singular_error=singular_error)
+        return [[x.value for x in row] for row in solution]
+
     def _scaled_extent(self, values: Sequence[Fraction], /) -> tuple[int, int]:
         scale = 1
         for value in values:
@@ -204,6 +224,31 @@ class ExactProofResources:
                 if left_bits and right_bits:
                     self.require_bits(left_bits + right_bits + (inner - 1).bit_length())
         return matmul_exact(left, right)
+
+
+@dataclass(frozen=True, slots=True)
+class _ProofRational:
+    value: Fraction
+    policy: ExactProofResources
+
+    def __bool__(self) -> bool:
+        return bool(self.value)
+
+    def __neg__(self) -> _ProofRational:
+        return _ProofRational(-self.value, self.policy)
+
+    def __sub__(self, other: _ProofRational, /) -> _ProofRational:
+        return _ProofRational(self.policy.subtract(self.value, other.value), self.policy)
+
+    def __mul__(self, other: _ProofRational | Fraction | int, /) -> _ProofRational:
+        value = other.value if isinstance(other, _ProofRational) else Fraction(other)
+        return _ProofRational(self.policy.multiply(self.value, value), self.policy)
+
+    def __rmul__(self, other: Fraction | int, /) -> _ProofRational:
+        return self * other
+
+    def __truediv__(self, other: _ProofRational, /) -> _ProofRational:
+        return _ProofRational(self.policy.divide(self.value, other.value), self.policy)
 
 
 __all__ = ["ExactProofResourceError", "ExactProofResources"]

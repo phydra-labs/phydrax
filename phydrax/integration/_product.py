@@ -236,144 +236,135 @@ def _replicate_count(groups: tuple[tuple[tuple[str, ...], Any], ...], /) -> int:
     return 1 if not counts else counts.pop()
 
 
-def _materialize_product_factor(
+def _materialize_fixed_product_factor(
     component: DomainComponent,
     labels: tuple[str, ...],
-    factor_plan: Any,
+    factors: tuple[Any, ...],
+    factor_plan: FixedQuadraturePlan,
     structure: SampleLayout,
     reduction_axes: tuple[str, ...],
-    key: Any,
-    replica: int,
     points: dict[str, Any],
     weights_by_axis: dict[str, cx.AxisArray],
     deterministic_axes: list[str],
     /,
 ) -> None:
-    factors = tuple(_unwrap(component.domain.factor(label)) for label in labels)
-    endpoint_factors = (
-        tuple(
-            factor
-            for factor, rule in zip(
-                factors,
-                factor_plan.axis_rules,
-                strict=False,
-            )
-            if rule == "clenshaw-curtis"
-        )
-        if isinstance(factor_plan, SparseGridPlan)
-        else factors
-    )
-    endpoint_inclusive = isinstance(factor_plan, SparseGridPlan) or (
-        isinstance(factor_plan, FixedQuadraturePlan)
-        and isinstance(factor_plan.rule, (ClenshawCurtisRule, TanhSinhRule))
-    )
-    if endpoint_inclusive and any(
-        isinstance(factor, ProbabilityDomain)
-        and getattr(factor.distribution, "support", None) is None
-        for factor in endpoint_factors
-    ):
-        raise ValueError(
-            "Endpoint-inclusive product rules require bounded probability support."
-        )
-    if isinstance(factor_plan, FixedQuadraturePlan):
-        if isinstance(factor_plan.rule, GaussianCubatureRule):
-            rule = factor_plan.rule
-            if len(labels) != rule.dimension:
-                raise ValueError(
-                    "Gaussian cubature dimension must match its product labels."
-                )
-            axis = structure.axis_for(labels[0])
-            if axis is None:
-                raise RuntimeError("Gaussian cubature product factor has no axis.")
-            for column, (label, factor) in enumerate(zip(labels, factors, strict=True)):
-                if not isinstance(factor, ProbabilityDomain):
-                    raise TypeError(
-                        "Gaussian cubature product factors must be probability domains."
-                    )
-                transport = factor.reference_transport
-                if transport.reference_measure != "standard-normal":
-                    raise ValueError(
-                        "Gaussian cubature product factors require standard-normal reference transports."
-                    )
-                points[label] = cx.AxisArray(
-                    transport.from_reference(rule.prepared.points[:, column]),
-                    dims=(axis,),
-                )
-            weights_by_axis[axis] = cx.AxisArray(rule.prepared.weights, dims=(axis,))
-            if axis in reduction_axes and axis not in deterministic_axes:
-                deterministic_axes.append(axis)
-            return
-        if isinstance(factor_plan.rule, CubatureRule):
-            if len(labels) != 1 or not isinstance(factors[0], AbstractGeometry):
+    if isinstance(factor_plan.rule, GaussianCubatureRule):
+        rule = factor_plan.rule
+        if len(labels) != rule.dimension:
+            raise ValueError("Gaussian cubature dimension must match its product labels.")
+        axis = structure.axis_for(labels[0])
+        if axis is None:
+            raise RuntimeError("Gaussian cubature product factor has no axis.")
+        for column, (label, factor) in enumerate(zip(labels, factors, strict=True)):
+            if not isinstance(factor, ProbabilityDomain):
                 raise TypeError(
-                    "Native cubature product factors require one geometry label."
+                    "Gaussian cubature product factors must be probability domains."
                 )
-            label = labels[0]
-            axis = structure.axis_for(label)
-            if axis is None:
-                raise RuntimeError("Cubature product factor has no axis.")
-            mapped, weights = _cubature_factor_data(
-                factors[0],
-                component.spec.selection_for(label),
-                factor_plan.rule,
+            transport = factor.reference_transport
+            if transport.reference_measure != "standard-normal":
+                raise ValueError(
+                    "Gaussian cubature product factors require standard-normal reference transports."
+                )
+            points[label] = cx.AxisArray(
+                transport.from_reference(rule.prepared.points[:, column]),
+                dims=(axis,),
             )
-            points[label] = cx.AxisArray(mapped, dims=(axis, None))
-            weights_by_axis[axis] = cx.AxisArray(weights, dims=(axis,))
-            if axis in reduction_axes and axis not in deterministic_axes:
-                deterministic_axes.append(axis)
-            return
-        for label, factor in zip(labels, factors, strict=True):
-            axis = structure.axis_for(label)
-            if axis is None:
-                raise RuntimeError("Fixed product factor has no axis.")
-            mapped, weights = _scalar_interior_rule_data(factor, factor_plan.rule)
-            points[label] = cx.AxisArray(jnp.asarray(mapped), dims=(axis,))
-            weights_by_axis[axis] = cx.AxisArray(jnp.asarray(weights), dims=(axis,))
-            if axis in reduction_axes and axis not in deterministic_axes:
-                deterministic_axes.append(axis)
+        weights_by_axis[axis] = cx.AxisArray(rule.prepared.weights, dims=(axis,))
+        if axis in reduction_axes and axis not in deterministic_axes:
+            deterministic_axes.append(axis)
         return
-    if isinstance(factor_plan, SparseGridPlan):
-        if factor_plan.dimension != len(labels):
-            raise ValueError("Sparse-grid factor dimension must match its label group.")
-        for label, factor, rule in zip(
+    if isinstance(factor_plan.rule, CubatureRule):
+        if len(labels) != 1 or not isinstance(factors[0], AbstractGeometry):
+            raise TypeError("Native cubature product factors require one geometry label.")
+        label = labels[0]
+        axis = structure.axis_for(label)
+        if axis is None:
+            raise RuntimeError("Cubature product factor has no axis.")
+        mapped, weights = _cubature_factor_data(
+            factors[0],
+            component.spec.selection_for(label),
+            factor_plan.rule,
+        )
+        points[label] = cx.AxisArray(mapped, dims=(axis, None))
+        weights_by_axis[axis] = cx.AxisArray(weights, dims=(axis,))
+        if axis in reduction_axes and axis not in deterministic_axes:
+            deterministic_axes.append(axis)
+        return
+    for label, factor in zip(labels, factors, strict=True):
+        axis = structure.axis_for(label)
+        if axis is None:
+            raise RuntimeError("Fixed product factor has no axis.")
+        mapped, weights = _scalar_interior_rule_data(factor, factor_plan.rule)
+        points[label] = cx.AxisArray(jnp.asarray(mapped), dims=(axis,))
+        weights_by_axis[axis] = cx.AxisArray(jnp.asarray(weights), dims=(axis,))
+        if axis in reduction_axes and axis not in deterministic_axes:
+            deterministic_axes.append(axis)
+
+
+def _materialize_sparse_product_factor(
+    labels: tuple[str, ...],
+    factors: tuple[Any, ...],
+    factor_plan: SparseGridPlan,
+    structure: SampleLayout,
+    reduction_axes: tuple[str, ...],
+    points: dict[str, Any],
+    weights_by_axis: dict[str, cx.AxisArray],
+    deterministic_axes: list[str],
+    /,
+) -> None:
+    if factor_plan.dimension != len(labels):
+        raise ValueError("Sparse-grid factor dimension must match its label group.")
+    for label, factor, rule in zip(
+        labels,
+        factors,
+        factor_plan.axis_rules,
+        strict=True,
+    ):
+        _validate_sparse_factor(factor, rule, label)
+    nodes, raw_weights = _smolyak_rule(
+        factor_plan.dimension,
+        factor_plan.level,
+        factor_plan.anisotropy,
+        factor_plan.axis_rules,
+    )
+    axis = structure.axis_for(labels[0])
+    if axis is None:
+        raise RuntimeError("Sparse-grid product factor has no axis.")
+    scale = jnp.asarray(1.0)
+    for column, (label, factor, rule) in enumerate(
+        zip(
             labels,
             factors,
             factor_plan.axis_rules,
             strict=True,
-        ):
-            _validate_sparse_factor(factor, rule, label)
-        nodes, raw_weights = _smolyak_rule(
-            factor_plan.dimension,
-            factor_plan.level,
-            factor_plan.anisotropy,
-            factor_plan.axis_rules,
         )
-        axis = structure.axis_for(labels[0])
-        if axis is None:
-            raise RuntimeError("Sparse-grid product factor has no axis.")
-        scale = jnp.asarray(1.0)
-        for column, (label, factor, rule) in enumerate(
-            zip(
-                labels,
-                factors,
-                factor_plan.axis_rules,
-                strict=True,
-            )
-        ):
-            mapped, local_scale = _map_sparse_canonical(
-                factor,
-                jnp.asarray(nodes[:, column]),
-                rule,
-                label,
-            )
-            points[label] = cx.AxisArray(jnp.asarray(mapped), dims=(axis,))
-            scale = scale * local_scale
-        weights_by_axis[axis] = cx.AxisArray(
-            scale * jnp.asarray(raw_weights), dims=(axis,)
+    ):
+        mapped, local_scale = _map_sparse_canonical(
+            factor,
+            jnp.asarray(nodes[:, column]),
+            rule,
+            label,
         )
-        if axis in reduction_axes and axis not in deterministic_axes:
-            deterministic_axes.append(axis)
-        return
+        points[label] = cx.AxisArray(jnp.asarray(mapped), dims=(axis,))
+        scale = scale * local_scale
+    weights_by_axis[axis] = cx.AxisArray(scale * jnp.asarray(raw_weights), dims=(axis,))
+    if axis in reduction_axes and axis not in deterministic_axes:
+        deterministic_axes.append(axis)
+
+
+def _materialize_stochastic_product_factor(
+    component: DomainComponent,
+    labels: tuple[str, ...],
+    factors: tuple[Any, ...],
+    factor_plan: MonteCarloPlan | QuasiMonteCarloPlan,
+    structure: SampleLayout,
+    reduction_axes: tuple[str, ...],
+    key: PRNGKey,
+    replica: int,
+    points: dict[str, Any],
+    weights_by_axis: dict[str, cx.AxisArray],
+    /,
+) -> None:
     design = factor_plan.design
     count = factor_plan.num_samples
     transports = tuple(
@@ -454,6 +445,83 @@ def _materialize_product_factor(
     weights_by_axis[axis] = cx.AxisArray(
         jnp.full((count,), group_mass / float(count)), dims=(axis,)
     )
+
+
+def _materialize_product_factor(
+    component: DomainComponent,
+    labels: tuple[str, ...],
+    factor_plan: Any,
+    structure: SampleLayout,
+    reduction_axes: tuple[str, ...],
+    key: Any,
+    replica: int,
+    points: dict[str, Any],
+    weights_by_axis: dict[str, cx.AxisArray],
+    deterministic_axes: list[str],
+    /,
+) -> None:
+    factors = tuple(_unwrap(component.domain.factor(label)) for label in labels)
+    endpoint_factors = (
+        tuple(
+            factor
+            for factor, rule in zip(
+                factors,
+                factor_plan.axis_rules,
+                strict=False,
+            )
+            if rule == "clenshaw-curtis"
+        )
+        if isinstance(factor_plan, SparseGridPlan)
+        else factors
+    )
+    endpoint_inclusive = isinstance(factor_plan, SparseGridPlan) or (
+        isinstance(factor_plan, FixedQuadraturePlan)
+        and isinstance(factor_plan.rule, (ClenshawCurtisRule, TanhSinhRule))
+    )
+    if endpoint_inclusive and any(
+        isinstance(factor, ProbabilityDomain)
+        and getattr(factor.distribution, "support", None) is None
+        for factor in endpoint_factors
+    ):
+        raise ValueError(
+            "Endpoint-inclusive product rules require bounded probability support."
+        )
+    if isinstance(factor_plan, FixedQuadraturePlan):
+        _materialize_fixed_product_factor(
+            component,
+            labels,
+            factors,
+            factor_plan,
+            structure,
+            reduction_axes,
+            points,
+            weights_by_axis,
+            deterministic_axes,
+        )
+    elif isinstance(factor_plan, SparseGridPlan):
+        _materialize_sparse_product_factor(
+            labels,
+            factors,
+            factor_plan,
+            structure,
+            reduction_axes,
+            points,
+            weights_by_axis,
+            deterministic_axes,
+        )
+    else:
+        _materialize_stochastic_product_factor(
+            component,
+            labels,
+            factors,
+            factor_plan,
+            structure,
+            reduction_axes,
+            key,
+            replica,
+            points,
+            weights_by_axis,
+        )
 
 
 def _materialize_product_replica(

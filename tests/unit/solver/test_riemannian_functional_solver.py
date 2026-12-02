@@ -72,7 +72,7 @@ def _values(solver: Any) -> Any:
     return direction, offset
 
 
-def test_riemannian_functional_solver_scenario_1() -> None:
+def test_functional_solver_trains_mixed_manifold_and_euclidean_parameters() -> None:
     for jit in [False, True]:
         solver = _geometric_solver()
         initial_loss = solver.loss()
@@ -97,6 +97,9 @@ def test_riemannian_functional_solver_scenario_1() -> None:
             int(trained.training_diagnostics["optimizer/riemannian/num_manifold_leaves"])
             == 1
         )
+
+
+def test_functional_solver_accepts_transported_momentum() -> None:
     solver = _geometric_solver()
     trained = solver.solve(
         num_iter=45,
@@ -111,6 +114,9 @@ def test_riemannian_functional_solver_scenario_1() -> None:
     assert jnp.allclose(jnp.linalg.norm(direction), 1.0, atol=1e-10)
     assert jnp.abs(offset - 0.5) < 0.01
     assert trained.training_diagnostics["optimizer/riemannian/momentum_norm"] > 0.0
+
+
+def test_functional_solver_supports_frozen_objective_line_search() -> None:
     for optimizer_name in ("conjugate_gradient", "lbfgs"):
         solver = _geometric_solver()
         geometry = _optimizer(solver).parameter_geometry
@@ -137,6 +143,9 @@ def test_riemannian_functional_solver_scenario_1() -> None:
         assert diagnostics["optimizer/riemannian/line_search_reduction"] >= 0.0
         assert diagnostics["optimizer/riemannian/restarted"].dtype == jnp.bool_
         assert diagnostics["optimizer/riemannian/pair_accepted"].dtype == jnp.bool_
+
+
+def test_riemannian_solver_rejects_ambient_evaluation_parameters() -> None:
     solver = _geometric_solver()
     with pytest.raises(ValueError, match="unsupported for Riemannian"):
         solver.solve(
@@ -145,6 +154,9 @@ def test_riemannian_functional_solver_scenario_1() -> None:
             evaluation_parameters=lambda _state, parameters: parameters,
             log_every=0,
         )
+
+
+def test_riemannian_solver_rejects_geometry_bound_to_another_tree() -> None:
     solver = _geometric_solver()
     parameters = {"point": jnp.array([1.0, 0.0, 0.0])}
     geometry = phx.optim.ParameterGeometry.from_leaf_paths(
@@ -160,6 +172,9 @@ def test_riemannian_functional_solver_scenario_1() -> None:
             jit=False,
             log_every=0,
         )
+
+
+def test_zero_iteration_geometric_solve_returns_original_solver() -> None:
     solver = _geometric_solver()
     assert solver.solve(num_iter=0, optim=_optimizer(solver)) is solver
 

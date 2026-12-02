@@ -31,7 +31,7 @@ def _real_bandlimited_field(plan: Any) -> Any:
     )
 
 
-def test_spherical_transform_scenario_1() -> None:
+def test_spherical_transform_round_trip_matches_bandlimited_field() -> None:
     for sampling in ("mw", "mwss", "dh", "gl"):
         plan = SphericalHarmonicPlan(4, sampling=sampling)
         values = _real_bandlimited_field(plan)
@@ -46,6 +46,9 @@ def test_spherical_transform_scenario_1() -> None:
         assert coefficients.shape == plan.coefficient_shape
         assert jnp.allclose(reconstructed, values, rtol=1e-11, atol=1e-11)
         assert jnp.allclose(sphere_measure, 4.0 * jnp.pi, rtol=1e-12, atol=1e-12)
+
+
+def test_spherical_transform_adjoint_preserves_complex_pairing() -> None:
     plan = SphericalHarmonicPlan(5, spin=1, reality=False)
     degree = jnp.arange(plan.bandlimit)[:, None]
     order = jnp.arange(-(plan.bandlimit - 1), plan.bandlimit)[None, :]
@@ -58,6 +61,9 @@ def test_spherical_transform_scenario_1() -> None:
     actual = plan.analysis(plan.synthesis(coefficients))
 
     assert jnp.allclose(actual, coefficients, rtol=1e-11, atol=1e-11)
+
+
+def test_spherical_transform_compilation_preserves_sampling_geometry() -> None:
     plan = SphericalHarmonicPlan(4, sampling="mw")
     first = _real_bandlimited_field(plan)
     values = jnp.stack(
@@ -113,6 +119,8 @@ def test_spherical_transform_scenario_1() -> None:
     with pytest.raises(ValueError, match="max_precompute_bytes"):
         SphericalHarmonicPlan(4, max_precompute_bytes=1)
 
+
+def test_spherical_transform_rejects_invalid_support() -> None:
     plan = SphericalHarmonicPlan(4)
     with pytest.raises(ValueError, match="Spherical analysis expects"):
         plan.analysis(jnp.ones((4, 8)))
@@ -120,6 +128,9 @@ def test_spherical_transform_scenario_1() -> None:
         plan.synthesis(jnp.ones((4, 8)))
     with pytest.raises(TypeError, match="requires real values"):
         plan.analysis(jnp.ones(plan.sample_shape, dtype="complex128"))
+
+
+def test_spherical_transform_numeric_route_preserves_bandlimit() -> None:
     recursive = SphericalHarmonicPlan(4, execution="recursive")
     precomputed = SphericalHarmonicPlan(4, execution="precomputed")
     values = _real_bandlimited_field(recursive)
@@ -140,6 +151,9 @@ def test_spherical_transform_scenario_1() -> None:
         rtol=1e-11,
         atol=1e-11,
     )
+
+
+def test_spherical_transform_gradients_match_directional_and_adjoint_oracles() -> None:
     plan = SphericalHarmonicPlan(4, sampling="mwss", spin=1, reality=False)
     coefficients = jr.normal(jr.key(41), plan.coefficient_shape) + 1j * jr.normal(
         jr.key(42), plan.coefficient_shape

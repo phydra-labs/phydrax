@@ -125,7 +125,7 @@ def _lge_plan(
     )
 
 
-def test_cardiovascular_modalities_scenario_1() -> None:
+def test_activation_and_action_potential_duration_share_crossing_semantics() -> None:
     timebase = SampleTimeAxis.uniform("ep-1ms", 8, 1.0, MILLISECOND)
     voltage = jnp.asarray(
         [
@@ -183,6 +183,9 @@ def test_cardiovascular_modalities_scenario_1() -> None:
     np.testing.assert_allclose(apd.duration_ms[0], 4.2916665)
     assert bool(apd.evidence.successful[0])
     assert bool(apd.evidence.activation_censored[1])
+
+
+def test_electrical_gauge_filter_and_electrogram_preserve_signal_and_support() -> None:
     timebase = SampleTimeAxis.uniform("electrical-1ms", 5, 1.0, MILLISECOND)
     labels = ("e1", "e2", "e3")
     gauge = ElectricalGaugePlan(
@@ -224,6 +227,9 @@ def test_cardiovascular_modalities_scenario_1() -> None:
     with pytest.raises(TypeError):
         # ty: ignore[invalid-argument-type]
         plan.observe(jnp.zeros((5, 2)))
+
+
+def test_ecg_lead_field_enforces_reciprocity_against_torso_oracle() -> None:
     timebase = SampleTimeAxis.uniform("ecg-2ms", 4, 2.0, MILLISECOND)
     electrodes = ("ra", "la", "ll")
     gauge = ElectricalGaugePlan(

@@ -53,6 +53,84 @@ def _evidence(scan: Any) -> Any:
     }
 
 
+def _measure_sector(
+    sectors: int, angles: np.ndarray, currents: np.ndarray, repeats: int, /
+) -> dict[str, Any]:
+    layers = max(1, sectors // 16)
+    study, prepare_seconds = measure_synchronized(
+        lambda: polar_machine_study(
+            angles,
+            currents,
+            sectors=sectors,
+            rotor_layers=layers,
+            airgap_layers=max(2, layers),
+            winding_layers=layers,
+            stator_layers=layers,
+            salient=True,
+        )
+    )
+    evaluate = eqx.filter_jit(lambda design: scan_machine_angles(study, design))
+    initial = jnp.asarray((0.028, 0.9, 0.9))
+    scan, first_seconds = measure_synchronized(lambda: evaluate(initial))
+    _, warm = measure_repeated(
+        lambda: evaluate(initial),
+        warmup=1,
+        repeats=repeats,
+    )
+    machine = study.machines[0]
+    fixed_topology = (
+        len({model.discretization.mesh.topology_id for model in study.machines}) == 1
+    )
+    reluctance_design = initial.at[1].set(0.0)
+    reluctance_positive = solve_planar_machine(
+        machine,
+        # ty: ignore[invalid-argument-type]
+        (-8.0, 0.0),
+        design=reluctance_design,
+    )
+    reluctance_negative = solve_planar_machine(
+        machine,
+        # ty: ignore[invalid-argument-type]
+        (8.0, 0.0),
+        design=reluctance_design,
+    )
+    reluctance_scale = max(
+        abs(float(reluctance_positive.torque)),
+        abs(float(reluctance_negative.torque)),
+        np.finfo(np.float64).tiny,
+    )
+    reluctance_even_defect = (
+        abs(float(reluctance_positive.torque - reluctance_negative.torque))
+        / reluctance_scale
+    )
+    step = 2e-6
+    plus, minus = (
+        solve_planar_machine(
+            machine,
+            currents[0],
+            design=initial,
+            angle_delta=sign * step,
+        )
+        for sign in (1, -1)
+    )
+    resolved_energy_torque = (plus.coenergy - minus.coenergy) / (2 * step)
+    energy_fd_defect = float(abs(resolved_energy_torque - scan.fields[0].torque))
+    return {
+        "kind": "rotating-linear-magnetic-h1-p1",
+        "sectors": sectors,
+        "angle_samples": angles.size,
+        "nodes_per_angle": machine.discretization.mesh.coordinates.shape[0],
+        "cells_per_angle": machine.cell_regions.size,
+        "prepare_seconds": prepare_seconds,
+        "first_scan_seconds": first_seconds,
+        "warm_scan_seconds": warm.median_seconds,
+        "resolved_energy_finite_difference_defect_nm": energy_fd_defect,
+        "fixed_topology_across_angles": fixed_topology,
+        "reluctance_current_even_relative_defect": reluctance_even_defect,
+        **_evidence(scan),
+    }
+
+
 def main() -> Any:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sectors", type=int, nargs="+", default=(16, 32))
@@ -68,81 +146,7 @@ def main() -> Any:
     angles = np.linspace(0, 2 * np.pi, options.samples, endpoint=False) + 0.13
     currents = -8.0 * np.stack((np.cos(angles), np.sin(angles)), axis=-1)
     for sectors in options.sectors:
-        layers = max(1, sectors // 16)
-        study, prepare_seconds = measure_synchronized(
-            lambda: polar_machine_study(
-                angles,
-                currents,
-                sectors=sectors,
-                rotor_layers=layers,
-                airgap_layers=max(2, layers),
-                winding_layers=layers,
-                stator_layers=layers,
-                salient=True,
-            )
-        )
-        evaluate = eqx.filter_jit(lambda design: scan_machine_angles(study, design))
-        initial = jnp.asarray((0.028, 0.9, 0.9))
-        scan, first_seconds = measure_synchronized(lambda: evaluate(initial))
-        _, warm = measure_repeated(
-            lambda: evaluate(initial),
-            warmup=1,
-            repeats=options.repeats,
-        )
-        machine = study.machines[0]
-        fixed_topology = (
-            len({model.discretization.mesh.topology_id for model in study.machines}) == 1
-        )
-        reluctance_design = initial.at[1].set(0.0)
-        reluctance_positive = solve_planar_machine(
-            machine,
-            # ty: ignore[invalid-argument-type]
-            (-8.0, 0.0),
-            design=reluctance_design,
-        )
-        reluctance_negative = solve_planar_machine(
-            machine,
-            # ty: ignore[invalid-argument-type]
-            (8.0, 0.0),
-            design=reluctance_design,
-        )
-        reluctance_scale = max(
-            abs(float(reluctance_positive.torque)),
-            abs(float(reluctance_negative.torque)),
-            np.finfo(np.float64).tiny,
-        )
-        reluctance_even_defect = (
-            abs(float(reluctance_positive.torque - reluctance_negative.torque))
-            / reluctance_scale
-        )
-        step = 2e-6
-        plus, minus = (
-            solve_planar_machine(
-                machine,
-                currents[0],
-                design=initial,
-                angle_delta=sign * step,
-            )
-            for sign in (1, -1)
-        )
-        resolved_energy_torque = (plus.coenergy - minus.coenergy) / (2 * step)
-        energy_fd_defect = float(abs(resolved_energy_torque - scan.fields[0].torque))
-        rows.append(
-            {
-                "kind": "rotating-linear-magnetic-h1-p1",
-                "sectors": sectors,
-                "angle_samples": options.samples,
-                "nodes_per_angle": machine.discretization.mesh.coordinates.shape[0],
-                "cells_per_angle": machine.cell_regions.size,
-                "prepare_seconds": prepare_seconds,
-                "first_scan_seconds": first_seconds,
-                "warm_scan_seconds": warm.median_seconds,
-                "resolved_energy_finite_difference_defect_nm": energy_fd_defect,
-                "fixed_topology_across_angles": fixed_topology,
-                "reluctance_current_even_relative_defect": reluctance_even_defect,
-                **_evidence(scan),
-            }
-        )
+        rows.append(_measure_sector(sectors, angles, currents, options.repeats))
 
     # A separate all-mu0 model has a closed-form circular magnet/current
     # interaction torque. The actual evaluated response remains the FEM solve.

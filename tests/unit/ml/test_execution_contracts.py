@@ -42,7 +42,7 @@ def _regression_batch() -> Any:
     )
 
 
-def test_execution_contracts_scenario_1() -> None:
+def test_hard_tree_is_discontinuous_piecewise_constant() -> None:
     result = DecisionTreeRegressor(max_depth=2).fit_batch(_regression_batch())
     contract = result.model.model_execution_contract()
     assert contract.regularity == DerivativeRegularity(
@@ -59,6 +59,9 @@ def test_execution_contracts_scenario_1() -> None:
     gradient = contract.derivative.admit(DifferentiationRequest((INPUT,)))
     assert not gradient.supported
     assert "regularity-degenerate" in gradient.reasons
+
+
+def test_kernel_expansion_regularity_follows_the_kernel() -> None:
     batch = _regression_batch()
     smooth = _agrees_with_fit(
         KernelRidgeRecipe(SquaredExponentialKernel(), alpha=0.1).fit_batch(batch)
@@ -74,6 +77,9 @@ def test_execution_contracts_scenario_1() -> None:
     assert matern.regularity.continuity == 1
     assert matern.derivative.level(INPUT) is GradientLevel.SMOOTH
     assert not matern.derivative.admit(physical).supported
+
+
+def test_kernel_neighbors_are_smooth_only_for_a_smooth_metric() -> None:
     smooth = _agrees_with_fit(
         KernelNeighborsRegressorRecipe(
             temperature=0.4, metric="squared-euclidean"
@@ -87,6 +93,9 @@ def test_execution_contracts_scenario_1() -> None:
     )
     assert kinked.regularity == DerivativeRegularity.piecewise_smooth(continuity=0)
     assert kinked.derivative.level(INPUT) is GradientLevel.ALMOST_EVERYWHERE
+
+
+def test_exact_neighbors_are_piecewise_constant() -> None:
     for metric in ["squared-euclidean", "euclidean", "manhattan"]:
         contract = _agrees_with_fit(
             KNeighborsRegressorRecipe(3, metric=metric).fit_batch(_regression_batch())

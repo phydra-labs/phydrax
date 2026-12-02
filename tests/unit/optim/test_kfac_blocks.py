@@ -37,7 +37,16 @@ def _affine_block() -> Any:
     )
 
 
-def test_kfac_blocks_scenario_1() -> None:
+def test_kronecker_factors_preserve_complex_jacobian_hermitian_gram() -> None:
+    sensitivity = jnp.asarray([1.0 + 2j, -0.5 + 1.0j])
+    activation = jnp.asarray([2.0 - 1.0j, 0.5j, 1.0 + 0j])
+    jacobian = jnp.outer(sensitivity, activation).reshape(1, -1)
+    left, right = estimate_kron_factors(jacobian, _affine_block(), approximation="reduce")
+    gram = kron_dense_matrix((KronFactorState(left, right, jnp.asarray(True)),))
+    assert jnp.allclose(gram, jnp.conj(jacobian.T) @ jacobian, rtol=1e-12, atol=1e-12)
+
+
+def test_kron_factor_strategies_are_psd_and_preserve_curvature_trace() -> None:
     for approximation in ["expand", "reduce"]:
         block = _affine_block()
         jacobian = jnp.asarray(
@@ -63,6 +72,9 @@ def test_kfac_blocks_scenario_1() -> None:
             rtol=1e-10,
             atol=1e-10,
         )
+
+
+def test_single_rank_one_event_kron_block_matches_exact_ggn() -> None:
     block = _affine_block()
     activation_vector = jnp.asarray([0.4, -0.2, 1.0])
     sensitivity_vector = jnp.asarray([0.7, -0.3])
@@ -80,6 +92,9 @@ def test_kfac_blocks_scenario_1() -> None:
         rtol=1e-10,
         atol=1e-10,
     )
+
+
+def test_kronecker_sum_matvec_and_diagonal_match_dense_oracle() -> None:
     block = _affine_block()
     factors = (
         KronFactorState(
@@ -111,7 +126,7 @@ def test_kfac_blocks_scenario_1() -> None:
     )
 
 
-def test_kfac_blocks_scenario_2() -> None:
+def test_preconditioned_conjugate_gradient_matches_dense_solve_and_zero_rhs() -> None:
     matrix = jnp.asarray([[4.0, 0.5, 0.2], [0.5, 3.0, -0.1], [0.2, -0.1, 2.0]])
     rhs = jnp.asarray([1.0, -0.5, 0.25])
     solution, iterations, relative_residual = preconditioned_conjugate_gradient(
@@ -150,6 +165,9 @@ def test_kfac_blocks_scenario_2() -> None:
     assert zero_iterations == 0
     assert zero_residual == 0.0
     assert jnp.allclose(zero, 0.0)
+
+
+def test_per_term_factor_ema_initializes_from_first_observation() -> None:
     block = _affine_block()
     layout = ParameterLayout((block,), None, 6)
     state = initialize_block_state(layout, num_terms=2, dtype=jnp.float64)
@@ -175,6 +193,9 @@ def test_kfac_blocks_scenario_2() -> None:
         assert factor.initialized
         assert jnp.allclose(factor.activation, expected_a)
         assert jnp.allclose(factor.sensitivity, expected_g)
+
+
+def test_exact_and_diagonal_uncovered_blocks_match_dense_oracles() -> None:
     gradient = jnp.asarray([1.0, -2.0, 0.5])
     curvature = jnp.asarray([[3.0, 0.2, -0.1], [0.2, 2.0, 0.3], [-0.1, 0.3, 1.5]])
     damping = 0.1

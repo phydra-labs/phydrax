@@ -29,17 +29,23 @@ def _permute_mesh(points: np.ndarray, faces: np.ndarray, perm: np.ndarray) -> An
     return pts2, faces2
 
 
-def test_domain_equivalence_scenario_1() -> None:
+def test_time_interval_equivalence() -> None:
     a = TimeInterval(0.0, 1.0)
     b = TimeInterval(0.0, 1.0)
     c = TimeInterval(0.0, 2.0)
     assert a.same_support(b)
     assert not a.same_support(c)
+
+
+def test_interval1d_equivalence() -> None:
     a = Interval1d(0.0, 1.0)
     b = Interval1d(0.0, 1.0)
     c = Interval1d(0.0, 2.0)
     assert a.same_support(b)
     assert not a.same_support(c)
+
+
+def test_dataset_domain_equivalence() -> None:
     data1 = {
         "a": jnp.zeros((4, 2), dtype="float64"),
         "b": jnp.ones((4,), dtype="float64"),
@@ -61,6 +67,24 @@ def test_domain_equivalence_scenario_1() -> None:
     data3 = {"a": jnp.zeros((4, 3), dtype="float64")}
     dom5 = DatasetDomain(data3, label="data", measure="probability")
     assert not dom1.same_support(dom5)
+
+
+@pytest.mark.parametrize(
+    "make",
+    [lambda a, b: HyperRectangle(np.array([a]), np.array([b])), Interval1d, TimeInterval],
+    ids=["box", "interval", "time"],
+)
+def test_disjoint_supports_at_large_origin_refuse_composition(make: Any) -> None:
+    a = make(10_000_000.0, 10_000_001.0)
+    b = make(10_000_004.0, 10_000_005.0)
+    assert not a.is_subdomain_of(b)
+    assert not b.is_subdomain_of(a)
+    with pytest.raises(ValueError, match="Label collision"):
+        ProductDomain(a, b)
+    with pytest.raises(ValueError, match="Label collision"):
+        ProductDomain(b, a)
+    assert not a.same_support(make(10_000_000.0, np.nextafter(10_000_001.0, np.inf)))
+    assert make(-0.0, 1.0).same_support(make(0.0, 1.0))
 
 
 @pytest.mark.parametrize(
@@ -90,7 +114,7 @@ def test_traced_support_is_decided_by_identity_never_by_traced_values(
     assert first.same_support(copy)
 
 
-def test_domain_equivalence_scenario_2() -> None:
+def test_planar_geometry_support_identity_ignores_vertex_permutation() -> None:
     points = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -121,6 +145,9 @@ def test_domain_equivalence_scenario_2() -> None:
         phx.geometry.planar_region_from_source(mesh3, recenter=False).compile()
     )
     assert not geom1.same_support(geom3)
+
+
+def test_volume_geometry_support_identity_ignores_vertex_permutation() -> None:
     points = np.array(
         [
             [0.0, 0.0, 0.0],
@@ -160,10 +187,16 @@ def test_domain_equivalence_scenario_2() -> None:
         phx.geometry.mesh_region_from_source(tet_mesh3, recenter=False).compile()
     )
     assert not geom1.same_support(geom3)
+
+
+def test_product_domain_label_collision_equivalent() -> None:
     a = Interval1d(0.0, 1.0)
     b = Interval1d(0.0, 1.0)
     dom = ProductDomain(a, b)
     assert dom.labels == ("x",)
+
+
+def test_product_domain_label_collision_not_equivalent() -> None:
     a = Interval1d(0.0, 1.0)
     b = Interval1d(0.0, 2.0)
     with pytest.raises(ValueError):

@@ -25,7 +25,7 @@ def _piecewise_constant() -> Any:
     )
 
 
-def test_quantum_control_schedule_scenario_1() -> None:
+def test_quantum_control_sampling_applies_iq_carrier_delay_and_support() -> None:
     parameterization = _piecewise_constant()
     line = s.QuantumControlLine(
         parameterization,
@@ -57,6 +57,9 @@ def test_quantum_control_schedule_scenario_1() -> None:
     assert jnp.allclose(result.term_coefficients[:, 0], expected_line)
     assert jnp.allclose(result.term_coefficients[:, 1], -0.2 * expected_line)
     assert result.line_values[0, 0] == 0.0
+
+
+def test_quantum_control_schedule_rejects_incompatible_shapes() -> None:
     parameterization = _piecewise_constant()
     with pytest.raises(ValueError, match="parameter_shape"):
         s.QuantumControlLine(
@@ -77,6 +80,9 @@ def test_quantum_control_schedule_scenario_1() -> None:
             (line,),
             s.LinearQuantumControlTransfer(jnp.eye(2)),
         )
+
+
+def test_sampled_controls_assemble_with_constant_drift() -> None:
     x = jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=jnp.complex128)
     z = jnp.asarray([[1.0, 0.0], [0.0, -1.0]], dtype=jnp.complex128)
     layout = q.HilbertRegisterLayout(("q",), (2,))

@@ -74,7 +74,7 @@ def _batch(value: float, *, source_points: int) -> phx.nn.operator.OperatorBatch
     )
 
 
-def test_operator_input_propagation_scenario_1() -> None:
+def test_input_function_prediction_matches_explicit_ragged_draw_loop() -> None:
     model = _MaskedSourceMeanOperator()
     batches = (_batch(1.0, source_points=2), _batch(3.0, source_points=4))
     stacked = phx.nn.operator.stack_operator_batches(batches, case_axis="input_draw")
@@ -106,6 +106,9 @@ def test_operator_input_propagation_scenario_1() -> None:
         input_variance.field("output").values[prediction.output_mask()],
         1.0,
     )
+
+
+def test_operator_linearized_covariance_preserves_geometry_and_masks() -> None:
     batch = _batch(2.0, source_points=4)
     linearization = phx.nn.operator.training.linearize_operator(
         _MaskedSourceMeanOperator(),
@@ -133,6 +136,9 @@ def test_operator_input_propagation_scenario_1() -> None:
         jnp.asarray(result.exact_variance().data),
         jnp.diag(expected_covariance).reshape((2, 3)),
     )
+
+
+def test_operator_hilbert_covariance_requires_measure_and_stays_operator_valued() -> None:
     unweighted = phx.nn.operator.training.linearize_operator(
         _MaskedSourceMeanOperator(),
         _batch(1.0, source_points=4),

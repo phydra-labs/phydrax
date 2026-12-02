@@ -11,7 +11,7 @@ import pytest
 from phydrax.nn.models import LatentContractionModel, MLP, Separable
 
 
-def test_latent_contraction_minimal_scenario_1() -> None:
+def test_latent_contraction_regular_and_factorwise() -> None:
     for scan in (False, True):
         key = jr.key(0)
         # space model: in_size=2 -> out=latent*out=8
@@ -44,6 +44,9 @@ def test_latent_contraction_minimal_scenario_1() -> None:
         # factor count mismatch
         with pytest.raises(ValueError):
             _ = model((jnp.array([0.1, 0.2]),))
+
+
+def test_separable_wrapper_regular_and_separable() -> None:
     for scan in (False, True):
         key = jr.key(42)
         # Two scalar models for 2D
@@ -63,6 +66,9 @@ def test_latent_contraction_minimal_scenario_1() -> None:
         x2 = jnp.array([0.2, 0.4])
         ys = model((x1, x2))
         assert ys.shape == (2, 2, 2)
+
+
+def test_separable_scan_matches_loop_for_point_and_separable_tuple() -> None:
     latent_size = 3
     out_size = 2
     split_input = 2
@@ -107,6 +113,9 @@ def test_latent_contraction_minimal_scenario_1() -> None:
     y_sep_scan = scan_model((x1, x2))
     assert y_sep_scan.shape == y_sep_loop.shape
     assert jnp.allclose(y_sep_scan, y_sep_loop)
+
+
+def test_separable_scan_falls_back_for_heterogeneous_models() -> None:
     m1 = MLP(
         in_size="scalar",
         out_size=8,

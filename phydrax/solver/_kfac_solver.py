@@ -14,7 +14,7 @@ same frozen realization through `KernelUpdateContext.objective_value`.
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -85,6 +85,8 @@ from ._functional_kernel import (
     resume_functional_kernel_state,
 )
 from ._functional_objective import (
+    _FunctionalObjective,
+    _PreparedObjective,
     evaluate_prepared_objective,
     prepared_data_metrics,
 )
@@ -628,6 +630,157 @@ def _prepare_kfac_setup(
     return _KFACSetup(resume_state, kernel, kernel_state, plan, objective)
 
 
+def _bind_kfac_attempt_planes(
+    self: FunctionalSolver,
+    objective: _FunctionalObjective,
+    attempt_state: TrainingKernelState,
+    epoch: int,
+    term_iteration: Array,
+    term_sample_size: int | None,
+    params: Any,
+    held: Any,
+    training: FunctionalTrainingPlan | None,
+    previous_functions: Any,
+    pseudo_inverse_steps: Sequence[Any],
+    term_multipliers: Any,
+    previous_gradient: Any,
+    /,
+) -> tuple[tuple[int, ...], _PreparedObjective, PreparedFunctionalUpdate | None]:
+    """Freeze the active objective and surrogate for this same addressed native attempt."""
+    sharding_policy = None if training is None else training.sharding
+    if epoch == 0:
+        active_indices = tuple(range(len(self.terms)))
+        term_scale = jnp.asarray(1.0)
+    else:
+        _, active_indices, term_scale = _active_train_terms(
+            self.terms,
+            sample_size=term_sample_size,
+            key=functional_site_key(attempt_state, "term-selection"),
+        )
+    prepared = objective.prepare_training(
+        active_indices,
+        scale=term_scale,
+        evaluation_key=functional_site_key(attempt_state, "evaluation"),
+        sampling_key=functional_site_key(attempt_state, "sampling"),
+        iteration=term_iteration,
+    )
+    if sharding_policy is not None:
+        prepared = sharding_policy.place_prepared(prepared)
+    update = (
+        None
+        if training is None
+        else prepare_functional_update(
+            prepared,
+            params,
+            held,
+            self.enforcement,
+            training=training,
+            previous_functions=previous_functions,
+            pseudo_inverse_steps=pseudo_inverse_steps,
+            term_multipliers=term_multipliers,
+            previous_gradient=previous_gradient,
+        )
+    )
+    return active_indices, prepared, update
+
+
+def _publish_kfac_checkpoint(
+    training: FunctionalTrainingPlan | None,
+    kernel: PreparedTrainingKernel,
+    checkpoint_solver: FunctionalSolver,
+    checkpoint_state: FunctionalTrainingState,
+    /,
+    *,
+    final: bool = False,
+) -> None:
+    """Publish from the owning writer between the two checkpoint synchronization points."""
+    if training is None or training.checkpoint is None:
+        return
+    sharding_policy = training.sharding
+    if sharding_policy is not None:
+        sharding_policy.synchronize(
+            f"functional-kfac-checkpoint-before-{checkpoint_state.progress.update_step}"
+        )
+    if sharding_policy is None or sharding_policy.is_primary_process:
+        save_functional_training_checkpoint(
+            training.checkpoint.path,
+            kernel,
+            checkpoint_solver,
+            checkpoint_state,
+            training,
+            final=final,
+        )
+    if sharding_policy is not None:
+        sharding_policy.synchronize(
+            f"functional-kfac-checkpoint-after-{checkpoint_state.progress.update_step}"
+        )
+
+
+def _observe_kfac_update_terms(
+    self: FunctionalSolver,
+    objective: _FunctionalObjective,
+    prepared: _PreparedObjective,
+    attempt_state: TrainingKernelState,
+    params: Any,
+    held: Any,
+    term_iteration: Array,
+    active_indices: tuple[int, ...],
+    log_terms: bool,
+    /,
+) -> tuple[Array, tuple[dict[str, Any], ...], Array, tuple[dict[str, Any], ...]]:
+    """Observe the executed objective and held-out terms without altering selection."""
+    train_terms = jnp.zeros((len(self.terms),), dtype=jnp.float64)
+    train_data_metrics = tuple({} for _ in self.terms)
+    eval_terms = jnp.zeros((len(self.evaluation_terms),), dtype=jnp.float64)
+    eval_data_metrics = tuple({} for _ in self.evaluation_terms)
+    if log_terms:
+        evaluation_functions = eqx.combine(params, held)
+        active_values = evaluate_prepared_objective(
+            prepared,
+            evaluation_functions,
+            include_model_losses=False,
+        ).term_values
+        train_terms = _expanded_train_terms(
+            active_values,
+            active_term_indices=active_indices,
+            num_terms=len(self.terms),
+        )
+        active_metrics = prepared_data_metrics(
+            prepared,
+            evaluation_functions,
+        )
+        expanded_metrics = [{} for _ in self.terms]
+        for term_index, term_metrics in zip(
+            active_indices,
+            active_metrics,
+            strict=True,
+        ):
+            expanded_metrics[term_index] = term_metrics
+        collocation_metrics = objective.collocation_data_metrics()
+        train_data_metrics = tuple(
+            data_metrics | adaptive_metrics
+            for data_metrics, adaptive_metrics in zip(
+                expanded_metrics,
+                collocation_metrics,
+                strict=True,
+            )
+        )
+        prepared_evaluation = objective.prepare_evaluation(
+            key=functional_site_key(attempt_state, "report-evaluation"),
+            iteration=term_iteration,
+        )
+        eval_terms = evaluate_prepared_objective(
+            prepared_evaluation,
+            evaluation_functions,
+            include_model_losses=False,
+        ).term_values
+        eval_data_metrics = prepared_data_metrics(
+            prepared_evaluation,
+            evaluation_functions,
+        )
+    return train_terms, train_data_metrics, eval_terms, eval_data_metrics
+
+
 def solve_kfac(
     self: FunctionalSolver,
     *,
@@ -673,7 +826,6 @@ def solve_kfac(
     kernel_state = setup.kernel_state
     plan = setup.plan
     objective = setup.objective
-    sharding_policy = None if training is None else training.sharding
     _, held = functional_lanes(
         kernel_state.parameters, kernel_state.model_state, kernel.fixed
     )
@@ -798,32 +950,6 @@ def solve_kfac(
             resumed_from_step=start_step,
         )
 
-    def publish_checkpoint(
-        checkpoint_solver: FunctionalSolver,
-        checkpoint_state: FunctionalTrainingState,
-        *,
-        final: bool = False,
-    ) -> None:
-        if training is None or training.checkpoint is None:
-            return
-        if sharding_policy is not None:
-            sharding_policy.synchronize(
-                f"functional-kfac-checkpoint-before-{checkpoint_state.progress.update_step}"
-            )
-        if sharding_policy is None or sharding_policy.is_primary_process:
-            save_functional_training_checkpoint(
-                training.checkpoint.path,
-                kernel,
-                checkpoint_solver,
-                checkpoint_state,
-                training,
-                final=final,
-            )
-        if sharding_policy is not None:
-            sharding_policy.synchronize(
-                f"functional-kfac-checkpoint-after-{checkpoint_state.progress.update_step}"
-            )
-
     tensorboard_context = (
         TensorBoardLogger(tensorboard_log_dir)
         if tensorboard_log_dir is not None
@@ -867,38 +993,20 @@ def solve_kfac(
                 jax.block_until_ready(objective)
                 refresh_wall_time += time.perf_counter() - refresh_started
 
-            if epoch == 0:
-                active_indices = tuple(range(len(self.terms)))
-                term_scale = jnp.asarray(1.0)
-            else:
-                _, active_indices, term_scale = _active_train_terms(
-                    self.terms,
-                    sample_size=term_sample_size,
-                    key=functional_site_key(attempt_state, "term-selection"),
-                )
-            prepared = objective.prepare_training(
-                active_indices,
-                scale=term_scale,
-                evaluation_key=functional_site_key(attempt_state, "evaluation"),
-                sampling_key=functional_site_key(attempt_state, "sampling"),
-                iteration=term_iteration,
-            )
-            if sharding_policy is not None:
-                prepared = sharding_policy.place_prepared(prepared)
-            update = (
-                None
-                if training is None
-                else prepare_functional_update(
-                    prepared,
-                    params,
-                    held,
-                    self.enforcement,
-                    training=training,
-                    previous_functions=previous_functions,
-                    pseudo_inverse_steps=pseudo_inverse_steps,
-                    term_multipliers=term_multipliers,
-                    previous_gradient=previous_gradient,
-                )
+            active_indices, prepared, update = _bind_kfac_attempt_planes(
+                self,
+                objective,
+                attempt_state,
+                epoch,
+                term_iteration,
+                term_sample_size,
+                params,
+                held,
+                training,
+                previous_functions,
+                pseudo_inverse_steps,
+                term_multipliers,
+                previous_gradient,
             )
             if (
                 update is not None
@@ -1014,56 +1122,20 @@ def solve_kfac(
             session_step = session is not None and update_step % session_every_ == 0
             report_step = log_step or tensorboard_step or session_step
             elapsed = time.perf_counter() - iteration_started
-            train_terms = jnp.zeros((len(self.terms),), dtype=jnp.float64)
-            train_data_metrics = tuple({} for _ in self.terms)
-            eval_terms = jnp.zeros((len(self.evaluation_terms),), dtype=jnp.float64)
-            eval_data_metrics = tuple({} for _ in self.evaluation_terms)
-            if log_terms and report_step:
-                evaluation_functions = eqx.combine(params, held)
-                active_values = evaluate_prepared_objective(
-                    prepared,
-                    evaluation_functions,
-                    include_model_losses=False,
-                ).term_values
-                train_terms = _expanded_train_terms(
-                    active_values,
-                    active_term_indices=active_indices,
-                    num_terms=len(self.terms),
-                )
-                active_metrics = prepared_data_metrics(
-                    prepared,
-                    evaluation_functions,
-                )
-                expanded_metrics = [{} for _ in self.terms]
-                for term_index, term_metrics in zip(
-                    active_indices,
-                    active_metrics,
-                    strict=True,
-                ):
-                    expanded_metrics[term_index] = term_metrics
-                collocation_metrics = objective.collocation_data_metrics()
-                train_data_metrics = tuple(
-                    data_metrics | adaptive_metrics
-                    for data_metrics, adaptive_metrics in zip(
-                        expanded_metrics,
-                        collocation_metrics,
-                        strict=True,
+            if report_step:
+                train_terms, train_data_metrics, eval_terms, eval_data_metrics = (
+                    _observe_kfac_update_terms(
+                        self,
+                        objective,
+                        prepared,
+                        attempt_state,
+                        params,
+                        held,
+                        term_iteration,
+                        active_indices,
+                        log_terms,
                     )
                 )
-                prepared_evaluation = objective.prepare_evaluation(
-                    key=functional_site_key(attempt_state, "report-evaluation"),
-                    iteration=term_iteration,
-                )
-                eval_terms = evaluate_prepared_objective(
-                    prepared_evaluation,
-                    evaluation_functions,
-                    include_model_losses=False,
-                ).term_values
-                eval_data_metrics = prepared_data_metrics(
-                    prepared_evaluation,
-                    evaluation_functions,
-                )
-            if report_step:
                 optimizer_metrics: dict[str, Any] = {
                     "optimizer/kfac/cg_iterations_max": metrics.cg_iterations_max,
                     "optimizer/kfac/cg_relative_residual_max": (
@@ -1139,7 +1211,9 @@ def solve_kfac(
                     checkpoint_state,
                     is_leaf=lambda value: value is None,
                 )
-                publish_checkpoint(checkpoint_solver, checkpoint_state)
+                _publish_kfac_checkpoint(
+                    training, kernel, checkpoint_solver, checkpoint_state
+                )
             if control.stop_requested:
                 break
             if signal_guard.stop_requested:
@@ -1182,7 +1256,7 @@ def solve_kfac(
             is_leaf=lambda value: value is None,
         )
         if training.checkpoint is not None and training.checkpoint.save_final:
-            publish_checkpoint(result, training_state, final=True)
+            _publish_kfac_checkpoint(training, kernel, result, training_state, final=True)
     objective_plane_diagnostics: dict[str, Any] = {}
     if update is not None:
         objective_plane_diagnostics = {

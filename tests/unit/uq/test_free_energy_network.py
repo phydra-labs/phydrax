@@ -19,7 +19,7 @@ def _edge(source: Any, destination: Any, value: Any, variance: Any, index: Any) 
     )
 
 
-def test_free_energy_network_scenario_1() -> None:
+def test_network_gls_consumes_full_joint_covariance_and_reports_cycle_closure() -> None:
     observations = (
         _edge("a", "b", 1.0, 0.04, 0),
         _edge("b", "c", 2.0, 0.09, 1),
@@ -39,6 +39,9 @@ def test_free_energy_network_scenario_1() -> None:
     assert result.cycle_matrix.shape == (1, 3)
     np.testing.assert_allclose(result.cycle_residuals, 0.0, atol=1.0e-12)
     assert bool(result.successful)
+
+
+def test_network_cycle_residual_retains_inconsistent_edge_evidence() -> None:
     observations = (
         _edge("a", "b", 1.0, 0.04, 0),
         _edge("b", "c", 2.0, 0.04, 1),
@@ -60,6 +63,9 @@ def test_free_energy_network_scenario_1() -> None:
     assert int(result.statistical_status) & int(
         phx.uq.FreeEnergyStatus.CYCLE_INCONSISTENT
     )
+
+
+def test_network_refuses_marginal_variances_when_joint_covariance_is_unknown() -> None:
     observations = (
         _edge("a", "b", 1.0, 0.04, 0),
         _edge("b", "c", 2.0, 0.09, 1),
@@ -69,6 +75,11 @@ def test_free_energy_network_scenario_1() -> None:
         plan.analyze(observations)
     with pytest.raises(ValueError, match="diagonal"):
         plan.analyze(observations, joint_covariance=jnp.eye(2))
+
+
+def test_shared_result_influences_supply_joint_edge_covariance_without_independence_assumption() -> (
+    None
+):
     covariance = jnp.asarray(
         [
             [0.0, 0.0, 0.0],

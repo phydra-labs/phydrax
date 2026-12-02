@@ -184,7 +184,6 @@ def test_fidelity_contracts() -> None:
     assert not prepared.target_only_case_ids
     assert all(
         record.identities["target_fidelity_id"] == "high"
-        # ty: ignore[not-iterable]
         for record in prepared.dataset.provenance
     )
 

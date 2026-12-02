@@ -6,6 +6,7 @@ from __future__ import annotations
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import jax.numpy as jnp
 import numpy as np
@@ -332,6 +333,267 @@ def fit_restricted_nucleotide_mechanics(
 ) -> NucleotideMechanicsAssessment:
     """Fit conditioned local offsets and propagate their covariance to locked rows."""
 
+    names, selected, missing = _admit_mechanical_observations(
+        calibration,
+        locked,
+        parameter_names,
+        fitted_parameter_indices,
+        thermal_reference,
+        structural_reference,
+        maximum_standardized_rms,
+        campaign,
+        relative_rank_tolerance,
+        maximum_condition_number,
+    )
+    calibration_sensitivity = np.asarray(calibration.parameter_sensitivities)[
+        ..., selected
+    ]
+    calibration_error = np.asarray(calibration.standard_errors)
+    design = (calibration_sensitivity / calibration_error[..., None]).reshape(
+        -1, len(selected)
+    )
+    target = (
+        (
+            np.asarray(calibration.observed_response)
+            - np.asarray(calibration.baseline_response)
+        )
+        / calibration_error
+    ).reshape(-1)
+    singular_values = np.linalg.svd(design, compute_uv=False)
+    singular_floor = relative_rank_tolerance * singular_values[0]
+    rank = int(np.count_nonzero(singular_values > singular_floor))
+    condition_number = (
+        float(singular_values[0] / singular_values[-1])
+        if singular_values[-1] > 0.0
+        else math.inf
+    )
+    identified = (
+        rank == len(selected)
+        and math.isfinite(condition_number)
+        and condition_number <= maximum_condition_number
+    )
+    offsets, _, _, _ = np.linalg.lstsq(design, target, rcond=relative_rank_tolerance)
+    locked_sensitivity = np.asarray(locked.parameter_sensitivities)[..., selected]
+    locked_prediction = np.asarray(locked.baseline_response) + ein.contract(
+        "rop,p->ro", locked_sensitivity, offsets
+    )
+    parameter_covariance = None
+    prediction_standard_errors = None
+    total_locked_errors = np.asarray(locked.standard_errors)
+    if identified:
+        information = design.T @ design
+        covariance = np.linalg.solve(
+            information, np.eye(len(selected), dtype=information.dtype)
+        )
+        if np.all(np.isfinite(covariance)):
+            prediction_variance = ein.contract(
+                "rop,pq,roq->ro",
+                locked_sensitivity,
+                covariance,
+                locked_sensitivity,
+            )
+            prediction_variance = np.maximum(prediction_variance, 0.0)
+            prediction_standard_errors = np.sqrt(prediction_variance)
+            total_locked_errors = np.sqrt(total_locked_errors**2 + prediction_variance)
+            parameter_covariance = covariance
+        else:
+            missing.append("parameter-covariance")
+    else:
+        missing.append("parameter-identifiability")
+    residuals = (
+        locked_prediction - np.asarray(locked.observed_response)
+    ) / total_locked_errors
+    force_rms = _macro_rms(residuals, locked.independent_unit_ids, 0)
+    twist_rms = _macro_rms(residuals, locked.independent_unit_ids, 1)
+    failed = _mechanical_observation_failures(
+        calibration,
+        locked,
+        locked_prediction,
+        force_rms,
+        twist_rms,
+        maximum_standardized_rms,
+    )
+    missing_tuple = tuple(sorted(set(missing)))
+    failed_tuple = tuple(sorted(set(failed)))
+    fit_id = canonical_fingerprint(
+        {
+            "kind": "restricted-nucleotide-mechanics-fit",
+            "model": calibration.model_id,
+            "campaign": campaign.campaign_id,
+            "calibration": calibration.response_id,
+            "parameter_names": names,
+            "fitted_indices": selected,
+            "offsets": array_tree_fingerprint(offsets),
+            "parameter_covariance": (
+                None
+                if parameter_covariance is None
+                else array_tree_fingerprint(parameter_covariance)
+            ),
+            "relative_rank_tolerance": relative_rank_tolerance,
+            "maximum_condition_number": maximum_condition_number,
+        }
+    )
+    prediction_id = canonical_fingerprint(
+        {
+            "kind": "locked-nucleotide-mechanics-prediction",
+            "fit": fit_id,
+            "locked": locked.response_id,
+            "values": array_tree_fingerprint(locked_prediction),
+            "standard_errors": (
+                None
+                if prediction_standard_errors is None
+                else array_tree_fingerprint(prediction_standard_errors)
+            ),
+        }
+    )
+    support = _mechanical_observation_support(locked, fit_id, prediction_id)
+    assessment_id = canonical_fingerprint(
+        {
+            "kind": "restricted-nucleotide-mechanics-assessment",
+            "campaign": campaign.campaign_id,
+            "campaign_criteria_ids": campaign.criteria_ids,
+            "calibration": calibration.response_id,
+            "locked": locked.response_id,
+            "model": calibration.model_id,
+            "fit": fit_id,
+            "prediction": prediction_id,
+            "capability": support.capability,
+            "observable_ids": support.observable_ids,
+            "condition_domain_ids": support.condition_domain_ids,
+            "support_attributes": support.attributes,
+            "parameter_names": names,
+            "fitted_indices": selected,
+            "offsets": array_tree_fingerprint(offsets),
+            "parameter_covariance": (
+                None
+                if parameter_covariance is None
+                else array_tree_fingerprint(parameter_covariance)
+            ),
+            "locked_prediction_standard_errors": (
+                None
+                if prediction_standard_errors is None
+                else array_tree_fingerprint(prediction_standard_errors)
+            ),
+            "singular_values": array_tree_fingerprint(singular_values),
+            "rank": rank,
+            "condition_number": condition_number,
+            "relative_rank_tolerance": relative_rank_tolerance,
+            "maximum_condition_number": maximum_condition_number,
+            "force_rms": force_rms,
+            "twist_rms": twist_rms,
+            "missing": missing_tuple,
+            "failed": failed_tuple,
+            "threshold": maximum_standardized_rms,
+        }
+    )
+    return NucleotideMechanicsAssessment(
+        tuple(names[index] for index in selected),
+        jnp.asarray(offsets),
+        None if parameter_covariance is None else jnp.asarray(parameter_covariance),
+        jnp.asarray(locked_prediction),
+        (
+            None
+            if prediction_standard_errors is None
+            else jnp.asarray(prediction_standard_errors)
+        ),
+        force_rms,
+        twist_rms,
+        jnp.asarray(singular_values),
+        rank,
+        condition_number,
+        relative_rank_tolerance,
+        maximum_condition_number,
+        campaign.campaign_id,
+        campaign.criteria_ids,
+        calibration.model_id,
+        fit_id,
+        prediction_id,
+        support.capability,
+        support.observable_ids,
+        support.condition_domain_ids,
+        support.attributes,
+        missing_tuple,
+        failed_tuple,
+        assessment_id,
+    )
+
+
+class _MechanicalObservationSupport(NamedTuple):
+    capability: str
+    observable_ids: tuple[str, ...]
+    condition_domain_ids: tuple[str, ...]
+    attributes: tuple[tuple[str, str], ...]
+
+
+def _mechanical_observation_support(
+    locked: NucleotideMechanicalResponseData, fit_id: str, prediction_id: str
+) -> _MechanicalObservationSupport:
+    support_attributes = tuple(
+        sorted(
+            {
+                "construct_id": locked.construct_id,
+                "fit_id": fit_id,
+                "force_unit_id": locked.force_unit.unit_id,
+                "model_id": locked.model_id,
+                "parameter_manifest_id": locked.parameter_manifest_id,
+                "prediction_id": prediction_id,
+                "response_id": locked.response_id,
+                "twist_unit_id": locked.twist_unit.unit_id,
+            }.items()
+        )
+    )
+    return _MechanicalObservationSupport(
+        "nucleotide-mechanics",
+        (locked.response_id,),
+        tuple(sorted(set(locked.condition_ids))),
+        support_attributes,
+    )
+
+
+def _mechanical_observation_failures(
+    calibration: NucleotideMechanicalResponseData,
+    locked: NucleotideMechanicalResponseData,
+    locked_prediction: np.ndarray,
+    force_rms: float,
+    twist_rms: float,
+    maximum_standardized_rms: float,
+) -> list[str]:
+    failed = []
+    if set(calibration.case_ids) & set(locked.case_ids):
+        failed.append("case-id-leakage")
+    calibration_lineage = {
+        *calibration.source_row_ids,
+        *(parent for values in calibration.parent_case_ids for parent in values),
+    }
+    locked_lineage = {
+        *locked.source_row_ids,
+        *(parent for values in locked.parent_case_ids for parent in values),
+    }
+    if calibration_lineage & locked_lineage:
+        failed.append("source-row-ancestry-leakage")
+    if set(calibration.independent_unit_ids) & set(locked.independent_unit_ids):
+        failed.append("independent-unit-leakage")
+    if not np.all(np.isfinite(locked_prediction)):
+        failed.append("nonfinite-locked-prediction")
+    if force_rms > maximum_standardized_rms:
+        failed.append("force-macro-standardized-rms")
+    if twist_rms > maximum_standardized_rms:
+        failed.append("twist-macro-standardized-rms")
+    return failed
+
+
+def _admit_mechanical_observations(
+    calibration: NucleotideMechanicalResponseData,
+    locked: NucleotideMechanicalResponseData,
+    parameter_names: tuple[str, ...],
+    fitted_parameter_indices: tuple[int, ...],
+    thermal_reference: ReferenceArtifactManifest | None,
+    structural_reference: ReferenceArtifactManifest | None,
+    maximum_standardized_rms: float,
+    campaign: ScientificCampaign,
+    relative_rank_tolerance: float,
+    maximum_condition_number: float,
+) -> tuple[tuple[str, ...], tuple[int, ...], list[str]]:
     if not isinstance(calibration, NucleotideMechanicalResponseData) or not isinstance(
         locked, NucleotideMechanicalResponseData
     ):
@@ -426,206 +688,7 @@ def fit_restricted_nucleotide_mechanics(
                 f"{label}:rights:{reason}"
                 for reason in reference.rights_refusal_reasons(training_use=True)
             )
-    calibration_sensitivity = np.asarray(calibration.parameter_sensitivities)[
-        ..., selected
-    ]
-    calibration_error = np.asarray(calibration.standard_errors)
-    design = (calibration_sensitivity / calibration_error[..., None]).reshape(
-        -1, len(selected)
-    )
-    target = (
-        (
-            np.asarray(calibration.observed_response)
-            - np.asarray(calibration.baseline_response)
-        )
-        / calibration_error
-    ).reshape(-1)
-    singular_values = np.linalg.svd(design, compute_uv=False)
-    singular_floor = relative_rank_tolerance * singular_values[0]
-    rank = int(np.count_nonzero(singular_values > singular_floor))
-    condition_number = (
-        float(singular_values[0] / singular_values[-1])
-        if singular_values[-1] > 0.0
-        else math.inf
-    )
-    identified = (
-        rank == len(selected)
-        and math.isfinite(condition_number)
-        and condition_number <= maximum_condition_number
-    )
-    offsets, _, _, _ = np.linalg.lstsq(design, target, rcond=relative_rank_tolerance)
-    locked_sensitivity = np.asarray(locked.parameter_sensitivities)[..., selected]
-    locked_prediction = np.asarray(locked.baseline_response) + ein.contract(
-        "rop,p->ro", locked_sensitivity, offsets
-    )
-    parameter_covariance = None
-    prediction_standard_errors = None
-    total_locked_errors = np.asarray(locked.standard_errors)
-    if identified:
-        information = design.T @ design
-        covariance = np.linalg.solve(
-            information, np.eye(len(selected), dtype=information.dtype)
-        )
-        if np.all(np.isfinite(covariance)):
-            prediction_variance = ein.contract(
-                "rop,pq,roq->ro",
-                locked_sensitivity,
-                covariance,
-                locked_sensitivity,
-            )
-            prediction_variance = np.maximum(prediction_variance, 0.0)
-            prediction_standard_errors = np.sqrt(prediction_variance)
-            total_locked_errors = np.sqrt(total_locked_errors**2 + prediction_variance)
-            parameter_covariance = covariance
-        else:
-            missing.append("parameter-covariance")
-    else:
-        missing.append("parameter-identifiability")
-    residuals = (
-        locked_prediction - np.asarray(locked.observed_response)
-    ) / total_locked_errors
-    force_rms = _macro_rms(residuals, locked.independent_unit_ids, 0)
-    twist_rms = _macro_rms(residuals, locked.independent_unit_ids, 1)
-    failed = []
-    if set(calibration.case_ids) & set(locked.case_ids):
-        failed.append("case-id-leakage")
-    calibration_lineage = {
-        *calibration.source_row_ids,
-        *(parent for values in calibration.parent_case_ids for parent in values),
-    }
-    locked_lineage = {
-        *locked.source_row_ids,
-        *(parent for values in locked.parent_case_ids for parent in values),
-    }
-    if calibration_lineage & locked_lineage:
-        failed.append("source-row-ancestry-leakage")
-    if set(calibration.independent_unit_ids) & set(locked.independent_unit_ids):
-        failed.append("independent-unit-leakage")
-    if not np.all(np.isfinite(locked_prediction)):
-        failed.append("nonfinite-locked-prediction")
-    if force_rms > maximum_standardized_rms:
-        failed.append("force-macro-standardized-rms")
-    if twist_rms > maximum_standardized_rms:
-        failed.append("twist-macro-standardized-rms")
-    missing_tuple = tuple(sorted(set(missing)))
-    failed_tuple = tuple(sorted(set(failed)))
-    fit_id = canonical_fingerprint(
-        {
-            "kind": "restricted-nucleotide-mechanics-fit",
-            "model": calibration.model_id,
-            "campaign": campaign.campaign_id,
-            "calibration": calibration.response_id,
-            "parameter_names": names,
-            "fitted_indices": selected,
-            "offsets": array_tree_fingerprint(offsets),
-            "parameter_covariance": (
-                None
-                if parameter_covariance is None
-                else array_tree_fingerprint(parameter_covariance)
-            ),
-            "relative_rank_tolerance": relative_rank_tolerance,
-            "maximum_condition_number": maximum_condition_number,
-        }
-    )
-    prediction_id = canonical_fingerprint(
-        {
-            "kind": "locked-nucleotide-mechanics-prediction",
-            "fit": fit_id,
-            "locked": locked.response_id,
-            "values": array_tree_fingerprint(locked_prediction),
-            "standard_errors": (
-                None
-                if prediction_standard_errors is None
-                else array_tree_fingerprint(prediction_standard_errors)
-            ),
-        }
-    )
-    capability_name = "nucleotide-mechanics"
-    observable_ids = (locked.response_id,)
-    condition_domain_ids = tuple(sorted(set(locked.condition_ids)))
-    support_attributes = tuple(
-        sorted(
-            {
-                "construct_id": locked.construct_id,
-                "fit_id": fit_id,
-                "force_unit_id": locked.force_unit.unit_id,
-                "model_id": locked.model_id,
-                "parameter_manifest_id": locked.parameter_manifest_id,
-                "prediction_id": prediction_id,
-                "response_id": locked.response_id,
-                "twist_unit_id": locked.twist_unit.unit_id,
-            }.items()
-        )
-    )
-    assessment_id = canonical_fingerprint(
-        {
-            "kind": "restricted-nucleotide-mechanics-assessment",
-            "campaign": campaign.campaign_id,
-            "campaign_criteria_ids": campaign.criteria_ids,
-            "calibration": calibration.response_id,
-            "locked": locked.response_id,
-            "model": calibration.model_id,
-            "fit": fit_id,
-            "prediction": prediction_id,
-            "capability": capability_name,
-            "observable_ids": observable_ids,
-            "condition_domain_ids": condition_domain_ids,
-            "support_attributes": support_attributes,
-            "parameter_names": names,
-            "fitted_indices": selected,
-            "offsets": array_tree_fingerprint(offsets),
-            "parameter_covariance": (
-                None
-                if parameter_covariance is None
-                else array_tree_fingerprint(parameter_covariance)
-            ),
-            "locked_prediction_standard_errors": (
-                None
-                if prediction_standard_errors is None
-                else array_tree_fingerprint(prediction_standard_errors)
-            ),
-            "singular_values": array_tree_fingerprint(singular_values),
-            "rank": rank,
-            "condition_number": condition_number,
-            "relative_rank_tolerance": relative_rank_tolerance,
-            "maximum_condition_number": maximum_condition_number,
-            "force_rms": force_rms,
-            "twist_rms": twist_rms,
-            "missing": missing_tuple,
-            "failed": failed_tuple,
-            "threshold": maximum_standardized_rms,
-        }
-    )
-    return NucleotideMechanicsAssessment(
-        tuple(names[index] for index in selected),
-        jnp.asarray(offsets),
-        None if parameter_covariance is None else jnp.asarray(parameter_covariance),
-        jnp.asarray(locked_prediction),
-        (
-            None
-            if prediction_standard_errors is None
-            else jnp.asarray(prediction_standard_errors)
-        ),
-        force_rms,
-        twist_rms,
-        jnp.asarray(singular_values),
-        rank,
-        condition_number,
-        relative_rank_tolerance,
-        maximum_condition_number,
-        campaign.campaign_id,
-        campaign.criteria_ids,
-        calibration.model_id,
-        fit_id,
-        prediction_id,
-        capability_name,
-        observable_ids,
-        condition_domain_ids,
-        support_attributes,
-        missing_tuple,
-        failed_tuple,
-        assessment_id,
-    )
+    return names, selected, missing
 
 
 __all__ = [

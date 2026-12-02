@@ -46,7 +46,7 @@ def _data(clean: Any, *, mask: Any = None, independent: Any = True) -> Any:
     )
 
 
-def test_denoising_score_matching_scenario_1() -> None:
+def test_exact_conditional_score_has_zero_denoising_objective() -> None:
     for process in [
         phx.stochastic.VariancePreservingDiffusion(2, beta_minimum=0.2, beta_maximum=2.0),
         phx.stochastic.VarianceExplodingDiffusion(
@@ -73,6 +73,9 @@ def test_denoising_score_matching_scenario_1() -> None:
         assert diagnostics.objective < 1e-24
         assert compiled < 1e-24
         assert jnp.isfinite(diagnostics.objective_standard_error)
+
+
+def test_denoising_weighting_changes_only_declared_node_weights() -> None:
     process = phx.stochastic.VariancePreservingDiffusion(1)
     clean = jnp.zeros((32, 1))
     score = _score_function(_ZeroScore(), process)
@@ -92,6 +95,9 @@ def test_denoising_score_matching_scenario_1() -> None:
         assert diagnostics.weighting == weighting
         assert diagnostics.minimum_objective_weight > 0.0
     assert not jnp.allclose(jnp.asarray(objectives), objectives[0])
+
+
+def test_denoising_masks_invalid_samples_and_rejects_empty_mass() -> None:
     process = phx.stochastic.VariancePreservingDiffusion(1)
     clean = jnp.asarray([[0.0], [jnp.nan], [1.0]])
     score = _score_function(_ZeroScore(), process)
@@ -115,6 +121,9 @@ def test_denoising_score_matching_scenario_1() -> None:
         (ValueError, eqx.EquinoxRuntimeError), match="no finite positive mass"
     ):
         empty.loss({"score": score}, key=jr.key(6))
+
+
+def test_denoising_rejects_zero_noise_endpoint_and_wrong_score_shape() -> None:
     process = phx.stochastic.VariancePreservingDiffusion(1)
     with pytest.raises(ValueError, match="strictly positive"):
         phx.terms.DenoisingScoreMatchingTerm(

@@ -147,7 +147,7 @@ def _invariants(system: Any, state: Any) -> Any:
     )
 
 
-def test_reacting_advance_scenario_1() -> None:
+def test_balance_law_chemistry_advances_and_conserves_invariants() -> None:
     system, mechanism, runtime, conserved = _problem()
     balance = _balance(runtime, mechanism, integration="explicit-subcycled", subcycles=16)
     result = _advance(balance, runtime, conserved, 0.05)
@@ -163,6 +163,9 @@ def test_reacting_advance_scenario_1() -> None:
         _invariants(system, conserved), _invariants(system, after), strict=True
     ):
         np.testing.assert_allclose(advanced, before, rtol=2.0e-6, atol=2.0e-6)
+
+
+def test_stiff_trapezoid_chemistry_step_preserves_nonnegative_species() -> None:
     system, mechanism, runtime, conserved = _problem(rate=20.0)
     balance = _balance(
         runtime,
@@ -187,6 +190,9 @@ def test_reacting_advance_scenario_1() -> None:
         rtol=8 * np.finfo(conserved.dtype).eps,
         atol=0.0,
     )
+
+
+def test_failed_explicit_chemistry_step_rolls_back_balance_state() -> None:
     _, mechanism, runtime, conserved = _problem(rate=1.0e6)
     balance = _balance(runtime, mechanism, integration="explicit-subcycled", subcycles=1)
     initialized = runtime.initialize_state(conserved, 0.0, 0.01)

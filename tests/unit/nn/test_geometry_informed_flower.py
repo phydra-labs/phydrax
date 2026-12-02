@@ -92,7 +92,7 @@ def _point_batch(
     )
 
 
-def test_geometry_informed_flower_scenario_1() -> None:
+def test_geometry_informed_flower_runs_jit_and_has_finite_gradients() -> None:
     model = _model(key=jr.key(1))
     batch = _point_batch()
 
@@ -109,6 +109,9 @@ def test_geometry_informed_flower_scenario_1() -> None:
     assert jnp.isfinite(loss)
     assert gradient_leaves
     assert all(jnp.all(jnp.isfinite(leaf)) for leaf in gradient_leaves)
+
+
+def test_geometry_informed_flower_enforces_end_to_end_conservation() -> None:
     query_weights = jnp.array([0.1, 0.2, 0.25, 0.25, 0.2])
     query_mask = jnp.array([True, True, False, True, True])
     batch = _point_batch(query_weights=query_weights, query_mask=query_mask)
@@ -128,6 +131,9 @@ def test_geometry_informed_flower_scenario_1() -> None:
     missing_query_measure = _point_batch()
     with pytest.raises(ValueError, match="explicit query quadrature"):
         model(missing_query_measure)
+
+
+def test_geometry_informed_flower_projects_explicit_hard_latent_support() -> None:
     for support_kind in ("occupancy", "sdf"):
         nodes = (jnp.arange(8, dtype="float64") + 0.5) / 8.0
         sdf = jnp.abs(nodes - 0.5) - 0.3
@@ -173,6 +179,9 @@ def test_geometry_informed_flower_scenario_1() -> None:
             diagnostics.processor, phx.nn.operator.architectures.FlowerDiagnostics
         )
         assert len(diagnostics.processor.blocks) == 3
+
+
+def test_geometry_informed_flower_propagates_case_conditions_and_diagnostics() -> None:
     condition = jnp.array([[0.0], [1.0]])
     batch = _point_batch(cases=2, condition=condition)
     model = _model(
@@ -194,6 +203,9 @@ def test_geometry_informed_flower_scenario_1() -> None:
     )
     assert diagnostics.processor.level_shapes == ((8,),)
     assert jnp.allclose(model(batch), output)
+
+
+def test_latent_inverse_distance_support_reproduces_constant_fields_far_away() -> None:
     nodes = (jnp.arange(8, dtype="float64") + 0.5) / 8.0
     support_coordinates = (100.0 + jnp.arange(8, dtype="float64"))[:, None]
     batch = phx.nn.operator.OperatorBatch(

@@ -62,7 +62,7 @@ def _case(*, geometry_ad: Any = "piecewise") -> Any:
     return compiled, arguments, initial, mesh
 
 
-def test_mpm_rollout_scenario_1() -> None:
+def test_mpm_retention_modes_have_identical_final_state() -> None:
     compiled, arguments, initial, mesh = _case()
     trajectory = phx.solver.ScheduledMPMRolloutPlan(
         compiled.dynamics, mesh, retention="trajectory"
@@ -86,6 +86,9 @@ def test_mpm_rollout_scenario_1() -> None:
             jax.tree.leaves(reference), jax.tree.leaves(candidate), strict=True
         ):
             np.testing.assert_allclose(left, right, rtol=1e-12, atol=1e-12)
+
+
+def test_piecewise_gradient_report_matches_jvp_vjp_and_finite_difference() -> None:
     compiled, arguments, initial, mesh = _case(geometry_ad="piecewise")
     plan = phx.solver.ScheduledMPMRolloutPlan(
         compiled.dynamics,
@@ -106,6 +109,9 @@ def test_mpm_rollout_scenario_1() -> None:
     assert bool(report.branch_matched)
     assert report.jvp_vjp_residual < 1e-9
     assert report.finite_difference_residual < 1e-6
+
+
+def test_frozen_gradient_report_does_not_claim_ordinary_finite_difference() -> None:
     compiled, arguments, initial, mesh = _case(geometry_ad="frozen")
     plan = phx.solver.ScheduledMPMRolloutPlan(compiled.dynamics, mesh)
     particle_direction, argument_direction = _directions(initial)

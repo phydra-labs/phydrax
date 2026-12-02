@@ -1422,8 +1422,13 @@ class PeriodicMeshTopology(StrictModule, NonTrainableState):
             raise TypeError("actual_geometry must be CellGeometrySpec or None.")
         if actual_mesh is not None and not isinstance(actual_mesh, CellMesh):
             raise TypeError("actual_mesh must be CellMesh or None.")
-        if actual_mesh is not None and actual_geometry is None:
-            raise ValueError("An actual periodic mesh requires its coordinate geometry.")
+        actual_endpoint = None
+        if actual_mesh is not None:
+            if actual_geometry is None:
+                raise ValueError(
+                    "An actual periodic mesh requires its coordinate geometry."
+                )
+            actual_endpoint = (actual_mesh, actual_geometry)
         stored.validate_restored()
         dimension = stored.topological_dimension
         if (
@@ -1440,7 +1445,8 @@ class PeriodicMeshTopology(StrictModule, NonTrainableState):
             )
             if exact_coordinate_source.source_map_id != stored.coordinate_source_map_id:
                 raise ValueError("Stored periodic exact coordinate witness changed.")
-        if actual_mesh is not None:
+        if actual_endpoint is not None:
+            actual_mesh, actual_geometry = actual_endpoint
             from ..geometry._mesh_certificates import _same_tree_content
 
             actual_periodic = actual_mesh.periodic_topology
@@ -1465,7 +1471,6 @@ class PeriodicMeshTopology(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Actual periodic mesh differs from its lifted source or quotient."
                 )
-            assert actual_geometry is not None
             actual_periodic.require_exact_geometry(actual_mesh, actual_geometry)
         elif (
             actual_geometry is not None
@@ -1475,14 +1480,13 @@ class PeriodicMeshTopology(StrictModule, NonTrainableState):
             raise ValueError(
                 "Exact-witness periodic geometry reproof requires its actual periodic mesh."
             )
-        if stored._actual_geometry is not None and actual_geometry is None:
-            raise ValueError(
-                "Periodic topology restore requires the current bound exact geometry."
-            )
         if stored._actual_geometry is not None:
+            if actual_geometry is None:
+                raise ValueError(
+                    "Periodic topology restore requires the current bound exact geometry."
+                )
             from ..geometry._mesh_certificates import _same_tree_content
 
-            assert actual_geometry is not None
             bound = stored._actual_geometry
             if actual_mesh is None:
                 same_map = _same_tree_content(bound, actual_geometry)

@@ -664,11 +664,12 @@ void persistent_create_snapshot_and_rejection() {
   int64_t collapsed_vertices = 0;
   int64_t relocated_vertices = 0;
   double score_quantum = 0.0;
-  PHX_CHECK(phx_mc_tet_mesh_improve_quality(
+  uint64_t ring_workspace = 0;
+  PHX_CHECK(phx_mc_tet_mesh_improve_bounded(
                 mesh, refined_generation, identity_bound, source_id, sizeof(source_id) - 1,
                 source_revision, sizeof(source_revision) - 1, source_map_id,
                 sizeof(source_map_id) - 1, frame_id, sizeof(frame_id) - 1,
-                2.0, 0.0, 0.0, 0, 0, nullptr, 0, nullptr, &edit_status, &run_status, &inserted_vertices,
+                2.0, 0.0, 0.0, 0, 0, nullptr, 0, nullptr, 64ULL << 20, &ring_workspace, &edit_status, &run_status, &inserted_vertices,
                 &collapsed_vertices, &relocated_vertices, &remaining_cells,
                 &score_quantum) == PHX_MC_OK);
   PHX_CHECK(score_quantum == 0x1p-20);
@@ -1417,9 +1418,11 @@ void persistent_joint_quality_transition_preserves_identity() {
   int64_t improve_unmet = 0;
   double score_quantum = 0.0;
   // No `sizes`: refinement's retained size field gates every improvement edit.
-  PHX_CHECK(phx_mc_tet_mesh_improve_quality(
+  uint64_t ring_workspace = 0;
+  PHX_CHECK(phx_mc_tet_mesh_improve_bounded(
                 mesh, generation_before_quality, identity_bound, nullptr, 0,
                 nullptr, 0, nullptr, 0, nullptr, 0, 2.0, 10.0, 1.0e-12, 0, 0, nullptr, 0, nullptr,
+                64ULL << 20, &ring_workspace,
                 &edit_status, &run_status, &inserted, &collapsed, &relocated,
                 &improve_unmet, &score_quantum) == PHX_MC_OK);
   PHX_CHECK(score_quantum == 0x1p-20);
@@ -4227,9 +4230,10 @@ TetHazardRun tet_hazard_run(const TetHazardInputs& inputs) {
     run.statuses.push_back(edit_status);
     run.statuses.push_back(run_status);
     run.banks.push_back(capture_banks(mesh));
-    run.statuses.push_back(phx_mc_tet_mesh_improve_quality(
+    uint64_t ring_workspace = 0;
+    run.statuses.push_back(phx_mc_tet_mesh_improve_bounded(
         mesh, run.banks.back().generation, 0, nullptr, 0, nullptr, 0, nullptr, 0, nullptr, 0,
-        2.0, 0.0, 0.0, 0, 0, nullptr, 0, nullptr, &edit_status, &run_status, &edits[2],
+        2.0, 0.0, 0.0, 0, 0, nullptr, 0, nullptr, 64ULL << 20, &ring_workspace, &edit_status, &run_status, &edits[2],
         &edits[3], &edits[4], &edits[1], &score_quantum));
     run.statuses.push_back(edit_status);
     run.statuses.push_back(run_status);

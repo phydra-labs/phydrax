@@ -933,7 +933,60 @@ def import_sonata(
         name: reader.load(path) for name, path in (components or {}).items()
     }
     bindings = dict(cable_bindings or {})
-    parsed_components = {}
+    parsed_components: dict[str, dict[str, _Scalar]] = {}
+    nodes, population_names = _read_sonata_nodes(
+        node_files, reader, component_resources, parsed_components, bindings
+    )
+    lookup = {node.key: (index, node) for index, node in enumerate(nodes)}
+    if len(nodes) > np.iinfo(np.int32).max:
+        raise ValueError("Native cell indices cannot be narrowed to int32.")
+    edges = _read_sonata_edges(
+        edge_files, reader, component_resources, parsed_components, lookup, dt, execution
+    )
+    spikes = _read_sonata_spikes(
+        spike_files, reader, population_names, lookup, dt, execution
+    )
+    connections = tuple(edge.connection for edge in edges)
+    plan = SynapseNetworkPlan(
+        tuple(node.compartment_count for node in nodes),
+        max(1, len(edges)),
+        max((connection.delay_ms for connection in connections), default=0.0),
+        dt,
+        connections=connections,
+        execution=execution,
+    )
+    # Every supplied component is accounted, including opaque morphology bytes.
+    accounted = {manifest.content_sha256 for manifest in reader.resources}
+    for resource in component_resources.values():
+        if resource.manifest.content_sha256 not in accounted:
+            reader.record(resource, depth=0, nodes=0)
+    node_tuple, edge_tuple, spike_tuple = (
+        tuple(nodes),
+        tuple(edges),
+        tuple(sorted(spikes, key=lambda spike: spike.population)),
+    )
+    semantic_id = _semantic_id(node_tuple, edge_tuple, spike_tuple)
+    source_id = canonical_fingerprint(
+        {"resources": [manifest.content_sha256 for manifest in reader.resources]}
+    )
+    return SONATAImport(
+        node_tuple,
+        edge_tuple,
+        spike_tuple,
+        plan,
+        _report("SONATA", "phydrax-native-neural-circuit", source_id, semantic_id),
+        tuple(reader.resources),
+        tuple(component_resources.items()),
+    )
+
+
+def _read_sonata_nodes(
+    node_files: Sequence[SONATAFilePair],
+    reader: _Reader,
+    component_resources: Mapping[str, BoundedResource],
+    parsed_components: dict[str, dict[str, _Scalar]],
+    bindings: dict[tuple[str, int], SONATACableBinding],
+) -> tuple[list[SONATANode], set[str]]:
     nodes = []
     population_names = set()
     for files in node_files:
@@ -951,44 +1004,10 @@ def import_sonata(
                 params = _resolve_parameters(
                     props, overrides, component_resources, reader, parsed_components
                 )
-                model_type = props.get("model_type")
                 binding = bindings.pop((population, identifier), None)
-                if model_type == "virtual":
-                    if (
-                        params
-                        or props.get("model_template", "NULL") != "NULL"
-                        or binding is not None
-                    ):
-                        _unsupported(
-                            "Virtual sources cannot have executable templates, dynamics or cable bindings."
-                        )
-                    props.pop("model_template", None)
-                    model, dynamics = None, ()
-                elif model_type == "point_neuron":
-                    if binding is not None:
-                        raise ValueError("A point neuron cannot have a cable binding.")
-                    model, dynamics = _native_model(
-                        props.get("model_template"), params, neuron=True
-                    )
-                elif model_type == "biophysical":
-                    if binding is None:
-                        _unsupported(
-                            "Biophysical nodes require an explicitly supplied native cable binding."
-                        )
-                    if params:
-                        _unsupported(
-                            "Foreign cable dynamics overrides cannot be applied to a supplied native cable."
-                        )
-                    if (
-                        props.get("morphology") != binding.morphology
-                        or binding.morphology not in component_resources
-                    ):
-                        _unsupported(
-                            "Cable morphology requires a matching explicit component resource and binding."
-                        )
-                    model, dynamics = binding.model, ()
-                else:
-                    _unsupported(f"Unsupported SONATA model_type: {model_type!r}.")
+                model, dynamics = _resolve_sonata_node_model(
+                    props, params, binding, component_resources
+                )
                 nodes.append(
                     SONATANode(
                         population,
@@ -1007,9 +1026,56 @@ def import_sonata(
             "Cable bindings reference nonexistent population-qualified nodes."
         )
     nodes.sort(key=lambda node: node.key)
-    lookup = {node.key: (index, node) for index, node in enumerate(nodes)}
-    if len(nodes) > np.iinfo(np.int32).max:
-        raise ValueError("Native cell indices cannot be narrowed to int32.")
+    return nodes, population_names
+
+
+def _resolve_sonata_node_model(
+    props: dict[str, _Scalar],
+    params: Mapping[str, _Scalar],
+    binding: SONATACableBinding | None,
+    component_resources: Mapping[str, BoundedResource],
+) -> tuple[_NeuronModel | PreparedCableSolver | None, _Properties]:
+    model_type = props.get("model_type")
+    if model_type == "virtual":
+        if params or props.get("model_template", "NULL") != "NULL" or binding is not None:
+            _unsupported(
+                "Virtual sources cannot have executable templates, dynamics or cable bindings."
+            )
+        props.pop("model_template", None)
+        return None, ()
+    if model_type == "point_neuron":
+        if binding is not None:
+            raise ValueError("A point neuron cannot have a cable binding.")
+        return _native_model(props.get("model_template"), params, neuron=True)
+    if model_type == "biophysical":
+        if binding is None:
+            _unsupported(
+                "Biophysical nodes require an explicitly supplied native cable binding."
+            )
+        if params:
+            _unsupported(
+                "Foreign cable dynamics overrides cannot be applied to a supplied native cable."
+            )
+        if (
+            props.get("morphology") != binding.morphology
+            or binding.morphology not in component_resources
+        ):
+            _unsupported(
+                "Cable morphology requires a matching explicit component resource and binding."
+            )
+        return binding.model, ()
+    _unsupported(f"Unsupported SONATA model_type: {model_type!r}.")
+
+
+def _read_sonata_edges(
+    edge_files: Sequence[SONATAFilePair],
+    reader: _Reader,
+    component_resources: Mapping[str, BoundedResource],
+    parsed_components: dict[str, dict[str, _Scalar]],
+    lookup: Mapping[tuple[str, int], tuple[int, SONATANode]],
+    dt: float,
+    execution: Literal["clock", "event"],
+) -> list[SONATAEdge]:
     edges = []
     edge_populations = set()
     for files in edge_files:
@@ -1048,66 +1114,103 @@ def import_sonata(
                     (source_population, int(sources[row])),
                     (target_population, int(targets[row])),
                 )
-                if source not in lookup or target not in lookup:
-                    raise ValueError(
-                        "SONATA edge references a missing population-qualified node."
-                    )
-                pre_index, pre = lookup[source]
-                post_index, post = lookup[target]
-                if post.model is None:
-                    _unsupported("Virtual spike sources cannot receive synaptic inputs.")
-                params = _resolve_parameters(
-                    props, overrides, component_resources, reader, parsed_components
-                )
-                model, dynamics = _native_model(
-                    props.get("model_template"), params, neuron=False
-                )
-                if "delay" not in props or "syn_weight" not in props:
-                    raise ValueError(
-                        "Native SONATA edges require explicit delay and syn_weight."
-                    )
-                delay, weight = (
-                    _number(props["delay"], "delay"),
-                    _number(props["syn_weight"], "syn_weight"),
-                )
-                if "nsyns" in props and _integer(props["nsyns"], "nsyns") != 1:
-                    _unsupported(
-                        "Aggregated nsyns are unsupported; represent each synapse as its own edge."
-                    )
-                if execution == "clock":
-                    _on_grid(delay, dt, "Synaptic delay")
-                props["delay"], props["syn_weight"] = delay, weight
-                for name in ("afferent_section_id", "efferent_section_id", "nsyns"):
-                    if name in props:
-                        props[name] = _integer(props[name], name)
-                for name in ("afferent_section_pos", "efferent_section_pos"):
-                    if name in props:
-                        props[name] = _number(props[name], name)
-                connection = SynapseConnection(
-                    json.dumps([population, identifier], separators=(",", ":")),
-                    pre_index,
-                    _site(pre, props, "efferent"),
-                    post_index,
-                    _site(post, props, "afferent"),
-                    model,
-                    delay_ms=delay,
-                    weight=weight,
-                )
                 edges.append(
-                    SONATAEdge(
+                    _resolve_sonata_edge(
                         population,
                         identifier,
                         type_id,
                         source,
                         target,
-                        connection,
-                        tuple(sorted(props.items())),
-                        dynamics,
+                        props,
+                        overrides,
+                        component_resources,
+                        reader,
+                        parsed_components,
+                        lookup,
+                        dt,
+                        execution,
                     )
                 )
     edges.sort(key=lambda edge: (edge.population, edge.edge_id))
     if len(edges) > np.iinfo(np.int32).max:
         raise ValueError("Native relation slots cannot be narrowed to int32.")
+    return edges
+
+
+def _resolve_sonata_edge(
+    population: str,
+    identifier: int,
+    type_id: int,
+    source: tuple[str, int],
+    target: tuple[str, int],
+    props: dict[str, _Scalar],
+    overrides: dict[str, _Scalar],
+    component_resources: Mapping[str, BoundedResource],
+    reader: _Reader,
+    parsed_components: dict[str, dict[str, _Scalar]],
+    lookup: Mapping[tuple[str, int], tuple[int, SONATANode]],
+    dt: float,
+    execution: Literal["clock", "event"],
+) -> SONATAEdge:
+    if source not in lookup or target not in lookup:
+        raise ValueError("SONATA edge references a missing population-qualified node.")
+    pre_index, pre = lookup[source]
+    post_index, post = lookup[target]
+    if post.model is None:
+        _unsupported("Virtual spike sources cannot receive synaptic inputs.")
+    params = _resolve_parameters(
+        props, overrides, component_resources, reader, parsed_components
+    )
+    model, dynamics = _native_model(props.get("model_template"), params, neuron=False)
+    if "delay" not in props or "syn_weight" not in props:
+        raise ValueError("Native SONATA edges require explicit delay and syn_weight.")
+    delay, weight = (
+        _number(props["delay"], "delay"),
+        _number(props["syn_weight"], "syn_weight"),
+    )
+    if "nsyns" in props and _integer(props["nsyns"], "nsyns") != 1:
+        _unsupported(
+            "Aggregated nsyns are unsupported; represent each synapse as its own edge."
+        )
+    if execution == "clock":
+        _on_grid(delay, dt, "Synaptic delay")
+    props["delay"], props["syn_weight"] = delay, weight
+    for name in ("afferent_section_id", "efferent_section_id", "nsyns"):
+        if name in props:
+            props[name] = _integer(props[name], name)
+    for name in ("afferent_section_pos", "efferent_section_pos"):
+        if name in props:
+            props[name] = _number(props[name], name)
+    connection = SynapseConnection(
+        json.dumps([population, identifier], separators=(",", ":")),
+        pre_index,
+        _site(pre, props, "efferent"),
+        post_index,
+        _site(post, props, "afferent"),
+        model,
+        delay_ms=delay,
+        weight=weight,
+    )
+    return SONATAEdge(
+        population,
+        identifier,
+        type_id,
+        source,
+        target,
+        connection,
+        tuple(sorted(props.items())),
+        dynamics,
+    )
+
+
+def _read_sonata_spikes(
+    spike_files: Sequence[str | Path],
+    reader: _Reader,
+    population_names: set[str],
+    lookup: Mapping[tuple[str, int], tuple[int, SONATANode]],
+    dt: float,
+    execution: Literal["clock", "event"],
+) -> list[SONATASpikes]:
     spikes = []
     spike_populations = set()
     for path in spike_files:
@@ -1120,78 +1223,59 @@ def import_sonata(
             spike_populations.add(population)
             if population not in population_names:
                 raise ValueError("Spike population has no node population binding.")
-            prefix = f"spikes/{population}/"
-            if prefix + "timestamps" not in arrays or prefix + "node_ids" not in arrays:
-                raise ValueError("SONATA spikes require timestamps and node_ids.")
-            ids = _ids(arrays[prefix + "node_ids"], "spike node_ids")
-            times = arrays[prefix + "timestamps"]
-            if (
-                times.ndim != 1
-                or times.dtype.kind != "f"
-                or times.dtype.itemsize > 8
-                or times.shape != ids.shape
-            ):
-                raise ValueError(
-                    "SONATA timestamps must be floating vectors matching node_ids."
+            spikes.append(
+                _read_sonata_spike_population(
+                    population, arrays, attrs, reader, lookup, dt, execution
                 )
-            sorting = attrs[prefix[:-1]].get("sorting", "none")
-            if sorting not in ("none", "by_id", "by_time"):
-                raise ValueError("Invalid SONATA spike sorting declaration.")
-            if sorting == "by_time" and np.any(times[1:] < times[:-1]):
-                raise ValueError("SONATA spike timestamps violate by_time sorting.")
-            if sorting == "by_id" and (
-                np.any(ids[1:] < ids[:-1])
-                or np.any((ids[1:] == ids[:-1]) & (times[1:] < times[:-1]))
-            ):
-                raise ValueError(
-                    "SONATA spikes violate by_id sorting including timestamp secondary key."
-                )
-            units = attrs[prefix + "timestamps"].get("units")
-            if units not in ("ms", "s"):
-                _unsupported(
-                    "SONATA spike timestamps require explicit 'ms' or 's' units."
-                )
-            reader.charge(ids.size * 32, ids.size)
-            times = times.astype(np.float64) * (1000.0 if units == "s" else 1.0)
-            if any((population, int(identifier)) not in lookup for identifier in ids):
-                raise ValueError("A recorded spike references a missing node.")
-            spike = SONATASpikes(population, ids, times)
-            if execution == "clock":
-                for time in spike.timestamps_ms:
-                    _on_grid(float(time), dt, "Recorded spike time")
-            spikes.append(spike)
-    connections = tuple(edge.connection for edge in edges)
-    plan = SynapseNetworkPlan(
-        tuple(node.compartment_count for node in nodes),
-        max(1, len(edges)),
-        max((connection.delay_ms for connection in connections), default=0.0),
-        dt,
-        connections=connections,
-        execution=execution,
-    )
-    # Every supplied component is accounted, including opaque morphology bytes.
-    accounted = {manifest.content_sha256 for manifest in reader.resources}
-    for resource in component_resources.values():
-        if resource.manifest.content_sha256 not in accounted:
-            reader.record(resource, depth=0, nodes=0)
-    node_tuple, edge_tuple, spike_tuple = (
-        tuple(nodes),
-        tuple(edges),
-        tuple(sorted(spikes, key=lambda spike: spike.population)),
-    )
-    semantic_id = _semantic_id(node_tuple, edge_tuple, spike_tuple)
-    source_id = canonical_fingerprint(
-        {"resources": [manifest.content_sha256 for manifest in reader.resources]}
-    )
-    return SONATAImport(
-        node_tuple,
-        edge_tuple,
-        spike_tuple,
-        plan,
-        _report("SONATA", "phydrax-native-neural-circuit", source_id, semantic_id),
-        tuple(reader.resources),
-        tuple(component_resources.items()),
-    )
+            )
+    return spikes
+
+
+def _read_sonata_spike_population(
+    population: str,
+    arrays: Mapping[str, np.ndarray],
+    attrs: Mapping[str, Mapping[str, _Scalar]],
+    reader: _Reader,
+    lookup: Mapping[tuple[str, int], tuple[int, SONATANode]],
+    dt: float,
+    execution: Literal["clock", "event"],
+) -> SONATASpikes:
+    prefix = f"spikes/{population}/"
+    if prefix + "timestamps" not in arrays or prefix + "node_ids" not in arrays:
+        raise ValueError("SONATA spikes require timestamps and node_ids.")
+    ids = _ids(arrays[prefix + "node_ids"], "spike node_ids")
+    times = arrays[prefix + "timestamps"]
+    if (
+        times.ndim != 1
+        or times.dtype.kind != "f"
+        or times.dtype.itemsize > 8
+        or times.shape != ids.shape
+    ):
+        raise ValueError("SONATA timestamps must be floating vectors matching node_ids.")
+    sorting = attrs[prefix[:-1]].get("sorting", "none")
+    if sorting not in ("none", "by_id", "by_time"):
+        raise ValueError("Invalid SONATA spike sorting declaration.")
+    if sorting == "by_time" and np.any(times[1:] < times[:-1]):
+        raise ValueError("SONATA spike timestamps violate by_time sorting.")
+    if sorting == "by_id" and (
+        np.any(ids[1:] < ids[:-1])
+        or np.any((ids[1:] == ids[:-1]) & (times[1:] < times[:-1]))
+    ):
+        raise ValueError(
+            "SONATA spikes violate by_id sorting including timestamp secondary key."
+        )
+    units = attrs[prefix + "timestamps"].get("units")
+    if units not in ("ms", "s"):
+        _unsupported("SONATA spike timestamps require explicit 'ms' or 's' units.")
+    reader.charge(ids.size * 32, ids.size)
+    times = times.astype(np.float64) * (1000.0 if units == "s" else 1.0)
+    if any((population, int(identifier)) not in lookup for identifier in ids):
+        raise ValueError("A recorded spike references a missing node.")
+    spike = SONATASpikes(population, ids, times)
+    if execution == "clock":
+        for time in spike.timestamps_ms:
+            _on_grid(float(time), dt, "Recorded spike time")
+    return spike
 
 
 def prepare_sonata_network(

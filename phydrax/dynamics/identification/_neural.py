@@ -22,6 +22,7 @@ from jax import Array
 from jaxtyping import PyTree
 
 from phydrax.optim._adam import adam
+from phydrax.typing import parse, PRNGKey
 
 from ..._differentiation import ComponentAuthority, DerivativeRoute, ObjectiveKind
 from ..._fingerprint import (
@@ -71,6 +72,7 @@ from ..._training_kernel import (
 from ..._training_objective import (
     _ObjectiveAccumulator,
     _ObjectiveContribution,
+    _observed_objective_metrics,
 )
 from ...linalg import LinearSolveControl
 from ...metrix import EuclideanStateGeometry
@@ -142,11 +144,14 @@ class DiscreteModelRolloutPolicy:
             None if self.truncate_every is None else int(self.truncate_every),
         )
 
+    @property
+    def _minimum(self) -> int:
+        return self.max_horizon if self.min_horizon is None else self.min_horizon
+
     def active_horizon(self, step: Array, /) -> Array:
         """Return a scalar traced horizon for one optimizer update index."""
 
-        assert self.min_horizon is not None
-        minimum = int(self.min_horizon)
+        minimum = self._minimum
         if self.schedule == "constant" or minimum == self.max_horizon:
             return jnp.asarray(self.max_horizon, dtype=jnp.int32)
         progress = jnp.clip(
@@ -926,7 +931,10 @@ def _objective_contributions(
     combined_window = jnp.zeros_like(evidence)
     for objective in objectives:
         if isinstance(objective, TargetDiscreteModelObjective):
-            assert target_endpoint_states is not None
+            if target_endpoint_states is None:
+                raise ValueError(
+                    "A target objective requires its evaluated delayed rollout."
+                )
             values, valid = _target_window_values(
                 objective,
                 endpoint_states,
@@ -1059,10 +1067,12 @@ def _validate_data_contract(
         raise ValueError(
             "Trajectory and fit input layouts must both be present or absent."
         )
-    if input_layout is not None:
-        assert data.input_layout is not None
-        if data.input_layout.layout_id != input_layout.layout_id:
-            raise ValueError("Trajectory and fit input layouts must match exactly.")
+    if (
+        data.input_layout is not None
+        and input_layout is not None
+        and data.input_layout.layout_id != input_layout.layout_id
+    ):
+        raise ValueError("Trajectory and fit input layouts must match exactly.")
 
 
 def _validate_reference_contracts(
@@ -1078,8 +1088,7 @@ def _validate_reference_contracts(
     for objective in objectives:
         if not isinstance(objective, ReferenceBranchDiscreteModelObjective):
             continue
-        assert rollout_policy.min_horizon is not None
-        if objective.branch_length > int(rollout_policy.min_horizon):
+        if objective.branch_length > rollout_policy._minimum:
             raise ValueError(
                 "Reference branch length cannot exceed the minimum rollout horizon."
             )
@@ -1088,12 +1097,12 @@ def _validate_reference_contracts(
             raise ValueError("Reference and learned state layouts must match exactly.")
         if (reference.input_layout is None) != (input_layout is None):
             raise ValueError("Reference and learned input layouts must match exactly.")
-        if input_layout is not None:
-            assert reference.input_layout is not None
-            if reference.input_layout.layout_id != input_layout.layout_id:
-                raise ValueError(
-                    "Reference and learned input layouts must match exactly."
-                )
+        if (
+            reference.input_layout is not None
+            and input_layout is not None
+            and reference.input_layout.layout_id != input_layout.layout_id
+        ):
+            raise ValueError("Reference and learned input layouts must match exactly.")
         if (
             reference.step_size != step_size
             or reference.step_rtol != step_rtol
@@ -1286,9 +1295,8 @@ def _validate_discrete_fit_objectives(
         target_policy is None
     ):
         raise ValueError("Target discrete objective requires target_policy.")
-    assert rollout_policy.min_horizon is not None
     reachable_horizons = range(
-        int(rollout_policy.min_horizon),
+        rollout_policy._minimum,
         int(rollout_policy.max_horizon) + 1,
     )
     for term in terms:
@@ -1348,6 +1356,12 @@ def _validate_discrete_fit_objectives(
     return terms
 
 
+class _ValidationRun(NamedTuple):
+    source: _NeuralWindowSource
+    size: int
+    policy: DiscreteModelValidationPolicy
+
+
 def _prepare_discrete_fit_sources(
     train: TrajectoryData,
     validation: TrajectoryData | None,
@@ -1366,12 +1380,10 @@ def _prepare_discrete_fit_sources(
     linear_refinement: ProgressiveLinearRefinementPolicy | None,
 ) -> tuple[
     _NeuralWindowSource,
-    _NeuralWindowSource | None,
-    int,
-    int | None,
     int,
     int,
-    DiscreteModelValidationPolicy | None,
+    int,
+    _ValidationRun | None,
 ]:
     train_source = _NeuralWindowSource(
         train,
@@ -1423,19 +1435,20 @@ def _prepare_discrete_fit_sources(
         )
     if validation_config is not None and validation_source is None:
         raise ValueError("validation_policy requires validation data.")
-    if linear_refinement is not None:
-        assert validation_config is not None
-        if validation_config.mode != "min":
-            raise ValueError("Linear refinement requires a minimized validation metric.")
-    return (
-        train_source,
-        validation_source,
-        resolved_batch_size,
-        resolved_validation_batch,
-        batches_per_epoch,
-        maximum_steps,
-        validation_config,
+    if linear_refinement is not None and (
+        validation_config is None or validation_config.mode != "min"
+    ):
+        raise ValueError("Linear refinement requires a minimized validation metric.")
+    configured = (
+        None
+        if validation_source is None
+        or resolved_validation_batch is None
+        or validation_config is None
+        else _ValidationRun(
+            validation_source, resolved_validation_batch, validation_config
+        )
     )
+    return train_source, resolved_batch_size, batches_per_epoch, maximum_steps, configured
 
 
 def fit_discrete_model(
@@ -1471,7 +1484,7 @@ def fit_discrete_model(
     validation_batch_size: int | None = None,
     shuffle: bool = True,
     seed: int = 0,
-    key: Any | None = None,
+    key: PRNGKey | None = None,
     gradient_accumulation: int = 1,
     validation_policy: DiscreteModelValidationPolicy | None = None,
     jit: bool = True,
@@ -1529,12 +1542,10 @@ def fit_discrete_model(
     )
     (
         train_source,
-        validation_source,
         resolved_batch_size,
-        resolved_validation_batch,
         batches_per_epoch,
         maximum_steps,
-        validation_config,
+        validation_run,
     ) = _prepare_discrete_fit_sources(
         train,
         validation,
@@ -1553,9 +1564,7 @@ def fit_discrete_model(
 
     parameters, _, _ = partition_parameters(model)
     accumulation_dtype = _tree_real_result_dtype(parameters)
-    master_key = jr.key(seed) if key is None else jnp.asarray(key)
-    if not jax.dtypes.issubdtype(master_key.dtype, jax.dtypes.prng_key):
-        master_key = jr.wrap_key_data(master_key)
+    master_key = jr.key(seed) if key is None else parse(key, PRNGKey, "key")
     progress = TrainingProgress()
     metric_names = ("loss",) + tuple(term.name for term in terms)
     checkpoint = None if checkpoint_path is None else Path(checkpoint_path)
@@ -1565,7 +1574,7 @@ def fit_discrete_model(
         "model_signature": array_tree_signature(model),
         "train_fingerprint": train_source.fingerprint,
         "validation_fingerprint": (
-            None if validation_source is None else validation_source.fingerprint
+            None if validation_run is None else validation_run.source.fingerprint
         ),
         "state_layout": state_layout.layout_id,
         "input_layout": None if input_layout is None else input_layout.layout_id,
@@ -1580,12 +1589,12 @@ def fit_discrete_model(
         "evaluation_parameters_id": resolved_evaluation_id,
         "target_policy": None if target_policy is None else asdict(target_policy),
         "batch_size": resolved_batch_size,
-        "validation_batch_size": resolved_validation_batch,
+        "validation_batch_size": None if validation_run is None else validation_run.size,
         "shuffle": bool(shuffle),
         "seed": int(seed),
         "gradient_accumulation": int(gradient_accumulation),
         "validation_policy": (
-            None if validation_config is None else asdict(validation_config)
+            None if validation_run is None else asdict(validation_run.policy)
         ),
         "linear_refinement": (
             None if linear_refinement is None else linear_refinement.policy_id
@@ -1693,26 +1702,37 @@ def fit_discrete_model(
     validation_history: list[dict[str, float]] = []
     resumed_from_step = 0
     prior_training_seconds = 0.0
-    refinement_state = (
-        None if linear_refinement is None else linear_refinement.initialize()
+    refinement = (
+        None
+        if linear_refinement is None
+        else (linear_refinement, linear_refinement.initialize())
     )
     refinement_records: list[ProgressiveLinearRefinementRecord] = []
 
-    def training_execution_control() -> LinearSolveControl | None:
-        if linear_refinement is None:
-            return None
-        assert refinement_state is not None
-        return linear_refinement.training_control(refinement_state)
+    def observe_refinement(score: float, step: int) -> None:
+        nonlocal refinement
+        if refinement is not None:
+            policy, current = refinement
+            observed, record = policy.observe(current, score, validation_step=step)
+            refinement = policy, observed
+            refinement_records.append(record)
 
     evaluation_execution_control = (
         None if linear_refinement is None else linear_refinement.evaluation_control()
     )
 
     def batches(
-        source: _NeuralWindowSource, epoch: int, size: int, *, shuffle_data: bool
+        source: _NeuralWindowSource,
+        epoch: int,
+        size: int,
+        *,
+        shuffle_data: bool,
+        start_batch: int = 0,
     ) -> Iterator[tuple[int, _NeuralWindowBatch]]:
         indices = source.ordered_indices(epoch, shuffle=shuffle_data, seed=seed)
-        for batch_index, start in enumerate(range(0, source.size, size)):
+        for batch_index, start in enumerate(
+            range(start_batch * size, source.size, size), start=start_batch
+        ):
             yield batch_index, source.prepare(indices[start : start + size])
 
     def evaluate(
@@ -1734,17 +1754,19 @@ def fit_discrete_model(
             for site in ("evaluation-rollout", "evaluation-target-rollout")
         )
         target_model = None if state.targets is None else kernel.target_tree(state)
+        step_array = jnp.asarray(step, dtype=jnp.int32)
+        horizon = rollout_policy.active_horizon(step_array)
         for _, batch in batches(source, 0, size, shuffle_data=False):
             total, components, valid_array = _objective_contributions(
                 current_model,
                 batch,
-                rollout_policy.active_horizon(jnp.asarray(step, dtype=jnp.int32)),
+                horizon,
                 rollout_policy,
                 terms,
                 state_layout,
                 resolved_transition,
                 evaluation_key,
-                jnp.asarray(step, dtype=jnp.int32),
+                step_array,
                 target_model=target_model,
                 target_key=target_key,
                 execution_control=execution_control,
@@ -1761,23 +1783,13 @@ def fit_discrete_model(
                     strict=True,
                 )
             ]
-        return {
-            name: float(jax.device_get(accumulator.value))
-            for name, accumulator in zip(
-                metric_names,
-                metric_accumulators,
-                strict=True,
-            )
-        }
+        return _observed_objective_metrics(metric_names, metric_accumulators)
 
     initial_metrics: dict[str, float]
-    resume_metadata = None
     if checkpoint is not None and resume and (checkpoint / "manifest.json").is_file():
         resume_metadata = read_training_checkpoint_metadata(
             checkpoint, format=_CHECKPOINT_FORMAT
         )
-    if resume_metadata is not None:
-        assert checkpoint is not None
         if resume_metadata.get("fit_fingerprint") != fit_fingerprint:
             raise ValueError("Discrete-model checkpoint fit contract mismatch.")
         loaded = load_training_checkpoint(
@@ -1816,7 +1828,10 @@ def fit_discrete_model(
         if linear_refinement is not None:
             saved_refinement = dict(metadata["linear_refinement_state"])
             saved_refinement["history"] = tuple(saved_refinement["history"])
-            refinement_state = ProgressiveLinearRefinementState(**saved_refinement)
+            refinement = (
+                linear_refinement,
+                ProgressiveLinearRefinementState(**saved_refinement),
+            )
             refinement_records = [
                 ProgressiveLinearRefinementRecord(**dict(value))
                 for value in metadata["linear_refinement_records"]
@@ -1829,9 +1844,10 @@ def fit_discrete_model(
             0,
             evaluation_execution_control,
         )
-        if validation_source is not None:
-            assert resolved_validation_batch is not None
-            assert validation_config is not None
+        if validation_run is not None:
+            validation_source, resolved_validation_batch, validation_config = (
+                validation_run
+            )
             validation_metrics = evaluate(
                 evaluation_model,
                 validation_source,
@@ -1852,14 +1868,7 @@ def fit_discrete_model(
                 best_value=validation_metrics[validation_config.monitor],
                 best_step=0,
             )
-            if linear_refinement is not None:
-                assert refinement_state is not None
-                refinement_state, record = linear_refinement.observe(
-                    refinement_state,
-                    validation_metrics[validation_config.monitor],
-                    validation_step=0,
-                )
-                refinement_records.append(record)
+            observe_refinement(validation_metrics[validation_config.monitor], 0)
 
     window_microbatches = 0
 
@@ -1889,7 +1898,7 @@ def fit_discrete_model(
                 "validation_steps": validation_steps,
                 "validation_metrics": validation_history,
                 "linear_refinement_state": (
-                    None if refinement_state is None else asdict(refinement_state)
+                    None if refinement is None else asdict(refinement[1])
                 ),
                 "linear_refinement_records": [
                     asdict(value) for value in refinement_records
@@ -1899,10 +1908,10 @@ def fit_discrete_model(
         )
 
     def consider_validation(
-        metrics: dict[str, float], current_model: AbstractArrayModel
+        validation_config: DiscreteModelValidationPolicy,
+        metrics: dict[str, float],
+        current_model: AbstractArrayModel,
     ) -> None:
-        if validation_config is None:
-            raise RuntimeError("Validation configuration is unavailable.")
         nonlocal best_model
         score = float(metrics[validation_config.monitor])
         control.progress, strict_better = _update_validation_selection(
@@ -1941,15 +1950,16 @@ def fit_discrete_model(
                     epoch,
                     resolved_batch_size,
                     shuffle_data=shuffle,
+                    start_batch=control.progress.next_batch_index,
                 ):
-                    if batch_index < control.progress.next_batch_index:
-                        continue
                     if control.progress.update_step >= maximum_steps:
                         break
                     payload = (
                         batch,
                         None if state.targets is None else state.targets.target,
-                        training_execution_control(),
+                        None
+                        if refinement is None
+                        else refinement[0].training_control(refinement[1]),
                     )
                     control.progress = replace(
                         control.progress,
@@ -1993,14 +2003,9 @@ def fit_discrete_model(
 
                     update_step = control.progress.update_step + 1
                     control.complete_update(update_step)
-                    metrics = {
-                        name: float(jax.device_get(accumulator.value))
-                        for name, accumulator in zip(
-                            metric_names,
-                            accumulated_metrics,
-                            strict=True,
-                        )
-                    }
+                    metrics = _observed_objective_metrics(
+                        metric_names, accumulated_metrics
+                    )
                     train_steps.append(update_step)
                     train_history.append(metrics)
                     accumulated_metrics = [_ObjectiveAccumulator() for _ in metric_names]
@@ -2012,11 +2017,14 @@ def fit_discrete_model(
                         for name, value in metrics.items():
                             tensorboard.scalar(f"train/{name}", value, update_step)
                     if (
-                        validation_source is not None
-                        and validation_config is not None
-                        and update_step % int(validation_config.every) == 0
+                        validation_run is not None
+                        and update_step % validation_run.policy.every == 0
                     ):
-                        assert resolved_validation_batch is not None
+                        (
+                            validation_source,
+                            resolved_validation_batch,
+                            validation_config,
+                        ) = validation_run
                         evaluation_model = evaluation_view()
                         validation_metrics = evaluate(
                             evaluation_model,
@@ -2031,15 +2039,12 @@ def fit_discrete_model(
                             )
                         validation_steps.append(update_step)
                         validation_history.append(validation_metrics)
-                        consider_validation(validation_metrics, evaluation_model)
-                        if linear_refinement is not None:
-                            assert refinement_state is not None
-                            refinement_state, record = linear_refinement.observe(
-                                refinement_state,
-                                validation_metrics[validation_config.monitor],
-                                validation_step=update_step,
-                            )
-                            refinement_records.append(record)
+                        consider_validation(
+                            validation_config, validation_metrics, evaluation_model
+                        )
+                        observe_refinement(
+                            validation_metrics[validation_config.monitor], update_step
+                        )
                         control.emit(
                             TrainingIterationKind.VALIDATION,
                             metrics=validation_metrics,
@@ -2071,12 +2076,10 @@ def fit_discrete_model(
 
     training_seconds = prior_training_seconds + time.perf_counter() - started
     evaluation_model = evaluation_view()
-    if (
-        validation_source is not None
-        and validation_config is not None
-        and (not validation_steps or validation_steps[-1] != control.progress.update_step)
+    if validation_run is not None and (
+        not validation_steps or validation_steps[-1] != control.progress.update_step
     ):
-        assert resolved_validation_batch is not None
+        validation_source, resolved_validation_batch, validation_config = validation_run
         validation_metrics = evaluate(
             evaluation_model,
             validation_source,
@@ -2086,18 +2089,13 @@ def fit_discrete_model(
         )
         validation_steps.append(control.progress.update_step)
         validation_history.append(validation_metrics)
-        consider_validation(validation_metrics, evaluation_model)
-        if linear_refinement is not None:
-            assert refinement_state is not None
-            refinement_state, record = linear_refinement.observe(
-                refinement_state,
-                validation_metrics[validation_config.monitor],
-                validation_step=control.progress.update_step,
-            )
-            refinement_records.append(record)
+        consider_validation(validation_config, validation_metrics, evaluation_model)
+        observe_refinement(
+            validation_metrics[validation_config.monitor], control.progress.update_step
+        )
     selected_model = (
         best_model
-        if validation_config is not None and validation_config.select_best
+        if validation_run is not None and validation_run.policy.select_best
         else evaluation_model
     )
     final_metrics = evaluate(
@@ -2136,7 +2134,8 @@ def fit_discrete_model(
             sample_state,
         )
     else:
-        assert train.inputs is not None
+        if train.inputs is None:
+            raise ValueError("The declared input layout requires trajectory input data.")
         sample_input = train.inputs.reshape((-1,) + input_layout.shape)[0]
         jax.eval_shape(
             lambda state, inputs: system.evaluate(
@@ -2156,7 +2155,7 @@ def fit_discrete_model(
         history=history,
         progress=control.progress,
         resumed_from_step=resumed_from_step,
-        linear_refinement_state=refinement_state,
+        linear_refinement_state=None if refinement is None else refinement[1],
         linear_refinement_records=tuple(refinement_records),
         training_seconds=training_seconds,
         checkpoint_path=checkpoint,

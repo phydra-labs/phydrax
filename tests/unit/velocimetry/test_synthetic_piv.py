@@ -31,7 +31,7 @@ def _small_plan(kind: PIVScenarioKind, **overrides: Any) -> PIVScenarioPlan:
     return PIVScenarioPlan(kind, **options)
 
 
-def test_synthetic_piv_scenario_1() -> None:
+def test_synthetic_piv_produces_calibrated_images_and_shift_ground_truth() -> None:
     case = generate_piv_case(
         _small_plan(
             PIVScenarioKind.TRANSLATION,
@@ -75,6 +75,9 @@ def test_synthetic_piv_scenario_1() -> None:
             assert bool(jnp.all(case.truth.displacement_rc == 0.0))
         else:
             assert bool(jnp.any(case.truth.displacement_rc != 0.0))
+
+
+def test_synthetic_piv_replays_truncated_rasterization_with_finite_evidence() -> None:
     plan = _small_plan(
         PIVScenarioKind.TRANSLATION,
         particle_density=0.035,
@@ -101,11 +104,14 @@ def test_synthetic_piv_scenario_1() -> None:
     assert first.evidence.finite
 
 
-def test_synthetic_piv_scenario_2() -> None:
+def test_piv_case_exposes_no_tracking_identity_field() -> None:
     field_names = {field.name for field in fields(PIVSyntheticCase)}
     assert "trajectory_ids" not in field_names
     assert "track_ids" not in field_names
     assert "particle_ids" not in field_names
+
+
+def test_plan_rejects_capacity_that_cannot_represent_requested_density() -> None:
     with pytest.raises(ValueError, match="capacity"):
         PIVScenarioPlan(
             PIVScenarioKind.TRANSLATION,

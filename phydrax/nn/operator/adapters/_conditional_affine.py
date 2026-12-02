@@ -87,8 +87,8 @@ class TrainedChemicalConditionalAffineTransition(StrictModule):
             model.pressure_name,
         }
         for field in trained_operator.task.source_fields:
-            assert field.source_name is not None
-            if field.source_name in relevant_sources and (
+            source_name = field._source_binding()
+            if source_name in relevant_sources and (
                 any(value != 1.0 for value in field.scale)
                 or any(value != 0.0 for value in field.offset)
             ):
@@ -153,7 +153,10 @@ class TrainedChemicalConditionalAffineTransition(StrictModule):
     @property
     def model(self) -> ChemicalConditionalAffineOperator:
         model = self.trained_operator.execution_model
-        assert isinstance(model, ChemicalConditionalAffineOperator)
+        if not isinstance(model, ChemicalConditionalAffineOperator):
+            raise RuntimeError(
+                "The trained conditional-affine transition has the wrong model kind."
+            )
         return model
 
     def _batch(

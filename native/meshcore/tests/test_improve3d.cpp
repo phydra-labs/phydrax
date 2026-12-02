@@ -1513,10 +1513,28 @@ void hexagonal_ring_reconnects_and_is_slot_invariant() {
   std::int64_t second_collapsed = 0;
   std::int64_t second_relocated = 0;
   std::int64_t second_unmet = 0;
-  const TetQualityRequest request{1.5, 10.0, 1.0e-12};
+  std::uint64_t peak = 0, large = 0;
+  PHX_CHECK(edge_ring_workspace_bytes(512, large) && large > 44'477'440ULL * 16);
+  PHX_CHECK(!edge_ring_workspace_bytes(std::numeric_limits<std::size_t>::max(), large));
+  TetQualityRequest request{1.5, 10.0, 1.0e-12};
+  request.required_ring_workspace_bytes = &peak;
   const std::int32_t first_status =
       improve_mesh(first_mesh, request, {}, first_inserted, first_collapsed,
                    first_relocated, first_unmet);
+  PHX_CHECK(peak > 0);
+  TetMesh short_mesh(BoundaryPolicy::kConforming);
+  PHX_CHECK(build_improvement_mesh(short_mesh, fixture, regions, vertex_ids,
+                                   cell_ids, facet_ids, protected_vertices) == PHX_MC_OK);
+  const auto admitted_peak = peak;
+  request.max_ring_workspace_bytes = admitted_peak - 1;
+  peak = 0;
+  PHX_CHECK(improve_mesh(short_mesh, request, {}, second_inserted, second_collapsed,
+                         second_relocated, second_unmet) == PHX_MC_CAPACITY_EXCEEDED);
+  PHX_CHECK(peak == admitted_peak);
+  TetMeshSnapshot refused;
+  PHX_CHECK(short_mesh.snapshot(refused) == TetEditStatus::kApplied);
+  PHX_CHECK(same_source_banks(first_before, refused));
+  request.max_ring_workspace_bytes = peak;
   const std::int32_t second_status =
       improve_mesh(second_mesh, request, {}, second_inserted, second_collapsed,
                    second_relocated, second_unmet);

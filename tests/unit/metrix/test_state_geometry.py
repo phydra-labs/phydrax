@@ -23,7 +23,7 @@ from phydrax.metrix import (
 from tools.metrix_benchmarks import run_state_geometry_benchmarks
 
 
-def test_state_geometry_scenario_1() -> None:
+def test_abstract_state_geometry_contract_is_exported_and_abstract() -> None:
     with pytest.raises(TypeError):
         # ty: ignore[call-non-callable, missing-argument]
         AbstractStateGeometry()
@@ -33,6 +33,9 @@ def test_state_geometry_scenario_1() -> None:
     assert geometry.geometry_id == "state-geometry:euclidean"
     assert geometry.retraction_method == "addition"
     assert geometry.trivial
+
+
+def test_euclidean_local_retraction_preserves_state_shaped_contract() -> None:
     geometry = EuclideanStateGeometry(geometry_id="geometry:test-euclidean")
     base = jnp.array([[1.0, -2.0], [0.5, 3.0]])
     increment = jnp.array([[0.25, 1.0], [-0.5, 2.0]])
@@ -61,6 +64,9 @@ def test_state_geometry_scenario_1() -> None:
         geometry.interpolate(base, base + increment, 0.25),
         base + 0.25 * increment,
     )
+
+
+def test_local_retraction_rejects_shape_changes() -> None:
     retraction = EuclideanStateGeometry().local_retraction(jnp.zeros((2, 2)))
     with pytest.raises(ValueError, match="preserve state shape"):
         retraction.evaluate(jnp.zeros((4,)))
@@ -80,7 +86,7 @@ def test_euclidean_geometry_is_jittable_and_differentiable() -> None:
     assert jnp.allclose(jax.grad(objective)(increment), 2.0 * (base + increment))
 
 
-def test_state_geometry_scenario_2() -> None:
+def test_rotation_state_geometry_retraction_inverse_and_cut_locus_contract() -> None:
     for method in ["exponential", "cayley"]:
         geometry = SpecialOrthogonalStateGeometry(3, retraction=method)
         base = jnp.eye(3)
@@ -192,6 +198,9 @@ def test_state_geometry_scenario_2() -> None:
     cut_locus = -jnp.eye(2)
     with pytest.raises(Exception, match="rotation-by-pi cut locus"):
         geometry.inverse_retract(jnp.eye(2), cut_locus)
+
+
+def test_spd_state_geometry_retraction_and_tangents_preserve_positive_spectrum() -> None:
     geometry = SymmetricPositiveDefiniteStateGeometry(2)
     base = jnp.array([[2.0, 0.25], [0.25, 1.5]])
     local = jnp.array([[0.2, -0.1], [-0.1, -0.15]])
@@ -288,7 +297,7 @@ def test_so_exponential_inverse_jvp_does_not_materialize_full_jacobian(
     assert jnp.linalg.norm(reconstructed - tangent) / jnp.linalg.norm(tangent) < 2e-8
 
 
-def test_state_geometry_scenario_3() -> None:
+def test_embedded_and_pointwise_adapters_preserve_explicit_contracts() -> None:
     sphere = EmbeddedStateGeometry(
         membership=lambda state: jnp.isclose(jnp.linalg.norm(state), 1.0),
         tangent_projection=lambda state, vector: vector - jnp.vdot(state, vector) * state,
@@ -323,6 +332,9 @@ def test_state_geometry_scenario_3() -> None:
     points = pointwise.retract(states, locals_)
     assert bool(pointwise.contains(points))
     assert points.shape == states.shape
+
+
+def test_unequal_embedded_spaces_preserve_exact_differential_roles() -> None:
     scale = jnp.array([2.0, 3.0])
     geometry = EmbeddedStateGeometry(
         membership=lambda state: jnp.all(jnp.isfinite(state)),
@@ -366,6 +378,9 @@ def test_state_geometry_scenario_3() -> None:
             require_isometry=True,
         ).valid
     )
+
+
+def test_pointwise_geometry_routes_unequal_role_shapes_over_leading_axes() -> None:
     scale = jnp.array([2.0, 3.0])
     geometry = EmbeddedStateGeometry(
         membership=lambda state: jnp.all(jnp.isfinite(state)),
@@ -407,7 +422,7 @@ def test_state_geometry_scenario_3() -> None:
     )
 
 
-def test_state_geometry_scenario_4() -> None:
+def test_state_geometry_cotangent_pairing_matches_retraction_tangent() -> None:
     for geometry, base, local, direction, cotangent in [
         (
             SpecialOrthogonalStateGeometry(2),
@@ -440,12 +455,18 @@ def test_state_geometry_scenario_4() -> None:
             cotangent,
         )
         assert bool(evidence.valid)
+
+
+def test_state_geometry_benchmark_reports_orthogonality_and_determinant_error() -> None:
     report = run_state_geometry_benchmarks((2,), repeats=1)
     record = report["records"][0]
     assert record["so_exponential"]["orthogonality_error"] < 1e-10
     assert record["so_exponential"]["determinant"] > 0.0
     assert record["spd_congruence_exponential"]["minimum_eigenvalue"] > 0.0
     assert record["so_exponential"]["geometry_id"].startswith("state-geometry:so")
+
+
+def test_spd_geodesic_transport_reports_metric_isometry() -> None:
     manifold = AffineInvariantSPDManifold(2)
     geometry = GeodesicManifoldStateGeometry(manifold)
     source = jnp.asarray([[2.0, 0.4], [0.4, 1.1]])

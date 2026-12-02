@@ -344,7 +344,10 @@ class ComputationAwareGaussianProcessFactor(StrictModule):
             checkpoint=self.computation.checkpoint_kernel_blocks,
             full_covariance=True,
         )
-        assert geometry.covariance is not None
+        if geometry.covariance is None:
+            raise RuntimeError(
+                "GP conditioner preparation did not return the requested full covariance."
+            )
         return ComputationAwareGaussianProcessConditioner(
             query_points=query,
             actions=self.actions,

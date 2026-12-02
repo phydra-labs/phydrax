@@ -286,6 +286,14 @@ class _ObjectiveAccumulator:
         return self.contribution.value
 
 
+def _observed_objective_metrics(
+    names: Sequence[str], accumulators: Sequence[_ObjectiveAccumulator], /
+) -> dict[str, float]:
+    """Publish an entire accepted metric set at a single host observation boundary."""
+    values = jax.device_get(tuple(accumulator.value for accumulator in accumulators))
+    return {name: float(value) for name, value in zip(names, values, strict=True)}
+
+
 __all__ = [
     "_GradientAccumulationState",
     "_ObjectiveAccumulator",

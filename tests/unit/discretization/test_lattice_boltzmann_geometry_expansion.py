@@ -54,7 +54,7 @@ def _prepare_amr(plan: Any, *, kinematic_viscosity: Any = 0.05) -> Any:
     return plan.prepare(precision, scalings), rates, tuple(scalings)
 
 
-def test_lattice_boltzmann_geometry_expansion_scenario_1() -> None:
+def test_geometry_epoch_and_population_transfer_are_conservative() -> None:
     discretization = _discretization()
     source_snapshot = phx.discretization.LatticeBoltzmannGeometrySnapshot.all_fluid(
         discretization
@@ -80,6 +80,9 @@ def test_lattice_boltzmann_geometry_expansion_scenario_1() -> None:
     assert result.evidence.passed
     assert not bool(target.fluid_mask[3, 4])
     assert jnp.all(jnp.isfinite(result.populations))
+
+
+def test_geometry_sensitivity_policy_rejects_unsupported_branch_policies() -> None:
     with pytest.raises(ValueError, match="LatticeBoltzmannGeometrySensitivityPolicy"):
         LatticeBoltzmannGeometrySensitivityPolicy(
             mode=phx.BranchDifferentiationPolicy.FROZEN_DECISION
@@ -87,6 +90,9 @@ def test_lattice_boltzmann_geometry_expansion_scenario_1() -> None:
     with pytest.raises(TypeError, match="BranchDifferentiationPolicy"):
         # ty: ignore[invalid-argument-type]
         LatticeBoltzmannGeometrySensitivityPolicy(mode="branchwise")
+
+
+def test_amr_restriction_and_prolongation_preserve_moments() -> None:
     lattice = phx.discretization.D2Q9()
     transfer = LatticeBoltzmannAMRTransferPlan(lattice)
     fine = jnp.broadcast_to(jnp.asarray(lattice.weights), (8, 8, 9))
@@ -98,6 +104,9 @@ def test_lattice_boltzmann_geometry_expansion_scenario_1() -> None:
     assert restricted.successful
     assert prolonged_evidence.successful
     np.testing.assert_allclose(prolonged, fine, atol=1e-14)
+
+
+def test_ratio_two_amr_subcycles_only_active_fine_blocks() -> None:
     lattice = phx.discretization.D2Q9()
     transfer = LatticeBoltzmannAMRTransferPlan(lattice)
     plan = phx.discretization.LatticeBoltzmannAMRPlan(transfer)
@@ -163,6 +172,9 @@ def test_lattice_boltzmann_geometry_expansion_scenario_1() -> None:
         fine[~fine_active],
     )
     np.testing.assert_array_equal(failed.accepted_state.level_populations[1], fine)
+
+
+def test_ratio_three_three_level_amr_recurses_with_static_substeps() -> None:
     lattice = phx.discretization.D2Q9()
     transfer = LatticeBoltzmannAMRTransferPlan(lattice, refinement_ratio=3)
     plan = phx.discretization.LatticeBoltzmannAMRPlan(
@@ -201,7 +213,7 @@ def test_lattice_boltzmann_geometry_expansion_scenario_1() -> None:
         np.testing.assert_allclose(actual, expected, atol=1.0e-14)
 
 
-def test_lattice_boltzmann_geometry_expansion_scenario_2() -> None:
+def test_collision_aware_amr_transfer_roundtrips_nonequilibrium_and_half_time() -> None:
     lattice = phx.discretization.D2Q9()
     transfer = phx.discretization.LatticeBoltzmannAMRTransferPlan(lattice)
     precision = phx.discretization.LatticeBoltzmannPrecisionPolicy()
@@ -309,6 +321,9 @@ def test_lattice_boltzmann_geometry_expansion_scenario_2() -> None:
     assert not failed.successful
     np.testing.assert_array_equal(failed.accepted_state.level_populations[0], coarse)
     np.testing.assert_array_equal(failed.accepted_state.level_populations[1], fine)
+
+
+def test_fixed_branch_geometry_jvp_has_explicit_validity() -> None:
     policy = LatticeBoltzmannGeometrySensitivityPolicy(
         mode=phx.BranchDifferentiationPolicy.BRANCHWISE
     )
@@ -337,6 +352,9 @@ def test_lattice_boltzmann_geometry_expansion_scenario_2() -> None:
         is phx.GradientLevel.ALMOST_EVERYWHERE
     )
     assert contract.conditions == ("executed-branch",)
+
+
+def test_immersed_direct_forcing_balances_body_load_and_target_velocity() -> None:
     discretization = _discretization()
     plan = phx.discretization.ImmersedBoundaryForcingPlan(
         discretization,
@@ -417,7 +435,7 @@ def test_multiblock_exchange_is_same_step_and_orientation_reciprocal() -> None:
     )
 
 
-def test_lattice_boltzmann_geometry_expansion_scenario_3() -> None:
+def test_identity_mapped_lattice_preserves_a_constant_free_stream() -> None:
     count = 8
     cell_grid = phx.discretization.TensorGridPlan(
         (
@@ -461,6 +479,9 @@ def test_lattice_boltzmann_geometry_expansion_scenario_3() -> None:
     assert result.successful
     np.testing.assert_allclose(result.evidence.free_stream_residual, 0.0, atol=1e-14)
     np.testing.assert_array_equal(result.populations, populations)
+
+
+def test_compiled_geometry_bridge_produces_certified_curved_link_metadata() -> None:
     discretization = _discretization((32, 32))
     geometry = phx.geometry.Circle((0.5, 0.5), 0.2).compile()
     prepared = phx.discretization.prepare_lattice_boltzmann_link_geometry(
@@ -498,6 +519,11 @@ def test_lattice_boltzmann_geometry_expansion_scenario_3() -> None:
         expected_normal[blocked],
         atol=2e-12,
     )
+
+
+def test_parabolic_and_womersley_profiles_have_declared_centerline_and_wall_values() -> (
+    None
+):
     coordinates = jnp.asarray(
         (
             (0.0, 0.0),

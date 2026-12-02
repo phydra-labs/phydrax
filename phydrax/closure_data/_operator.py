@@ -220,7 +220,8 @@ def _materialize_operator_case(
         raise ValueError("Closure targets must match the task target fields exactly.")
     inputs = dict(template.inputs)
     for field_spec in task.source_fields:
-        assert field_spec.source_name is not None
+        if field_spec.source_name is None:
+            raise ValueError("Closure source fields must identify an operator input.")
         if field_spec.source_name not in inputs:
             raise KeyError(
                 f"Operator template is missing task source {field_spec.source_name!r}."
@@ -243,8 +244,10 @@ def _materialize_operator_case(
     query_names = {}
     specs = {}
     for field_spec in task.target_fields:
-        assert field_spec.query_name is not None
-        assert field_spec.output_spec is not None
+        if field_spec.query_name is None or field_spec.output_spec is None:
+            raise ValueError(
+                "Closure target fields must identify a query and output spec."
+            )
         query_names[field_spec.name] = field_spec.query_name
         specs[field_spec.name] = field_spec.output_spec
     targets = OperatorTargetBatch.from_arrays(
@@ -517,7 +520,8 @@ class TrainedClosureOperatorPredictor(StrictModule, NonTrainableState):
                 "Trained closure operator predictors do not accept hidden runtime args."
             )
         source_field = self.trained.task.field_by_name[self.source_name]
-        assert source_field.source_name is not None
+        if source_field.source_name is None:
+            raise ValueError("Closure predictor source must identify an operator input.")
         value = jnp.asarray(normalized)
         physical_source = self.prepared.physical_batch.function_input(
             source_field.source_name

@@ -23,7 +23,7 @@ EXACT = GeometryPrecisionPolicy(predicate_mode=PredicateMode.EXACT)
 TRIANGLE = np.asarray([[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]], dtype=np.float64)
 
 
-def test_convex_intersections_scenario_1() -> None:
+def test_identity_returns_canonical_polygon_area_and_centroid() -> None:
     result = intersect_convex_polygons(
         TRIANGLE, TRIANGLE, source_id="left", target_id="right"
     )
@@ -41,6 +41,9 @@ def test_convex_intersections_scenario_1() -> None:
             TRIANGLE, TRIANGLE, source_id="left", target_id="right"
         ).pair_id
     )
+
+
+def test_containment_returns_the_inner_polygon() -> None:
     # No square corner lies on the oblique edge, so every decision is certified
     # by the floating-point filter alone.
     inner = np.asarray([[0.25, 0.25], [0.75, 0.25], [0.25, 0.5]])
@@ -48,6 +51,8 @@ def test_convex_intersections_scenario_1() -> None:
     assert contained.status is IntersectionStatus.SUCCESS
     assert contained.area == pytest.approx(0.0625)
 
+
+def test_partial_quad_overlap_and_permutation_canonicalization() -> None:
     left = np.asarray([[0.0, 0.0], [2.0, 0.0], [2.0, 1.0], [0.0, 1.0]])
     right = np.asarray([[1.0, -0.5], [3.0, -0.5], [3.0, 0.5], [1.0, 0.5]])
     expected = np.asarray([[1.0, 0.0], [2.0, 0.0], [2.0, 0.5], [1.0, 0.5]])
@@ -80,7 +85,7 @@ def test_analytic_partial_triangle_overlap_with_exact_contacts() -> None:
     np.testing.assert_allclose(partial.centroid, [1.0 / 6.0, 1.0 / 6.0])
 
 
-def test_convex_intersections_scenario_2() -> None:
+def test_shared_edge_and_vertex_are_explicit_zero_measure_contacts() -> None:
     edge = intersect_convex_polygons(SQUARE, SQUARE + [1.0, 0.0])
     vertex = intersect_convex_polygons(SQUARE, SQUARE + [1.0, 1.0])
 
@@ -92,12 +97,18 @@ def test_convex_intersections_scenario_2() -> None:
     assert vertex.area == 0.0
     np.testing.assert_allclose(vertex.vertices, [[1.0, 1.0]])
     np.testing.assert_allclose(vertex.centroid, [1.0, 1.0])
+
+
+def test_unresolved_filtered_predicate_fails_closed() -> None:
     result = intersect_convex_polygons(SLIVER, SLIVER, precision=FILTERED)
 
     assert result.status is IntersectionStatus.UNCERTAIN_PREDICATE
     assert result.predicate_evidence.mode is PredicateMode.FILTERED
     assert result.predicate_evidence.uncertain
     assert result.predicate_evidence.uncertain_count > 0
+
+
+def test_certified_thin_triangle_is_not_rejected() -> None:
     thin = np.asarray([[0.0, 0.0], [1.0, 1.0e-16], [1.0, 0.0]])
     result = intersect_convex_polygons(thin, thin, precision=FILTERED)
 
@@ -124,7 +135,7 @@ def test_filtered_area_is_the_rounded_exact_area_outside_the_product_window() ->
     assert result.area == float(Fraction(2) ** 996)
 
 
-def test_convex_intersections_scenario_3() -> None:
+def test_nonconvex_and_nonfinite_inputs_are_rejected() -> None:
     nonconvex = np.asarray([[0.0, 0.0], [2.0, 0.0], [1.0, 0.5], [2.0, 2.0], [0.0, 2.0]])
     crossing = np.asarray([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0], [1.0, 0.0]])
 
@@ -142,6 +153,9 @@ def test_convex_intersections_scenario_3() -> None:
         ).status
         is IntersectionStatus.NONFINITE_INPUT
     )
+
+
+def test_intersection_areas_conserve_a_partition_without_jit() -> None:
     lower = np.asarray([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]])
     upper = np.asarray([[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
     first = intersect_convex_polygons(lower, SQUARE)

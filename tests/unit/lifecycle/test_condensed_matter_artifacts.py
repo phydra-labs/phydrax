@@ -165,7 +165,7 @@ def test_detector_result_archive_preserves_masks_residuals_and_sign(
     assert not bool(restored.successful)
 
 
-def test_condensed_matter_artifacts_scenario_1() -> None:
+def test_periodic_profiles_are_exact_unreleased_single_tuple_candidates() -> None:
     profiles = periodic_candidate_profiles()
 
     assert profiles
@@ -175,6 +175,9 @@ def test_condensed_matter_artifacts_scenario_1() -> None:
         not profile.capability.startswith("chemistry.candidate.") for profile in profiles
     )
     assert len({profile.profile_id for profile in profiles}) == len(profiles)
+
+
+def test_candidate_ledger_covers_every_implemented_baseline_slice() -> None:
     profiles = condensed_matter_candidate_profiles()
     capabilities = {profile.capability for profile in profiles}
     assert {
@@ -201,6 +204,9 @@ def test_condensed_matter_artifacts_scenario_1() -> None:
         for profile in profiles
         for support in profile.support_tuples
     )
+
+
+def test_frontier_inventory_is_separate_and_maturity_neutral() -> None:
     profiles = condensed_matter_frontier_candidate_profiles()
     capabilities = {profile.capability for profile in profiles}
     assert {
@@ -237,7 +243,7 @@ def _candidate(name: Any) -> Any:
     )
 
 
-def test_condensed_matter_artifacts_scenario_2() -> None:
+def test_closure_ledger_refuses_missing_and_unreleased_dependencies() -> None:
     required = _candidate("test.required")
     unrelated = _candidate("test.unrelated")
     ledger = CondensedMatterClosureLedger.from_profiles((required,))
@@ -266,6 +272,9 @@ def test_condensed_matter_artifacts_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="profile-unreleased"):
         require_condensed_matter_closure(unreleased, ledger, policy, at_time=0)
+
+
+def test_campaign_aggregation_retains_roles_and_refuses_cross_owner_leakage() -> None:
     aggregation = condensed_matter_candidate_campaigns()
     assert (
         CondensedMatterCampaignAggregation.from_record(

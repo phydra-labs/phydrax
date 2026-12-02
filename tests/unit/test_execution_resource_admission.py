@@ -87,6 +87,7 @@ def test_amd_selection_preserves_generic_gpu_inventory_identity() -> None:
             ResourceRequest(1, 4_096, accelerator_count=1, accelerator_platform="rocm"),
         )
 
+
 @pytest.mark.parametrize("certified", [False, True], ids=["declared", "certified"])
 def test_provider_memory_estimates_do_not_certify_allocation_bounds(
     certified: bool,
@@ -120,7 +121,7 @@ def test_provider_memory_estimates_do_not_certify_allocation_bounds(
         assert restored.plan_fingerprint == plan.plan_fingerprint
 
 
-def test_execution_resource_admission_scenario_1() -> None:
+def test_resource_admission_resolves_single_eligible_device() -> None:
     inventory = ResourceInventory(
         1,
         0,
@@ -149,6 +150,9 @@ def test_execution_resource_admission_scenario_1() -> None:
 
     assert plan.group is not None
     assert plan.group.device_count == 1
+
+
+def test_resource_admission_rejects_missing_per_device_memory() -> None:
     inventory = ResourceInventory(1, 0, (DeviceResource(0, 0, 0, "cpu", "cpu"),))
     request = ResourceRequest(1, 4_096, maximum_device_bytes=2_048)
 
@@ -156,6 +160,9 @@ def test_execution_resource_admission_scenario_1() -> None:
         ExecutionAdmissionError, match="lacks required per-device memory evidence"
     ):
         _resolve(inventory, _candidate(inventory), request)
+
+
+def test_resource_admission_preserves_device_budget_evidence() -> None:
     inventory = ResourceInventory(1, 0, (DeviceResource(0, 0, 0, "cpu", "cpu"),))
     evidence = ExecutionResourceEvidence(
         per_device_peak_bytes=1_000,
@@ -189,7 +196,7 @@ def test_execution_resource_admission_scenario_1() -> None:
     assert plan.resource_evidence == evidence
 
 
-def test_execution_resource_admission_scenario_2() -> None:
+def test_execution_plan_fingerprint_and_payload_bind_resource_evidence() -> None:
     inventory = ResourceInventory(1, 0, (DeviceResource(0, 0, 0, "cpu", "cpu"),))
     first_evidence = ExecutionResourceEvidence(output_backlog_bytes=64)
     second_evidence = ExecutionResourceEvidence(output_backlog_bytes=65)
@@ -210,6 +217,9 @@ def test_execution_resource_admission_scenario_2() -> None:
     assert restored.resource_evidence == first_evidence
     assert restored_request.resource_id == request.resource_id
     assert different_request.resource_id != request.resource_id
+
+
+def test_resource_admission_does_not_invent_evidence_for_unrestricted_request() -> None:
     inventory = ResourceInventory(1, 0, (DeviceResource(0, 0, 0, "cpu", "cpu"),))
 
     plan = _resolve(
@@ -219,6 +229,9 @@ def test_execution_resource_admission_scenario_2() -> None:
     )
 
     assert plan.resource_evidence is None
+
+
+def test_distributed_resource_admission_rejects_insufficient_distinct_hosts() -> None:
     hosts = tuple((process, "node-a") for process in range(4))
     inventory = ResourceInventory(
         4,
@@ -272,7 +285,7 @@ def _resolve_distributed_hosts(
     )
 
 
-def test_execution_resource_admission_scenario_3() -> None:
+def test_distributed_execution_payload_preserves_host_mapping() -> None:
     hosts = (
         (0, "node-a"),
         (1, "node-a"),
@@ -295,6 +308,9 @@ def test_execution_resource_admission_scenario_3() -> None:
     assert plan.group is not None
     assert plan.group.process_host_ids == hosts
     assert restored.group == plan.group
+
+
+def test_distributed_resource_admission_rejects_missing_host_mapping() -> None:
     inventory = ResourceInventory(
         4,
         0,

@@ -127,7 +127,7 @@ def _certain_collision(
     return plan.collide(state, key, epoch, (1.0 - 1.0e-12) / rate)
 
 
-def test_cosmology_sidm_weighted_scenario_1() -> None:
+def test_equal_weight_limit_is_unsplit_elastic_rare_scattering() -> None:
     plan, state = _case((2.0, 2.0))
     result = _certain_collision(plan, state)
 
@@ -140,6 +140,9 @@ def test_cosmology_sidm_weighted_scenario_1() -> None:
     np.testing.assert_allclose(
         result.diagnostics.kinetic_energy_defect, 0.0, atol=1.0e-13
     )
+
+
+def test_weighted_homogeneous_rate_uses_maximum_weight() -> None:
     equal_plan, equal_state = _case((1.0, 1.0))
     weighted_plan, weighted_state = _case((3.0, 1.0))
     equal = equal_plan.collide(equal_state, jr.key(9), 2, 1.0e-3)
@@ -151,6 +154,9 @@ def test_cosmology_sidm_weighted_scenario_1() -> None:
         3.0 * equal.diagnostics.pair_probability[valid],
         rtol=2.0e-12,
     )
+
+
+def test_retained_subpacket_split_has_exact_ledger_lineage_and_restart_identity() -> None:
     plan, state = _case((3.0, 1.0))
     first = _certain_collision(plan, state, jr.key(81), 17)
     restarted = _certain_collision(plan, state, jr.key(81), 17)
@@ -172,7 +178,7 @@ def test_cosmology_sidm_weighted_scenario_1() -> None:
     np.testing.assert_allclose(first.diagnostics.kinetic_energy_defect, 0.0, atol=2.0e-13)
 
 
-def test_cosmology_sidm_weighted_scenario_2() -> None:
+def test_weighted_sidm_resampling_preserves_exact_event_accounting() -> None:
     epsilon = jnp.finfo(jnp.float64).eps
     plan, state = _case((1.0 + 32.0 * epsilon, 1.0))
     result = _certain_collision(plan, state, jr.key(27), 6)
@@ -183,12 +189,18 @@ def test_cosmology_sidm_weighted_scenario_2() -> None:
     np.testing.assert_allclose(
         result.diagnostics.kinetic_energy_defect, 0.0, atol=1.0e-14
     )
+
+
+def test_weighted_sidm_refuses_invalid_collision_without_commit() -> None:
     plan, state = _case((3.0, 1.0), capacity=2)
     result = _certain_collision(plan, state)
 
     assert not bool(result.diagnostics.capacity_valid)
     assert not bool(result.successful)
     assert_tree_equal(result.accepted_state, state)
+
+
+def test_weighted_sidm_rollout_keeps_epoch_and_ledger_evidence() -> None:
     plan, state = _case((1.0, 1.0), cross_section=0.0)
     result = plan.rollout(cosmology.FLRWBackground(1.0, 0.3), state, jr.key(41))
 
@@ -197,7 +209,7 @@ def test_cosmology_sidm_weighted_scenario_2() -> None:
     assert result.profile_id == plan.plan_id
 
 
-def test_cosmology_sidm_weighted_scenario_3() -> None:
+def test_weighted_sidm_density_tracks_particle_masses() -> None:
     plan, state = _case((3.0, 1.0))
     prepared_mass = plan.particles.masses.copy()
     deposited, routes = plan.density(state)
@@ -210,6 +222,11 @@ def test_cosmology_sidm_weighted_scenario_3() -> None:
         rtol=2.0e-13,
     )
     np.testing.assert_array_equal(plan.particles.masses, prepared_mass)
+
+
+def test_weighted_packet_resampling_conserves_moments_and_refuses_invalid_commit() -> (
+    None
+):
     plan, initialized = _case(
         (1.0, 2.0, 0.5, 1.5, 0.75, 1.25), capacity=8, active_count=6
     )
@@ -270,7 +287,6 @@ def test_cosmology_sidm_weighted_scenario_3() -> None:
         covariance.diagnostics.velocity_covariance_defect, 0.0, atol=3.0e-13
     )
     assert float(covariance.diagnostics.position_covariance_loss) > 0.0
-
     refused = WeightedPacketResamplingPlan(
         4,
         periodic_box_size=(1.0, 1.0, 1.0),
@@ -284,6 +300,11 @@ def test_cosmology_sidm_weighted_scenario_3() -> None:
     assert not bool(off_boundary.successful)
     assert_tree_equal(refused.accepted_state, state)
     assert_tree_equal(off_boundary.accepted_state, state)
+
+
+def test_weighted_packet_resampling_preserves_periodic_centroid_at_low_occupancy() -> (
+    None
+):
     capacity = 2048
     active = jnp.arange(capacity) < 4
     positions = jnp.full((capacity, 3), jnp.nan)

@@ -35,7 +35,7 @@ def _taylor_green(discretization: Any) -> Any:
     )
 
 
-def test_mac_momentum_scenario_1() -> None:
+def test_mac_momentum_certifies_weighted_skew_and_dissipative_diffusion() -> None:
     discretization, operators, momentum = _periodic()
     velocity = _taylor_green(discretization)
     convection = momentum.convection(velocity)
@@ -49,6 +49,9 @@ def test_mac_momentum_scenario_1() -> None:
     assert jnp.linalg.norm(operators.divergence(velocity)) < 2e-12
     assert jnp.abs(space.inner(velocity, convection)) < 2e-10
     assert jnp.real(space.inner(velocity, diffusion)) < 0.0
+
+
+def test_mac_moving_wall_couette_profile_has_zero_momentum_rate() -> None:
     count = 8
     grid = phx.discretization.TensorGridPlan(
         (
@@ -87,6 +90,9 @@ def test_mac_momentum_scenario_1() -> None:
     assert diagnostics.boundary_defect < 1e-13
     assert max(float(jnp.max(jnp.abs(value))) for value in convection) < 2e-12
     assert max(float(jnp.max(jnp.abs(value))) for value in diffusion) < 2e-11
+
+
+def test_mac_wall_boundaries_report_normal_flux_incompatibility() -> None:
     bounded_grid = phx.discretization.TensorGridPlan(
         (
             phx.discretization.UniformCellAxisSpec(4),
@@ -117,6 +123,9 @@ def test_mac_momentum_scenario_1() -> None:
 
     assert not stage.successful
     assert jnp.abs(stage.compatibility_defect) > 0.0
+
+
+def test_three_dimensional_mac_constant_velocity_has_zero_rate() -> None:
     grid = phx.discretization.TensorGridPlan(
         tuple(phx.discretization.UniformCellAxisSpec(4, periodic=True) for _ in range(3)),
         axis_names=("x", "y", "z"),

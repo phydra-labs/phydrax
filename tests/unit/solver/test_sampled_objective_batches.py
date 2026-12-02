@@ -60,7 +60,7 @@ def _key_recorder(store: Any) -> Any:
     return record
 
 
-def test_sampled_objective_batches_scenario_1() -> None:
+def test_optax_materializes_each_sampled_objective_once_per_update() -> None:
     sampled_keys = []
     objective = _NestedSampledObjective(
         label="sampled",
@@ -78,6 +78,9 @@ def test_sampled_objective_batches_scenario_1() -> None:
 
     assert len(sampled_keys) == 4
     assert len(set(sampled_keys)) == 4
+
+
+def test_selection_reuses_the_optimizer_update_batch() -> None:
     sampled_keys = []
     objective = _NestedSampledObjective(
         label="sampled",
@@ -95,6 +98,9 @@ def test_sampled_objective_batches_scenario_1() -> None:
     )
 
     assert len(sampled_keys) == 3
+
+
+def test_nested_batches_and_multiple_objectives_use_distinct_subkeys() -> None:
     first_keys = []
     second_keys = []
     objectives = (

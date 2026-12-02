@@ -7,7 +7,7 @@ from __future__ import annotations
 import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
-from jax import Array
+from jax import Array, lax
 from jax.typing import ArrayLike
 
 from ...._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -164,11 +164,18 @@ class FixedClusterVortexPlan2D(StrictModule):
             jnp.linalg.norm(positions - self.reference_position, axis=-1)
         )
         stale = displacement > self.maximum_reference_displacement
-        output = jnp.zeros_like(targets)
-        far_count = jnp.asarray(0, dtype=jnp.int32)
-        direct_count = jnp.asarray(0, dtype=jnp.int32)
-        error_bound = jnp.asarray(0.0, dtype=positions.dtype)
-        for group in range(self.groups.shape[0]):
+        dtype = jnp.result_type(positions, targets)
+        initial = (
+            jnp.zeros_like(targets, dtype=dtype),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0, dtype=jnp.int32),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+
+        def evaluate_group(
+            group: Array, carry: tuple[Array, Array, Array, Array]
+        ) -> tuple[Array, Array, Array, Array]:
+            output, far_count, direct_count, error_bound = carry
             indices = self.groups[group]
             valid = self.group_valid[group]
             safe_indices = jnp.where(valid, indices, 0)
@@ -225,6 +232,11 @@ class FixedClusterVortexPlan2D(StrictModule):
             )
             bound = jnp.sum(jnp.abs(strengths)) * radius / (2.0 * jnp.pi * separation**2)
             error_bound = error_bound + jnp.max(jnp.where(far, bound, 0.0))
+            return output, far_count, direct_count, error_bound
+
+        output, far_count, direct_count, error_bound = lax.fori_loop(
+            0, self.groups.shape[0], evaluate_group, initial
+        )
         finite = (
             jnp.all(jnp.isfinite(output))
             & jnp.all(jnp.isfinite(positions))

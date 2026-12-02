@@ -80,6 +80,69 @@ def _zero_constraint(
     )
 
 
+def _multifield_step_restriction(
+    dynamics: PreparedMPMDynamics,
+    particle: MPMParticleState,
+    active: Array,
+    grid_mass: Array,
+    grid_active: Array,
+    grid_acceleration: Array,
+    rigid_results: list[MPMGridConstraintResult],
+    material_steps: Array,
+    /,
+) -> tuple[MPMStepRestriction, Array]:
+    """Reduce the field-local grid and contact limits into one atomic step budget."""
+    maximum_wave = jnp.max(
+        jnp.where(active, particle.maximum_wave_speed, 0.0), initial=0.0
+    )
+    maximum_velocity = jnp.max(
+        jnp.where(active, jnp.linalg.norm(particle.velocity, axis=-1), 0.0), initial=0.0
+    )
+    maximum_acceleration = jnp.max(
+        jnp.where(grid_active, jnp.linalg.norm(grid_acceleration, axis=-1), 0.0),
+        initial=0.0,
+    )
+    tiny = jnp.finfo(grid_mass.dtype).tiny
+    acoustic = (
+        dynamics.method.acoustic_cfl
+        * dynamics.minimum_spacing
+        / jnp.maximum(maximum_wave, tiny)
+    )
+    advective = jnp.where(
+        maximum_velocity > 0.0,
+        dynamics.method.advective_cfl
+        * dynamics.minimum_spacing
+        / jnp.maximum(maximum_velocity, tiny),
+        jnp.inf,
+    )
+    force = jnp.where(
+        maximum_acceleration > 0.0,
+        dynamics.method.force_cfl
+        * jnp.sqrt(dynamics.minimum_spacing / jnp.maximum(maximum_acceleration, tiny)),
+        jnp.inf,
+    )
+    contact_limit = jnp.min(
+        jnp.stack(tuple(result.contact_step_limit for result in rigid_results))
+    )
+    material_limit = jnp.min(jnp.where(active, material_steps, jnp.inf))
+    limits = jnp.stack((acoustic, advective, force, contact_limit, material_limit))
+    selected = jnp.min(limits)
+    limiting = jnp.argmin(limits).astype(jnp.int32) + 1
+    restriction = MPMStepRestriction(
+        acoustic,
+        advective,
+        force,
+        contact_limit,
+        material_limit,
+        jnp.asarray(jnp.inf),
+        jnp.asarray(jnp.inf),
+        selected,
+        limiting,
+        selected,
+    )
+    return restriction, selected
+
+
 def multifield_step_detailed(
     dynamics: PreparedMPMDynamics,
     state: MPMRuntimeState,
@@ -691,53 +754,15 @@ def multifield_step_detailed(
     jacobian_ok = jnp.all((~active) | (jnp.isfinite(determinant) & (determinant > 0.0)))
     if dynamics.geometry.kind == "axisymmetric":
         jacobian_ok = jacobian_ok & jnp.all(~active | (candidate_position[:, 0] > 0.0))
-    maximum_wave = jnp.max(
-        jnp.where(active, particle.maximum_wave_speed, 0.0), initial=0.0
-    )
-    maximum_velocity = jnp.max(
-        jnp.where(active, jnp.linalg.norm(particle.velocity, axis=-1), 0.0), initial=0.0
-    )
-    maximum_acceleration = jnp.max(
-        jnp.where(grid_active, jnp.linalg.norm(grid_acceleration, axis=-1), 0.0),
-        initial=0.0,
-    )
-    tiny = jnp.finfo(grid_mass.dtype).tiny
-    acoustic = (
-        dynamics.method.acoustic_cfl
-        * dynamics.minimum_spacing
-        / jnp.maximum(maximum_wave, tiny)
-    )
-    advective = jnp.where(
-        maximum_velocity > 0.0,
-        dynamics.method.advective_cfl
-        * dynamics.minimum_spacing
-        / jnp.maximum(maximum_velocity, tiny),
-        jnp.inf,
-    )
-    force = jnp.where(
-        maximum_acceleration > 0.0,
-        dynamics.method.force_cfl
-        * jnp.sqrt(dynamics.minimum_spacing / jnp.maximum(maximum_acceleration, tiny)),
-        jnp.inf,
-    )
-    contact_limit = jnp.min(
-        jnp.stack(tuple(result.contact_step_limit for result in rigid_results))
-    )
-    material_limit = jnp.min(jnp.where(active, material.suggested_step, jnp.inf))
-    limits = jnp.stack((acoustic, advective, force, contact_limit, material_limit))
-    selected = jnp.min(limits)
-    limiting = jnp.argmin(limits).astype(jnp.int32) + 1
-    restriction = MPMStepRestriction(
-        acoustic,
-        advective,
-        force,
-        contact_limit,
-        material_limit,
-        jnp.asarray(jnp.inf),
-        jnp.asarray(jnp.inf),
-        selected,
-        limiting,
-        selected,
+    restriction, selected = _multifield_step_restriction(
+        dynamics,
+        particle,
+        active,
+        grid_mass,
+        grid_active,
+        grid_acceleration,
+        rigid_results,
+        material.suggested_step,
     )
     contact_successful = (
         field_contact_successful

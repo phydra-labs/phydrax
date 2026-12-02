@@ -96,114 +96,131 @@ def decode_energy_plan(
     )
 
 
-def replay_energy_system(
-    spec: EnergySystem, plan: EnergyPlan, *, atol: float = 1e-6, rtol: float = 1e-6
-) -> EnergyReplay:
-    """Recompute physical laws from decoded quantities, never the compiled matrix.
+class _EnergyPhysicalReplay:
+    """One ordered ledger for physical consumption, balances, violations, and cost."""
 
-    Missing/malformed fields are rejected. Finite but corrupted dispatch, mode,
-    inventory, investment, or reported objective is recorded as a failure. This
-    evaluator intentionally knows nothing about solver rows or scaling maps.
-    """
-    if atol < 0 or rtol < 0 or not np.isfinite(atol + rtol):
-        raise ValueError("Replay tolerances must be finite and nonnegative.")
-    n, chronology = spec.chronology.size, spec.chronology
-    dt, weight, accounting = (
-        chronology.physical_duration,
-        chronology.objective_weight,
-        chronology.accounting_weight,
-    )
-    values = {
-        entry.name: np.asarray(entry.values, dtype=np.float64) for entry in plan.dispatch
-    }
-    if len(values) != len(plan.dispatch):
-        raise ValueError("Decoded dispatch names must be unique.")
-    failures, violations, consumed = [], [], set()
-    balances = {p.name: np.zeros(n) for p in spec.points}
-    dynamics = []
-    cost, emissions = 0.0, 0.0
+    def __init__(
+        self, spec: EnergySystem, plan: EnergyPlan, atol: float, rtol: float, /
+    ) -> None:
+        self.spec = spec
+        self.atol = atol
+        self.rtol = rtol
+        self.n, self.chronology = spec.chronology.size, spec.chronology
+        self.dt, self.weight, self.accounting = (
+            self.chronology.physical_duration,
+            self.chronology.objective_weight,
+            self.chronology.accounting_weight,
+        )
+        self.values = {
+            entry.name: np.asarray(entry.values, dtype=np.float64)
+            for entry in plan.dispatch
+        }
+        if len(self.values) != len(plan.dispatch):
+            raise ValueError("Decoded dispatch names must be unique.")
+        self.failures: list[str] = []
+        self.violations: list[float] = []
+        self.consumed: set[str] = set()
+        self.balances = {point.name: np.zeros(self.n) for point in spec.points}
+        self.dynamics: list[EnergyDispatch] = []
+        self.cost = 0.0
+        self.emissions = 0.0
 
-    def get(name: str, size: int = n) -> npt.NDArray[np.float64]:
-        if name not in values or values[name].shape != (size,):
+    def get(self, name: str, size: int | None = None) -> npt.NDArray[np.float64]:
+        if size is None:
+            size = self.n
+        if name not in self.values or self.values[name].shape != (size,):
             raise ValueError(
                 f"Missing or malformed decoded field {name!r}; expected ({size},)."
             )
-        consumed.add(name)
-        value = values[name]
+        self.consumed.add(name)
+        value = self.values[name]
         if not np.all(np.isfinite(value)):
-            failures.append(f"nonfinite/{name}")
-            violations.append(np.inf)
+            self.failures.append(f"nonfinite/{name}")
+            self.violations.append(np.inf)
         return value
 
-    def equal(name: str, left: npt.ArrayLike, right: npt.ArrayLike = 0.0) -> None:
+    def equal(self, name: str, left: npt.ArrayLike, right: npt.ArrayLike = 0.0) -> None:
         left, right = np.asarray(left), np.asarray(right)
         residual = np.abs(left - right)
         maximum = float(np.max(residual, initial=0))
-        violations.append(maximum)
-        if not np.all(residual <= atol + rtol * np.maximum(np.abs(left), np.abs(right))):
-            failures.append(name)
+        self.violations.append(maximum)
+        if not np.all(
+            residual <= self.atol + self.rtol * np.maximum(np.abs(left), np.abs(right))
+        ):
+            self.failures.append(name)
 
-    def below(name: str, left: npt.ArrayLike, right: npt.ArrayLike) -> None:
+    def below(self, name: str, left: npt.ArrayLike, right: npt.ArrayLike) -> None:
         left, right = np.asarray(left), np.asarray(right)
         violation = np.maximum(left - right, 0)
-        violations.append(float(np.max(violation, initial=0)))
-        if not np.all(violation <= atol + rtol * np.maximum(np.abs(left), np.abs(right))):
-            failures.append(name)
-
-    investment_values, budget = {}, 0.0
-    for investment in spec.investments:
-        amount = (
-            float(get(f"investment/{investment.name}", 1)[0])
-            if investment.maximum
-            else 0.0
-        )
-        investment_values[investment.name] = amount
-        below(f"investment-lower/{investment.name}", 0, amount)
-        below(f"investment-upper/{investment.name}", amount, investment.maximum)
-        cost += amount * investment.present_cost(chronology)
-        budget += amount * investment.capital_cost
-        if investment.maximum and (
-            investment.minimum_build or investment.fixed_build_cost
+        self.violations.append(float(np.max(violation, initial=0)))
+        if not np.all(
+            violation <= self.atol + self.rtol * np.maximum(np.abs(left), np.abs(right))
         ):
-            build = float(get(f"build/{investment.name}", 1)[0])
-            equal(f"build-integrality/{investment.name}", build, np.round(build))
-            below(f"build-lower-bound/{investment.name}", 0, build)
-            below(f"build-upper-bound/{investment.name}", build, 1)
-            below(f"build-upper/{investment.name}", amount, build * investment.maximum)
-            below(
-                f"build-lower/{investment.name}", build * investment.minimum_build, amount
+            self.failures.append(name)
+
+    def replay_investments(self, /) -> None:
+        spec, chronology = self.spec, self.chronology
+        self.investment_values: dict[str, float] = {}
+        budget = 0.0
+        for investment in spec.investments:
+            amount = (
+                float(self.get(f"investment/{investment.name}", 1)[0])
+                if investment.maximum
+                else 0.0
             )
-            probability = (
-                1
-                if investment.scenario_node is None
-                # EnergySystem validation requires a tree for scenario investments.
-                else cast(ScenarioTree, chronology.scenario_tree).probability(
-                    investment.scenario_node
+            self.investment_values[investment.name] = amount
+            self.below(f"investment-lower/{investment.name}", 0, amount)
+            self.below(f"investment-upper/{investment.name}", amount, investment.maximum)
+            self.cost += amount * investment.present_cost(chronology)
+            budget += amount * investment.capital_cost
+            if investment.maximum and (
+                investment.minimum_build or investment.fixed_build_cost
+            ):
+                build = float(self.get(f"build/{investment.name}", 1)[0])
+                self.equal(f"build-integrality/{investment.name}", build, np.round(build))
+                self.below(f"build-lower-bound/{investment.name}", 0, build)
+                self.below(f"build-upper-bound/{investment.name}", build, 1)
+                self.below(
+                    f"build-upper/{investment.name}", amount, build * investment.maximum
                 )
-            )
-            cost += (
-                build
-                * investment.fixed_build_cost
-                * chronology.discount(investment.year)
-                * probability
-            )
-            budget += build * investment.fixed_build_cost
-    if spec.policy.investment_budget is not None:
-        below("policy/investment-budget", budget, spec.policy.investment_budget)
+                self.below(
+                    f"build-lower/{investment.name}",
+                    build * investment.minimum_build,
+                    amount,
+                )
+                probability = (
+                    1
+                    if investment.scenario_node is None
+                    # EnergySystem validation requires a tree for scenario investments.
+                    else cast(ScenarioTree, chronology.scenario_tree).probability(
+                        investment.scenario_node
+                    )
+                )
+                self.cost += (
+                    build
+                    * investment.fixed_build_cost
+                    * chronology.discount(investment.year)
+                    * probability
+                )
+                budget += build * investment.fixed_build_cost
+        if spec.policy.investment_budget is not None:
+            self.below("policy/investment-budget", budget, spec.policy.investment_budget)
 
     def capacities(
+        self,
         asset: Source | Converter | Inventory,
         dimension: str,
         base: float,
         *,
         state: bool = False,
     ) -> dict[str, np.ndarray]:
+        spec, chronology = self.spec, self.chronology
         return {
             h.name: np.asarray(
                 [
                     base
                     + sum(
-                        i.existing_capacity + investment_values[i.name]
+                        i.existing_capacity + self.investment_values[i.name]
                         for i in spec.investments
                         if i.asset == asset.name
                         and i.dimension == dimension
@@ -217,218 +234,284 @@ def replay_energy_system(
             for h in chronology.horizons
         }
 
-    keys = information_keys(spec)
-
     def nonanticipative(
-        name: str, data: Iterable[npt.ArrayLike], group_keys: Iterable[Hashable] = keys
+        self,
+        name: str,
+        data: Iterable[npt.ArrayLike],
+        group_keys: Iterable[Hashable] | None = None,
     ) -> None:
+        if group_keys is None:
+            group_keys = self.keys
         groups: dict[Hashable, npt.ArrayLike] = {}
         for key, value in zip(group_keys, data, strict=True):
             if key in groups:
-                equal(f"nonanticipativity/{name}/{key}", value, groups[key])
+                self.equal(f"nonanticipativity/{name}/{key}", value, groups[key])
             else:
                 groups[key] = value
 
-    for point in spec.points:
-        spill = get(f"spill/{point.name}")
-        below(f"spill-lower/{point.name}", 0, spill)
-        below(
-            f"spill-upper/{point.name}", spill, profile(point.spill_capacity, n, "spill")
-        )
-        balances[point.name] -= spill
-        cost += float(np.sum(weight * spill * profile(point.spill_cost, n, "spill cost")))
-        nonanticipative(f"spill/{point.name}", spill)
-    for demand in spec.demands:
-        rate = profile(demand.rate, n, "demand")
-        unserved = get(f"unserved/{demand.name}")
-        below(f"unserved-lower/{demand.name}", 0, unserved)
-        below(
-            f"unserved-upper/{demand.name}",
-            unserved,
-            rate if demand.allow_unserved else 0,
-        )
-        balances[demand.point] += unserved - rate
-        cost += float(
-            np.sum(weight * unserved * profile(demand.unserved_cost, n, "unserved cost"))
-        )
-        nonanticipative(f"unserved/{demand.name}", unserved)
-    slices = chronology.slices()
-    # ``kind`` is "source" exactly for records drawn from ``spec.sources``.
-    for asset, kind in [
-        *((a, "source") for a in spec.sources),
-        *((a, "converter") for a in spec.converters),
-    ]:
-        flow = get(f"{kind}/{asset.name}")
-        below(f"flow-lower/{asset.name}", 0, flow)
-        nonanticipative(asset.name, flow)
-        availability = (
-            profile(cast(Source, asset).availability, n, "availability")
-            if kind == "source"
-            else np.ones(n)
-        )
-        capacity = capacities(asset, "power", asset.capacity)
-        on = startup = None
-        if asset.commitment:
-            on, startup = get(f"on/{asset.name}"), get(f"startup/{asset.name}")
-            for label, data in (("on", on), ("startup", startup)):
-                equal(f"integrality/{label}/{asset.name}", data, np.round(data))
-                below(f"lower/{label}/{asset.name}", 0, data)
-                below(f"upper/{label}/{asset.name}", data, 1)
-                nonanticipative(f"{label}/{asset.name}", data)
-        for h in chronology.horizons:
-            region = slices[h.name]
-            available = capacity[h.name] * availability[region]
-            below(f"capacity/{asset.name}/{h.name}", flow[region], available)
-            if on is not None and startup is not None:
-                below(
-                    f"commit-upper/{asset.name}/{h.name}",
-                    flow[region],
-                    available * on[region],
-                )
-                below(
-                    f"commit-lower/{asset.name}/{h.name}",
-                    available * asset.minimum_fraction * on[region],
-                    flow[region],
-                )
-                previous = np.concatenate(([float(asset.initially_on)], on[region][:-1]))
-                equal(
-                    f"startup-transition/{asset.name}/{h.name}",
-                    startup[region],
-                    np.maximum(on[region] - previous, 0),
-                )
-                cost += (
-                    float(np.sum(startup[region]))
-                    * asset.startup_cost
-                    * h.multiplicity
-                    * h.probability
-                    * chronology.discount(h.year)
-                )
-        emission_rate = profile(asset.emissions, n, "emissions") * flow
-        emissions += float(np.sum(accounting * emission_rate))
-        cost += float(
-            np.sum(
-                weight
-                * (
-                    profile(asset.marginal_cost, n, "marginal cost") * flow
-                    + 0.5 * profile(asset.quadratic_cost, n, "quadratic cost") * flow**2
-                    + spec.policy.carbon_price * emission_rate
+    def replay_loads(self, /) -> None:
+        self.keys = information_keys(self.spec)
+        spec, n = self.spec, self.n
+        weight = self.weight
+        for point in spec.points:
+            spill = self.get(f"spill/{point.name}")
+            self.below(f"spill-lower/{point.name}", 0, spill)
+            self.below(
+                f"spill-upper/{point.name}",
+                spill,
+                profile(point.spill_capacity, n, "spill"),
+            )
+            self.balances[point.name] -= spill
+            self.cost += float(
+                np.sum(weight * spill * profile(point.spill_cost, n, "spill cost"))
+            )
+            self.nonanticipative(f"spill/{point.name}", spill)
+        for demand in spec.demands:
+            rate = profile(demand.rate, n, "demand")
+            unserved = self.get(f"unserved/{demand.name}")
+            self.below(f"unserved-lower/{demand.name}", 0, unserved)
+            self.below(
+                f"unserved-upper/{demand.name}",
+                unserved,
+                rate if demand.allow_unserved else 0,
+            )
+            self.balances[demand.point] += unserved - rate
+            self.cost += float(
+                np.sum(
+                    weight * unserved * profile(demand.unserved_cost, n, "unserved cost")
                 )
             )
-        )
-        if kind == "source":
-            balances[cast(Source, asset).point] += flow
-        else:
-            for port in cast(Converter, asset).ports:
-                balances[port.point] += (
-                    profile(port.coefficient, n, "port coefficient") * flow
-                )
+            self.nonanticipative(f"unserved/{demand.name}", unserved)
 
-    for store in spec.inventories:
-        charge, discharge = (
-            get(f"inventory/{store.name}/charge"),
-            get(f"inventory/{store.name}/discharge"),
-        )
-        below(f"charge-lower/{store.name}", 0, charge)
-        below(f"discharge-lower/{store.name}", 0, discharge)
-        nonanticipative(f"charge/{store.name}", charge)
-        nonanticipative(f"discharge/{store.name}", discharge)
-        ecap = capacities(store, "energy", store.energy_capacity, state=True)
-        ccap = capacities(store, "charge_power", store.charge_capacity)
-        dcap = capacities(store, "discharge_power", store.discharge_capacity)
-        mode = None
-        if store.exclusive:
-            mode = get(f"mode/{store.name}")
-            equal(f"mode-integrality/{store.name}", mode, np.round(mode))
-            below(f"mode-lower/{store.name}", 0, mode)
-            below(f"mode-upper/{store.name}", mode, 1)
-            # This product is an independent physical exclusivity check, not a solver row.
-            equal(f"simultaneous-cycling/{store.name}", np.minimum(charge, discharge))
-            nonanticipative(f"mode/{store.name}", mode)
-        states, state_values, state_keys = {}, [], []
-        for h in chronology.horizons:
-            region = slices[h.name]
-            state = get(f"inventory/{store.name}/state/{h.name}", len(h.durations) + 1)
-            states[h.name] = state
-            state_values.extend(state)
-            state_keys.extend(information_keys(spec, state=True, horizon=h))
-            below(f"inventory-lower/{store.name}/{h.name}", 0, state)
-            below(f"inventory-upper/{store.name}/{h.name}", state, ecap[h.name])
-            below(f"charge-capacity/{store.name}/{h.name}", charge[region], ccap[h.name])
-            below(
-                f"discharge-capacity/{store.name}/{h.name}",
-                discharge[region],
-                dcap[h.name],
+    def replay_production(self, /) -> None:
+        self.slices = self.chronology.slices()
+        spec, n, chronology = self.spec, self.n, self.chronology
+        weight, accounting = self.weight, self.accounting
+        slices = self.slices
+        # ``kind`` is "source" exactly for records drawn from ``spec.sources``.
+        for asset, kind in [
+            *((a, "source") for a in spec.sources),
+            *((a, "converter") for a in spec.converters),
+        ]:
+            flow = self.get(f"{kind}/{asset.name}")
+            self.below(f"flow-lower/{asset.name}", 0, flow)
+            self.nonanticipative(asset.name, flow)
+            availability = (
+                profile(cast(Source, asset).availability, n, "availability")
+                if kind == "source"
+                else np.ones(n)
             )
-            if mode is not None:
-                below(
-                    f"charge-mode/{store.name}/{h.name}",
-                    charge[region],
-                    ccap[h.name] * mode[region],
+            capacity = self.capacities(asset, "power", asset.capacity)
+            on = startup = None
+            if asset.commitment:
+                on, startup = (
+                    self.get(f"on/{asset.name}"),
+                    self.get(f"startup/{asset.name}"),
                 )
-                below(
-                    f"discharge-mode/{store.name}/{h.name}",
+                for label, data in (("on", on), ("startup", startup)):
+                    self.equal(f"integrality/{label}/{asset.name}", data, np.round(data))
+                    self.below(f"lower/{label}/{asset.name}", 0, data)
+                    self.below(f"upper/{label}/{asset.name}", data, 1)
+                    self.nonanticipative(f"{label}/{asset.name}", data)
+            for h in chronology.horizons:
+                region = slices[h.name]
+                available = capacity[h.name] * availability[region]
+                self.below(f"capacity/{asset.name}/{h.name}", flow[region], available)
+                if on is not None and startup is not None:
+                    self.below(
+                        f"commit-upper/{asset.name}/{h.name}",
+                        flow[region],
+                        available * on[region],
+                    )
+                    self.below(
+                        f"commit-lower/{asset.name}/{h.name}",
+                        available * asset.minimum_fraction * on[region],
+                        flow[region],
+                    )
+                    previous = np.concatenate(
+                        ([float(asset.initially_on)], on[region][:-1])
+                    )
+                    self.equal(
+                        f"startup-transition/{asset.name}/{h.name}",
+                        startup[region],
+                        np.maximum(on[region] - previous, 0),
+                    )
+                    self.cost += (
+                        float(np.sum(startup[region]))
+                        * asset.startup_cost
+                        * h.multiplicity
+                        * h.probability
+                        * chronology.discount(h.year)
+                    )
+            emission_rate = profile(asset.emissions, n, "emissions") * flow
+            self.emissions += float(np.sum(accounting * emission_rate))
+            self.cost += float(
+                np.sum(
+                    weight
+                    * (
+                        profile(asset.marginal_cost, n, "marginal cost") * flow
+                        + 0.5
+                        * profile(asset.quadratic_cost, n, "quadratic cost")
+                        * flow**2
+                        + spec.policy.carbon_price * emission_rate
+                    )
+                )
+            )
+            if kind == "source":
+                self.balances[cast(Source, asset).point] += flow
+            else:
+                for port in cast(Converter, asset).ports:
+                    self.balances[port.point] += (
+                        profile(port.coefficient, n, "port coefficient") * flow
+                    )
+
+    def replay_storage(self, /) -> None:
+        spec, n, chronology = self.spec, self.n, self.chronology
+        dt, weight = self.dt, self.weight
+        slices = self.slices
+        for store in spec.inventories:
+            charge, discharge = (
+                self.get(f"inventory/{store.name}/charge"),
+                self.get(f"inventory/{store.name}/discharge"),
+            )
+            self.below(f"charge-lower/{store.name}", 0, charge)
+            self.below(f"discharge-lower/{store.name}", 0, discharge)
+            self.nonanticipative(f"charge/{store.name}", charge)
+            self.nonanticipative(f"discharge/{store.name}", discharge)
+            ecap = self.capacities(store, "energy", store.energy_capacity, state=True)
+            ccap = self.capacities(store, "charge_power", store.charge_capacity)
+            dcap = self.capacities(store, "discharge_power", store.discharge_capacity)
+            mode = None
+            if store.exclusive:
+                mode = self.get(f"mode/{store.name}")
+                self.equal(f"mode-integrality/{store.name}", mode, np.round(mode))
+                self.below(f"mode-lower/{store.name}", 0, mode)
+                self.below(f"mode-upper/{store.name}", mode, 1)
+                # This product is an independent physical exclusivity check, not a solver row.
+                self.equal(
+                    f"simultaneous-cycling/{store.name}", np.minimum(charge, discharge)
+                )
+                self.nonanticipative(f"mode/{store.name}", mode)
+            states, state_values, state_keys = {}, [], []
+            for h in chronology.horizons:
+                region = slices[h.name]
+                state = self.get(
+                    f"inventory/{store.name}/state/{h.name}", len(h.durations) + 1
+                )
+                states[h.name] = state
+                state_values.extend(state)
+                state_keys.extend(information_keys(spec, state=True, horizon=h))
+                self.below(f"inventory-lower/{store.name}/{h.name}", 0, state)
+                self.below(f"inventory-upper/{store.name}/{h.name}", state, ecap[h.name])
+                self.below(
+                    f"charge-capacity/{store.name}/{h.name}", charge[region], ccap[h.name]
+                )
+                self.below(
+                    f"discharge-capacity/{store.name}/{h.name}",
                     discharge[region],
-                    dcap[h.name] * (1 - mode[region]),
+                    dcap[h.name],
                 )
-            expected = state[:-1] * store.retention ** dt[region] + dt[region] * (
-                store.charge_efficiency * charge[region]
-                - discharge[region] / store.discharge_efficiency
+                if mode is not None:
+                    self.below(
+                        f"charge-mode/{store.name}/{h.name}",
+                        charge[region],
+                        ccap[h.name] * mode[region],
+                    )
+                    self.below(
+                        f"discharge-mode/{store.name}/{h.name}",
+                        discharge[region],
+                        dcap[h.name] * (1 - mode[region]),
+                    )
+                expected = state[:-1] * store.retention ** dt[region] + dt[region] * (
+                    store.charge_efficiency * charge[region]
+                    - discharge[region] / store.discharge_efficiency
+                )
+                self.equal(
+                    f"inventory-dynamics/{store.name}/{h.name}", state[1:], expected
+                )
+                self.dynamics.append(
+                    EnergyDispatch(
+                        f"{store.name}/{h.name}", jnp.asarray(state[1:] - expected)
+                    )
+                )
+            self.nonanticipative(f"state/{store.name}", state_values, state_keys)
+            for boundary in store.boundaries:
+                state = states[boundary.horizon]
+                if boundary.initial is not None:
+                    self.equal(
+                        f"initial/{store.name}/{boundary.horizon}",
+                        state[0],
+                        boundary.initial,
+                    )
+                if boundary.terminal == "fixed":
+                    self.equal(
+                        f"terminal/{store.name}/{boundary.horizon}",
+                        state[-1],
+                        # InventoryBoundary validation requires a target for fixed terminals.
+                        cast(float, boundary.target),
+                    )
+                elif boundary.terminal == "periodic":
+                    self.equal(
+                        f"terminal/{store.name}/{boundary.horizon}", state[-1], state[0]
+                    )
+                elif boundary.terminal == "linked":
+                    self.equal(
+                        f"terminal/{store.name}/{boundary.horizon}",
+                        state[-1],
+                        states[boundary.link][0],
+                    )
+            self.balances[store.point] += discharge - charge
+            self.cost += float(
+                np.sum(
+                    weight
+                    * (charge + discharge)
+                    * profile(store.throughput_cost, n, "throughput cost")
+                )
             )
-            equal(f"inventory-dynamics/{store.name}/{h.name}", state[1:], expected)
-            dynamics.append(
-                EnergyDispatch(
-                    f"{store.name}/{h.name}", jnp.asarray(state[1:] - expected)
-                )
+
+    def finish(self, plan: EnergyPlan, /) -> EnergyReplay:
+        spec = self.spec
+        for name, balance in self.balances.items():
+            self.equal(f"balance/{name}", balance)
+        if spec.policy.emissions_limit is not None:
+            self.below("policy/emissions", self.emissions, spec.policy.emissions_limit)
+        if set(self.values) != self.consumed:
+            raise ValueError(
+                f"Unexpected decoded fields: {sorted(set(self.values) - self.consumed)}."
             )
-        nonanticipative(f"state/{store.name}", state_values, state_keys)
-        for boundary in store.boundaries:
-            state = states[boundary.horizon]
-            if boundary.initial is not None:
-                equal(
-                    f"initial/{store.name}/{boundary.horizon}", state[0], boundary.initial
-                )
-            if boundary.terminal == "fixed":
-                equal(
-                    f"terminal/{store.name}/{boundary.horizon}",
-                    state[-1],
-                    # InventoryBoundary validation requires a target for fixed terminals.
-                    cast(float, boundary.target),
-                )
-            elif boundary.terminal == "periodic":
-                equal(f"terminal/{store.name}/{boundary.horizon}", state[-1], state[0])
-            elif boundary.terminal == "linked":
-                equal(
-                    f"terminal/{store.name}/{boundary.horizon}",
-                    state[-1],
-                    states[boundary.link][0],
-                )
-        balances[store.point] += discharge - charge
-        cost += float(
-            np.sum(
-                weight
-                * (charge + discharge)
-                * profile(store.throughput_cost, n, "throughput cost")
-            )
+        physical_maximum = max(self.violations, default=0.0)
+        self.equal("objective", self.cost, np.asarray(plan.objective))
+        return EnergyReplay(
+            tuple(
+                EnergyDispatch(name, jnp.asarray(value))
+                for name, value in self.balances.items()
+            ),
+            tuple(self.dynamics),
+            jnp.asarray(self.cost),
+            jnp.asarray(self.emissions),
+            jnp.asarray(self.cost) - plan.objective,
+            jnp.asarray(physical_maximum),
+            tuple(dict.fromkeys(self.failures)),
         )
-    for name, balance in balances.items():
-        equal(f"balance/{name}", balance)
-    if spec.policy.emissions_limit is not None:
-        below("policy/emissions", emissions, spec.policy.emissions_limit)
-    if set(values) != consumed:
-        raise ValueError(f"Unexpected decoded fields: {sorted(set(values) - consumed)}.")
-    physical_maximum = max(violations, default=0.0)
-    equal("objective", cost, np.asarray(plan.objective))
-    return EnergyReplay(
-        tuple(
-            EnergyDispatch(name, jnp.asarray(value)) for name, value in balances.items()
-        ),
-        tuple(dynamics),
-        jnp.asarray(cost),
-        jnp.asarray(emissions),
-        jnp.asarray(cost) - plan.objective,
-        jnp.asarray(physical_maximum),
-        tuple(dict.fromkeys(failures)),
-    )
+
+
+def replay_energy_system(
+    spec: EnergySystem, plan: EnergyPlan, *, atol: float = 1e-6, rtol: float = 1e-6
+) -> EnergyReplay:
+    """Recompute physical laws from decoded quantities, never the compiled matrix.
+
+    Missing/malformed fields are rejected. Finite but corrupted dispatch, mode,
+    inventory, investment, or reported objective is recorded as a failure. This
+    evaluator intentionally knows nothing about solver rows or scaling maps.
+    """
+    if atol < 0 or rtol < 0 or not np.isfinite(atol + rtol):
+        raise ValueError("Replay tolerances must be finite and nonnegative.")
+    replay = _EnergyPhysicalReplay(spec, plan, atol, rtol)
+    replay.replay_investments()
+    replay.replay_loads()
+    replay.replay_production()
+    replay.replay_storage()
+    return replay.finish(plan)
 
 
 def _prices(

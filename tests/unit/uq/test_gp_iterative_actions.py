@@ -18,7 +18,7 @@ def _state() -> Any:
     )
 
 
-def test_gp_iterative_actions_scenario_1() -> None:
+def test_lanczos_cg_and_gauss_seidel_fixed_capacity_evidence() -> None:
     points = jnp.linspace(0.0, 1.0, 6)[:, None]
     residual = jnp.asarray([1.0, -0.2, 0.3, 0.1, -0.4, 0.2])
     policies = (
@@ -35,6 +35,9 @@ def test_gp_iterative_actions_scenario_1() -> None:
         assert resolved.active_mask.shape == (4,)
         assert resolved.residual_history.shape == (5,)
         assert resolved.operator.source.size == 4
+
+
+def test_residual_dependent_factor_fails_but_condition_path_resolves_actions() -> None:
     points = jnp.linspace(0.0, 1.0, 5)[:, None]
     discrepancy = phx.uq.ComputationAwareGaussianProcessDiscrepancy(
         points, jnp.sin(points[:, 0])

@@ -37,7 +37,7 @@ def _event() -> Any:
     )
 
 
-def test_hybrid_event_replay_scenario_1() -> None:
+def test_prepared_schedule_emits_replayable_log_jacobian_tape() -> None:
     schedule = HybridSchedulePlan(
         (ScheduledHybridGuard(_event().guard_plan, event=_event()),),
         maximum_events=2,
@@ -59,6 +59,9 @@ def test_hybrid_event_replay_scenario_1() -> None:
     assert jnp.allclose(replay.state, result.tape.states_after[0])
     assert result.tape.log_jacobian_valid[0]
     assert jnp.isclose(result.tape.total_log_abs_determinant, jnp.log(3.0))
+
+
+def test_full_hybrid_tape_preserves_last_committed_event() -> None:
     event = _event()
     policy = HybridReplayPolicy(1)
     localized = localize_hybrid_event(
@@ -83,6 +86,9 @@ def test_hybrid_event_replay_scenario_1() -> None:
     )
     assert jnp.array_equal(committed.event_times, overflowed.event_times)
     assert jnp.array_equal(committed.event_indices, overflowed.event_indices)
+
+
+def test_matrix_free_hybrid_jvp_vjp_are_transposes() -> None:
     plan = _event()
     state = jnp.asarray([0.5])
     tangent = jnp.asarray([0.3])

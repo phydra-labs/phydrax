@@ -32,7 +32,7 @@ def _strict_termination(*, maximum_steps: Any = 20) -> Any:
     )
 
 
-def test_dae_bdf_scenario_1() -> None:
+def test_bdf1_and_bdf2_follow_their_fixed_grid_discrete_maps() -> None:
     problem = _decay_problem()
     grid = phx.dynamics.TimeGrid(jnp.linspace(0.0, 0.5, 6), time_id="bdf-maps")
     bdf1 = phx.solver.solve_dae(
@@ -76,6 +76,9 @@ def test_dae_bdf_scenario_1() -> None:
         bdf2.step_history.orders,
         jnp.asarray((1, 2, 2, 2, 2), dtype=jnp.int32),
     )
+
+
+def test_prepared_solve_reports_native_nonlinear_lifecycle_and_provenance() -> None:
     problem = _decay_problem()
     grid = phx.dynamics.TimeGrid(jnp.linspace(0.0, 0.2, 4), time_id="bdf-evidence")
     prepared = phx.solver.prepare_dae(
@@ -108,6 +111,9 @@ def test_dae_bdf_scenario_1() -> None:
     assert jnp.all(attempts.linear_solves >= 0)
     assert jnp.all(attempts.numeric_refreshes >= 1)
     assert jnp.all(solution.residual_norm <= solution.residual_threshold)
+
+
+def test_failed_bdf_stage_is_reported_once_and_later_nodes_are_not_run() -> None:
     system = phx.dynamics.DifferentialAlgebraicSystem(
         lambda time, state, state_rate, args: state_rate + state**3,
         state_shape=(1,),
@@ -196,7 +202,7 @@ def test_prepared_bdf_is_jittable_vmappable_and_implicitly_differentiable() -> N
     )
 
 
-def test_dae_bdf_scenario_2() -> None:
+def test_bdf2_rejects_grid_ratios_outside_declared_stability_contract() -> None:
     problem = _decay_problem()
     grid = phx.dynamics.TimeGrid(
         jnp.asarray((0.0, 0.01, 0.11)),
@@ -212,6 +218,9 @@ def test_dae_bdf_scenario_2() -> None:
                 max_step_ratio=2.0,
             ),
         )
+
+
+def test_bdf_rate_preserves_small_changes_under_exact_state_translation() -> None:
     from phydrax.solver._bdf_method import bdf_rate
 
     times = jnp.asarray((0.0, -0.13, -0.37, -0.51, -0.93))

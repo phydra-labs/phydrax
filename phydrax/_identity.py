@@ -15,7 +15,7 @@ from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from inspect import getclosurevars
 from types import CodeType, FunctionType, ModuleType
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import equinox as eqx
 import jax
@@ -27,6 +27,10 @@ from ._fingerprint import canonical_fingerprint, canonical_json
 from ._jax_program import custom_jvp_rule_owner, stock_high_operation
 from ._strict import StrictModule
 from ._trainable import _global_reads, _hidden_arrays, NonTrainableState
+
+
+if TYPE_CHECKING:
+    from equinox._ad import _ClosureConvert
 
 
 RecordInput = Mapping[str, Any] | Sequence[tuple[str, Any]]
@@ -471,55 +475,9 @@ class _CompilerPayload:
                 ),
             }
         if isinstance(value, _ClosureConvert):
-            # A static transformation argument binds this callable, including
-            # its current owner-held captures. Jaxpr.consts may still refer to
-            # the original trace after Equinox replaces the dynamic leaves.
-            # Eqx.partition also transports non-executable fragments with a
-            # missing program. Preserve that slot as missing, never invent an
-            # empty executable; native combine reconstructs the callable.
-            return {
-                "kind": "equinox-closure-partition"
-                if value.jaxpr is None
-                else "bound-equinox-program",
-                "type": _type_id(value),
-                "program": None
-                if value.jaxpr is None
-                else self.program(value.jaxpr, path, dynamic_captures=True),
-                "static_captures": self.parameter(value.consts, f"{path}.consts"),
-                "input_dynamic_structure": self.parameter(
-                    value.in_dynamic_struct, f"{path}.in_dynamic_struct"
-                ),
-                "output_dynamic_structure": self.parameter(
-                    value.out_dynamic_struct, f"{path}.out_dynamic_struct"
-                ),
-                "input_static": self.parameter(value.in_static, f"{path}.in_static"),
-                "output_static": self.parameter(value.out_static, f"{path}.out_static"),
-            }
+            return self.equinox_closure_payload(value, path)
         if isinstance(value, (eqx.filter_custom_jvp, jax.custom_jvp)):
-            if type(value) not in (eqx.filter_custom_jvp, jax.custom_jvp):
-                raise TypeError(
-                    f"Unsupported custom-JVP owner subclass at {path}: {_type_id(value)}."
-                )
-            self.callback_scope.append(value)
-            try:
-                if isinstance(value, eqx.filter_custom_jvp):
-                    return {
-                        "kind": "filtered-custom-jvp",
-                        "binding_scope": "lexical-callback",
-                        "function": self.parameter(value.fn, f"{path}.fn"),
-                    }
-                return {
-                    "kind": "custom-jvp",
-                    "binding_scope": "lexical-callback",
-                    "function": self.parameter(value.fun, f"{path}.fun"),
-                    "derivative": self.parameter(value.jvp, f"{path}.jvp"),
-                    "nondiff_argnums": self.parameter(
-                        value.nondiff_argnums, f"{path}.nondiff_argnums"
-                    ),
-                    "symbolic_zeros": value.symbolic_zeros,
-                }
-            finally:
-                self.callback_scope.pop()
+            return self.custom_jvp_payload(value, path)
         if isinstance(value, _TrivialClosureConvert):
             return {
                 "kind": "equinox-function-partition"
@@ -645,6 +603,60 @@ class _CompilerPayload:
                 "requires its explicit native owner adapter."
             )
         return _static_payload(value, path)
+
+    def equinox_closure_payload(
+        self, value: _ClosureConvert, path: str, /
+    ) -> dict[str, Any]:
+        # Jaxpr.consts may refer to the original trace after Equinox replaces
+        # dynamic leaves. A partition can also carry a genuinely missing program.
+        return {
+            "kind": "equinox-closure-partition"
+            if value.jaxpr is None
+            else "bound-equinox-program",
+            "type": _type_id(value),
+            "program": None
+            if value.jaxpr is None
+            else self.program(value.jaxpr, path, dynamic_captures=True),
+            "static_captures": self.parameter(value.consts, f"{path}.consts"),
+            "input_dynamic_structure": self.parameter(
+                value.in_dynamic_struct, f"{path}.in_dynamic_struct"
+            ),
+            "output_dynamic_structure": self.parameter(
+                value.out_dynamic_struct, f"{path}.out_dynamic_struct"
+            ),
+            "input_static": self.parameter(value.in_static, f"{path}.in_static"),
+            "output_static": self.parameter(value.out_static, f"{path}.out_static"),
+        }
+
+    def custom_jvp_payload(
+        self, value: eqx.filter_custom_jvp | jax.custom_jvp, path: str, /
+    ) -> dict[str, Any]:
+        if type(value) not in (eqx.filter_custom_jvp, jax.custom_jvp):
+            raise TypeError(
+                f"Unsupported custom-JVP owner subclass at {path}: {_type_id(value)}."
+            )
+        # Recursive references bind to this lexical scope, including when
+        # serialization of the owner or derivative raises.
+        self.callback_scope.append(value)
+        try:
+            if isinstance(value, eqx.filter_custom_jvp):
+                return {
+                    "kind": "filtered-custom-jvp",
+                    "binding_scope": "lexical-callback",
+                    "function": self.parameter(value.fn, f"{path}.fn"),
+                }
+            return {
+                "kind": "custom-jvp",
+                "binding_scope": "lexical-callback",
+                "function": self.parameter(value.fun, f"{path}.fun"),
+                "derivative": self.parameter(value.jvp, f"{path}.jvp"),
+                "nondiff_argnums": self.parameter(
+                    value.nondiff_argnums, f"{path}.nondiff_argnums"
+                ),
+                "symbolic_zeros": value.symbolic_zeros,
+            }
+        finally:
+            self.callback_scope.pop()
 
     def bound_callable(self, value: Any, path: str, /) -> Any:
         recursive = self.callback_reference(value)

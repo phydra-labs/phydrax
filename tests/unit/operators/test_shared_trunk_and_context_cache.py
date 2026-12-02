@@ -805,18 +805,9 @@ def test_differential_pino_hoists_branch_encoding_once_not_per_collocation_point
     np.testing.assert_allclose(cached_loss, uncached_loss, rtol=0.0, atol=1e-13)
 
 
-def test_prepared_operator_context_supports_trained_operator_and_fallbacks() -> None:
-    branch_counter = _InvocationCounter()
-    model = _make_deeponet(
-        sensor_count=5,
-        coord_dim=1,
-        latent_size=4,
-        out_size="scalar",
-        branch_counter=branch_counter,
-        seed=71,
-    )
+def _context_probe_batch() -> OperatorBatch:
     axis = OperatorAxis("x", jnp.linspace(-1.0, 1.0, 5, dtype=jnp.float64))
-    batch = OperatorBatch(
+    return OperatorBatch(
         inputs={
             "forcing": FunctionSamples(
                 values=jr.normal(jr.key(72), (3, 5), dtype=jnp.float64),
@@ -827,6 +818,13 @@ def test_prepared_operator_context_supports_trained_operator_and_fallbacks() -> 
         case_axes=("case",),
         case_shape=(3,),
     )
+
+
+def _normalized_context_probe(
+    output_pipeline: OperatorOutputPipeline,
+) -> tuple[TrainedOperator, phx.PortMapping, phx.ModelPorts, _InvocationCounter]:
+    branch_counter = _InvocationCounter()
+    model = _make_deeponet(coord_dim=1, branch_counter=branch_counter, seed=71)
     task = OperatorTask(
         "test-prepared-trained",
         dimension_basis=("length",),
@@ -895,7 +893,7 @@ def test_prepared_operator_context_supports_trained_operator_and_fallbacks() -> 
         compute_dtype="float64",
         reduction_dtype="float64",
     )
-    trained_identity = TrainedOperator(
+    trained = TrainedOperator(
         model,
         task,
         training_evidence=OperatorTrainingEvidence("task_specific"),
@@ -904,7 +902,7 @@ def test_prepared_operator_context_supports_trained_operator_and_fallbacks() -> 
             outputs=((target_port.port_id, target_port.port_id),)
         ),
         normalization=normalization,
-        output_pipeline=OperatorOutputPipeline(),
+        output_pipeline=output_pipeline,
         dtype_policy=dtype_policy,
     )
     context_mapping = phx.PortMapping(
@@ -912,6 +910,14 @@ def test_prepared_operator_context_supports_trained_operator_and_fallbacks() -> 
         outputs=((target_port.port_id, target_port.port_id),),
     )
     owner_ports = phx.ModelPorts(inputs=(query_port,), outputs=(target_port,))
+    return trained, context_mapping, owner_ports, branch_counter
+
+
+def test_prepared_trained_context_preserves_normalized_values_and_laplacian() -> None:
+    trained_identity, context_mapping, owner_ports, branch_counter = (
+        _normalized_context_probe(OperatorOutputPipeline())
+    )
+    batch = _context_probe_batch()
     eval_key = jr.key(73)
     points = jnp.asarray([[-0.6], [-0.1], [0.35], [0.8]], dtype=jnp.float64)
 
@@ -947,25 +953,20 @@ def test_prepared_operator_context_supports_trained_operator_and_fallbacks() -> 
     ).func(jnp.asarray([0.25], dtype=jnp.float64), key=eval_key)
     np.testing.assert_allclose(lap_prepared, lap_uncached, rtol=0.0, atol=1e-13)
 
-    # Non-empty output_pipeline falls back cleanly without bypassing transforms
-    trained_constrained = TrainedOperator(
-        model,
-        task,
-        training_evidence=OperatorTrainingEvidence("task_specific"),
-        output_ports={"output": target_port},
-        port_mapping=phx.PortMapping(
-            outputs=((target_port.port_id, target_port.port_id),)
-        ),
-        normalization=normalization,
-        output_pipeline=OperatorOutputPipeline(
+
+def test_prepared_context_fallback_preserves_hard_constraint_envelope() -> None:
+    trained_constrained, context_mapping, owner_ports, _ = _normalized_context_probe(
+        OperatorOutputPipeline(
             HardConstraintTransform(
                 "response",
                 lambda coords, _batch, *, key=None: 1.0 - coords[..., 0] ** 2,
                 identity="dirichlet-envelope",
             )
-        ),
-        dtype_policy=dtype_policy,
+        )
     )
+    batch = _context_probe_batch()
+    eval_key = jr.key(73)
+    points = jnp.asarray([[-0.6], [-0.1], [0.35], [0.8]], dtype=jnp.float64)
     prepared_constrained = prepare_operator_context(
         trained_constrained,
         batch,
@@ -995,7 +996,11 @@ def test_prepared_operator_context_supports_trained_operator_and_fallbacks() -> 
         atol=1e-13,
     )
 
-    # Operator without SupportsPreparedOperatorContext falls back identically
+
+def test_prepared_context_fallback_accepts_operator_without_preparation() -> None:
+    batch = _context_probe_batch()
+    eval_key = jr.key(73)
+    points = jnp.asarray([[-0.6], [-0.1], [0.35], [0.8]], dtype=jnp.float64)
     fallback_op = _AffineCoordinateOperator()
     assert not isinstance(fallback_op, SupportsPreparedOperatorContext)
     prepared_fallback = prepare_operator_context(fallback_op, batch, key=eval_key)

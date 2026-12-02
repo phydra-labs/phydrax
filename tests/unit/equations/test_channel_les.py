@@ -216,7 +216,7 @@ def test_channel_les_contracts() -> None:
     assert not bool(restriction.permits(2.0 * restriction.maximum_step))
 
 
-def test_channel_les_scenario_1() -> None:
+def test_wale_has_cubic_near_wall_scaling_on_manufactured_gradients() -> None:
     _, _, dynamics = _channel_les(coefficient=0.6)
     count = dynamics.filter_geometry.wall_normal_widths.size
     distances = jnp.zeros((count,)).at[:4].set(jnp.asarray((0.0, 1.0e-4, 2.0e-4, 4.0e-4)))
@@ -238,6 +238,9 @@ def test_channel_les_scenario_1() -> None:
         np.asarray((1.0, 8.0, 64.0)),
         rtol=2e-5,
     )
+
+
+def test_zero_coefficient_channel_les_matches_no_les_rhs_and_step() -> None:
     space, base = _base_channel()
     zero = compile_channel_les(
         base,
@@ -265,6 +268,9 @@ def test_channel_les_scenario_1() -> None:
     np.testing.assert_allclose(
         modeled.pressure, baseline.pressure, atol=2e-11, rtol=2e-11
     )
+
+
+def test_short_channel_les_step_preserves_walls_divergence_and_is_deterministic() -> None:
     space, _, dynamics = _channel_les()
     initial = _vortex_state(space, dynamics, amplitude=0.01)
     times = jnp.asarray((0.0, 2.0e-4))

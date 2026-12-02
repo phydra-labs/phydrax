@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable
+from dataclasses import dataclass
 from fractions import Fraction
 from typing import Any, final
 
@@ -32,6 +33,7 @@ from phydrax.discretization.iga._basis import TensorSplineBasisSpec
 from phydrax.discretization.iga._volume import BlockComplex, TensorNURBSVolume
 from phydrax.geometry import (
     AnchoredCorrectionKind as GeometryAnchoredCorrectionKind,
+    CompiledGeometry,
     Sphere,
 )
 from phydrax.geometry.brep import (
@@ -45,6 +47,7 @@ from phydrax.geometry.brep import (
     BSplineCurve,
     BSplineSurfacePatch,
     FixedTopologyBRepSource,
+    NURBSQuadraturePlan,
     prepare_nurbs_patch_split,
     prepare_nurbs_quadrature,
     untrim_brep_model,
@@ -1859,9 +1862,20 @@ def test_split_without_pool_indices_and_singular_3d_gram_grad() -> None:
     assert bool(jnp.all(jnp.isfinite(grad)))
 
 
-def test_evaluator_trained_operator_contract_orientation_clearance_and_constraint_refusals() -> (
-    None
-):
+@dataclass(frozen=True)
+class _BoxEvaluatorFixture:
+    atlas: UntrimmedBRepAtlas
+    model: BRepModel
+    compiled: CompiledGeometry
+    parameterization: DesignParameterization
+    quadrature: NURBSQuadraturePlan
+    operator: CANTO
+    functional: AerodynamicCADSurfaceFunctional
+    surface_query: OperatorQuerySpec
+
+
+@pytest.fixture(scope="module")
+def box_evaluator_fixture() -> _BoxEvaluatorFixture:
     box = brep_box((0.0, 0.0, 0.0), (1.0, 2.0, 3.0), coordinate_contract=_SI)
     atlas = untrim_brep_model(box)
     box_model = atlas.to_brep_model()
@@ -1880,8 +1894,30 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
         pressure_field_name="surface",
         viscous_field_name="surface",
     )
+    surface_query = OperatorQuerySpec(
+        "surface",
+        geometry_kind="point_cloud",
+        coordinate_components=("x", "y", "z"),
+        coordinate_dimensions=(units.LENGTH, units.LENGTH, units.LENGTH),
+    )
 
-    # 1. TrainedOperator with fixed_query_fingerprints on the moving surface query is refused.
+    return _BoxEvaluatorFixture(
+        atlas,
+        box_model,
+        compiled,
+        parameterization,
+        qplan,
+        canto,
+        functional,
+        surface_query,
+    )
+
+
+def test_moving_cad_query_refuses_fixed_trained_fingerprint(
+    box_evaluator_fixture: _BoxEvaluatorFixture,
+) -> None:
+    case = box_evaluator_fixture
+    canto = case.operator
     task = OperatorTask(
         "box-surface-aero",
         revision="1",
@@ -1902,14 +1938,7 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
                 dimension=units.DIMENSIONLESS,
             ),
         ),
-        queries=(
-            OperatorQuerySpec(
-                "surface",
-                geometry_kind="point_cloud",
-                coordinate_components=("x", "y", "z"),
-                coordinate_dimensions=(units.LENGTH, units.LENGTH, units.LENGTH),
-            ),
-        ),
+        queries=(case.surface_query,),
     )
     port = task.field_by_name["surface"].value_port()
     fixed_fp_trained = TrainedOperator(
@@ -1926,15 +1955,20 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
     with pytest.raises(ValueError, match="fixed_query_fingerprint"):
         CADSurrogateDesignEvaluator(
             fixed_fp_trained,
-            compiled,
-            parameterization,
-            qplan,
-            functional,
+            case.compiled,
+            case.parameterization,
+            case.quadrature,
+            case.functional,
             geometry_input_name="geometry",
             surface_query_name="surface",
         )
 
-    # 2. TrainedOperator with mismatched task input fails fast at evaluator construction.
+
+def test_cad_evaluator_refuses_unbound_trained_geometry_input(
+    box_evaluator_fixture: _BoxEvaluatorFixture,
+) -> None:
+    case = box_evaluator_fixture
+    canto = case.operator
     wrong_task = OperatorTask(
         "wrong-input-name",
         revision="1",
@@ -1955,7 +1989,7 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
                 dimension=units.DIMENSIONLESS,
             ),
         ),
-        queries=task.queries,
+        queries=(case.surface_query,),
     )
     wrong_port = wrong_task.field_by_name["surface"].value_port()
     wrong_trained = TrainedOperator(
@@ -1971,15 +2005,21 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
     with pytest.raises((ValueError, KeyError)):
         CADSurrogateDesignEvaluator(
             wrong_trained,
-            compiled,
-            parameterization,
-            qplan,
-            functional,
+            case.compiled,
+            case.parameterization,
+            case.quadrature,
+            case.functional,
             geometry_input_name="geometry",
             surface_query_name="surface",
         )
 
-    # 3. Flipped orientation=-1 faces refused eagerly by SurfaceVolumeLowerBound and evaluator.
+
+def test_surface_volume_and_cad_evaluator_refuse_flipped_orientation(
+    box_evaluator_fixture: _BoxEvaluatorFixture,
+) -> None:
+    case = box_evaluator_fixture
+    box_model = case.model
+    qplan = case.quadrature
     flipped_orient = -np.ones((len(box_model.patches),), dtype=np.float64)
     flipped_model = assemble_brep_model(
         box_model.geometry,
@@ -1997,26 +2037,31 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
         DesignConstraintSystem(flipped_compiled, (SurfaceVolumeLowerBound(1.0, qplan),))
     with pytest.raises(ValueError, match="orientation == \\+1"):
         CADSurrogateDesignEvaluator(
-            canto,
+            case.operator,
             flipped_compiled,
             flipped_param,
             qplan,
-            functional,
+            case.functional,
             geometry_input_name="geometry",
             surface_query_name="surface",
         )
 
-    # 4. DesignConstraintSystem eagerly refuses SurfaceVolumeLowerBound on analytic Sphere
-    #    and on a quadrature plan with mismatched patch count.
+
+def test_surface_volume_requires_a_brep_and_matching_quad_patch_count(
+    box_evaluator_fixture: _BoxEvaluatorFixture,
+) -> None:
+    case = box_evaluator_fixture
+    qplan = case.quadrature
     sphere = Sphere((0.0, 0.0, 0.0), 1.0, feature_id="ball").compile()
     with pytest.raises(TypeError, match="BRepBoundaryMap"):
         DesignConstraintSystem(sphere, (SurfaceVolumeLowerBound(1.0, qplan),))
-    qplan_one = prepare_nurbs_quadrature((atlas.patches[0],), order=2)
+    qplan_one = prepare_nurbs_quadrature((case.atlas.patches[0],), order=2)
     with pytest.raises(ValueError, match="patch count"):
-        DesignConstraintSystem(compiled, (SurfaceVolumeLowerBound(1.0, qplan_one),))
+        DesignConstraintSystem(case.compiled, (SurfaceVolumeLowerBound(1.0, qplan_one),))
 
-    # 5. InteriorClearance & ExteriorClearance expose smooth signed_margin (negative when
-    #    strictly feasible) and route into inequalities (not equalities) on the evaluator.
+
+def test_clearance_signed_margins_are_negative_for_feasible_sphere_points() -> None:
+    sphere = Sphere((0.0, 0.0, 0.0), 1.0, feature_id="ball").compile()
     int_c = InteriorClearance(
         jnp.asarray([[0.0, 0.0, 0.0]], dtype=jnp.float64), clearance=0.2, scale=1.0
     )
@@ -2028,7 +2073,12 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
     np.testing.assert_allclose(int_margin, np.asarray([-0.8]), atol=1.0e-12)
     np.testing.assert_allclose(ext_margin, np.asarray([-0.7]), atol=1.0e-12)
 
-    # Attach clearance constraints to a tessellated FixedTopologyBRepSource (has SIGNED_DISTANCE).
+
+def test_cad_evaluator_routes_clearance_to_inequalities(
+    box_evaluator_fixture: _BoxEvaluatorFixture,
+) -> None:
+    case = box_evaluator_fixture
+    box_model = case.model
     tessellated_box_model = assemble_brep_model(
         box_model.geometry,
         box_model.patches,
@@ -2048,11 +2098,11 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
         jnp.asarray([[3.0, 1.0, 1.5]], dtype=jnp.float64), clearance=0.2, scale=1.0
     )
     ev_clr = CADSurrogateDesignEvaluator(
-        canto,
+        case.operator,
         compiled_with_sdf,
         param_sdf,
-        qplan,
-        functional,
+        case.quadrature,
+        case.functional,
         geometric_constraints=(box_int, box_ext),
         geometry_input_name="geometry",
         surface_query_name="surface",
@@ -2068,13 +2118,19 @@ def test_evaluator_trained_operator_contract_orientation_clearance_and_constrain
         ev_clr.minimization_problem(problem_id=123)
     with pytest.raises(ValueError, match="problem_id"):
         ev_clr.minimization_problem(problem_id=" ")
+
+
+def test_cad_evaluator_requires_a_string_geometry_input_name(
+    box_evaluator_fixture: _BoxEvaluatorFixture,
+) -> None:
+    case = box_evaluator_fixture
     with pytest.raises(TypeError, match="geometry_input_name"):
         CADSurrogateDesignEvaluator(
-            canto,
-            compiled,
-            parameterization,
-            qplan,
-            functional,
+            case.operator,
+            case.compiled,
+            case.parameterization,
+            case.quadrature,
+            case.functional,
             geometry_input_name=99,
         )
 

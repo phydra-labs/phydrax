@@ -8,7 +8,7 @@ import pytest
 import phydrax as phx
 
 
-def test_dtype_and_domain_scenario_1() -> None:
+def test_special_functions_preserve_declared_promotion_dtype() -> None:
     real_cases = (
         (jnp.float16, jnp.float32),
         (jnp.bfloat16, jnp.float32),
@@ -61,6 +61,9 @@ def test_dtype_and_domain_scenario_1() -> None:
         assert phx.special.hankel2(value, value).dtype == expected, dtype
     assert phx.special.dawsn(1).dtype == jnp.float64
     assert phx.special.wofz(1).dtype == jnp.complex128
+
+
+def test_special_function_batch_compilation_preserves_values() -> None:
     points = jnp.linspace(-2.0, 2.0, 9)
     compiled = jax.jit(
         lambda values: (
@@ -79,6 +82,9 @@ def test_dtype_and_domain_scenario_1() -> None:
         rtol=3e-16,
         atol=2e-17,
     )
+
+
+def test_special_function_real_entrypoints_reject_complex_arguments() -> None:
     mixed = phx.special.voigt_profile(
         jnp.asarray(0.5, dtype=jnp.float32),
         jnp.asarray(1.0, dtype=jnp.float64),
@@ -94,6 +100,8 @@ def test_dtype_and_domain_scenario_1() -> None:
         with pytest.raises(TypeError, match="does not support complex-valued inputs"):
             function(1.0 + 0.5j)
 
+
+def test_voigt_profile_broadcasts_and_matches_gaussian_and_lorentzian_limits() -> None:
     x = jnp.asarray([-1.0, 0.0, 1.0])[:, None]
     sigma = jnp.asarray([0.5, 1.0])
     value = phx.special.voigt_profile(x, sigma, 0.25)
@@ -133,6 +141,9 @@ def test_dtype_and_domain_scenario_1() -> None:
         )
     )
     assert np.all(np.isnan(values))
+
+
+def test_dawson_nonfinite_policy_preserves_signed_limits_and_gradients() -> None:
     values = np.asarray(
         phx.special.dawsn(jnp.asarray([jnp.nan, -jnp.inf, -0.0, 0.0, jnp.inf]))
     )

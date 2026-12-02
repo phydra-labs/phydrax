@@ -9,6 +9,7 @@ from itertools import product
 from typing import Protocol
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -162,12 +163,18 @@ class BPHZSubtractionResult(StrictModule, NonTrainableState):
         variable_count = self.coefficients.ndim
         if values.shape[-1:] != (variable_count,):
             raise ValueError("Polynomial variables have the wrong trailing dimension.")
-        result = jnp.zeros(values.shape[:-1], dtype=self.coefficients.dtype)
-        for index in np.ndindex(self.coefficients.shape):
-            result = result + self.coefficients[index] * jnp.prod(
-                values ** jnp.asarray(index), axis=-1
-            )
-        return result
+        # Accumulate in C-order as in the coefficient receipt. Do not allocate
+        # a point-by-term exponent/product table or unroll every coefficient.
+        initial = jnp.zeros(
+            values.shape[:-1], dtype=jnp.result_type(values, self.coefficients)
+        )
+        flat = self.coefficients.reshape(-1)
+
+        def term(i: int, total: Array) -> Array:
+            powers = jnp.stack(jnp.unravel_index(i, self.coefficients.shape))
+            return total + flat[i] * jnp.prod(values**powers, axis=-1)
+
+        return jax.lax.fori_loop(0, flat.size, term, initial)
 
 
 class BPHZSubtractionPlan(StrictModule, NonTrainableState):

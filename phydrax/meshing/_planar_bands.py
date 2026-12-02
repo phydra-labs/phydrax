@@ -582,28 +582,34 @@ def _require_coplanar_face(
         raise ValueError("A planar source face lies outside its declared embedding.")
 
 
-def prepare_planar_bands(
-    plan: PlanarBandPlan,
-    /,
-    *,
-    tessellation: BRepTessellationPolicy | None = None,
-) -> PlanarBandResult:
-    """Partition all requested straight layer fronts in memory."""
+type _PlanarBandDraft = tuple[
+    PlanarBandControl,
+    str,
+    int,
+    float,
+    float,
+    str,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    str,
+    float,
+]
 
-    if not isinstance(plan, PlanarBandPlan):
-        raise TypeError("plan must be a PlanarBandPlan.")
-    if tessellation is not None and not isinstance(tessellation, BRepTessellationPolicy):
-        raise TypeError("tessellation must be a BRepTessellationPolicy or None.")
-    source = plan.partition
-    vertices = np.asarray(source.model.geometry.vertex_points, dtype=np.float64)
-    scale = max(1.0, float(np.max(np.abs(vertices), initial=0.0)))
-    tolerance = float(4096.0 * np.finfo(np.float64).eps * scale)
-    for face_index in range(source.model.topology.num_faces):
-        _require_coplanar_face(source.model, face_index, plan.embedding, tolerance)
-    original_segments = tuple(
-        _curve_segment(source.model, edge_index, plan.embedding)
-        for edge_index in range(source.model.topology.num_edges)
-    )
+
+def _stage_planar_band_operands(
+    plan: PlanarBandPlan,
+    source: BRepPartitionResult,
+    original_segments: tuple[np.ndarray, ...],
+    tolerance: float,
+    /,
+) -> tuple[
+    list[PlanarPartitionOperand],
+    dict[str, str],
+    list[_PlanarBandDraft],
+    dict[str, tuple[str, int]],
+]:
+    """Stage source regions and exact-clearance band strips in original precedence order."""
     region_by_face = {
         entity.index: region.name
         for region in source.regions
@@ -622,21 +628,7 @@ def prepare_planar_bands(
         )
 
     temporary_owner: dict[str, str] = {}
-    temporary_layers: list[
-        tuple[
-            PlanarBandControl,
-            str,
-            int,
-            float,
-            float,
-            str,
-            np.ndarray,
-            np.ndarray,
-            np.ndarray,
-            str,
-            float,
-        ]
-    ] = []
+    temporary_layers: list[_PlanarBandDraft] = []
     occupied_rectangles: list[tuple[str, np.ndarray]] = []
     front_source_edges: dict[str, tuple[str, int]] = {}
     for control_index, control in enumerate(plan.controls):
@@ -727,6 +719,34 @@ def prepare_planar_bands(
                     )
                 )
                 lower = upper
+    return operands, temporary_owner, temporary_layers, front_source_edges
+
+
+def prepare_planar_bands(
+    plan: PlanarBandPlan,
+    /,
+    *,
+    tessellation: BRepTessellationPolicy | None = None,
+) -> PlanarBandResult:
+    """Partition all requested straight layer fronts in memory."""
+
+    if not isinstance(plan, PlanarBandPlan):
+        raise TypeError("plan must be a PlanarBandPlan.")
+    if tessellation is not None and not isinstance(tessellation, BRepTessellationPolicy):
+        raise TypeError("tessellation must be a BRepTessellationPolicy or None.")
+    source = plan.partition
+    vertices = np.asarray(source.model.geometry.vertex_points, dtype=np.float64)
+    scale = max(1.0, float(np.max(np.abs(vertices), initial=0.0)))
+    tolerance = float(4096.0 * np.finfo(np.float64).eps * scale)
+    for face_index in range(source.model.topology.num_faces):
+        _require_coplanar_face(source.model, face_index, plan.embedding, tolerance)
+    original_segments = tuple(
+        _curve_segment(source.model, edge_index, plan.embedding)
+        for edge_index in range(source.model.topology.num_edges)
+    )
+    operands, temporary_owner, temporary_layers, front_source_edges = (
+        _stage_planar_band_operands(plan, source, original_segments, tolerance)
+    )
 
     precedence = (
         *(layer[5] for layer in temporary_layers),

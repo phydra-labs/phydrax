@@ -107,7 +107,7 @@ def _single_axis_articulation(kind: str) -> Any:
     return articulation
 
 
-def test_reduced_dynamics_scenario_1() -> None:
+def test_single_hinge_has_analytic_mass_gravity_and_acceleration() -> None:
     articulation = _single_axis_articulation("hinge")
     q = jnp.asarray([0.0])
     v = jnp.asarray([0.0])
@@ -127,6 +127,9 @@ def test_reduced_dynamics_scenario_1() -> None:
     assert jnp.allclose(bias.gravity, jnp.asarray([19.62]), rtol=2.0e-6)
     assert forward.successful
     assert jnp.allclose(forward.acceleration, jnp.asarray([-19.62 / 5.0]), rtol=2.0e-5)
+
+
+def test_single_prismatic_has_analytic_mass_gravity_and_acceleration() -> None:
     articulation = _single_axis_articulation("prismatic")
     q = jnp.asarray([0.0])
     v = jnp.asarray([0.0])
@@ -141,6 +144,9 @@ def test_reduced_dynamics_scenario_1() -> None:
     assert jnp.allclose(bias.gravity, jnp.asarray([19.62]), rtol=2.0e-6)
     assert forward.successful
     assert jnp.allclose(forward.acceleration, jnp.asarray([-9.81]), rtol=2.0e-5)
+
+
+def test_inverse_then_forward_dynamics_round_trips_with_residual_evidence() -> None:
     articulation = _single_axis_articulation("hinge")
     q = jnp.asarray([0.31])
     v = jnp.asarray([0.47])
@@ -156,6 +162,9 @@ def test_reduced_dynamics_scenario_1() -> None:
     assert forward.successful
     assert jnp.allclose(forward.acceleration, acceleration, rtol=2.0e-5, atol=2.0e-6)
     assert forward.relative_inverse_forward_residual <= 1.0e-6
+
+
+def test_external_body_load_pullback_preserves_power() -> None:
     articulation = _single_axis_articulation("hinge")
     q = jnp.asarray([0.0])
     v = jnp.asarray([0.5])
@@ -179,7 +188,7 @@ def test_reduced_dynamics_scenario_1() -> None:
     assert jnp.abs(inverse.external_power_residual) <= 1.0e-7
 
 
-def test_reduced_dynamics_scenario_2() -> None:
+def test_zero_force_velocity_euler_step_reports_and_respects_energy_bound() -> None:
     articulation = _single_axis_articulation("hinge")
     state = ReducedArticulationState(jnp.asarray([0.2]), jnp.asarray([0.3]))
     zero_gravity = jnp.zeros((3,))
@@ -208,6 +217,9 @@ def test_reduced_dynamics_scenario_2() -> None:
     assert jnp.allclose(
         result.accepted_state.configuration, result.candidate_state.configuration
     )
+
+
+def test_failed_step_rolls_back_candidate_state() -> None:
     articulation = _single_axis_articulation("prismatic")
     state = ReducedArticulationState(jnp.asarray([0.2]), jnp.asarray([0.3]))
     result = reduced_semi_implicit_velocity_euler_step(
@@ -236,6 +248,9 @@ def test_reduced_dynamics_scenario_2() -> None:
     assert nonfinite.status == int(ReducedDynamicsStatus.NONFINITE_INPUT)
     assert jnp.allclose(nonfinite.accepted_state.configuration, state.configuration)
     assert jnp.allclose(nonfinite.accepted_state.velocity, state.velocity)
+
+
+def test_rebased_nonzero_com_energy_matches_maximal_com_evaluation() -> None:
     source_articulation = _single_axis_articulation("hinge")
     baseline = source_articulation.graph.bodies
     source = RigidBodySetPlan(

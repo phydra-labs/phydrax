@@ -29,7 +29,7 @@ import hashlib
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from fractions import Fraction
-from typing import Any, final
+from typing import Any, final, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -355,6 +355,553 @@ class BoundaryLayerEvidence(StrictModule, NonTrainableState):
         )
 
 
+class _RetainedLayerColumns(NamedTuple):
+    column_sources: np.ndarray
+    column_ids: np.ndarray
+    stored_scale: np.ndarray
+    stored_count: np.ndarray
+    stored_stretch: np.ndarray
+    stored_merge: np.ndarray
+    stored_level_points: np.ndarray
+    column_keys: tuple[str, ...]
+    column_geometry_ids: tuple[tuple[str, ...], ...]
+    column_occurrences: tuple[tuple[str, ...], ...]
+    column_kinds: tuple[str, ...]
+    face_offsets: np.ndarray
+    face_ids: np.ndarray
+    face_orientations: np.ndarray
+    face_weights: np.ndarray
+    face_roles: np.ndarray
+    parent_offsets: np.ndarray
+    parent_ids: np.ndarray
+    parent_weights: np.ndarray
+
+
+class _RetainedLayerFrontRows(NamedTuple):
+    row_ids: np.ndarray
+    row_identity: tuple[str, ...]
+    row_pieces: np.ndarray
+    row_columns: np.ndarray
+    row_source_ids: tuple[str, ...]
+    row_kinds: tuple[str, ...]
+    row_global_ids: np.ndarray
+    row_orientations: np.ndarray
+    row_occurrences: tuple[tuple[tuple[str, ...], ...], ...]
+
+
+class _RetainedLayerVertexRows(NamedTuple):
+    vertex_sources: np.ndarray
+    vertex_columns: np.ndarray
+    vertex_entities: tuple[tuple[str, ...], ...]
+    vertex_occurrences: tuple[tuple[tuple[str, ...], ...], ...]
+    vertex_parent_offsets: np.ndarray
+    vertex_parent_ids: np.ndarray
+    vertex_parent_weights: np.ndarray
+    wall_map: np.ndarray
+
+
+def _admit_layer_source_meshes(
+    mesh: CellMesh,
+    cap: CellMesh | None,
+    obstacles: CellMesh | None,
+    source_wall: CellMesh,
+    wall_association: GeometryAssociation | None,
+    source_frames: Any,
+    column_index: Any,
+    /,
+) -> tuple[np.ndarray | None, int, np.ndarray, np.ndarray]:
+    """Admit wall, cap and obstacle carriers and preserve canonical layer cell order."""
+    if not isinstance(mesh, CellMesh) or not isinstance(cap, (CellMesh, type(None))):
+        raise TypeError("mesh must be CellMesh and cap CellMesh or None.")
+    if obstacles is not None and (
+        not isinstance(obstacles, CellMesh)
+        or obstacles.topological_dimension != 2
+        or obstacles.ambient_dimension != 3
+    ):
+        raise ValueError("obstacles must be a surface mesh in three dimensions or None.")
+    if source_wall.topological_dimension != 2 or source_wall.ambient_dimension != 3:
+        raise ValueError("source_wall must be an ambient-3 surface mesh.")
+    frames = _wall_source_frames(source_frames, source_wall)
+    cell_count = sum(block.cell_count for block in mesh.blocks)
+    cell_global_ids = np.concatenate(
+        tuple(np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks)
+    )
+    if not np.array_equal(cell_global_ids, np.sort(cell_global_ids)):
+        raise ValueError(
+            "Boundary-layer cell banks must be stored in global-cell-ID order."
+        )
+    if wall_association is not None:
+        if not isinstance(wall_association, GeometryAssociation):
+            raise TypeError("wall_association must be GeometryAssociation or None.")
+        vertex_set = source_wall.entity_set(0)
+        if (
+            wall_association.target_entity_set_id != vertex_set.entity_set_id
+            or not np.array_equal(
+                np.sort(np.asarray(wall_association.target_global_ids, dtype=np.int64)),
+                np.sort(np.asarray(vertex_set.entity_ids, dtype=np.int64)),
+            )
+        ):
+            raise ValueError("wall_association must bind the exact source wall vertices.")
+    raw_columns = np.asarray(column_index)
+    if (
+        raw_columns.shape != (cell_count,)
+        or not np.issubdtype(raw_columns.dtype, np.integer)
+        or np.any(raw_columns < 0)
+    ):
+        raise ValueError(
+            "column_index must give every layer cell a nonnegative column ID."
+        )
+    columns = raw_columns.astype(np.int64, copy=False)
+    source_vertex_ids = np.asarray(source_wall.vertex_global_ids, dtype=np.int64)
+    return frames, cell_count, columns, source_vertex_ids
+
+
+def _admit_layer_column_rows(
+    source_wall: CellMesh,
+    source_vertex_ids: np.ndarray,
+    evidence: BoundaryLayerEvidence,
+    column_vertex_sources: Any,
+    column_vertex_ids: Any,
+    column_scale: Any,
+    column_layer_count: Any,
+    column_stretch: Any,
+    column_merged_top: Any,
+    column_level_coordinates: Any,
+    column_vertex_identity: Any,
+    column_source_geometry_entity_ids: Any,
+    column_source_occurrence_paths: Any,
+    column_construction_kinds: Any,
+    column_source_face_offsets: Any,
+    column_source_face_ids: Any,
+    column_source_face_orientations: Any,
+    column_source_face_weights: Any,
+    column_source_face_roles: Any,
+    column_parent_offsets: Any,
+    column_parent_ids: Any,
+    column_parent_weights: Any,
+    /,
+) -> _RetainedLayerColumns:
+    """Bind source column descriptors, growth parameters and parent/face CSR before front replay."""
+    column_sources = np.asarray(column_vertex_sources)
+    column_ids = np.asarray(column_vertex_ids)
+    if (
+        column_sources.ndim != 1
+        or not np.issubdtype(column_sources.dtype, np.integer)
+        or column_ids.shape != column_sources.shape
+        or not np.issubdtype(column_ids.dtype, np.integer)
+        or np.any(column_ids < 0)
+        or np.unique(column_ids).size != column_ids.size
+        or np.any(~np.isin(column_sources, source_vertex_ids))
+    ):
+        raise ValueError(
+            "Column roots and identities must name unique source-wall columns."
+        )
+    column_sources = column_sources.astype(np.int64, copy=False)
+    column_ids = column_ids.astype(np.int64, copy=False)
+    stored_scale = np.asarray(column_scale, dtype=np.float64)
+    stored_count = np.asarray(column_layer_count)
+    stored_stretch = np.asarray(column_stretch, dtype=np.float64)
+    stored_merge = np.asarray(column_merged_top)
+    stored_level_points = np.asarray(column_level_coordinates, dtype=np.float64)
+    if (
+        stored_scale.shape != source_vertex_ids.shape
+        or not np.all(np.isfinite(stored_scale))
+        or np.any((stored_scale <= 0) | (stored_scale > 1))
+        or stored_count.shape != source_vertex_ids.shape
+        or not np.issubdtype(stored_count.dtype, np.integer)
+        or np.any(
+            (stored_count < 1) | (stored_count > len(evidence.requested_thicknesses))
+        )
+        or stored_stretch.shape != column_ids.shape
+        or not np.all(np.isfinite(stored_stretch))
+        or np.any(stored_stretch <= 0)
+        or stored_merge.shape != column_ids.shape
+        or not np.issubdtype(stored_merge.dtype, np.integer)
+        or np.any((stored_merge < -1) | (stored_merge >= column_ids.size))
+        or stored_level_points.shape
+        != (len(evidence.requested_thicknesses), column_ids.size, 3)
+        or not np.all(np.isfinite(stored_level_points))
+    ):
+        raise ValueError("Retained final column parameters are invalid.")
+    if not np.array_equal(np.sort(column_ids), np.arange(column_ids.size)):
+        raise ValueError("Column IDs must be canonical dense ranks of source identities.")
+    column_keys = tuple(column_vertex_identity)
+    column_geometry_ids = tuple(
+        tuple(str(value) for value in row) for row in column_source_geometry_entity_ids
+    )
+    column_occurrences = tuple(tuple(path) for path in column_source_occurrence_paths)
+    column_kinds = tuple(str(value) for value in column_construction_kinds)
+    if (
+        len(column_keys) != column_ids.size
+        or len(set(column_keys)) != len(column_keys)
+        or any(not value for value in column_keys)
+        or column_keys != tuple(sorted(column_keys))
+        or len(column_geometry_ids) != column_ids.size
+        or len(column_occurrences) != column_ids.size
+        or len(column_kinds) != column_ids.size
+        or any(value not in ("sector", "fan", "corner") for value in column_kinds)
+    ):
+        raise ValueError("Column source descriptors must align with the column ID bank.")
+    face_offsets = np.asarray(column_source_face_offsets)
+    face_ids = np.asarray(column_source_face_ids)
+    face_orientations = np.asarray(column_source_face_orientations)
+    face_weights = np.asarray(column_source_face_weights, dtype=np.float64)
+    face_roles = np.asarray(column_source_face_roles)
+    if (
+        face_offsets.shape != (column_ids.size + 1,)
+        or not np.issubdtype(face_offsets.dtype, np.integer)
+        or face_offsets[0] != 0
+        or face_offsets[-1] != face_ids.size
+        or np.any(np.diff(face_offsets) < 0)
+        or not np.issubdtype(face_ids.dtype, np.integer)
+        or face_orientations.shape != face_ids.shape
+        or not np.issubdtype(face_orientations.dtype, np.integer)
+        or face_weights.shape != face_ids.shape
+        or not np.all(np.isfinite(face_weights))
+        or face_roles.shape != face_ids.shape
+        or not np.issubdtype(face_roles.dtype, np.integer)
+        or np.any(~np.isin(face_roles, (0, 1)))
+        or np.any(~np.isin(face_orientations, (-1, 1)))
+        or np.any(~np.isin(face_ids, np.asarray(source_wall.entity_set(2).entity_ids)))
+        or np.any(np.diff(face_offsets) == 0)
+    ):
+        raise ValueError("Column incident source-face CSR is invalid or incomplete.")
+    parent_offsets = np.asarray(column_parent_offsets)
+    parent_ids = np.asarray(column_parent_ids)
+    parent_weights = np.asarray(column_parent_weights, dtype=np.float64)
+    if (
+        parent_offsets.shape != (column_ids.size + 1,)
+        or not np.issubdtype(parent_offsets.dtype, np.integer)
+        or parent_offsets[0] != 0
+        or parent_offsets[-1] != parent_ids.size
+        or np.any(np.diff(parent_offsets) < 0)
+        or parent_weights.shape != parent_ids.shape
+        or not np.all(np.isfinite(parent_weights))
+        or np.any(~np.isin(parent_ids, column_ids))
+    ):
+        raise ValueError("Column parent ancestry CSR is invalid.")
+    has_parents = np.diff(parent_offsets) > 0
+    parent_sums = _segment_sums(parent_weights, parent_offsets)
+    if np.any(np.abs(parent_sums[has_parents] - 1.0) > 64.0 * np.finfo(np.float64).eps):
+        raise ValueError("Column parent interpolation weights must sum to one.")
+    return _RetainedLayerColumns(
+        column_sources,
+        column_ids,
+        stored_scale,
+        stored_count,
+        stored_stretch,
+        stored_merge,
+        stored_level_points,
+        column_keys,
+        column_geometry_ids,
+        column_occurrences,
+        column_kinds,
+        face_offsets,
+        face_ids,
+        face_orientations,
+        face_weights,
+        face_roles,
+        parent_offsets,
+        parent_ids,
+        parent_weights,
+    )
+
+
+def _admit_layer_front_rows(
+    source_wall: CellMesh,
+    source_vertex_ids: np.ndarray,
+    columns: np.ndarray,
+    column_ids: np.ndarray,
+    front_row_ids: Any,
+    front_row_identity: Any,
+    front_row_source_piece_indices: Any,
+    front_row_column_ids: Any,
+    front_row_source_entity_ids: Any,
+    front_row_source_entity_kinds: Any,
+    front_row_source_global_ids: Any,
+    front_row_orientations: Any,
+    front_row_source_occurrence_paths: Any,
+    /,
+) -> _RetainedLayerFrontRows:
+    """Bind each oriented front row to its exact authored source entity and columns."""
+    row_ids = np.asarray(front_row_ids)
+    row_identity = tuple(front_row_identity)
+    row_pieces = np.asarray(front_row_source_piece_indices)
+    row_columns = np.asarray(front_row_column_ids)
+    row_source_ids = tuple(str(value) for value in front_row_source_entity_ids)
+    row_kinds = tuple(str(value) for value in front_row_source_entity_kinds)
+    row_global_ids = np.asarray(front_row_source_global_ids)
+    row_orientations = np.asarray(front_row_orientations)
+    row_occurrences = tuple(
+        tuple(tuple(path) for path in row) for row in front_row_source_occurrence_paths
+    )
+    row_count = row_ids.size
+    if (
+        row_ids.ndim != 1
+        or not np.issubdtype(row_ids.dtype, np.integer)
+        or np.any(row_ids < 0)
+        or np.unique(row_ids).size != row_count
+        or len(row_identity) != row_count
+        or len(set(row_identity)) != row_count
+        or any(not value for value in row_identity)
+        or row_pieces.shape != (row_count,)
+        or not np.issubdtype(row_pieces.dtype, np.integer)
+        or np.any(row_pieces < 0)
+        or row_columns.shape != (row_count, 4)
+        or np.any(row_columns < -1)
+        or np.any(~np.isin(row_columns[row_columns >= 0], column_ids))
+        or np.any(np.sum(row_columns >= 0, axis=1) < 3)
+        or len(row_source_ids) != row_count
+        or any(not value for value in row_source_ids)
+        or len(row_kinds) != row_count
+        or any(value not in ("face", "edge", "vertex") for value in row_kinds)
+        or row_global_ids.shape != (row_count,)
+        or not np.issubdtype(row_global_ids.dtype, np.integer)
+        or row_orientations.shape != (row_count,)
+        or not np.issubdtype(row_orientations.dtype, np.integer)
+        or np.any(~np.isin(row_orientations, (-1, 0, 1)))
+        or len(row_occurrences) != row_count
+    ):
+        raise ValueError("Front-row ancestry must bind every oriented source row.")
+    if not np.array_equal(np.sort(row_ids), np.arange(row_count)):
+        raise ValueError(
+            "Front-row IDs must be canonical dense ranks of source identities."
+        )
+    entity_ids_by_kind = {
+        "face": np.asarray(source_wall.entity_set(2).entity_ids, dtype=np.int64),
+        "edge": np.asarray(source_wall.entity_set(1).entity_ids, dtype=np.int64),
+        "vertex": source_vertex_ids,
+    }
+    row_kind_array = np.asarray(row_kinds, dtype=object)
+    for kind, known in entity_ids_by_kind.items():
+        rows = np.flatnonzero(row_kind_array == kind)
+        identifiers = row_global_ids[rows].astype(np.int64)
+        if not np.all(np.isin(identifiers, known)):
+            raise ValueError(
+                "Front-row source IDs must resolve in the exact source-wall entity set."
+            )
+        expected_keys = source_entity_ids(
+            source_wall.mesh_id,
+            str(source_wall.numeric_version),
+            f"mesh-{kind}",
+            identifiers.tolist(),
+        )
+        if any(
+            row_source_ids[row] != key
+            for row, key in zip(rows.tolist(), expected_keys, strict=True)
+        ):
+            raise ValueError(
+                "Front-row source entity IDs must bind the exact source-wall entity."
+            )
+    if np.any((row_kind_array == "vertex") != (row_orientations == 0)):
+        raise ValueError(
+            "Front-row orientations must be defined only for face/edge sources."
+        )
+    if any(
+        any(not isinstance(part, str) or not part for part in path)
+        for row in row_occurrences
+        for path in row
+    ):
+        raise ValueError("Front-row occurrence paths must be exact identifier tuples.")
+    if np.any(~np.isin(columns, row_ids)):
+        raise ValueError("Every layer-cell column ID must name a front-row source.")
+    return _RetainedLayerFrontRows(
+        row_ids,
+        row_identity,
+        row_pieces,
+        row_columns,
+        row_source_ids,
+        row_kinds,
+        row_global_ids,
+        row_orientations,
+        row_occurrences,
+    )
+
+
+def _admit_layer_vertex_rows(
+    mesh: CellMesh,
+    source_wall: CellMesh,
+    source_vertex_ids: np.ndarray,
+    column_ids: np.ndarray,
+    vertex_source_vertex_ids: Any,
+    vertex_column_ids: Any,
+    vertex_source_entity_ids: Any,
+    vertex_source_occurrence_paths: Any,
+    vertex_column_parent_offsets: Any,
+    vertex_column_parent_ids: Any,
+    vertex_column_parent_weights: Any,
+    wall_vertices: Any,
+    /,
+) -> _RetainedLayerVertexRows:
+    """Prove exact retained wall points and generated vertex-column stencil ownership."""
+    vertex_sources = np.asarray(vertex_source_vertex_ids)
+    vertex_columns = np.asarray(vertex_column_ids)
+    vertex_entities = tuple(
+        tuple(str(value) for value in row) for row in vertex_source_entity_ids
+    )
+    vertex_occurrences = tuple(
+        tuple(tuple(path) for path in paths) for paths in vertex_source_occurrence_paths
+    )
+    vertex_parent_offsets = np.asarray(vertex_column_parent_offsets)
+    vertex_parent_ids = np.asarray(vertex_column_parent_ids)
+    vertex_parent_weights = np.asarray(vertex_column_parent_weights, dtype=np.float64)
+    vertex_count = mesh.coordinates.shape[0]
+    if (
+        vertex_sources.shape != (vertex_count,)
+        or not np.issubdtype(vertex_sources.dtype, np.integer)
+        or np.any((vertex_sources < 0) & (vertex_sources != -1))
+        or np.any(~np.isin(vertex_sources[vertex_sources >= 0], source_vertex_ids))
+        or vertex_columns.shape != (vertex_count,)
+        or not np.issubdtype(vertex_columns.dtype, np.integer)
+        or np.any((vertex_columns < 0) & (vertex_columns != -1))
+        or np.any(~np.isin(vertex_columns[vertex_columns >= 0], column_ids))
+        or len(vertex_entities) != vertex_count
+        or len(vertex_occurrences) != vertex_count
+        or vertex_parent_offsets.shape != (vertex_count + 1,)
+        or not np.issubdtype(vertex_parent_offsets.dtype, np.integer)
+        or vertex_parent_offsets[0] != 0
+        or vertex_parent_offsets[-1] != vertex_parent_ids.size
+        or np.any(np.diff(vertex_parent_offsets) < 0)
+        or vertex_parent_weights.shape != vertex_parent_ids.shape
+        or not np.all(np.isfinite(vertex_parent_weights))
+        or np.any(~np.isin(vertex_parent_ids, column_ids))
+    ):
+        raise ValueError("Layer-vertex source and column ancestry is invalid.")
+    if np.any((vertex_columns < 0) & (vertex_sources < 0)):
+        raise ValueError("Uncurved wall vertices must retain their source-wall identity.")
+    wall_map = np.asarray(wall_vertices)
+    if (
+        wall_map.shape != (source_wall.coordinates.shape[0],)
+        or not np.issubdtype(wall_map.dtype, np.integer)
+        or np.any(wall_map < -1)
+        or np.any(wall_map >= mesh.coordinates.shape[0])
+        or np.unique(wall_map[wall_map >= 0]).size != np.count_nonzero(wall_map >= 0)
+    ):
+        raise ValueError("wall_vertices must preserve unique source-wall vertex rows.")
+    retained_rows = np.flatnonzero(wall_map >= 0)
+    retained_vertices = wall_map[retained_rows].astype(np.int64, copy=False)
+    if not np.array_equal(
+        np.asarray(mesh.coordinates, dtype=np.float64)[retained_vertices].view(np.uint64),
+        np.asarray(source_wall.coordinates, dtype=np.float64)[retained_rows].view(
+            np.uint64
+        ),
+    ):
+        raise ValueError("Retained wall vertices must preserve exact source coordinates.")
+    if (
+        not np.array_equal(
+            vertex_sources[retained_vertices], source_vertex_ids[retained_rows]
+        )
+        or np.any(vertex_columns[retained_vertices] != -1)
+        or np.any(np.diff(vertex_parent_offsets)[retained_vertices] != 0)
+    ):
+        raise ValueError(
+            "Retained wall vertices must preserve identity without a layer column."
+        )
+    retained_mask = np.zeros((vertex_count,), dtype=np.bool_)
+    retained_mask[retained_vertices] = True
+    if not np.array_equal(vertex_columns == -1, retained_mask):
+        raise ValueError("Only unchanged retained wall vertices may omit a column ID.")
+    vertex_parent_counts = np.diff(vertex_parent_offsets)
+    if np.any((vertex_columns >= 0) & (vertex_parent_counts == 0)):
+        raise ValueError("Every generated layer vertex must name its source columns.")
+    vertex_parent_sums = _segment_sums(vertex_parent_weights, vertex_parent_offsets)
+    if np.any(
+        np.abs(vertex_parent_sums[vertex_parent_counts > 0] - 1.0)
+        > 64.0 * np.finfo(np.float64).eps
+    ):
+        raise ValueError("Layer-vertex source-column weights must sum to one.")
+    return _RetainedLayerVertexRows(
+        vertex_sources,
+        vertex_columns,
+        vertex_entities,
+        vertex_occurrences,
+        vertex_parent_offsets,
+        vertex_parent_ids,
+        vertex_parent_weights,
+        wall_map,
+    )
+
+
+def _boundary_layer_mesh_identity(
+    result: BoundaryLayerMesh,
+    layers: np.ndarray,
+    columns: np.ndarray,
+    frames: np.ndarray | None,
+    column: _RetainedLayerColumns,
+    front: _RetainedLayerFrontRows,
+    vertex: _RetainedLayerVertexRows,
+    /,
+) -> str:
+    """Hash exact validated host banks and immutable source/control receipts."""
+    mesh, cap, source_wall = result.mesh, result.cap, result.source_wall
+    obstacles, wall_association = result.obstacles, result.wall_association
+    evidence, validity = result.evidence, result.validity
+    return canonical_fingerprint(
+        {
+            "kind": "boundary-layer-mesh",
+            "mesh": mesh.mesh_id,
+            "cap": None if cap is None else cap.mesh_id,
+            "layers": array_tree_fingerprint(layers),
+            "columns": array_tree_fingerprint(columns),
+            "column_scale": array_tree_fingerprint(column.stored_scale),
+            "column_layer_count": array_tree_fingerprint(column.stored_count),
+            "column_stretch": array_tree_fingerprint(column.stored_stretch),
+            "column_merged_top": array_tree_fingerprint(column.stored_merge),
+            "column_level_coordinates": array_tree_fingerprint(
+                column.stored_level_points
+            ),
+            "source_wall": source_wall.mesh_id,
+            "obstacles": None if obstacles is None else obstacles.mesh_id,
+            "source_wall_revision": source_wall.numeric_version,
+            "wall_association": (
+                None if wall_association is None else wall_association.association_id
+            ),
+            "source_frames": (None if frames is None else array_tree_fingerprint(frames)),
+            "column_vertex_sources": array_tree_fingerprint(column.column_sources),
+            "column_vertex_ids": array_tree_fingerprint(column.column_ids),
+            "column_vertex_identity": column.column_keys,
+            "column_source_geometry_entities": column.column_geometry_ids,
+            "column_source_occurrences": column.column_occurrences,
+            "column_source_faces": {
+                "offsets": array_tree_fingerprint(column.face_offsets),
+                "ids": array_tree_fingerprint(column.face_ids),
+                "orientations": array_tree_fingerprint(column.face_orientations),
+                "weights": array_tree_fingerprint(column.face_weights),
+                "roles": array_tree_fingerprint(column.face_roles),
+            },
+            "column_parents": {
+                "offsets": array_tree_fingerprint(column.parent_offsets),
+                "ids": array_tree_fingerprint(column.parent_ids),
+                "weights": array_tree_fingerprint(column.parent_weights),
+            },
+            "front_rows": {
+                "ids": array_tree_fingerprint(front.row_ids),
+                "identity": front.row_identity,
+                "source_pieces": array_tree_fingerprint(front.row_pieces),
+                "columns": array_tree_fingerprint(front.row_columns),
+                "source_entities": front.row_source_ids,
+                "source_kinds": front.row_kinds,
+                "source_global_ids": array_tree_fingerprint(front.row_global_ids),
+                "orientations": array_tree_fingerprint(front.row_orientations),
+                "occurrences": front.row_occurrences,
+            },
+            "vertex_sources": array_tree_fingerprint(vertex.vertex_sources),
+            "vertex_source_entities": vertex.vertex_entities,
+            "vertex_columns": array_tree_fingerprint(vertex.vertex_columns),
+            "vertex_occurrences": vertex.vertex_occurrences,
+            "vertex_column_parents": {
+                "offsets": array_tree_fingerprint(vertex.vertex_parent_offsets),
+                "ids": array_tree_fingerprint(vertex.vertex_parent_ids),
+                "weights": array_tree_fingerprint(vertex.vertex_parent_weights),
+            },
+            "evidence": evidence.evidence_id,
+            "validity": validity.certificate_id,
+            "control": result.control_id,
+            "policy": result.policy_id,
+        }
+    )
+
+
 @final
 class BoundaryLayerMesh(StrictModule, NonTrainableState):
     """Certified layer cells, the exact cap surface, and their evidence.
@@ -483,336 +1030,68 @@ class BoundaryLayerMesh(StrictModule, NonTrainableState):
         control_id: str,
         policy_id: str,
     ) -> None:
-        if not isinstance(mesh, CellMesh) or not isinstance(cap, (CellMesh, type(None))):
-            raise TypeError("mesh must be CellMesh and cap CellMesh or None.")
-        if obstacles is not None and (
-            not isinstance(obstacles, CellMesh)
-            or obstacles.topological_dimension != 2
-            or obstacles.ambient_dimension != 3
-        ):
-            raise ValueError(
-                "obstacles must be a surface mesh in three dimensions or None."
-            )
-        if source_wall.topological_dimension != 2 or source_wall.ambient_dimension != 3:
-            raise ValueError("source_wall must be an ambient-3 surface mesh.")
-        frames = _wall_source_frames(source_frames, source_wall)
-        cell_count = sum(block.cell_count for block in mesh.blocks)
-        cell_global_ids = np.concatenate(
-            tuple(np.asarray(block.global_ids, dtype=np.int64) for block in mesh.blocks)
+        frames, cell_count, columns, source_vertex_ids = _admit_layer_source_meshes(
+            mesh,
+            cap,
+            obstacles,
+            source_wall,
+            wall_association,
+            source_frames,
+            column_index,
         )
-        if not np.array_equal(cell_global_ids, np.sort(cell_global_ids)):
-            raise ValueError(
-                "Boundary-layer cell banks must be stored in global-cell-ID order."
-            )
-        if wall_association is not None:
-            if not isinstance(wall_association, GeometryAssociation):
-                raise TypeError("wall_association must be GeometryAssociation or None.")
-            vertex_set = source_wall.entity_set(0)
-            if (
-                wall_association.target_entity_set_id != vertex_set.entity_set_id
-                or not np.array_equal(
-                    np.sort(
-                        np.asarray(wall_association.target_global_ids, dtype=np.int64)
-                    ),
-                    np.sort(np.asarray(vertex_set.entity_ids, dtype=np.int64)),
-                )
-            ):
-                raise ValueError(
-                    "wall_association must bind the exact source wall vertices."
-                )
-        raw_columns = np.asarray(column_index)
-        if (
-            raw_columns.shape != (cell_count,)
-            or not np.issubdtype(raw_columns.dtype, np.integer)
-            or np.any(raw_columns < 0)
-        ):
-            raise ValueError(
-                "column_index must give every layer cell a nonnegative column ID."
-            )
-        columns = raw_columns.astype(np.int64, copy=False)
-        source_vertex_ids = np.asarray(source_wall.vertex_global_ids, dtype=np.int64)
-        column_sources = np.asarray(column_vertex_sources)
-        column_ids = np.asarray(column_vertex_ids)
-        if (
-            column_sources.ndim != 1
-            or not np.issubdtype(column_sources.dtype, np.integer)
-            or column_ids.shape != column_sources.shape
-            or not np.issubdtype(column_ids.dtype, np.integer)
-            or np.any(column_ids < 0)
-            or np.unique(column_ids).size != column_ids.size
-            or np.any(~np.isin(column_sources, source_vertex_ids))
-        ):
-            raise ValueError(
-                "Column roots and identities must name unique source-wall columns."
-            )
-        column_sources = column_sources.astype(np.int64, copy=False)
-        column_ids = column_ids.astype(np.int64, copy=False)
-        stored_scale = np.asarray(column_scale, dtype=np.float64)
-        stored_count = np.asarray(column_layer_count)
-        stored_stretch = np.asarray(column_stretch, dtype=np.float64)
-        stored_merge = np.asarray(column_merged_top)
-        stored_level_points = np.asarray(column_level_coordinates, dtype=np.float64)
-        if (
-            stored_scale.shape != source_vertex_ids.shape
-            or not np.all(np.isfinite(stored_scale))
-            or np.any((stored_scale <= 0) | (stored_scale > 1))
-            or stored_count.shape != source_vertex_ids.shape
-            or not np.issubdtype(stored_count.dtype, np.integer)
-            or np.any(
-                (stored_count < 1) | (stored_count > len(evidence.requested_thicknesses))
-            )
-            or stored_stretch.shape != column_ids.shape
-            or not np.all(np.isfinite(stored_stretch))
-            or np.any(stored_stretch <= 0)
-            or stored_merge.shape != column_ids.shape
-            or not np.issubdtype(stored_merge.dtype, np.integer)
-            or np.any((stored_merge < -1) | (stored_merge >= column_ids.size))
-            or stored_level_points.shape
-            != (len(evidence.requested_thicknesses), column_ids.size, 3)
-            or not np.all(np.isfinite(stored_level_points))
-        ):
-            raise ValueError("Retained final column parameters are invalid.")
-        if not np.array_equal(np.sort(column_ids), np.arange(column_ids.size)):
-            raise ValueError(
-                "Column IDs must be canonical dense ranks of source identities."
-            )
-        column_keys = tuple(column_vertex_identity)
-        column_geometry_ids = tuple(
-            tuple(str(value) for value in row)
-            for row in column_source_geometry_entity_ids
+        column = _admit_layer_column_rows(
+            source_wall,
+            source_vertex_ids,
+            evidence,
+            column_vertex_sources,
+            column_vertex_ids,
+            column_scale,
+            column_layer_count,
+            column_stretch,
+            column_merged_top,
+            column_level_coordinates,
+            column_vertex_identity,
+            column_source_geometry_entity_ids,
+            column_source_occurrence_paths,
+            column_construction_kinds,
+            column_source_face_offsets,
+            column_source_face_ids,
+            column_source_face_orientations,
+            column_source_face_weights,
+            column_source_face_roles,
+            column_parent_offsets,
+            column_parent_ids,
+            column_parent_weights,
         )
-        column_occurrences = tuple(tuple(path) for path in column_source_occurrence_paths)
-        column_kinds = tuple(str(value) for value in column_construction_kinds)
-        if (
-            len(column_keys) != column_ids.size
-            or len(set(column_keys)) != len(column_keys)
-            or any(not value for value in column_keys)
-            or column_keys != tuple(sorted(column_keys))
-            or len(column_geometry_ids) != column_ids.size
-            or len(column_occurrences) != column_ids.size
-            or len(column_kinds) != column_ids.size
-            or any(value not in ("sector", "fan", "corner") for value in column_kinds)
-        ):
-            raise ValueError(
-                "Column source descriptors must align with the column ID bank."
-            )
-        face_offsets = np.asarray(column_source_face_offsets)
-        face_ids = np.asarray(column_source_face_ids)
-        face_orientations = np.asarray(column_source_face_orientations)
-        face_weights = np.asarray(column_source_face_weights, dtype=np.float64)
-        face_roles = np.asarray(column_source_face_roles)
-        if (
-            face_offsets.shape != (column_ids.size + 1,)
-            or not np.issubdtype(face_offsets.dtype, np.integer)
-            or face_offsets[0] != 0
-            or face_offsets[-1] != face_ids.size
-            or np.any(np.diff(face_offsets) < 0)
-            or not np.issubdtype(face_ids.dtype, np.integer)
-            or face_orientations.shape != face_ids.shape
-            or not np.issubdtype(face_orientations.dtype, np.integer)
-            or face_weights.shape != face_ids.shape
-            or not np.all(np.isfinite(face_weights))
-            or face_roles.shape != face_ids.shape
-            or not np.issubdtype(face_roles.dtype, np.integer)
-            or np.any(~np.isin(face_roles, (0, 1)))
-            or np.any(~np.isin(face_orientations, (-1, 1)))
-            or np.any(
-                ~np.isin(face_ids, np.asarray(source_wall.entity_set(2).entity_ids))
-            )
-            or np.any(np.diff(face_offsets) == 0)
-        ):
-            raise ValueError("Column incident source-face CSR is invalid or incomplete.")
-        parent_offsets = np.asarray(column_parent_offsets)
-        parent_ids = np.asarray(column_parent_ids)
-        parent_weights = np.asarray(column_parent_weights, dtype=np.float64)
-        if (
-            parent_offsets.shape != (column_ids.size + 1,)
-            or not np.issubdtype(parent_offsets.dtype, np.integer)
-            or parent_offsets[0] != 0
-            or parent_offsets[-1] != parent_ids.size
-            or np.any(np.diff(parent_offsets) < 0)
-            or parent_weights.shape != parent_ids.shape
-            or not np.all(np.isfinite(parent_weights))
-            or np.any(~np.isin(parent_ids, column_ids))
-        ):
-            raise ValueError("Column parent ancestry CSR is invalid.")
-        has_parents = np.diff(parent_offsets) > 0
-        parent_sums = _segment_sums(parent_weights, parent_offsets)
-        if np.any(
-            np.abs(parent_sums[has_parents] - 1.0) > 64.0 * np.finfo(np.float64).eps
-        ):
-            raise ValueError("Column parent interpolation weights must sum to one.")
-        row_ids = np.asarray(front_row_ids)
-        row_identity = tuple(front_row_identity)
-        row_pieces = np.asarray(front_row_source_piece_indices)
-        row_columns = np.asarray(front_row_column_ids)
-        row_source_ids = tuple(str(value) for value in front_row_source_entity_ids)
-        row_kinds = tuple(str(value) for value in front_row_source_entity_kinds)
-        row_global_ids = np.asarray(front_row_source_global_ids)
-        row_orientations = np.asarray(front_row_orientations)
-        row_occurrences = tuple(
-            tuple(tuple(path) for path in row)
-            for row in front_row_source_occurrence_paths
+        front = _admit_layer_front_rows(
+            source_wall,
+            source_vertex_ids,
+            columns,
+            column.column_ids,
+            front_row_ids,
+            front_row_identity,
+            front_row_source_piece_indices,
+            front_row_column_ids,
+            front_row_source_entity_ids,
+            front_row_source_entity_kinds,
+            front_row_source_global_ids,
+            front_row_orientations,
+            front_row_source_occurrence_paths,
         )
-        row_count = row_ids.size
-        if (
-            row_ids.ndim != 1
-            or not np.issubdtype(row_ids.dtype, np.integer)
-            or np.any(row_ids < 0)
-            or np.unique(row_ids).size != row_count
-            or len(row_identity) != row_count
-            or len(set(row_identity)) != row_count
-            or any(not value for value in row_identity)
-            or row_pieces.shape != (row_count,)
-            or not np.issubdtype(row_pieces.dtype, np.integer)
-            or np.any(row_pieces < 0)
-            or row_columns.shape != (row_count, 4)
-            or np.any(row_columns < -1)
-            or np.any(~np.isin(row_columns[row_columns >= 0], column_ids))
-            or np.any(np.sum(row_columns >= 0, axis=1) < 3)
-            or len(row_source_ids) != row_count
-            or any(not value for value in row_source_ids)
-            or len(row_kinds) != row_count
-            or any(value not in ("face", "edge", "vertex") for value in row_kinds)
-            or row_global_ids.shape != (row_count,)
-            or not np.issubdtype(row_global_ids.dtype, np.integer)
-            or row_orientations.shape != (row_count,)
-            or not np.issubdtype(row_orientations.dtype, np.integer)
-            or np.any(~np.isin(row_orientations, (-1, 0, 1)))
-            or len(row_occurrences) != row_count
-        ):
-            raise ValueError("Front-row ancestry must bind every oriented source row.")
-        if not np.array_equal(np.sort(row_ids), np.arange(row_count)):
-            raise ValueError(
-                "Front-row IDs must be canonical dense ranks of source identities."
-            )
-        entity_ids_by_kind = {
-            "face": np.asarray(source_wall.entity_set(2).entity_ids, dtype=np.int64),
-            "edge": np.asarray(source_wall.entity_set(1).entity_ids, dtype=np.int64),
-            "vertex": source_vertex_ids,
-        }
-        row_kind_array = np.asarray(row_kinds, dtype=object)
-        for kind, known in entity_ids_by_kind.items():
-            rows = np.flatnonzero(row_kind_array == kind)
-            identifiers = row_global_ids[rows].astype(np.int64)
-            if not np.all(np.isin(identifiers, known)):
-                raise ValueError(
-                    "Front-row source IDs must resolve in the exact source-wall entity set."
-                )
-            expected_keys = source_entity_ids(
-                source_wall.mesh_id,
-                str(source_wall.numeric_version),
-                f"mesh-{kind}",
-                identifiers.tolist(),
-            )
-            if any(
-                row_source_ids[row] != key
-                for row, key in zip(rows.tolist(), expected_keys, strict=True)
-            ):
-                raise ValueError(
-                    "Front-row source entity IDs must bind the exact source-wall entity."
-                )
-        if np.any((row_kind_array == "vertex") != (row_orientations == 0)):
-            raise ValueError(
-                "Front-row orientations must be defined only for face/edge sources."
-            )
-        if any(
-            any(not isinstance(part, str) or not part for part in path)
-            for row in row_occurrences
-            for path in row
-        ):
-            raise ValueError(
-                "Front-row occurrence paths must be exact identifier tuples."
-            )
-        if np.any(~np.isin(columns, row_ids)):
-            raise ValueError("Every layer-cell column ID must name a front-row source.")
-        vertex_sources = np.asarray(vertex_source_vertex_ids)
-        vertex_columns = np.asarray(vertex_column_ids)
-        vertex_entities = tuple(
-            tuple(str(value) for value in row) for row in vertex_source_entity_ids
+        vertex = _admit_layer_vertex_rows(
+            mesh,
+            source_wall,
+            source_vertex_ids,
+            column.column_ids,
+            vertex_source_vertex_ids,
+            vertex_column_ids,
+            vertex_source_entity_ids,
+            vertex_source_occurrence_paths,
+            vertex_column_parent_offsets,
+            vertex_column_parent_ids,
+            vertex_column_parent_weights,
+            wall_vertices,
         )
-        vertex_occurrences = tuple(
-            tuple(tuple(path) for path in paths)
-            for paths in vertex_source_occurrence_paths
-        )
-        vertex_parent_offsets = np.asarray(vertex_column_parent_offsets)
-        vertex_parent_ids = np.asarray(vertex_column_parent_ids)
-        vertex_parent_weights = np.asarray(vertex_column_parent_weights, dtype=np.float64)
-        vertex_count = mesh.coordinates.shape[0]
-        if (
-            vertex_sources.shape != (vertex_count,)
-            or not np.issubdtype(vertex_sources.dtype, np.integer)
-            or np.any((vertex_sources < 0) & (vertex_sources != -1))
-            or np.any(~np.isin(vertex_sources[vertex_sources >= 0], source_vertex_ids))
-            or vertex_columns.shape != (vertex_count,)
-            or not np.issubdtype(vertex_columns.dtype, np.integer)
-            or np.any((vertex_columns < 0) & (vertex_columns != -1))
-            or np.any(~np.isin(vertex_columns[vertex_columns >= 0], column_ids))
-            or len(vertex_entities) != vertex_count
-            or len(vertex_occurrences) != vertex_count
-            or vertex_parent_offsets.shape != (vertex_count + 1,)
-            or not np.issubdtype(vertex_parent_offsets.dtype, np.integer)
-            or vertex_parent_offsets[0] != 0
-            or vertex_parent_offsets[-1] != vertex_parent_ids.size
-            or np.any(np.diff(vertex_parent_offsets) < 0)
-            or vertex_parent_weights.shape != vertex_parent_ids.shape
-            or not np.all(np.isfinite(vertex_parent_weights))
-            or np.any(~np.isin(vertex_parent_ids, column_ids))
-        ):
-            raise ValueError("Layer-vertex source and column ancestry is invalid.")
-        if np.any((vertex_columns < 0) & (vertex_sources < 0)):
-            raise ValueError(
-                "Uncurved wall vertices must retain their source-wall identity."
-            )
-        wall_map = np.asarray(wall_vertices)
-        if (
-            wall_map.shape != (source_wall.coordinates.shape[0],)
-            or not np.issubdtype(wall_map.dtype, np.integer)
-            or np.any(wall_map < -1)
-            or np.any(wall_map >= mesh.coordinates.shape[0])
-            or np.unique(wall_map[wall_map >= 0]).size != np.count_nonzero(wall_map >= 0)
-        ):
-            raise ValueError(
-                "wall_vertices must preserve unique source-wall vertex rows."
-            )
-        retained_rows = np.flatnonzero(wall_map >= 0)
-        retained_vertices = wall_map[retained_rows].astype(np.int64, copy=False)
-        if not np.array_equal(
-            np.asarray(mesh.coordinates, dtype=np.float64)[retained_vertices].view(
-                np.uint64
-            ),
-            np.asarray(source_wall.coordinates, dtype=np.float64)[retained_rows].view(
-                np.uint64
-            ),
-        ):
-            raise ValueError(
-                "Retained wall vertices must preserve exact source coordinates."
-            )
-        if (
-            not np.array_equal(
-                vertex_sources[retained_vertices], source_vertex_ids[retained_rows]
-            )
-            or np.any(vertex_columns[retained_vertices] != -1)
-            or np.any(np.diff(vertex_parent_offsets)[retained_vertices] != 0)
-        ):
-            raise ValueError(
-                "Retained wall vertices must preserve identity without a layer column."
-            )
-        retained_mask = np.zeros((vertex_count,), dtype=np.bool_)
-        retained_mask[retained_vertices] = True
-        if not np.array_equal(vertex_columns == -1, retained_mask):
-            raise ValueError(
-                "Only unchanged retained wall vertices may omit a column ID."
-            )
-        vertex_parent_counts = np.diff(vertex_parent_offsets)
-        if np.any((vertex_columns >= 0) & (vertex_parent_counts == 0)):
-            raise ValueError("Every generated layer vertex must name its source columns.")
-        vertex_parent_sums = _segment_sums(vertex_parent_weights, vertex_parent_offsets)
-        if np.any(
-            np.abs(vertex_parent_sums[vertex_parent_counts > 0] - 1.0)
-            > 64.0 * np.finfo(np.float64).eps
-        ):
-            raise ValueError("Layer-vertex source-column weights must sum to one.")
         cap_ids = np.asarray(cap_vertices)
         if (
             cap_ids.ndim != 1
@@ -834,49 +1113,61 @@ class BoundaryLayerMesh(StrictModule, NonTrainableState):
             raise ValueError("Every boundary-layer cell must be certified valid.")
         self.mesh = mesh
         self.cap = cap
-        self.wall_vertices = jnp.asarray(wall_map, dtype=jnp.int64)
+        self.wall_vertices = jnp.asarray(vertex.wall_map, dtype=jnp.int64)
         self.cap_vertices = jnp.asarray(cap_ids)
         self.layer_index = jnp.asarray(layers)
-        self.column_scale = jnp.asarray(stored_scale)
-        self.column_layer_count = jnp.asarray(stored_count, dtype=jnp.int64)
-        self.column_stretch = jnp.asarray(stored_stretch)
-        self.column_merged_top = jnp.asarray(stored_merge, dtype=jnp.int64)
-        self.column_level_coordinates = jnp.asarray(stored_level_points)
-        self.column_vertex_sources = jnp.asarray(column_sources, dtype=jnp.int64)
-        self.column_vertex_ids = jnp.asarray(column_ids, dtype=jnp.int64)
-        self.column_vertex_identity = column_keys
-        self.column_source_geometry_entity_ids = column_geometry_ids
-        self.column_source_occurrence_paths = column_occurrences
-        self.column_source_face_offsets = jnp.asarray(face_offsets, dtype=jnp.int64)
-        self.column_source_face_ids = jnp.asarray(face_ids, dtype=jnp.int64)
+        self.column_scale = jnp.asarray(column.stored_scale)
+        self.column_layer_count = jnp.asarray(column.stored_count, dtype=jnp.int64)
+        self.column_stretch = jnp.asarray(column.stored_stretch)
+        self.column_merged_top = jnp.asarray(column.stored_merge, dtype=jnp.int64)
+        self.column_level_coordinates = jnp.asarray(column.stored_level_points)
+        self.column_vertex_sources = jnp.asarray(column.column_sources, dtype=jnp.int64)
+        self.column_vertex_ids = jnp.asarray(column.column_ids, dtype=jnp.int64)
+        self.column_vertex_identity = column.column_keys
+        self.column_source_geometry_entity_ids = column.column_geometry_ids
+        self.column_source_occurrence_paths = column.column_occurrences
+        self.column_source_face_offsets = jnp.asarray(
+            column.face_offsets, dtype=jnp.int64
+        )
+        self.column_source_face_ids = jnp.asarray(column.face_ids, dtype=jnp.int64)
         self.column_source_face_orientations = jnp.asarray(
-            face_orientations, dtype=jnp.int8
+            column.face_orientations, dtype=jnp.int8
         )
-        self.column_source_face_weights = jnp.asarray(face_weights, dtype=jnp.float64)
-        self.column_source_face_roles = jnp.asarray(face_roles, dtype=jnp.int8)
-        self.column_parent_offsets = jnp.asarray(parent_offsets, dtype=jnp.int64)
-        self.column_parent_ids = jnp.asarray(parent_ids, dtype=jnp.int64)
-        self.column_parent_weights = jnp.asarray(parent_weights, dtype=jnp.float64)
-        self.column_construction_kinds = column_kinds
-        self.front_row_ids = jnp.asarray(row_ids, dtype=jnp.int64)
-        self.front_row_identity = row_identity
-        self.front_row_source_piece_indices = jnp.asarray(row_pieces, dtype=jnp.int64)
-        self.front_row_column_ids = jnp.asarray(row_columns, dtype=jnp.int64)
-        self.front_row_source_entity_ids = row_source_ids
-        self.front_row_source_entity_kinds = row_kinds
-        self.front_row_source_global_ids = jnp.asarray(row_global_ids, dtype=jnp.int64)
-        self.front_row_orientations = jnp.asarray(row_orientations, dtype=jnp.int8)
-        self.front_row_source_occurrence_paths = row_occurrences
-        self.vertex_source_vertex_ids = jnp.asarray(vertex_sources, dtype=jnp.int64)
-        self.vertex_source_entity_ids = vertex_entities
-        self.vertex_column_ids = jnp.asarray(vertex_columns, dtype=jnp.int64)
-        self.vertex_source_occurrence_paths = vertex_occurrences
+        self.column_source_face_weights = jnp.asarray(
+            column.face_weights, dtype=jnp.float64
+        )
+        self.column_source_face_roles = jnp.asarray(column.face_roles, dtype=jnp.int8)
+        self.column_parent_offsets = jnp.asarray(column.parent_offsets, dtype=jnp.int64)
+        self.column_parent_ids = jnp.asarray(column.parent_ids, dtype=jnp.int64)
+        self.column_parent_weights = jnp.asarray(column.parent_weights, dtype=jnp.float64)
+        self.column_construction_kinds = column.column_kinds
+        self.front_row_ids = jnp.asarray(front.row_ids, dtype=jnp.int64)
+        self.front_row_identity = front.row_identity
+        self.front_row_source_piece_indices = jnp.asarray(
+            front.row_pieces, dtype=jnp.int64
+        )
+        self.front_row_column_ids = jnp.asarray(front.row_columns, dtype=jnp.int64)
+        self.front_row_source_entity_ids = front.row_source_ids
+        self.front_row_source_entity_kinds = front.row_kinds
+        self.front_row_source_global_ids = jnp.asarray(
+            front.row_global_ids, dtype=jnp.int64
+        )
+        self.front_row_orientations = jnp.asarray(front.row_orientations, dtype=jnp.int8)
+        self.front_row_source_occurrence_paths = front.row_occurrences
+        self.vertex_source_vertex_ids = jnp.asarray(
+            vertex.vertex_sources, dtype=jnp.int64
+        )
+        self.vertex_source_entity_ids = vertex.vertex_entities
+        self.vertex_column_ids = jnp.asarray(vertex.vertex_columns, dtype=jnp.int64)
+        self.vertex_source_occurrence_paths = vertex.vertex_occurrences
         self.vertex_column_parent_offsets = jnp.asarray(
-            vertex_parent_offsets, dtype=jnp.int64
+            vertex.vertex_parent_offsets, dtype=jnp.int64
         )
-        self.vertex_column_parent_ids = jnp.asarray(vertex_parent_ids, dtype=jnp.int64)
+        self.vertex_column_parent_ids = jnp.asarray(
+            vertex.vertex_parent_ids, dtype=jnp.int64
+        )
         self.vertex_column_parent_weights = jnp.asarray(
-            vertex_parent_weights, dtype=jnp.float64
+            vertex.vertex_parent_weights, dtype=jnp.float64
         )
         self.column_index = jnp.asarray(columns)
         self.source_wall = source_wall
@@ -887,69 +1178,8 @@ class BoundaryLayerMesh(StrictModule, NonTrainableState):
         self.evidence = evidence
         self.control_id = str(control_id)
         self.policy_id = str(policy_id)
-        self.result_id = canonical_fingerprint(
-            {
-                "kind": "boundary-layer-mesh",
-                "mesh": mesh.mesh_id,
-                "cap": None if cap is None else cap.mesh_id,
-                "layers": array_tree_fingerprint(layers),
-                "columns": array_tree_fingerprint(columns),
-                "column_scale": array_tree_fingerprint(stored_scale),
-                "column_layer_count": array_tree_fingerprint(stored_count),
-                "column_stretch": array_tree_fingerprint(stored_stretch),
-                "column_merged_top": array_tree_fingerprint(stored_merge),
-                "column_level_coordinates": array_tree_fingerprint(stored_level_points),
-                "source_wall": source_wall.mesh_id,
-                "obstacles": None if obstacles is None else obstacles.mesh_id,
-                "source_wall_revision": source_wall.numeric_version,
-                "wall_association": (
-                    None if wall_association is None else wall_association.association_id
-                ),
-                "source_frames": (
-                    None if frames is None else array_tree_fingerprint(frames)
-                ),
-                "column_vertex_sources": array_tree_fingerprint(column_sources),
-                "column_vertex_ids": array_tree_fingerprint(column_ids),
-                "column_vertex_identity": column_keys,
-                "column_source_geometry_entities": column_geometry_ids,
-                "column_source_occurrences": column_occurrences,
-                "column_source_faces": {
-                    "offsets": array_tree_fingerprint(face_offsets),
-                    "ids": array_tree_fingerprint(face_ids),
-                    "orientations": array_tree_fingerprint(face_orientations),
-                    "weights": array_tree_fingerprint(face_weights),
-                    "roles": array_tree_fingerprint(face_roles),
-                },
-                "column_parents": {
-                    "offsets": array_tree_fingerprint(parent_offsets),
-                    "ids": array_tree_fingerprint(parent_ids),
-                    "weights": array_tree_fingerprint(parent_weights),
-                },
-                "front_rows": {
-                    "ids": array_tree_fingerprint(row_ids),
-                    "identity": row_identity,
-                    "source_pieces": array_tree_fingerprint(row_pieces),
-                    "columns": array_tree_fingerprint(row_columns),
-                    "source_entities": row_source_ids,
-                    "source_kinds": row_kinds,
-                    "source_global_ids": array_tree_fingerprint(row_global_ids),
-                    "orientations": array_tree_fingerprint(row_orientations),
-                    "occurrences": row_occurrences,
-                },
-                "vertex_sources": array_tree_fingerprint(vertex_sources),
-                "vertex_source_entities": vertex_entities,
-                "vertex_columns": array_tree_fingerprint(vertex_columns),
-                "vertex_occurrences": vertex_occurrences,
-                "vertex_column_parents": {
-                    "offsets": array_tree_fingerprint(vertex_parent_offsets),
-                    "ids": array_tree_fingerprint(vertex_parent_ids),
-                    "weights": array_tree_fingerprint(vertex_parent_weights),
-                },
-                "evidence": evidence.evidence_id,
-                "validity": validity.certificate_id,
-                "control": self.control_id,
-                "policy": self.policy_id,
-            }
+        self.result_id = _boundary_layer_mesh_identity(
+            self, layers, columns, frames, column, front, vertex
         )
 
     @property
@@ -2165,32 +2395,16 @@ def _hex_json_array(values: list[str], /) -> str:
     return '["' + '","'.join(values) + '"]' if values else "[]"
 
 
-def _front_source_ancestry(
-    source_wall: CellMesh,
-    wall_association: GeometryAssociation | None,
-    directions: _Directions,
-    column_vertex: np.ndarray,
+def _rebuild_front_column_face_rows(
+    source_face_ids: np.ndarray,
+    column_count: int,
     column_kind: np.ndarray,
+    directions: _Directions,
     parent_local: tuple[tuple[int, ...], ...],
     parent_weights: tuple[tuple[float, ...], ...],
-    fan_fractions: tuple[tuple[int, int] | None, ...],
-    front_faces: np.ndarray,
-    row_source_kinds: tuple[str, ...],
-    row_source_global_ids: np.ndarray,
-    row_orientations: np.ndarray,
-    row_pieces: np.ndarray,
     /,
-) -> _FrontAncestry:
-    """Bind each front/column to exact source topology, not output coordinates."""
-    source_vertex_ids = np.asarray(source_wall.vertex_global_ids, dtype=np.int64)
-    source_face_ids = np.concatenate(
-        tuple(
-            np.asarray(block.global_ids, dtype=np.int64) for block in source_wall.blocks
-        )
-    )
-    source_face_ids = source_face_ids[np.argsort(source_face_ids, kind="stable")]
-    column_count = column_vertex.size
-    root_ids = source_vertex_ids[column_vertex]
+) -> list[list[tuple[int, int, int, float]]]:
+    """Propagate exact incident/constraint face roles and ordered weights through column parents."""
     face_records: list[list[tuple[int, int, int, float]]] = []
     # Plain lists: per-element numpy scalar access dominates this loop.
     face_ids = source_face_ids.tolist()
@@ -2228,7 +2442,21 @@ def _front_source_ancestry(
                 "Every generated front column must retain incident source faces."
             )
         face_records.append([(*key, weight) for key, weight in sorted(records.items())])
+    return face_records
 
+
+def _resolve_front_column_source_ids(
+    source_wall: CellMesh,
+    wall_association: GeometryAssociation | None,
+    root_ids: np.ndarray,
+    column_count: int,
+    column_kind: np.ndarray,
+    face_records: list[list[tuple[int, int, int, float]]],
+    parent_local: tuple[tuple[int, ...], ...],
+    fan_fractions: tuple[tuple[int, int] | None, ...],
+    /,
+) -> tuple[list[str], list[tuple[str, ...]], list[tuple[str, ...]], str]:
+    """Issue source occurrence and recipe IDs for sectors, fans and corners in dependency order."""
     association_rows: dict[int, int] = {}
     if wall_association is not None:
         association_rows = {
@@ -2323,38 +2551,25 @@ def _front_source_ancestry(
                 }
             )
         )
+    return column_identities, column_geometry_entities, column_occurrences, revision
 
-    column_order = np.argsort(np.asarray(column_identities), kind="stable")
-    column_ids = np.empty((column_count,), dtype=np.int64)
-    column_ids[column_order] = np.arange(column_count, dtype=np.int64)
-    face_offsets = [0]
-    flat_face_ids: list[int] = []
-    flat_face_orientations: list[int] = []
-    flat_face_weights: list[float] = []
-    flat_face_roles: list[int] = []
-    parent_offsets = [0]
-    flat_parent_ids: list[int] = []
-    flat_parent_weights: list[float] = []
-    for column in column_order:
-        for face_id, orientation, role, weight in face_records[int(column)]:
-            flat_face_ids.append(face_id)
-            flat_face_orientations.append(orientation)
-            flat_face_weights.append(weight)
-            flat_face_roles.append(role)
-        face_offsets.append(len(flat_face_ids))
-        parent_pairs = sorted(
-            (
-                int(column_ids[parent]),
-                float(weight),
-            )
-            for parent, weight in zip(
-                parent_local[int(column)], parent_weights[int(column)], strict=True
-            )
-        )
-        flat_parent_ids.extend(parent for parent, _ in parent_pairs)
-        flat_parent_weights.extend(weight for _, weight in parent_pairs)
-        parent_offsets.append(len(flat_parent_ids))
 
+def _resolve_front_row_source_ids(
+    source_wall: CellMesh,
+    revision: str,
+    front_faces: np.ndarray,
+    row_source_kinds: tuple[str, ...],
+    row_source_global_ids: np.ndarray,
+    row_orientations: np.ndarray,
+    row_pieces: np.ndarray,
+    column_occurrences: list[tuple[str, ...]],
+    column_identities: list[str],
+    column_ids: np.ndarray,
+    /,
+) -> tuple[
+    np.ndarray, list[str], np.ndarray, list[str], list[tuple[tuple[str, ...], ...]]
+]:
+    """Bind exact source occurrence, orientation and canonical column ranks to each front row."""
     row_count = front_faces.shape[0]
     row_source_entity_ids: list[str] = [""] * row_count
     for kind in sorted(set(row_source_kinds)):
@@ -2439,6 +2654,101 @@ def _front_source_ancestry(
     row_ids = np.empty((row_count,), dtype=np.int64)
     row_ids[row_order] = np.arange(row_count, dtype=np.int64)
     row_columns = np.where(front_faces >= 0, column_ids[np.maximum(front_faces, 0)], -1)
+    return row_ids, row_identity_ids, row_columns, row_source_entity_ids, row_occurrences
+
+
+def _front_source_ancestry(
+    source_wall: CellMesh,
+    wall_association: GeometryAssociation | None,
+    directions: _Directions,
+    column_vertex: np.ndarray,
+    column_kind: np.ndarray,
+    parent_local: tuple[tuple[int, ...], ...],
+    parent_weights: tuple[tuple[float, ...], ...],
+    fan_fractions: tuple[tuple[int, int] | None, ...],
+    front_faces: np.ndarray,
+    row_source_kinds: tuple[str, ...],
+    row_source_global_ids: np.ndarray,
+    row_orientations: np.ndarray,
+    row_pieces: np.ndarray,
+    /,
+) -> _FrontAncestry:
+    """Bind each front/column to exact source topology, not output coordinates."""
+    source_vertex_ids = np.asarray(source_wall.vertex_global_ids, dtype=np.int64)
+    source_face_ids = np.concatenate(
+        tuple(
+            np.asarray(block.global_ids, dtype=np.int64) for block in source_wall.blocks
+        )
+    )
+    source_face_ids = source_face_ids[np.argsort(source_face_ids, kind="stable")]
+    column_count = column_vertex.size
+    root_ids = source_vertex_ids[column_vertex]
+    face_records = _rebuild_front_column_face_rows(
+        source_face_ids,
+        column_count,
+        column_kind,
+        directions,
+        parent_local,
+        parent_weights,
+    )
+    column_identities, column_geometry_entities, column_occurrences, revision = (
+        _resolve_front_column_source_ids(
+            source_wall,
+            wall_association,
+            root_ids,
+            column_count,
+            column_kind,
+            face_records,
+            parent_local,
+            fan_fractions,
+        )
+    )
+
+    column_order = np.argsort(np.asarray(column_identities), kind="stable")
+    column_ids = np.empty((column_count,), dtype=np.int64)
+    column_ids[column_order] = np.arange(column_count, dtype=np.int64)
+    face_offsets = [0]
+    flat_face_ids: list[int] = []
+    flat_face_orientations: list[int] = []
+    flat_face_weights: list[float] = []
+    flat_face_roles: list[int] = []
+    parent_offsets = [0]
+    flat_parent_ids: list[int] = []
+    flat_parent_weights: list[float] = []
+    for column in column_order:
+        for face_id, orientation, role, weight in face_records[int(column)]:
+            flat_face_ids.append(face_id)
+            flat_face_orientations.append(orientation)
+            flat_face_weights.append(weight)
+            flat_face_roles.append(role)
+        face_offsets.append(len(flat_face_ids))
+        parent_pairs = sorted(
+            (
+                int(column_ids[parent]),
+                float(weight),
+            )
+            for parent, weight in zip(
+                parent_local[int(column)], parent_weights[int(column)], strict=True
+            )
+        )
+        flat_parent_ids.extend(parent for parent, _ in parent_pairs)
+        flat_parent_weights.extend(weight for _, weight in parent_pairs)
+        parent_offsets.append(len(flat_parent_ids))
+
+    row_ids, row_identity_ids, row_columns, row_source_entity_ids, row_occurrences = (
+        _resolve_front_row_source_ids(
+            source_wall,
+            revision,
+            front_faces,
+            row_source_kinds,
+            row_source_global_ids,
+            row_orientations,
+            row_pieces,
+            column_occurrences,
+            column_identities,
+            column_ids,
+        )
+    )
     return _FrontAncestry(
         root_ids[column_order],
         np.arange(column_count, dtype=np.int64),
@@ -4187,65 +4497,18 @@ def _reprove_advancing_parameters(
         raise ValueError("Retained column parameters violate the collision policy.")
 
 
-def _reprove_retained_boundary_layers(
+def _reprove_retained_layer_carriers(
     retained: BoundaryLayerMesh,
     source_wall: CellMesh,
-    control: BoundaryLayerControl,
+    wall: _Wall,
+    front: _Front,
+    columns: _Columns,
+    thicknesses: np.ndarray,
+    native: _NativeColumns | None,
+    policy_: BoundaryLayerPolicy,
     /,
-    *,
-    obstacles: CellMesh | None = None,
-    wall_association: GeometryAssociation | None = None,
-    policy: BoundaryLayerPolicy | None = None,
-) -> BoundaryLayerMesh:
-    """Reprove retained cells against their actual source; never grow replacement layers."""
-    policy_ = BoundaryLayerPolicy() if policy is None else policy
-    if not bool(eqx.tree_equal(retained.obstacles, obstacles)):
-        raise ValueError("Retained layers do not bind the actual obstacles.")
-    wall, front, directions, native = _reprove_retained_front(
-        retained, source_wall, control, policy_, wall_association
-    )
-    thicknesses = np.asarray(control.schedule.thicknesses, dtype=np.float64)
-    levels = np.concatenate(([0.0], np.cumsum(thicknesses)))
-    count = np.asarray(retained.column_layer_count, dtype=np.int64)
-    scale = np.asarray(retained.column_scale, dtype=np.float64)
-    # The column stretch is stored evidence: the generator's acceptance
-    # (``stretch <= maximum_corner_stretch``, periodic orbit synchronization) is
-    # decided exactly on the stored array, never on a float re-derivation of the
-    # probe, which depends on the host's floating-point kernels.
-    realized_stretch = np.asarray(retained.column_stretch, dtype=np.float64)
-    if realized_stretch.shape != front.column_vertex.shape:
-        raise ValueError("Retained column stretch does not match the source front.")
-    if np.any(realized_stretch > control.maximum_corner_stretch):
-        raise ValueError("Retained layer front exceeds maximum_corner_stretch.")
-    if source_wall.periodic_topology is None:
-        # The generator's collision predictor read exactly this stretch.
-        stretch = realized_stretch
-    else:
-        synchronized = np.zeros_like(realized_stretch)
-        np.maximum.at(synchronized, front.column_orbits, realized_stretch)
-        if not np.array_equal(realized_stretch, synchronized[front.column_orbits]):
-            raise ValueError("Retained periodic column stretch is not synchronized.")
-        # The generator's collision predictor read the unsynchronized probe,
-        # which the archive does not store; only the predictor consumes it.
-        stretch = _probe_stretch(wall, front)
-    columns = _Columns(
-        levels,
-        realized_stretch,
-        scale,
-        count,
-        np.asarray(retained.column_merged_top, dtype=np.int64),
-    )
-    if native is None:
-        _reprove_advancing_parameters(
-            wall, front, columns, stretch, obstacles, source_wall, control, policy_
-        )
-    elif not (
-        np.array_equal(realized_stretch, native.columns.stretch)
-        and np.array_equal(scale, native.columns.scale)
-        and np.array_equal(count, native.columns.count)
-        and np.array_equal(columns.merged_top, native.columns.merged_top)
-    ):
-        raise ValueError("Retained columns differ from the certified native columns.")
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Rebuild prescribed cell and cap incidence and prove the archived coordinates and ordered ownership."""
     base = wall.points.shape[0]
     rows, arity, source_rows = _front_rows(front, columns)
     by_level = []
@@ -4404,6 +4667,30 @@ def _reprove_retained_boundary_layers(
         np.asarray(retained.cap_vertices), remap[cap_vertices]
     ):
         raise ValueError("Retained cap is not the prescribed layer boundary.")
+    return points, used, pyramid_columns, base, point_count
+
+
+def _reprove_retained_layer_measurements(
+    retained: BoundaryLayerMesh,
+    source_wall: CellMesh,
+    wall_association: GeometryAssociation | None,
+    control: BoundaryLayerControl,
+    wall: _Wall,
+    front: _Front,
+    directions: _Directions,
+    columns: _Columns,
+    points: np.ndarray,
+    used: np.ndarray,
+    pyramid_columns: np.ndarray,
+    base: int,
+    point_count: int,
+    thicknesses: np.ndarray,
+    count: np.ndarray,
+    scale: np.ndarray,
+    realized_stretch: np.ndarray,
+    /,
+) -> BoundaryLayerEvidence:
+    """Reprove source ancestry and the stored physical thickness, growth and final evidence."""
     ancestry = _output_vertex_ancestry(
         source_wall, wall_association, front, columns, used, pyramid_columns
     )
@@ -4489,6 +4776,90 @@ def _reprove_retained_boundary_layers(
             ((growth < lower) | (growth > upper) | ~np.isfinite(growth)) & active_pairs
         ):
             raise ValueError("Retained physical column growth violates the control.")
+    return evidence
+
+
+def _reprove_retained_boundary_layers(
+    retained: BoundaryLayerMesh,
+    source_wall: CellMesh,
+    control: BoundaryLayerControl,
+    /,
+    *,
+    obstacles: CellMesh | None = None,
+    wall_association: GeometryAssociation | None = None,
+    policy: BoundaryLayerPolicy | None = None,
+) -> BoundaryLayerMesh:
+    """Reprove retained cells against their actual source; never grow replacement layers."""
+    policy_ = BoundaryLayerPolicy() if policy is None else policy
+    if not bool(eqx.tree_equal(retained.obstacles, obstacles)):
+        raise ValueError("Retained layers do not bind the actual obstacles.")
+    wall, front, directions, native = _reprove_retained_front(
+        retained, source_wall, control, policy_, wall_association
+    )
+    thicknesses = np.asarray(control.schedule.thicknesses, dtype=np.float64)
+    levels = np.concatenate(([0.0], np.cumsum(thicknesses)))
+    count = np.asarray(retained.column_layer_count, dtype=np.int64)
+    scale = np.asarray(retained.column_scale, dtype=np.float64)
+    # The column stretch is stored evidence: the generator's acceptance
+    # (``stretch <= maximum_corner_stretch``, periodic orbit synchronization) is
+    # decided exactly on the stored array, never on a float re-derivation of the
+    # probe, which depends on the host's floating-point kernels.
+    realized_stretch = np.asarray(retained.column_stretch, dtype=np.float64)
+    if realized_stretch.shape != front.column_vertex.shape:
+        raise ValueError("Retained column stretch does not match the source front.")
+    if np.any(realized_stretch > control.maximum_corner_stretch):
+        raise ValueError("Retained layer front exceeds maximum_corner_stretch.")
+    if source_wall.periodic_topology is None:
+        # The generator's collision predictor read exactly this stretch.
+        stretch = realized_stretch
+    else:
+        synchronized = np.zeros_like(realized_stretch)
+        np.maximum.at(synchronized, front.column_orbits, realized_stretch)
+        if not np.array_equal(realized_stretch, synchronized[front.column_orbits]):
+            raise ValueError("Retained periodic column stretch is not synchronized.")
+        # The generator's collision predictor read the unsynchronized probe,
+        # which the archive does not store; only the predictor consumes it.
+        stretch = _probe_stretch(wall, front)
+    columns = _Columns(
+        levels,
+        realized_stretch,
+        scale,
+        count,
+        np.asarray(retained.column_merged_top, dtype=np.int64),
+    )
+    if native is None:
+        _reprove_advancing_parameters(
+            wall, front, columns, stretch, obstacles, source_wall, control, policy_
+        )
+    elif not (
+        np.array_equal(realized_stretch, native.columns.stretch)
+        and np.array_equal(scale, native.columns.scale)
+        and np.array_equal(count, native.columns.count)
+        and np.array_equal(columns.merged_top, native.columns.merged_top)
+    ):
+        raise ValueError("Retained columns differ from the certified native columns.")
+    points, used, pyramid_columns, base, point_count = _reprove_retained_layer_carriers(
+        retained, source_wall, wall, front, columns, thicknesses, native, policy_
+    )
+    evidence = _reprove_retained_layer_measurements(
+        retained,
+        source_wall,
+        wall_association,
+        control,
+        wall,
+        front,
+        directions,
+        columns,
+        points,
+        used,
+        pyramid_columns,
+        base,
+        point_count,
+        thicknesses,
+        count,
+        scale,
+        realized_stretch,
+    )
     certificate = _reprove_retained_cell_intersections(retained, wall, policy_, obstacles)
     if evidence.certified_valid_count != certificate.certified_valid_count:
         raise ValueError("Retained validity evidence differs from the actual cells.")

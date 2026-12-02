@@ -224,6 +224,51 @@ def _negative_log_likelihood_cotangent(
     )
 
 
+type _TomographyTrial = tuple[Array, Array, Array, Array]
+type _TomographyRun = tuple[Array, Array, Array, Array, Array, Array, Array]
+
+
+def _tomography_backtrack(
+    problem: QuantumTomographyProblem,
+    density: Array,
+    previous: Array,
+    step_sizes: tuple[float, ...],
+    /,
+) -> tuple[Array, Array, Array]:
+    cotangent = _negative_log_likelihood_cotangent(problem, density)
+    direction = -problem.manifold.egrad_to_rgrad(density, cotangent)
+    steps = jnp.asarray(step_sizes, dtype=direction.real.dtype)
+
+    def search(current: _TomographyTrial) -> Array:
+        index, _, _, accepted = current
+        return (index < steps.size) & ~accepted
+
+    def trial(current: _TomographyTrial) -> _TomographyTrial:
+        index, _, _, _ = current
+        candidate = problem.manifold.retract(density, steps[index] * direction)
+        result = tomography_log_likelihood(
+            problem.povm, problem.data, candidate, precision=problem.precision
+        )
+        accepted = (
+            result.valid
+            & (result.log_likelihood >= previous)
+            & problem.manifold.contains(candidate)
+        )
+        return (
+            index + 1,
+            jnp.where(accepted, candidate, density),
+            jnp.where(accepted, result.log_likelihood, previous),
+            accepted,
+        )
+
+    _, candidate, value, accepted = jax.lax.while_loop(
+        search,
+        trial,
+        (jnp.zeros((), dtype=jnp.int32), density, previous, jnp.asarray(False)),
+    )
+    return candidate, value, accepted
+
+
 def solve_quantum_tomography(
     problem: QuantumTomographyProblem,
     /,
@@ -234,73 +279,82 @@ def solve_quantum_tomography(
         raise TypeError("problem must be a QuantumTomographyProblem.")
     policy_ = QuantumTomographyPolicy() if policy is None else policy
     density = problem.precision.output(problem.initial_density)
-    likelihoods = []
-    eigenvalues = []
-    accepted = []
-    converged = False
+    # Keep step contractions in Python precision until their one dtype
+    # conversion, as in the scalar line search.
+    step_sizes = [policy_.learning_rate]
+    for _ in range(policy_.maximum_backtracks if policy_.iterations else 0):
+        step_sizes.append(step_sizes[-1] * policy_.contraction)
+    trial_steps = tuple(step_sizes)
     previous = tomography_log_likelihood(
         problem.povm,
         problem.data,
         density,
         precision=problem.precision,
     ).log_likelihood
-    for _ in range(policy_.iterations):
-        cotangent = _negative_log_likelihood_cotangent(problem, density)
-        direction = -problem.manifold.egrad_to_rgrad(density, cotangent)
-        step = policy_.learning_rate
-        candidate = density
-        candidate_likelihood = previous
-        did_accept = False
-        for _ in range(policy_.maximum_backtracks + 1):
-            candidate = problem.manifold.retract(density, step * direction)
-            candidate_result = tomography_log_likelihood(
-                problem.povm,
-                problem.data,
-                candidate,
-                precision=problem.precision,
-            )
-            if bool(
-                jax.device_get(
-                    candidate_result.valid
-                    & (candidate_result.log_likelihood >= previous)
-                    & problem.manifold.contains(candidate)
-                )
-            ):
-                candidate_likelihood = candidate_result.log_likelihood
-                did_accept = True
-                break
-            step *= policy_.contraction
-        if did_accept:
-            density = candidate
-        likelihoods.append(candidate_likelihood if did_accept else previous)
+    history_shape = (policy_.iterations,)
+    empty_dtype = jnp.asarray(0.0).dtype
+    initial: _TomographyRun = (
+        density,
+        previous,
+        jnp.zeros((), dtype=jnp.int32),
+        jnp.asarray(False),
+        jnp.zeros(
+            history_shape, dtype=previous.dtype if policy_.iterations else empty_dtype
+        ),
+        jnp.zeros(
+            history_shape,
+            dtype=(
+                problem.hermitian_precision.decision(0.0).dtype
+                if policy_.iterations
+                else empty_dtype
+            ),
+        ),
+        jnp.zeros(history_shape, dtype=jnp.bool_),
+    )
+    tolerance = problem.precision.decision(policy_.likelihood_tolerance)
+
+    def should_iterate(current: _TomographyRun) -> Array:
+        _, _, index, converged, *_ = current
+        return (index < policy_.iterations) & ~converged
+
+    def iterate(current: _TomographyRun) -> _TomographyRun:
+        density, previous, index, _, likelihoods, eigenvalues, accepted = current
+        density, value, did_accept = _tomography_backtrack(
+            problem, density, previous, trial_steps
+        )
         report = FaithfulDensityReport(
             density,
             tolerance=problem.manifold.tolerance,
             precision=problem.hermitian_precision,
         )
-        eigenvalues.append(report.minimum_eigenvalue)
-        accepted.append(did_accept)
-        improvement = (
-            problem.precision.decision(candidate_likelihood - previous)
-            if did_accept
-            else problem.precision.decision(0.0)
+        improvement = jnp.where(
+            did_accept,
+            problem.precision.decision(value - previous),
+            problem.precision.decision(0.0),
         )
-        previous = candidate_likelihood if did_accept else previous
-        if bool(
-            jax.device_get(
-                jnp.abs(improvement)
-                <= problem.precision.decision(policy_.likelihood_tolerance)
-            )
-        ):
-            converged = True
-            break
+        return (
+            density,
+            value,
+            index + 1,
+            jnp.abs(improvement) <= tolerance,
+            likelihoods.at[index].set(value),
+            eigenvalues.at[index].set(report.minimum_eigenvalue),
+            accepted.at[index].set(did_accept),
+        )
+
+    density, _, count, converged, likelihoods, eigenvalues, accepted = (
+        jax.lax.while_loop(should_iterate, iterate, initial)
+        if policy_.iterations
+        else initial
+    )
+    stop = int(jax.device_get(count)) if policy_.iterations else 0
     from ..metrix import density_fidelity
 
     return QuantumTomographyResult(
         problem.precision.output(density),
-        jnp.stack(likelihoods) if likelihoods else jnp.zeros((0,)),
-        jnp.stack(eigenvalues) if eigenvalues else jnp.zeros((0,)),
-        jnp.asarray(accepted),
+        likelihoods[:stop],
+        eigenvalues[:stop],
+        accepted[:stop],
         density_fidelity(problem.initial_density, density),
         problem.povm.identifiability_rank(),
         converged=converged,

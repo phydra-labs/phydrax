@@ -5,9 +5,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from itertools import chain
 from typing import Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 from jax.typing import DTypeLike
@@ -26,6 +28,7 @@ from ...linalg import (
     solve,
     TolerancePolicy,
 )
+from ...linalg._dense_svd import economy_svd
 from ._types import (
     AffineBlockSpec,
     AffineFactorObservation,
@@ -86,25 +89,22 @@ def estimate_kron_factors_from_chunks(
 
     if approximation not in ("expand", "reduce"):
         raise ValueError("approximation must be either 'expand' or 'reduce'.")
-    activation_sum = None
-    sensitivity_sum = None
-    target_trace = None
+    chunks = iter(jacobian_chunks)
+    first = next(chunks, None)
+    if first is None:
+        raise ValueError("KFAC factor estimation requires at least one Jacobian chunk.")
+    first = jnp.asarray(first)
+    dtype = first.dtype
+    activation_sum = jnp.zeros((block.input_size, block.input_size), dtype=dtype)
+    sensitivity_sum = jnp.zeros((block.output_size, block.output_size), dtype=dtype)
+    target_trace = jnp.zeros((), dtype=first.real.dtype)
     count = 0
-    for jacobian_chunk in jacobian_chunks:
+    for jacobian_chunk in chain((first,), chunks):
         jacobian = jnp.asarray(jacobian_chunk)
-        if activation_sum is None:
-            dtype = jacobian.dtype
-            activation_sum = jnp.zeros((block.input_size, block.input_size), dtype=dtype)
-            sensitivity_sum = jnp.zeros(
-                (block.output_size, block.output_size), dtype=dtype
-            )
-            target_trace = jnp.asarray(0.0, dtype=dtype)
-        assert sensitivity_sum is not None
-        assert target_trace is not None
         matrices = jacobian.reshape(
             (jacobian.shape[0], block.output_size, block.input_size)
         )
-        left, singular_values, right = jnp.linalg.svd(matrices, full_matrices=False)
+        left, singular_values, right = jax.vmap(economy_svd)(matrices)
         if approximation == "reduce":
             left = left[..., :1]
             singular_values = singular_values[..., :1]
@@ -114,22 +114,20 @@ def estimate_kron_factors_from_chunks(
             (-1, block.output_size)
         )
         activations = (right * root[:, :, None]).reshape((-1, block.input_size))
-        activation_sum = activation_sum + activations.T @ activations
-        sensitivity_sum = sensitivity_sum + sensitivities.T @ sensitivities
-        target_trace = target_trace + jnp.sum(jnp.square(jacobian))
+        activation_sum = activation_sum + jnp.conj(activations.T) @ activations
+        sensitivity_sum = sensitivity_sum + jnp.conj(sensitivities.T) @ sensitivities
+        target_trace = target_trace + jnp.sum(jnp.real(jnp.conj(jacobian) * jacobian))
         count += activations.shape[0]
-    if activation_sum is None or sensitivity_sum is None or target_trace is None:
-        raise ValueError("KFAC factor estimation requires at least one Jacobian chunk.")
     activation = activation_sum / float(max(count, 1))
-    estimated_trace = jnp.trace(activation) * jnp.trace(sensitivity_sum)
+    estimated_trace = jnp.real(jnp.trace(activation) * jnp.trace(sensitivity_sum))
     scale = jnp.where(
         estimated_trace > 0.0,
         target_trace / estimated_trace,
-        jnp.asarray(1.0, dtype=dtype),
+        jnp.asarray(1.0, dtype=target_trace.dtype),
     )
     sensitivity = scale * sensitivity_sum
-    activation = 0.5 * (activation + activation.T)
-    sensitivity = 0.5 * (sensitivity + sensitivity.T)
+    activation = 0.5 * (activation + jnp.conj(activation.T))
+    sensitivity = 0.5 * (sensitivity + jnp.conj(sensitivity.T))
     return activation, sensitivity
 
 

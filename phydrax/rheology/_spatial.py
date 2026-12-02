@@ -15,7 +15,15 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from ..ein import contract
-from ..linalg import DenseLinearOperator, DenseLU, LinearSolvePolicy, LinearSystem, solve
+from ..linalg import (
+    DenseLinearOperator,
+    DenseLU,
+    HermitianSpectrum,
+    LinearSolvePolicy,
+    LinearSystem,
+    RHSLayout,
+    solve,
+)
 from ..typing import checked
 from ._core import ViscoelasticLaw
 
@@ -123,30 +131,25 @@ class SpatialConformationSolver:
         spatial_matrix = jnp.eye(value.shape[0], dtype=value.dtype) - float(
             step_size_s
         ) * self.transport_generator_s_inv.astype(value.dtype)
-        components = []
-        native_success = []
-        for row in range(value.shape[-2]):
-            columns = []
-            for column in range(value.shape[-1]):
-                result = solve(
-                    LinearSystem(DenseLinearOperator(spatial_matrix)),
-                    right[:, row, column],
-                    policy=LinearSolvePolicy(DenseLU()),
-                )
-                columns.append(result.value)
-                native_success.append(result.successful)
-            components.append(jnp.stack(columns, axis=-1))
-        transported = jnp.stack(components, axis=-2)
+        component_shape = value.shape[1:]
+        result = solve(
+            LinearSystem(DenseLinearOperator(spatial_matrix)),
+            right,
+            policy=LinearSolvePolicy(DenseLU()),
+            rhs_layout=RHSLayout(component_shape, names=("tensor-row", "tensor-column")),
+        )
+        transported = result.value
         transported = 0.5 * (transported + jnp.swapaxes(transported, -1, -2))
-        eigenvalues = jnp.linalg.eigvalsh(transported)
-        minimum = jnp.min(eigenvalues)
+        spectrum = HermitianSpectrum(transported)
+        minimum = jnp.min(spectrum.minimum_eigenvalue)
         transport_balance = contract(
             "q,qij->ij", self.measure_weights, transported - right
         )
         correction_norm = jnp.asarray(0.0, dtype=value.dtype)
         balance_norm = jnp.linalg.norm(transport_balance)
         successful = (
-            jnp.all(jnp.stack(native_success))
+            jnp.all(result.successful)
+            & jnp.all(spectrum.valid)
             & jnp.all(jnp.isfinite(transported))
             & (minimum >= self.eigenvalue_floor)
             & jnp.isfinite(balance_norm)

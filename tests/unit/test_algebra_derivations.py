@@ -14,7 +14,7 @@ def _prepare(algebra: Any, **policy_kwargs: Any) -> Any:
     )
 
 
-def test_algebra_derivations_scenario_1() -> None:
+def test_canonical_composition_algebras_have_expected_derivation_dimensions() -> None:
     complex_derivations = _prepare(phx.metrix.algebra.ComplexAlgebraSpec())
     quaternion_derivations = _prepare(phx.metrix.algebra.QuaternionAlgebraSpec())
     octonion_derivations = _prepare(phx.metrix.algebra.OctonionAlgebraSpec())
@@ -28,6 +28,9 @@ def test_algebra_derivations_scenario_1() -> None:
     assert octonion_derivations.maximum_leibniz_residual < 1e-10
     assert octonion_derivations.maximum_unit_fixing_residual < 1e-10
     assert octonion_derivations.maximum_commutator_closure_residual < 1e-10
+
+
+def test_octonion_derivations_infinitesimally_preserve_the_g2_structure() -> None:
     algebra = phx.metrix.algebra.OctonionAlgebraSpec()
     derivations = _prepare(algebra)
     bridge = phx.metrix.OctonionG2Bridge(
@@ -41,6 +44,9 @@ def test_algebra_derivations_scenario_1() -> None:
     assert report.maximum_form_invariance_residual < 1e-9
     assert report.maximum_metric_skew_residual < 1e-9
     assert report.maximum_scalar_mixing_residual < 1e-9
+
+
+def test_exponentiated_small_derivation_preserves_octonion_multiplication() -> None:
     algebra = phx.metrix.algebra.OctonionAlgebraSpec()
     product = algebra.prepare_product(backend="sparse")
     derivations = _prepare(algebra)

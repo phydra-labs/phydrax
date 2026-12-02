@@ -65,7 +65,7 @@ def test_capacitance_solver_preserves_names_units_and_existing_potentials(
     assert result.conductor_names == ("left", "right")
     assert result.layer_density.shape == (8, 2)
     assert result.capacitance.shape == (2, 2)
-    assert len(result.linear_results) == 2
+    assert jnp.array_equal(result.linear_result.successful, jnp.asarray([True, True]))
     assert len(preparation_calls) == 1
     assert len(result.potentials) == 2
     assert bool(result.valid)
@@ -123,6 +123,36 @@ def test_capacitance_plan_rejects_invalid_partitions_and_supports_mathematical_a
     assert prepared_capacitance.sensitivity.permittivity_differentiable
 
 
+def test_coordinate_derivative_preserves_distinct_rhs_axes_and_nonzero_actions() -> None:
+    galerkin = _prepared_two_conductors()
+    epoch = phx.operators.BoundaryMeshEpoch(galerkin._binding.mesh)
+    left, right = _selections(galerkin)
+    prepared = capacitance_solver.LaplaceCapacitancePlan3D(
+        epoch, galerkin, {"left": left, "right": right}
+    ).prepare()
+    primal = prepared.solve()
+    n = galerkin.face_count
+    # Scaling the whole Galerkin operator by (1+t) has density derivative -rho.
+    # Independent perturbations to the two conductor area integrals distinguish
+    # the tangent axis from the equally sized conductor axis.
+    operator = jnp.stack([galerkin.strong_operator.mv(row) for row in jnp.eye(n)], axis=1)
+    tangents = jnp.stack((operator, jnp.zeros_like(operator)))
+    areas = jnp.stack((jnp.zeros_like(galerkin.face_areas), galerkin.face_areas))
+    derivative = capacitance_solver.differentiate_laplace_capacitance_coordinates_3d(
+        prepared, primal, tangents, areas
+    )
+    assert bool(derivative.valid)
+    assert jnp.allclose(
+        derivative.layer_density_tangent[0], -primal.layer_density, atol=1e-8
+    )
+    assert jnp.allclose(derivative.layer_density_tangent[1], 0.0, atol=1e-12)
+    assert jnp.allclose(
+        derivative.capacitance_tangent,
+        jnp.stack((-primal.capacitance, primal.capacitance)),
+        atol=1e-8,
+    )
+
+
 def test_capacitance_fixed_epoch_coordinate_jvp_and_stable_dual_preconditioner(
     monkeypatch: Any,
 ) -> None:
@@ -164,7 +194,9 @@ def test_capacitance_fixed_epoch_coordinate_jvp_and_stable_dual_preconditioner(
         )
     )
     assert not bool(failed_derivative.valid)
-    assert not bool(failed_derivative.linear_results[0][0].successful)
+    assert jnp.array_equal(
+        failed_derivative.linear_result.successful, jnp.asarray([[False, False]])
+    )
 
     preconditioner = capacitance_solver.prepare_laplace_stable_dual_calderon_3d(
         galerkin,

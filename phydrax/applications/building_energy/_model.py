@@ -470,11 +470,18 @@ class BuildingCompilation(StrictModule):
         if value.shape != self.capacity.shape:
             raise ValueError("Temperature must contain all compiled nodes.")
         if self.algebraic_indices:
+            value = self._project_frozen_temperature(
+                value, self.forcing(boundary_temperature, heat)
+            )
+        return value
+
+    def _project_frozen_temperature(self, value: Array, forcing: Array) -> Array:
+        """Resolve the algebraic nodes in the supplied temperature chart."""
+        if self.algebraic_indices:
             a, d = jnp.asarray(self.algebraic_indices), jnp.asarray(self.dynamic_indices)
-            f = self.forcing(boundary_temperature, heat)
             algebraic = -_solve(
                 self.matrix[jnp.ix_(a, a)],
-                contract("ij,j->i", self.matrix[jnp.ix_(a, d)], value[d]) + f[a],
+                contract("ij,j->i", self.matrix[jnp.ix_(a, d)], value[d]) + forcing[a],
             )
             value = value.at[a].set(algebraic)
         return value
@@ -493,14 +500,40 @@ class BuildingCompilation(StrictModule):
         Massless temperatures are consistently projected at the start and end;
         their initial guesses do not represent stored energy.
         """
-        value = self.consistent_temperature(temperature, boundary_temperature, heat)
-        matrix, force = self.reduced_affine(self.forcing(boundary_temperature, heat))
-        d = jnp.asarray(self.dynamic_indices)
-        result = affine_exponential_step(
-            DenseLinearOperator(matrix), value[d], force, duration, policy=policy
+        value = jnp.asarray(temperature)
+        if value.shape != self.capacity.shape:
+            raise ValueError("Temperature must contain all compiled nodes.")
+        return self._advance_frozen(
+            value, self.forcing(boundary_temperature, heat), duration, policy=policy
         )
-        end = self.consistent_temperature(
-            value.at[d].set(result.value), boundary_temperature, heat
+
+    def _advance_frozen(
+        self,
+        initial: Array,
+        forcing: Array,
+        duration: ArrayLike,
+        *,
+        policy: MatrixFunctionPolicy | None = None,
+    ) -> BuildingStep:
+        """Advance physical temperature or signed temperature perturbations.
+
+        A zero-based increment uses the initial thermal imbalance as its
+        forcing. The native error estimate is in K in either chart.
+        """
+        value = self._project_frozen_temperature(initial, forcing)
+        matrix, force = self.reduced_affine(forcing)
+        d = jnp.asarray(self.dynamic_indices)
+        dynamic = value[d]
+        initial_rate = matrix @ dynamic + force
+        result = affine_exponential_step(
+            DenseLinearOperator(matrix),
+            jnp.zeros_like(initial_rate),
+            initial_rate,
+            duration,
+            policy=policy,
+        )
+        end = self._project_frozen_temperature(
+            value.at[d].set(dynamic + result.value), forcing
         )
         return BuildingStep(
             end, result.successful & jnp.all(jnp.isfinite(end)), result.residual_estimate

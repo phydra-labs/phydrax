@@ -32,7 +32,7 @@ def _burgers_pair() -> Any:
     )
 
 
-def test_entropy_pairs_scenario_1() -> None:
+def test_scalar_convex_entropy_pair_matches_burgers_identities() -> None:
     pair = _burgers_pair()
     states = jnp.asarray([[-0.7], [0.2], [1.1]])
     reference = jnp.asarray([[-0.3], [0.4], [0.9]])
@@ -56,6 +56,9 @@ def test_entropy_pairs_scenario_1() -> None:
     )
     assert jnp.allclose(pair.entropy_potential(states, 0), states[..., 0] ** 3 / 6.0)
     assert jnp.allclose(pair.symmetrizer_action(states, jnp.ones_like(states)), 1.0)
+
+
+def test_euler_entropy_pair_matches_existing_variables_and_all_axes() -> None:
     system = phx.equations.EulerSystem(2)
     pair = phx.equations.ideal_gas_euler_entropy_pair(system)
     primitive = jnp.asarray(
@@ -93,6 +96,11 @@ def test_entropy_pairs_scenario_1() -> None:
         pair.entropy_potential(state, 1),
         state[..., 2],
     )
+
+
+def test_public_entropy_methods_reject_nonfinite_states_with_permissive_predicate() -> (
+    None
+):
     base = _burgers_pair()
     pair = phx.equations.ConvexEntropyPair(
         base.system,

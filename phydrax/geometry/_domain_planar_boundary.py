@@ -646,6 +646,170 @@ def _polyhedral_target_facets(
     return tuple(result), tuple(issues)
 
 
+type _TargetFacetOwner = tuple[
+    int, int, tuple[int, ...], tuple[tuple[Fraction, ...], ...]
+]
+type _TargetFacetTrace = tuple[
+    tuple[Expression, ...] | None, tuple[tuple[Fraction, ...], ...]
+]
+
+
+def _emit_oriented_facet_chain(
+    grouped: dict[tuple[int, ...], list[_TargetFacetOwner]],
+    face_traces: dict[tuple[int, tuple[int, ...]], _TargetFacetTrace],
+    issues: list[BoundaryIssue],
+    coordinate_maps: Sequence[tuple[Expression, ...] | None],
+    dimension: int,
+    source_points: PlcSourcePoints | None,
+    source_index: SourceFacetIndex | None,
+    /,
+) -> tuple[tuple[OrientedFacet, ...], tuple[BoundaryIssue, ...]]:
+    """Certify each exposed owner group before emitting its oriented boundary chain."""
+    facet_sequence = 0
+    result: list[OrientedFacet] = []
+    for key, owners in grouped.items():
+        if len(owners) > 2:
+            issues.append(
+                BoundaryIssue(
+                    "nonmanifold_target_facet",
+                    tuple(sorted(owner[0] for owner in owners)),
+                    "A target facet has more than two incident cells.",
+                )
+            )
+            continue
+        first = owners[0]
+        if len(owners) == 2 and owners[0][1] == owners[1][1]:
+            continue
+        unproven_cells = []
+        for owner in owners:
+            trace = face_traces.get((owner[0], key))
+            if trace is None:
+                continue
+            expressions, face_vertices = trace
+            if expressions is None:
+                expressions = coordinate_maps[owner[0]]
+                if expressions is None:
+                    raise ValueError("Target coordinate map is missing.")
+                if affine_map(expressions, dimension) is not None:
+                    continue
+            if not _face_image_is_corner_polygon((expressions, face_vertices), owner[3]):
+                unproven_cells.append(owner[0])
+        unproven = tuple(unproven_cells)
+        if unproven:
+            issues.append(
+                BoundaryIssue(
+                    "nonplanar_target_face_image",
+                    tuple(sorted(unproven)),
+                    "A non-affine boundary or interface face trace is not proved to be its exact corner polygon.",
+                    "unresolved",
+                )
+            )
+            continue
+        if source_points is not None:
+            try:
+                owners = [
+                    (
+                        owner[0],
+                        owner[1],
+                        owner[2],
+                        source_points.chart(owner[2], owner[3]),
+                    )
+                    for owner in owners
+                ]
+            except SourcePointRefusal as error:
+                issues.append(
+                    BoundaryIssue(
+                        error.check,
+                        tuple(sorted(owner[0] for owner in owners)),
+                        str(error),
+                        error.status,
+                    )
+                )
+                continue
+            first = owners[0]
+        if len(owners) == 1:
+            pair = (first[1], -1)
+            if source_index is not None:
+                source_pairs = _matching_source_pairs(
+                    source_index,
+                    first[3],
+                    dimension,
+                    (pair, (-1, first[1])),
+                )
+                if len(source_pairs) > 1:
+                    issues.append(
+                        BoundaryIssue(
+                            "target_boundary_source_orientation_ambiguous",
+                            (first[0],),
+                            "A target boundary facet overlaps source facets with conflicting region orientation.",
+                            "unresolved",
+                        )
+                    )
+                    continue
+                if source_pairs:
+                    pair = next(iter(source_pairs))
+                    if pair[0] == -1:
+                        first = (first[0], first[1], first[2], tuple(reversed(first[3])))
+        else:
+            second = owners[1]
+            first_by_vertex = dict(zip(first[2], first[3], strict=True))
+            second_by_vertex = dict(zip(second[2], second[3], strict=True))
+            if first_by_vertex != second_by_vertex:
+                issues.append(
+                    BoundaryIssue(
+                        "target_interface_coordinate_discontinuity",
+                        tuple(sorted((first[0], second[0]))),
+                        "Adjacent cells disagree on exact coordinates at their shared facet vertices.",
+                    )
+                )
+                continue
+            pair = (first[1], second[1])
+            if source_index is not None:
+                source_pairs = _matching_source_pairs(
+                    source_index,
+                    first[3],
+                    dimension,
+                    (pair, pair[::-1]),
+                )
+                if len(source_pairs) > 1:
+                    issues.append(
+                        BoundaryIssue(
+                            "target_interface_source_orientation_ambiguous",
+                            tuple(sorted((first[0], second[0]))),
+                            "A target interface overlaps source facets with conflicting region orientation.",
+                            "unresolved",
+                        )
+                    )
+                    continue
+                if source_pairs:
+                    pair = next(iter(source_pairs))
+                    first = next(owner for owner in owners if owner[1] == pair[0])
+        points = first[3]
+        if dimension == 3 and len(points) == 4:
+            triangles = ((0, 1, 2), (0, 2, 3))
+        elif dimension == 3 and len(points) != 3:
+            issues.append(
+                BoundaryIssue(
+                    "unsupported_target_facet_arity",
+                    (first[0],),
+                    "A 3-D affine target face must be triangular or quadrilateral.",
+                    "unresolved",
+                )
+            )
+            continue
+        else:
+            triangles = (tuple(range(len(points))),)
+        for indices in triangles:
+            selected = tuple(points[index] for index in indices)
+            if dimension == 3 and len(selected) != 3:
+                raise AssertionError(
+                    "Triangular boundary subdivision produced a nontriangle."
+                )
+            result.append(OrientedFacet(facet_sequence, pair, selected))
+            facet_sequence += 1
+    return tuple(result), tuple(issues)
+
+
 def oriented_target_facets(
     mesh: CellMesh,
     cell_regions: np.ndarray,
@@ -717,17 +881,10 @@ def oriented_target_facets(
             )
             global_cell += 1
 
-    grouped: dict[
-        tuple[int, ...],
-        list[tuple[int, int, tuple[int, ...], tuple[tuple[Fraction, ...], ...]]],
-    ] = {}
+    grouped: dict[tuple[int, ...], list[_TargetFacetOwner]] = {}
     # Defer non-affine traces until a boundary/interface facet is emitted.
-    face_traces: dict[
-        tuple[int, tuple[int, ...]],
-        tuple[tuple[Expression, ...] | None, tuple[tuple[Fraction, ...], ...]],
-    ] = {}
+    face_traces: dict[tuple[int, tuple[int, ...]], _TargetFacetTrace] = {}
     issues: list[BoundaryIssue] = []
-    facet_sequence = 0
     for cell_index, region, expressions, cell_kind, cell_vertices in cells:
         try:
             reference = reference_cell_topology(cell_kind)
@@ -801,148 +958,15 @@ def oriented_target_facets(
                     tuple(reference_vertices[slot] for slot in face_slots),
                 )
 
-    result: list[OrientedFacet] = []
-    for key, owners in grouped.items():
-        if len(owners) > 2:
-            issues.append(
-                BoundaryIssue(
-                    "nonmanifold_target_facet",
-                    tuple(sorted(owner[0] for owner in owners)),
-                    "A target facet has more than two incident cells.",
-                )
-            )
-            continue
-        first = owners[0]
-        if len(owners) == 2 and owners[0][1] == owners[1][1]:
-            continue
-        unproven_cells = []
-        for owner in owners:
-            trace = face_traces.get((owner[0], key))
-            if trace is None:
-                continue
-            expressions, face_vertices = trace
-            if expressions is None:
-                expressions = coordinate_maps[owner[0]]
-                if expressions is None:
-                    raise ValueError("Target coordinate map is missing.")
-                if affine_map(expressions, mesh.topological_dimension) is not None:
-                    continue
-            if not _face_image_is_corner_polygon((expressions, face_vertices), owner[3]):
-                unproven_cells.append(owner[0])
-        unproven = tuple(unproven_cells)
-        if unproven:
-            issues.append(
-                BoundaryIssue(
-                    "nonplanar_target_face_image",
-                    tuple(sorted(unproven)),
-                    "A non-affine boundary or interface face trace is not proved to be its exact corner polygon.",
-                    "unresolved",
-                )
-            )
-            continue
-        if source_points is not None:
-            try:
-                owners = [
-                    (
-                        owner[0],
-                        owner[1],
-                        owner[2],
-                        source_points.chart(owner[2], owner[3]),
-                    )
-                    for owner in owners
-                ]
-            except SourcePointRefusal as error:
-                issues.append(
-                    BoundaryIssue(
-                        error.check,
-                        tuple(sorted(owner[0] for owner in owners)),
-                        str(error),
-                        error.status,
-                    )
-                )
-                continue
-            first = owners[0]
-        if len(owners) == 1:
-            pair = (first[1], -1)
-            if source_index is not None:
-                source_pairs = _matching_source_pairs(
-                    source_index,
-                    first[3],
-                    mesh.topological_dimension,
-                    (pair, (-1, first[1])),
-                )
-                if len(source_pairs) > 1:
-                    issues.append(
-                        BoundaryIssue(
-                            "target_boundary_source_orientation_ambiguous",
-                            (first[0],),
-                            "A target boundary facet overlaps source facets with conflicting region orientation.",
-                            "unresolved",
-                        )
-                    )
-                    continue
-                if source_pairs:
-                    pair = next(iter(source_pairs))
-                    if pair[0] == -1:
-                        first = (first[0], first[1], first[2], tuple(reversed(first[3])))
-        else:
-            second = owners[1]
-            first_by_vertex = dict(zip(first[2], first[3], strict=True))
-            second_by_vertex = dict(zip(second[2], second[3], strict=True))
-            if first_by_vertex != second_by_vertex:
-                issues.append(
-                    BoundaryIssue(
-                        "target_interface_coordinate_discontinuity",
-                        tuple(sorted((first[0], second[0]))),
-                        "Adjacent cells disagree on exact coordinates at their shared facet vertices.",
-                    )
-                )
-                continue
-            pair = (first[1], second[1])
-            if source_index is not None:
-                source_pairs = _matching_source_pairs(
-                    source_index,
-                    first[3],
-                    mesh.topological_dimension,
-                    (pair, pair[::-1]),
-                )
-                if len(source_pairs) > 1:
-                    issues.append(
-                        BoundaryIssue(
-                            "target_interface_source_orientation_ambiguous",
-                            tuple(sorted((first[0], second[0]))),
-                            "A target interface overlaps source facets with conflicting region orientation.",
-                            "unresolved",
-                        )
-                    )
-                    continue
-                if source_pairs:
-                    pair = next(iter(source_pairs))
-                    first = next(owner for owner in owners if owner[1] == pair[0])
-        points = first[3]
-        if mesh.topological_dimension == 3 and len(points) == 4:
-            triangles = ((0, 1, 2), (0, 2, 3))
-        elif mesh.topological_dimension == 3 and len(points) != 3:
-            issues.append(
-                BoundaryIssue(
-                    "unsupported_target_facet_arity",
-                    (first[0],),
-                    "A 3-D affine target face must be triangular or quadrilateral.",
-                    "unresolved",
-                )
-            )
-            continue
-        else:
-            triangles = (tuple(range(len(points))),)
-        for indices in triangles:
-            selected = tuple(points[index] for index in indices)
-            if mesh.topological_dimension == 3 and len(selected) != 3:
-                raise AssertionError(
-                    "Triangular boundary subdivision produced a nontriangle."
-                )
-            result.append(OrientedFacet(facet_sequence, pair, selected))
-            facet_sequence += 1
-    return tuple(result), tuple(issues)
+    return _emit_oriented_facet_chain(
+        grouped,
+        face_traces,
+        issues,
+        coordinate_maps,
+        mesh.topological_dimension,
+        source_points,
+        source_index,
+    )
 
 
 def affine_cell_corners(

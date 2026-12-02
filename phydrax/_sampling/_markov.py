@@ -614,34 +614,7 @@ def sample_markov(
     if warmup < 0:
         raise ValueError("warmup_steps must be non-negative.")
 
-    iteration_scope = None
-    iteration_capabilities = None
-    iteration_state = None
-    if iteration is not None:
-        iteration_capabilities = IterationCapabilities(
-            ("terminal", "output", "step"),
-            mapped_records=True,
-        )
-        iteration_scope = bind_iteration_scope(
-            iteration,
-            iteration_capabilities,
-            f"markov:{kernel.kernel_id}",
-        )
-        initial_info = MarkovTransitionInfo(
-            jnp.zeros_like(state.valid),
-            jnp.full_like(state.log_target, jnp.nan),
-            state.valid,
-            state.valid,
-        )
-        initial_record = _markov_iteration_record(
-            state,
-            initial_info,
-            IterationPhase.START,
-            warmup=True,
-            draw_index=-1,
-            active=state.valid,
-        )
-        iteration_state = initialize_iteration(iteration, initial_record)
+    iteration_evidence = None
 
     if iteration is None:
 
@@ -681,7 +654,30 @@ def sample_markov(
             length=draws,
         )
     else:
-        assert iteration_state is not None
+        iteration_capabilities = IterationCapabilities(
+            ("terminal", "output", "step"),
+            mapped_records=True,
+        )
+        iteration_scope = bind_iteration_scope(
+            iteration,
+            iteration_capabilities,
+            f"markov:{kernel.kernel_id}",
+        )
+        initial_info = MarkovTransitionInfo(
+            jnp.zeros_like(state.valid),
+            jnp.full_like(state.log_target, jnp.nan),
+            state.valid,
+            state.valid,
+        )
+        initial_record = _markov_iteration_record(
+            state,
+            initial_info,
+            IterationPhase.START,
+            warmup=True,
+            draw_index=-1,
+            active=state.valid,
+        )
+        iteration_state = initialize_iteration(iteration, initial_record)
 
         def discard_step(carry: _ObservedCarry, _: None) -> tuple[_ObservedCarry, None]:
             current, observed = carry
@@ -764,12 +760,7 @@ def sample_markov(
             xs=jnp.arange(draws, dtype=jnp.int32),
         )
 
-    samples, values, accepted, ratios, proposal_valid, target_valid = outputs
-    iteration_evidence = None
-    if iteration is not None:
-        assert iteration_scope is not None
-        assert iteration_capabilities is not None
-        assert iteration_state is not None
+        _, _, accepted, ratios, proposal_valid, target_valid = outputs
         final_info = MarkovTransitionInfo(
             accepted[-1, -1],
             ratios[-1, -1],
@@ -792,6 +783,7 @@ def sample_markov(
             iteration_state,
             terminal,
         )
+    samples, values, accepted, ratios, proposal_valid, target_valid = outputs
     return MarkovSampleResult(
         samples=_swap_draw_chain(samples),
         log_target=jnp.swapaxes(values, 0, 1),

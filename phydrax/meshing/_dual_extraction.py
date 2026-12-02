@@ -1190,6 +1190,144 @@ def restore_surface_quad_field_event(
     return event
 
 
+def _require_dual_edge_ancestry(
+    mesh: CellMesh,
+    source: CellMesh,
+    supports: np.ndarray,
+    source_edge_ids: ConvertibleToArray | None,
+    source_edge_parameter_numerators: ConvertibleToArray | None,
+    source_edge_parameter_denominators: ConvertibleToArray | None,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Normalize and prove every source-edge endpoint’s exact vertex or midpoint support."""
+    target_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
+    edge_ancestry_values = (
+        source_edge_ids,
+        source_edge_parameter_numerators,
+        source_edge_parameter_denominators,
+    )
+    if all(value is None for value in edge_ancestry_values):
+        edge_source_ids = np.full(target_edge_ids.shape, -1, dtype=np.int64)
+        edge_parameter_numerators = np.zeros((target_edge_ids.size, 2), dtype=np.int64)
+        edge_parameter_denominators = np.ones((target_edge_ids.size, 2), dtype=np.int64)
+    elif any(value is None for value in edge_ancestry_values):
+        raise ValueError("Dual source-edge ancestry arrays must be supplied together.")
+    else:
+        raw_edge_ids = np.asarray(source_edge_ids)
+        raw_numerators = np.asarray(source_edge_parameter_numerators)
+        raw_denominators = np.asarray(source_edge_parameter_denominators)
+        if any(
+            value.dtype.kind not in "iu"
+            for value in (raw_edge_ids, raw_numerators, raw_denominators)
+        ):
+            raise TypeError(
+                "Dual edge ancestry identities and fractions must be integers."
+            )
+        if any(
+            value.dtype.kind == "u"
+            and value.size
+            and np.max(value) > np.iinfo(np.int64).max
+            for value in (raw_edge_ids, raw_numerators, raw_denominators)
+        ):
+            raise ValueError("Dual edge ancestry values must fit int64.")
+        edge_source_ids = np.asarray(raw_edge_ids, dtype=np.int64)
+        edge_parameter_numerators = np.asarray(raw_numerators, dtype=np.int64)
+        edge_parameter_denominators = np.asarray(raw_denominators, dtype=np.int64)
+        if (
+            edge_source_ids.shape != target_edge_ids.shape
+            or edge_parameter_numerators.shape != (target_edge_ids.size, 2)
+            or edge_parameter_denominators.shape != (target_edge_ids.size, 2)
+            or np.any(edge_source_ids < -1)
+            or np.any(edge_parameter_numerators < 0)
+            or np.any(edge_parameter_denominators <= 0)
+            or np.any(edge_parameter_numerators > edge_parameter_denominators)
+        ):
+            raise ValueError(
+                "Dual edge ancestry arrays do not match target edge identities."
+            )
+        source_connectivity = source.connectivity
+        target_connectivity = mesh.connectivity
+        if isinstance(source_connectivity, PolygonalConnectivity) and isinstance(
+            target_connectivity, PolygonalConnectivity
+        ):
+            source_edge_rows = np.asarray(source_connectivity.edges, dtype=np.int64)
+            target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
+        elif (
+            isinstance(source_connectivity, SimplicialConnectivity)
+            and (source_connectivity.dimension == 2)
+            and isinstance(target_connectivity, PolygonalConnectivity)
+        ):
+            source_edge_rows = np.asarray(source_connectivity.entities[1], dtype=np.int64)
+            target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
+        elif isinstance(source_connectivity, PolyhedralConnectivity) and isinstance(
+            target_connectivity, (HexahedralConnectivity, PolyhedralConnectivity)
+        ):
+            source_edge_rows = np.asarray(source_connectivity.edges, dtype=np.int64)
+            target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
+        elif isinstance(source_connectivity, TetrahedralConnectivity) and isinstance(
+            target_connectivity, (HexahedralConnectivity, PolyhedralConnectivity)
+        ):
+            source_edge_rows = np.asarray(source_connectivity.edges, dtype=np.int64)
+            target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
+        elif (
+            isinstance(source_connectivity, SimplicialConnectivity)
+            and source_connectivity.dimension == 3
+            and isinstance(
+                target_connectivity,
+                (HexahedralConnectivity, PolyhedralConnectivity),
+            )
+        ):
+            source_edge_rows = np.asarray(source_connectivity.entities[1], dtype=np.int64)
+            target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
+        else:
+            raise TypeError(
+                "Dual edge ancestry requires supported source and target connectivity."
+            )
+        source_edge_entity_ids = np.asarray(
+            source.entity_set(1).entity_ids, dtype=np.int64
+        )
+        if source_edge_rows.shape != (
+            source_edge_entity_ids.size,
+            2,
+        ) or target_edge_rows.shape != (target_edge_ids.size, 2):
+            raise ValueError(
+                "Dual source and target edge rows are not aligned with identities."
+            )
+        source_edge_row_by_id = {
+            int(identifier): row
+            for row, identifier in enumerate(source_edge_entity_ids.tolist())
+        }
+        for target_row, source_edge_id in enumerate(edge_source_ids.tolist()):
+            if source_edge_id < 0:
+                continue
+            source_row = source_edge_row_by_id.get(source_edge_id)
+            if source_row is None:
+                raise ValueError("Dual source-edge ancestry names an absent source edge.")
+            endpoints = tuple(int(value) for value in source_edge_rows[source_row])
+            endpoint_set = set(endpoints)
+            for local_endpoint, target_vertex in enumerate(target_edge_rows[target_row]):
+                support = tuple(
+                    int(value) for value in supports[int(target_vertex)] if value >= 0
+                )
+                if len(support) == 1 and support[0] in endpoint_set:
+                    expected = (endpoints.index(support[0]), 1)
+                elif len(support) == 2 and set(support) == endpoint_set:
+                    expected = (1, 2)
+                else:
+                    raise ValueError(
+                        "Dual edge ancestry changes its exact source-edge support."
+                    )
+                if (
+                    edge_parameter_numerators[target_row, local_endpoint] * expected[1]
+                    != expected[0]
+                    * edge_parameter_denominators[target_row, local_endpoint]
+                ):
+                    raise ValueError(
+                        "Dual edge ancestry changes its exact source-edge parameter."
+                    )
+    return edge_source_ids, edge_parameter_numerators, edge_parameter_denominators
+
+
 @final
 class DualExtraction(StrictModule, NonTrainableState):
     """Locally valid surface-quad or volume-hex dual candidate with source support."""
@@ -1267,146 +1405,16 @@ class DualExtraction(StrictModule, NonTrainableState):
             or np.any(np.all(supports < 0, axis=1))
         ):
             raise ValueError("Dual vertex supports must name padded source-vertex rows.")
-        target_edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
-        edge_ancestry_values = (
-            source_edge_ids,
-            source_edge_parameter_numerators,
-            source_edge_parameter_denominators,
+        edge_source_ids, edge_parameter_numerators, edge_parameter_denominators = (
+            _require_dual_edge_ancestry(
+                mesh,
+                source,
+                supports,
+                source_edge_ids,
+                source_edge_parameter_numerators,
+                source_edge_parameter_denominators,
+            )
         )
-        if all(value is None for value in edge_ancestry_values):
-            edge_source_ids = np.full(target_edge_ids.shape, -1, dtype=np.int64)
-            edge_parameter_numerators = np.zeros(
-                (target_edge_ids.size, 2), dtype=np.int64
-            )
-            edge_parameter_denominators = np.ones(
-                (target_edge_ids.size, 2), dtype=np.int64
-            )
-        elif any(value is None for value in edge_ancestry_values):
-            raise ValueError(
-                "Dual source-edge ancestry arrays must be supplied together."
-            )
-        else:
-            raw_edge_ids = np.asarray(source_edge_ids)
-            raw_numerators = np.asarray(source_edge_parameter_numerators)
-            raw_denominators = np.asarray(source_edge_parameter_denominators)
-            if any(
-                value.dtype.kind not in "iu"
-                for value in (raw_edge_ids, raw_numerators, raw_denominators)
-            ):
-                raise TypeError(
-                    "Dual edge ancestry identities and fractions must be integers."
-                )
-            if any(
-                value.dtype.kind == "u"
-                and value.size
-                and np.max(value) > np.iinfo(np.int64).max
-                for value in (raw_edge_ids, raw_numerators, raw_denominators)
-            ):
-                raise ValueError("Dual edge ancestry values must fit int64.")
-            edge_source_ids = np.asarray(raw_edge_ids, dtype=np.int64)
-            edge_parameter_numerators = np.asarray(raw_numerators, dtype=np.int64)
-            edge_parameter_denominators = np.asarray(raw_denominators, dtype=np.int64)
-            if (
-                edge_source_ids.shape != target_edge_ids.shape
-                or edge_parameter_numerators.shape != (target_edge_ids.size, 2)
-                or edge_parameter_denominators.shape != (target_edge_ids.size, 2)
-                or np.any(edge_source_ids < -1)
-                or np.any(edge_parameter_numerators < 0)
-                or np.any(edge_parameter_denominators <= 0)
-                or np.any(edge_parameter_numerators > edge_parameter_denominators)
-            ):
-                raise ValueError(
-                    "Dual edge ancestry arrays do not match target edge identities."
-                )
-            source_connectivity = source.connectivity
-            target_connectivity = mesh.connectivity
-            if isinstance(source_connectivity, PolygonalConnectivity) and isinstance(
-                target_connectivity, PolygonalConnectivity
-            ):
-                source_edge_rows = np.asarray(source_connectivity.edges, dtype=np.int64)
-                target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
-            elif (
-                isinstance(source_connectivity, SimplicialConnectivity)
-                and (source_connectivity.dimension == 2)
-                and isinstance(target_connectivity, PolygonalConnectivity)
-            ):
-                source_edge_rows = np.asarray(
-                    source_connectivity.entities[1], dtype=np.int64
-                )
-                target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
-            elif isinstance(source_connectivity, PolyhedralConnectivity) and isinstance(
-                target_connectivity, (HexahedralConnectivity, PolyhedralConnectivity)
-            ):
-                source_edge_rows = np.asarray(source_connectivity.edges, dtype=np.int64)
-                target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
-            elif isinstance(source_connectivity, TetrahedralConnectivity) and isinstance(
-                target_connectivity, (HexahedralConnectivity, PolyhedralConnectivity)
-            ):
-                source_edge_rows = np.asarray(source_connectivity.edges, dtype=np.int64)
-                target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
-            elif (
-                isinstance(source_connectivity, SimplicialConnectivity)
-                and source_connectivity.dimension == 3
-                and isinstance(
-                    target_connectivity,
-                    (HexahedralConnectivity, PolyhedralConnectivity),
-                )
-            ):
-                source_edge_rows = np.asarray(
-                    source_connectivity.entities[1], dtype=np.int64
-                )
-                target_edge_rows = np.asarray(target_connectivity.edges, dtype=np.int64)
-            else:
-                raise TypeError(
-                    "Dual edge ancestry requires supported source and target connectivity."
-                )
-            source_edge_entity_ids = np.asarray(
-                source.entity_set(1).entity_ids, dtype=np.int64
-            )
-            if source_edge_rows.shape != (
-                source_edge_entity_ids.size,
-                2,
-            ) or target_edge_rows.shape != (target_edge_ids.size, 2):
-                raise ValueError(
-                    "Dual source and target edge rows are not aligned with identities."
-                )
-            source_edge_row_by_id = {
-                int(identifier): row
-                for row, identifier in enumerate(source_edge_entity_ids.tolist())
-            }
-            for target_row, source_edge_id in enumerate(edge_source_ids.tolist()):
-                if source_edge_id < 0:
-                    continue
-                source_row = source_edge_row_by_id.get(source_edge_id)
-                if source_row is None:
-                    raise ValueError(
-                        "Dual source-edge ancestry names an absent source edge."
-                    )
-                endpoints = tuple(int(value) for value in source_edge_rows[source_row])
-                endpoint_set = set(endpoints)
-                for local_endpoint, target_vertex in enumerate(
-                    target_edge_rows[target_row]
-                ):
-                    support = tuple(
-                        int(value) for value in supports[int(target_vertex)] if value >= 0
-                    )
-                    if len(support) == 1 and support[0] in endpoint_set:
-                        expected = (endpoints.index(support[0]), 1)
-                    elif len(support) == 2 and set(support) == endpoint_set:
-                        expected = (1, 2)
-                    else:
-                        raise ValueError(
-                            "Dual edge ancestry changes its exact source-edge support."
-                        )
-                    if (
-                        edge_parameter_numerators[target_row, local_endpoint]
-                        * expected[1]
-                        != expected[0]
-                        * edge_parameter_denominators[target_row, local_endpoint]
-                    ):
-                        raise ValueError(
-                            "Dual edge ancestry changes its exact source-edge parameter."
-                        )
         if (
             offsets.shape != (cell_count + 1,)
             or offsets[0] != 0

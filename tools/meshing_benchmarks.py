@@ -12,7 +12,7 @@ from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter, process_time
-from typing import Any, TypedDict
+from typing import Any, NamedTuple, TypedDict
 
 import equinox as eqx
 import jax
@@ -32,7 +32,15 @@ from phydrax._bvh import (
 from phydrax._execution_sampling import process_peak_memory
 from phydrax._interpolation import TMesh2D
 from phydrax._jax_config import configuration_values, set_compilation_cache
-from phydrax._meshcore import PlcRecovery3D, TetMeshArrays
+from phydrax._meshcore import (
+    PlcBoundaryPolicy,
+    PlcRecovery3D,
+    TetMeshArrays,
+    TetMeshRun,
+    TetMeshSourceComplex,
+    TetMeshSourceEvidence,
+    TetMeshUnmet,
+)
 from phydrax.discretization import iga
 from phydrax.discretization._cell_geometry_validity import (
     CellValidityCertificate,
@@ -1234,95 +1242,59 @@ class _NativeRefinementSample(TypedDict):
     logical_array_bytes: dict[str, int]
 
 
-def _native_brep_plc_refinement_sample(
-    resolution: int, target_size: float, /
-) -> _NativeRefinementSample:
-    from examples.native_brep_workflow import (
-        DEFAULT_MAXIMUM_DEVIATION,
-        DEFAULT_SURFACE_SPACING_FRACTION,
-        DEFAULT_VOLUME_SIZE,
-        prepare_workflow,
-    )
-    from phydrax._fingerprint import array_tree_fingerprint, canonical_fingerprint
-    from phydrax._meshcore import (
-        meshcore_identity,
-        MeshcoreStatus,
-        PlcBoundaryPolicy,
-        recover_plc_3d,
-        TetMesh3D,
-        TetMeshEditKind,
-        TetMeshEditStatus,
-    )
-    from phydrax.meshing._canonical import _accept_native_construction, _NATIVE_PROVIDER
+class _NativeBRepRefinementInput(NamedTuple):
+    recovery: PlcRecovery3D
+    source: TetMeshSourceComplex
+    live_face_sources: np.ndarray
+    live_segment_sources: np.ndarray
+    native_boundary_policy: PlcBoundaryPolicy
+    sizes: np.ndarray | None
+    points: np.ndarray
+    source_triangles: np.ndarray
+    facet_regions: np.ndarray
+    source_id: str
+    source_revision: str
+    source_map_id: str
+    frame_id: str
+    radius_edge_bound: float
+    surface_spacing_fraction: float
+    counts: dict[str, int]
+    preparation_phases: dict[str, float]
+    identity: str
+    oracle: str
+    vertex_authority: str
+    plan_id: str
+    specification_id: str
+    plc_specification_id: str
+    surface_schedule_id: str
+    volume_schedule_id: str
+    boundary_plan_id: str
+    boundary_result_id: str
+    cad_source_binding_id: str
+    complex_id: str
+
+
+def _recover_brep_refinement_plc(
+    complex_: phx.meshing.PiecewiseLinearComplex,
+    plc_specification: phx.meshing.VolumeMeshingSpec,
+    /,
+) -> tuple[
+    PlcRecovery3D,
+    TetMeshSourceComplex,
+    np.ndarray,
+    np.ndarray,
+    PlcBoundaryPolicy,
+    np.ndarray | None,
+    dict[str, float],
+]:
+    from phydrax._meshcore import MeshcoreStatus, recover_plc_3d
     from phydrax.meshing._volume_generation import (
         _region_seed_points,
         _size_field,
         _source_rows,
         _source_tables,
     )
-    from phydrax.meshing.providers._native import (
-        _PreparedDirectBRepCadVolume,
-    )
-    from phydrax.meshing.providers._native_cad_volume import (
-        _translate_specification,
-        NativeCadVolumeSource,
-    )
 
-    if not np.isfinite(target_size) or target_size <= 0.0:
-        raise ValueError("PLC refinement target size must be finite and positive.")
-    surface_spacing_fraction = (
-        DEFAULT_SURFACE_SPACING_FRACTION
-        / float(resolution)
-        * (DEFAULT_VOLUME_SIZE / target_size)
-    )
-    if not 0.0 < surface_spacing_fraction < 1.0:
-        raise ValueError(
-            "The initial PLC resolution must produce a valid surface schedule."
-        )
-    (model, specification, plan), public_plan_preparation_seconds = _timed(
-        lambda: prepare_workflow(
-            size=target_size,
-            maximum_deviation=DEFAULT_MAXIMUM_DEVIATION,
-            surface_spacing_fraction=surface_spacing_fraction,
-        )
-    )
-    prepared = plan.prepared
-    if not isinstance(prepared, _PreparedDirectBRepCadVolume):
-        raise TypeError("The authored BRep workflow did not prepare direct CAD volume.")
-    surface_schedule = prepared.boundary_options.surface_schedule
-    volume_schedule = plan.route_options.volume_schedule
-    if surface_schedule is None or volume_schedule is None:
-        raise RuntimeError("The authored CAD plan omitted its resolved native schedules.")
-    if prepared.specification.specification_id != specification.specification_id:
-        raise RuntimeError("The prepared CAD route changed its authored volume request.")
-
-    boundary_construction, boundary_execution_seconds = _timed(
-        lambda: prepared.boundary_proof.get().execute()
-    )
-    boundary_result, boundary_acceptance_seconds = _timed(
-        lambda: _accept_native_construction(
-            boundary_construction,
-            prepared.boundary_specification,
-            _NATIVE_PROVIDER,
-            meshcore_identity(),
-            prepared.boundary_plan_id,
-            "parametric_surface",
-        )
-    )
-    if not boundary_result.audit.passed or not boundary_result.compliance.passed:
-        raise RuntimeError("Public BRep surface preparation failed acceptance.")
-    cad_source, cad_source_preparation_seconds = _timed(
-        lambda: NativeCadVolumeSource(
-            prepared.domain,
-            boundary_result,
-            maximum_deviation=None,
-            boundary="fixed",
-        )
-    )
-    plc_specification, scope_translation_seconds = _timed(
-        lambda: _translate_specification(cad_source, specification)
-    )
-    complex_ = cad_source.plc_source.complex
     facet_tolerances = np.full((complex_.facet_count,), np.inf, dtype=np.float64)
     segment_tolerances = np.full((complex_.segments.shape[0],), np.inf, dtype=np.float64)
     for feature in plc_specification.protected_features:
@@ -1391,13 +1363,109 @@ def _native_brep_plc_refinement_sample(
     )
     if sizes is not None and sizes.shape != (recovery.points.shape[0],):
         raise RuntimeError("Native BRep volume sizing does not align with PLC points.")
+    return (
+        recovery,
+        source,
+        live_face_sources,
+        live_segment_sources,
+        native_boundary_policy,
+        sizes,
+        {
+            "region_seed_preparation": region_seed_preparation_seconds,
+            "plc_recovery": recovery_seconds,
+            "source_table_preparation": source_table_preparation_seconds,
+            "volume_size_field_preparation": size_field_preparation_seconds,
+        },
+    )
+
+
+def _prepare_native_brep_refinement(
+    resolution: int, target_size: float, /
+) -> _NativeBRepRefinementInput:
+    from examples.native_brep_workflow import (
+        DEFAULT_MAXIMUM_DEVIATION,
+        DEFAULT_SURFACE_SPACING_FRACTION,
+        DEFAULT_VOLUME_SIZE,
+        prepare_workflow,
+    )
+    from phydrax._fingerprint import array_tree_fingerprint, canonical_fingerprint
+    from phydrax._meshcore import meshcore_identity
+    from phydrax.meshing._canonical import _accept_native_construction, _NATIVE_PROVIDER
+    from phydrax.meshing.providers._native import (
+        _PreparedDirectBRepCadVolume,
+    )
+    from phydrax.meshing.providers._native_cad_volume import (
+        _translate_specification,
+        NativeCadVolumeSource,
+    )
+
+    if not np.isfinite(target_size) or target_size <= 0.0:
+        raise ValueError("PLC refinement target size must be finite and positive.")
+    surface_spacing_fraction = (
+        DEFAULT_SURFACE_SPACING_FRACTION
+        / float(resolution)
+        * (DEFAULT_VOLUME_SIZE / target_size)
+    )
+    if not 0.0 < surface_spacing_fraction < 1.0:
+        raise ValueError(
+            "The initial PLC resolution must produce a valid surface schedule."
+        )
+    (model, specification, plan), public_plan_preparation_seconds = _timed(
+        lambda: prepare_workflow(
+            size=target_size,
+            maximum_deviation=DEFAULT_MAXIMUM_DEVIATION,
+            surface_spacing_fraction=surface_spacing_fraction,
+        )
+    )
+    prepared = plan.prepared
+    if not isinstance(prepared, _PreparedDirectBRepCadVolume):
+        raise TypeError("The authored BRep workflow did not prepare direct CAD volume.")
+    surface_schedule = prepared.boundary_options.surface_schedule
+    volume_schedule = plan.route_options.volume_schedule
+    if surface_schedule is None or volume_schedule is None:
+        raise RuntimeError("The authored CAD plan omitted its resolved native schedules.")
+    if prepared.specification.specification_id != specification.specification_id:
+        raise RuntimeError("The prepared CAD route changed its authored volume request.")
+
+    boundary_construction, boundary_execution_seconds = _timed(
+        lambda: prepared.boundary_proof.get().execute()
+    )
+    boundary_result, boundary_acceptance_seconds = _timed(
+        lambda: _accept_native_construction(
+            boundary_construction,
+            prepared.boundary_specification,
+            _NATIVE_PROVIDER,
+            meshcore_identity(),
+            prepared.boundary_plan_id,
+            "parametric_surface",
+        )
+    )
+    if not boundary_result.audit.passed or not boundary_result.compliance.passed:
+        raise RuntimeError("Public BRep surface preparation failed acceptance.")
+    cad_source, cad_source_preparation_seconds = _timed(
+        lambda: NativeCadVolumeSource(
+            prepared.domain,
+            boundary_result,
+            maximum_deviation=None,
+            boundary="fixed",
+        )
+    )
+    plc_specification, scope_translation_seconds = _timed(
+        lambda: _translate_specification(cad_source, specification)
+    )
+    complex_ = cad_source.plc_source.complex
+    (
+        recovery,
+        source,
+        live_face_sources,
+        live_segment_sources,
+        native_boundary_policy,
+        sizes,
+        recovery_phases,
+    ) = _recover_brep_refinement_plc(complex_, plc_specification)
 
     points = np.asarray(source.points, dtype=np.float64)
     source_triangles = np.asarray(source.faces, dtype=np.int32)
-    source_face_group_rows = source.face_group_rows
-    source_face_ids = source.face_ids
-    segments = source.segments
-    source_segment_ids = source.segment_ids
     facet_regions = np.asarray(complex_.facet_regions, dtype=np.int32)
     input_counts = {
         "input_points": int(complex_.vertices.shape[0]),
@@ -1448,158 +1516,210 @@ def _native_brep_plc_refinement_sample(
         "boundary_surface_execution": boundary_execution_seconds,
         "boundary_surface_acceptance": boundary_acceptance_seconds,
         "native_cad_volume_source_preparation": cad_source_preparation_seconds,
-        "region_seed_preparation": region_seed_preparation_seconds,
-        "plc_recovery": recovery_seconds,
-        "source_table_preparation": source_table_preparation_seconds,
-        "volume_size_field_preparation": size_field_preparation_seconds,
+        **recovery_phases,
     }
     radius_edge_bound = volume_schedule.radius_edge_bound
+    return _NativeBRepRefinementInput(
+        recovery,
+        source,
+        live_face_sources,
+        live_segment_sources,
+        native_boundary_policy,
+        sizes,
+        points,
+        source_triangles,
+        facet_regions,
+        source_id,
+        source_revision,
+        source_map_id,
+        frame_id,
+        radius_edge_bound,
+        surface_schedule.spacing_fraction,
+        input_counts,
+        source_preparation_phases,
+        source_identity_fingerprint,
+        source_oracle_fingerprint,
+        source_vertex_authority,
+        plan.plan_id,
+        specification.specification_id,
+        plc_specification.specification_id,
+        surface_schedule.schedule_id,
+        volume_schedule.schedule_id,
+        prepared.boundary_plan_id,
+        boundary_result.result_id,
+        cad_source.binding_id,
+        complex_.complex_id,
+    )
+
+
+def _validate_native_brep_refinement_sources(
+    inputs: _NativeBRepRefinementInput,
+    before: TetMeshArrays,
+    after: TetMeshArrays,
+    refinement: TetMeshRun,
+    evidence: TetMeshSourceEvidence,
+    unmet: TetMeshUnmet,
+    /,
+) -> None:
+    from phydrax._meshcore import MeshcoreStatus, TetMeshEditStatus
+
+    if refinement.edit_status != TetMeshEditStatus.APPLIED:
+        raise RuntimeError(
+            f"Persistent PLC refinement returned {refinement.edit_status.name}."
+        )
+    if refinement.status not in (MeshcoreStatus.OK, MeshcoreStatus.UNRESOLVED):
+        raise RuntimeError(
+            f"Persistent PLC refinement returned {refinement.status.name}."
+        )
+    if not before.identity_bound or not after.identity_bound:
+        raise RuntimeError("Persistent PLC state lost its explicit source identity.")
+    if not _native_source_banks_equal(before, after):
+        raise RuntimeError("Persistent PLC refinement changed owned source banks.")
+    if not np.array_equal(before.source_points, inputs.points):
+        raise RuntimeError("Persistent PLC state lost its original source point bank.")
+    if not np.array_equal(before.source_faces, inputs.source_triangles):
+        raise RuntimeError("Persistent PLC state lost its source triangle atlas.")
+    if not np.array_equal(before.source_face_group_rows, inputs.source.face_group_rows):
+        raise RuntimeError("Persistent PLC state changed source facet groups.")
+    if not np.array_equal(before.source_segments, inputs.source.segments):
+        raise RuntimeError("Persistent PLC state lost its source segment bank.")
+    if not np.array_equal(before.source_segment_ids, inputs.source.segment_ids):
+        raise RuntimeError("Persistent PLC state changed source segment identities.")
+    allowed_region_labels = np.unique(inputs.facet_regions.reshape(-1))
+    if not np.isin(after.tetrahedron_regions, allowed_region_labels).all():
+        raise RuntimeError("Persistent PLC state invented a foreign material region.")
+    if (
+        not np.isin(inputs.live_face_sources, after.face_sources).all()
+        or not np.isin(after.face_sources, inputs.source.face_ids).all()
+    ):
+        raise RuntimeError("Refined PLC facets lost their source entity ancestry.")
+    if (
+        not np.isin(inputs.live_segment_sources, after.segment_sources).all()
+        or not np.isin(after.segment_sources, inputs.source.segment_ids).all()
+    ):
+        raise RuntimeError("Refined PLC segments lost their source entity ancestry.")
+    if not np.array_equal(
+        after.witness_deviations, evidence.witness_deviations
+    ) or not np.array_equal(after.witness_entities, evidence.witness_entities):
+        raise RuntimeError("Persistent source evidence differs from retained witnesses.")
+    if not _native_original_witnesses_equal(before, after):
+        raise RuntimeError("Refinement changed an existing source witness.")
+    requested_source_bound = max(
+        float(np.max(before.source_face_tolerances, initial=0.0)),
+        float(np.max(before.source_segment_tolerances, initial=0.0)),
+    )
+    achieved_source_bound = float(np.max(after.witness_deviations, initial=0.0))
+    if (
+        evidence.requested_bound != requested_source_bound
+        or evidence.achieved_bound != achieved_source_bound
+        or not np.isfinite(evidence.achieved_bound)
+    ):
+        raise RuntimeError("Source deviation evidence differs from its retained banks.")
+    if refinement.unmet_cells != np.unique(unmet.cell_ids).size:
+        raise RuntimeError("Refinement run status and unmet evidence disagree.")
+    if unmet.values.size and not np.all(np.isfinite(unmet.values)):
+        raise RuntimeError("Refinement unmet evidence contains nonfinite values.")
+
+
+def _validate_native_brep_refinement_ancestry(
+    before: TetMeshArrays, after: TetMeshArrays, refinement: TetMeshRun, /
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
+    from phydrax._meshcore import TetMeshEditKind
+
+    old_vertex_ids = set(int(value) for value in before.vertex_ids.tolist())
+    old_cell_ids = set(int(value) for value in before.cell_ids.tolist())
+    new_vertex_rows = np.flatnonzero(~np.isin(after.vertex_ids, before.vertex_ids))
+    new_cell_rows = np.flatnonzero(~np.isin(after.cell_ids, before.cell_ids))
+    vertex_ancestry_arities = np.diff(after.vertex_ancestry_offsets)[new_vertex_rows]
+    stellar_centers = 0
+    for row in new_vertex_rows.tolist():
+        first = int(after.vertex_ancestry_offsets[row])
+        last = int(after.vertex_ancestry_offsets[row + 1])
+        parent_ids = after.vertex_ancestor_ids[first:last]
+        weights = after.vertex_ancestry_weights[first:last]
+        if (
+            not parent_ids.size
+            or not set(int(value) for value in parent_ids.tolist()).issubset(
+                old_vertex_ids
+            )
+            or not np.isfinite(weights).all()
+            or not np.isclose(float(np.sum(weights)), 1.0, rtol=0.0, atol=1.0e-12)
+        ):
+            raise RuntimeError("Refined vertex ancestry is incomplete or inconsistent.")
+        if parent_ids.size == 4:
+            if not np.array_equal(weights, np.full((4,), 0.25, dtype=np.float64)):
+                raise RuntimeError(
+                    "Stellar center ancestry is not exact quarter weighting."
+                )
+            stellar_centers += 1
+    before_regions = {
+        int(cell_id): int(region)
+        for cell_id, region in zip(
+            before.cell_ids.tolist(),
+            before.tetrahedron_regions.tolist(),
+            strict=True,
+        )
+    }
+    for row in new_cell_rows.tolist():
+        first = int(after.cell_ancestry_offsets[row])
+        last = int(after.cell_ancestry_offsets[row + 1])
+        parents = after.cell_ancestor_ids[first:last]
+        edit_kind = int(after.cell_ancestry_edit_kinds[row])
+        if (
+            parents.size != 1
+            or int(parents[0]) not in old_cell_ids
+            or int(after.tetrahedron_regions[row]) != before_regions.get(int(parents[0]))
+            or edit_kind != int(TetMeshEditKind.REFINE_CELL)
+        ):
+            raise RuntimeError("Refined cell lacks its immediate parent/edit ancestry.")
+    if refinement.inserted_vertices != new_vertex_rows.size:
+        raise RuntimeError("Refinement inserted-vertex count differs from live topology.")
+    return new_vertex_rows, new_cell_rows, vertex_ancestry_arities, stellar_centers
+
+
+def _native_brep_plc_refinement_sample(
+    resolution: int, target_size: float, /
+) -> _NativeRefinementSample:
+    from phydrax._fingerprint import array_tree_fingerprint, canonical_fingerprint
+    from phydrax._meshcore import TetMesh3D
+
+    inputs = _prepare_native_brep_refinement(resolution, target_size)
+    radius_edge_bound = inputs.radius_edge_bound
     state, state_preparation_seconds = _timed(
         lambda: TetMesh3D(
-            recovery.points,
-            recovery.tetrahedra,
-            recovery.tetrahedron_regions,
-            recovery.faces,
-            live_face_sources,
-            recovery.segments,
-            live_segment_sources,
-            boundary_policy=native_boundary_policy,
-            protection_radii=recovery.protection_radii,
-            source=source,
-            source_id=source_id,
-            source_revision=source_revision,
-            source_map_id=source_map_id,
-            frame_id=frame_id,
+            inputs.recovery.points,
+            inputs.recovery.tetrahedra,
+            inputs.recovery.tetrahedron_regions,
+            inputs.recovery.faces,
+            inputs.live_face_sources,
+            inputs.recovery.segments,
+            inputs.live_segment_sources,
+            boundary_policy=inputs.native_boundary_policy,
+            protection_radii=inputs.recovery.protection_radii,
+            source=inputs.source,
+            source_id=inputs.source_id,
+            source_revision=inputs.source_revision,
+            source_map_id=inputs.source_map_id,
+            frame_id=inputs.frame_id,
         )
     )
     try:
         before, before_snapshot_seconds = _timed(state.arrays)
         refinement, refinement_seconds = _timed(
-            lambda: state.refine(radius_edge_bound=radius_edge_bound, sizes=sizes)
+            lambda: state.refine(radius_edge_bound=radius_edge_bound, sizes=inputs.sizes)
         )
         after, after_snapshot_seconds = _timed(state.arrays)
         evidence, source_evidence_seconds = _timed(state.source_evidence)
         unmet, unmet_evidence_seconds = _timed(state.unmet)
         verification_started = perf_counter()
 
-        if refinement.edit_status != TetMeshEditStatus.APPLIED:
-            raise RuntimeError(
-                f"Persistent PLC refinement returned {refinement.edit_status.name}."
-            )
-        if refinement.status not in (MeshcoreStatus.OK, MeshcoreStatus.UNRESOLVED):
-            raise RuntimeError(
-                f"Persistent PLC refinement returned {refinement.status.name}."
-            )
-        if not before.identity_bound or not after.identity_bound:
-            raise RuntimeError("Persistent PLC state lost its explicit source identity.")
-        if not _native_source_banks_equal(before, after):
-            raise RuntimeError("Persistent PLC refinement changed owned source banks.")
-        if not np.array_equal(before.source_points, points):
-            raise RuntimeError(
-                "Persistent PLC state lost its original source point bank."
-            )
-        if not np.array_equal(before.source_faces, source_triangles):
-            raise RuntimeError("Persistent PLC state lost its source triangle atlas.")
-        if not np.array_equal(before.source_face_group_rows, source_face_group_rows):
-            raise RuntimeError("Persistent PLC state changed source facet groups.")
-        if not np.array_equal(before.source_segments, segments):
-            raise RuntimeError("Persistent PLC state lost its source segment bank.")
-        if not np.array_equal(before.source_segment_ids, source_segment_ids):
-            raise RuntimeError("Persistent PLC state changed source segment identities.")
-        allowed_region_labels = np.unique(facet_regions.reshape(-1))
-        if not np.isin(after.tetrahedron_regions, allowed_region_labels).all():
-            raise RuntimeError("Persistent PLC state invented a foreign material region.")
-        if (
-            not np.isin(live_face_sources, after.face_sources).all()
-            or not np.isin(after.face_sources, source_face_ids).all()
-        ):
-            raise RuntimeError("Refined PLC facets lost their source entity ancestry.")
-        if (
-            not np.isin(live_segment_sources, after.segment_sources).all()
-            or not np.isin(after.segment_sources, source_segment_ids).all()
-        ):
-            raise RuntimeError("Refined PLC segments lost their source entity ancestry.")
-        if not np.array_equal(
-            after.witness_deviations, evidence.witness_deviations
-        ) or not np.array_equal(after.witness_entities, evidence.witness_entities):
-            raise RuntimeError(
-                "Persistent source evidence differs from retained witnesses."
-            )
-        if not _native_original_witnesses_equal(before, after):
-            raise RuntimeError("Refinement changed an existing source witness.")
-        requested_source_bound = max(
-            float(np.max(before.source_face_tolerances, initial=0.0)),
-            float(np.max(before.source_segment_tolerances, initial=0.0)),
+        _validate_native_brep_refinement_sources(
+            inputs, before, after, refinement, evidence, unmet
         )
-        achieved_source_bound = float(np.max(after.witness_deviations, initial=0.0))
-        if (
-            evidence.requested_bound != requested_source_bound
-            or evidence.achieved_bound != achieved_source_bound
-            or not np.isfinite(evidence.achieved_bound)
-        ):
-            raise RuntimeError(
-                "Source deviation evidence differs from its retained banks."
-            )
-        if refinement.unmet_cells != np.unique(unmet.cell_ids).size:
-            raise RuntimeError("Refinement run status and unmet evidence disagree.")
-        if unmet.values.size and not np.all(np.isfinite(unmet.values)):
-            raise RuntimeError("Refinement unmet evidence contains nonfinite values.")
 
-        old_vertex_ids = set(int(value) for value in before.vertex_ids.tolist())
-        old_cell_ids = set(int(value) for value in before.cell_ids.tolist())
-        new_vertex_rows = np.flatnonzero(~np.isin(after.vertex_ids, before.vertex_ids))
-        new_cell_rows = np.flatnonzero(~np.isin(after.cell_ids, before.cell_ids))
-        vertex_ancestry_arities = np.diff(after.vertex_ancestry_offsets)[new_vertex_rows]
-        stellar_centers = 0
-        for row in new_vertex_rows.tolist():
-            first = int(after.vertex_ancestry_offsets[row])
-            last = int(after.vertex_ancestry_offsets[row + 1])
-            parent_ids = after.vertex_ancestor_ids[first:last]
-            weights = after.vertex_ancestry_weights[first:last]
-            if (
-                not parent_ids.size
-                or not set(int(value) for value in parent_ids.tolist()).issubset(
-                    old_vertex_ids
-                )
-                or not np.isfinite(weights).all()
-                or not np.isclose(float(np.sum(weights)), 1.0, rtol=0.0, atol=1.0e-12)
-            ):
-                raise RuntimeError(
-                    "Refined vertex ancestry is incomplete or inconsistent."
-                )
-            if parent_ids.size == 4:
-                if not np.array_equal(weights, np.full((4,), 0.25, dtype=np.float64)):
-                    raise RuntimeError(
-                        "Stellar center ancestry is not exact quarter weighting."
-                    )
-                stellar_centers += 1
-        before_regions = {
-            int(cell_id): int(region)
-            for cell_id, region in zip(
-                before.cell_ids.tolist(),
-                before.tetrahedron_regions.tolist(),
-                strict=True,
-            )
-        }
-        for row in new_cell_rows.tolist():
-            first = int(after.cell_ancestry_offsets[row])
-            last = int(after.cell_ancestry_offsets[row + 1])
-            parents = after.cell_ancestor_ids[first:last]
-            edit_kind = int(after.cell_ancestry_edit_kinds[row])
-            if (
-                parents.size != 1
-                or int(parents[0]) not in old_cell_ids
-                or int(after.tetrahedron_regions[row])
-                != before_regions.get(int(parents[0]))
-                or edit_kind != int(TetMeshEditKind.REFINE_CELL)
-            ):
-                raise RuntimeError(
-                    "Refined cell lacks its immediate parent/edit ancestry."
-                )
-        if refinement.inserted_vertices != new_vertex_rows.size:
-            raise RuntimeError(
-                "Refinement inserted-vertex count differs from live topology."
-            )
+        new_vertex_rows, new_cell_rows, vertex_ancestry_arities, stellar_centers = (
+            _validate_native_brep_refinement_ancestry(before, after, refinement)
+        )
 
         source_before_fingerprint = _native_source_bank_fingerprint(before)
         source_after_fingerprint = _native_source_bank_fingerprint(after)
@@ -1631,12 +1751,12 @@ def _native_brep_plc_refinement_sample(
             "resolution": resolution,
             "target_size": target_size,
             "radius_edge_bound": radius_edge_bound,
-            "surface_spacing_fraction": surface_schedule.spacing_fraction,
+            "surface_spacing_fraction": inputs.surface_spacing_fraction,
             "source_surface_target_edge_size": (
-                surface_schedule.spacing_fraction * target_size
+                inputs.surface_spacing_fraction * target_size
             ),
             "phases_seconds": {
-                **source_preparation_phases,
+                **inputs.preparation_phases,
                 "persistent_state_preparation": state_preparation_seconds,
                 "pre_refinement_snapshot": before_snapshot_seconds,
                 "persistent_refinement": refinement_seconds,
@@ -1646,23 +1766,23 @@ def _native_brep_plc_refinement_sample(
                 "postcondition_validation": verification_seconds,
             },
             "identity": {
-                "source_definition": source_identity_fingerprint,
-                "region_boundary_oracle": source_oracle_fingerprint,
+                "source_definition": inputs.identity,
+                "region_boundary_oracle": inputs.oracle,
                 "source_id": after.source_id,
-                "source_vertex_authority": source_vertex_authority,
+                "source_vertex_authority": inputs.vertex_authority,
                 "source_revision": after.source_revision,
                 "source_map_id": after.source_map_id,
                 "frame_id": after.frame_id,
-                "public_plan": plan.plan_id,
-                "volume_specification": specification.specification_id,
-                "plc_specification": plc_specification.specification_id,
-                "surface_schedule": surface_schedule.schedule_id,
-                "volume_schedule": volume_schedule.schedule_id,
-                "surface_spacing_fraction": surface_schedule.spacing_fraction,
-                "boundary_plan": prepared.boundary_plan_id,
-                "boundary_result": boundary_result.result_id,
-                "cad_source_binding": cad_source.binding_id,
-                "plc_complex_id": complex_.complex_id,
+                "public_plan": inputs.plan_id,
+                "volume_specification": inputs.specification_id,
+                "plc_specification": inputs.plc_specification_id,
+                "surface_schedule": inputs.surface_schedule_id,
+                "volume_schedule": inputs.volume_schedule_id,
+                "surface_spacing_fraction": inputs.surface_spacing_fraction,
+                "boundary_plan": inputs.boundary_plan_id,
+                "boundary_result": inputs.boundary_result_id,
+                "cad_source_binding": inputs.cad_source_binding_id,
+                "plc_complex_id": inputs.complex_id,
                 "source_banks_before": source_before_fingerprint,
                 "source_banks_after": source_after_fingerprint,
                 "source_evidence": source_evidence_fingerprint,
@@ -1671,9 +1791,9 @@ def _native_brep_plc_refinement_sample(
             },
             "refinement": {
                 "radius_edge_bound": radius_edge_bound,
-                "volume_schedule": volume_schedule.schedule_id,
+                "volume_schedule": inputs.volume_schedule_id,
                 "edit_status": refinement.edit_status.name,
-                "recovery_status": recovery.status.name,
+                "recovery_status": inputs.recovery.status.name,
                 "status": refinement.status.name,
                 "inserted_vertices": refinement.inserted_vertices,
                 "unmet_cells": refinement.unmet_cells,
@@ -1707,8 +1827,8 @@ def _native_brep_plc_refinement_sample(
                 },
             },
             "counts": {
-                **input_counts,
-                "recovered_points": int(recovery.points.shape[0]),
+                **inputs.counts,
+                "recovered_points": int(inputs.recovery.points.shape[0]),
                 "initial_tetrahedra": int(before.tetrahedra.shape[0]),
                 "final_points": int(after.points.shape[0]),
                 "final_tetrahedra": int(after.tetrahedra.shape[0]),
@@ -1723,7 +1843,7 @@ def _native_brep_plc_refinement_sample(
                 },
             },
             "logical_array_bytes": {
-                "recovery_output": _native_array_bytes(recovery),
+                "recovery_output": _native_array_bytes(inputs.recovery),
                 "pre_refinement_snapshot": _native_array_bytes(before),
                 "post_refinement_snapshot": _native_array_bytes(after),
                 "source_evidence": sum(

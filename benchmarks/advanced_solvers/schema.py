@@ -170,10 +170,10 @@ def validate_report(report: Mapping[str, Any], /) -> None:
                 "report provenance"
             )
         differentiation_count = row["timing"]["differentiation"]["count"]
-        if (
-            row["outcome"]["status"] in {"success", "nonconverged"}
-            and differentiation_count not in (0, campaign["repeats"])
-        ):
+        if row["outcome"]["status"] in {
+            "success",
+            "nonconverged",
+        } and differentiation_count not in (0, campaign["repeats"]):
             raise SchemaError(
                 f"report.rows[{index}].timing.differentiation.count must equal "
                 "report.campaign.repeats when differentiation is measured"
@@ -233,36 +233,7 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
     if not isinstance(problem["seed"], int) or isinstance(problem["seed"], bool):
         raise SchemaError(f"{path}.problem.seed must be an integer")
     _mapping(problem["parameters"], f"{path}.problem.parameters")
-
-    implementation = _mapping(row["implementation"], f"{path}.implementation")
-    _require_keys(
-        implementation,
-        ("adapter", "backend", "method", "preconditioner", "versions"),
-        path=f"{path}.implementation",
-    )
-    for field in ("adapter", "backend", "method", "preconditioner"):
-        _nonempty_string(implementation[field], f"{path}.implementation.{field}")
-    _mapping(implementation["versions"], f"{path}.implementation.versions")
-
-    sizes = _mapping(row["sizes"], f"{path}.sizes")
-    _require_keys(
-        sizes,
-        ("dimension", "rows", "columns", "nnz", "block_size", "right_hand_sides"),
-        path=f"{path}.sizes",
-    )
-    for field in ("dimension", "rows", "columns", "block_size", "right_hand_sides"):
-        _positive_integer(sizes[field], f"{path}.sizes.{field}")
-    _nonnegative_integer(sizes["nnz"], f"{path}.sizes.nnz")
-
-    tolerances = _mapping(row["tolerances"], f"{path}.tolerances")
-    _require_keys(
-        tolerances,
-        ("relative", "absolute", "max_steps"),
-        path=f"{path}.tolerances",
-    )
-    _nonnegative_finite(tolerances["relative"], f"{path}.tolerances.relative")
-    _nonnegative_finite(tolerances["absolute"], f"{path}.tolerances.absolute")
-    _positive_integer(tolerances["max_steps"], f"{path}.tolerances.max_steps")
+    _validate_implementation_and_size(row, path)
 
     outcome = _mapping(row["outcome"], f"{path}.outcome")
     _require_keys(
@@ -337,6 +308,141 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
             _nonnegative_integer(value, f"{path}.operations.{field}")
 
     refresh = _mapping(row["refresh"], f"{path}.refresh")
+    _validate_refresh(refresh, status, problem, certificate, path)
+
+    memory = _mapping(row["memory"], f"{path}.memory")
+    _validate_row_memory(memory, path)
+
+    transfers = _mapping(row["transfers"], f"{path}.transfers")
+    _require_keys(
+        transfers,
+        (
+            "input_origin",
+            "host_to_device_bytes",
+            "host_to_device_timing_phase",
+            "device_to_host_bytes",
+            "device_to_host_timing_phase",
+            "evidence",
+        ),
+        path=f"{path}.transfers",
+    )
+    if transfers["input_origin"] != "numpy-host":
+        raise SchemaError(
+            f"{path}.transfers.input_origin must be the canonical 'numpy-host'"
+        )
+    _nonempty_string(transfers["evidence"], f"{path}.transfers.evidence")
+    for field in ("host_to_device_bytes", "device_to_host_bytes"):
+        if transfers[field] is not None:
+            _nonnegative_integer(transfers[field], f"{path}.transfers.{field}")
+
+    timing = _mapping(row["timing"], f"{path}.timing")
+    _require_keys(timing, TIMING_PHASES, path=f"{path}.timing")
+    for phase in TIMING_PHASES:
+        _validate_distribution(
+            _mapping(timing[phase], f"{path}.timing.{phase}"),
+            f"{path}.timing.{phase}",
+        )
+
+    if status == "skipped":
+        _validate_skipped_outcome(
+            outcome, availability, certificate, timing, transfers, path
+        )
+        return
+
+    if status == "failed":
+        _validate_failed_outcome(outcome, certificate, transfers, path)
+        return
+
+    if certificate["independently_computed"] is not True:
+        raise SchemaError(f"{path}.certificate must be independently computed")
+    _nonempty_string(certificate["evaluator"], f"{path}.certificate.evaluator")
+    _sha256(
+        certificate["evaluator_fingerprint"],
+        f"{path}.certificate.evaluator_fingerprint",
+    )
+    if outcome["failure_phase"] is not None:
+        raise SchemaError(f"{path}.outcome.failure_phase must be null when measured")
+
+    if availability["available"] is not True or availability["reason"] is not None:
+        raise SchemaError(f"{path}.availability must record an available implementation")
+    if outcome["skip_reason"] is not None:
+        raise SchemaError(f"{path}.outcome.skip_reason must be null for a measured row")
+    if memory["initial"] is None:
+        raise SchemaError(f"{path}.memory.initial must be measured for an executed row")
+    if refresh["applicable"] != (memory["refreshed"] is not None):
+        raise SchemaError(
+            f"{path}.memory.refreshed presence must match refresh applicability"
+        )
+    _validate_executed_transfers(transfers, timing, path)
+    expected_converged = status == "success"
+    if outcome["converged"] is not expected_converged:
+        raise SchemaError(
+            f"{path}.outcome.converged is inconsistent with status {status!r}"
+        )
+    for field in ("residual_norm", "relative_residual", "backward_error"):
+        _nonnegative_finite(certificate[field], f"{path}.certificate.{field}")
+    _validate_certificate_details(certificate, certificate_details, status, path)
+    _validate_executed_timing(timing, refresh["applicable"], path)
+
+
+def _validate_row_memory(memory: Mapping[str, Any], path: str) -> None:
+    _require_keys(
+        memory,
+        ("initial", "refreshed", "evidence"),
+        path=f"{path}.memory",
+    )
+    _nonempty_string(memory["evidence"], f"{path}.memory.evidence")
+    if memory["initial"] is not None:
+        _validate_memory_measurement(
+            _mapping(memory["initial"], f"{path}.memory.initial"),
+            f"{path}.memory.initial",
+        )
+    if memory["refreshed"] is not None:
+        _validate_memory_measurement(
+            _mapping(memory["refreshed"], f"{path}.memory.refreshed"),
+            f"{path}.memory.refreshed",
+        )
+
+
+def _validate_implementation_and_size(row: Mapping[str, Any], path: str) -> None:
+    implementation = _mapping(row["implementation"], f"{path}.implementation")
+    _require_keys(
+        implementation,
+        ("adapter", "backend", "method", "preconditioner", "versions"),
+        path=f"{path}.implementation",
+    )
+    for field in ("adapter", "backend", "method", "preconditioner"):
+        _nonempty_string(implementation[field], f"{path}.implementation.{field}")
+    _mapping(implementation["versions"], f"{path}.implementation.versions")
+
+    sizes = _mapping(row["sizes"], f"{path}.sizes")
+    _require_keys(
+        sizes,
+        ("dimension", "rows", "columns", "nnz", "block_size", "right_hand_sides"),
+        path=f"{path}.sizes",
+    )
+    for field in ("dimension", "rows", "columns", "block_size", "right_hand_sides"):
+        _positive_integer(sizes[field], f"{path}.sizes.{field}")
+    _nonnegative_integer(sizes["nnz"], f"{path}.sizes.nnz")
+
+    tolerances = _mapping(row["tolerances"], f"{path}.tolerances")
+    _require_keys(
+        tolerances,
+        ("relative", "absolute", "max_steps"),
+        path=f"{path}.tolerances",
+    )
+    _nonnegative_finite(tolerances["relative"], f"{path}.tolerances.relative")
+    _nonnegative_finite(tolerances["absolute"], f"{path}.tolerances.absolute")
+    _positive_integer(tolerances["max_steps"], f"{path}.tolerances.max_steps")
+
+
+def _validate_refresh(
+    refresh: Mapping[str, Any],
+    status: str,
+    problem: Mapping[str, Any],
+    certificate: Mapping[str, Any],
+    path: str,
+) -> None:
     _require_keys(
         refresh,
         (
@@ -371,9 +477,7 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
     if refresh["applicable"]:
         for field in ("symbolic_reused", "numeric_refreshed"):
             if refresh[field] is not None and not isinstance(refresh[field], bool):
-                raise SchemaError(
-                    f"{path}.refresh.{field} must be boolean or null"
-                )
+                raise SchemaError(f"{path}.refresh.{field} must be boolean or null")
         if refresh["symbolic_reused"] is True and refresh["symbolic_refresh_count"] != 0:
             raise SchemaError(
                 f"{path}.refresh symbolic reuse conflicts with symbolic refresh count"
@@ -429,140 +533,10 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
             f"{path}.refresh non-applicable evidence must use null flags and zero counts"
         )
 
-    memory = _mapping(row["memory"], f"{path}.memory")
-    _require_keys(
-        memory,
-        ("initial", "refreshed", "evidence"),
-        path=f"{path}.memory",
-    )
-    _nonempty_string(memory["evidence"], f"{path}.memory.evidence")
-    if memory["initial"] is not None:
-        _validate_memory_measurement(
-            _mapping(memory["initial"], f"{path}.memory.initial"),
-            f"{path}.memory.initial",
-        )
-    if memory["refreshed"] is not None:
-        _validate_memory_measurement(
-            _mapping(memory["refreshed"], f"{path}.memory.refreshed"),
-            f"{path}.memory.refreshed",
-        )
 
-    transfers = _mapping(row["transfers"], f"{path}.transfers")
-    _require_keys(
-        transfers,
-        (
-            "input_origin",
-            "host_to_device_bytes",
-            "host_to_device_timing_phase",
-            "device_to_host_bytes",
-            "device_to_host_timing_phase",
-            "evidence",
-        ),
-        path=f"{path}.transfers",
-    )
-    if transfers["input_origin"] != "numpy-host":
-        raise SchemaError(
-            f"{path}.transfers.input_origin must be the canonical 'numpy-host'"
-        )
-    _nonempty_string(transfers["evidence"], f"{path}.transfers.evidence")
-    for field in ("host_to_device_bytes", "device_to_host_bytes"):
-        if transfers[field] is not None:
-            _nonnegative_integer(transfers[field], f"{path}.transfers.{field}")
-
-    timing = _mapping(row["timing"], f"{path}.timing")
-    _require_keys(timing, TIMING_PHASES, path=f"{path}.timing")
-    for phase in TIMING_PHASES:
-        _validate_distribution(
-            _mapping(timing[phase], f"{path}.timing.{phase}"),
-            f"{path}.timing.{phase}",
-        )
-
-    if status == "skipped":
-        if outcome["converged"] is not None:
-            raise SchemaError(f"{path}.outcome.converged must be null for a skip")
-        _nonempty_string(outcome["skip_reason"], f"{path}.outcome.skip_reason")
-        _nonempty_string(availability["reason"], f"{path}.availability.reason")
-        if availability["available"]:
-            raise SchemaError(f"{path}.availability.available must be false for a skip")
-        if outcome["failure_phase"] is not None:
-            raise SchemaError(f"{path}.outcome.failure_phase must be null for a skip")
-        if certificate["independently_computed"] is not False:
-            raise SchemaError(f"{path}.certificate cannot be computed for a skip")
-        if certificate["evaluator_fingerprint"] is not None:
-            raise SchemaError(f"{path}.certificate evaluator must be null for a skip")
-        for field in ("residual_norm", "relative_residual", "backward_error"):
-            if certificate[field] is not None:
-                raise SchemaError(f"{path}.certificate.{field} must be null for a skip")
-        measured_phases = [
-            phase for phase in TIMING_PHASES if timing[phase]["count"] != 0
-        ]
-        if measured_phases:
-            raise SchemaError(
-                f"{path}.timing must be empty for a skip; measured "
-                f"{', '.join(measured_phases)}"
-            )
-        if (
-            transfers["host_to_device_bytes"] is not None
-            or transfers["host_to_device_timing_phase"] is not None
-            or transfers["device_to_host_bytes"] is not None
-            or transfers["device_to_host_timing_phase"] is not None
-        ):
-            raise SchemaError(
-                f"{path}.transfers must use null counts and phases for a skip"
-            )
-        if "not measured" not in transfers["evidence"].lower():
-            raise SchemaError(
-                f"{path}.transfers.evidence must state that skips were not measured"
-            )
-        return
-
-    if status == "failed":
-        if outcome["converged"] is not False:
-            raise SchemaError(f"{path}.outcome.converged must be false for a failure")
-        if outcome["skip_reason"] is not None:
-            raise SchemaError(f"{path}.outcome.skip_reason must be null for a failure")
-        _nonempty_string(outcome["failure_phase"], f"{path}.outcome.failure_phase")
-        if certificate["independently_computed"] is not False:
-            raise SchemaError(f"{path}.certificate cannot be computed for a failure")
-        if any(
-            certificate[field] is not None
-            for field in (
-                "residual_norm",
-                "relative_residual",
-                "backward_error",
-                "evaluator_fingerprint",
-            )
-        ):
-            raise SchemaError(f"{path}.certificate must be empty for a failure")
-        if (
-            transfers["host_to_device_bytes"] is not None
-            or transfers["host_to_device_timing_phase"] is not None
-            or transfers["device_to_host_bytes"] is not None
-            or transfers["device_to_host_timing_phase"] is not None
-        ):
-            raise SchemaError(f"{path}.transfers must be unknown for a failure")
-        return
-
-    if certificate["independently_computed"] is not True:
-        raise SchemaError(f"{path}.certificate must be independently computed")
-    _nonempty_string(certificate["evaluator"], f"{path}.certificate.evaluator")
-    _sha256(
-        certificate["evaluator_fingerprint"],
-        f"{path}.certificate.evaluator_fingerprint",
-    )
-    if outcome["failure_phase"] is not None:
-        raise SchemaError(f"{path}.outcome.failure_phase must be null when measured")
-
-    if availability["available"] is not True or availability["reason"] is not None:
-        raise SchemaError(f"{path}.availability must record an available implementation")
-    if outcome["skip_reason"] is not None:
-        raise SchemaError(f"{path}.outcome.skip_reason must be null for a measured row")
-    if memory["initial"] is None:
-        raise SchemaError(f"{path}.memory.initial must be measured for an executed row")
-    if refresh["applicable"] != (memory["refreshed"] is not None):
-        raise SchemaError(
-            f"{path}.memory.refreshed presence must match refresh applicability"
-        )
+def _validate_executed_transfers(
+    transfers: Mapping[str, Any], timing: Mapping[str, Any], path: str
+) -> None:
     transfer_contracts = (
         ("host_to_device_bytes", "host_to_device_timing_phase"),
         ("device_to_host_bytes", "device_to_host_timing_phase"),
@@ -598,13 +572,14 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
                     f"{path}.transfers.{phase_field} names unmeasured timing phases: "
                     f"{', '.join(unmeasured)}"
                 )
-    expected_converged = status == "success"
-    if outcome["converged"] is not expected_converged:
-        raise SchemaError(
-            f"{path}.outcome.converged is inconsistent with status {status!r}"
-        )
-    for field in ("residual_norm", "relative_residual", "backward_error"):
-        _nonnegative_finite(certificate[field], f"{path}.certificate.{field}")
+
+
+def _validate_certificate_details(
+    certificate: Mapping[str, Any],
+    certificate_details: Mapping[str, Any],
+    status: str,
+    path: str,
+) -> None:
     if certificate["kind"] == "continuation-branch-residual":
         continuation_fields = (
             "branch_successful",
@@ -720,6 +695,11 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
                     certificate_details[field],
                     f"{path}.certificate.details.{field}",
                 )
+
+
+def _validate_executed_timing(
+    timing: Mapping[str, Any], refresh_applicable: bool, path: str
+) -> None:
     if timing["setup"]["count"] != 1:
         raise SchemaError(f"{path}.timing.setup must contain exactly one sample")
     for phase in (
@@ -742,7 +722,7 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
         raise SchemaError(
             f"{path}.timing differentiation compilation and execution counts must match"
         )
-    expected_refreshed_solve_count = 1 if refresh["applicable"] else 0
+    expected_refreshed_solve_count = 1 if refresh_applicable else 0
     if timing["refreshed_solve"]["count"] != expected_refreshed_solve_count:
         raise SchemaError(
             f"{path}.timing.refreshed_solve count must match refresh applicability"
@@ -755,6 +735,80 @@ def validate_row(row: Mapping[str, Any], /, *, path: str = "row") -> None:
         raise SchemaError(f"{path}.timing.solve must contain measured samples")
     if timing["verification"]["count"] != 1:
         raise SchemaError(f"{path}.timing.verification must contain exactly one sample")
+
+
+def _validate_skipped_outcome(
+    outcome: Mapping[str, Any],
+    availability: Mapping[str, Any],
+    certificate: Mapping[str, Any],
+    timing: Mapping[str, Any],
+    transfers: Mapping[str, Any],
+    path: str,
+) -> None:
+    if outcome["converged"] is not None:
+        raise SchemaError(f"{path}.outcome.converged must be null for a skip")
+    _nonempty_string(outcome["skip_reason"], f"{path}.outcome.skip_reason")
+    _nonempty_string(availability["reason"], f"{path}.availability.reason")
+    if availability["available"]:
+        raise SchemaError(f"{path}.availability.available must be false for a skip")
+    if outcome["failure_phase"] is not None:
+        raise SchemaError(f"{path}.outcome.failure_phase must be null for a skip")
+    if certificate["independently_computed"] is not False:
+        raise SchemaError(f"{path}.certificate cannot be computed for a skip")
+    if certificate["evaluator_fingerprint"] is not None:
+        raise SchemaError(f"{path}.certificate evaluator must be null for a skip")
+    for field in ("residual_norm", "relative_residual", "backward_error"):
+        if certificate[field] is not None:
+            raise SchemaError(f"{path}.certificate.{field} must be null for a skip")
+    measured_phases = [phase for phase in TIMING_PHASES if timing[phase]["count"] != 0]
+    if measured_phases:
+        raise SchemaError(
+            f"{path}.timing must be empty for a skip; measured "
+            f"{', '.join(measured_phases)}"
+        )
+    if (
+        transfers["host_to_device_bytes"] is not None
+        or transfers["host_to_device_timing_phase"] is not None
+        or transfers["device_to_host_bytes"] is not None
+        or transfers["device_to_host_timing_phase"] is not None
+    ):
+        raise SchemaError(f"{path}.transfers must use null counts and phases for a skip")
+    if "not measured" not in transfers["evidence"].lower():
+        raise SchemaError(
+            f"{path}.transfers.evidence must state that skips were not measured"
+        )
+
+
+def _validate_failed_outcome(
+    outcome: Mapping[str, Any],
+    certificate: Mapping[str, Any],
+    transfers: Mapping[str, Any],
+    path: str,
+) -> None:
+    if outcome["converged"] is not False:
+        raise SchemaError(f"{path}.outcome.converged must be false for a failure")
+    if outcome["skip_reason"] is not None:
+        raise SchemaError(f"{path}.outcome.skip_reason must be null for a failure")
+    _nonempty_string(outcome["failure_phase"], f"{path}.outcome.failure_phase")
+    if certificate["independently_computed"] is not False:
+        raise SchemaError(f"{path}.certificate cannot be computed for a failure")
+    if any(
+        certificate[field] is not None
+        for field in (
+            "residual_norm",
+            "relative_residual",
+            "backward_error",
+            "evaluator_fingerprint",
+        )
+    ):
+        raise SchemaError(f"{path}.certificate must be empty for a failure")
+    if (
+        transfers["host_to_device_bytes"] is not None
+        or transfers["host_to_device_timing_phase"] is not None
+        or transfers["device_to_host_bytes"] is not None
+        or transfers["device_to_host_timing_phase"] is not None
+    ):
+        raise SchemaError(f"{path}.transfers must be unknown for a failure")
 
 
 def row_identity(row: Mapping[str, Any], /) -> str:

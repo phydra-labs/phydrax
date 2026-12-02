@@ -484,7 +484,8 @@ def _allocation(
     )
     rmse = sqrt(sampling_error * sampling_error + bias * bias)
     target_rmse = realization.plan.target_rmse
-    assert target_rmse is not None
+    if target_rmse is None:
+        raise RuntimeError("Adaptive multilevel allocation requires a target RMSE.")
     if rmse <= target_rmse:
         return counts, int(IntegrationStatus.CONVERGED)
     variance_budget = realization.plan.variance_fraction * target_rmse * target_rmse

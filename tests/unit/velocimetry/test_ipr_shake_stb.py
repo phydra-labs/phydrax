@@ -104,7 +104,7 @@ def _render_truth(
     ).images
 
 
-def test_ipr_shake_stb_scenario_1() -> None:
+def test_noiseless_ipr_recovers_missing_particle_and_reduces_residual() -> None:
     rig, geometry = _rig_and_geometry()
     formation = _formation()
     truth_position = jnp.asarray([[-0.45, 0.05, 6.0], [0.55, -0.1, 6.4], [0.0, 0.0, 0.0]])
@@ -135,6 +135,9 @@ def test_ipr_shake_stb_scenario_1() -> None:
     assert jnp.min(jnp.where(result.active, recovered_distance, jnp.inf)) < 0.2
     assert result.final_loss < result.initial_loss
     assert jnp.sum(result.residual * result.residual) < jnp.sum(observed * observed)
+
+
+def test_ipr_rejects_duplicates_and_reports_subset_and_capacity() -> None:
     rig, geometry = _rig_and_geometry()
     formation = _formation()
     one_position = jnp.asarray([[0.0, 0.0, 6.0], [0.0, 0.0, 0.0]])
@@ -183,6 +186,9 @@ def test_ipr_shake_stb_scenario_1() -> None:
     )
     assert capacity.capacity_rejected_count >= 1
     assert capacity.status == IPR_CAPACITY_EXHAUSTED
+
+
+def test_stb_promotes_distinct_identity_and_terminates_through_tracking_core() -> None:
     rig, geometry = _rig_and_geometry()
     formation = _formation()
     capacity = 2

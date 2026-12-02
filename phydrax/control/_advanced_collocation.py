@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, NamedTuple
 
 import equinox as eqx
 import jax
@@ -540,6 +540,27 @@ class ManifoldRadauCollocationDefects(StrictModule, NonTrainableState):
         return self.evidence.valid
 
 
+class _ManifoldRadauChart(NamedTuple):
+    anchors: Array
+    right_endpoints: Array
+    tangent_shape: tuple[int, ...]
+    stage_local: Array
+    endpoint_local: Array
+    stage_states: Array
+    predicted_endpoints: Array
+    observed_endpoint_local: Array
+    observed_endpoint_reconstructions: Array
+    contained: Array
+
+
+class _ManifoldRadauEquations(NamedTuple):
+    stage_defects: Array
+    tangent_equation_valid: Array
+    dynamics_finite: Array
+    differential_finite: Array
+    differential_valid: Array
+
+
 def manifold_radau_collocation_defects(
     method: RadauIIAMethod,
     geometry: AbstractStateGeometry,
@@ -621,7 +642,6 @@ def manifold_radau_collocation_defects(
     local_shape = rates.shape[2:]
     if any(size == 0 for size in local_shape):
         raise ValueError("Manifold local rates must be nonempty.")
-    expected_rate_shape = (intervals, method.stage_count) + local_shape
     if controls_.ndim < 1 or controls_.shape[0] != intervals:
         raise ValueError("controls must provide one value per Radau interval.")
     widths = times_[1:] - times_[:-1]
@@ -632,54 +652,109 @@ def manifold_radau_collocation_defects(
     )
     stage_times = times_[:-1, None] + widths[:, None] * method.c[None, :]
     if not geometry.supports_exact_inverse or not geometry.supports_exact_differential:
-        sentinel_dtype = jnp.result_type(states_.dtype, rates.dtype, jnp.float32)
-        stage_states = jnp.full(
-            (intervals, method.stage_count) + state_shape,
-            jnp.nan,
-            dtype=sentinel_dtype,
-        )
-        predicted_endpoints = jnp.full(
-            (intervals,) + state_shape,
-            jnp.nan,
-            dtype=sentinel_dtype,
-        )
-        stage_defects = jnp.full(
-            expected_rate_shape,
-            jnp.nan,
-            dtype=sentinel_dtype,
-        )
-        endpoint_defects = jnp.full(
-            (intervals,) + local_shape,
-            jnp.nan,
-            dtype=sentinel_dtype,
-        )
-        invalid = jnp.zeros((intervals,), dtype=jnp.bool_)
-        contained = jnp.zeros(
-            (intervals, method.stage_count + 3),
-            dtype=jnp.bool_,
-        )
-        evidence = ManifoldCollocationEvidence(
-            invalid,
-            contained,
-            invalid,
-            invalid,
-            jnp.asarray(False),
-            chart_tolerance_,
-            equation_tolerance_,
-        )
-        return ManifoldRadauCollocationDefects(
+        return _unavailable_manifold_radau_defects(
+            method,
+            geometry,
             stage_times,
-            stage_states,
-            predicted_endpoints,
-            stage_defects,
-            endpoint_defects,
-            evidence,
+            states_,
+            rates,
             configuration_convention,
             tangent_convention,
             implicit,
-            geometry.geometry_id,
-            method.method_id,
+            chart_tolerance_,
+            equation_tolerance_,
         )
+    chart = _reconstruct_manifold_radau_chart(method, geometry, states_, rates, widths)
+    equations = _evaluate_manifold_radau_equations(
+        geometry,
+        dynamics,
+        stage_times,
+        rates,
+        controls_,
+        chart,
+        implicit,
+        args,
+        chart_tolerance_,
+        equation_tolerance_,
+    )
+    return _finish_manifold_radau_defects(
+        method,
+        geometry,
+        times_,
+        stage_times,
+        rates,
+        controls_,
+        chart,
+        equations,
+        configuration_convention,
+        tangent_convention,
+        implicit,
+        chart_tolerance_,
+        equation_tolerance_,
+    )
+
+
+def _unavailable_manifold_radau_defects(
+    method: RadauIIAMethod,
+    geometry: AbstractStateGeometry,
+    stage_times: Array,
+    states: Array,
+    rates: Array,
+    configuration_convention: Literal["retraction"],
+    tangent_convention: Literal["shared-local"],
+    implicit: bool,
+    chart_tolerance: float,
+    equation_tolerance: float,
+) -> ManifoldRadauCollocationDefects:
+    intervals = rates.shape[0]
+    state_shape = states.shape[1:]
+    sentinel_dtype = jnp.result_type(states.dtype, rates.dtype, jnp.float32)
+    stage_states = jnp.full(
+        (intervals, method.stage_count) + state_shape, jnp.nan, dtype=sentinel_dtype
+    )
+    predicted_endpoints = jnp.full(
+        (intervals,) + state_shape, jnp.nan, dtype=sentinel_dtype
+    )
+    stage_defects = jnp.full(rates.shape, jnp.nan, dtype=sentinel_dtype)
+    endpoint_defects = jnp.full(
+        (intervals,) + rates.shape[2:], jnp.nan, dtype=sentinel_dtype
+    )
+    invalid = jnp.zeros((intervals,), dtype=jnp.bool_)
+    contained = jnp.zeros((intervals, method.stage_count + 3), dtype=jnp.bool_)
+    evidence = ManifoldCollocationEvidence(
+        invalid,
+        contained,
+        invalid,
+        invalid,
+        jnp.asarray(False),
+        chart_tolerance,
+        equation_tolerance,
+    )
+    return ManifoldRadauCollocationDefects(
+        stage_times,
+        stage_states,
+        predicted_endpoints,
+        stage_defects,
+        endpoint_defects,
+        evidence,
+        configuration_convention,
+        tangent_convention,
+        implicit,
+        geometry.geometry_id,
+        method.method_id,
+    )
+
+
+def _reconstruct_manifold_radau_chart(
+    method: RadauIIAMethod,
+    geometry: AbstractStateGeometry,
+    states_: Array,
+    rates: Array,
+    widths: Array,
+) -> _ManifoldRadauChart:
+    intervals = rates.shape[0]
+    local_shape = rates.shape[2:]
+    state_shape = states_.shape[1:]
     tangent_template = jnp.asarray(
         geometry.retraction_jvp(
             states_[0],
@@ -688,12 +763,11 @@ def manifold_radau_collocation_defects(
         )
     )
     tangent_shape = tangent_template.shape
-    expected_tangent_shape = (intervals, method.stage_count) + tangent_shape
 
     flat_rates = rates.reshape((intervals, method.stage_count, -1))
     stage_local = (
         widths[:, None, None] * ein.contract("ij,njd->nid", method.A, flat_rates)
-    ).reshape(expected_rate_shape)
+    ).reshape(rates.shape)
     endpoint_local = (
         widths[:, None] * ein.contract("j,njd->nd", method.b, flat_rates)
     ).reshape((intervals,) + local_shape)
@@ -749,6 +823,40 @@ def manifold_radau_collocation_defects(
         ),
         axis=1,
     )
+
+    return _ManifoldRadauChart(
+        anchors,
+        right_endpoints,
+        tangent_shape,
+        stage_local,
+        endpoint_local,
+        stage_states,
+        predicted_endpoints,
+        observed_endpoint_local,
+        observed_endpoint_reconstructions,
+        contained,
+    )
+
+
+def _evaluate_manifold_radau_equations(
+    geometry: AbstractStateGeometry,
+    dynamics: Callable[..., Array],
+    stage_times: Array,
+    rates: Array,
+    controls_: Array,
+    chart: _ManifoldRadauChart,
+    implicit: bool,
+    args: Any,
+    chart_tolerance_: float,
+    equation_tolerance_: float,
+) -> _ManifoldRadauEquations:
+    intervals, stage_count = rates.shape[:2]
+    local_shape = rates.shape[2:]
+    tangent_shape = chart.tangent_shape
+    expected_tangent_shape = (intervals, stage_count) + tangent_shape
+    anchors = chart.anchors
+    stage_states = chart.stage_states
+    stage_local = chart.stage_local
 
     def projected_physical(point: Array, ambient: Array) -> Array:
         projected = jnp.asarray(geometry.project_tangent(point, ambient))
@@ -811,7 +919,7 @@ def manifold_radau_collocation_defects(
         recovered_rates = jax.vmap(inverse_jvp_interval)(
             anchors, stage_states, ambient_rates
         )
-        if recovered_rates.shape != expected_rate_shape:
+        if recovered_rates.shape != rates.shape:
             raise ValueError(
                 "geometry.retraction_inverse_jvp must preserve local stage rates."
             )
@@ -876,14 +984,7 @@ def manifold_radau_collocation_defects(
             )
 
         ambient_fields = jax.vmap(interval_fields)(stage_times, stage_states, controls_)
-        if (
-            ambient_fields.shape
-            != (
-                intervals,
-                method.stage_count,
-            )
-            + state_shape
-        ):
+        if ambient_fields.shape != stage_states.shape:
             raise ValueError(
                 "Explicit dynamics must return one point-storage ambient vector per stage."
             )
@@ -912,6 +1013,54 @@ def manifold_radau_collocation_defects(
             & interval_finite(local_fields)
             & interval_finite(reconstructed_fields)
         )
+
+    return _ManifoldRadauEquations(
+        stage_defects,
+        tangent_equation_valid,
+        dynamics_finite,
+        differential_finite,
+        differential_valid,
+    )
+
+
+def _finish_manifold_radau_defects(
+    method: RadauIIAMethod,
+    geometry: AbstractStateGeometry,
+    times_: Array,
+    stage_times: Array,
+    rates: Array,
+    controls_: Array,
+    chart: _ManifoldRadauChart,
+    equations: _ManifoldRadauEquations,
+    configuration_convention: Literal["retraction"],
+    tangent_convention: Literal["shared-local"],
+    implicit: bool,
+    chart_tolerance_: float,
+    equation_tolerance_: float,
+) -> ManifoldRadauCollocationDefects:
+    (
+        anchors,
+        right_endpoints,
+        _,
+        stage_local,
+        endpoint_local,
+        stage_states,
+        predicted_endpoints,
+        observed_endpoint_local,
+        observed_endpoint_reconstructions,
+        contained,
+    ) = chart
+    (
+        stage_defects,
+        tangent_equation_valid,
+        dynamics_finite,
+        differential_finite,
+        differential_valid,
+    ) = equations
+    intervals = rates.shape[0]
+
+    def interval_finite(value: Array) -> Array:
+        return jnp.all(jnp.isfinite(value.reshape((intervals, -1))), axis=1)
 
     endpoint_defects = observed_endpoint_local - endpoint_local
 

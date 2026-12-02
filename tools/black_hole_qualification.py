@@ -2160,9 +2160,6 @@ def qualify_scaling_restart() -> dict[str, object]:
 
 
 def qualify_production_interchange() -> dict[str, object]:
-    # ty: ignore[unresolved-import]
-    from phydrax.interchange._resource import ResourceLimits
-
     from phydrax._execution_plan import (
         ExecutionCandidate,
         ExecutionRequirements,
@@ -2197,6 +2194,7 @@ def qualify_production_interchange() -> dict[str, object]:
     from phydrax.applications.numerical_relativity._state import flat_z4c_state
     from phydrax.applications.numerical_relativity._temporal import FixedGridZ4cRuntime
     from phydrax.applications.numerical_relativity._z4c import Z4cSystem
+    from phydrax.interchange import ResourceLimits
     from phydrax.interchange._black_hole import (
         BlackHoleArtifactRights,
         BlackHoleArtifactUsePolicy,

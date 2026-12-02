@@ -138,7 +138,7 @@ class _DensePairing(la.AbstractPairing):
         return jnp.linalg.solve(self.matrix, covector)
 
 
-def test_linalg_svd_scenario_1() -> None:
+def test_dense_linear_svd_planning_requires_every_materialized_metric() -> None:
     source = la.ArraySpace(
         (2,),
         dtype=jnp.float64,
@@ -167,6 +167,9 @@ def test_linalg_svd_scenario_1() -> None:
         la.plan(least_squares, policy)
     with pytest.raises(ValueError, match="metric pairings"):
         la.plan(minimum_norm, policy)
+
+
+def test_dense_svd_is_jittable_refreshable_and_reports_rank() -> None:
     matrix = jnp.asarray([[3.0, 1.0], [0.0, 2.0], [1.0, 0.0]])
     operator = la.DenseLinearOperator(matrix, operator_id="refreshable-svd")
     problem = svd.SVDProblem(operator, problem_id="svd-problem")
@@ -203,6 +206,9 @@ def test_linalg_svd_scenario_1() -> None:
         refreshed_result.singular_values,
         2.0 * result.singular_values,
     )
+
+
+def test_dense_svd_certifies_rank_one_and_zero_matrices() -> None:
     for entry, expected_rank in [(1.0, 1), (0.0, 0)]:
         for which in ["largest", "smallest"]:
             matrix = jnp.full((2, 2), entry)
@@ -222,6 +228,9 @@ def test_linalg_svd_scenario_1() -> None:
                 matrix,
                 atol=1e-12,
             )
+
+
+def test_svd_refuses_stale_decomposition_state() -> None:
     matrix = jnp.asarray([[3.0, 1.0], [0.0, 2.0]])
     operator = la.DenseLinearOperator(matrix, operator_id="stale-svd")
     problem = svd.SVDProblem(operator, problem_id="stale-svd-problem")
@@ -238,6 +247,9 @@ def test_linalg_svd_scenario_1() -> None:
 
     assert not bool(result.successful)
     assert result.status == int(svd.SVDSolveStatus.RESIDUAL_TOLERANCE_NOT_MET)
+
+
+def test_svd_honors_source_and_target_pairings_and_smallest_target() -> None:
     source_weights = jnp.asarray([2.0, 5.0])
     target_weights = jnp.asarray([3.0, 4.0, 6.0])
     source = la.ArraySpace(

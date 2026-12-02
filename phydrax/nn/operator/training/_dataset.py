@@ -58,49 +58,55 @@ class OperatorDataset:
     batch: OperatorBatch
     targets: OperatorTargetBatch
 
-    provenance: tuple[OperatorCaseProvenance, ...] | None = None
+    provenance: tuple[OperatorCaseProvenance, ...]
     case_log_weights: Array | None = None
     case_mask: Array | None = None
 
-    def __post_init__(self) -> None:
-        if len(self.batch.case_shape) != 1:
+    def __init__(
+        self,
+        batch: OperatorBatch,
+        targets: OperatorTargetBatch,
+        provenance: tuple[OperatorCaseProvenance, ...] | None = None,
+        case_log_weights: Array | None = None,
+        case_mask: Array | None = None,
+    ) -> None:
+        if len(batch.case_shape) != 1:
             raise ValueError("OperatorDataset requires exactly one case axis.")
-        if not isinstance(self.targets, OperatorTargetBatch):
+        if not isinstance(targets, OperatorTargetBatch):
             raise TypeError("OperatorDataset targets must be an OperatorTargetBatch.")
-        self.targets.validate(self.batch)
+        targets.validate(batch)
+        size = batch.case_shape[0]
 
         provenance = (
-            tuple(
-                OperatorCaseProvenance(f"case:{index}")
-                for index in range(self.batch.case_shape[0])
-            )
-            if self.provenance is None
-            else tuple(self.provenance)
+            tuple(OperatorCaseProvenance(f"case:{index}") for index in range(size))
+            if provenance is None
+            else tuple(provenance)
         )
-        if len(provenance) != self.batch.case_shape[0]:
+        if len(provenance) != size:
             raise ValueError("Dataset provenance must contain one record per case.")
         if any(not isinstance(record, OperatorCaseProvenance) for record in provenance):
             raise TypeError("Dataset provenance entries must be OperatorCaseProvenance.")
         case_ids = tuple(record.case_id for record in provenance)
         if len(set(case_ids)) != len(case_ids):
             raise ValueError("Dataset provenance case IDs must be unique.")
-        object.__setattr__(self, "provenance", provenance)
-        size = self.batch.case_shape[0]
         log_weights = (
             jnp.zeros((size,), dtype=jnp.float64)
-            if self.case_log_weights is None
-            else jnp.asarray(self.case_log_weights, dtype=jnp.float64)
+            if case_log_weights is None
+            else jnp.asarray(case_log_weights, dtype=jnp.float64)
         )
         mask = (
             jnp.ones((size,), dtype=jnp.bool_)
-            if self.case_mask is None
-            else jnp.asarray(self.case_mask, dtype=jnp.bool_)
+            if case_mask is None
+            else jnp.asarray(case_mask, dtype=jnp.bool_)
         )
         if log_weights.shape != (size,) or mask.shape != (size,):
             raise ValueError("Dataset case weights and mask must align with cases.")
         admissible = jnp.isfinite(log_weights) | jnp.isneginf(log_weights)
         if not bool(jnp.all(~mask | admissible)):
             raise ValueError("Active dataset case log weights must be finite or -inf.")
+        object.__setattr__(self, "batch", batch)
+        object.__setattr__(self, "targets", targets)
+        object.__setattr__(self, "provenance", provenance)
         object.__setattr__(self, "case_log_weights", log_weights)
         object.__setattr__(self, "case_mask", mask)
 
@@ -112,7 +118,6 @@ class OperatorDataset:
         index = jnp.asarray(indices, dtype=jnp.int32)
         if index.ndim != 1:
             raise ValueError("Dataset indices must be one-dimensional.")
-        assert self.provenance is not None
         if not (self.case_log_weights is not None and self.case_mask is not None):
             raise RuntimeError(
                 "Internal invariant failed: self.case_log_weights is not None and self.case_mask is not None."
@@ -203,7 +208,6 @@ def apply_operator_partition(
         raise TypeError("dataset must be an OperatorDataset.")
     if not isinstance(partition, CasePartitionManifest):
         raise TypeError("partition must be a CasePartitionManifest.")
-    assert dataset.provenance is not None
     case_ids = tuple(record.case_id for record in dataset.provenance)
     train_indices = partition.indices(case_ids, "train")
     validation_indices = partition.indices(case_ids, "validation")
@@ -242,7 +246,6 @@ def split_operator_dataset(
     resolved = OperatorSplitPolicy() if policy is None else policy
     if not isinstance(resolved, OperatorSplitPolicy):
         raise TypeError("policy must be an OperatorSplitPolicy.")
-    assert dataset.provenance is not None
     if resolved.group_by == "all":
         group_keys = tuple(
             sorted({key for record in dataset.provenance for key in record.identities})
@@ -292,7 +295,6 @@ def split_operator_dataset(
             shuffle=shuffle,
         )
     )
-    assert dataset.provenance is not None
     case_ids = tuple(record.case_id for record in dataset.provenance)
     component_ids = {
         index: (

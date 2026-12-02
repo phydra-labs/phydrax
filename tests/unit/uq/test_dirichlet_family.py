@@ -15,7 +15,7 @@ import pytest
 import phydrax as phx
 
 
-def test_dirichlet_family_scenario_1() -> None:
+def test_simplex_bijector_round_trip_shape_and_hausdorff_jacobian() -> None:
     bijector = phx.uq.SimplexBijector(4)
     raw = jnp.asarray([0.4, -0.7, 1.1])
     physical = bijector.forward(raw)
@@ -30,6 +30,9 @@ def test_dirichlet_family_scenario_1() -> None:
     assert jnp.all(physical > 0.0)
     assert bijector.forward_shape((2, 3)) == (2, 4)
     assert bijector.inverse_shape((2, 4)) == (2, 3)
+
+
+def test_dirichlet_density_uses_hausdorff_measure_and_normalizes() -> None:
     family = phx.uq.DirichletFamily(2)
     concentration = jnp.asarray([2.3, 1.7])
     natural = family.natural_from_concentration(concentration)
@@ -49,6 +52,11 @@ def test_dirichlet_family_scenario_1() -> None:
         atol=2e-8,
     )
     assert family.signature.density_measure_kind == "hausdorff"
+
+
+def test_dirichlet_inverse_has_implicit_reverse_derivative_and_supports_empty_batches() -> (
+    None
+):
     family = phx.uq.DirichletFamily(3)
     natural = family.natural_from_concentration(jnp.asarray([0.7, 1.8, 3.1]))
     mean = family.mean_from_natural(natural)
@@ -70,6 +78,9 @@ def test_dirichlet_family_scenario_1() -> None:
     np.testing.assert_allclose(inverse_jacobian, forward_jacobian, rtol=2e-12, atol=2e-12)
     assert empty.natural.values.shape == (0, 3)
     assert empty.valid.shape == (0,)
+
+
+def test_dirichlet_mean_domain_and_solver_failure_are_distinct() -> None:
     family = phx.uq.DirichletFamily(3)
     boundary_values = jnp.log(jnp.asarray([0.2, 0.3, 0.5]))
     boundary = family.mean_domain(family.mean(boundary_values))
@@ -90,6 +101,9 @@ def test_dirichlet_family_scenario_1() -> None:
     large_family = phx.uq.DirichletFamily(2048)
     off_simplex = jnp.full((2048,), jnp.asarray(129.0 / 262144.0, dtype=jnp.float32))
     assert not bool(large_family.sufficient_statistics(off_simplex).valid)
+
+
+def test_dirichlet_sampling_projection_and_batched_inverse() -> None:
     family = phx.uq.DirichletFamily(3)
     concentration = jnp.asarray([1.5, 3.0, 5.5])
     law = family.law_from_concentration(concentration)
@@ -121,6 +135,9 @@ def test_dirichlet_family_scenario_1() -> None:
     assert samples.shape == (40_000, 3)
     assert bool(projected.valid)
     assert jnp.all(converted.valid)
+
+
+def test_dirichlet_prior_uses_distinct_raw_and_physical_shapes() -> None:
     family = phx.uq.DirichletFamily(3)
     prior = family.law_from_concentration(jnp.asarray([1.5, 2.0, 3.0]))
     bijector = phx.uq.SimplexBijector(3)

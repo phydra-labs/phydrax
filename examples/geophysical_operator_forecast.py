@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import jax.random as jr
 import numpy as np
@@ -20,6 +21,7 @@ import numpy as np
 import phydrax as phx
 from phydrax.applications.geophysics import (
     column_closure_dataset,
+    ColumnClosureAdmission,
     ColumnClosureBinding,
     deploy_column_closure,
     geophysical_forecast_metrics,
@@ -29,6 +31,7 @@ from phydrax.applications.geophysics import (
     GeophysicalTimeSpec,
     NativeGeophysicalForecast,
 )
+from phydrax.nn.operator.training import OperatorFitResult
 
 
 def _provenance(size: Any) -> Any:
@@ -48,6 +51,110 @@ def _provenance(size: Any) -> Any:
 
 def _dimension_basis(quantity: Any) -> Any:
     return tuple(name for name, _, _ in quantity.unit.dimension.terms)
+
+
+def _qualify_column_closure(
+    amplitude: jax.Array, steps: int, /
+) -> tuple[OperatorFitResult, ColumnClosureAdmission, float]:
+    op = phx.nn.operator
+    temperature = GeophysicalQuantity("temperature", "temperature", phx.units.KELVIN)
+    column_task = op.OperatorTask(
+        "geophysical-column-mixing",
+        dimension_basis=_dimension_basis(temperature),
+        fields=(
+            op.OperatorFieldSpec(
+                "state", role="source", dimension=temperature.unit.dimension
+            ),
+            op.OperatorFieldSpec(
+                "increment",
+                role="target",
+                query_name="column",
+                dimension=temperature.unit.dimension,
+            ),
+        ),
+        queries=(
+            op.OperatorQuerySpec(
+                "column",
+                geometry_kind="point_cloud",
+                coordinate_components=("level",),
+                quadrature="physical_required",
+            ),
+        ),
+        problem=op.OperatorProblemSpec(
+            source_query_relation="coincident", query_is_fixed=False
+        ),
+        metadata={
+            "geophysical_target_kind": "interval_increment",
+            "geophysical_step_seconds": 600.0,
+        },
+    )
+    binding = ColumnClosureBinding(
+        column_task,
+        (temperature,),
+        ("state",),
+        ("increment",),
+        ("top", "middle", "bottom"),
+        "three-layer-pressure-column",
+        600.0,
+    )
+    masses = jnp.broadcast_to(jnp.asarray([100.0, 200.0, 300.0]), (12, 3))
+    before = (
+        280.0 + amplitude[:, None, None] * jnp.asarray([2.0, -1.0, 0.0])[None, :, None]
+    )
+    mean = jnp.sum(before[..., 0] * masses, axis=-1) / jnp.sum(masses, axis=-1)
+    closure = 0.1 * (mean[:, None, None] - before)
+    bounds = np.broadcast_to([0.0, 600.0], (12, 2))
+    columns = column_closure_dataset(
+        binding,
+        before,
+        before + closure,
+        jnp.zeros_like(before),
+        layer_mass=masses,
+        interval_bounds=bounds,
+        forcing={},
+        forcing_bounds={},
+        provenance=_provenance(12),
+    )
+    column_experiment = GeophysicalLearningExperiment.prepare(column_task, columns)
+    latent = 8
+    column_model = op.architectures.DeepONet(
+        branch={
+            "state": phx.nn.models.MLP(
+                in_size=3, out_size=latent, width_size=12, depth=1, key=jr.key(11)
+            )
+        },
+        trunk=phx.nn.models.MLP(
+            in_size=1, out_size=latent, width_size=12, depth=1, key=jr.key(12)
+        ),
+        coord_dim=1,
+        latent_size=latent,
+    )
+    increment_port = column_task.field_by_name["increment"].value_port()
+    column_fit = column_experiment.fit(
+        column_model,
+        steps=steps,
+        learning_rate=0.005,
+        output_ports={"output": increment_port},
+        port_mapping=phx.PortMapping(
+            outputs=((increment_port.port_id, increment_port.port_id),)
+        ),
+    )
+    if column_fit.trained_operator is None:
+        raise RuntimeError("Column closure fit did not produce a trained operator")
+    admission = deploy_column_closure(
+        column_fit.trained_operator,
+        binding,
+        columns.batch,
+        layer_mass=masses,
+        target_budget=jnp.zeros((12, 1)),
+        resolved_increment=jnp.zeros_like(before),
+        domain_admission=lambda state: (state > 150.0) & (state < 350.0),
+    )
+    deployed = admission.require_state()
+    budget_error = float(
+        jnp.max(jnp.abs(jnp.sum((deployed - before) * masses[..., None], axis=-2)))
+    )
+    return column_fit, admission, budget_error
 
 
 def run_example(*, steps: Any = 40, artifact_directory: Any = None) -> Any:
@@ -194,103 +301,7 @@ def run_example(*, steps: Any = 40, artifact_directory: Any = None) -> Any:
         mask=jnp.ones_like(truth, dtype="bool"),
     )
 
-    temperature = GeophysicalQuantity("temperature", "temperature", phx.units.KELVIN)
-    column_task = op.OperatorTask(
-        "geophysical-column-mixing",
-        dimension_basis=_dimension_basis(temperature),
-        fields=(
-            op.OperatorFieldSpec(
-                "state", role="source", dimension=temperature.unit.dimension
-            ),
-            op.OperatorFieldSpec(
-                "increment",
-                role="target",
-                query_name="column",
-                dimension=temperature.unit.dimension,
-            ),
-        ),
-        queries=(
-            op.OperatorQuerySpec(
-                "column",
-                geometry_kind="point_cloud",
-                coordinate_components=("level",),
-                quadrature="physical_required",
-            ),
-        ),
-        problem=op.OperatorProblemSpec(
-            source_query_relation="coincident", query_is_fixed=False
-        ),
-        metadata={
-            "geophysical_target_kind": "interval_increment",
-            "geophysical_step_seconds": 600.0,
-        },
-    )
-    binding = ColumnClosureBinding(
-        column_task,
-        (temperature,),
-        ("state",),
-        ("increment",),
-        ("top", "middle", "bottom"),
-        "three-layer-pressure-column",
-        600.0,
-    )
-    masses = jnp.broadcast_to(jnp.asarray([100.0, 200.0, 300.0]), (12, 3))
-    before = (
-        280.0 + amplitude[:, None, None] * jnp.asarray([2.0, -1.0, 0.0])[None, :, None]
-    )
-    mean = jnp.sum(before[..., 0] * masses, axis=-1) / jnp.sum(masses, axis=-1)
-    closure = 0.1 * (mean[:, None, None] - before)
-    bounds = np.broadcast_to([0.0, 600.0], (12, 2))
-    columns = column_closure_dataset(
-        binding,
-        before,
-        before + closure,
-        jnp.zeros_like(before),
-        layer_mass=masses,
-        interval_bounds=bounds,
-        forcing={},
-        forcing_bounds={},
-        provenance=_provenance(12),
-    )
-    column_experiment = GeophysicalLearningExperiment.prepare(column_task, columns)
-    latent = 8
-    column_model = op.architectures.DeepONet(
-        branch={
-            "state": phx.nn.models.MLP(
-                in_size=3, out_size=latent, width_size=12, depth=1, key=jr.key(11)
-            )
-        },
-        trunk=phx.nn.models.MLP(
-            in_size=1, out_size=latent, width_size=12, depth=1, key=jr.key(12)
-        ),
-        coord_dim=1,
-        latent_size=latent,
-    )
-    increment_port = column_task.field_by_name["increment"].value_port()
-    column_fit = column_experiment.fit(
-        column_model,
-        steps=steps,
-        learning_rate=0.005,
-        output_ports={"output": increment_port},
-        port_mapping=phx.PortMapping(
-            outputs=((increment_port.port_id, increment_port.port_id),)
-        ),
-    )
-    if column_fit.trained_operator is None:
-        raise RuntimeError("Column closure fit did not produce a trained operator")
-    admission = deploy_column_closure(
-        column_fit.trained_operator,
-        binding,
-        columns.batch,
-        layer_mass=masses,
-        target_budget=jnp.zeros((12, 1)),
-        resolved_increment=jnp.zeros_like(before),
-        domain_admission=lambda state: (state > 150.0) & (state < 350.0),
-    )
-    deployed = admission.require_state()
-    budget_error = float(
-        jnp.max(jnp.abs(jnp.sum((deployed - before) * masses[..., None], axis=-2)))
-    )
+    column_fit, admission, budget_error = _qualify_column_closure(amplitude, steps)
     return {
         "sfno_initial_loss": fit.initial_loss,
         "sfno_final_loss": fit.final_loss,

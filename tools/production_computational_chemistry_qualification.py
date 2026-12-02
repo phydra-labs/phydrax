@@ -41,8 +41,7 @@ def _surface(system: Any, evaluator: Any, provider_id: Any) -> Any:
     )
 
 
-def qualification() -> Any:
-    units = phx.atomistic.AtomisticUnitSystem.electronvolt_angstrom_dalton_femtosecond()
+def _molecular_spectroscopy_cases(units: Any, /) -> dict[str, Any]:
     h2 = phx.atomistic.AtomicStructure(
         # ty: ignore[invalid-argument-type]
         [1, 1],
@@ -91,7 +90,22 @@ def qualification() -> Any:
         grid_size=4001,
         area_tolerance=1.0e-3,
     ).evaluate(manifold)
+    return {
+        "native_rhf": {
+            "energy_hartree": float(rhf_state.total_energy),
+            "residual": float(rhf_state.residual),
+            "passed": bool(rhf_state.converged)
+            and abs(float(rhf_state.total_energy) + 1.11676) < 2.0e-4,
+        },
+        "excited_uv": {
+            "excitation_hartree": float(manifold.excitation_energies[0]),
+            "area_residual": float(uv.area_residual),
+            "passed": bool(manifold.successful) and bool(uv.successful),
+        },
+    }
 
+
+def _constrained_vibration_case(units: Any, /) -> dict[str, Any]:
     water_positions = np.asarray([[0.0, 0.0, 0.0], [0.95, 0.0, 0.0], [-0.24, 0.92, 0.0]])
     water = phx.atomistic.AtomicStructure(
         # ty: ignore[invalid-argument-type]
@@ -125,7 +139,20 @@ def qualification() -> Any:
             water_system, [(2, 3)], [0.95]
         ),
     ).evaluate(water, hessian, np.zeros_like(water_positions))
+    return {
+        "constraint_rank": constrained.constraint_rank,
+        "mode_count": constrained.vibration.internal_mode_count,
+        "hessian_system_id": hessian.system_id,
+        "hessian_geometry_id": hessian.geometry_id,
+        "passed": bool(constrained.successful)
+        and hessian.system_id == water_system.system_id
+        and hessian.geometry_id == water.structure_id
+        and constrained.constraint_rank == 1
+        and constrained.vibration.internal_mode_count == 2,
+    }
 
+
+def _reaction_path_case(units: Any, double_well: Any, /) -> dict[str, Any]:
     reactant = phx.atomistic.AtomicStructure(
         # ty: ignore[invalid-argument-type]
         [1],
@@ -151,14 +178,6 @@ def qualification() -> Any:
     reaction_system = phx.atomistic.AtomisticSystemPlan.from_structure(
         reactant, units, molecule_ids=[0]
     )
-
-    def double_well(positions: Any) -> Any:
-        x, y, z = positions[0]
-        return (
-            (x * x - 1.0) ** 2 + 0.5 * y * y + 0.5 * z * z,
-            jnp.asarray([[-4.0 * x * (x * x - 1.0), -y, -z]]),
-        )
-
     reaction = phx.chemistry.NudgedElasticBandPlan(
         reaction_system,
         _surface(reaction_system, double_well, "qualification-double-well"),
@@ -167,7 +186,13 @@ def qualification() -> Any:
         force_tolerance=1.0e-8,
         maximum_steps=10,
     ).run(reactant, product)
+    return {
+        "climbing_energy": float(reaction.energies[reaction.climbing_image]),
+        "passed": bool(reaction.successful),
+    }
 
+
+def _subtractive_qmmm_case(units: Any, quadratic: Any, /) -> dict[str, Any]:
     full = phx.atomistic.AtomicStructure(
         # ty: ignore[invalid-argument-type]
         [1, 1],
@@ -185,29 +210,28 @@ def qualification() -> Any:
     region = phx.chemistry.QuantumRegionPlan(
         full_system, [51], boundary_bonds=[(51, 53)]
     ).prepare()
-
-    def quadratic(scale: Any) -> Any:
-        return lambda positions: (
-            0.5 * scale * jnp.sum(positions**2),
-            -scale * positions,
-        )
-
     qmmm = phx.chemistry.SubtractiveQMMMSurface(
         region,
         _surface(full_system, quadratic(1.0), "qualification-full-mm"),
         _surface(region.region_system, quadratic(2.0), "qualification-model-qm"),
         _surface(region.region_system, quadratic(1.0), "qualification-model-mm"),
     ).evaluate_components(full.positions)
+    return {
+        "energy": float(qmmm.total_energy),
+        "passed": bool(qmmm.successful),
+    }
 
+
+def _periodic_scf_case() -> dict[str, Any]:
     periodic_cell = phx.discretization.PeriodicCell(
         5.0 * np.eye(3), periodic_axes=(True, True, True)
     )
-    periodic_basis = phx.chemistry.PeriodicOrbitalBasisPlan(
+    periodic_basis = phx.operators.periodic.PeriodicOrbitalBasisPlan(
         periodic_cell,
         ("s",),
-        [[0.0, 0.0, 0.0]],
+        np.zeros((1, 3), dtype=np.float64),
         phx.units.ANGSTROM,
-        phx.chemistry.PeriodicBlochGauge("lattice"),
+        phx.operators.periodic.PeriodicBlochGauge("lattice"),
     )
     periodic_family = (
         phx.operators.periodic.periodic_translation_family_from_dense_blocks(
@@ -216,7 +240,7 @@ def qualification() -> Any:
             np.asarray([-1.0]).reshape((1, 1, 1, 1, 1)),
         )
     )
-    periodic_pencil = phx.chemistry.PeriodicOrbitalPencilPlan.orthonormal(
+    periodic_pencil = phx.operators.periodic.PeriodicOrbitalPencilPlan.orthonormal(
         periodic_basis,
         periodic_family.plan,
         periodic_family.state,
@@ -232,44 +256,36 @@ def qualification() -> Any:
         periodic_pencil,
         periodic_mean_field,
     ).evaluate()
+    return {
+        "energy": float(periodic.energy),
+        "electron_population": float(np.sum(np.asarray(periodic.populations))),
+        "passed": bool(periodic.successful)
+        and abs(float(periodic.energy) + 2.0) < 1.0e-12,
+    }
+
+
+def qualification() -> Any:
+    units = phx.atomistic.AtomisticUnitSystem.electronvolt_angstrom_dalton_femtosecond()
+
+    def double_well(positions: Any) -> Any:
+        x, y, z = positions[0]
+        return (
+            (x * x - 1.0) ** 2 + 0.5 * y * y + 0.5 * z * z,
+            jnp.asarray([[-4.0 * x * (x * x - 1.0), -y, -z]]),
+        )
+
+    def quadratic(scale: Any) -> Any:
+        return lambda positions: (
+            0.5 * scale * jnp.sum(positions**2),
+            -scale * positions,
+        )
 
     cases = {
-        "native_rhf": {
-            "energy_hartree": float(rhf_state.total_energy),
-            "residual": float(rhf_state.residual),
-            "passed": bool(rhf_state.converged)
-            and abs(float(rhf_state.total_energy) + 1.11676) < 2.0e-4,
-        },
-        "excited_uv": {
-            "excitation_hartree": float(manifold.excitation_energies[0]),
-            "area_residual": float(uv.area_residual),
-            "passed": bool(manifold.successful) and bool(uv.successful),
-        },
-        "constrained_modes": {
-            "constraint_rank": constrained.constraint_rank,
-            "mode_count": constrained.vibration.internal_mode_count,
-            "hessian_system_id": hessian.system_id,
-            "hessian_geometry_id": hessian.geometry_id,
-            "passed": bool(constrained.successful)
-            and hessian.system_id == water_system.system_id
-            and hessian.geometry_id == water.structure_id
-            and constrained.constraint_rank == 1
-            and constrained.vibration.internal_mode_count == 2,
-        },
-        "reaction_path": {
-            "climbing_energy": float(reaction.energies[reaction.climbing_image]),
-            "passed": bool(reaction.successful),
-        },
-        "qmmm": {
-            "energy": float(qmmm.total_energy),
-            "passed": bool(qmmm.successful),
-        },
-        "periodic_scf": {
-            "energy": float(periodic.energy),
-            "electron_population": float(np.sum(np.asarray(periodic.populations))),
-            "passed": bool(periodic.successful)
-            and abs(float(periodic.energy) + 2.0) < 1.0e-12,
-        },
+        **_molecular_spectroscopy_cases(units),
+        "constrained_modes": _constrained_vibration_case(units),
+        "reaction_path": _reaction_path_case(units, double_well),
+        "qmmm": _subtractive_qmmm_case(units, quadratic),
+        "periodic_scf": _periodic_scf_case(),
     }
     return {
         "environment": capture_environment().to_dict(),

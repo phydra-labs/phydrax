@@ -24,7 +24,7 @@ _SMOKE_POISSON = PINNBenchmarkScenario(
 )
 
 
-def test_pinn_model_benchmarks_scenario_1() -> None:
+def test_pinn_poisson_benchmark_preserves_manufactured_solution_and_finite_loss() -> None:
     for scenario_name in (
         "poisson-smooth",
         "helmholtz-oscillatory",
@@ -57,6 +57,9 @@ def test_pinn_model_benchmarks_scenario_1() -> None:
         assert math.isfinite(record.final_loss)
         assert math.isfinite(record.relative_l2)
         assert math.isfinite(record.relative_h1)
+
+
+def test_multifidelity_pinn_transfer_preserves_parent_and_finite_target_loss() -> None:
     result = run_multifidelity_pinn_benchmark(
         seed=0,
         low_steps=1,

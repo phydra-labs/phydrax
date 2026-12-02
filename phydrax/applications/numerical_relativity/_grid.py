@@ -63,10 +63,9 @@ class FixedGridGeometry(StrictModule, NonTrainableState):
 
     @property
     def upper(self) -> tuple[float, float, float]:
+        """Inclusive last nodal coordinate, not the end of a periodic cell."""
         x, y, z = (
-            self.lower[i]
-            + self.spacing[i] * (self.shape[i] - (1 if self.periodic else 1))
-            for i in range(3)
+            self.lower[i] + self.spacing[i] * (self.shape[i] - 1) for i in range(3)
         )
         return x, y, z
 

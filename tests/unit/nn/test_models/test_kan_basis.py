@@ -25,7 +25,7 @@ from phydrax.nn.models import (
 )
 
 
-def test_kan_basis_scenario_1() -> None:
+def test_bspline_kan_identity_and_boundary_jacobian() -> None:
     for degree in (2, 3, 4):
         basis = BSplineEdgeBasis(degree=degree, num_intervals=6)
         model = KAN(
@@ -48,6 +48,9 @@ def test_kan_basis_scenario_1() -> None:
 
         assert np.allclose(np.asarray(values), np.asarray(points), rtol=1e-11, atol=1e-11)
         assert np.allclose(np.asarray(derivatives), 1.0, rtol=1e-10, atol=1e-10)
+
+
+def test_bspline_kan_scan_matches_loop_and_jacobian_is_finite() -> None:
     basis = BSplineEdgeBasis(degree=3, num_intervals=6)
     key = jr.key(4)
     loop = KAN(
@@ -77,6 +80,9 @@ def test_kan_basis_scenario_1() -> None:
     assert np.allclose(np.asarray(scanned_value), np.asarray(loop_value))
     assert jacobian.shape == (2, 3)
     assert np.all(np.isfinite(np.asarray(jacobian)))
+
+
+def test_bspline_edge_coefficient_gradients_are_span_local() -> None:
     basis = BSplineEdgeBasis(degree=3, num_intervals=8)
     coefficients = jnp.zeros((2, 3, basis.coefficient_count))
     inputs = jnp.full((2, 3), 0.13)
@@ -87,6 +93,9 @@ def test_kan_basis_scenario_1() -> None:
     active_counts = jnp.count_nonzero(jnp.abs(gradient) > 1e-12, axis=-1)
 
     assert np.array_equal(np.asarray(active_counts), np.full((2, 3), 4))
+
+
+def test_bspline_grid_is_excluded_from_trainable_partition() -> None:
     model = KAN(
         in_size=2,
         out_size=3,
@@ -104,6 +113,9 @@ def test_kan_basis_scenario_1() -> None:
         # ty: ignore[unresolved-attribute]
         np.asarray(model.layers[0].edge_basis.grid.knots),
     )
+
+
+def test_bspline_regularization_is_sobolev_energy() -> None:
     basis = BSplineEdgeBasis(
         degree=3,
         num_intervals=6,
@@ -114,6 +126,9 @@ def test_kan_basis_scenario_1() -> None:
 
     assert float(basis.regularization(affine)) == pytest.approx(0.0, abs=1e-20)
     assert float(basis.regularization(curved)) > 0.0
+
+
+def test_per_input_bspline_grids_preserve_identity_and_locality() -> None:
     grids = (
         BSplineGrid.open_uniform(3, 4),
         BSplineGrid(
@@ -147,6 +162,9 @@ def test_kan_basis_scenario_1() -> None:
         np.asarray(jnp.count_nonzero(jnp.abs(coefficient_gradient) > 1e-12, axis=-1)),
         np.full((2, 2), 4),
     )
+
+
+def test_per_input_grid_specification_preserves_scan_execution() -> None:
     basis = BSplineEdgeBasis(degree=3, num_intervals=5, per_input=True)
     key = jr.key(21)
     loop = KAN(
@@ -179,6 +197,9 @@ def test_kan_basis_scenario_1() -> None:
         np.asarray(eqx.filter_jit(loop)(inputs)),
         atol=2e-12,
     )
+
+
+def test_trainable_bspline_grid_participates_in_kan_gradients_and_scan() -> None:
     basis = BSplineEdgeBasis(
         grid=TrainableBSplineGrid.open_uniform(3, 6),
         knot_entropy_weight=0.05,
@@ -404,7 +425,7 @@ def test_orthogonal_polynomial_families_have_exact_affine_initialization() -> No
         assert basis.regularization(identity) == pytest.approx(0.0, abs=1e-20)
 
 
-def test_kan_basis_scenario_2() -> None:
+def test_orthogonal_kan_clipping_preserves_endpoint_derivatives() -> None:
     model = KAN(
         in_size="scalar",
         out_size="scalar",
@@ -421,6 +442,9 @@ def test_kan_basis_scenario_2() -> None:
     assert float(jax.grad(model)(jnp.asarray(1.0))) == pytest.approx(1.0)
     assert float(jax.grad(model)(jnp.asarray(-1.1))) == pytest.approx(0.0)
     assert float(jax.grad(model)(jnp.asarray(1.1))) == pytest.approx(0.0)
+
+
+def test_kan_rejects_mismatched_basis_schedule() -> None:
     with pytest.raises(ValueError, match="edge_basis must have 3 entries"):
         KAN(
             in_size=2,

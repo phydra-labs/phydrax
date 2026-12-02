@@ -425,7 +425,7 @@ def test_periodic_dynamic_production_commits_only_accepted_state_and_restarts(
     )
 
 
-def test_incompressible_production_scenario_1() -> None:
+def test_periodic_plan_identity_and_checkpoint_binding_change_with_runtime() -> None:
     first, base_method, forcing, _ = _periodic_plan(end_time=0.1)
     second, _, _, _ = _periodic_plan(end_time=0.15)
 
@@ -440,6 +440,9 @@ def test_incompressible_production_scenario_1() -> None:
     assert first.checkpoint_encoding.bindings[0].coordinates.coordinate_id == (
         first.method.coordinates.coordinate_id
     )
+
+
+def test_channel_binds_complete_continuation_leaves_and_rejects_off_lattice() -> None:
     method, velocity_coordinates, pressure_coordinates, statistics = (
         _channel_production_inputs()
     )
@@ -475,6 +478,9 @@ def test_incompressible_production_scenario_1() -> None:
     assert bindings[4].coordinates.coordinate_id == pressure_coordinates.coordinate_id
     assert plan.runtime_plan.method is method
     assert plan.runtime_plan.retry_policy.maximum_retries == 0
+
+
+def test_mac_statistics_use_declared_moving_wall_velocity() -> None:
     discretization, operators, _, _, _, _ = _mac_production_inputs()
     statistics = flow.MACPlaneWallStatisticsPlan(
         operators,

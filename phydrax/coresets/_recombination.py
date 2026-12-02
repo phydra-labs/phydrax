@@ -169,13 +169,13 @@ def moment_recombine(
     if source_points < 1:
         raise ValueError("Moment recombination requires at least one source point.")
     rows_valid = jnp.all(jnp.isfinite(feature_values), axis=1)
-    weights, _, input_valid, log_source_mass = normalized_weights(
+    weights, active_source, input_valid, log_source_mass = normalized_weights(
         source_points,
         log_weights=log_weights,
         mask=mask,
         rows_valid=rows_valid,
     )
-    safe_features = jnp.nan_to_num(feature_values)
+    safe_features = jnp.where(active_source[:, None], feature_values, 0.0)
     augmented = _standardized_augmented(safe_features, weights)
     capacity = supplied_feature_count + 1
     factor = config.tree_reduction_factor

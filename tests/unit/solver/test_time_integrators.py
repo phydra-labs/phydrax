@@ -35,7 +35,7 @@ def _decay_dae(rate: Any = 1.0) -> Any:
     )
 
 
-def test_time_integrators_scenario_1() -> None:
+def test_diffrax_preflight_resolves_fixed_solver_and_records_configuration() -> None:
     solution = phx.solver.solve_diffrax(
         _decay_problem(),
         save_times=jnp.asarray([0.0, 1.0]),
@@ -65,6 +65,9 @@ def test_time_integrators_scenario_1() -> None:
             stepsize_controller=dfx.PIDController(rtol=1e-4, atol=1e-6),
             dt0=0.01,
         )
+
+
+def test_theta_endpoint_and_higher_bdf_follow_expected_decay() -> None:
     grid = phx.dynamics.TimeGrid(jnp.linspace(0.0, 1.0, 21), time_id="theta")
     theta = phx.solver.solve_dae(
         _decay_dae(),
@@ -86,6 +89,9 @@ def test_time_integrators_scenario_1() -> None:
     assert bdf5.successful
     assert int(jnp.max(bdf5.step_history.orders)) == 5
     assert jnp.allclose(bdf5.states[-1, 0], jnp.exp(-1.0), rtol=2e-3)
+
+
+def test_generalized_alpha_tracks_undamped_oscillator() -> None:
     system = phx.dynamics.SecondOrderDifferentialSystem(
         lambda time, configuration, velocity, acceleration, omega: (
             acceleration + omega**2 * configuration
@@ -223,7 +229,7 @@ def test_matrix_free_rosenbrock_w_is_stable_and_differentiable() -> None:
     assert jnp.allclose(gradient, -jnp.exp(-10.0), rtol=5e-2, atol=2e-7)
 
 
-def test_time_integrators_scenario_2() -> None:
+def test_variable_step_bdf_coefficients_satisfy_order_conditions_through_five() -> None:
     from phydrax.solver._bdf_method import bdf_coefficients
 
     target = jnp.asarray(0.37)
@@ -237,6 +243,9 @@ def test_time_integrators_scenario_2() -> None:
                 jnp.asarray(0.0) if degree == 0 else degree * target ** (degree - 1)
             )
             assert jnp.allclose(observed, expected, rtol=1e-10, atol=1e-10)
+
+
+def test_rosenbrock_and_gauss_collocation_reach_declared_orders() -> None:
     problem = _decay_problem()
     exact = jnp.exp(-1.0)
     rosenbrock_errors = []
@@ -260,6 +269,9 @@ def test_time_integrators_scenario_2() -> None:
         ).states[-1, 0]
         gauss_errors.append(jnp.abs(value - exact))
     assert gauss_errors[0] / gauss_errors[1] > 15.0
+
+
+def test_partitioned_multirate_and_gauss_irk_preserve_declared_contracts() -> None:
     partition = phx.solver.StatePartition(
         {
             "slow": jnp.asarray([True, False]),

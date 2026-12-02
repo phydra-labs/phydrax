@@ -38,7 +38,7 @@ def test_recursive_lift_uses_davie_bracket_orientation_and_explicit_fields() -> 
     assert jnp.allclose(explicit, lifted)
 
 
-def test_rough_logode_scenario_1() -> None:
+def test_rough_solver_ids_are_stable_and_resolve_numerical_configuration() -> None:
     default = phx.solver.LogODE()
     repeated = phx.solver.LogODE()
     loose = phx.solver.LogODE(stepsize_controller=dfx.PIDController(rtol=1e-4, atol=1e-6))
@@ -76,6 +76,9 @@ def test_rough_logode_scenario_1() -> None:
         )
         == 4
     )
+
+
+def test_joint_time_channel_integrates_drift_and_time_dependent_fields() -> None:
     times = jnp.linspace(0.0, 1.0, 5)
     control = phx.stochastic.LogSignatureControl.from_values(
         times,
@@ -100,6 +103,9 @@ def test_rough_logode_scenario_1() -> None:
 
     assert jnp.allclose(solution.states[:, 0], jnp.asarray([0.125, 0.5]), atol=2e-8)
     assert solution.successful
+
+
+def test_joint_time_logode_batches_sample_paths() -> None:
     times = jnp.asarray([0.0, 0.5, 1.0])
     values = jnp.stack((times, -times), axis=0)[..., None]
     control = phx.stochastic.LogSignatureControl.from_values(
@@ -127,6 +133,9 @@ def test_rough_logode_scenario_1() -> None:
     assert solution.statuses.shape == (2, 2)
     assert jnp.all(solution.successful)
     assert jnp.allclose(solution.states[:, 0, 0], jnp.asarray([2.0, 0.0]))
+
+
+def test_linear_logode_rejects_time_dependent_problem() -> None:
     times = jnp.asarray([0.0, 1.0])
     control = phx.stochastic.LogSignatureControl.from_values(
         times,
@@ -148,6 +157,9 @@ def test_rough_logode_scenario_1() -> None:
             control,
             solver=phx.solver.LinearLogODE((jnp.asarray([[0.2]]), jnp.asarray([[0.5]]))),
         )
+
+
+def test_linear_logode_rejects_unequal_quaternion_spaces() -> None:
     times = jnp.asarray([0.0, 1.0])
     control = phx.stochastic.LogSignatureControl.from_values(
         times,
@@ -168,6 +180,9 @@ def test_rough_logode_scenario_1() -> None:
             control,
             solver=phx.solver.LinearLogODE((jnp.eye(4),)),
         )
+
+
+def test_linear_logode_rejects_unconverged_matrix_function_intervals() -> None:
     control = phx.stochastic.LogSignatureControl.from_values(
         jnp.asarray([0.0, 1.0]),
         jnp.asarray([[0.0], [1.0]]),
@@ -268,7 +283,7 @@ def test_general_and_linear_logode_agree_for_noncommuting_linear_system() -> Non
     assert int(general.statistics["num_accepted_steps"][0]) > 0
 
 
-def test_rough_logode_scenario_2() -> None:
+def test_logode_exposes_failed_inner_diffrax_status() -> None:
     control = phx.stochastic.LogSignatureControl.from_values(
         jnp.asarray([0.0, 1.0]),
         jnp.asarray([[0.0], [1.0]]),
@@ -289,6 +304,9 @@ def test_rough_logode_scenario_2() -> None:
     assert int(solution.statuses[0]) != 0
     assert not bool(solution.successful)
     assert int(solution.statistics["num_steps"][0]) == 1
+
+
+def test_logode_preserves_quaternion_point_local_and_tangent_spaces() -> None:
     times = jnp.linspace(0.0, 1.0, 5)
     total_increment = 0.4
     control = phx.stochastic.LogSignatureControl.from_values(
@@ -320,6 +338,9 @@ def test_rough_logode_scenario_2() -> None:
     assert solution.successful
     assert jnp.allclose(solution.states[-1], expected, atol=2e-7)
     assert bool(geometry.contains(solution.states[-1]))
+
+
+def test_logode_local_retraction_preserves_special_orthogonal_state() -> None:
     times = jnp.linspace(0.0, 1.0, 5)
     angle = 0.7
     control = phx.stochastic.LogSignatureControl.from_values(
@@ -349,6 +370,9 @@ def test_rough_logode_scenario_2() -> None:
         jnp.eye(2),
         atol=2e-9,
     )
+
+
+def test_logode_local_retraction_preserves_spd_state_and_refines() -> None:
     times = jnp.linspace(0.0, 1.0, 9)
     total_increment = 0.7
     values = (total_increment * times)[:, None]
@@ -386,6 +410,9 @@ def test_rough_logode_scenario_2() -> None:
     assert jnp.linalg.norm(fine.states[-1] - expected) < jnp.linalg.norm(
         coarse.states[-1] - expected
     )
+
+
+def test_depth_three_accepts_hurst_point_three_while_depth_two_rejects() -> None:
     process = phx.stochastic.FractionalGaussianProcess(0.3, 0.2)
     realization = phx.stochastic.FractionalGaussianRealization(
         process,

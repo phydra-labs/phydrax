@@ -14,7 +14,7 @@ import math
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 
@@ -110,7 +110,11 @@ from phydrax.solver._production_runtime import ArtifactCheckpointStore
 from phydrax.solver._unstructured_les import (
     _step_status,
     UNSTRUCTURED_LES_ENERGY_FAILURE,
+    UnstructuredLowMachLESFixedStepMethod,
+    UnstructuredLowMachLESRestartState,
+    UnstructuredLowMachLESStepEvidence,
     UnstructuredLowMachLESStepInputs,
+    UnstructuredLowMachLESStepResult,
 )
 from tools.lattice_boltzmann_smagorinsky_qualification import (
     qualification as lbm_smagorinsky_qualification,
@@ -3214,6 +3218,180 @@ def _pressure_stepped_unstructured(coefficients: Any) -> Any:
     return prepared, state, pressure, inputs
 
 
+class _PressureProduction(NamedTuple):
+    ksgs: phx.equations.KSGSResult
+    raw: jax.Array
+    accepted: jax.Array
+    reduction: jax.Array
+
+
+def _admit_pressure_production(
+    rate: phx.equations.UnstructuredLowMachLESRateResult, /
+) -> _PressureProduction:
+    ksgs = rate.ksgs
+    raw = rate.ksgs_raw_production_density
+    accepted = rate.ksgs_production_density
+    reduction = rate.ksgs_production_limit_reduction_density
+    if ksgs is None or raw is None or accepted is None or reduction is None:
+        raise RuntimeError("Unstructured pressure KSGS evidence is unavailable.")
+    return _PressureProduction(ksgs, raw, accepted, reduction)
+
+
+def _unstructured_pressure_energy_ledger(
+    prepared: phx.equations.PreparedUnstructuredLowMachLES,
+    first: UnstructuredLowMachLESStepResult,
+    second: UnstructuredLowMachLESStepResult,
+    restart: UnstructuredLowMachLESRestartState,
+    production: tuple[_PressureProduction, _PressureProduction],
+    step: float,
+    /,
+) -> dict[str, float]:
+    deviatoric_face_stress_magnitude = max(
+        float(jnp.max(jnp.abs(result.rate.fluxes.sgs_deviatoric_momentum_flux)))
+        for result in (first, second)
+    )
+    minimum_raw_production = min(float(jnp.min(value.raw)) for value in production)
+    normalized_energy_balance = max(
+        float(first.evidence.normalized_resolved_sgs_energy_balance),
+        float(second.evidence.normalized_resolved_sgs_energy_balance),
+    )
+    normalized_modeled_transfer = max(
+        float(first.evidence.normalized_modeled_transfer_residual),
+        float(second.evidence.normalized_modeled_transfer_residual),
+    )
+    viscosity_owner_error = max(
+        float(
+            jnp.max(
+                jnp.abs(result.rate.kinematic_eddy_viscosity - work.ksgs.eddy_viscosity)
+            )
+        )
+        for result, work in zip((first, second), production, strict=True)
+    )
+    production_limit_reduction_magnitude = max(
+        float(jnp.max(value.reduction)) for value in production
+    )
+    modeled_enthalpy_source_magnitude = max(
+        float(jnp.max(result.rate.modeled_enthalpy_source_density))
+        for result in (first, second)
+    )
+    enthalpy_source_identity_error = max(
+        float(
+            jnp.max(jnp.abs(result.rate.modeled_enthalpy_source_density - work.reduction))
+        )
+        for result, work in zip((first, second), production, strict=True)
+    )
+    thermalization_rate_magnitude = min(
+        float(result.evidence.production_limit_thermalization_rate)
+        for result in (first, second)
+    )
+    enthalpy_thermalization_balance_error = max(
+        abs(
+            float(
+                jnp.sum(
+                    prepared.operators.discretization.cell_volumes
+                    * (
+                        result.fixed_step.candidate_state.enthalpy_density
+                        - current.enthalpy_density
+                    )
+                )
+                - step * result.evidence.production_limit_thermalization_rate
+            )
+        )
+        for result, current in (
+            (first, restart),
+            (second, first.fixed_step.accepted_state),
+        )
+    )
+    modeled_energy_split_residual = max(
+        abs(float(result.rate.evidence.modeled_energy_split_residual))
+        for result in (first, second)
+    )
+    rhs_rebuild_error = 0.0
+    production_rebuild_error = 0.0
+    for work, current in zip(
+        production, (restart, first.fixed_step.accepted_state), strict=True
+    ):
+        expected_rhs = (
+            work.accepted / current.conservative.density
+            - work.ksgs.contributions.dissipation
+            + work.ksgs.contributions.diffusion
+            + work.ksgs.contributions.buoyancy
+            - work.ksgs.contributions.low_re_dissipation
+        )
+        rhs_rebuild_error = max(
+            rhs_rebuild_error,
+            float(jnp.max(jnp.abs(work.ksgs.contributions.rhs - expected_rhs))),
+        )
+        density = current.conservative.density
+        production_rebuild_error = max(
+            production_rebuild_error,
+            float(
+                jnp.max(
+                    jnp.abs(work.raw - density * work.ksgs.contributions.raw_production)
+                )
+            ),
+            float(
+                jnp.max(
+                    jnp.abs(work.accepted - density * work.ksgs.contributions.production)
+                )
+            ),
+            float(jnp.max(jnp.abs(work.reduction - (work.raw - work.accepted)))),
+        )
+    return {
+        "deviatoric_face_stress_magnitude": deviatoric_face_stress_magnitude,
+        "minimum_raw_production": minimum_raw_production,
+        "normalized_energy_balance": normalized_energy_balance,
+        "normalized_modeled_transfer": normalized_modeled_transfer,
+        "viscosity_owner_error": viscosity_owner_error,
+        "production_limit_reduction_magnitude": production_limit_reduction_magnitude,
+        "modeled_enthalpy_source_magnitude": modeled_enthalpy_source_magnitude,
+        "enthalpy_source_identity_error": enthalpy_source_identity_error,
+        "thermalization_rate_magnitude": thermalization_rate_magnitude,
+        "enthalpy_thermalization_balance_error": enthalpy_thermalization_balance_error,
+        "modeled_energy_split_residual": modeled_energy_split_residual,
+        "rhs_rebuild_error": rhs_rebuild_error,
+        "production_rebuild_error": production_rebuild_error,
+    }
+
+
+def _unstructured_pressure_negative_work(
+    method: UnstructuredLowMachLESFixedStepMethod,
+    restart: UnstructuredLowMachLESRestartState,
+    first: UnstructuredLowMachLESStepResult,
+    production: _PressureProduction,
+    step: float,
+    /,
+) -> tuple[jax.Array, UnstructuredLowMachLESStepEvidence, int]:
+    negative_raw_production = -jnp.maximum(
+        jnp.abs(production.raw),
+        jnp.asarray(1.0e-12),
+    )
+    negative_rate = eqx.tree_at(
+        lambda value: (
+            value.ksgs_raw_production_density,
+            value.ksgs.evidence.production_nonnegative,
+        ),
+        first.rate,
+        (
+            negative_raw_production,
+            jnp.zeros_like(
+                production.ksgs.evidence.production_nonnegative,
+                dtype="bool",
+            ),
+        ),
+    )
+    negative_evidence = method._evidence(
+        restart,
+        first.fixed_step.candidate_state,
+        negative_rate,
+        first.pressure,
+        first.restriction,
+        jnp.asarray(step),
+    )
+    negative_status = int(_step_status(negative_evidence))
+    return negative_raw_production, negative_evidence, negative_status
+
+
 def _run_unstructured_pressure(case: Mapping[str, object], _reference: Any) -> Any:
     timesteps = _mapping(case["timesteps"], "unstructured timesteps")
     coefficients = _mapping(case["coefficients"], "unstructured coefficients")
@@ -3246,8 +3424,10 @@ def _run_unstructured_pressure(case: Mapping[str, object], _reference: Any) -> A
         inputs,
     )
     replay_error = _tree_max_error(first.fixed_step.accepted_state, replay.accepted_state)
-    if first.rate.ksgs is None or second.rate.ksgs is None:
-        raise RuntimeError("Unstructured pressure KSGS evidence is unavailable.")
+    production = (
+        _admit_pressure_production(first.rate),
+        _admit_pressure_production(second.rate),
+    )
     production_policy = "conservative-face-work-equal-cell-split"
     expected_sgs_transport_id = content_address(
         {
@@ -3261,152 +3441,12 @@ def _run_unstructured_pressure(case: Mapping[str, object], _reference: Any) -> A
             "nonorthogonal_correction": (prepared.nonorthogonal_correction_id),
         }
     )
-    deviatoric_face_stress_magnitude = max(
-        float(jnp.max(jnp.abs(result.rate.fluxes.sgs_deviatoric_momentum_flux)))
-        for result in (first, second)
+    ledger = _unstructured_pressure_energy_ledger(
+        prepared, first, second, restart, production, step
     )
-    minimum_raw_production = min(
-        float(jnp.min(result.rate.ksgs_raw_production_density))
-        for result in (first, second)
+    negative_raw_production, negative_evidence, negative_status = (
+        _unstructured_pressure_negative_work(method, restart, first, production[0], step)
     )
-    normalized_energy_balance = max(
-        float(first.evidence.normalized_resolved_sgs_energy_balance),
-        float(second.evidence.normalized_resolved_sgs_energy_balance),
-    )
-    normalized_modeled_transfer = max(
-        float(first.evidence.normalized_modeled_transfer_residual),
-        float(second.evidence.normalized_modeled_transfer_residual),
-    )
-    viscosity_owner_error = max(
-        float(
-            jnp.max(
-                jnp.abs(
-                    result.rate.kinematic_eddy_viscosity - result.rate.ksgs.eddy_viscosity
-                )
-            )
-        )
-        for result in (first, second)
-    )
-    production_limit_reduction_magnitude = max(
-        float(jnp.max(result.rate.ksgs_production_limit_reduction_density))
-        for result in (first, second)
-    )
-    modeled_enthalpy_source_magnitude = max(
-        float(jnp.max(result.rate.modeled_enthalpy_source_density))
-        for result in (first, second)
-    )
-    enthalpy_source_identity_error = max(
-        float(
-            jnp.max(
-                jnp.abs(
-                    result.rate.modeled_enthalpy_source_density
-                    - result.rate.ksgs_production_limit_reduction_density
-                )
-            )
-        )
-        for result in (first, second)
-    )
-    thermalization_rate_magnitude = min(
-        float(result.evidence.production_limit_thermalization_rate)
-        for result in (first, second)
-    )
-    enthalpy_thermalization_balance_error = max(
-        abs(
-            float(
-                jnp.sum(
-                    prepared.operators.discretization.cell_volumes
-                    * (
-                        result.fixed_step.candidate_state.enthalpy_density
-                        - current.enthalpy_density
-                    )
-                )
-                - step * result.evidence.production_limit_thermalization_rate
-            )
-        )
-        for result, current in (
-            (first, restart),
-            (second, first.fixed_step.accepted_state),
-        )
-    )
-    modeled_energy_split_residual = max(
-        abs(float(result.rate.evidence.modeled_energy_split_residual))
-        for result in (first, second)
-    )
-    rhs_rebuild_error = 0.0
-    production_rebuild_error = 0.0
-    for result, current in (
-        (first, restart),
-        (second, first.fixed_step.accepted_state),
-    ):
-        expected_rhs = (
-            result.rate.ksgs_production_density / current.conservative.density
-            - result.rate.ksgs.contributions.dissipation
-            + result.rate.ksgs.contributions.diffusion
-            + result.rate.ksgs.contributions.buoyancy
-            - result.rate.ksgs.contributions.low_re_dissipation
-        )
-        rhs_rebuild_error = max(
-            rhs_rebuild_error,
-            float(jnp.max(jnp.abs(result.rate.ksgs.contributions.rhs - expected_rhs))),
-        )
-        density = current.conservative.density
-        production_rebuild_error = max(
-            production_rebuild_error,
-            float(
-                jnp.max(
-                    jnp.abs(
-                        result.rate.ksgs_raw_production_density
-                        - density * result.rate.ksgs.contributions.raw_production
-                    )
-                )
-            ),
-            float(
-                jnp.max(
-                    jnp.abs(
-                        result.rate.ksgs_production_density
-                        - density * result.rate.ksgs.contributions.production
-                    )
-                )
-            ),
-            float(
-                jnp.max(
-                    jnp.abs(
-                        result.rate.ksgs_production_limit_reduction_density
-                        - (
-                            result.rate.ksgs_raw_production_density
-                            - result.rate.ksgs_production_density
-                        )
-                    )
-                )
-            ),
-        )
-    negative_raw_production = -jnp.maximum(
-        jnp.abs(first.rate.ksgs_raw_production_density),
-        jnp.asarray(1.0e-12),
-    )
-    negative_rate = eqx.tree_at(
-        lambda value: (
-            value.ksgs_raw_production_density,
-            value.ksgs.evidence.production_nonnegative,
-        ),
-        first.rate,
-        (
-            negative_raw_production,
-            jnp.zeros_like(
-                first.rate.ksgs.evidence.production_nonnegative,
-                dtype="bool",
-            ),
-        ),
-    )
-    negative_evidence = method._evidence(
-        restart,
-        first.fixed_step.candidate_state,
-        negative_rate,
-        first.pressure,
-        first.restriction,
-        jnp.asarray(step),
-    )
-    negative_status = int(_step_status(negative_evidence))
     return {
         "divergence_after_norm": float(first.evidence.divergence_after_norm),
         "pressure_residual_norm": float(first.evidence.pressure_residual_norm),
@@ -3424,27 +3464,33 @@ def _run_unstructured_pressure(case: Mapping[str, object], _reference: Any) -> A
             float(jnp.max(jnp.abs(first.rate.fluxes.sgs_enthalpy_flux))),
         ),
         "restart_replay_error": replay_error,
-        "normalized_sgs_energy_balance": normalized_energy_balance,
-        "normalized_modeled_transfer_residual": normalized_modeled_transfer,
-        "production_limit_reduction_magnitude": (production_limit_reduction_magnitude),
-        "modeled_enthalpy_source_magnitude": (modeled_enthalpy_source_magnitude),
-        "enthalpy_source_identity_error": (enthalpy_source_identity_error),
-        "thermalization_rate_magnitude": thermalization_rate_magnitude,
-        "enthalpy_thermalization_balance_error": (enthalpy_thermalization_balance_error),
-        "modeled_energy_split_residual": modeled_energy_split_residual,
+        "normalized_sgs_energy_balance": ledger["normalized_energy_balance"],
+        "normalized_modeled_transfer_residual": ledger["normalized_modeled_transfer"],
+        "production_limit_reduction_magnitude": ledger[
+            "production_limit_reduction_magnitude"
+        ],
+        "modeled_enthalpy_source_magnitude": ledger["modeled_enthalpy_source_magnitude"],
+        "enthalpy_source_identity_error": ledger["enthalpy_source_identity_error"],
+        "thermalization_rate_magnitude": ledger["thermalization_rate_magnitude"],
+        "enthalpy_thermalization_balance_error": ledger[
+            "enthalpy_thermalization_balance_error"
+        ],
+        "modeled_energy_split_residual": ledger["modeled_energy_split_residual"],
         "total_energy_balance_failure": (
             0.0
             if bool(first.evidence.energy_balanced & second.evidence.energy_balanced)
             else 1.0
         ),
-        "executed_rhs_rebuild_error": rhs_rebuild_error,
-        "production_evidence_rebuild_error": production_rebuild_error,
+        "executed_rhs_rebuild_error": ledger["rhs_rebuild_error"],
+        "production_evidence_rebuild_error": ledger["production_rebuild_error"],
         "ksgs_production_policy_failure": (
             0.0 if prepared.sgs_transport_id == expected_sgs_transport_id else 1.0
         ),
-        "deviatoric_face_stress_magnitude": (deviatoric_face_stress_magnitude),
-        "minimum_ksgs_raw_production_density": minimum_raw_production,
-        "negative_local_production_violation": max(0.0, -minimum_raw_production),
+        "deviatoric_face_stress_magnitude": ledger["deviatoric_face_stress_magnitude"],
+        "minimum_ksgs_raw_production_density": ledger["minimum_raw_production"],
+        "negative_local_production_violation": max(
+            0.0, -ledger["minimum_raw_production"]
+        ),
         "negative_work_refusal_failure": (
             0.0
             if bool(
@@ -3468,7 +3514,7 @@ def _run_unstructured_pressure(case: Mapping[str, object], _reference: Any) -> A
             and bool(first.evidence.successful & second.evidence.successful)
             else 1.0
         ),
-        "viscosity_owner_identity_error": viscosity_owner_error,
+        "viscosity_owner_identity_error": ledger["viscosity_owner_error"],
         "ksgs_state_failure": (
             0.0
             if bool(

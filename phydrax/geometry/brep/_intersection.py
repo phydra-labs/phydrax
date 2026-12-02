@@ -65,7 +65,12 @@ from ._intersection_curve import (
     SurfacePairSystem,
     SurfaceRegion,
 )
-from ._intersection_kernel import IntervalEvaluator, krawczyk, KrawczykEvaluator
+from ._intersection_kernel import (
+    IntervalEvaluator,
+    krawczyk,
+    KrawczykEvaluator,
+    KrawczykResult,
+)
 from ._patches import (
     AbstractCurve,
     AbstractSurfacePatch,
@@ -1724,6 +1729,104 @@ class ConicRootLineEndpointWitness(StrictModule):
     point_enclosure: Array
     root_id: str = eqx.field(static=True)
 
+    @staticmethod
+    def _authored_endpoint_enclosures(
+        source_curve: AbstractCurve,
+        source_pcurve: AbstractCurve,
+        source_region: SurfaceRegion,
+        trim_curve: AbstractCurve,
+        parameter_exact: Fraction,
+        line_lower: float,
+        line_upper: float,
+        /,
+    ) -> tuple[
+        np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+    ]:
+        """Intersect independently rounded chart and physical endpoint bounds."""
+        source_uv = np.asarray(
+            source_pcurve.bounding_box(float(parameter_exact), float(parameter_exact)),
+            dtype=np.float64,
+        )
+        trim_uv = np.asarray(
+            trim_curve.bounding_box(float(line_lower), float(line_upper)),
+            dtype=np.float64,
+        )
+        if (
+            source_uv.shape != (2, 2)
+            or trim_uv.shape != (2, 2)
+            or not np.all(np.isfinite(source_uv))
+            or not np.all(np.isfinite(trim_uv))
+            or np.any(source_uv[0] > source_uv[1])
+            or np.any(trim_uv[0] > trim_uv[1])
+        ):
+            raise ValueError(
+                "The conic endpoint witness requires finite outward UV enclosures."
+            )
+        uv_lower = np.maximum(source_uv[0], trim_uv[0])
+        uv_upper = np.minimum(source_uv[1], trim_uv[1])
+        if np.any(uv_lower > uv_upper):
+            raise ValueError(
+                "The exact conic endpoint and affine trim line have disjoint UV enclosures."
+            )
+        region_box = np.asarray(source_region.parameter_box, dtype=np.float64)
+        for axis in range(2):
+            if uv_lower[axis] < uv_upper[axis]:
+                continue
+            value = uv_lower[axis]
+            if value <= region_box[0, axis]:
+                lower_axis = value
+                upper_axis = np.nextafter(value, np.inf)
+            elif value >= region_box[1, axis]:
+                lower_axis = np.nextafter(value, -np.inf)
+                upper_axis = value
+            else:
+                lower_axis = np.nextafter(value, -np.inf)
+                upper_axis = np.nextafter(value, np.inf)
+            uv_lower[axis] = max(lower_axis, region_box[0, axis])
+            uv_upper[axis] = min(upper_axis, region_box[1, axis])
+            if not uv_lower[axis] < uv_upper[axis]:
+                raise ValueError(
+                    "The conic endpoint has no positive-width source UV enclosure."
+                )
+        uv_box = np.stack((uv_lower, uv_upper))
+        if np.any(uv_box[0] < region_box[0]) or np.any(uv_box[1] > region_box[1]):
+            raise ValueError(
+                "The conic endpoint UV enclosure lies outside its source region."
+            )
+        surface_point = np.asarray(
+            source_region.patch.bounding_box(uv_box), dtype=np.float64
+        )
+        source_point = np.asarray(
+            source_curve.bounding_box(float(parameter_exact), float(parameter_exact)),
+            dtype=np.float64,
+        )
+        if (
+            surface_point.shape != (2, 3)
+            or source_point.shape != (2, 3)
+            or not np.all(np.isfinite(surface_point))
+            or not np.all(np.isfinite(source_point))
+            or np.any(surface_point[0] > surface_point[1])
+            or np.any(source_point[0] > source_point[1])
+        ):
+            raise ValueError(
+                "The conic endpoint witness requires finite outward point enclosures."
+            )
+        point_lower = np.maximum(surface_point[0], source_point[0])
+        point_upper = np.minimum(surface_point[1], source_point[1])
+        if np.any(point_lower > point_upper):
+            raise ValueError(
+                "The source curve and source-region endpoint enclosures are disjoint."
+            )
+        return (
+            source_uv,
+            trim_uv,
+            uv_box,
+            source_point,
+            surface_point,
+            point_lower,
+            point_upper,
+        )
+
     @checked
     def __init__(
         self,
@@ -1880,81 +1983,23 @@ class ConicRootLineEndpointWitness(StrictModule):
         line_lower = fraction_down(line_lower_exact)
         line_upper = fraction_up(line_upper_exact)
 
-        source_uv = np.asarray(
-            source_pcurve.bounding_box(float(parameter_exact), float(parameter_exact)),
-            dtype=np.float64,
+        (
+            source_uv,
+            trim_uv,
+            uv_box,
+            source_point,
+            surface_point,
+            point_lower,
+            point_upper,
+        ) = self._authored_endpoint_enclosures(
+            source_curve,
+            source_pcurve,
+            source_region,
+            trim_curve,
+            parameter_exact,
+            line_lower,
+            line_upper,
         )
-        trim_uv = np.asarray(
-            trim_curve.bounding_box(float(line_lower), float(line_upper)),
-            dtype=np.float64,
-        )
-        if (
-            source_uv.shape != (2, 2)
-            or trim_uv.shape != (2, 2)
-            or not np.all(np.isfinite(source_uv))
-            or not np.all(np.isfinite(trim_uv))
-            or np.any(source_uv[0] > source_uv[1])
-            or np.any(trim_uv[0] > trim_uv[1])
-        ):
-            raise ValueError(
-                "The conic endpoint witness requires finite outward UV enclosures."
-            )
-        uv_lower = np.maximum(source_uv[0], trim_uv[0])
-        uv_upper = np.minimum(source_uv[1], trim_uv[1])
-        if np.any(uv_lower > uv_upper):
-            raise ValueError(
-                "The exact conic endpoint and affine trim line have disjoint UV enclosures."
-            )
-        region_box = np.asarray(source_region.parameter_box, dtype=np.float64)
-        for axis in range(2):
-            if uv_lower[axis] < uv_upper[axis]:
-                continue
-            value = uv_lower[axis]
-            if value <= region_box[0, axis]:
-                lower_axis = value
-                upper_axis = np.nextafter(value, np.inf)
-            elif value >= region_box[1, axis]:
-                lower_axis = np.nextafter(value, -np.inf)
-                upper_axis = value
-            else:
-                lower_axis = np.nextafter(value, -np.inf)
-                upper_axis = np.nextafter(value, np.inf)
-            uv_lower[axis] = max(lower_axis, region_box[0, axis])
-            uv_upper[axis] = min(upper_axis, region_box[1, axis])
-            if not uv_lower[axis] < uv_upper[axis]:
-                raise ValueError(
-                    "The conic endpoint has no positive-width source UV enclosure."
-                )
-        uv_box = np.stack((uv_lower, uv_upper))
-        if np.any(uv_box[0] < region_box[0]) or np.any(uv_box[1] > region_box[1]):
-            raise ValueError(
-                "The conic endpoint UV enclosure lies outside its source region."
-            )
-        surface_point = np.asarray(
-            source_region.patch.bounding_box(uv_box), dtype=np.float64
-        )
-        source_point = np.asarray(
-            source_curve.bounding_box(float(parameter_exact), float(parameter_exact)),
-            dtype=np.float64,
-        )
-        if (
-            surface_point.shape != (2, 3)
-            or source_point.shape != (2, 3)
-            or not np.all(np.isfinite(surface_point))
-            or not np.all(np.isfinite(source_point))
-            or np.any(surface_point[0] > surface_point[1])
-            or np.any(source_point[0] > source_point[1])
-        ):
-            raise ValueError(
-                "The conic endpoint witness requires finite outward point enclosures."
-            )
-        point_lower = np.maximum(surface_point[0], source_point[0])
-        point_upper = np.minimum(surface_point[1], source_point[1])
-        if np.any(point_lower > point_upper):
-            raise ValueError(
-                "The source curve and source-region endpoint enclosures are disjoint."
-            )
-
         self.source_curve = source_curve
         self.source_pcurve = source_pcurve
         self.source_region = source_region
@@ -2177,6 +2222,131 @@ class ConicRootLineEndpointWitness(StrictModule):
             )
         return uv, np.stack((lower, upper))
 
+    @staticmethod
+    def _replay_current_endpoint_parameter(
+        actual_pcurve: AbstractCurve,
+        endpoint_pcurve: AbstractCurve,
+        source_lift: _SourceEdgeLift,
+        actual_endpoint_parameter: Fraction,
+        endpoint_lower_exact: Fraction,
+        endpoint_upper_exact: Fraction,
+        /,
+    ) -> tuple[
+        AbstractCurve, Fraction, Fraction, Fraction, list[AffinePCurve | PeriodicPCurve]
+    ]:
+        """Prove both chart transports and replay the oriented scalar trim maps."""
+        from ._boolean_core import AffinePCurve, PeriodicPCurve
+
+        parameter = actual_endpoint_parameter
+        carrier = actual_pcurve
+        chart_wrappers: list[AffinePCurve | PeriodicPCurve] = []
+        scalar_maps: list[tuple[Fraction, Fraction, bool]] = []
+        while True:
+            if isinstance(carrier, CurveTrimSegment):
+                if not Fraction(0) <= parameter <= Fraction(1):
+                    raise ValueError(
+                        "A current trimmed p-curve endpoint lies outside its unit interval."
+                    )
+                first = Fraction.from_float(float(carrier.first))
+                last = Fraction.from_float(float(carrier.last))
+                scalar_maps.append((first, last, carrier.reversed))
+                local = Fraction(1) - parameter if carrier.reversed else parameter
+                parameter = first + local * (last - first)
+                carrier = carrier.curve
+            elif isinstance(carrier, AffinePCurve):
+                chart_wrappers.append(carrier)
+                carrier = carrier.curve
+            elif isinstance(carrier, PeriodicPCurve):
+                chart_wrappers.append(carrier)
+                carrier = carrier.source_curve
+            else:
+                break
+
+        source_carrier = endpoint_pcurve
+        while isinstance(
+            source_carrier, (CurveTrimSegment, AffinePCurve, PeriodicPCurve)
+        ):
+            source_carrier = (
+                source_carrier.curve
+                if isinstance(source_carrier, (CurveTrimSegment, AffinePCurve))
+                else source_carrier.source_curve
+            )
+        if not _same_parameter_source(carrier, source_carrier):
+            raise ValueError(
+                "The current endpoint carrier is not an exact descendant of its source p-curve."
+            )
+        source_chart = endpoint_pcurve
+        while isinstance(source_chart, CurveTrimSegment):
+            source_chart = source_chart.curve
+        actual_chart = actual_pcurve
+        while isinstance(actual_chart, CurveTrimSegment):
+            actual_chart = actual_chart.curve
+        from ._boolean_core import pcurve_affine_correspondence
+
+        try:
+            chart_transport = pcurve_affine_correspondence(source_chart, actual_chart)
+        except (ArithmeticError, TypeError, ValueError, NotImplementedError):
+            chart_transport = None
+        if chart_transport is None:
+            raise ValueError(
+                "The current p-curve has no exact affine/periodic source chart transport."
+            )
+        lift_chart = source_lift.pcurve
+        while isinstance(lift_chart, CurveTrimSegment):
+            lift_chart = lift_chart.curve
+        try:
+            lift_transport = pcurve_affine_correspondence(lift_chart, actual_chart)
+        except (ArithmeticError, TypeError, ValueError, NotImplementedError):
+            lift_transport = None
+        if lift_transport is None:
+            raise ValueError(
+                "The whole-range source lift has no exact current p-curve chart transport."
+            )
+
+        def base_parameter(value: Fraction, /) -> Fraction:
+            for first, last, reversed_ in scalar_maps:
+                local = Fraction(1) - value if reversed_ else value
+                value = first + local * (last - first)
+            return value
+
+        base_lower, base_upper = sorted(
+            (
+                base_parameter(endpoint_lower_exact),
+                base_parameter(endpoint_upper_exact),
+            )
+        )
+        lift_first = Fraction.from_float(float(source_lift.first))
+        lift_last = Fraction.from_float(float(source_lift.last))
+        lift_scalar_maps: list[tuple[Fraction, Fraction, bool]] = []
+        lift_carrier = source_lift.pcurve
+        while True:
+            if isinstance(lift_carrier, CurveTrimSegment):
+                first = Fraction.from_float(float(lift_carrier.first))
+                last = Fraction.from_float(float(lift_carrier.last))
+                lift_scalar_maps.append((first, last, lift_carrier.reversed))
+                lift_carrier = lift_carrier.curve
+            elif isinstance(lift_carrier, AffinePCurve):
+                lift_carrier = lift_carrier.curve
+            elif isinstance(lift_carrier, PeriodicPCurve):
+                lift_carrier = lift_carrier.source_curve
+            else:
+                break
+
+        def lift_parameter(value: Fraction, /) -> Fraction:
+            for first, last, reversed_ in reversed(lift_scalar_maps):
+                local = (value - first) / (last - first)
+                value = Fraction(1) - local if reversed_ else local
+            return value
+
+        lift_lower, lift_upper = sorted(
+            (lift_parameter(base_lower), lift_parameter(base_upper))
+        )
+        if lift_lower < lift_first or lift_upper > lift_last:
+            raise ValueError(
+                "The retained source lift does not cover the witnessed root enclosure."
+            )
+        return carrier, parameter, base_lower, base_upper, chart_wrappers
+
     def require_source_binding(
         self,
         actual_curve: AbstractCurve,
@@ -2193,9 +2363,6 @@ class ConicRootLineEndpointWitness(StrictModule):
         The retained source lift replays the witness interval; the model still
         checks current-segment incidence and face gaps independently.
         """
-        from .._rational import fraction_down, fraction_up
-        from ._boolean_core import AffinePCurve, PeriodicPCurve
-        from ._intersection_curve import CurveTrimSegment
         from ._patches import (
             _validate_source_shadows,
             ConicRootLinePCurve,
@@ -2294,114 +2461,16 @@ class ConicRootLineEndpointWitness(StrictModule):
                 "The current numeric endpoint lies outside its retained source-root enclosure."
             )
 
-        parameter = actual_endpoint_parameter
-        carrier = actual_pcurve
-        chart_wrappers: list[AffinePCurve | PeriodicPCurve] = []
-        scalar_maps: list[tuple[Fraction, Fraction, bool]] = []
-        while True:
-            if isinstance(carrier, CurveTrimSegment):
-                if not Fraction(0) <= parameter <= Fraction(1):
-                    raise ValueError(
-                        "A current trimmed p-curve endpoint lies outside its unit interval."
-                    )
-                first = Fraction.from_float(float(carrier.first))
-                last = Fraction.from_float(float(carrier.last))
-                scalar_maps.append((first, last, carrier.reversed))
-                local = Fraction(1) - parameter if carrier.reversed else parameter
-                parameter = first + local * (last - first)
-                carrier = carrier.curve
-            elif isinstance(carrier, AffinePCurve):
-                chart_wrappers.append(carrier)
-                carrier = carrier.curve
-            elif isinstance(carrier, PeriodicPCurve):
-                chart_wrappers.append(carrier)
-                carrier = carrier.source_curve
-            else:
-                break
-
-        source_carrier = endpoint_binding.source_pcurve
-        while isinstance(
-            source_carrier, (CurveTrimSegment, AffinePCurve, PeriodicPCurve)
-        ):
-            source_carrier = (
-                source_carrier.curve
-                if isinstance(source_carrier, (CurveTrimSegment, AffinePCurve))
-                else source_carrier.source_curve
-            )
-        if not _same_parameter_source(carrier, source_carrier):
-            raise ValueError(
-                "The current endpoint carrier is not an exact descendant of its source p-curve."
-            )
-        source_chart = endpoint_binding.source_pcurve
-        while isinstance(source_chart, CurveTrimSegment):
-            source_chart = source_chart.curve
-        actual_chart = actual_pcurve
-        while isinstance(actual_chart, CurveTrimSegment):
-            actual_chart = actual_chart.curve
-        from ._boolean_core import pcurve_affine_correspondence
-
-        try:
-            chart_transport = pcurve_affine_correspondence(source_chart, actual_chart)
-        except (ArithmeticError, TypeError, ValueError, NotImplementedError):
-            chart_transport = None
-        if chart_transport is None:
-            raise ValueError(
-                "The current p-curve has no exact affine/periodic source chart transport."
-            )
-        lift_chart = source_lift.pcurve
-        while isinstance(lift_chart, CurveTrimSegment):
-            lift_chart = lift_chart.curve
-        try:
-            lift_transport = pcurve_affine_correspondence(lift_chart, actual_chart)
-        except (ArithmeticError, TypeError, ValueError, NotImplementedError):
-            lift_transport = None
-        if lift_transport is None:
-            raise ValueError(
-                "The whole-range source lift has no exact current p-curve chart transport."
-            )
-
-        def base_parameter(value: Fraction, /) -> Fraction:
-            for first, last, reversed_ in scalar_maps:
-                local = Fraction(1) - value if reversed_ else value
-                value = first + local * (last - first)
-            return value
-
-        base_lower, base_upper = sorted(
-            (
-                base_parameter(endpoint_lower_exact),
-                base_parameter(endpoint_upper_exact),
+        carrier, parameter, base_lower, base_upper, chart_wrappers = (
+            self._replay_current_endpoint_parameter(
+                actual_pcurve,
+                endpoint_binding.source_pcurve,
+                source_lift,
+                actual_endpoint_parameter,
+                endpoint_lower_exact,
+                endpoint_upper_exact,
             )
         )
-        lift_first = Fraction.from_float(float(source_lift.first))
-        lift_last = Fraction.from_float(float(source_lift.last))
-        lift_scalar_maps: list[tuple[Fraction, Fraction, bool]] = []
-        lift_carrier = source_lift.pcurve
-        while True:
-            if isinstance(lift_carrier, CurveTrimSegment):
-                first = Fraction.from_float(float(lift_carrier.first))
-                last = Fraction.from_float(float(lift_carrier.last))
-                lift_scalar_maps.append((first, last, lift_carrier.reversed))
-                lift_carrier = lift_carrier.curve
-            elif isinstance(lift_carrier, AffinePCurve):
-                lift_carrier = lift_carrier.curve
-            elif isinstance(lift_carrier, PeriodicPCurve):
-                lift_carrier = lift_carrier.source_curve
-            else:
-                break
-
-        def lift_parameter(value: Fraction, /) -> Fraction:
-            for first, last, reversed_ in reversed(lift_scalar_maps):
-                local = (value - first) / (last - first)
-                value = Fraction(1) - local if reversed_ else local
-            return value
-
-        lift_lower, lift_upper = sorted(
-            (lift_parameter(base_lower), lift_parameter(base_upper))
-        )
-        if lift_lower < lift_first or lift_upper > lift_last:
-            raise ValueError(
-                "The retained source lift does not cover the witnessed root enclosure."
-            )
         if endpoint_binding.operand == "second":
             if (
                 not isinstance(carrier, ConicRootLinePCurve)
@@ -2436,6 +2505,30 @@ class ConicRootLineEndpointWitness(StrictModule):
             raise ValueError(
                 "The current endpoint parameter lies outside the witnessed source interval."
             )
+
+        return self._transport_current_endpoint_enclosures(
+            actual_curve,
+            actual_pcurve,
+            actual_region,
+            source_uv,
+            chart_wrappers,
+            endpoint_lower,
+            endpoint_upper,
+        )
+
+    def _transport_current_endpoint_enclosures(
+        self,
+        actual_curve: AbstractCurve,
+        actual_pcurve: AbstractCurve,
+        actual_region: SurfaceRegion,
+        source_uv: np.ndarray,
+        chart_wrappers: list[AffinePCurve | PeriodicPCurve],
+        endpoint_lower: float,
+        endpoint_upper: float,
+        /,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Carry the exact UV box through its deck before checking current images."""
+        from ._boolean_core import AffinePCurve
 
         bounds = tuple(
             (
@@ -3891,6 +3984,51 @@ class ExactLineCylinderTangency(StrictModule):
         }
 
 
+def _line_cylinder_tangent_result(
+    source: CurveRange, surface: SurfaceRegion, /
+) -> CurveIntersectionResult:
+    """Publish an exact double root only in the admitted line and profile domains."""
+    tangency = ExactLineCylinderTangency(source.curve, surface)
+    box = tangency.parameter_box()
+    if not (
+        Fraction.from_float(float(source.first))
+        <= tangency.parameter_exact
+        <= Fraction.from_float(float(source.last))
+    ) or not (
+        Fraction.from_float(float(surface.parameter_box[0, 1]))
+        <= tangency.profile_exact
+        <= Fraction.from_float(float(surface.parameter_box[1, 1]))
+    ):
+        return CurveIntersectionResult()
+    root = CurveSurfaceIntersectionRoot(
+        source.curve,
+        surface,
+        parameter_lower=np.nextafter(box[0], -np.inf),
+        parameter_upper=np.nextafter(box[1], np.inf),
+        tangent_witness=tangency,
+    )
+    parameters = np.asarray(root.parameters, dtype=np.float64)
+    source_point = _eval_curve_points_host(
+        source.curve, np.asarray((parameters[0],), dtype=np.float64)
+    )[0]
+    return CurveIntersectionResult(
+        points=(
+            ParametricIntersectionPoint(
+                kind="tangent_point",
+                certificate="analytic-contact",
+                parameters=parameters,
+                parameter_lower=np.asarray(root.parameter_lower, dtype=np.float64),
+                parameter_upper=np.asarray(root.parameter_upper, dtype=np.float64),
+                point=source_point,
+                gap_bound=0.0,
+                condition_estimate=float("inf"),
+                branch_count=1,
+                root_id=root.root_id,
+            ),
+        )
+    )
+
+
 def _line_cylinder_region_intersections(
     source: CurveRange,
     surface: SurfaceRegion,
@@ -3936,45 +4074,7 @@ def _line_cylinder_region_intersections(
         # The line touches the cylinder at one exact rational parameter; a touch
         # outside the edge's own range or the surface's profile range is no
         # contact. Inside, it is a typed double root with exact evidence.
-        tangency = ExactLineCylinderTangency(source.curve, surface)
-        box = tangency.parameter_box()
-        if not (
-            Fraction.from_float(float(source.first))
-            <= tangency.parameter_exact
-            <= Fraction.from_float(float(source.last))
-        ) or not (
-            Fraction.from_float(float(surface.parameter_box[0, 1]))
-            <= tangency.profile_exact
-            <= Fraction.from_float(float(surface.parameter_box[1, 1]))
-        ):
-            return CurveIntersectionResult()
-        root = CurveSurfaceIntersectionRoot(
-            source.curve,
-            surface,
-            parameter_lower=np.nextafter(box[0], -np.inf),
-            parameter_upper=np.nextafter(box[1], np.inf),
-            tangent_witness=tangency,
-        )
-        parameters = np.asarray(root.parameters, dtype=np.float64)
-        source_point = _eval_curve_points_host(
-            source.curve, np.asarray((parameters[0],), dtype=np.float64)
-        )[0]
-        return CurveIntersectionResult(
-            points=(
-                ParametricIntersectionPoint(
-                    kind="tangent_point",
-                    certificate="analytic-contact",
-                    parameters=parameters,
-                    parameter_lower=np.asarray(root.parameter_lower, dtype=np.float64),
-                    parameter_upper=np.asarray(root.parameter_upper, dtype=np.float64),
-                    point=source_point,
-                    gap_bound=0.0,
-                    condition_estimate=float("inf"),
-                    branch_count=1,
-                    root_id=root.root_id,
-                ),
-            )
-        )
+        return _line_cylinder_tangent_result(source, surface)
     radical = RadicalElement.sqrt(discriminant)
     source_roots = (
         (-linear - radical) / (2 * quadratic),
@@ -4816,6 +4916,125 @@ def _plane_uv_affine(
     return cast(tuple[tuple[Fraction, Fraction], tuple[Fraction, Fraction]], values)
 
 
+type _AngularSegment = tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def _enlarge_trimmed_angular_chart(
+    prepared: KrawczykEvaluator,
+    chart_axis: int,
+    free: np.ndarray,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    desired: np.ndarray,
+    witness: KrawczykResult,
+    /,
+) -> tuple[np.ndarray, np.ndarray, KrawczykResult] | None:
+    """Reprove inclusion around the interval image of a contracting chart."""
+    # At a stationary coordinate an O(h²) true range can have O(h) interval
+    # dependency width. Enlarging around the image avoids spurious slivers.
+    image_lower = np.minimum(lower[free], witness.lower[0])
+    image_upper = np.maximum(upper[free], witness.upper[0])
+    margin = np.maximum(desired, 0.25 * (image_upper - image_lower))
+    enlarged_lower, enlarged_upper = lower.copy(), upper.copy()
+    enlarged_lower[free] = np.nextafter(image_lower - margin, -np.inf)
+    enlarged_upper[free] = np.nextafter(image_upper + margin, np.inf)
+    if not np.all(np.isfinite(enlarged_lower)) or not np.all(np.isfinite(enlarged_upper)):
+        return None
+    enlarged = krawczyk(
+        prepared, enlarged_lower[None], enlarged_upper[None], parameter_axis=chart_axis
+    )
+    return (
+        (enlarged_lower, enlarged_upper, enlarged)
+        if bool(enlarged.certified[0])
+        else None
+    )
+
+
+def _attach_angular_branch_nodes(
+    first: SurfaceRegion,
+    second: SurfaceRegion,
+    pair: SurfacePairSystem,
+    segments: list[_AngularSegment],
+    chart_axis: int,
+    policy: ParametricIntersectionPolicy,
+    point_at: Callable[[float], np.ndarray],
+    closed: bool,
+    start_kind: IntersectionEndpointKind,
+    end_kind: IntersectionEndpointKind,
+    end_nodes: tuple[tuple[int, float], tuple[int, float]] | None,
+    interior_nodes: tuple[tuple[float, int, float], ...],
+    seam: tuple[float, float] | None,
+    end_node_radius: float,
+    /,
+) -> IntersectionCurve | None:
+    """Isolate each shared node and bind chart ends through their exact deck."""
+    # One node per chart boundary; the seam crossing's two chart ends share it.
+    node_angles = [segments[0][0]] + [segment[1] for segment in segments]
+    if seam is not None:
+        seam_node = next(
+            index for index, angle in enumerate(node_angles) if angle == seam[1]
+        )
+        node_angles[seam_node] = seam[0]
+    fixed = {angle: (axis, value) for angle, axis, value in interior_nodes}
+    if sum(angle in fixed for angle in node_angles[1:-1]) != len(fixed):
+        return None
+    node_axes = np.full((len(node_angles),), chart_axis, dtype=np.int32)
+    node_values = np.asarray(node_angles, dtype=np.float64)
+    node_boxes = []
+    for index, angle in enumerate(node_angles):
+        node_axis, node_value = chart_axis, angle
+        if end_nodes is not None and index in (0, len(node_angles) - 1):
+            node_axis, node_value = end_nodes[0 if index == 0 else 1]
+        elif 0 < index < len(node_angles) - 1 and angle in fixed:
+            node_axis, node_value = fixed[angle]
+        node_axes[index], node_values[index] = node_axis, node_value
+        isolated = _surface_branch_node_box(
+            pair,
+            point_at(angle),
+            node_axis,
+            node_value,
+            policy,
+            minimum_radius=end_node_radius if node_axis != chart_axis else 0.0,
+        )
+        if isolated is None:
+            return None
+        node_boxes.append(isolated)
+    node_shifts = np.zeros((len(node_angles), 2, 4), dtype=np.int32)
+    if seam is not None or interior_nodes:
+        patches = first.patch, second.patch
+        for index, (lower, upper) in enumerate(node_boxes):
+            for direction, point in (
+                (0, segments[index - 1][3] if index > 0 else None),
+                (1, segments[index][2] if index < len(segments) else None),
+            ):
+                if point is None:
+                    continue
+                shifts = _periodic_endpoint_deck_shift(point, lower, upper, patches)
+                if shifts is None:
+                    return None
+                node_shifts[index, direction] = shifts
+    try:
+        return IntersectionCurve(
+            first,
+            second,
+            chart_axes=np.full((len(segments),), chart_axis, dtype=np.int32),
+            chart_start=np.stack([segment[2] for segment in segments]),
+            chart_end=np.stack([segment[3] for segment in segments]),
+            chart_lower=np.stack([segment[4] for segment in segments]),
+            chart_upper=np.stack([segment[5] for segment in segments]),
+            node_axes=node_axes,
+            node_values=node_values,
+            node_lower=np.stack([bounds[0] for bounds in node_boxes]),
+            node_upper=np.stack([bounds[1] for bounds in node_boxes]),
+            node_period_shifts=node_shifts,
+            closed=closed,
+            start_kind=start_kind,
+            end_kind=end_kind,
+        )
+    except ValueError:
+        return None
+
+
 def _angular_surface_branch(
     first: SurfaceRegion,
     second: SurfaceRegion,
@@ -4949,29 +5168,11 @@ def _angular_surface_branch(
                 and not bool(witness.excluded[0])
                 and float(witness.contraction[0]) < 1.0
             ):
-                # At a stationary graph coordinate its true range is O(h²),
-                # while a natural interval residual can still have O(h)
-                # dependency width. Subdividing solely to fit that residual
-                # into the tight graph box creates arbitrarily many slivers.
-                # Enclose the actual Krawczyk image instead, then recompute
-                # the full inclusion proof on the enlarged candidate box.
-                image_lower = np.minimum(lower[free], witness.lower[0])
-                image_upper = np.maximum(upper[free], witness.upper[0])
-                margin = np.maximum(desired, 0.25 * (image_upper - image_lower))
-                enlarged_lower, enlarged_upper = lower.copy(), upper.copy()
-                enlarged_lower[free] = np.nextafter(image_lower - margin, -np.inf)
-                enlarged_upper[free] = np.nextafter(image_upper + margin, np.inf)
-                if np.all(np.isfinite(enlarged_lower)) and np.all(
-                    np.isfinite(enlarged_upper)
-                ):
-                    enlarged = krawczyk(
-                        prepared,
-                        enlarged_lower[None],
-                        enlarged_upper[None],
-                        parameter_axis=chart_axis,
-                    )
-                    if bool(enlarged.certified[0]):
-                        lower, upper, witness = enlarged_lower, enlarged_upper, enlarged
+                enlarged = _enlarge_trimmed_angular_chart(
+                    prepared, chart_axis, free, lower, upper, desired, witness
+                )
+                if enlarged is not None:
+                    lower, upper, witness = enlarged
             if bool(witness.certified[0]):
                 found.append(
                     (
@@ -5003,71 +5204,23 @@ def _angular_surface_branch(
         if piece_segments is None:
             return None
         segments.extend(piece_segments)
-    # One node per chart boundary; the seam crossing's two chart ends share it.
-    node_angles = [segments[0][0]] + [segment[1] for segment in segments]
-    if seam is not None:
-        seam_node = next(
-            index for index, angle in enumerate(node_angles) if angle == seam[1]
-        )
-        node_angles[seam_node] = seam[0]
-    fixed = {angle: (axis, value) for angle, axis, value in interior_nodes}
-    if sum(angle in fixed for angle in node_angles[1:-1]) != len(fixed):
-        return None
-    node_axes = np.full((len(node_angles),), chart_axis, dtype=np.int32)
-    node_values = np.asarray(node_angles, dtype=np.float64)
-    node_boxes = []
-    for index, angle in enumerate(node_angles):
-        node_axis, node_value = chart_axis, angle
-        if end_nodes is not None and index in (0, len(node_angles) - 1):
-            node_axis, node_value = end_nodes[0 if index == 0 else 1]
-        elif 0 < index < len(node_angles) - 1 and angle in fixed:
-            node_axis, node_value = fixed[angle]
-        node_axes[index], node_values[index] = node_axis, node_value
-        isolated = _surface_branch_node_box(
-            pair,
-            point_at(angle),
-            node_axis,
-            node_value,
-            policy,
-            minimum_radius=end_node_radius if node_axis != chart_axis else 0.0,
-        )
-        if isolated is None:
-            return None
-        node_boxes.append(isolated)
-    node_shifts = np.zeros((len(node_angles), 2, 4), dtype=np.int32)
-    if seam is not None or interior_nodes:
-        patches = first.patch, second.patch
-        for index, (lower, upper) in enumerate(node_boxes):
-            for direction, point in (
-                (0, segments[index - 1][3] if index > 0 else None),
-                (1, segments[index][2] if index < len(segments) else None),
-            ):
-                if point is None:
-                    continue
-                shifts = _periodic_endpoint_deck_shift(point, lower, upper, patches)
-                if shifts is None:
-                    return None
-                node_shifts[index, direction] = shifts
-    try:
-        return IntersectionCurve(
-            first,
-            second,
-            chart_axes=np.full((len(segments),), chart_axis, dtype=np.int32),
-            chart_start=np.stack([segment[2] for segment in segments]),
-            chart_end=np.stack([segment[3] for segment in segments]),
-            chart_lower=np.stack([segment[4] for segment in segments]),
-            chart_upper=np.stack([segment[5] for segment in segments]),
-            node_axes=node_axes,
-            node_values=node_values,
-            node_lower=np.stack([bounds[0] for bounds in node_boxes]),
-            node_upper=np.stack([bounds[1] for bounds in node_boxes]),
-            node_period_shifts=node_shifts,
-            closed=closed,
-            start_kind=start_kind,
-            end_kind=end_kind,
-        )
-    except ValueError:
-        return None
+
+    return _attach_angular_branch_nodes(
+        first,
+        second,
+        pair,
+        segments,
+        chart_axis,
+        policy,
+        point_at,
+        closed,
+        start_kind,
+        end_kind,
+        end_nodes,
+        interior_nodes,
+        seam,
+        end_node_radius,
+    )
 
 
 def _exact_dot(
@@ -5561,6 +5714,7 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:
+    from ._boolean_core import AffinePCurve, PeriodicPCurve
     from ._intersection_cylinder_cylinder import (
         _coaxial_radial_separation as _coaxial_radial_separation,
         _cylinder_chart_point as _cylinder_chart_point,

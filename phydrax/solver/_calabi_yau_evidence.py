@@ -267,11 +267,20 @@ def evaluate_calabi_yau_metric_evidence(
     valid = []
     ricci_values = []
     samples = plan.heldout_samples
-    for index in range(samples.homogeneous_points.shape[0]):
+    # The chart/pivot pair is host metadata for the atlas and for the optional
+    # Ricci callback. Read it once, keeping the plan-bounded point order used
+    # by the raw evidence fingerprint and by callback invocation.
+    chart_indices = np.asarray(samples.chart_indices)
+    pivot_indices = np.asarray(samples.pivot_indices)
+    for index, (chart, pivot) in enumerate(
+        zip(chart_indices, pivot_indices, strict=True)
+    ):
+        chart_index, pivot_index = int(chart), int(pivot)
+        point = samples.homogeneous_points[index]
         evaluation = geometry.evaluate(
-            samples.homogeneous_points[index],
-            chart_index=int(samples.chart_indices[index]),
-            pivot_index=int(samples.pivot_indices[index]),
+            point,
+            chart_index=chart_index,
+            pivot_index=pivot_index,
         )
         residuals.append(evaluation.monge_ampere_residual)
         margins.append(evaluation.positivity_margin)
@@ -279,13 +288,7 @@ def evaluate_calabi_yau_metric_evidence(
         valid.append(samples.valid[index] & evaluation.valid)
         if ricci_evaluator is not None:
             ricci_values.append(
-                jnp.asarray(
-                    ricci_evaluator(
-                        samples.homogeneous_points[index],
-                        int(samples.chart_indices[index]),
-                        int(samples.pivot_indices[index]),
-                    )
-                ).reshape(())
+                jnp.asarray(ricci_evaluator(point, chart_index, pivot_index)).reshape(())
             )
     residual = jnp.stack(residuals)
     margin = jnp.stack(margins)

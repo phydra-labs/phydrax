@@ -334,7 +334,8 @@ def _covariant_fokker_planck_operator_point(
             point,
             dimension,
         )
-        assert covariance_at_point is not None
+        if covariance_at_point is None:
+            raise RuntimeError("The diffusive flux has no covariance source.")
         return density_value * covariance_at_point
 
     def first_divergence(point: Array) -> Array:

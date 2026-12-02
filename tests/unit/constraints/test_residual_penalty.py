@@ -20,7 +20,7 @@ def _batch(realization: Any) -> Any:
     return realization.batch.points
 
 
-def test_residual_penalty_scenario_1() -> None:
+def test_residual_penalty_mean_and_integral_reductions() -> None:
     geom = Interval1d(0.0, 2.0)
     component = geom.component()
     u = geom.Function()(0.0)
@@ -42,6 +42,9 @@ def test_residual_penalty_scenario_1() -> None:
     )
     loss_int = integral_term.loss({"u": u}, key=jr.key(0))
     assert jnp.allclose(loss_int, 6.0)
+
+
+def test_residual_penalty_accepts_domainfunction_density() -> None:
     geom = phx.domain.GeometryDomain(
         phx.geometry.Square(center=(0.0, 0.0), side=2.0).compile()
     )
@@ -63,6 +66,9 @@ def test_residual_penalty_scenario_1() -> None:
     )
     loss = term.loss({"u": geom.Function()(0.0)}, key=jr.key(13))
     assert jnp.allclose(loss, 2.0)
+
+
+def test_residual_penalty_rejects_untyped_density() -> None:
     geom = Interval1d(0.0, 1.0)
     component = geom.component()
     condition = Residual("u", component, lambda _u: geom.Function()(1.0))
@@ -73,6 +79,9 @@ def test_residual_penalty_scenario_1() -> None:
     with pytest.raises(TypeError, match="DomainFunction"):
         # ty: ignore[invalid-argument-type]
         ResidualPenalty(condition, source, density=jnp.ones((4,)))
+
+
+def test_quadratic_residual_data_includes_adaptive_batch_weights() -> None:
     geom = phx.domain.GeometryDomain(
         phx.geometry.Square(center=(0.0, 0.0), side=2.0).compile()
     )

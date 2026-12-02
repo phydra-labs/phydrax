@@ -483,6 +483,73 @@ def _validate_coeff_bounds(
     return clo, chi, clo.size
 
 
+def _brep_face_geometry_banks(
+    nf: int,
+    /,
+    *,
+    face_surface_nodes: np.ndarray | None,
+    face_periods: np.ndarray | None,
+    face_uv_domains: np.ndarray | None,
+    face_is_planar: np.ndarray | None,
+    face_plane_normals: np.ndarray | None,
+    face_plane_offsets: np.ndarray | None,
+    face_bboxes: np.ndarray | None,
+) -> tuple[
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Normalize the optional geometry banks against the admitted face count."""
+    fsn: np.ndarray | None = None
+    if face_surface_nodes is not None:
+        fsn = _native_integer_array(
+            face_surface_nodes, "face_surface_nodes", np.dtype(np.int32)
+        )
+        if fsn.shape != (nf,):
+            raise ValueError("face_surface_nodes must have shape (F,).")
+
+    fp: np.ndarray | None = None
+    if face_periods is not None:
+        fp = _real_array(face_periods, "face_periods")
+        if fp.shape != (nf, 2):
+            raise ValueError("face_periods must have shape (F, 2).")
+
+    fud: np.ndarray | None = None
+    if face_uv_domains is not None:
+        fud = _real_array(face_uv_domains, "face_uv_domains")
+        if fud.shape != (nf, 4):
+            raise ValueError("face_uv_domains must have shape (F, 4).")
+
+    fip: np.ndarray | None = None
+    if face_is_planar is not None:
+        fip = _flag_array(face_is_planar, "face_is_planar", np.dtype(np.uint8))
+        if fip.shape != (nf,):
+            raise ValueError("face_is_planar must have shape (F,).")
+
+    fpn: np.ndarray | None = None
+    if face_plane_normals is not None:
+        fpn = _real_array(face_plane_normals, "face_plane_normals")
+        if fpn.shape != (nf, 3):
+            raise ValueError("face_plane_normals must have shape (F, 3).")
+
+    fpo: np.ndarray | None = None
+    if face_plane_offsets is not None:
+        fpo = _real_array(face_plane_offsets, "face_plane_offsets")
+        if fpo.shape != (nf,):
+            raise ValueError("face_plane_offsets must have shape (F,).")
+
+    fbb: np.ndarray | None = None
+    if face_bboxes is not None:
+        fbb = _real_array(face_bboxes, "face_bboxes")
+        if fbb.shape != (nf, 6):
+            raise ValueError("face_bboxes must have shape (F, 6).")
+    return fsn, fp, fud, fip, fpn, fpo, fbb
+
+
 @final
 class NativeBrepSession:
     """Managed opaque handle to a committed native phx_mc_brep_session."""
@@ -838,49 +905,16 @@ class NativeBrepSession:
                 uv_count = cup.shape[0]
             _validate_csr_offsets(cuo, nce, uv_count, "coedge_uv_offsets")
 
-        fsn: np.ndarray | None = None
-        if face_surface_nodes is not None:
-            fsn = _native_integer_array(
-                face_surface_nodes, "face_surface_nodes", np.dtype(np.int32)
-            )
-            if fsn.shape != (nf,):
-                raise ValueError("face_surface_nodes must have shape (F,).")
-
-        fp: np.ndarray | None = None
-        if face_periods is not None:
-            fp = _real_array(face_periods, "face_periods")
-            if fp.shape != (nf, 2):
-                raise ValueError("face_periods must have shape (F, 2).")
-
-        fud: np.ndarray | None = None
-        if face_uv_domains is not None:
-            fud = _real_array(face_uv_domains, "face_uv_domains")
-            if fud.shape != (nf, 4):
-                raise ValueError("face_uv_domains must have shape (F, 4).")
-
-        fip: np.ndarray | None = None
-        if face_is_planar is not None:
-            fip = _flag_array(face_is_planar, "face_is_planar", np.dtype(np.uint8))
-            if fip.shape != (nf,):
-                raise ValueError("face_is_planar must have shape (F,).")
-
-        fpn: np.ndarray | None = None
-        if face_plane_normals is not None:
-            fpn = _real_array(face_plane_normals, "face_plane_normals")
-            if fpn.shape != (nf, 3):
-                raise ValueError("face_plane_normals must have shape (F, 3).")
-
-        fpo: np.ndarray | None = None
-        if face_plane_offsets is not None:
-            fpo = _real_array(face_plane_offsets, "face_plane_offsets")
-            if fpo.shape != (nf,):
-                raise ValueError("face_plane_offsets must have shape (F,).")
-
-        fbb: np.ndarray | None = None
-        if face_bboxes is not None:
-            fbb = _real_array(face_bboxes, "face_bboxes")
-            if fbb.shape != (nf, 6):
-                raise ValueError("face_bboxes must have shape (F, 6).")
+        fsn, fp, fud, fip, fpn, fpo, fbb = _brep_face_geometry_banks(
+            nf,
+            face_surface_nodes=face_surface_nodes,
+            face_periods=face_periods,
+            face_uv_domains=face_uv_domains,
+            face_is_planar=face_is_planar,
+            face_plane_normals=face_plane_normals,
+            face_plane_offsets=face_plane_offsets,
+            face_bboxes=face_bboxes,
+        )
 
         cad_struct: _CadModel | None = None
         _cad_keep: tuple[np.ndarray, ...] = ()
@@ -1545,6 +1579,97 @@ class NativeBlendResult:
     minimum_jacobian_lower_bound: float
 
 
+def _export_blend_result(
+    library: MeshcoreLibrary, handle: _P, summary: _CadBlendSummary, /
+) -> NativeBlendResult:
+    """Copy the native surface, rails, spine and certificate while the handle is live."""
+    nu = int(summary.num_u)
+    nv = int(summary.num_v)
+    nctrl = nu * nv
+    u_knots = np.empty((int(summary.u_knot_count),), dtype=np.float64)
+    v_knots = np.empty((int(summary.v_knot_count),), dtype=np.float64)
+    ctrl_pts = np.empty((nu, nv, 3), dtype=np.float64)
+    weights = np.empty((nu, nv), dtype=np.float64)
+    r1k = np.empty((int(summary.rail1_knot_count),), dtype=np.float64)
+    r1c = int(summary.rail1_ctrl_count)
+    r1_3d = np.empty((r1c, 3), dtype=np.float64)
+    r1_uv = np.empty((r1c, 2), dtype=np.float64)
+    r2k = np.empty((int(summary.rail2_knot_count),), dtype=np.float64)
+    r2c = int(summary.rail2_ctrl_count)
+    r2_3d = np.empty((r2c, 3), dtype=np.float64)
+    r2_uv = np.empty((r2c, 2), dtype=np.float64)
+    spk = np.empty((int(summary.spine_knot_count),), dtype=np.float64)
+    spc = int(summary.spine_ctrl_count)
+    sp_3d = np.empty((spc, 3), dtype=np.float64)
+    nsamp = int(summary.sample_count)
+    samples = np.empty((nsamp,), dtype=_BLEND_SAMPLE_DTYPE)
+    rlen = int(summary.reason_length)
+    reason_buf = ctypes.create_string_buffer(max(1, rlen))
+    arr = _CadBlendExportArrays(
+        u_knot_capacity=u_knots.size,
+        u_knots=u_knots.ctypes.data if u_knots.size else 0,
+        v_knot_capacity=v_knots.size,
+        v_knots=v_knots.ctypes.data if v_knots.size else 0,
+        ctrl_capacity=nctrl,
+        control_points=ctrl_pts.ctypes.data if nctrl else 0,
+        weights=weights.ctypes.data if nctrl else 0,
+        rail1_knot_capacity=r1k.size,
+        rail1_knots=r1k.ctypes.data if r1k.size else 0,
+        rail1_ctrl_capacity=r1c,
+        rail1_ctrl_3d=r1_3d.ctypes.data if r1c else 0,
+        rail1_ctrl_uv=r1_uv.ctypes.data if r1c else 0,
+        rail2_knot_capacity=r2k.size,
+        rail2_knots=r2k.ctypes.data if r2k.size else 0,
+        rail2_ctrl_capacity=r2c,
+        rail2_ctrl_3d=r2_3d.ctypes.data if r2c else 0,
+        rail2_ctrl_uv=r2_uv.ctypes.data if r2c else 0,
+        spine_knot_capacity=spk.size,
+        spine_knots=spk.ctypes.data if spk.size else 0,
+        spine_ctrl_capacity=spc,
+        spine_ctrl_3d=sp_3d.ctypes.data if spc else 0,
+        sample_capacity=nsamp,
+        samples=samples.ctypes.data if nsamp else 0,
+        reason_capacity=rlen,
+        reason=ctypes.addressof(reason_buf) if rlen else 0,
+    )
+    _raise_for_call(
+        library["phx_mc_cad_blend_export"](handle, ctypes.byref(arr)),
+        "cad_blend_export",
+    )
+    return NativeBlendResult(
+        status=int(summary.status),
+        reason=reason_buf.raw[:rlen].decode("utf-8", errors="replace"),
+        failure_s=float(summary.failure_s),
+        regularity_certified=bool(summary.regularity_certified),
+        non_self_intersection_certified=bool(summary.non_self_intersection_certified),
+        u_degree=int(summary.u_degree),
+        v_degree=int(summary.v_degree),
+        num_u=nu,
+        num_v=nv,
+        u_knots=u_knots,
+        v_knots=v_knots,
+        control_points=ctrl_pts,
+        weights=weights,
+        rail1_degree=int(summary.rail1_degree),
+        rail1_knots=r1k,
+        rail1_ctrl_3d=r1_3d,
+        rail1_ctrl_uv=r1_uv,
+        rail2_degree=int(summary.rail2_degree),
+        rail2_knots=r2k,
+        rail2_ctrl_3d=r2_3d,
+        rail2_ctrl_uv=r2_uv,
+        spine_degree=int(summary.spine_degree),
+        spine_knots=spk,
+        spine_ctrl_3d=sp_3d,
+        samples=samples,
+        certified_position_bound=float(summary.certified_position_bound),
+        certified_g1_angle_bound=float(summary.certified_g1_angle_bound),
+        certified_g2_curvature_bound=float(summary.certified_g2_curvature_bound),
+        max_radius_curvature_product=float(summary.max_radius_curvature_product),
+        minimum_jacobian_lower_bound=float(summary.minimum_jacobian_lower_bound),
+    )
+
+
 def cad_trace_blend_ribbon(
     model: CadModel,
     surf1: int,
@@ -1684,91 +1809,7 @@ def cad_trace_blend_ribbon(
         "cad_trace_blend_ribbon",
     )
     try:
-        nu = int(summary.num_u)
-        nv = int(summary.num_v)
-        nctrl = nu * nv
-        u_knots = np.empty((int(summary.u_knot_count),), dtype=np.float64)
-        v_knots = np.empty((int(summary.v_knot_count),), dtype=np.float64)
-        ctrl_pts = np.empty((nu, nv, 3), dtype=np.float64)
-        weights = np.empty((nu, nv), dtype=np.float64)
-        r1k = np.empty((int(summary.rail1_knot_count),), dtype=np.float64)
-        r1c = int(summary.rail1_ctrl_count)
-        r1_3d = np.empty((r1c, 3), dtype=np.float64)
-        r1_uv = np.empty((r1c, 2), dtype=np.float64)
-        r2k = np.empty((int(summary.rail2_knot_count),), dtype=np.float64)
-        r2c = int(summary.rail2_ctrl_count)
-        r2_3d = np.empty((r2c, 3), dtype=np.float64)
-        r2_uv = np.empty((r2c, 2), dtype=np.float64)
-        spk = np.empty((int(summary.spine_knot_count),), dtype=np.float64)
-        spc = int(summary.spine_ctrl_count)
-        sp_3d = np.empty((spc, 3), dtype=np.float64)
-        nsamp = int(summary.sample_count)
-        samples = np.empty((nsamp,), dtype=_BLEND_SAMPLE_DTYPE)
-        rlen = int(summary.reason_length)
-        reason_buf = ctypes.create_string_buffer(max(1, rlen))
-        arr = _CadBlendExportArrays(
-            u_knot_capacity=u_knots.size,
-            u_knots=u_knots.ctypes.data if u_knots.size else 0,
-            v_knot_capacity=v_knots.size,
-            v_knots=v_knots.ctypes.data if v_knots.size else 0,
-            ctrl_capacity=nctrl,
-            control_points=ctrl_pts.ctypes.data if nctrl else 0,
-            weights=weights.ctypes.data if nctrl else 0,
-            rail1_knot_capacity=r1k.size,
-            rail1_knots=r1k.ctypes.data if r1k.size else 0,
-            rail1_ctrl_capacity=r1c,
-            rail1_ctrl_3d=r1_3d.ctypes.data if r1c else 0,
-            rail1_ctrl_uv=r1_uv.ctypes.data if r1c else 0,
-            rail2_knot_capacity=r2k.size,
-            rail2_knots=r2k.ctypes.data if r2k.size else 0,
-            rail2_ctrl_capacity=r2c,
-            rail2_ctrl_3d=r2_3d.ctypes.data if r2c else 0,
-            rail2_ctrl_uv=r2_uv.ctypes.data if r2c else 0,
-            spine_knot_capacity=spk.size,
-            spine_knots=spk.ctypes.data if spk.size else 0,
-            spine_ctrl_capacity=spc,
-            spine_ctrl_3d=sp_3d.ctypes.data if spc else 0,
-            sample_capacity=nsamp,
-            samples=samples.ctypes.data if nsamp else 0,
-            reason_capacity=rlen,
-            reason=ctypes.addressof(reason_buf) if rlen else 0,
-        )
-        _raise_for_call(
-            library["phx_mc_cad_blend_export"](handle, ctypes.byref(arr)),
-            "cad_blend_export",
-        )
-        return NativeBlendResult(
-            status=int(summary.status),
-            reason=reason_buf.raw[:rlen].decode("utf-8", errors="replace"),
-            failure_s=float(summary.failure_s),
-            regularity_certified=bool(summary.regularity_certified),
-            non_self_intersection_certified=bool(summary.non_self_intersection_certified),
-            u_degree=int(summary.u_degree),
-            v_degree=int(summary.v_degree),
-            num_u=nu,
-            num_v=nv,
-            u_knots=u_knots,
-            v_knots=v_knots,
-            control_points=ctrl_pts,
-            weights=weights,
-            rail1_degree=int(summary.rail1_degree),
-            rail1_knots=r1k,
-            rail1_ctrl_3d=r1_3d,
-            rail1_ctrl_uv=r1_uv,
-            rail2_degree=int(summary.rail2_degree),
-            rail2_knots=r2k,
-            rail2_ctrl_3d=r2_3d,
-            rail2_ctrl_uv=r2_uv,
-            spine_degree=int(summary.spine_degree),
-            spine_knots=spk,
-            spine_ctrl_3d=sp_3d,
-            samples=samples,
-            certified_position_bound=float(summary.certified_position_bound),
-            certified_g1_angle_bound=float(summary.certified_g1_angle_bound),
-            certified_g2_curvature_bound=float(summary.certified_g2_curvature_bound),
-            max_radius_curvature_product=float(summary.max_radius_curvature_product),
-            minimum_jacobian_lower_bound=float(summary.minimum_jacobian_lower_bound),
-        )
+        return _export_blend_result(library, handle, summary)
     finally:
         if handle.value:
             library["phx_mc_cad_blend_free"](handle)

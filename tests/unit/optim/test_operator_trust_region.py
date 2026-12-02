@@ -50,7 +50,7 @@ class _NoMaterializeSelfAdjoint(la.AbstractLinearOperator):
         raise AssertionError("Trust-region solve must remain matrix-free.")
 
 
-def test_operator_trust_region_scenario_1() -> None:
+def test_steihaug_toint_recovers_interior_newton_step_without_materialization() -> None:
     operator = _NoMaterializeSelfAdjoint(jnp.asarray([2.0, 4.0]))
     result = opt.solve_trust_region_subproblem(
         opt.TrustRegionQuadraticProblem(
@@ -65,6 +65,9 @@ def test_operator_trust_region_scenario_1() -> None:
     assert jnp.allclose(result.step, jnp.ones((2,)), atol=1e-8)
     assert float(result.diagnostics.predicted_reduction) == pytest.approx(3.0)
     assert not bool(result.diagnostics.boundary_hit)
+
+
+def test_steihaug_toint_reports_boundary_and_negative_curvature() -> None:
     positive = _NoMaterializeSelfAdjoint(jnp.asarray([1.0, 1.0]))
     boundary = opt.solve_trust_region_subproblem(
         opt.TrustRegionQuadraticProblem(
@@ -87,6 +90,9 @@ def test_operator_trust_region_scenario_1() -> None:
     assert negative.status == int(opt.TrustRegionSubproblemStatus.NEGATIVE_CURVATURE)
     assert bool(negative.diagnostics.negative_curvature)
     assert float(jnp.linalg.norm(negative.step)) == pytest.approx(1.0)
+
+
+def test_matrix_free_newton_trust_region_has_no_dense_dimension_cap() -> None:
     size = 1024
     target = jnp.ones((size,))
     problem = opt.MinimizationProblem(
@@ -105,6 +111,9 @@ def test_operator_trust_region_scenario_1() -> None:
     assert jnp.allclose(result.parameters, target)
     assert result.provenance.method == "newton-trust-region/steihaug-toint"
     assert int(result.diagnostics.hvp_evaluations) > 0
+
+
+def test_dense_dogleg_remains_an_explicit_small_system_method() -> None:
     problem = opt.MinimizationProblem(
         lambda parameters, _: 0.5 * jnp.sum((parameters - 1.0) ** 2)
     )
@@ -126,7 +135,7 @@ def _optimization_termination(maximum_steps: Any = 30) -> Any:
     )
 
 
-def test_operator_trust_region_scenario_2() -> None:
+def test_bounded_newton_trust_region_preserves_active_bounds() -> None:
     problem = opt.MinimizationProblem(
         lambda parameters, target: 0.5 * jnp.sum((parameters - target) ** 2),
         bounds=opt.Bounds(0.0, 1.0),
@@ -145,6 +154,9 @@ def test_operator_trust_region_scenario_2() -> None:
     assert float(result.diagnostics.primal_feasibility) == 0.0
     assert result.provenance.globalization == "projected-trust-region"
     assert int(result.diagnostics.active_constraints) == 2
+
+
+def test_unbounded_least_squares_method_rejects_declared_bounds() -> None:
     problem = opt.NonlinearLeastSquaresProblem(
         lambda parameters, target: parameters - target,
         bounds=opt.Bounds(0.0, 1.0),

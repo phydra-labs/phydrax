@@ -48,7 +48,7 @@ def _context() -> Any:
     return background, growth, power
 
 
-def test_cosmology_halo_models_scenario_1() -> None:
+def test_smooth_collapse_and_calibrated_halo_triplet() -> None:
     background, growth, power = _context()
     collapse = cosmology.SmoothComponentSphericalCollapsePlan(
         steps=256, bisection_iterations=32
@@ -67,6 +67,9 @@ def test_cosmology_halo_models_scenario_1() -> None:
     assert bool(triplet.successful)
     assert jnp.all(triplet.mass_function_dndlnm >= 0.0)
     assert jnp.all(triplet.concentration > 0.0)
+
+
+def test_halo_model_catalog_and_zheng_expectation() -> None:
     background, _, power = _context()
     variance = cosmology.LinearVariancePlan(1.0)
     triplet = cosmology.TinkerDuffy200mPlan(

@@ -101,7 +101,7 @@ def _kelvin_voigt_dynamics(*, gravity: Any = None, plan: Any = None) -> Any:
     return reduction, dynamics
 
 
-def test_reduced_rod_dynamics_scenario_1() -> None:
+def test_reduced_rod_dynamics_matches_spatial_action_reference() -> None:
     reduction = _spatial_reduction()
     dynamics = prepare_reduced_rod_dynamics(reduction)
     passive = dynamics.initialize_material_control()
@@ -186,6 +186,9 @@ def test_reduced_rod_dynamics_scenario_1() -> None:
         assert jnp.allclose(evaluation.forces.kelvin_voigt_effort, 0.0, atol=2.0e-7)
         assert evaluation.stretch_shear_material_result.evidence.valid
         assert evaluation.bend_twist_material_result.evidence.valid
+
+
+def test_reduced_rod_mass_and_inverse_mass_satisfy_effort_pairing() -> None:
     reduction = _spatial_reduction()
     dynamics = prepare_reduced_rod_dynamics(reduction)
     coefficients = jnp.asarray(
@@ -221,7 +224,7 @@ def test_reduced_rod_dynamics_scenario_1() -> None:
     assert inverse.solve_evidence.valid
 
 
-def test_reduced_rod_dynamics_scenario_2() -> None:
+def test_fused_actions_match_dense_ad_authority_and_forward_inverse_roundtrip() -> None:
     reduction, dynamics = _kelvin_voigt_dynamics()
     state = ReducedRodState(
         jnp.asarray((0.04, -0.03, 0.02, 0.025, -0.015, 0.01), dtype=jnp.float32),
@@ -278,6 +281,9 @@ def test_reduced_rod_dynamics_scenario_2() -> None:
     assert forward.solve_evidence.valid
     assert forward.valid
     assert inverse.valid
+
+
+def test_gravity_native_and_direct_load_ledgers_preserve_effort_and_power() -> None:
     gravity_vector = jnp.asarray((0.0, -9.81, 0.4), dtype=jnp.float32)
     reduction, dynamics = _kelvin_voigt_dynamics(gravity=gravity_vector)
     state = ReducedRodState(
@@ -347,6 +353,9 @@ def test_reduced_rod_dynamics_scenario_2() -> None:
     assert jnp.allclose(ledger.effort_for_channel("actuation"), direct_value, atol=2.0e-6)
     assert ledger.power_valid
     assert ledger.valid
+
+
+def test_mass_evidence_fails_closed_for_condition_pivot_and_nonfinite_inputs() -> None:
     reduction = _spatial_reduction()
     condition_plan = ReducedRodDenseCholeskyPlan(
         condition_limit=1.000001,

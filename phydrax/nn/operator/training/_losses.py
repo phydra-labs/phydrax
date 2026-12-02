@@ -336,8 +336,7 @@ class CochainResidualLoss(AbstractOperatorLossTerm):
         if task_field is not None:
             if not task_field.is_source:
                 raise ValueError(f"Task field {binding.field!r} is not a source field.")
-            assert task_field.source_name is not None
-            actual_name = task_field.source_name
+            actual_name = task_field._source_binding()
         samples = batch.function_input(actual_name)
         if samples.values is None:
             raise ValueError(f"Source field {actual_name!r} has no sampled values.")
@@ -362,7 +361,7 @@ class CochainResidualLoss(AbstractOperatorLossTerm):
         if task is not None and not isinstance(task, OperatorTask):
             raise TypeError("Operator loss context task must be an OperatorTask.")
 
-        reference_samples = None
+        reference_topology = None
         reference_fingerprint = None
         full_fields: dict[str, Array] = {}
         coverage_by_input: dict[str, Array] = {}
@@ -386,7 +385,7 @@ class CochainResidualLoss(AbstractOperatorLossTerm):
             fingerprint = topology.graph_fingerprint
             if reference_fingerprint is None:
                 reference_fingerprint = fingerprint
-                reference_samples = samples
+                reference_topology = topology
             elif fingerprint != reference_fingerprint:
                 raise ValueError(
                     "Cochain residual inputs do not share one canonical topology."
@@ -412,11 +411,10 @@ class CochainResidualLoss(AbstractOperatorLossTerm):
                 case_shape=physical_batch.case_shape,
             )
 
-        if reference_samples is None:
+        if reference_topology is None:
             raise ValueError("Cochain residual loss has no bound input samples.")
-        assert reference_samples.topology is not None
         topology = broadcast_operator_topology(
-            reference_samples.topology,
+            reference_topology,
             physical_batch.case_shape,
         )
         graph = topology.graph

@@ -20,7 +20,7 @@ from phydrax.operators.differential._stochastic_estimators import (
 )
 
 
-def test_randomized_estimators_scenario_1() -> None:
+def test_raw_trace_samples_reduce_to_the_existing_estimate_and_replay() -> None:
     state = jnp.asarray([0.2, -0.3, 0.7])
     matrix = jnp.asarray([[1.0, 0.4, -0.2], [0.4, 2.0, 0.3], [-0.2, 0.3, 0.8]])
     function = lambda value: value[0] ** 4 + value[1] ** 2 + 3.0 * value[2] ** 2
@@ -50,12 +50,18 @@ def test_randomized_estimators_scenario_1() -> None:
     assert jnp.array_equal(samples.standard_error, estimate.standard_error)
     assert jnp.array_equal(samples.estimate().value, estimate.value)
     assert jnp.array_equal(samples.dependence_ids, jnp.arange(512))
+
+
+def test_raw_sample_contract_rejects_vector_field_shape_mismatch() -> None:
     with pytest.raises(ValueError, match="preserve"):
         stochastic_divergence_samples(
             lambda value: jnp.sum(value),
             jnp.ones((3,)),
             jr.key(1),
         )
+
+
+def test_divergence_samples_use_jvps_and_match_linear_trace_in_expectation() -> None:
     dimension = 100
     diagonal = jnp.linspace(0.2, 1.2, dimension)
     state = jnp.linspace(-1.0, 1.0, dimension)
@@ -69,6 +75,9 @@ def test_randomized_estimators_scenario_1() -> None:
     assert samples.values.shape == (64,)
     assert jnp.allclose(samples.mean, jnp.sum(diagonal))
     assert jnp.allclose(samples.standard_error, 0.0)
+
+
+def test_uniform_dimension_sum_is_unbiased_and_full_subset_is_exact() -> None:
     contributions = jnp.linspace(0.1, 2.0, 40)
     policy = DimensionSamplingPolicy(40, 12)
     samples = dimension_sum_samples(
@@ -115,7 +124,7 @@ def test_probe_standard_error_and_parameter_gradient_have_expected_behavior() ->
     assert jnp.isfinite(gradient)
 
 
-def test_randomized_estimators_scenario_2() -> None:
+def test_importance_dimension_sampling_uses_inverse_probability_weights() -> None:
     contributions = jnp.asarray([1.0, 2.0, 4.0, 8.0])
     probabilities = contributions / jnp.sum(contributions)
     samples = dimension_sum_samples(
@@ -133,6 +142,11 @@ def test_randomized_estimators_scenario_2() -> None:
     assert jnp.allclose(samples.values, jnp.sum(contributions))
     assert jnp.allclose(samples.mean, jnp.sum(contributions))
     assert jnp.allclose(samples.standard_error, 0.0)
+
+
+def test_coordinate_laplacian_samples_scale_to_dimension_1000_without_dense_hessian() -> (
+    None
+):
     dimension = 1000
     state = jnp.linspace(-1.0, 1.0, dimension)
     coefficients = jnp.linspace(0.5, 1.5, dimension)

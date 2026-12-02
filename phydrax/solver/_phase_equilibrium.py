@@ -125,7 +125,7 @@ class TPDSearchPlan(StrictModule):
         feed_log_activity = jnp.log(jnp.maximum(feed, jnp.finfo(feed.dtype).tiny)) + (
             reference.log_fugacity_coefficient
         )
-        starts = _tpd_starts(
+        start_array = _tpd_starts(
             _peng_robinson_residual(self.thermodynamics),
             temperature_value,
             pressure_value,
@@ -136,7 +136,6 @@ class TPDSearchPlan(StrictModule):
         best_root = reference_index
         best_stationarity = jnp.asarray(0.0, dtype=feed.dtype)
 
-        start_array = jnp.stack(starts)
         for dense in (True, False):
 
             def objective(logits: Array, _: object, dense: bool = dense) -> Array:
@@ -553,17 +552,23 @@ def _tpd_starts(
     temperature: Array,
     pressure: Array,
     feed: Array,
-) -> tuple[Array, ...]:
+) -> Array:
     tiny = jnp.finfo(feed.dtype).tiny
     wilson = _wilson_k(residual, temperature, pressure)
-    starts = [jnp.log(jnp.maximum(feed, tiny))]
-    starts.append(jnp.log(jnp.maximum(feed * wilson, tiny)))
-    starts.append(jnp.log(jnp.maximum(feed / wilson, tiny)))
-    for index in range(feed.shape[0]):
-        enriched = jnp.full_like(feed, 1.0e-6)
-        enriched = enriched.at[index].set(1.0)
-        starts.append(jnp.log(enriched / jnp.sum(enriched)))
-    return tuple(starts)
+    wilson_starts = (
+        jnp.log(jnp.maximum(feed, tiny)),
+        jnp.log(jnp.maximum(feed * wilson, tiny)),
+        jnp.log(jnp.maximum(feed / wilson, tiny)),
+    )
+
+    def enriched_start(index: Array) -> Array:
+        enriched = jnp.full_like(feed, 1.0e-6).at[index].set(1.0)
+        return jnp.log(enriched / jnp.sum(enriched))
+
+    enriched_starts = jax.vmap(enriched_start)(jnp.arange(feed.shape[0], dtype=jnp.int32))
+    # First-minimum tie-breaking relies on keeping the feed and Wilson starts
+    # ahead of the component starts, in their original order.
+    return jnp.concatenate((jnp.stack(wilson_starts), enriched_starts))
 
 
 def _rachford_rice(feed: Array, equilibrium_ratio: Array) -> Array:

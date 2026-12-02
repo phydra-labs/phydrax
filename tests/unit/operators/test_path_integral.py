@@ -13,7 +13,7 @@ import pytest
 import phydrax as phx
 
 
-def test_path_integral_scenario_1() -> None:
+def test_path_discretization_uniform_grid_and_validation() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(-1.0, 2.0, 6, role="path")
 
     assert slicing.num_nodes == 7
@@ -28,6 +28,9 @@ def test_path_integral_scenario_1() -> None:
         phx.discretization.TemporalMesh.uniform(0.0, 1.0, 2.5, role="path")
     with pytest.raises(ValueError, match="bounds"):
         phx.discretization.TemporalMesh.uniform(1.0, 1.0, 4, role="path")
+
+
+def test_brownian_bridge_exact_endpoints_and_covariance() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(0.0, 1.0, 2, role="path")
     x0 = jnp.array([-0.2])
     x1 = jnp.array([0.4])
@@ -46,6 +49,9 @@ def test_path_integral_scenario_1() -> None:
     midpoint_fluctuation = paths[:, 1, 0] - 0.5 * (x0[0] + x1[0])
     assert jnp.abs(jnp.mean(midpoint_fluctuation)) < 1e-2
     assert jnp.allclose(jnp.var(midpoint_fluctuation), 0.25, atol=1e-2, rtol=0.0)
+
+
+def test_discrete_euclidean_action_matches_midpoint_formula() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(0.0, 1.0, 2, role="path")
     paths = jnp.array([[[0.0], [1.0], [0.0]]])
     potential = lambda q, t: q[0] ** 2
@@ -68,7 +74,7 @@ def test_path_integral_scenario_1() -> None:
     assert jnp.allclose(action, jnp.array([4.25]))
 
 
-def test_path_integral_scenario_2() -> None:
+def test_euclidean_action_rejects_complex_potential() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(0.0, 1.0, 2, role="path")
     paths = jnp.zeros((3, 3, 1))
 
@@ -78,6 +84,9 @@ def test_path_integral_scenario_2() -> None:
             lambda q, t: 1.0j * q[0],
             slicing=slicing,
         )
+
+
+def test_euclidean_estimate_is_seeded_and_reports_diagnostics() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(0.0, 1.0, 16, role="path")
     potential = lambda q, t: 0.5 * q[0] ** 2
 
@@ -121,6 +130,9 @@ def test_path_integral_scenario_2() -> None:
     assert estimate_a.standard_error < small_estimate.standard_error
     assert 0.0 < estimate_a.effective_sample_size <= 1024.0
     assert jnp.isfinite(estimate_a.log_mean_weight)
+
+
+def test_euclidean_log_weight_reduction_stays_stable_at_large_scale() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(0.0, 1.0, 4, role="path")
     estimate = phx.operators.euclidean_kernel(
         lambda q, t: -500.0,
@@ -136,6 +148,9 @@ def test_path_integral_scenario_2() -> None:
     assert jnp.allclose(estimate.log_mean_weight, 500.0)
     assert jnp.allclose(estimate.standard_error, 0.0, atol=1e-12)
     assert jnp.allclose(estimate.effective_sample_size, 64.0)
+
+
+def test_diffusion_from_zero_noise_matches_euler_drift() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(0.0, 1.0, 4, role="path")
     noise = jnp.zeros((2, 4, 1))
     paths = phx.operators.diffusion_paths_from_noise(
@@ -149,6 +164,9 @@ def test_path_integral_scenario_2() -> None:
     expected = (1.0 - float(slicing.dt)) ** jnp.arange(5)
     assert paths.shape == (2, 5, 1)
     assert jnp.allclose(paths[..., 0], jnp.broadcast_to(expected, (2, 5)))
+
+
+def test_first_exit_uses_discrete_crossing_and_survival_sentinel() -> None:
     slicing = phx.discretization.TemporalMesh.uniform(0.0, 1.0, 2, role="path")
     paths = jnp.array(
         [

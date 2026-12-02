@@ -1943,7 +1943,10 @@ class ObservationRecord:
     @property
     def valid_mask(self) -> np.ndarray:
         mask = self.field.valid_mask
-        assert mask is not None
+        if mask is None:
+            raise RuntimeError(
+                "An observation field must carry its materialized validity mask."
+            )
         return mask
 
     @property

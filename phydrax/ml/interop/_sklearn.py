@@ -608,7 +608,11 @@ def _convert_simple_imputer(
 def _categorical_bank(
     snapshot: _Snapshot, categories: Any, count: int, /
 ) -> tuple[Array, Array, tuple[int, ...], tuple[tuple[object, ...], ...]]:
-    if not isinstance(categories, (list, tuple)) or len(categories) != count:
+    if (
+        not isinstance(categories, (list, tuple))
+        or not categories
+        or len(categories) != count
+    ):
         raise ConversionError(
             "categories_ must contain one vocabulary per input feature."
         )
@@ -637,8 +641,7 @@ def _categorical_bank(
         arrays.append(array)
         vocabularies.append(vocabulary)
     capacity = max(array.shape[0] for array in arrays)
-    assert dtype is not None
-    bank = np.zeros((count, capacity), dtype=dtype)
+    bank = np.zeros((count, capacity), dtype=arrays[0].dtype)
     valid = np.zeros((count, capacity), dtype=np.bool_)
     offsets = [0]
     for feature, array in enumerate(arrays):

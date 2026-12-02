@@ -558,10 +558,9 @@ def fit_variational_kinetic_model(
         },
     )
 
-    def save(committed: TrainingKernelState) -> None:
-        assert checkpoint is not None
+    def save(destination: Path, committed: TrainingKernelState, /) -> None:
         save_training_checkpoint(
-            checkpoint,
+            destination,
             build_training_checkpoint(kernel, committed, selection=controller.progress),
             controller.selected(current),
             format=_CHECKPOINT_FORMAT,
@@ -630,12 +629,12 @@ def fit_variational_kinetic_model(
         if checkpoint is not None and (
             step % cadence == 0 or should_stop or step == policy_.maximum_steps
         ):
-            save(committed)
+            save(checkpoint, committed)
             controller.emit(TrainingIterationKind.CHECKPOINT, metrics={"step": step})
         if should_stop:
             break
     if checkpoint is not None:
-        save(committed)
+        save(checkpoint, committed)
         controller.emit(
             TrainingIterationKind.CHECKPOINT,
             metrics={"step": controller.progress.update_step},
@@ -645,42 +644,9 @@ def fit_variational_kinetic_model(
         metrics={"completed_steps": controller.progress.update_step},
     )
     selected = controller.selected(current)
-    encoded_library = ModelFeatureLibrary(
-        selected,
-        data.state_layout,
-        model_id=identifier,
-        base=library,
+    encoded_library, kinetics, coordinate_model = _fit_selected_kinetic_coordinates(
+        selected, data, library, identifier, policy_, lag, n_modes, weighting
     )
-    if policy_.reversible:
-        kinetics: VAMPResult | VACResult = fit_vac(
-            data,
-            encoded_library,
-            lag=lag,
-            n_modes=n_modes,
-            regularization=policy_.regularization,
-            weighting=weighting,
-        )
-    else:
-        kinetics = fit_vamp(
-            data,
-            encoded_library,
-            lag=lag,
-            n_modes=n_modes,
-            regularization=policy_.regularization,
-            weighting=weighting,
-        )
-    if isinstance(kinetics, VAMPResult):
-        coordinate_model = VariationalCoordinateModel(
-            selected,
-            kinetics.model.source_mean,
-            kinetics.model.source_rotations,
-        )
-    else:
-        coordinate_model = VariationalCoordinateModel(
-            selected,
-            kinetics.mean,
-            kinetics.components,
-        )
     history = VariationalKineticFitHistory(
         steps=jnp.asarray(steps, dtype=jnp.int32),
         training_scores=jnp.asarray(training_scores),
@@ -720,6 +686,45 @@ def fit_variational_kinetic_model(
         policy_id=policy_.policy_id,
         result_id=result_id,
     )
+
+
+def _fit_selected_kinetic_coordinates(
+    selected: AbstractArrayModel,
+    data: TrajectoryData,
+    library: AbstractFeatureLibrary | None,
+    identifier: str,
+    policy: VariationalKineticTrainingPolicy,
+    lag: int,
+    n_modes: int,
+    weighting: LaggedPairWeighting,
+    /,
+) -> tuple[ModelFeatureLibrary, VAMPResult | VACResult, VariationalCoordinateModel]:
+    encoded = ModelFeatureLibrary(
+        selected, data.state_layout, model_id=identifier, base=library
+    )
+    if policy.reversible:
+        vac = fit_vac(
+            data,
+            encoded,
+            lag=lag,
+            n_modes=n_modes,
+            regularization=policy.regularization,
+            weighting=weighting,
+        )
+        coordinates = VariationalCoordinateModel(selected, vac.mean, vac.components)
+        return encoded, vac, coordinates
+    vamp = fit_vamp(
+        data,
+        encoded,
+        lag=lag,
+        n_modes=n_modes,
+        regularization=policy.regularization,
+        weighting=weighting,
+    )
+    coordinates = VariationalCoordinateModel(
+        selected, vamp.model.source_mean, vamp.model.source_rotations
+    )
+    return encoded, vamp, coordinates
 
 
 __all__ = [

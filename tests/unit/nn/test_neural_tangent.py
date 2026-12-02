@@ -9,7 +9,7 @@ from phydrax.solver._functional_run import partition_functional_parameters
 from phydrax.solver._functional_surrogate import prepare_functional_update
 
 
-def test_neural_tangent_scenario_1() -> None:
+def test_empirical_ntk_matches_linear_analytic_kernel_and_actions() -> None:
     design = jnp.asarray([[1.0, 2.0], [-1.0, 0.5], [0.25, -2.0]])
     parameters = jnp.asarray([0.3, -0.7])
     prepared = phx.nn.neural_tangent.prepare_empirical_ntk(
@@ -30,6 +30,9 @@ def test_neural_tangent_scenario_1() -> None:
     assert jnp.allclose(prepared.kernel.mv(cotangent), expected @ cotangent)
     # ty: ignore[unresolved-attribute]
     assert jnp.allclose(prepared.parameter_gram.mv(tangent), design.T @ design @ tangent)
+
+
+def test_dense_ntk_diagnostics_report_rank_and_spectrum() -> None:
     design = jnp.asarray([[1.0, 0.0], [0.0, 2.0], [1.0, 0.0]])
     prepared = phx.nn.neural_tangent.prepare_empirical_ntk(
         lambda value: design @ value,
@@ -50,6 +53,9 @@ def test_neural_tangent_scenario_1() -> None:
     assert diagnostics.nullity == 1
     assert jnp.allclose(diagnostics.trace, jnp.sum(expected))
     assert bool(diagnostics.finite)
+
+
+def test_matrix_free_ntk_diagnostics_match_diagonal_kernel_moments() -> None:
     design = jnp.diag(jnp.asarray([1.0, 2.0, 3.0]))
     prepared = phx.nn.neural_tangent.prepare_empirical_ntk(
         lambda value: design @ value,
@@ -73,7 +79,7 @@ def test_neural_tangent_scenario_1() -> None:
     assert bool(diagnostics.finite)
 
 
-def test_neural_tangent_scenario_2() -> None:
+def test_cross_ntk_matches_rectangular_jacobian_product() -> None:
     first = jnp.asarray([[1.0, 2.0], [0.5, -1.0]])
     second = jnp.asarray([[3.0, 0.25]])
     point = jnp.asarray([0.2, -0.4])
@@ -90,6 +96,9 @@ def test_neural_tangent_scenario_2() -> None:
         cross.adjoint_mv(jnp.asarray([1.0, -0.5])),
         second @ first.T @ jnp.asarray([1.0, -0.5]),
     )
+
+
+def test_functional_ntk_exposes_measure_weighted_blocks() -> None:
     prepared = phx.solver.prepare_functional_ntk(_functional_solver(), key=jr.key(1))
     full = materialize(
         prepared.kernel,
@@ -102,6 +111,9 @@ def test_neural_tangent_scenario_2() -> None:
     assert first.output_space.size == second.output_space.size == 4
     assert jnp.allclose(jnp.trace(full), 2.0)
     assert prepared.layout.logical_blocks == ((0, "a"), (0, "b"))
+
+
+def test_functional_ntk_keeps_physical_and_surrogate_views_distinct() -> None:
     solver = _functional_solver()
     params, non_trainable = partition_functional_parameters(solver.functions)
     physical = solver.objective.prepare_training(

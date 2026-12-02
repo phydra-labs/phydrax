@@ -19,7 +19,7 @@ def _make_graph(n_nodes: int, n_edges: int | None = None) -> vx.GraphIR:
     )
 
 
-def test_padding_scenario_1() -> None:
+def test_graph_padding_round_trips_and_masks_nodes_edges_and_graphs() -> None:
     graph = _make_graph(3, 3)
     padded = vx.pad_with_graphs(graph, n_node=6, n_edge=5, n_graph=3)
     assert padded.node_mask is not None
@@ -84,6 +84,9 @@ def test_padding_scenario_1() -> None:
         vx.pad_with_graphs(graph, n_node=8, n_edge=8, n_graph=1)
     with pytest.raises(RuntimeError):
         vx.pad_with_graphs(graph, n_node=3, n_edge=5, n_graph=3)
+
+
+def test_dynamic_graph_batching_respects_capacity_and_complete_support() -> None:
     graphs = [_make_graph(2, 2), _make_graph(2, 2), _make_graph(1, 1)]
     batches = list(vx.dynamically_batch(iter(graphs), n_node=6, n_edge=6, n_graph=3))
     assert len(batches) == 2

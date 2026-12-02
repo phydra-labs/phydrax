@@ -853,6 +853,64 @@ def _native_stochastic_delay_solution(
     )
 
 
+def _stochastic_dense_history(
+    solver_state: _RetardedSolverState,
+    final_times: ArrayLike,
+    problem: DelayDifferentialProblem,
+    sample_shape: tuple[int, ...],
+    state_adapter: _PreparedDiffraxStateAdapter,
+    rolling_history: RollingDelayHistory | None,
+    /,
+) -> (
+    _VectorizedDelayDenseInterpolation
+    | DelayDenseInterpolation
+    | _CoordinateDelayInterpolation
+):
+    """Decode native accepted history in public state coordinates."""
+    if sample_shape:
+        return _VectorizedDelayDenseInterpolation(
+            solver_state,
+            jnp.asarray(final_times)[..., 0],
+            problem,
+            sample_shape,
+            state_adapter,
+        )
+    packed_derivative = state_adapter.pack_tangent(
+        jnp.zeros(problem.tangent_shape, dtype=problem.initial_state.dtype),
+        problem.tangent_shape,
+        owner="Initial stochastic delay derivative",
+    )
+    final_time = jnp.asarray(final_times)[0]
+    history = DelayHistoryView(
+        initial_history=_CoordinateDelayHistory(problem.history, state_adapter),
+        initial_derivative=(
+            None
+            if problem.history_derivative is None
+            else _CoordinateDelayDerivative(
+                problem.history_derivative, state_adapter, problem.tangent_shape
+            )
+        ),
+        args=state_adapter.pack_args(problem.args),
+        initial_time=problem.t0,
+        computed_history=solver_state.history,
+        state_shape=state_adapter.backend_shape,
+        derivative_shape=tuple(packed_derivative.shape),
+        geometry=None,
+    )
+    interpolation = DelayDenseInterpolation(
+        history=history,
+        final_time=final_time,
+        lower_time=(
+            rolling_history.retained_interval[0] if rolling_history is not None else None
+        ),
+    )
+    if state_adapter.active:
+        return _CoordinateDelayInterpolation(
+            interpolation, state_adapter, problem.tangent_shape
+        )
+    return interpolation
+
+
 # Retain the certified fixed-step path and its bounded history/event bookkeeping
 # together: stochastic increments, discontinuity order and replay boundaries are
 # part of the numerical law, not interchangeable orchestration steps.
@@ -943,7 +1001,8 @@ def _solve_diffrax_delay_stochastic(
     )
 
     if history_mode == "full":
-        assert max_steps is not None
+        if max_steps is None:
+            raise ValueError("Full delay history requires finite max_steps.")
         resolved_history_capacity = max_steps
         retained_maximum_lag = None
     else:
@@ -1047,54 +1106,14 @@ def _solve_diffrax_delay_stochastic(
     if dense:
         if not isinstance(solver_state, _RetardedSolverState):
             raise RuntimeError("Diffrax did not return stochastic retarded solver state.")
-        if realization.sample_shape:
-            interpolation = _VectorizedDelayDenseInterpolation(
-                solver_state,
-                jnp.asarray(native_times["final"])[..., 0],
-                problem,
-                realization.sample_shape,
-                state_adapter,
-            )
-        else:
-            packed_derivative = state_adapter.pack_tangent(
-                jnp.zeros(problem.tangent_shape, dtype=problem.initial_state.dtype),
-                problem.tangent_shape,
-                owner="Initial stochastic delay derivative",
-            )
-            final_time = jnp.asarray(native_times["final"])[0]
-            history = DelayHistoryView(
-                initial_history=_CoordinateDelayHistory(problem.history, state_adapter),
-                initial_derivative=(
-                    None
-                    if problem.history_derivative is None
-                    else _CoordinateDelayDerivative(
-                        problem.history_derivative,
-                        state_adapter,
-                        problem.tangent_shape,
-                    )
-                ),
-                args=state_adapter.pack_args(problem.args),
-                initial_time=problem.t0,
-                computed_history=solver_state.history,
-                state_shape=state_adapter.backend_shape,
-                derivative_shape=tuple(packed_derivative.shape),
-                geometry=None,
-            )
-            interpolation = DelayDenseInterpolation(
-                history=history,
-                final_time=final_time,
-                lower_time=(
-                    rolling_history.retained_interval[0]
-                    if rolling_history is not None
-                    else None
-                ),
-            )
-            if state_adapter.active:
-                interpolation = _CoordinateDelayInterpolation(
-                    interpolation,
-                    state_adapter,
-                    problem.tangent_shape,
-                )
+        interpolation = _stochastic_dense_history(
+            solver_state,
+            native_times["final"],
+            problem,
+            realization.sample_shape,
+            state_adapter,
+            rolling_history,
+        )
 
     solver_name = type(selected_solver).__name__
     if isinstance(selected_solver, AbstractGeometricSolver):

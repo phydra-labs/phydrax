@@ -5,12 +5,14 @@ from __future__ import annotations
 
 import argparse
 import json
+from dataclasses import dataclass
 from math import comb
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import jax.numpy as jnp
 import numpy as np
+from jax import Array
 from scipy.sparse import csr_matrix
 from scipy.stats import qmc
 
@@ -29,6 +31,16 @@ from benchmarks.meshfree_scaling import (
     MeshfreeConfig,
     PhaseRecorder,
 )
+
+
+if TYPE_CHECKING:
+    from phydrax.discretization import PreparedPointCloudDiscretization
+    from phydrax.discretization.meshfree import PreparedMeshfreeHierarchy
+    from phydrax.linalg import (
+        AbstractPreconditionerBuilder,
+        DiagonalLinearOperator,
+        PreparedSparseAssembly,
+    )
 
 
 # The dissipative GMLS form Dᵀ M D on stratified clouds has oscillatory
@@ -71,6 +83,137 @@ def dirichlet_cube_cloud(
     return points, np.arange(capacity) < count
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedProviderMeasurement:
+    capacity: int
+    config: MeshfreeConfig
+    assembled: PreparedSparseAssembly
+    cloud: PreparedPointCloudDiscretization
+    free: DiagonalLinearOperator
+    fixed: DiagonalLinearOperator
+    hierarchy: PreparedMeshfreeHierarchy
+    matrix: csr_matrix
+    expected: np.ndarray
+    rhs: Array
+
+    def measure(
+        self, provider: str, builder: AbstractPreconditionerBuilder, /
+    ) -> dict[str, Any]:
+        from phydrax.discretization import PointDiffusionOperator
+        from phydrax.linalg import (
+            FailurePolicy,
+            GMRES,
+            LinearDerivativeSolvePolicy,
+            LinearSolvePolicy,
+            LinearSystem,
+            PreconditioningPolicy,
+            prepare,
+            refresh,
+            refresh_sparse_assembly,
+            solve,
+            TolerancePolicy,
+        )
+
+        capacity, config = self.capacity, self.config
+        cloud, assembled, hierarchy = self.cloud, self.assembled, self.hierarchy
+        free, fixed, matrix = self.free, self.fixed, self.matrix
+        rhs, expected = self.rhs, self.expected
+        operator = assembled.operator
+        recorder = PhaseRecorder()
+        policy = LinearSolvePolicy(
+            GMRES(restart=min(40, capacity)),
+            tolerance=TolerancePolicy(relative=1e-8, absolute=1e-10, max_steps=1000),
+            derivative_solve=LinearDerivativeSolvePolicy(maximum_steps=1000),
+            failure=FailurePolicy("error"),
+            preconditioning=PreconditioningPolicy(builder, refresh="numeric"),
+        )
+        prepared = recorder.run(
+            "hierarchy",
+            lambda: prepare(LinearSystem(operator), policy),
+            scope="native-solver-preconditioner-setup",
+        )
+        result, execution = recorder.compiled_action(
+            lambda source: solve(prepared, source).value,
+            rhs,
+            budget_bytes=config.resource_bytes,
+            repeats=config.repeats,
+            scope=provider,
+        )
+        actual = np.asarray(result)
+        full_result = recorder.run(
+            "solve", lambda: solve(prepared, rhs), scope="diagnostic eager solve"
+        )
+        relative_residual = float(
+            np.linalg.norm(matrix @ actual - np.asarray(rhs))
+            / np.linalg.norm(np.asarray(rhs))
+        )
+        if not bool(np.asarray(full_result.successful)) or relative_residual > 1e-5:
+            raise AssertionError(
+                f"{provider} failed independent fine-system residual: {relative_residual}"
+            )
+        refreshed_diffusion = PointDiffusionOperator(cloud, 1.1, form="dissipative")
+        refreshed_fine = free @ refreshed_diffusion.stiffness() @ free + fixed
+        refreshed_assembly = recorder.run(
+            "assembly",
+            lambda: refresh_sparse_assembly(assembled, refreshed_fine),
+            scope="numeric assembly refresh",
+        )
+        updated = recorder.run(
+            "numeric-refresh",
+            lambda: refresh(prepared, LinearSystem(refreshed_assembly.operator)),
+        )
+        refreshed_storage = refreshed_assembly.operator.sparse_storage()
+        refreshed_matrix = csr_matrix(
+            (
+                np.asarray(refreshed_storage.values),
+                np.asarray(refreshed_storage.indices),
+                np.asarray(refreshed_storage.indptr),
+            ),
+            shape=(capacity, capacity),
+        )
+        refreshed_rhs = jnp.asarray(refreshed_matrix @ expected)
+        refreshed_result = recorder.run(
+            "solve", lambda: solve(updated, refreshed_rhs), scope="refreshed solve"
+        )
+        refreshed_residual = float(
+            np.linalg.norm(
+                refreshed_matrix @ np.asarray(refreshed_result.value)
+                - np.asarray(refreshed_rhs)
+            )
+            / np.linalg.norm(np.asarray(refreshed_rhs))
+        )
+        if not bool(np.asarray(refreshed_result.successful)) or refreshed_residual > 1e-5:
+            raise AssertionError(
+                f"{provider} numeric refresh failed independent fine-system residual."
+            )
+        retained = logical_array_bytes((cloud, assembled, hierarchy, prepared, updated))
+        if retained > min(config.working_set_bytes, config.resource_bytes):
+            raise DeclaredCapacityRefusal(
+                f"{provider} retained arrays exceed requested working-set/resource budget."
+            )
+        return {
+            "provider": provider,
+            "status": "measured",
+            "phases": recorder.record(),
+            **execution,
+            "relative_residual": relative_residual,
+            "solution_error": float(np.max(np.abs(actual - expected))),
+            "iterations": int(np.asarray(full_result.diagnostics.iterations)),
+            "matvec_count": int(np.asarray(full_result.diagnostics.matvec_count)),
+            "independent_derivative_solve_policy": {
+                "route": "krylov",
+                "maximum_steps": 1000,
+                "relative_tolerance": 1e-8,
+                "absolute_tolerance": 1e-10,
+            },
+            "retained_bytes": retained,
+            "refreshed_relative_residual": refreshed_residual,
+            "refreshed_iterations": int(
+                np.asarray(refreshed_result.diagnostics.iterations)
+            ),
+        }
+
+
 def measure_capacity(
     capacity: int, seed: int, config: MeshfreeConfig, /
 ) -> dict[str, Any]:
@@ -82,27 +225,15 @@ def measure_capacity(
         MeshfreeHierarchyPlan,
     )
     from phydrax.linalg import (
-        AbstractPreconditionerBuilder,
         ArraySpace,
         DiagonalLinearOperator,
-        FailurePolicy,
         GaussSeidelPreconditionerBuilder,
-        GMRES,
         ILUPreconditionerBuilder,
-        LinearDerivativeSolvePolicy,
-        LinearSolvePolicy,
-        LinearSystem,
         plan_sparse_assembly,
-        PreconditioningPolicy,
-        prepare,
         prepare_sparse_assembly,
-        refresh,
-        refresh_sparse_assembly,
         SmoothedAggregationHierarchyBuilder,
         SmoothedAggregationPolicy,
-        solve,
         SparseAssemblyPolicy,
-        TolerancePolicy,
     )
 
     basis = comb(config.dimension + _STENCIL_DEGREE, _STENCIL_DEGREE)
@@ -204,107 +335,14 @@ def measure_capacity(
         ),
     )
 
-    def measure_provider(
-        provider: str, builder: AbstractPreconditionerBuilder
-    ) -> dict[str, Any]:
-        recorder = PhaseRecorder()
-        policy = LinearSolvePolicy(
-            GMRES(restart=min(40, capacity)),
-            tolerance=TolerancePolicy(relative=1e-8, absolute=1e-10, max_steps=1000),
-            derivative_solve=LinearDerivativeSolvePolicy(maximum_steps=1000),
-            failure=FailurePolicy("error"),
-            preconditioning=PreconditioningPolicy(builder, refresh="numeric"),
-        )
-        prepared = recorder.run(
-            "hierarchy",
-            lambda: prepare(LinearSystem(operator), policy),
-            scope="native-solver-preconditioner-setup",
-        )
-        result, execution = recorder.compiled_action(
-            lambda source: solve(prepared, source).value,
-            rhs,
-            budget_bytes=config.resource_bytes,
-            repeats=config.repeats,
-            scope=provider,
-        )
-        actual = np.asarray(result)
-        full_result = recorder.run(
-            "solve", lambda: solve(prepared, rhs), scope="diagnostic eager solve"
-        )
-        relative_residual = float(
-            np.linalg.norm(matrix @ actual - np.asarray(rhs))
-            / np.linalg.norm(np.asarray(rhs))
-        )
-        if not bool(np.asarray(full_result.successful)) or relative_residual > 1e-5:
-            raise AssertionError(
-                f"{provider} failed independent fine-system residual: {relative_residual}"
-            )
-        refreshed_diffusion = PointDiffusionOperator(cloud, 1.1, form="dissipative")
-        refreshed_fine = free @ refreshed_diffusion.stiffness() @ free + fixed
-        refreshed_assembly = recorder.run(
-            "assembly",
-            lambda: refresh_sparse_assembly(assembled, refreshed_fine),
-            scope="numeric assembly refresh",
-        )
-        updated = recorder.run(
-            "numeric-refresh",
-            lambda: refresh(prepared, LinearSystem(refreshed_assembly.operator)),
-        )
-        refreshed_storage = refreshed_assembly.operator.sparse_storage()
-        refreshed_matrix = csr_matrix(
-            (
-                np.asarray(refreshed_storage.values),
-                np.asarray(refreshed_storage.indices),
-                np.asarray(refreshed_storage.indptr),
-            ),
-            shape=(capacity, capacity),
-        )
-        refreshed_rhs = jnp.asarray(refreshed_matrix @ expected)
-        refreshed_result = recorder.run(
-            "solve", lambda: solve(updated, refreshed_rhs), scope="refreshed solve"
-        )
-        refreshed_residual = float(
-            np.linalg.norm(
-                refreshed_matrix @ np.asarray(refreshed_result.value)
-                - np.asarray(refreshed_rhs)
-            )
-            / np.linalg.norm(np.asarray(refreshed_rhs))
-        )
-        if not bool(np.asarray(refreshed_result.successful)) or refreshed_residual > 1e-5:
-            raise AssertionError(
-                f"{provider} numeric refresh failed independent fine-system residual."
-            )
-        retained = logical_array_bytes((cloud, assembled, hierarchy, prepared, updated))
-        if retained > min(config.working_set_bytes, config.resource_bytes):
-            raise DeclaredCapacityRefusal(
-                f"{provider} retained arrays exceed requested working-set/resource budget."
-            )
-        return {
-            "provider": provider,
-            "status": "measured",
-            "phases": recorder.record(),
-            **execution,
-            "relative_residual": relative_residual,
-            "solution_error": float(np.max(np.abs(actual - expected))),
-            "iterations": int(np.asarray(full_result.diagnostics.iterations)),
-            "matvec_count": int(np.asarray(full_result.diagnostics.matvec_count)),
-            "independent_derivative_solve_policy": {
-                "route": "krylov",
-                "maximum_steps": 1000,
-                "relative_tolerance": 1e-8,
-                "absolute_tolerance": 1e-10,
-            },
-            "retained_bytes": retained,
-            "refreshed_relative_residual": refreshed_residual,
-            "refreshed_iterations": int(
-                np.asarray(refreshed_result.diagnostics.iterations)
-            ),
-        }
+    measurement = _PreparedProviderMeasurement(
+        capacity, config, assembled, cloud, free, fixed, hierarchy, matrix, expected, rhs
+    )
 
     solvers: list[dict[str, Any]] = []
     for provider, builder in sources:
         try:
-            solvers.append(measure_provider(provider, builder))
+            solvers.append(measurement.measure(provider, builder))
         except DeclaredCapacityRefusal:
             raise
         except Exception as error:  # One provider failure is its own row evidence.

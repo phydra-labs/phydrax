@@ -74,7 +74,7 @@ def _assert_model_gradients(model: Any, point: Any) -> None:
     assert jnp.all(jnp.isfinite(intercept_gradient))
 
 
-def test_glm_scenario_1() -> None:
+def test_bernoulli_and_poisson_family_kernels_match_glm_score_equations() -> None:
     for dtype in (jnp.float32, jnp.float64):
         scores = jnp.asarray([[-1.4, 0.2], [0.8, 2.1]], dtype=dtype)
         binary = jnp.asarray([[0.0, 1.0], [1.0, 0.0]], dtype=dtype)
@@ -110,6 +110,9 @@ def test_glm_scenario_1() -> None:
             rtol=3e-7,
             atol=3e-7,
         )
+
+
+def test_one_step_glm_updates_match_weighted_score_equations() -> None:
     features = jnp.array([[2.0]])
     weight = jnp.array([2.0])
     logistic = (
@@ -137,6 +140,11 @@ def test_glm_scenario_1() -> None:
     )
     # ty: ignore[unresolved-attribute]
     assert jnp.allclose(poisson.coefficients, jnp.array([0.8]))
+
+
+def test_zero_weight_samples_do_not_change_weighted_logistic_or_poisson_objectives() -> (
+    None
+):
     features = _features()
     weights = jnp.ones((features.shape[0],)).at[0].set(0.0)
     binary = (features[:, 0] > 0.0).astype(jnp.int32)

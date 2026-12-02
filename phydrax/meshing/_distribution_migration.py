@@ -31,6 +31,7 @@ from ._distribution_forest import (
 
 
 if TYPE_CHECKING:
+    from ..graph._distributed_partition import DistributedWeightedCSRGraph
     from ..graph._partition import GraphPartitionPlan
     from ._assembly import MeshAssembly
     from ._distribution import OwnerLocalGraphPartitionEvidence
@@ -886,6 +887,164 @@ def accept_ownerlocal_migration(
     return prepared.candidate
 
 
+def _periodic_forest_migration_packet(
+    forest: PeriodicSimplexForest,
+    selected: set[int],
+    roots: dict[int, int],
+    ids: np.ndarray,
+    vertex_ids: np.ndarray,
+    cells: dict[str, np.ndarray],
+    vertices: dict[str, np.ndarray],
+    new_cell_owners: np.ndarray,
+    new_vertex_owners: np.ndarray,
+    /,
+) -> dict[str, Any]:
+    """Pack selected whole families and their exact recursively closed vertex ancestry."""
+    records = forest.records
+    cell_rows = np.asarray(
+        [row for row, identifier in enumerate(ids) if roots[int(identifier)] in selected],
+        dtype=np.int64,
+    )
+    used = set(map(int, cells["cells"][cell_rows].reshape(-1)))
+    used.update(map(int, cells["tuples"][cell_rows].reshape(-1)))
+    used.update(
+        int(value) for value in cells["bisection_vertex_ids"][cell_rows] if value >= 0
+    )
+    vertex_row = {int(identifier): row for row, identifier in enumerate(vertex_ids)}
+    pending = list(used)
+    while pending:
+        for parent in vertices["parents"][vertex_row[pending.pop()]]:
+            if parent >= 0 and int(parent) not in used:
+                used.add(int(parent))
+                pending.append(int(parent))
+    vertex_rows = np.asarray(
+        [row for row, identifier in enumerate(vertex_ids) if int(identifier) in used],
+        dtype=np.int64,
+    )
+    edges = np.asarray(records.protected_edge_ids, dtype=np.int64)
+    edges = edges[np.all(np.isin(edges, tuple(used)), axis=1)]
+    return {
+        "cell_ids": ids[cell_rows].tolist(),
+        "cell_owners": new_cell_owners[cell_rows].tolist(),
+        "cells": {name: values[cell_rows].tolist() for name, values in cells.items()},
+        "vertex_ids": vertex_ids[vertex_rows].tolist(),
+        "vertex_owners": new_vertex_owners[vertex_rows].tolist(),
+        "vertices": {
+            name: values[vertex_rows].tolist() for name, values in vertices.items()
+        },
+        "roots": np.asarray(forest.vertex_source_ids)[vertex_rows].tolist(),
+        "windings": np.asarray(forest.vertex_absolute_windings)[vertex_rows].tolist(),
+        "exact": [
+            [
+                [value.numerator, value.denominator]
+                for value in forest.exact_vertex_coordinates[row]
+            ]
+            for row in vertex_rows
+        ],
+        "edges": edges.tolist(),
+    }
+
+
+def _restore_periodic_forest_migration_rows(
+    forest: PeriodicSimplexForest,
+    received: list[dict[str, Any]],
+    cells: dict[str, np.ndarray],
+    vertices: dict[str, np.ndarray],
+    cursors: np.ndarray,
+    target_ids: np.ndarray,
+    rank: int,
+    /,
+) -> PeriodicSimplexForest:
+    """Reconcile exact replicas, restore native dtypes and require the actual target leaf ownership."""
+    records = forest.records
+    cell_bank: dict[int, tuple[Any, ...]] = {}
+    vertex_bank: dict[int, tuple[Any, ...]] = {}
+    edges: set[tuple[int, int]] = set()
+    for value in received:
+        for row, identifier in enumerate(value["cell_ids"]):
+            record = (
+                value["cell_owners"][row],
+                *(value["cells"][name][row] for name in cells),
+            )
+            if identifier in cell_bank and cell_bank[identifier] != record:
+                raise ValueError(
+                    "Migrated live family replicas disagree on cell geometry or ownership."
+                )
+            cell_bank[identifier] = record
+        for row, identifier in enumerate(value["vertex_ids"]):
+            record = (
+                value["vertex_owners"][row],
+                *(value["vertices"][name][row] for name in vertices),
+                value["roots"][row],
+                value["windings"][row],
+                value["exact"][row],
+            )
+            if identifier in vertex_bank and vertex_bank[identifier] != record:
+                differing = [
+                    name
+                    for name, left, right in zip(
+                        ("owner", *vertices, "root", "winding", "exact"),
+                        vertex_bank[identifier],
+                        record,
+                        strict=True,
+                    )
+                    if left != right
+                ]
+                raise ValueError(
+                    f"Migrated live families disagree on vertex {identifier}: {differing}."
+                )
+            vertex_bank[identifier] = record
+        edges.update((int(edge[0]), int(edge[1])) for edge in value["edges"])
+    ordered_cells = sorted(cell_bank)
+    ordered_vertices = sorted(vertex_bank)
+    new_cells = {
+        name: np.asarray(
+            [cell_bank[i][column + 1] for i in ordered_cells], dtype=values.dtype
+        ).reshape((len(ordered_cells), *values.shape[1:]))
+        for column, (name, values) in enumerate(cells.items())
+    }
+    new_vertices = {
+        name: np.asarray(
+            [vertex_bank[i][column + 1] for i in ordered_vertices], dtype=values.dtype
+        ).reshape((len(ordered_vertices), *values.shape[1:]))
+        for column, (name, values) in enumerate(vertices.items())
+    }
+    new_records = SimplexForestRecords(
+        np.asarray(ordered_cells, dtype=np.int64),
+        np.asarray([cell_bank[i][0] for i in ordered_cells], dtype=np.int32),
+        new_cells,
+        np.asarray(ordered_vertices, dtype=np.int64),
+        np.asarray([vertex_bank[i][0] for i in ordered_vertices], dtype=np.int32),
+        new_vertices,
+        np.asarray(sorted(edges), dtype=np.int64).reshape((-1, 2)),
+        records.dimension,
+        records.ambient_dimension,
+        int(np.max(cursors[:, 0])),
+        int(np.max(cursors[:, 1])),
+    )
+    actual_owned = np.asarray(new_records.cell_ids)[
+        np.asarray(new_records.cell_field_map()["active"])
+        & (np.asarray(new_records.cell_owner_ranks) == rank)
+    ]
+    if not np.array_equal(np.sort(target_ids), actual_owned):
+        raise ValueError("Migrated live families do not cover the accepted owned cells.")
+    return PeriodicSimplexForest(
+        new_records,
+        np.asarray([vertex_bank[i][-3] for i in ordered_vertices], dtype=np.int64),
+        np.asarray(
+            [vertex_bank[i][-2] for i in ordered_vertices], dtype=np.int64
+        ).reshape((-1, records.dimension)),
+        tuple(
+            tuple(Fraction(*coefficient) for coefficient in vertex_bank[i][-1])
+            for i in ordered_vertices
+        ),
+        forest.block_names,
+        forest.source_id,
+        forest.source_revision,
+        forest.periodic_cell_id,
+    )
+
+
 def migrate_periodic_simplex_forest(
     forest: PeriodicSimplexForest,
     target_owned_cell_ids: ArrayLike,
@@ -995,57 +1154,23 @@ def migrate_periodic_simplex_forest(
             for owner in owners:
                 selected_by_owner[owner].add(root)
 
-    # This is an ephemeral message envelope, not a persistence format. Each
-    # named field retains the canonical forest column and dtype.
-    def packet(selected: set[int]) -> dict[str, Any]:
-        cell_rows = np.asarray(
-            [
-                row
-                for row, identifier in enumerate(ids)
-                if roots[int(identifier)] in selected
-            ],
-            dtype=np.int64,
+    # This wire envelope retains canonical forest columns and their dtypes.
+    packets = [
+        _periodic_forest_migration_packet(
+            forest,
+            selected,
+            roots,
+            ids,
+            vertex_ids,
+            cells,
+            vertices,
+            new_cell_owners,
+            new_vertex_owners,
         )
-        used = set(map(int, cells["cells"][cell_rows].reshape(-1)))
-        used.update(map(int, cells["tuples"][cell_rows].reshape(-1)))
-        used.update(
-            int(value) for value in cells["bisection_vertex_ids"][cell_rows] if value >= 0
-        )
-        vertex_row = {int(identifier): row for row, identifier in enumerate(vertex_ids)}
-        pending = list(used)
-        while pending:
-            for parent in vertices["parents"][vertex_row[pending.pop()]]:
-                if parent >= 0 and int(parent) not in used:
-                    used.add(int(parent))
-                    pending.append(int(parent))
-        vertex_rows = np.asarray(
-            [row for row, identifier in enumerate(vertex_ids) if int(identifier) in used],
-            dtype=np.int64,
-        )
-        edges = np.asarray(records.protected_edge_ids, dtype=np.int64)
-        edges = edges[np.all(np.isin(edges, tuple(used)), axis=1)]
-        return {
-            "cell_ids": ids[cell_rows].tolist(),
-            "cell_owners": new_cell_owners[cell_rows].tolist(),
-            "cells": {name: values[cell_rows].tolist() for name, values in cells.items()},
-            "vertex_ids": vertex_ids[vertex_rows].tolist(),
-            "vertex_owners": new_vertex_owners[vertex_rows].tolist(),
-            "vertices": {
-                name: values[vertex_rows].tolist() for name, values in vertices.items()
-            },
-            "roots": np.asarray(forest.vertex_source_ids)[vertex_rows].tolist(),
-            "windings": np.asarray(forest.vertex_absolute_windings)[vertex_rows].tolist(),
-            "exact": [
-                [
-                    [value.numerator, value.denominator]
-                    for value in forest.exact_vertex_coordinates[row]
-                ]
-                for row in vertex_rows
-            ],
-            "edges": edges.tolist(),
-        }
-
-    packets = [packet(selected) if selected else None for selected in selected_by_owner]
+        if selected
+        else None
+        for selected in selected_by_owner
+    ]
     outgoing = tuple(
         np.frombuffer(
             json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8"),
@@ -1074,93 +1199,8 @@ def migrate_periodic_simplex_forest(
     local_error = None
     result = None
     try:
-        cell_bank: dict[int, tuple[Any, ...]] = {}
-        vertex_bank: dict[int, tuple[Any, ...]] = {}
-        edges: set[tuple[int, int]] = set()
-        for value in received:
-            for row, identifier in enumerate(value["cell_ids"]):
-                record = (
-                    value["cell_owners"][row],
-                    *(value["cells"][name][row] for name in cells),
-                )
-                if identifier in cell_bank and cell_bank[identifier] != record:
-                    raise ValueError(
-                        "Migrated live family replicas disagree on cell geometry or ownership."
-                    )
-                cell_bank[identifier] = record
-            for row, identifier in enumerate(value["vertex_ids"]):
-                record = (
-                    value["vertex_owners"][row],
-                    *(value["vertices"][name][row] for name in vertices),
-                    value["roots"][row],
-                    value["windings"][row],
-                    value["exact"][row],
-                )
-                if identifier in vertex_bank and vertex_bank[identifier] != record:
-                    differing = [
-                        name
-                        for name, left, right in zip(
-                            ("owner", *vertices, "root", "winding", "exact"),
-                            vertex_bank[identifier],
-                            record,
-                            strict=True,
-                        )
-                        if left != right
-                    ]
-                    raise ValueError(
-                        f"Migrated live families disagree on vertex {identifier}: {differing}."
-                    )
-                vertex_bank[identifier] = record
-            edges.update((int(edge[0]), int(edge[1])) for edge in value["edges"])
-        ordered_cells = sorted(cell_bank)
-        ordered_vertices = sorted(vertex_bank)
-        new_cells = {
-            name: np.asarray(
-                [cell_bank[i][column + 1] for i in ordered_cells], dtype=values.dtype
-            ).reshape((len(ordered_cells), *values.shape[1:]))
-            for column, (name, values) in enumerate(cells.items())
-        }
-        new_vertices = {
-            name: np.asarray(
-                [vertex_bank[i][column + 1] for i in ordered_vertices], dtype=values.dtype
-            ).reshape((len(ordered_vertices), *values.shape[1:]))
-            for column, (name, values) in enumerate(vertices.items())
-        }
-        new_records = SimplexForestRecords(
-            np.asarray(ordered_cells, dtype=np.int64),
-            np.asarray([cell_bank[i][0] for i in ordered_cells], dtype=np.int32),
-            new_cells,
-            np.asarray(ordered_vertices, dtype=np.int64),
-            np.asarray([vertex_bank[i][0] for i in ordered_vertices], dtype=np.int32),
-            new_vertices,
-            np.asarray(sorted(edges), dtype=np.int64).reshape((-1, 2)),
-            records.dimension,
-            records.ambient_dimension,
-            int(np.max(cursors[:, 0])),
-            int(np.max(cursors[:, 1])),
-        )
-        actual_owned = np.asarray(new_records.cell_ids)[
-            np.asarray(new_records.cell_field_map()["active"])
-            & (np.asarray(new_records.cell_owner_ranks) == rank)
-        ]
-        if not np.array_equal(np.sort(target_ids), actual_owned):
-            raise ValueError(
-                "Migrated live families do not cover the accepted owned cells."
-            )
-        result = PeriodicSimplexForest(
-            new_records,
-            np.asarray([vertex_bank[i][-3] for i in ordered_vertices], dtype=np.int64),
-            np.asarray(
-                [vertex_bank[i][-2] for i in ordered_vertices], dtype=np.int64
-            ).reshape((-1, records.dimension)),
-            tuple(
-                tuple(Fraction(*coefficient) for coefficient in vertex_bank[i][-1])
-                for i in ordered_vertices
-            ),
-            forest.block_names,
-            forest.source_id,
-            forest.source_revision,
-            forest.periodic_cell_id,
+        result = _restore_periodic_forest_migration_rows(
+            forest, received, cells, vertices, cursors, target_ids, rank
         )
     except Exception as error:
         local_error = f"{type(error).__name__}: {error}"
@@ -1172,76 +1212,19 @@ def migrate_periodic_simplex_forest(
     return result
 
 
-def _partition_owner_local_periodic_families(
-    assembly: MeshAssembly,
-    plan: GraphPartitionPlan,
+def _resolve_periodic_family_neighbor_roots(
+    family: dict[int, tuple[int, int]],
+    neighbors: np.ndarray,
+    neighbor_owners: np.ndarray,
+    parts: int,
+    rank: int,
     execution_group: ExecutionGroup,
+    axis_name: str,
     /,
-    *,
-    axis_name: str = "periodic_family_partition",
-) -> OwnerLocalGraphPartitionEvidence:
-    """Partition the actual adjacency graph contracted by live root families.
+) -> np.ndarray:
+    """Resolve the root/coordinator for each exact neighbor row through its current owner."""
+    from ._distribution import _owner_exchange_message_banks, _owner_group_fail_if_any
 
-    This produces an ordinary placement proposal, not a migration or commit.
-    Expanded cell loads and nonempty constraints are checked against the same
-    authored plan; an indivisible family can make that plan infeasible.
-    """
-    from ..discretization._view_support import OwnerLocalCellGeometry
-    from ..graph._distributed_partition import (
-        DistributedGraphPartitionResult,
-        DistributedWeightedCSRGraph,
-        partition_graph_distributed,
-    )
-    from ..graph._partition import _targets_and_capacities
-    from ._distribution import (
-        _owner_exchange_message_banks,
-        _owner_group_allgather,
-        _owner_group_fail_if_any,
-        _owner_local_keyed_target_owners,
-        _owner_local_multiset_identity,
-        OwnerLocalGraphPartitionEvidence,
-    )
-
-    rank = _rank(execution_group)
-    parts = len(execution_group.spec.process_indices)
-    view = assembly.parts[0].carrier if len(assembly.parts) == 1 else None
-    error = None
-    if (
-        not assembly.owner_local
-        or assembly.local_rank != rank
-        or not isinstance(view, OwnerLocalCellGeometry)
-        or view.adaptive_result is None
-        or view.adaptive_result.live_forest is None
-        or plan.part_count != parts
-    ):
-        error = "Family placement requires a current periodic owner-local forest."
-    _owner_group_fail_if_any(error, execution_group, axis_name, "family placement input")
-    if not isinstance(view, OwnerLocalCellGeometry) or view.adaptive_result is None:
-        raise ValueError("Family placement input failed collectively.")
-    forest = view.adaptive_result.live_forest
-    if forest is None or view.periodic_face_coverage_id is None:
-        raise ValueError(
-            "Family placement requires live hierarchy and quotient coverage."
-        )
-    view.require_owner_directory_current(
-        execution_group, axis_name=f"{axis_name}_directory"
-    )
-    records = forest.records
-    ids = np.asarray(records.cell_ids, dtype=np.int64)
-    parents = np.asarray(records.cell_field_map()["parent_ids"], dtype=np.int64)
-    rows = {int(identifier): row for row, identifier in enumerate(ids)}
-    family: dict[int, tuple[int, int]] = {}
-    owners = np.asarray(records.cell_owner_ranks, dtype=np.int32)
-    for identifier in ids:
-        root = int(identifier)
-        while parents[rows[root]] >= 0:
-            root = int(parents[rows[root]])
-        family[int(identifier)] = (root, int(owners[rows[root]]))
-    owned = np.asarray(view.owned_cell_ids, dtype=np.int64)
-    neighbors = np.asarray(view.cell_neighbor_ids, dtype=np.int64)
-    neighbor_owners = np.asarray(view.cell_neighbor_owner_ranks, dtype=np.int32)
-    offsets = np.asarray(view.cell_neighbor_offsets, dtype=np.int64)
-    weights = np.asarray(view.cell_neighbor_weights, dtype=np.int64)
     neighbor_family = np.full((neighbors.size, 2), -1, dtype=np.int64)
     requests: list[list[tuple[int, int]]] = [[] for _ in range(parts)]
     for row, (identifier, owner) in enumerate(
@@ -1279,6 +1262,25 @@ def _partition_owner_local_periodic_families(
         axis_name,
         "family adjacency closure",
     )
+    return neighbor_family
+
+
+def _contract_periodic_family_graph(
+    family: dict[int, tuple[int, int]],
+    neighbor_family: np.ndarray,
+    owned: np.ndarray,
+    offsets: np.ndarray,
+    weights: np.ndarray,
+    parts: int,
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[DistributedWeightedCSRGraph, np.ndarray]:
+    """Route family weight and cross-family edges to root coordinators and bind canonical CSR."""
+    from ..graph._distributed_partition import DistributedWeightedCSRGraph
+    from ._distribution import _owner_exchange_message_banks
+
     messages: list[list[tuple[int, int, int, int]]] = [[] for _ in range(parts)]
     for row, identifier in enumerate(owned):
         root, coordinator = family[int(identifier)]
@@ -1335,6 +1337,91 @@ def _partition_owner_local_periodic_families(
             [root_weights[int(root)] for root in root_ids], dtype=np.int64
         ),
         edge_weights=np.asarray(graph_weights, dtype=np.int64),
+    )
+    return graph, root_ids
+
+
+def _partition_owner_local_periodic_families(
+    assembly: MeshAssembly,
+    plan: GraphPartitionPlan,
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    axis_name: str = "periodic_family_partition",
+) -> OwnerLocalGraphPartitionEvidence:
+    """Partition the actual adjacency graph contracted by live root families.
+
+    This produces an ordinary placement proposal, not a migration or commit.
+    Expanded cell loads and nonempty constraints are checked against the same
+    authored plan; an indivisible family can make that plan infeasible.
+    """
+    from ..discretization._view_support import OwnerLocalCellGeometry
+    from ..graph._distributed_partition import (
+        DistributedGraphPartitionResult,
+        partition_graph_distributed,
+    )
+    from ..graph._partition import _targets_and_capacities
+    from ._distribution import (
+        _owner_group_allgather,
+        _owner_group_fail_if_any,
+        _owner_local_keyed_target_owners,
+        _owner_local_multiset_identity,
+        OwnerLocalGraphPartitionEvidence,
+    )
+
+    rank = _rank(execution_group)
+    parts = len(execution_group.spec.process_indices)
+    view = assembly.parts[0].carrier if len(assembly.parts) == 1 else None
+    error = None
+    if (
+        not assembly.owner_local
+        or assembly.local_rank != rank
+        or not isinstance(view, OwnerLocalCellGeometry)
+        or view.adaptive_result is None
+        or view.adaptive_result.live_forest is None
+        or plan.part_count != parts
+    ):
+        error = "Family placement requires a current periodic owner-local forest."
+    _owner_group_fail_if_any(error, execution_group, axis_name, "family placement input")
+    if not isinstance(view, OwnerLocalCellGeometry) or view.adaptive_result is None:
+        raise ValueError("Family placement input failed collectively.")
+    forest = view.adaptive_result.live_forest
+    if forest is None or view.periodic_face_coverage_id is None:
+        raise ValueError(
+            "Family placement requires live hierarchy and quotient coverage."
+        )
+    view.require_owner_directory_current(
+        execution_group, axis_name=f"{axis_name}_directory"
+    )
+    records = forest.records
+    ids = np.asarray(records.cell_ids, dtype=np.int64)
+    parents = np.asarray(records.cell_field_map()["parent_ids"], dtype=np.int64)
+    rows = {int(identifier): row for row, identifier in enumerate(ids)}
+    family: dict[int, tuple[int, int]] = {}
+    owners = np.asarray(records.cell_owner_ranks, dtype=np.int32)
+    for identifier in ids:
+        root = int(identifier)
+        while parents[rows[root]] >= 0:
+            root = int(parents[rows[root]])
+        family[int(identifier)] = (root, int(owners[rows[root]]))
+    owned = np.asarray(view.owned_cell_ids, dtype=np.int64)
+    neighbors = np.asarray(view.cell_neighbor_ids, dtype=np.int64)
+    neighbor_owners = np.asarray(view.cell_neighbor_owner_ranks, dtype=np.int32)
+    offsets = np.asarray(view.cell_neighbor_offsets, dtype=np.int64)
+    weights = np.asarray(view.cell_neighbor_weights, dtype=np.int64)
+    neighbor_family = _resolve_periodic_family_neighbor_roots(
+        family, neighbors, neighbor_owners, parts, rank, execution_group, axis_name
+    )
+    graph, root_ids = _contract_periodic_family_graph(
+        family,
+        neighbor_family,
+        owned,
+        offsets,
+        weights,
+        parts,
+        rank,
+        execution_group,
+        axis_name,
     )
     contracted = partition_graph_distributed(
         graph, plan, execution_group, axis_name=f"{axis_name}_native"

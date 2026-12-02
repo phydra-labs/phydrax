@@ -570,6 +570,62 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
             self.locator_id,
         )
 
+    def _refine_seed_references(
+        self,
+        reference: Array,
+        cell_rows: Array,
+        candidate_valid: Array,
+        targets: Array,
+        /,
+    ) -> _NewtonCarry:
+        """Run bounded Newton refinement without deciding point-location status."""
+        converged = jnp.zeros((cell_rows.size,), dtype=jnp.bool_)
+        first_iteration = jnp.zeros((cell_rows.size,), dtype=jnp.int32)
+        ever_valid_geometry = jnp.zeros_like(converged)
+
+        def newton_step(iteration: Array, carry: _NewtonCarry) -> _NewtonCarry:
+            current_reference, current_converged, first, ever_valid = carry
+            evaluation = self.cell_map.evaluate(
+                self.coordinates,
+                cell_rows,
+                current_reference,
+            )
+            geometry_valid = evaluation.valid & candidate_valid
+            residual = evaluation.physical_points - targets
+            residual_norm = jnp.sqrt(jnp.sum(residual**2, axis=-1))
+            delta = contract("qrd,qd->qr", evaluation.inverse_jacobian, residual)
+            delta_norm = jnp.sqrt(jnp.sum(delta**2, axis=-1))
+            scale = jnp.minimum(
+                1.0,
+                self.policy.trust_radius / jnp.maximum(delta_norm, 1.0e-30),
+            )
+            candidate_reference = current_reference - scale[:, None] * delta
+            newly = (
+                (~current_converged)
+                & geometry_valid
+                & (residual_norm <= self.policy.residual_tolerance)
+            )
+            first = jnp.where(newly, iteration + 1, first)
+            current_converged = current_converged | newly
+            current_reference = jnp.where(
+                current_converged[:, None],
+                current_reference,
+                candidate_reference,
+            )
+            return (
+                current_reference,
+                current_converged,
+                first,
+                ever_valid | geometry_valid,
+            )
+
+        return jax.lax.fori_loop(
+            0,
+            self.policy.maximum_iterations,
+            newton_step,
+            (reference, converged, first_iteration, ever_valid_geometry),
+        )
+
     def _resolve_candidates(
         self,
         values: Array,
@@ -605,62 +661,13 @@ class PreparedSimplicialCellLocator(AbstractCellLocator, NonTrainableState):
             values[:, None, None, :],
             (point_count, candidate_capacity, seed_count, values.shape[1]),
         ).reshape((-1, values.shape[1]))
-        converged = jnp.zeros((flat_cells.size,), dtype=jnp.bool_)
-        first_iteration = jnp.zeros((flat_cells.size,), dtype=jnp.int32)
-        reference_flat = reference.reshape((-1, reference_dimension))
-        ever_valid_geometry = jnp.zeros_like(converged)
-
-        def newton_step(iteration: Array, carry: _NewtonCarry) -> _NewtonCarry:
-            current_reference, current_converged, first, ever_valid = carry
-            evaluation = self.cell_map.evaluate(
-                self.coordinates,
+        reference_flat, converged, first_iteration, ever_valid_geometry = (
+            self._refine_seed_references(
+                reference.reshape((-1, reference_dimension)),
                 flat_cells,
-                current_reference,
+                flat_candidate_valid,
+                targets,
             )
-            geometry_valid = evaluation.valid & flat_candidate_valid
-            residual = evaluation.physical_points - targets
-            residual_norm = jnp.sqrt(jnp.sum(residual**2, axis=-1))
-            delta = contract("qrd,qd->qr", evaluation.inverse_jacobian, residual)
-            delta_norm = jnp.sqrt(jnp.sum(delta**2, axis=-1))
-            scale = jnp.minimum(
-                1.0,
-                self.policy.trust_radius / jnp.maximum(delta_norm, 1.0e-30),
-            )
-            candidate_reference = current_reference - scale[:, None] * delta
-            newly = (
-                (~current_converged)
-                & geometry_valid
-                & (residual_norm <= self.policy.residual_tolerance)
-            )
-            first = jnp.where(newly, iteration + 1, first)
-            current_converged = current_converged | newly
-            current_reference = jnp.where(
-                current_converged[:, None],
-                current_reference,
-                candidate_reference,
-            )
-            return (
-                current_reference,
-                current_converged,
-                first,
-                ever_valid | geometry_valid,
-            )
-
-        (
-            reference_flat,
-            converged,
-            first_iteration,
-            ever_valid_geometry,
-        ) = jax.lax.fori_loop(
-            0,
-            self.policy.maximum_iterations,
-            newton_step,
-            (
-                reference_flat,
-                converged,
-                first_iteration,
-                ever_valid_geometry,
-            ),
         )
         evaluation = self.cell_map.evaluate(self.coordinates, flat_cells, reference_flat)
         residual_norm = jnp.sqrt(

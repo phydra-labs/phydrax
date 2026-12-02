@@ -79,6 +79,68 @@ class ConservativeSmallCellRedistributionResult(StrictModule):
     evidence: ConservativeSmallCellRedistributionEvidence = eqx.field(static=True)
 
 
+def _small_cell_recipient_routes(
+    source_cells: np.ndarray,
+    stable_recipient_cells: np.ndarray,
+    owner_cells: np.ndarray,
+    neighbor_cells: np.ndarray,
+    open_face_measures: np.ndarray,
+    stable_cell_ids: np.ndarray,
+    cell_count: int,
+    maximum_recipients: int,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Choose bounded open-face recipients and close the weights on the last lane."""
+    recipient_cells = np.zeros((source_cells.size, maximum_recipients), dtype=np.int32)
+    recipient_face_ids = np.full(
+        (source_cells.size, maximum_recipients), -1, dtype=np.int32
+    )
+    recipient_mask = np.zeros((source_cells.size, maximum_recipients), dtype=np.bool_)
+    weights = np.zeros(
+        (source_cells.size, maximum_recipients), dtype=open_face_measures.dtype
+    )
+
+    incident_faces: list[list[int]] = [[] for _ in range(cell_count)]
+    for face, (owner, neighbor) in enumerate(
+        zip(owner_cells, neighbor_cells, strict=True)
+    ):
+        if neighbor >= 0:
+            incident_faces[int(owner)].append(face)
+            incident_faces[int(neighbor)].append(face)
+
+    for row, source in enumerate(source_cells):
+        candidates: list[tuple[float, int, int, int]] = []
+        for face in incident_faces[int(source)]:
+            owner = int(owner_cells[face])
+            neighbor = int(neighbor_cells[face])
+            recipient = neighbor if owner == source else owner
+            measure = float(open_face_measures[face])
+            if measure > 0.0 and stable_recipient_cells[recipient]:
+                candidates.append(
+                    (measure, int(stable_cell_ids[recipient]), recipient, face)
+                )
+        candidates.sort(key=lambda candidate: (-candidate[0], candidate[1]))
+        selected = candidates[:maximum_recipients]
+        if not selected:
+            raise ValueError(
+                f"Small active cell {int(stable_cell_ids[source])} has no non-small open-face recipient."
+            )
+        measures = np.asarray(
+            [candidate[0] for candidate in selected], dtype=open_face_measures.dtype
+        )
+        normalized = measures / np.sum(measures)
+        if normalized.size > 1:
+            normalized[-1] = 1.0 - np.sum(normalized[:-1])
+        if np.any(~np.isfinite(normalized)) or np.any(normalized <= 0.0):
+            raise ValueError("Small-cell recipient weights must be positive and finite.")
+        count = len(selected)
+        recipient_cells[row, :count] = [candidate[2] for candidate in selected]
+        recipient_face_ids[row, :count] = [candidate[3] for candidate in selected]
+        recipient_mask[row, :count] = True
+        weights[row, :count] = normalized
+    return recipient_cells, recipient_face_ids, recipient_mask, weights
+
+
 class ConservativeSmallCellRedistributionPlan(StrictModule, NonTrainableState):
     """Fixed-route conservative redistribution of small-cell content rates.
 
@@ -227,57 +289,18 @@ class ConservativeSmallCellRedistributionPlan(StrictModule, NonTrainableState):
             raise ValueError(
                 "Embedded-boundary small-cell evidence does not match the policy."
             )
-        recipient_cells = np.zeros(
-            (source_cells.size, maximum_recipients), dtype=np.int32
-        )
-        recipient_face_ids = np.full(
-            (source_cells.size, maximum_recipients), -1, dtype=np.int32
-        )
-        recipient_mask = np.zeros((source_cells.size, maximum_recipients), dtype=np.bool_)
-        weights = np.zeros(
-            (source_cells.size, maximum_recipients), dtype=open_face_measures.dtype
-        )
-
-        incident_faces: list[list[int]] = [[] for _ in range(cell_count)]
-        for face, (owner, neighbor) in enumerate(
-            zip(owner_cells, neighbor_cells, strict=True)
-        ):
-            if neighbor >= 0:
-                incident_faces[int(owner)].append(face)
-                incident_faces[int(neighbor)].append(face)
-
-        for row, source in enumerate(source_cells):
-            candidates: list[tuple[float, int, int, int]] = []
-            for face in incident_faces[int(source)]:
-                owner = int(owner_cells[face])
-                neighbor = int(neighbor_cells[face])
-                recipient = neighbor if owner == source else owner
-                measure = float(open_face_measures[face])
-                if measure > 0.0 and stable_recipient_cells[recipient]:
-                    candidates.append(
-                        (measure, int(stable_cell_ids[recipient]), recipient, face)
-                    )
-            candidates.sort(key=lambda candidate: (-candidate[0], candidate[1]))
-            selected = candidates[:maximum_recipients]
-            if not selected:
-                raise ValueError(
-                    f"Small active cell {int(stable_cell_ids[source])} has no non-small open-face recipient."
-                )
-            measures = np.asarray(
-                [candidate[0] for candidate in selected], dtype=open_face_measures.dtype
+        recipient_cells, recipient_face_ids, recipient_mask, weights = (
+            _small_cell_recipient_routes(
+                source_cells,
+                stable_recipient_cells,
+                owner_cells,
+                neighbor_cells,
+                open_face_measures,
+                stable_cell_ids,
+                cell_count,
+                maximum_recipients,
             )
-            normalized = measures / np.sum(measures)
-            if normalized.size > 1:
-                normalized[-1] = 1.0 - np.sum(normalized[:-1])
-            if np.any(~np.isfinite(normalized)) or np.any(normalized <= 0.0):
-                raise ValueError(
-                    "Small-cell recipient weights must be positive and finite."
-                )
-            count = len(selected)
-            recipient_cells[row, :count] = [candidate[2] for candidate in selected]
-            recipient_face_ids[row, :count] = [candidate[3] for candidate in selected]
-            recipient_mask[row, :count] = True
-            weights[row, :count] = normalized
+        )
 
         local_retention = np.where(active_cells, 1.0, 0.0).astype(volume_fractions.dtype)
         local_retention[source_cells] = volume_fractions[source_cells] / minimum_fraction

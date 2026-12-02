@@ -76,7 +76,7 @@ def _response(
     )
 
 
-def test_almonacid_2024_material_scenario_1() -> None:
+def test_almonacid_active_force_length_matches_fourier_reference() -> None:
     for stretch in (0.4, 1.75):
         harmonics = (
             (0.642587074375392, 1.290128342448810, 0.629168420414746),
@@ -95,6 +95,9 @@ def test_almonacid_2024_material_scenario_1() -> None:
         np.testing.assert_allclose(tangent, derivative, rtol=0, atol=4e-15)
         assert float(_active_force_length(jnp.asarray(outside))) == 0.0
         assert float(jax.grad(_active_force_length)(jnp.asarray(outside))) == 0.0
+
+
+def test_almonacid_active_response_preserves_passive_energy_and_tangent() -> None:
     F = jnp.diag(jnp.asarray((1.1, 0.97, 0.96)))
     previous = 0.997 * F + jnp.diag(jnp.asarray((0.0, 0.002, 0.0)))
     active = _response(F, previous=previous)
@@ -198,7 +201,7 @@ def test_passive_mixed_energy_generates_stress_and_symmetric_consistent_tangent(
         )
 
 
-def test_almonacid_2024_material_scenario_2() -> None:
+def test_almonacid_strain_rate_and_stress_preserve_rotation_objectivity() -> None:
     F = jnp.asarray(((1.17, 0.12, -0.03), (0.04, 0.92, 0.08), (0.01, 0.0, 1.04)))
     previous = jnp.asarray(((1.16, 0.10, -0.01), (0.03, 0.93, 0.07), (0.0, 0.01, 1.03)))
     direction = jnp.asarray((0.8, 0.0, 0.6))
@@ -237,6 +240,9 @@ def test_almonacid_2024_material_scenario_2() -> None:
         point.passive_energy_density_J_per_m3,
         rtol=2e-12,
     )
+
+
+def test_almonacid_phase_mixture_weights_active_fiber_and_dilation_response() -> None:
     F = jnp.diag(jnp.asarray((1.2, 0.96, 0.91)))
     pure = _response(F, parameters=_parameters(fraction=0.0))
     mixed = _response(F, parameters=_parameters(fraction=0.37))
@@ -260,6 +266,7 @@ def test_almonacid_2024_material_scenario_2() -> None:
         0.63 * pure.kirchhoff_passive_fiber_Pa,
         rtol=2e-13,
     )
+
     b = np.asarray(F @ F.T) * np.linalg.det(F) ** (-2 / 3)
     expected = 2 * 0.8 * 1.3e5 * (b - np.trace(b) / 3 * np.eye(3))
     np.testing.assert_allclose(fat.kirchhoff_base_Pa, expected, rtol=2e-13, atol=1e-8)

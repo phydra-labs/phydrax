@@ -592,18 +592,19 @@ def _initial_packed_state(plan: GRRayPlan, /) -> Array:
     parts = (plan.initial_state.coordinates, plan.initial_state.tangents)
     packed = jnp.concatenate(parts, axis=-1)
     if plan.transport_screen_basis or plan.track_jacobi:
-        assert plan.initial_state.screen_basis is not None
+        screen_basis = plan.initial_state.screen_basis
+        if screen_basis is None:
+            raise RuntimeError("Screen transport requires the prepared screen basis.")
         packed = jnp.concatenate(
-            (packed, plan.initial_state.screen_basis.reshape((packed.shape[0], 8))),
+            (packed, screen_basis.reshape((packed.shape[0], 8))),
             axis=-1,
         )
-    if plan.track_jacobi:
-        assert plan.initial_state.screen_basis is not None
-        zero = jnp.zeros_like(plan.initial_state.screen_basis)
-        variations = jnp.concatenate((zero, plan.initial_state.screen_basis), axis=-1)
-        packed = jnp.concatenate(
-            (packed, variations.reshape((packed.shape[0], 16))), axis=-1
-        )
+        if plan.track_jacobi:
+            zero = jnp.zeros_like(screen_basis)
+            variations = jnp.concatenate((zero, screen_basis), axis=-1)
+            packed = jnp.concatenate(
+                (packed, variations.reshape((packed.shape[0], 16))), axis=-1
+            )
     return packed
 
 
@@ -825,6 +826,74 @@ def _history_diagnostics(
     )
 
 
+def _ray_terminal_status(
+    plan: GRRayPlan,
+    event_code: Array,
+    domain_exit: Array,
+    initial_valid: Array,
+    initial_finite: Array,
+    backend_successful: Array,
+    has_event: Array,
+    finite: Array,
+    constraint_valid: Array,
+    /,
+) -> Array:
+    """Apply precedence to the event, constraint, and initial-state evidence."""
+    reached_success_endpoint = (
+        initial_valid
+        & backend_successful
+        & ~has_event
+        & (not plan.affine_budget_is_event)
+    )
+    status = jnp.where(
+        event_code == int(GRRayEventCode.CAPTURE),
+        int(GRRayStatus.CAPTURED),
+        jnp.where(
+            event_code == int(GRRayEventCode.ESCAPE),
+            int(GRRayStatus.ESCAPED),
+            jnp.where(
+                domain_exit,
+                int(GRRayStatus.DOMAIN_EXIT),
+                jnp.where(
+                    event_code == int(GRRayEventCode.WORK),
+                    int(GRRayStatus.WORK_EXHAUSTED),
+                    jnp.where(
+                        reached_success_endpoint,
+                        int(GRRayStatus.SUCCESS),
+                        int(GRRayStatus.NUMERICAL_FAILURE),
+                    ),
+                ),
+            ),
+        ),
+    ).astype(jnp.int32)
+    status = jnp.where(
+        ~initial_valid,
+        int(GRRayStatus.INVALID_INITIAL_STATE),
+        status,
+    )
+    status = jnp.where(
+        ~initial_finite,
+        int(GRRayStatus.NONFINITE),
+        status,
+    )
+    status = jnp.where(
+        initial_valid & ~finite,
+        int(GRRayStatus.NONFINITE),
+        status,
+    )
+    status = jnp.where(
+        finite & ~constraint_valid,
+        int(GRRayStatus.CONSTRAINT_VIOLATION),
+        status,
+    )
+    status = jnp.where(
+        ~plan.initial_state.active,
+        int(GRRayStatus.INACTIVE),
+        status,
+    )
+    return status
+
+
 def trace_gr_rays(plan: GRRayPlan, /) -> GRRayResult:
     """Trace every fixed ray lane with independent ordered terminal events."""
 
@@ -937,57 +1006,16 @@ def trace_gr_rays(plan: GRRayPlan, /) -> GRRayResult:
         jnp.where(active, domain_evidence.physically_valid, True), axis=1
     )
     physically_valid = finite & constraint_valid & retained_domain_valid & ~domain_exit
-    reached_success_endpoint = (
-        initial_valid
-        & backend_successful
-        & ~has_event
-        & (not plan.affine_budget_is_event)
-    )
-    status = jnp.where(
-        event_code == int(GRRayEventCode.CAPTURE),
-        int(GRRayStatus.CAPTURED),
-        jnp.where(
-            event_code == int(GRRayEventCode.ESCAPE),
-            int(GRRayStatus.ESCAPED),
-            jnp.where(
-                domain_exit,
-                int(GRRayStatus.DOMAIN_EXIT),
-                jnp.where(
-                    event_code == int(GRRayEventCode.WORK),
-                    int(GRRayStatus.WORK_EXHAUSTED),
-                    jnp.where(
-                        reached_success_endpoint,
-                        int(GRRayStatus.SUCCESS),
-                        int(GRRayStatus.NUMERICAL_FAILURE),
-                    ),
-                ),
-            ),
-        ),
-    ).astype(jnp.int32)
-    status = jnp.where(
-        ~initial_valid,
-        int(GRRayStatus.INVALID_INITIAL_STATE),
-        status,
-    )
-    status = jnp.where(
-        ~initial_finite,
-        int(GRRayStatus.NONFINITE),
-        status,
-    )
-    status = jnp.where(
-        initial_valid & ~finite,
-        int(GRRayStatus.NONFINITE),
-        status,
-    )
-    status = jnp.where(
-        finite & ~constraint_valid,
-        int(GRRayStatus.CONSTRAINT_VIOLATION),
-        status,
-    )
-    status = jnp.where(
-        ~plan.initial_state.active,
-        int(GRRayStatus.INACTIVE),
-        status,
+    status = _ray_terminal_status(
+        plan,
+        event_code,
+        domain_exit,
+        initial_valid,
+        initial_finite,
+        backend_successful,
+        has_event,
+        finite,
+        constraint_valid,
     )
 
     bundle = build_gr_ray_bundle_evidence(

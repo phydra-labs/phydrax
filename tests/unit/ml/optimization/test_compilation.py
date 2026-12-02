@@ -35,7 +35,7 @@ def _stump(split_kind: Any) -> Any:
     )
 
 
-def test_compilation_scenario_1() -> None:
+def test_affine_predictor_constraint_changes_observable_milp_optimum() -> None:
     base = phx.optim.MixedIntegerProgram(
         phx.optim.LinearProgram(
             jnp.asarray([-1.0]),
@@ -69,6 +69,9 @@ def test_compilation_scenario_1() -> None:
 
     assert result.successful
     np.testing.assert_allclose(result.primal[:2], [0.0, 0.0], atol=1e-8)
+
+
+def test_tree_compilation_preserves_strict_and_nonstrict_integer_ties() -> None:
     for split_kind, expected in [(0, 3.0), (2, 2.0)]:
         model = _stump(split_kind)
         base = phx.optim.MixedIntegerProgram(
@@ -102,6 +105,9 @@ def test_compilation_scenario_1() -> None:
         assert result.successful
         assert result.primal[0] == pytest.approx(expected, abs=1e-7)
         assert model(jnp.asarray([[result.primal[0]]]))[0] >= 15.0
+
+
+def test_tree_compilation_refuses_continuous_strict_split() -> None:
     model = _stump(0)
     base = phx.optim.LinearProgram(
         jnp.asarray([0.0]),
@@ -120,6 +126,9 @@ def test_compilation_scenario_1() -> None:
             binding,
             phx.ml.optimization.PredictorOutputConstraint(15.0),
         )
+
+
+def test_convex_hull_support_returns_witness_and_blocks_extrapolation() -> None:
     base = phx.optim.LinearProgram(
         jnp.asarray([-1.0]),
         bounds=phx.optim.Bounds(0.0, 2.0),

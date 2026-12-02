@@ -200,7 +200,7 @@ def test_boundary_and_ionization_failures_roll_back_every_accepted_state() -> No
     )
 
 
-def test_pic_advanced_scenario_1() -> None:
+def test_dynamic_charge_requires_compensating_charge() -> None:
     _, _, population = _population()
     ion = phx.discretization.pic.PICChargeModelPlan(
         1.0,
@@ -226,6 +226,9 @@ def test_pic_advanced_scenario_1() -> None:
     )
     assert accepted.successful
     assert accepted.accepted_state.charge_number[0] == 1
+
+
+def test_coulomb_and_background_collisions_report_correct_ledgers() -> None:
     _, _, population = _population()
     velocity = jnp.asarray(
         [[0.2, 0.0, 0.0], [-0.2, 0.0, 0.0], [0.0, 0.1, 0.0], [0.0, -0.1, 0.0]]
@@ -259,6 +262,9 @@ def test_pic_advanced_scenario_1() -> None:
         + background.background_momentum_source,
         jnp.sum(population.mass[:, None] * velocity, axis=0),
     )
+
+
+def test_curved_quadratic_simplices_round_trip_through_fe_cell_map() -> None:
     cases = (
         (
             "triangle",

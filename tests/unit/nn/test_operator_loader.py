@@ -111,7 +111,7 @@ def _wait_until(predicate: Any, *, timeout: Any = 2.0) -> None:
         time.sleep(0.005)
 
 
-def test_operator_loader_scenario_1() -> None:
+def test_array_fingerprint_golden_vector_is_stable() -> None:
     fingerprint = array_tree_fingerprint(
         {
             "x": jnp.arange(6, dtype=jnp.float32).reshape(2, 3),
@@ -124,6 +124,9 @@ def test_operator_loader_scenario_1() -> None:
     )
     with pytest.raises(TypeError, match="object dtype"):
         array_tree_fingerprint(np.asarray([object()], dtype=object))
+
+
+def test_in_memory_loader_preserves_indexed_case_weights_and_masks() -> None:
     dataset = _dataset(cases=5)
     log_weights = jnp.asarray([-2.0, 0.5, 1.25, -0.75, 3.0])
     case_mask = jnp.asarray([True, False, True, True, False])
@@ -151,6 +154,9 @@ def test_operator_loader_scenario_1() -> None:
         selected.case_mask,
         case_mask[jnp.asarray((3, 1, 4))],
     )
+
+
+def test_loader_fingerprint_and_public_epoch_plan_contract_are_stable() -> None:
     loader = phx.nn.operator.training.OperatorBatchLoader(
         _dataset(cases=6, resolution=4),
         batch_size=4,
@@ -364,7 +370,7 @@ def test_exact_resume_rejects_changed_case_weight_or_mask(tmp_path: Any) -> None
             )
 
 
-def test_operator_loader_scenario_2() -> None:
+def test_callback_fingerprint_lookup_performs_no_hidden_reads() -> None:
     source, metadata_reads, case_reads, _ = _callback_source(size=100)
     loader = phx.nn.operator.training.OperatorBatchLoader(
         source,
@@ -380,6 +386,9 @@ def test_operator_loader_scenario_2() -> None:
     assert first == second
     assert metadata_reads == []
     assert case_reads == []
+
+
+def test_prefetch_preserves_order_and_has_bounded_read_ahead() -> None:
     source, _, case_reads, reader_threads = _callback_source(size=7, safe=True)
     loader = phx.nn.operator.training.OperatorBatchLoader(
         source,
@@ -401,6 +410,9 @@ def test_operator_loader_scenario_2() -> None:
         thread.name.startswith("phydrax-operator-epoch-")
         for thread in threading.enumerate()
     )
+
+
+def test_prefetch_matches_synchronous_batches_and_propagates_reader_errors() -> None:
     dataset = _dataset(cases=11)
     synchronous = phx.nn.operator.training.OperatorBatchLoader(
         dataset,
@@ -456,6 +468,9 @@ def test_operator_loader_scenario_2() -> None:
         thread.name.startswith("phydrax-operator-epoch-")
         for thread in threading.enumerate()
     )
+
+
+def test_unsafe_callback_source_stays_synchronous() -> None:
     source, _, case_reads, reader_threads = _callback_source(size=4, safe=False)
     loader = phx.nn.operator.training.OperatorBatchLoader(
         source,
@@ -495,7 +510,7 @@ def _logged_dataset_source(dataset: Any, reads: Any, *, fingerprint: Any = None)
     )
 
 
-def test_operator_loader_scenario_3() -> None:
+def test_eager_and_callback_sources_preserve_case_measure_and_exhaustive_mass() -> None:
     base = _dataset(cases=3)
     dataset = phx.nn.operator.training.OperatorDataset(
         base.batch,
@@ -535,6 +550,9 @@ def test_operator_loader_scenario_3() -> None:
             lazy.sampling_probabilities,
             jnp.ones_like(lazy.case_log_weights),
         )
+
+
+def test_case_payload_padding_duplicates_shapes_but_masks_padding() -> None:
     dataset = _dataset(cases=3)
     batch, targets, log_weights, mask = _pad_case_payload(
         dataset.batch,
@@ -554,6 +572,9 @@ def test_operator_loader_scenario_3() -> None:
         # ty: ignore[not-subscriptable]
         batch.function_input("state").values[-2],
     )
+
+
+def test_data_plane_benchmark_reports_correctness_and_identity_gates() -> None:
     result = run_data_plane_benchmark(
         cases=7,
         batch_size=3,

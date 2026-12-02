@@ -311,6 +311,29 @@ def _scintillation_plan(
     )
 
 
+@pytest.mark.parametrize(
+    "yield_per_unit,status",
+    [
+        (1e300, OpticalEmissionStatus.NONFINITE_RESULT),
+        (1e15, OpticalEmissionStatus.COUNT_RANGE_EXCEEDED),
+    ],
+    ids=["overflowed-mean", "wide-ledger-mean"],
+)
+def test_unrepresentable_photon_yield_refuses_bank_without_losing_identity(
+    yield_per_unit: float, status: OpticalEmissionStatus
+) -> None:
+    plan = _scintillation_plan(_scintillator(birks=0.0, photon_yield=yield_per_unit), 4)
+    speed = np.full((1, 1), 0.5)
+    steps = _straight_steps(
+        speed, speed, np.full((1, 1), 1e-3), deposits=np.full((1, 1), 1e12)
+    )
+    result = emit_optical_photons(plan, steps, jr.key(44))
+    assert int(result.status) == int(status) and not result.successful
+    assert result.requested_count == -1 and result.allocated_count == 0
+    assert int(result.scintillation_counts[0]) == -1 and not np.any(result.active)
+    assert int(result.next_id_hi) == int(result.next_id_lo) == 0
+
+
 def test_scintillation_birks_mean_yield() -> None:
     parents, deposit, length, birks = 128, 2.0e5, 1.0e-3, 1.26e-10
     plan = _scintillation_plan(_scintillator(birks=birks), 40_000)

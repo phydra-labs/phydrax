@@ -26,7 +26,7 @@ def _circle(radius: Any = 0.25) -> Any:
     ).compile()
 
 
-def test_fourier_modal_rasterization_scenario_1() -> None:
+def test_sharp_rasterization_preserves_material_endpoints_and_area() -> None:
     harmonics = _harmonics()
     plan = fm.FourierModalRasterizationPlan(harmonics)
     result = fm.rasterize_fourier_modal_material(
@@ -47,6 +47,9 @@ def test_fourier_modal_rasterization_scenario_1() -> None:
     assert float(jnp.mean(result.fill_fraction)) == pytest.approx(
         np.pi * 0.25**2, abs=2.5e-3
     )
+
+
+def test_rasterization_rejects_unsupported_lattice_and_material_shapes() -> None:
     line = LatticeHarmonicPlan.parallelogramic((1,), (8,)).prepare(
         jnp.asarray(((1.0, 0.0),))
     )

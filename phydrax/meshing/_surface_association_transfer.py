@@ -285,6 +285,92 @@ def _source_vertex_chart(
     return candidates[0]
 
 
+def _trim_child_point_evidence(
+    domain: MeshingDomain,
+    edge_table: GeometryAssociation,
+    selected_table_row: int,
+    identifier: int,
+    source_mesh: CellMesh,
+    source_entity_row: int,
+    stencil: VertexInterpolationStencil,
+    curve: int,
+    target_mesh: CellMesh,
+    target_row: int,
+    /,
+) -> tuple[tuple[float, float], float]:
+    """Evaluate the actual source curve at its exact inherited child interval parameter."""
+    # A bisected trim-edge child lies on the chord of its source
+    # edge, not on the patch: the trim curve continues past the
+    # chart boundary, so a closest-point query on the patch lands
+    # outside the trim. Its stratum is the source curve at the exact
+    # split parameter of the parent edge's source interval.
+    curve_parameter = _trim_child_parameter(
+        edge_table,
+        selected_table_row,
+        identifier,
+        source_mesh,
+        source_entity_row,
+        stencil,
+    )
+    curve_point = _trim_curve_point(domain, curve, curve_parameter)
+    parameters = (float(curve_parameter), np.nan)
+    residual = float(
+        np.linalg.norm(
+            np.asarray(target_mesh.coordinates, dtype=np.float64)[target_row]
+            - curve_point
+        )
+    )
+    return parameters, residual
+
+
+def _surface_vertex_patch_projection_seed(
+    domain: MeshingDomain,
+    patch: int,
+    identifier: int,
+    source_mesh: CellMesh,
+    stencil: VertexInterpolationStencil,
+    old: GeometryAssociation,
+    /,
+) -> tuple[float, float]:
+    """Seed projection only from inherited source stencil points with that patch chart."""
+    stencil_row = int(
+        np.flatnonzero(
+            np.asarray(stencil.target_global_ids, dtype=np.int64) == identifier
+        )[0]
+    )
+    stencil_sources = np.asarray(stencil.source_global_ids, dtype=np.int64)[stencil_row]
+    stencil_weights = np.asarray(stencil.weights, dtype=np.float64)[stencil_row]
+    stencil_valid = np.asarray(stencil.valid, dtype=np.bool_)[stencil_row]
+    source_vertex_rows = entity_rows(source_mesh, 0, stencil_sources[stencil_valid])
+    if np.any(source_vertex_rows < 0):
+        raise ValueError("Surface vertex stencil references unknown source vertices.")
+    source_parent_rows = old.target_rows(stencil_sources[stencil_valid])
+    uv = np.stack(
+        [
+            _source_vertex_chart(
+                domain,
+                patch,
+                int(np.asarray(old.source_dimensions)[int(parent_row)]),
+                int(np.asarray(old.source_indices)[int(parent_row)]),
+                np.asarray(old.parameters, dtype=np.float64)[int(parent_row)],
+            )
+            for parent_row in np.asarray(source_parent_rows).tolist()
+        ]
+    )
+    # The seed is the stencil mean of the parents' charts on this patch;
+    # parents without one patch chart point are omitted, and the
+    # projection itself is verified below.
+    weights = stencil_weights[stencil_valid]
+    finite = np.all(np.isfinite(uv), axis=1)
+    if not np.any(finite) or np.sum(weights[finite]) <= 0.0:
+        raise AssociationPropagationError(
+            "Trimmed surface vertex has no patch-chart stencil sample to seed its projection.",
+            np.asarray((identifier,), dtype=np.int64),
+        )
+    seed = np.sum(uv[finite] * weights[finite, None], axis=0) / np.sum(weights[finite])
+    return float(seed[0]), float(seed[1])
+
+
 @final
 class SurfaceAssociationTransfer(StrictModule, NonTrainableState):
     """Carry occurrence-qualified face and trim-curve classes on a source chart."""
@@ -760,27 +846,18 @@ class SurfaceAssociationTransfer(StrictModule, NonTrainableState):
                 source_mesh.entity_set(source_dimension).entity_ids[source_entity_row]
             )
             if selected_table is edge_table and edge_table is not None:
-                # A bisected trim-edge child lies on the chord of its source
-                # edge, not on the patch: the trim curve continues past the
-                # chart boundary, so a closest-point query on the patch lands
-                # outside the trim. Its stratum is the source curve at the exact
-                # split parameter of the parent edge's source interval.
-                curve_parameter = _trim_child_parameter(
-                    edge_table,
-                    selected_table_row,
-                    identifier,
-                    source_mesh,
-                    source_entity_row,
-                    stencil,
-                )
-                curve_point = _trim_curve_point(
-                    self.domain, int(vertex_indices[target_row]), curve_parameter
-                )
-                parameters[target_row] = (float(curve_parameter), np.nan)
-                residuals[target_row] = float(
-                    np.linalg.norm(
-                        np.asarray(target_mesh.coordinates, dtype=np.float64)[target_row]
-                        - curve_point
+                parameters[target_row], residuals[target_row] = (
+                    _trim_child_point_evidence(
+                        self.domain,
+                        edge_table,
+                        selected_table_row,
+                        identifier,
+                        source_mesh,
+                        source_entity_row,
+                        stencil,
+                        int(vertex_indices[target_row]),
+                        target_mesh,
+                        target_row,
                     )
                 )
                 continue
@@ -789,52 +866,12 @@ class SurfaceAssociationTransfer(StrictModule, NonTrainableState):
                 int(vertex_indices[target_row]),
                 paths[target_row],
             )
-            stencil_row = int(
-                np.flatnonzero(
-                    np.asarray(stencil.target_global_ids, dtype=np.int64) == identifier
-                )[0]
-            )
-            stencil_sources = np.asarray(stencil.source_global_ids, dtype=np.int64)[
-                stencil_row
-            ]
-            stencil_weights = np.asarray(stencil.weights, dtype=np.float64)[stencil_row]
-            stencil_valid = np.asarray(stencil.valid, dtype=np.bool_)[stencil_row]
-            source_vertex_rows = entity_rows(
-                source_mesh, 0, stencil_sources[stencil_valid]
-            )
-            if np.any(source_vertex_rows < 0):
-                raise ValueError(
-                    "Surface vertex stencil references unknown source vertices."
-                )
-            source_parent_rows = old.target_rows(stencil_sources[stencil_valid])
-            uv = np.stack(
-                [
-                    _source_vertex_chart(
-                        self.domain,
-                        patch,
-                        int(np.asarray(old.source_dimensions)[int(parent_row)]),
-                        int(np.asarray(old.source_indices)[int(parent_row)]),
-                        np.asarray(old.parameters, dtype=np.float64)[int(parent_row)],
-                    )
-                    for parent_row in np.asarray(source_parent_rows).tolist()
-                ]
-            )
-            # The seed is the stencil mean of the parents' charts on this patch;
-            # parents without one patch chart point are omitted, and the
-            # projection itself is verified below.
-            weights = stencil_weights[stencil_valid]
-            finite = np.all(np.isfinite(uv), axis=1)
-            if not np.any(finite) or np.sum(weights[finite]) <= 0.0:
-                raise AssociationPropagationError(
-                    "Trimmed surface vertex has no patch-chart stencil sample to seed its projection.",
-                    np.asarray((identifier,), dtype=np.int64),
-                )
-            seed = np.sum(uv[finite] * weights[finite, None], axis=0) / np.sum(
-                weights[finite]
+            seed = _surface_vertex_patch_projection_seed(
+                self.domain, patch, identifier, source_mesh, stencil, old
             )
             projected_rows.append(target_row)
             projected_patches.append(patch)
-            projected_seeds.append((float(seed[0]), float(seed[1])))
+            projected_seeds.append(seed)
         if projected_rows:
             rows = np.asarray(projected_rows, dtype=np.int64)
             projected = self.domain.project(

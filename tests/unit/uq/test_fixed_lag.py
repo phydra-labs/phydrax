@@ -1,7 +1,9 @@
 from typing import Any
 
+import equinox as eqx
 import jax.numpy as jnp
 import jax.random as jr
+import numpy as np
 
 import phydrax as phx
 
@@ -45,7 +47,7 @@ def _problem() -> Any:
     )
 
 
-def test_fixed_lag_scenario_1() -> None:
+def test_fixed_lag_kalman_matches_filtered_and_full_rts_limits() -> None:
     filtered = phx.uq.kalman_filter(_problem())
     zero = phx.uq.fixed_lag_kalman_smoother(filtered, 0)
     full = phx.uq.fixed_lag_kalman_smoother(filtered, 10)
@@ -57,6 +59,9 @@ def test_fixed_lag_scenario_1() -> None:
     assert jnp.allclose(full.covariances, expected.covariances)
     assert jnp.array_equal(full.horizons, jnp.asarray([2, 2, 2]))
     assert jnp.all(full.valid)
+
+
+def test_fixed_lag_particle_recovers_genealogy_and_normalized_weights() -> None:
     filtered = phx.uq.bootstrap_particle_filter(
         jr.key(9),
         _problem(),
@@ -72,3 +77,37 @@ def test_fixed_lag_scenario_1() -> None:
     assert jnp.array_equal(full.lineage_indices[-1], jnp.arange(64))
     assert full.means.shape == (3, 1)
     assert jnp.all(full.valid)
+
+
+def test_compiled_partial_genalogy_agrees_with_host_descendant_weights() -> None:
+    filtered = phx.uq.bootstrap_particle_filter(
+        jr.key(23), _problem(), num_particles=16, resampling_policy="always"
+    )
+    smoothed = eqx.filter_jit(phx.uq.fixed_lag_particle_smoother)(filtered, 1)
+    for t in (0, 1):
+        links = np.asarray(filtered.ancestor_indices[t + 1])
+        weights = np.exp(np.asarray(filtered.log_weights[t + 1]))
+        expected = np.bincount(links, weights=weights, minlength=16)
+        np.testing.assert_array_equal(smoothed.lineage_indices[t], links)
+        np.testing.assert_allclose(
+            np.exp(smoothed.log_weights[t]), expected / expected.sum(), atol=1e-12
+        )
+    np.testing.assert_array_equal(smoothed.horizons, [1, 2, 2])
+
+
+def test_partial_rts_window_observes_failure_only_within_its_horizon() -> None:
+    filtered = phx.uq.kalman_filter(_problem())
+    damaged = eqx.tree_at(lambda r: r.valid, filtered, filtered.valid.at[2].set(False))
+    smoothed = eqx.filter_jit(phx.uq.fixed_lag_kalman_smoother)(damaged, 1)
+    np.testing.assert_array_equal(smoothed.valid, [True, False, False])
+    np.testing.assert_allclose(smoothed.means[1:], filtered.filtered_means[1:])
+    # One-step scalar RTS update is independent of the failing third step.
+    gain = (
+        filtered.filtered_covariances[0, 0, 0]
+        * filtered.transition_matrices[1, 0, 0]
+        / filtered.predicted_covariances[1, 0, 0]
+    )
+    expected = filtered.filtered_means[0] + gain * (
+        filtered.filtered_means[1] - filtered.predicted_means[1]
+    )
+    np.testing.assert_allclose(smoothed.means[0], expected)

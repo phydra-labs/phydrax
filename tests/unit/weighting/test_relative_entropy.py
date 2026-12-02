@@ -29,7 +29,7 @@ def _problem(features: Any, target: Any, prior: Any, *, mask: Any = None) -> Any
     )
 
 
-def test_relative_entropy_scenario_1() -> None:
+def test_binary_exact_calibration_has_analytic_weights_dual_and_kl() -> None:
     features = jnp.array([[0.0], [1.0]])
     prior = jnp.array([0.25, 0.75])
     problem = _problem(
@@ -51,6 +51,9 @@ def test_relative_entropy_scenario_1() -> None:
     assert jnp.allclose(result.diagnostics.relative_entropy, expected_kl, atol=1e-10)
     assert int(result.diagnostics.numerical_affine_rank) == 1
     assert result.diagnostics.maximum_scaled_residual < 1e-9
+
+
+def test_prior_solution_mask_and_extreme_logits_remain_exact_and_finite() -> None:
     features = jnp.array([[0.0], [1.0], [2.0], [3.0]])
     mask = jnp.array([True, True, False, True])
     logits = jnp.array([1000.0, 999.0, -jnp.inf, 998.0])
@@ -75,6 +78,11 @@ def test_relative_entropy_scenario_1() -> None:
     assert jnp.allclose(result.dual_variables, 0.0, atol=1e-9)
     assert jnp.allclose(result.diagnostics.relative_entropy, 0.0, atol=1e-11)
     assert jnp.isclose(jnp.sum(result.weights), 1.0)
+
+
+def test_exact_calibration_recovers_known_exponential_tilt_and_is_permutation_invariant() -> (
+    None
+):
     features = jnp.array(
         [
             [-1.0, 1.0],
@@ -116,7 +124,9 @@ def test_relative_entropy_scenario_1() -> None:
     )
 
 
-def test_relative_entropy_scenario_2() -> None:
+def test_redundant_and_constant_moments_are_rank_reduced_without_changing_solution() -> (
+    None
+):
     x = jnp.linspace(-1.0, 1.0, 9)
     features = jnp.stack((x, 2.0 * x, jnp.ones_like(x)), axis=1)
     prior = jnp.ones((9,)) / 9.0
@@ -133,6 +143,9 @@ def test_relative_entropy_scenario_2() -> None:
     assert result.diagnostics.affine_residual_norm < 1e-10
     assert jnp.allclose(result.achieved_moments, target, atol=1e-9)
     assert result.diagnostics.minimum_final_eigenvalue > 0.0
+
+
+def test_affine_inconsistency_and_boundary_targets_never_report_success() -> None:
     x = jnp.array([0.0, 1.0, 2.0])
     features = jnp.stack((x, 2.0 * x, jnp.ones_like(x)), axis=1)
     prior = jnp.ones((3,)) / 3.0
@@ -167,6 +180,9 @@ def test_relative_entropy_scenario_2() -> None:
         int(phx.weighting.MomentCalibrationStatus.TARGET_RESIDUAL_NOT_MET),
         int(phx.weighting.MomentCalibrationStatus.OPTIMIZATION_FAILED),
     )
+
+
+def test_quadratic_calibration_recovers_known_soft_stationary_point() -> None:
     features = jnp.array([[-1.0, 0.5], [0.0, -0.2], [0.7, 0.4], [1.5, 1.2]])
     prior = jnp.array([0.15, 0.25, 0.4, 0.2])
     scale = jnp.array([0.3, 0.5])
@@ -219,7 +235,7 @@ def test_quadratic_scale_controls_target_fit_and_prior_shrinkage() -> None:
     assert jnp.linalg.norm(loose.weights - prior) < jnp.linalg.norm(tight.weights - prior)
 
 
-def test_relative_entropy_scenario_3() -> None:
+def test_dense_sparse_and_function_operator_calibrations_agree() -> None:
     features = jnp.array([[1.0, 0.0], [0.0, 1.0], [1.0, 2.0], [2.0, 1.0]])
     prior = jnp.array([0.1, 0.2, 0.3, 0.4])
     target = jnp.array([1.1, 1.05])
@@ -274,6 +290,9 @@ def test_relative_entropy_scenario_3() -> None:
     assert jnp.allclose(function_result.weights, dense_result.weights, atol=2e-9)
     assert sparse_result.provenance.execution == "operator"
     assert function_result.provenance.execution == "operator"
+
+
+def test_calibration_is_filter_jittable_and_warm_start_reuses_dual() -> None:
     x = jnp.linspace(-2.0, 2.0, 31)
     features = jnp.stack((x, x**2), axis=1)
     prior = jax.nn.softmax(-0.3 * x**2)
@@ -314,6 +333,9 @@ def test_relative_entropy_scenario_3() -> None:
         # ty: ignore[unresolved-attribute]
         eager_nearby.diagnostics.optimization.iterations
     )
+
+
+def test_problem_validation_precision_and_convergence_guard_contracts() -> None:
     with pytest.raises(ValueError, match="Target moments"):
         phx.weighting.MomentCalibrationProblem(
             jnp.ones((3, 2)),

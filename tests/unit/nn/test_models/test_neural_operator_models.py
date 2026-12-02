@@ -23,7 +23,7 @@ from phydrax.nn.operator.architectures import DeepONet, FNO
 from phydrax.operators.differential import laplacian
 
 
-def test_neural_operator_models_scenario_1() -> None:
+def test_deeponet_domain_model_coord_separable_output_shape() -> None:
     for scan in (False, True):
         data = jnp.ones((3, 4), dtype="float64")
         data_dom = DatasetDomain(data)
@@ -67,6 +67,9 @@ def test_neural_operator_models_scenario_1() -> None:
         assert out.dims == (data_axis, x_axis)
         assert out.data.shape == (2, 8)
         assert jnp.all(jnp.isfinite(jnp.asarray(out.data)))
+
+
+def test_fno_one_dimensional_domain_model_output_shape_and_basis_laplacian() -> None:
     for scan in (False, True):
         n = 16
         data = jnp.ones((3, n), dtype="float64")
@@ -104,11 +107,17 @@ def test_neural_operator_models_scenario_1() -> None:
         assert out_lap.dims == (data_axis, x_axis)
         assert out_lap.data.shape == (2, n)
         assert jnp.all(jnp.isfinite(jnp.asarray(out_lap.data)))
+
+
+def test_fno_one_dimensional_rejects_point_like_input() -> None:
     for scan in (False, True):
         model = FNO(width=8, depth=2, n_modes=(6,), scan=scan, key=jr.key(0))
         data = jnp.ones((8,), dtype="float64")
         with pytest.raises(ValueError, match="coord-separable grid evaluation"):
             _ = model((data, jnp.asarray([0.5], dtype="float64")))
+
+
+def test_fno_two_dimensional_domain_model_output_shape_and_basis_laplacian() -> None:
     for scan in (False, True):
         nx = 12
         ny = 10
@@ -149,6 +158,9 @@ def test_neural_operator_models_scenario_1() -> None:
         assert out_lap.dims == (data_axis, x_axis0, x_axis1)
         assert out_lap.data.shape == (2, nx, ny)
         assert jnp.all(jnp.isfinite(jnp.asarray(out_lap.data)))
+
+
+def test_fno_two_dimensional_rejects_point_like_input() -> None:
     for scan in (False, True):
         model = FNO(width=8, depth=2, n_modes=(6, 6), scan=scan, key=jr.key(0))
         data = jnp.ones((8, 8), dtype="float64")
@@ -160,6 +172,9 @@ def test_neural_operator_models_scenario_1() -> None:
                     jnp.asarray([0.25], dtype="float64"),
                 )
             )
+
+
+def test_separable_mlp_domain_model_defaults_to_flat_point_packing() -> None:
     data = jnp.ones((3, 2), dtype="float64")
     data_dom = DatasetDomain(data)
     geom = Interval1d(0.0, 1.0)
@@ -184,6 +199,9 @@ def test_neural_operator_models_scenario_1() -> None:
     assert out.dims == (sample_axis, None)
     assert out.data.shape == (5, 2)
     assert jnp.all(jnp.isfinite(jnp.asarray(out.data)))
+
+
+def test_separable_mlp_domain_model_still_uses_structured_blockwise_grids() -> None:
     geom = phx.domain.GeometryDomain(
         phx.geometry.Square(center=(0.0, 0.0), side=1.0).compile()
     )
@@ -207,6 +225,9 @@ def test_neural_operator_models_scenario_1() -> None:
     assert out.dims == (x_axis0, x_axis1, None)
     assert out.data.shape == (5, 4, 2)
     assert jnp.all(jnp.isfinite(jnp.asarray(out.data)))
+
+
+def test_separable_mlp_optional_key_preserves_evaluation() -> None:
     for scan in (False, True):
         model = SeparableMLP(
             in_size=3,

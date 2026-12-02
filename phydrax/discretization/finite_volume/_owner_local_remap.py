@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Any, NamedTuple, TYPE_CHECKING
 
@@ -15,6 +16,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.sharding import Mesh, NamedSharding, PartitionSpec
+from scipy.linalg import lu_factor, lu_solve
 
 from ..._execution_runtime import ExecutionGroup
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
@@ -1877,6 +1879,96 @@ def _clean_clipped_polyhedron(
     )
 
 
+def _qualify_clipped_shell_realization(
+    exact_vertices: Sequence[tuple[ExactScalar, ...]],
+    merged_faces: Sequence[np.ndarray],
+    exact_volume: ExactScalar,
+    native_measure: float,
+    native_realization: float,
+    coordinate_limit: float,
+    eps: float,
+    subtract: Callable[
+        [tuple[ExactScalar, ...], tuple[ExactScalar, ...]], tuple[ExactScalar, ...]
+    ],
+    determinant: Callable[
+        [tuple[ExactScalar, ...], tuple[ExactScalar, ...], tuple[ExactScalar, ...]],
+        ExactScalar,
+    ],
+    /,
+) -> tuple[np.ndarray, float]:
+    """Bound realization and native-provider discrepancies after exact closure."""
+    realized_vertices = np.asarray(
+        [[float(value) for value in point] for point in exact_vertices],
+        dtype=np.float64,
+    )
+    if np.any(~np.isfinite(realized_vertices)):
+        raise ValueError("Exact clipped vertices cannot be realized in binary64.")
+    max_realization = max(
+        (
+            abs(
+                float(
+                    Fraction.from_float(float(realized_vertices[row, axis]))
+                    - exact_vertices[row][axis]
+                )
+            )
+            for row in range(len(exact_vertices))
+            for axis in range(3)
+        ),
+        default=0.0,
+    )
+    if max_realization > coordinate_limit:
+        raise ValueError("Exact clipped shell exceeds its binary64 realization bound.")
+    realized_exact = tuple(
+        tuple(Fraction.from_float(float(value)) for value in point)
+        for point in realized_vertices
+    )
+    realized_center = tuple(
+        sum((point[axis] for point in realized_exact), Fraction(0)) / len(realized_exact)
+        for axis in range(3)
+    )
+    realized_volume = Fraction(0)
+    for face in merged_faces:
+        points_on_face = [realized_exact[int(row)] for row in face]
+        first = subtract(points_on_face[0], realized_center)
+        for row in range(1, len(points_on_face) - 1):
+            second = subtract(points_on_face[row], realized_center)
+            third = subtract(points_on_face[row + 1], realized_center)
+            realized_volume += abs(determinant(first, second, third)) / 6
+    exact_measure_error = abs(Fraction.from_float(float(native_measure)) - exact_volume)
+    realization_measure_error = abs(realized_volume - exact_volume)
+    displacement = np.sqrt(3.0) * max_realization
+    diameter = (
+        float(
+            np.linalg.norm(
+                np.max(realized_vertices, axis=0) - np.min(realized_vertices, axis=0)
+            )
+        )
+        + 2.0 * displacement
+    )
+    native_displacement = np.sqrt(3.0) * native_realization
+    native_diameter = diameter + 2.0 * native_displacement
+
+    def symmetric_difference_bound(diameter: float, radius: float, /) -> float:
+        return 2.0 * (
+            np.pi * diameter**2 * radius
+            + 2.0 * np.pi * diameter * radius**2
+            + (4.0 * np.pi / 3.0) * radius**3
+        )
+
+    native_measure_limit = symmetric_difference_bound(
+        native_diameter, native_displacement
+    ) + _COVERAGE_ROUNDOFF_ULPS * eps * max(1.0, native_diameter**3)
+    if exact_measure_error > Fraction.from_float(native_measure_limit):
+        raise ValueError(
+            "Native clipped measure disagrees with the exact halfspace shell."
+        )
+    geometric_measure_error_bound = symmetric_difference_bound(diameter, displacement)
+    measured_error = float(exact_measure_error + realization_measure_error) + (
+        geometric_measure_error_bound
+    )
+    return realized_vertices, measured_error
+
+
 def _merge_coplanar_clipped_faces(
     vertices: np.ndarray,
     faces: tuple[np.ndarray, ...],
@@ -2246,74 +2338,16 @@ def _merge_coplanar_clipped_faces(
     if exact_volume <= 0:
         raise ValueError("Exact clipped support planes enclose no positive measure.")
 
-    realized_vertices = np.asarray(
-        [[float(value) for value in point] for point in exact_vertices],
-        dtype=np.float64,
-    )
-    if np.any(~np.isfinite(realized_vertices)):
-        raise ValueError("Exact clipped vertices cannot be realized in binary64.")
-    max_realization = max(
-        (
-            abs(
-                float(
-                    Fraction.from_float(float(realized_vertices[row, axis]))
-                    - exact_vertices[row][axis]
-                )
-            )
-            for row in range(len(exact_vertices))
-            for axis in range(3)
-        ),
-        default=0.0,
-    )
-    if max_realization > coordinate_limit:
-        raise ValueError("Exact clipped shell exceeds its binary64 realization bound.")
-    realized_exact = tuple(
-        tuple(Fraction.from_float(float(value)) for value in point)
-        for point in realized_vertices
-    )
-    realized_center = tuple(
-        sum((point[axis] for point in realized_exact), Fraction(0)) / len(realized_exact)
-        for axis in range(3)
-    )
-    realized_volume = Fraction(0)
-    for face in merged_faces:
-        points_on_face = [realized_exact[int(row)] for row in face]
-        first = subtract(points_on_face[0], realized_center)
-        for row in range(1, len(points_on_face) - 1):
-            second = subtract(points_on_face[row], realized_center)
-            third = subtract(points_on_face[row + 1], realized_center)
-            realized_volume += abs(determinant(first, second, third)) / 6
-    exact_measure_error = abs(Fraction.from_float(float(native_measure)) - exact_volume)
-    realization_measure_error = abs(realized_volume - exact_volume)
-    displacement = np.sqrt(3.0) * max_realization
-    diameter = (
-        float(
-            np.linalg.norm(
-                np.max(realized_vertices, axis=0) - np.min(realized_vertices, axis=0)
-            )
-        )
-        + 2.0 * displacement
-    )
-    native_displacement = np.sqrt(3.0) * native_realization
-    native_diameter = diameter + 2.0 * native_displacement
-
-    def symmetric_difference_bound(diameter: float, radius: float, /) -> float:
-        return 2.0 * (
-            np.pi * diameter**2 * radius
-            + 2.0 * np.pi * diameter * radius**2
-            + (4.0 * np.pi / 3.0) * radius**3
-        )
-
-    native_measure_limit = symmetric_difference_bound(
-        native_diameter, native_displacement
-    ) + _COVERAGE_ROUNDOFF_ULPS * eps * max(1.0, native_diameter**3)
-    if exact_measure_error > Fraction.from_float(native_measure_limit):
-        raise ValueError(
-            "Native clipped measure disagrees with the exact halfspace shell."
-        )
-    geometric_measure_error_bound = symmetric_difference_bound(diameter, displacement)
-    measured_error = float(exact_measure_error + realization_measure_error) + (
-        geometric_measure_error_bound
+    realized_vertices, measured_error = _qualify_clipped_shell_realization(
+        exact_vertices,
+        merged_faces,
+        exact_volume,
+        native_measure,
+        native_realization,
+        coordinate_limit,
+        eps,
+        subtract,
+        determinant,
     )
     return (
         realized_vertices,
@@ -3879,54 +3913,36 @@ def _curved_self_cell_geometry(
 
 
 def _owner_local_boxes(
-    cell_vertices: tuple[np.ndarray, ...], dimension: int, /
+    cell_vertices: tuple[np.ndarray, ...],
+    dimension: int,
+    lattice_factor: tuple[np.ndarray, np.ndarray] | None,
+    /,
 ) -> tuple[np.ndarray, np.ndarray]:
-    if not cell_vertices:
-        empty = np.empty((0, dimension), dtype=np.float64)
-        return empty, empty.copy()
-    return (
-        np.stack([np.min(vertices, axis=0) for vertices in cell_vertices]),
-        np.stack([np.max(vertices, axis=0) for vertices in cell_vertices]),
-    )
-
-
-def _rank_source_bounds(
-    vertices: tuple[np.ndarray, ...], dimension: int, /
-) -> np.ndarray:
-    if not vertices:
-        return np.concatenate(
-            (np.full((dimension,), np.inf), np.full((dimension,), -np.inf))
+    lower = np.empty((len(cell_vertices), dimension), dtype=np.float64)
+    upper = np.empty_like(lower)
+    for row, cell in enumerate(cell_vertices):
+        vertices = (
+            cell
+            if lattice_factor is None
+            else lu_solve(lattice_factor, cell.T, check_finite=False).T
         )
-    return np.concatenate(
-        (
-            np.min(np.stack([np.min(cell, axis=0) for cell in vertices]), axis=0),
-            np.max(np.stack([np.max(cell, axis=0) for cell in vertices]), axis=0),
-        )
-    )
+        lower[row] = np.min(vertices, axis=0)
+        upper[row] = np.max(vertices, axis=0)
+    return lower, upper
 
 
 def _target_queries(
     target_ids: np.ndarray,
-    target_vertices: tuple[np.ndarray, ...],
+    target_bounds: tuple[np.ndarray, np.ndarray],
     dimension: int,
     rank_bounds: np.ndarray,
     mesh: Mesh,
     axis: str,
     owner_count: int,
-    periodic_lattice: np.ndarray | None,
+    periodic: bool,
     /,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    periodic_inverse = (
-        None
-        if periodic_lattice is None
-        else np.linalg.inv(np.asarray(periodic_lattice, dtype=np.float64))
-    )
-    query_vertices = (
-        target_vertices
-        if periodic_inverse is None
-        else tuple(vertices @ periodic_inverse for vertices in target_vertices)
-    )
-    target_min, target_max = _owner_local_boxes(query_vertices, dimension)
+    target_min, target_max = target_bounds
     gathered = _all_gather_local(rank_bounds, mesh, axis, owner_count).reshape(
         (owner_count, 2 * dimension)
     )
@@ -3941,7 +3957,7 @@ def _target_queries(
             if not np.all(np.isfinite(bounds)):
                 continue
             source_lower, source_upper = bounds[:dimension], bounds[dimension:]
-            if periodic_inverse is None:
+            if not periodic:
                 overlaps = np.all((source_upper > lower) & (source_lower < upper))
             else:
                 shift_lower = np.ceil(np.nextafter(lower - source_upper, -np.inf))
@@ -3970,6 +3986,7 @@ def _route_candidate_source_cells(
     axis: str,
     owner_count: int,
     periodic_lattice: np.ndarray | None,
+    source_bounds: tuple[np.ndarray, np.ndarray],
     /,
 ) -> tuple[
     np.ndarray,
@@ -3998,18 +4015,7 @@ def _route_candidate_source_cells(
     )
     if np.any(received_valid & (received_ids < 0)):
         raise ValueError("AABB requests lost their target stable-cell identities.")
-    periodic_inverse = (
-        None
-        if periodic_lattice is None
-        else np.linalg.inv(np.asarray(periodic_lattice, dtype=np.float64))
-    )
-    if periodic_inverse is None:
-        source_query_vertices = source_vertices
-    else:
-        source_query_vertices = tuple(
-            vertices @ periodic_inverse for vertices in source_vertices
-        )
-    source_min, source_max = _owner_local_boxes(source_query_vertices, dimension)
+    source_min, source_max = source_bounds
     selected_by_target_owner: list[tuple[tuple[int, tuple[int, ...]], ...]] = []
     from itertools import product
 
@@ -4020,16 +4026,15 @@ def _route_candidate_source_cells(
         if source_ids.size and query_rows.size:
             bounds = received_bounds[target_owner, query_rows]
             qlower, qupper = bounds[:, :dimension], bounds[:, dimension:]
-            if periodic_inverse is None:
-                overlap = np.all(
-                    (source_max[:, None, :] > qlower[None, :, :])
-                    & (source_min[:, None, :] < qupper[None, :, :]),
-                    axis=2,
-                )
-                # A non-periodic source cell has one image with no lattice shift.
+            if periodic_lattice is None:
+                # A source has one zero-shift image. Bound scratch by the source
+                # count instead of allocating source × query × dimension flags.
+                overlap = np.zeros(source_ids.shape, dtype=np.bool_)
+                for lower, upper in zip(qlower, qupper, strict=True):
+                    overlap |= np.all((source_max > lower) & (source_min < upper), axis=1)
                 selected.update(
-                    (int(row), (0,) * source_windings.shape[1])
-                    for row in np.flatnonzero(np.any(overlap, axis=1))
+                    (row, (0,) * source_windings.shape[1])
+                    for row in np.flatnonzero(overlap).tolist()
                 )
             else:
                 if source_windings.shape[1] != dimension:
@@ -4560,6 +4565,90 @@ def _source_coverage_exchange(
     return defects, limits, covered
 
 
+def _global_owned_remap_coverage(
+    native_status: CommonRefinementStatus,
+    native_reason: str,
+    source_defects: np.ndarray,
+    source_limits: np.ndarray,
+    target_defects: np.ndarray,
+    target_limits: np.ndarray,
+    source_output_volumes: np.ndarray,
+    target_owned_measures: np.ndarray,
+    mesh: Mesh,
+    axis: str,
+    owner_count: int,
+    /,
+) -> tuple[CommonRefinementStatus, bool, str, float, float]:
+    """Reduce accepted coverage and owner-row measure evidence in one collective order."""
+    local_source_bad = bool(np.any(np.abs(source_defects) > source_limits))
+    local_target_bad = bool(np.any(np.abs(target_defects) > target_limits))
+    local_double = bool(
+        np.any(source_defects > source_limits) or np.any(target_defects > target_limits)
+    )
+    if local_double:
+        local_status = CommonRefinementStatus.DOUBLE_COVERAGE
+        local_reason = "source or target cells are covered more than once"
+    elif native_status is not CommonRefinementStatus.SUCCESS:
+        local_status = native_status
+        local_reason = native_reason
+    elif local_source_bad or local_target_bad:
+        local_status = CommonRefinementStatus.COVERAGE_GAP
+        local_reason = "complete source/target physical coverage requirement is not met"
+    else:
+        local_status = CommonRefinementStatus.SUCCESS
+        local_reason = "certified owner-local physical common refinement"
+    statuses = _all_gather_local(
+        np.asarray(int(local_status), dtype=np.int32), mesh, axis, owner_count
+    )
+    status_priority = {
+        CommonRefinementStatus.SUCCESS: 0,
+        CommonRefinementStatus.COVERAGE_GAP: 1,
+        CommonRefinementStatus.DOUBLE_COVERAGE: 2,
+        CommonRefinementStatus.INTERSECTION_FAILURE: 3,
+        CommonRefinementStatus.PREDICATE_UNCERTAIN: 4,
+        CommonRefinementStatus.INVALID_GEOMETRY: 5,
+    }
+    status = max(
+        (CommonRefinementStatus(int(value)) for value in statuses),
+        key=status_priority.__getitem__,
+    )
+    local_coverage_bad = _all_gather_local(
+        np.asarray(local_source_bad or local_target_bad, dtype=np.int32),
+        mesh,
+        axis,
+        owner_count,
+    )
+    coverage_complete = bool(
+        not np.any(local_coverage_bad) and status is CommonRefinementStatus.SUCCESS
+    )
+    reason = (
+        local_reason
+        if status is local_status
+        else f"group common refinement status {status.name}; {local_reason}"
+    )
+    source_measure_global = float(
+        np.sum(
+            _all_gather_local(
+                np.asarray(np.sum(source_output_volumes), dtype=np.float64),
+                mesh,
+                axis,
+                owner_count,
+            )
+        )
+    )
+    target_measure_global = float(
+        np.sum(
+            _all_gather_local(
+                np.asarray(np.sum(target_owned_measures), dtype=np.float64),
+                mesh,
+                axis,
+                owner_count,
+            )
+        )
+    )
+    return status, coverage_complete, reason, source_measure_global, target_measure_global
+
+
 def prepare_owner_local_conservative_remap(
     source_view: OwnerLocalCellGeometry,
     target_view: OwnerLocalCellGeometry,
@@ -5057,26 +5146,30 @@ def prepare_owner_local_conservative_remap(
             ],
             dtype=np.float64,
         )
-        periodic_inverse = (
-            None if periodic_lattice is None else np.linalg.inv(periodic_lattice)
+        lattice_factor = (
+            None if periodic_lattice is None else lu_factor(periodic_lattice.T)
         )
-        source_query_vertices = (
-            source_geometry_vertices
-            if periodic_inverse is None
-            else tuple(
-                vertices @ periodic_inverse for vertices in source_geometry_vertices
+        source_bounds = _owner_local_boxes(
+            source_geometry_vertices, dimension, lattice_factor
+        )
+        target_bounds = _owner_local_boxes(
+            target_geometry_vertices, dimension, lattice_factor
+        )
+        rank_bounds = np.concatenate(
+            (
+                np.min(source_bounds[0], axis=0, initial=np.inf),
+                np.max(source_bounds[1], axis=0, initial=-np.inf),
             )
         )
-        rank_bounds = _rank_source_bounds(source_query_vertices, dimension)
         target_request_ids, target_request_bounds, target_request_valid = _target_queries(
             target_geometry_ids,
-            target_geometry_vertices,
+            target_bounds,
             dimension,
             rank_bounds,
             mesh,
             axis,
             owner_count,
-            periodic_lattice,
+            periodic_lattice is not None,
         )
         candidate_error: Exception | None = None
         try:
@@ -5096,6 +5189,7 @@ def prepare_owner_local_conservative_remap(
                 axis,
                 owner_count,
                 periodic_lattice,
+                source_bounds,
             )
         except Exception as caught:
             candidate_error = caught
@@ -5351,70 +5445,19 @@ def prepare_owner_local_conservative_remap(
         axis,
     )
 
-    local_source_bad = bool(np.any(np.abs(source_defects) > source_limits))
-    local_target_bad = bool(np.any(np.abs(target_defects) > target_limits))
-    local_double = bool(
-        np.any(source_defects > source_limits) or np.any(target_defects > target_limits)
-    )
-    if local_double:
-        local_status = CommonRefinementStatus.DOUBLE_COVERAGE
-        local_reason = "source or target cells are covered more than once"
-    elif local_refinement.status is not CommonRefinementStatus.SUCCESS:
-        local_status = local_refinement.status
-        local_reason = local_refinement.evidence.reason
-    elif local_source_bad or local_target_bad:
-        local_status = CommonRefinementStatus.COVERAGE_GAP
-        local_reason = "complete source/target physical coverage requirement is not met"
-    else:
-        local_status = CommonRefinementStatus.SUCCESS
-        local_reason = "certified owner-local physical common refinement"
-    statuses = _all_gather_local(
-        np.asarray(int(local_status), dtype=np.int32), mesh, axis, owner_count
-    )
-    status_priority = {
-        CommonRefinementStatus.SUCCESS: 0,
-        CommonRefinementStatus.COVERAGE_GAP: 1,
-        CommonRefinementStatus.DOUBLE_COVERAGE: 2,
-        CommonRefinementStatus.INTERSECTION_FAILURE: 3,
-        CommonRefinementStatus.PREDICATE_UNCERTAIN: 4,
-        CommonRefinementStatus.INVALID_GEOMETRY: 5,
-    }
-    status = max(
-        (CommonRefinementStatus(int(value)) for value in statuses),
-        key=status_priority.__getitem__,
-    )
-    local_coverage_bad = _all_gather_local(
-        np.asarray(local_source_bad or local_target_bad, dtype=np.int32),
-        mesh,
-        axis,
-        owner_count,
-    )
-    coverage_complete = bool(
-        not np.any(local_coverage_bad) and status is CommonRefinementStatus.SUCCESS
-    )
-    reason = (
-        local_reason
-        if status is local_status
-        else f"group common refinement status {status.name}; {local_reason}"
-    )
-    source_measure_global = float(
-        np.sum(
-            _all_gather_local(
-                np.asarray(np.sum(source_output_volumes), dtype=np.float64),
-                mesh,
-                axis,
-                owner_count,
-            )
-        )
-    )
-    target_measure_global = float(
-        np.sum(
-            _all_gather_local(
-                np.asarray(np.sum(target_owned_measures), dtype=np.float64),
-                mesh,
-                axis,
-                owner_count,
-            )
+    status, coverage_complete, reason, source_measure_global, target_measure_global = (
+        _global_owned_remap_coverage(
+            local_refinement.status,
+            local_refinement.evidence.reason,
+            source_defects,
+            source_limits,
+            target_defects,
+            target_limits,
+            source_output_volumes,
+            target_owned_measures,
+            mesh,
+            axis,
+            owner_count,
         )
     )
     return PreparedOwnerLocalConservativeRemap(

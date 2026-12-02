@@ -17,6 +17,7 @@ from jax.typing import ArrayLike
 
 from .._frozendict import frozendict
 from .._strict import StrictModule
+from .._trainable import fixed_field
 from ..stochastic._state_space import (
     _state_space_input_validity,
     _state_space_step_context,
@@ -70,9 +71,9 @@ class RaoBlackwellizedStateSpaceModel(StrictModule):
 
     nonlinear_prior: AbstractStatePrior
     nonlinear_transition: AbstractTransitionKernel
-    initial_linear_gaussian_fn: InitialLinearGaussian = eqx.field(static=True)
-    linear_transition_fn: ConditionalLinearTransition = eqx.field(static=True)
-    observation_fn: ConditionalLinearObservation = eqx.field(static=True)
+    initial_linear_gaussian_fn: InitialLinearGaussian = fixed_field()
+    linear_transition_fn: ConditionalLinearTransition = fixed_field()
+    observation_fn: ConditionalLinearObservation = fixed_field()
     metadata: frozendict[str, Any]
     nonlinear_state_shape: tuple[int, ...] = eqx.field(static=True)
     linear_state_shape: tuple[int, ...] = eqx.field(static=True)

@@ -2,7 +2,7 @@ import phydrax as phx
 from phydrax.qualification import CapabilityDepth, ClosureState
 
 
-def test_advanced_closure_scenario_1() -> None:
+def test_builtin_qualification_catalog_has_complete_advanced_rows() -> None:
     catalog = phx.qualification.builtin_capability_catalog()
     matrices = phx.qualification.builtin_omniphysics_closure_matrices(catalog)
     declarations = tuple(
@@ -61,6 +61,9 @@ def test_advanced_closure_scenario_1() -> None:
         }
         assert attributes["execution"] == "single-host-cpu-float64"
         assert "no-distributed-hardware-evidence" in declaration.nonclaims
+
+
+def test_source_absorption_catalog_preserves_declared_provenance() -> None:
     ledger = phx.qualification.builtin_source_absorption_ledger()
     assert phx.qualification.validate_source_coverage(ledger) == ()
     assert all(

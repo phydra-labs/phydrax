@@ -50,6 +50,9 @@ REQUIRED_RESOURCE_MEASUREMENTS = frozenset(name for name, _, _, _ in RESOURCE_ME
 
 _T = TypeVar("_T")
 _K = TypeVar("_K", bound=Hashable)
+type _AuthenticateReleaseRecord = Callable[
+    [dict[str, object] | CanonicalRecord, str], tuple[str, SignedQualificationRecord]
+]
 
 
 def _unique(items: Sequence[_T], identity: Callable[[_T], _K]) -> dict[_K, _T]:
@@ -382,134 +385,177 @@ class BatteryReleaseBundle:
             raw_ids.add(identifier)
             raw_by_id[identifier] = raw
 
-        def validate_execution(
-            starts: Sequence[CampaignStartRecord],
-            observations: Sequence[CampaignObservationRecord],
-            evidence: Sequence[QualificationEvidence],
-        ) -> tuple[set[str], set[str]]:
-            start_by_criterion = _unique(starts, lambda item: item.criterion_id)
-            observation_by_criterion = _unique(
-                observations, lambda item: item.criterion_id
-            )
-            if (
-                set(start_by_criterion) != set(criteria)
-                or set(observation_by_criterion) != set(criteria)
-                or len(evidence) != len(criteria)
-            ):
-                raise ValueError(
-                    "Exactly one start, observation and outcome per criterion is required."
-                )
-            seen = set()
-            executors, reviewers = set(), set()
-            for item in evidence:
-                if len(item.criteria_ids) != 1 or item.criteria_ids[0] in seen:
-                    raise ValueError("Evidence must be one outcome per criterion.")
-                criterion_id = item.criteria_ids[0]
-                if criterion_id not in criteria:
-                    raise ValueError("Evidence cites an unapproved criterion.")
-                seen.add(criterion_id)
-                start, observation = (
-                    start_by_criterion[criterion_id],
-                    observation_by_criterion[criterion_id],
-                )
-                validate_qualification_causality(
-                    criteria[criterion_id], start, observation, item
-                )
-                if (
-                    approved.issued_at >= start.started_at
-                    or not item.passed
-                    or not item.is_current(at_time)
-                ):
-                    raise ValueError(
-                        "Release evidence is not precommitted, current and passed."
-                    )
-                if (
-                    item.build_id != source_build_id
-                    or item.subject_ids
-                    != tuple(sorted((candidate.profile_id, support.support_tuple_id)))
-                    or item.topology != self.envelope.model_id
-                ):
-                    raise ValueError("Evidence build, subject or topology is mismatched.")
-                if item.campaign_start_record_ids != (
-                    start.start_record_id,
-                ) or item.campaign_observation_record_ids != (
-                    observation.observation_record_id,
-                ):
-                    raise ValueError("Evidence borrows another execution boundary.")
-                if not set(observation.raw_artifact_ids) <= raw_ids:
-                    raise ValueError(
-                        "Observation lacks its actual content-addressed raw bytes."
-                    )
-                criterion = criteria[criterion_id]
-                metric_key = f"{criterion.applicability}/{criterion.metric}"
-                measurements = [
-                    raw_by_id[identifier].get("metrics", {}).get(metric_key)
-                    for identifier in observation.raw_artifact_ids
-                ]
-                measurements = [value for value in measurements if value is not None]
-                if len(measurements) != 1 or any(
-                    raw_by_id[identifier].get("infrastructure_failures")
-                    for identifier in observation.raw_artifact_ids
-                ):
-                    raise ValueError(
-                        "A passed outcome lacks one usable canonical raw metric."
-                    )
-                measurement = measurements[0]
-                value = measurement.get("value")
-                if (
-                    measurement.get("unavailable_reason") is not None
-                    or type(value) not in (int, float)
-                    or not math.isfinite(value)
-                ):
-                    raise ValueError(
-                        "Unavailable/nonfinite observations cannot support release."
-                    )
-                passed = {
-                    "equal": value == criterion.target,
-                    "less-than-or-equal": value <= criterion.target,
-                    "greater-than-or-equal": value >= criterion.target,
-                }[criterion.comparison]
-                if not passed:
-                    raise ValueError(
-                        "Reviewed outcome contradicts its raw measured threshold."
-                    )
-                start_key, start_signature = authenticate(start, "executor")
-                observation_key, observation_signature = authenticate(
-                    observation, "executor"
-                )
-                evidence_key, evidence_signature = authenticate(item, "executor")
-                reviewer_key, review_signature = authenticate(item, "scientific-reviewer")
-                if (
-                    len({start_key, observation_key, evidence_key}) != 1
-                    or item.reviewer_id != reviewer_key
-                ):
-                    raise ValueError(
-                        "Execution/review principal identities are mismatched."
-                    )
-                if (
-                    start_signature.issued_at != start.started_at
-                    or observation_signature.issued_at != observation.observed_at
-                    or evidence_signature.issued_at != item.issued_at
-                    or review_signature.issued_at < item.issued_at
-                ):
-                    raise ValueError(
-                        "Authenticated execution/review causality is invalid."
-                    )
-                executors.add(start_key)
-                reviewers.add(reviewer_key)
-                limits.append(item.expires_at)
-            return executors, reviewers
-
-        primary_executors, primary_reviewers = validate_execution(
-            self.starts, self.observations, self.evidence
+        support_id = support.support_tuple_id
+        subjects = tuple(sorted((candidate.profile_id, support_id)))
+        primary_executors, primary_reviewers = self._verify_execution(
+            self.starts,
+            self.observations,
+            self.evidence,
+            criteria,
+            raw_by_id,
+            approved,
+            subjects,
+            source_build_id,
+            authenticate,
+            limits,
+            at_time,
         )
-        replay_executors, replay_reviewers = validate_execution(
-            self.replay.starts, self.replay.observations, self.replay.evidence
+        replay_executors, replay_reviewers = self._verify_execution(
+            self.replay.starts,
+            self.replay.observations,
+            self.replay.evidence,
+            criteria,
+            raw_by_id,
+            approved,
+            subjects,
+            source_build_id,
+            authenticate,
+            limits,
+            at_time,
         )
         if primary_executors & replay_executors or primary_reviewers & replay_reviewers:
             raise ValueError(
                 "Independent replay requires separate executor and reviewer keys."
             )
+        self._verify_clean_replay(authenticate)
+        self._verify_coverage(
+            criteria, support_id, source_build_id, authenticate, at_time
+        )
+        self._verify_references(contract.reference_count, policy, limits, at_time)
+        self._verify_resources(
+            raw_ids, support_id, source_build_id, authenticate, at_time
+        )
+        required_dependencies = {
+            CIRCUIT_ECM_SUPPORT.support_tuple_id: {THERMAL_ECM_SUPPORT.support_tuple_id},
+            NEWMAN_DFN_SUPPORT.support_tuple_id: {
+                MARQUIS_2019_SPME_SUPPORT.support_tuple_id,
+                DFN_ENTRY_SUPPORT.support_tuple_id,
+            },
+            SERIES_PACK_SUPPORT.support_tuple_id: {
+                CIRCUIT_ECM_SUPPORT.support_tuple_id,
+                SERIES_PACK_ENTRY_SUPPORT.support_tuple_id,
+            },
+        }.get(support_id, set())
+        self._verify_prerequisites(required_dependencies, policy, limits, at_time)
+        return min(limits)
+
+    def _verify_execution(
+        self,
+        starts: Sequence[CampaignStartRecord],
+        observations: Sequence[CampaignObservationRecord],
+        evidence: Sequence[QualificationEvidence],
+        criteria: Mapping[str, QualificationCriterion],
+        raw_by_id: Mapping[str, dict[str, Any]],
+        approved: SignedQualificationRecord,
+        subjects: tuple[str, ...],
+        source_build_id: str,
+        authenticate: _AuthenticateReleaseRecord,
+        limits: list[int],
+        at_time: int,
+    ) -> tuple[set[str], set[str]]:
+        start_by_criterion = _unique(starts, lambda item: item.criterion_id)
+        observation_by_criterion = _unique(observations, lambda item: item.criterion_id)
+        if (
+            set(start_by_criterion) != set(criteria)
+            or set(observation_by_criterion) != set(criteria)
+            or len(evidence) != len(criteria)
+        ):
+            raise ValueError(
+                "Exactly one start, observation and outcome per criterion is required."
+            )
+        seen = set()
+        executors, reviewers = set(), set()
+        for item in evidence:
+            if len(item.criteria_ids) != 1 or item.criteria_ids[0] in seen:
+                raise ValueError("Evidence must be one outcome per criterion.")
+            criterion_id = item.criteria_ids[0]
+            if criterion_id not in criteria:
+                raise ValueError("Evidence cites an unapproved criterion.")
+            seen.add(criterion_id)
+            start, observation = (
+                start_by_criterion[criterion_id],
+                observation_by_criterion[criterion_id],
+            )
+            criterion = criteria[criterion_id]
+            validate_qualification_causality(criterion, start, observation, item)
+            if (
+                approved.issued_at >= start.started_at
+                or not item.passed
+                or not item.is_current(at_time)
+            ):
+                raise ValueError(
+                    "Release evidence is not precommitted, current and passed."
+                )
+            if (
+                item.build_id != source_build_id
+                or item.subject_ids != subjects
+                or item.topology != self.envelope.model_id
+            ):
+                raise ValueError("Evidence build, subject or topology is mismatched.")
+            if item.campaign_start_record_ids != (
+                start.start_record_id,
+            ) or item.campaign_observation_record_ids != (
+                observation.observation_record_id,
+            ):
+                raise ValueError("Evidence borrows another execution boundary.")
+            self._verify_raw_metric(criterion, observation.raw_artifact_ids, raw_by_id)
+            start_key, start_signature = authenticate(start, "executor")
+            observation_key, observation_signature = authenticate(observation, "executor")
+            evidence_key, evidence_signature = authenticate(item, "executor")
+            reviewer_key, review_signature = authenticate(item, "scientific-reviewer")
+            if (
+                len({start_key, observation_key, evidence_key}) != 1
+                or item.reviewer_id != reviewer_key
+            ):
+                raise ValueError("Execution/review principal identities are mismatched.")
+            if (
+                start_signature.issued_at != start.started_at
+                or observation_signature.issued_at != observation.observed_at
+                or evidence_signature.issued_at != item.issued_at
+                or review_signature.issued_at < item.issued_at
+            ):
+                raise ValueError("Authenticated execution/review causality is invalid.")
+            executors.add(start_key)
+            reviewers.add(reviewer_key)
+            limits.append(item.expires_at)
+        return executors, reviewers
+
+    @staticmethod
+    def _verify_raw_metric(
+        criterion: QualificationCriterion,
+        artifact_ids: tuple[str, ...],
+        raw_by_id: Mapping[str, dict[str, Any]],
+    ) -> None:
+        if not set(artifact_ids) <= raw_by_id.keys():
+            raise ValueError("Observation lacks its actual content-addressed raw bytes.")
+        metric_key = f"{criterion.applicability}/{criterion.metric}"
+        measurements = [
+            raw_by_id[identifier].get("metrics", {}).get(metric_key)
+            for identifier in artifact_ids
+        ]
+        measurements = [value for value in measurements if value is not None]
+        if len(measurements) != 1 or any(
+            raw_by_id[identifier].get("infrastructure_failures")
+            for identifier in artifact_ids
+        ):
+            raise ValueError("A passed outcome lacks one usable canonical raw metric.")
+        measurement = measurements[0]
+        value = measurement.get("value")
+        if (
+            measurement.get("unavailable_reason") is not None
+            or type(value) not in (int, float)
+            or not math.isfinite(value)
+        ):
+            raise ValueError("Unavailable/nonfinite observations cannot support release.")
+        passed = {
+            "equal": value == criterion.target,
+            "less-than-or-equal": value <= criterion.target,
+            "greater-than-or-equal": value >= criterion.target,
+        }[criterion.comparison]
+        if not passed:
+            raise ValueError("Reviewed outcome contradicts its raw measured threshold.")
+
+    def _verify_clean_replay(self, authenticate: _AuthenticateReleaseRecord) -> None:
         replay = self.replay
         if replay.fresh_install is not True or any(
             value is not False
@@ -562,6 +608,14 @@ class BatteryReleaseBundle:
         authenticate(replay, "executor")
         authenticate(replay, "scientific-reviewer")
 
+    def _verify_coverage(
+        self,
+        criteria: Mapping[str, QualificationCriterion],
+        support_id: str,
+        source_build_id: str,
+        authenticate: _AuthenticateReleaseRecord,
+        at_time: int,
+    ) -> None:
         QualificationMatrix.from_record(self.matrix.to_record())
         evaluated = self.matrix.evaluate(self.evidence, at_time=at_time)
         QualificationCoverageReport.from_record(self.coverage.to_record())
@@ -583,7 +637,7 @@ class BatteryReleaseBundle:
             constraints = dict(predicate)
             if (
                 constraints.get("criterion_id") not in criteria
-                or constraints.get("subject_id") != support.support_tuple_id
+                or constraints.get("subject_id") != support_id
                 or constraints.get("build_id") != source_build_id
             ):
                 raise ValueError(
@@ -591,7 +645,13 @@ class BatteryReleaseBundle:
                 )
         authenticate(self.coverage, "scientific-reviewer")
 
-        reference_count = contract.reference_count
+    def _verify_references(
+        self,
+        reference_count: int,
+        policy: AsymmetricReleaseTrustPolicy,
+        limits: list[int],
+        at_time: int,
+    ) -> None:
         if (
             len(self.references) != reference_count
             or len(self.reference_contents) != reference_count
@@ -624,12 +684,21 @@ class BatteryReleaseBundle:
             raise ValueError(
                 "Release lacks scientific, absolute-resource, clean-replay or reference criteria."
             )
+
+    def _verify_resources(
+        self,
+        raw_ids: set[str],
+        support_id: str,
+        source_build_id: str,
+        authenticate: _AuthenticateReleaseRecord,
+        at_time: int,
+    ) -> None:
         resources = _unique(self.resources, lambda item: item.record_id)
         if not resources:
             raise ValueError("Measured absolute resource records are mandatory.")
         cited_resources = {
             value
-            for item in (*self.evidence, *replay.evidence)
+            for item in (*self.evidence, *self.replay.evidence)
             for value in item.observed_resource_record_ids
         }
         if set(resources) != cited_resources:
@@ -641,7 +710,7 @@ class BatteryReleaseBundle:
             measurements = dict(resource.measurements)
             if (
                 resource.build_id != source_build_id
-                or resource.subject_id != support.support_tuple_id
+                or resource.subject_id != support_id
                 or resource.topology != self.envelope.model_id
                 or resource.observed_at > at_time
                 or not set(resource.raw_artifact_ids) <= raw_ids
@@ -666,17 +735,14 @@ class BatteryReleaseBundle:
                     "Observed workload exceeds an absolute ex-ante resource limit."
                 )
             authenticate(resource, "executor")
-        required_dependencies = {
-            CIRCUIT_ECM_SUPPORT.support_tuple_id: {THERMAL_ECM_SUPPORT.support_tuple_id},
-            NEWMAN_DFN_SUPPORT.support_tuple_id: {
-                MARQUIS_2019_SPME_SUPPORT.support_tuple_id,
-                DFN_ENTRY_SUPPORT.support_tuple_id,
-            },
-            SERIES_PACK_SUPPORT.support_tuple_id: {
-                CIRCUIT_ECM_SUPPORT.support_tuple_id,
-                SERIES_PACK_ENTRY_SUPPORT.support_tuple_id,
-            },
-        }.get(support.support_tuple_id, set())
+
+    def _verify_prerequisites(
+        self,
+        required_dependencies: set[str],
+        policy: AsymmetricReleaseTrustPolicy,
+        limits: list[int],
+        at_time: int,
+    ) -> None:
         if {
             item.support_tuple_id for item in self.dependencies
         } != required_dependencies or len(self.dependencies) != len(
@@ -734,7 +800,6 @@ class BatteryReleaseBundle:
             raise ValueError(
                 "An independent release cannot cite an unused prerequisite index."
             )
-        return min(limits)
 
 
 @dataclass(frozen=True, slots=True)

@@ -206,8 +206,10 @@ class ImageIndexAffine:
             )
         if not np.all(np.isfinite(coordinates)):
             raise ValueError("World points must be finite.")
-        inverse = np.linalg.inv(self.matrix[:3, :3])
-        return (coordinates - self.matrix[:3, 3]) @ inverse.T
+        translated = coordinates - self.matrix[:3, 3]
+        return np.linalg.solve(
+            self.matrix[:3, :3], translated.reshape(-1, 3).T
+        ).T.reshape(coordinates.shape)
 
     def to_convention(self, convention: ImageAxisConvention, /) -> ImageIndexAffine:
         if not isinstance(convention, ImageAxisConvention):

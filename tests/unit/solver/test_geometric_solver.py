@@ -61,7 +61,7 @@ def _spd_problem() -> Any:
     )
 
 
-def test_geometric_solver_scenario_1() -> None:
+def test_problem_validates_membership_and_rejects_ordinary_solver() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     with pytest.raises(Exception, match="outside state_geometry"):
         phx.solver.DifferentialProblem(
@@ -110,6 +110,9 @@ def test_geometric_solver_scenario_1() -> None:
     )
     assert exact_embedded.supports_exact_differential
     assert isinstance(phx.solver.RKMK(exact_embedded), phx.solver.RKMK)
+
+
+def test_euclidean_geometric_euler_agrees_with_ordinary_euler() -> None:
     geometry = phx.metrix.EuclideanStateGeometry()
     problem = phx.solver.DifferentialProblem(
         lambda time, state, rate: rate * state,
@@ -147,6 +150,9 @@ def test_geometric_solver_scenario_1() -> None:
     invalid_solver: Any = dfx.Euler()
     with pytest.raises(TypeError, match="geometric-solver contract"):
         phx.solver.solver_state_geometry(invalid_solver)
+
+
+def test_stormer_verlet_runs_through_the_diffrax_backend() -> None:
     geometry = phx.metrix.EuclideanStateGeometry(
         geometry_id="state-geometry:canonical-phase"
     )
@@ -241,7 +247,7 @@ def test_rkmk_so_dense_output_jit_gradient_and_convergence() -> None:
     assert coarse_error / fine_error > 8.0
 
 
-def test_geometric_solver_scenario_2() -> None:
+def test_commutator_free_requires_shared_trivialization_and_spd_dense_rkmk() -> None:
     problem = _so_problem(rate=0.4)
     tableau = phx.solver.CommutatorFreeTableau(
         abscissae=(0.0, 1.0),
@@ -282,6 +288,9 @@ def test_geometric_solver_scenario_2() -> None:
     spd_dense = spd_solution.evaluate(jnp.linspace(0.0, 1.0, 21))
     assert jnp.all(jnp.linalg.eigvalsh(spd_solution.states) > 0.0)
     assert jnp.all(jnp.linalg.eigvalsh(spd_dense) > 0.0)
+
+
+def test_geometric_event_uses_on_manifold_interpolation() -> None:
     problem = _so_problem()
     target = 0.4
     event_time = jnp.sqrt(1.0 + 2.0 * target) - 1.0
@@ -301,6 +310,9 @@ def test_geometric_solver_scenario_2() -> None:
     assert bool(solution.event_mask)
     _assert_so(solution.states[solution.valid])
     _assert_so(solution.evaluate(jnp.asarray([0.2, event_time])))
+
+
+def test_quaternion_solver_step_consumes_physical_tangent_space() -> None:
     for solver_factory in (
         lambda geometry: phx.solver.GeometricEuler(geometry),
         lambda geometry: phx.solver.RKMK(geometry, method="midpoint"),
@@ -328,6 +340,9 @@ def test_geometric_solver_scenario_2() -> None:
         assert actual.shape == (4,)
         assert jnp.allclose(actual, expected, rtol=2e-6, atol=2e-7)
         assert bool(geometry.contains(actual))
+
+
+def test_quaternion_solver_rejects_point_storage_as_physical_tangent() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     solver = phx.solver.GeometricEuler(geometry)
     invalid = dfx.ODETerm(
@@ -344,6 +359,9 @@ def test_geometric_solver_scenario_2() -> None:
             None,
             False,
         )
+
+
+def test_quaternion_chart_jvp_vjp_duality_and_inverse_jvp_are_distinct_roles() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     base = jnp.asarray([1.0, 0.0, 0.0, 0.0])
     local = jnp.asarray([0.3, -0.2, 0.1])
@@ -419,7 +437,7 @@ def test_commutator_free_midpoint_has_second_order_on_noncommuting_so3_flow() ->
     assert coarse_error / fine_error > 3.5
 
 
-def test_geometric_solver_scenario_3() -> None:
+def test_diffrax_backend_preserves_unequal_quaternion_roles() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     base = jnp.asarray([1.0, 0.0, 0.0, 0.0])
     angular_velocity = jnp.asarray([0.2, -0.1, 0.3])
@@ -443,6 +461,9 @@ def test_geometric_solver_scenario_3() -> None:
     assert problem.local_shape == (3,)
     assert jnp.allclose(solution.states[-1], expected, atol=2e-7)
     assert jnp.all(jax.vmap(geometry.contains)(solution.states))
+
+
+def test_srkmk_spd_corrector_uses_base_local_retraction() -> None:
     geometry = phx.metrix.SymmetricPositiveDefiniteStateGeometry(2)
     base = jnp.array([[2.0, 0.35], [0.35, 1.1]])
     constant_field = jnp.array([[0.2, -0.08], [-0.08, 0.12]])
@@ -479,6 +500,9 @@ def test_geometric_solver_scenario_3() -> None:
     expected = retraction.evaluate(0.5 * (first + corrected))
     assert jnp.allclose(actual, expected)
     assert bool(geometry.contains(actual))
+
+
+def test_srkmk_stratonovich_batch_preserves_so_and_rejects_ito() -> None:
     stratonovich = _so_problem(
         rate=0.0,
         stochastic=True,

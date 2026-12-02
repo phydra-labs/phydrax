@@ -73,6 +73,7 @@ from ._tetmesh_records import (
     _TetMeshImplicitFacetRefusal,
     _TetMeshSnapshotRequest,
     _TetPlaneRefusal,
+    DEFAULT_RING_WORKSPACE_BYTES,
     PHX_MC_TET_MESH_SNAPSHOT_SIZES,
     TetMeshArrays,
     TetMeshCandidateQuality,
@@ -2535,6 +2536,7 @@ class TetMesh3D:
         sizes: object | None = None,
         boundary_collapse_quality: bool = False,
         original_vertex_ids: object | None = None,
+        max_ring_workspace_bytes: int = DEFAULT_RING_WORKSPACE_BYTES,
     ) -> TetMeshRun:
         """Quality improvement gated by the determinant floor and the size field.
 
@@ -2548,6 +2550,11 @@ class TetMesh3D:
         (``None`` keeps the retained field, e.g. refinement's). The run reports
         its score quantum. ``radius_edge_bound=None`` requests no radius-edge target.
         """
+        if (
+            type(max_ring_workspace_bytes) is not int
+            or not 0 < max_ring_workspace_bytes < 2**64
+        ):
+            raise ValueError("max_ring_workspace_bytes must be a positive uint64 count.")
         radius_edge = _tet_radius_target(radius_edge_bound)
         minimum_angle = finite_real_scalar(min_dihedral_degrees, "min_dihedral_degrees")
         determinant_floor = finite_real_scalar(
@@ -2578,8 +2585,9 @@ class TetMesh3D:
             edit_status, run_status = _I32(), _I32()
             inserted, collapsed, relocated, unmet = _I64(), _I64(), _I64(), _I64()
             score_quantum = _F64()
+            required_ring_workspace = _U64()
             _raise_for_call(
-                self._library["phx_mc_tet_mesh_improve_quality"](
+                self._library["phx_mc_tet_mesh_improve_bounded"](
                     self._live(),
                     identity.generation,
                     identity_bound,
@@ -2594,6 +2602,8 @@ class TetMesh3D:
                     _tet_mesh_pointer(anchors),
                     size_array.size,
                     _tet_mesh_pointer(size_array),
+                    max_ring_workspace_bytes,
+                    ctypes.addressof(required_ring_workspace),
                     ctypes.addressof(edit_status),
                     ctypes.addressof(run_status),
                     ctypes.addressof(inserted),
@@ -2612,6 +2622,8 @@ class TetMesh3D:
                 int(relocated.value),
                 int(unmet.value),
                 float(score_quantum.value),
+                required_ring_workspace.value,
+                max_ring_workspace_bytes,
             )
 
     def close(self) -> None:
@@ -2808,7 +2820,7 @@ register_signatures(
                 _I32,
             ),
         ),
-        "phx_mc_tet_mesh_improve_quality": (
+        "phx_mc_tet_mesh_improve_bounded": (
             _I32,
             (
                 _P,
@@ -2829,6 +2841,8 @@ register_signatures(
                 _I64,
                 _P,
                 _I64,
+                _P,
+                _U64,
                 _P,
                 _P,
                 _P,

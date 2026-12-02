@@ -728,77 +728,8 @@ class AlignedNRSurrogateArtifact(StrictModule, NonTrainableState):
             time_origin_id=time_origin,
             mode_normalization=mode_normalization_,
         )
-        source_differentiation = provenance.differentiation
-        # Stored values are not differentiable after normalization, and the
-        # piecewise reconstruction claims no global higher-order regularity.
-        differentiation = DerivativeContract(
-            (
-                entry
-                for entry in source_differentiation.surfaces
-                if entry.surface is not DerivativeSurface.STORED_VALUES
-            ),
-            route=source_differentiation.route,
-            conditions=source_differentiation.conditions,
-            nondifferentiable_outputs=source_differentiation.nondifferentiable_outputs,
-        )
-        differentiation_losses = (
-            ()
-            if differentiation.contract_id == source_differentiation.contract_id
-            else (
-                AdapterLoss(
-                    "/differentiation",
-                    "import",
-                    "transformed",
-                    "Polynomial reconstruction and bounded piecewise interpolation "
-                    "do not preserve stored-value or global higher-order derivatives.",
-                    changes_interpretation=False,
-                    affected_capability_ids=(
-                        source_differentiation.contract_id,
-                        differentiation.contract_id,
-                    ),
-                ),
-            )
-        )
-        if len(differentiation_losses) > policy.maximum_normalization_losses:
-            raise ValueError("Surrogate normalization losses exceed the resource policy.")
-        normalization_report = AdapterReport(
-            (
-                AdapterStatus.DECLARED_LOSS
-                if differentiation_losses
-                else AdapterStatus.LOSSLESS
-            ),
-            "phydrax-arrays",
-            _NORMALIZED_SURROGATE_FORMAT,
-            source_id=provenance.provenance_id,
-            target_id=normalized_content,
-            preserved_fields=(
-                "fit-coordinate-support",
-                "geometric-time",
-                "mode-frame",
-                "mode-normalization",
-                "strain-convention",
-                "polynomial-node-models",
-                "reconstruction-matrices",
-            ),
-            losses=differentiation_losses,
-            stage="nr-surrogate-caller-normalization",
-        )
-        if not normalization_report.valid:
-            raise ValueError("Surrogate normalization report is not valid.")
-        source_binding_id = canonical_fingerprint(
-            {
-                "kind": "caller-asserted-nr-surrogate-source-binding",
-                "provenance": provenance.provenance_id,
-                "normalization_report": normalization_report.report_id,
-                "normalized_content_sha256": normalized_content,
-                "differentiation": differentiation.contract_id,
-            }
-        )
-        trust_id = canonical_fingerprint(
-            {
-                "kind": "nr-surrogate-caller-asserted-trust",
-                "source_authenticated": False,
-            }
+        differentiation, normalization_report, source_binding_id, trust_id = (
+            _caller_surrogate_normalization(provenance, normalized_content, policy)
         )
 
         self.geometric_time = jnp.asarray(time_host)
@@ -841,6 +772,86 @@ class AlignedNRSurrogateArtifact(StrictModule, NonTrainableState):
                 "trust": trust_id,
             }
         )
+
+
+def _caller_surrogate_normalization(
+    provenance: ObservationDataProvenance,
+    normalized_content: str,
+    policy: NRSurrogateResourcePolicy,
+) -> tuple[DerivativeContract, AdapterReport, str, str]:
+    source_differentiation = provenance.differentiation
+    # Stored values are not differentiable after normalization, and the
+    # piecewise reconstruction claims no global higher-order regularity.
+    differentiation = DerivativeContract(
+        (
+            entry
+            for entry in source_differentiation.surfaces
+            if entry.surface is not DerivativeSurface.STORED_VALUES
+        ),
+        route=source_differentiation.route,
+        conditions=source_differentiation.conditions,
+        nondifferentiable_outputs=source_differentiation.nondifferentiable_outputs,
+    )
+    differentiation_losses = (
+        ()
+        if differentiation.contract_id == source_differentiation.contract_id
+        else (
+            AdapterLoss(
+                "/differentiation",
+                "import",
+                "transformed",
+                "Polynomial reconstruction and bounded piecewise interpolation "
+                "do not preserve stored-value or global higher-order derivatives.",
+                changes_interpretation=False,
+                affected_capability_ids=(
+                    source_differentiation.contract_id,
+                    differentiation.contract_id,
+                ),
+            ),
+        )
+    )
+    if len(differentiation_losses) > policy.maximum_normalization_losses:
+        raise ValueError("Surrogate normalization losses exceed the resource policy.")
+    normalization_report = AdapterReport(
+        (
+            AdapterStatus.DECLARED_LOSS
+            if differentiation_losses
+            else AdapterStatus.LOSSLESS
+        ),
+        "phydrax-arrays",
+        _NORMALIZED_SURROGATE_FORMAT,
+        source_id=provenance.provenance_id,
+        target_id=normalized_content,
+        preserved_fields=(
+            "fit-coordinate-support",
+            "geometric-time",
+            "mode-frame",
+            "mode-normalization",
+            "strain-convention",
+            "polynomial-node-models",
+            "reconstruction-matrices",
+        ),
+        losses=differentiation_losses,
+        stage="nr-surrogate-caller-normalization",
+    )
+    if not normalization_report.valid:
+        raise ValueError("Surrogate normalization report is not valid.")
+    source_binding_id = canonical_fingerprint(
+        {
+            "kind": "caller-asserted-nr-surrogate-source-binding",
+            "provenance": provenance.provenance_id,
+            "normalization_report": normalization_report.report_id,
+            "normalized_content_sha256": normalized_content,
+            "differentiation": differentiation.contract_id,
+        }
+    )
+    trust_id = canonical_fingerprint(
+        {
+            "kind": "nr-surrogate-caller-asserted-trust",
+            "source_authenticated": False,
+        }
+    )
+    return differentiation, normalization_report, source_binding_id, trust_id
 
 
 class NRSurrogateModeResult(StrictModule):

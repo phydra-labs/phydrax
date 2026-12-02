@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -103,24 +104,33 @@ class RotorSystem:
         size = self.mass.shape[0]
         if force.shape == (size,):
             force = jnp.broadcast_to(force, (speed.size, size))
-        if force.shape != (speed.size, size) or bool(jnp.any(speed < 0)):
+        if (
+            speed.ndim != 1
+            or force.shape != (speed.size, size)
+            or bool(jnp.any(~jnp.isfinite(speed) | (speed < 0.0)))
+        ):
             raise ValueError("Rotor speeds or forces have incompatible shapes.")
-        responses = []
-        residuals = []
-        successes = []
-        dissipations = []
-        for index in range(speed.size):
-            excitation = float(excitation_order) * speed[index]
+        order = float(excitation_order)
+        tolerance = float(relative_tolerance)
+        if not np.isfinite(order) or not np.isfinite(tolerance) or tolerance < 0.0:
+            raise ValueError(
+                "Rotor excitation order and relative tolerance must be finite, with nonnegative tolerance."
+            )
+        policy = LinearSolvePolicy(DenseLU())
+
+        def respond(inputs: tuple[Array, Array]) -> tuple[Array, Array, Array, Array]:
+            frequency, forcing = inputs
+            excitation = order * frequency
             dynamic = (
                 self.stiffness.astype("complex128")
                 - excitation**2 * self.mass
-                + 1j * excitation * (self.damping + speed[index] * self.gyroscopic)
+                + 1j * excitation * (self.damping + frequency * self.gyroscopic)
             )
-            right = force[index].astype(dynamic.dtype)
+            right = forcing.astype(dynamic.dtype)
             result = solve(
                 LinearSystem(DenseLinearOperator(dynamic)),
                 right,
-                policy=LinearSolvePolicy(DenseLU()),
+                policy=policy,
             )
             residual = dynamic @ result.value - right
             residual_norm = jnp.sqrt(
@@ -131,23 +141,15 @@ class RotorSystem:
             dissipation = 0.5 * jnp.real(
                 contract("i,ij,j->", jnp.conj(velocity), self.damping, velocity)
             )
-            responses.append(result.value)
-            residuals.append(residual_norm)
-            dissipations.append(dissipation)
-            successes.append(
-                result.successful
-                & (
-                    residual_norm
-                    <= float(relative_tolerance) * jnp.maximum(force_norm, 1.0)
-                )
+            ok = result.successful & (
+                residual_norm <= tolerance * jnp.maximum(force_norm, 1.0)
             )
-        return RotorFrequencyResult(
-            speed,
-            jnp.stack(responses),
-            jnp.stack(residuals),
-            jnp.stack(dissipations),
-            jnp.stack(successes),
+            return result.value, residual_norm, dissipation, ok
+
+        responses, residuals, dissipations, successes = jax.lax.map(
+            respond, (speed, force)
         )
+        return RotorFrequencyResult(speed, responses, residuals, dissipations, successes)
 
 
 __all__ = ["RotorFrequencyResult", "RotorSystem"]

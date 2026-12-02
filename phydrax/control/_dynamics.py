@@ -14,7 +14,13 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._strict import StrictModule
-from ..dynamics import ContinuousSystem, DiscreteStepContext, DiscreteSystem, TimeGrid
+from ..dynamics import (
+    ContinuousSystem,
+    DiscreteStepContext,
+    DiscreteSystem,
+    InputLayout,
+    TimeGrid,
+)
 from ..dynamics._system import DiscreteTransitionEvidence, DiscreteTransitionResult
 from ..solver._differential import DifferentialProblem, DifferentialSolution
 from ..solver._diffrax_backend import solve_diffrax
@@ -25,6 +31,13 @@ from ._parameterization import (
 )
 from ._problem import _identifier
 from ._trajectory import CONTROL_DYNAMICS_FAILED, CONTROL_SUCCESS, ControlTrajectory
+
+
+def _control_input_layout(system: DiscreteSystem | ContinuousSystem, /) -> InputLayout:
+    layout = system.input_layout
+    if layout is None:
+        raise RuntimeError("A bound control dynamics system is missing its input layout.")
+    return layout
 
 
 def _case_and_state(
@@ -120,8 +133,7 @@ class DiscreteControlDynamics(StrictModule):
 
     @property
     def control_shape(self) -> tuple[int, ...]:
-        assert self.system.input_layout is not None
-        return self.system.input_layout.shape
+        return _control_input_layout(self.system).shape
 
     @property
     def dynamics_id(self) -> str:
@@ -366,8 +378,7 @@ class DifferentialControlDynamics(StrictModule):
 
     @property
     def control_shape(self) -> tuple[int, ...]:
-        assert self.system.input_layout is not None
-        return self.system.input_layout.shape
+        return _control_input_layout(self.system).shape
 
     @property
     def dynamics_id(self) -> str:

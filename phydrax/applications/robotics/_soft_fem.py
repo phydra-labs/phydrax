@@ -465,6 +465,141 @@ class FEMSoftCapabilityManifest(StrictModule, NonTrainableState):
             raise ValueError(f"FEM soft capabilities are unavailable: {missing}.")
 
 
+def _fem_soft_plant_bindings(
+    dynamics_plan: FiniteElementDynamicsPlan,
+    initial_state: FiniteElementDynamicsState,
+    parameters: FEMSoftParameters,
+    load_layout: FEMSoftLoadLayout,
+    sensor_layout: FEMSoftSensorLayout,
+    fallback: FEMSoftState,
+    templates: tuple[MaterialState, ...],
+    state_schema: ArrayPyTreeSchema,
+    control_schema: ArrayPyTreeSchema,
+    parameter_schema: ArrayPyTreeSchema,
+    /,
+    *,
+    constitutive: str,
+    evaluator_id: str | None,
+    initial_step_offset: int,
+    initial_state_version_offset: int,
+    dtype: np.dtype,
+) -> tuple[
+    FEMSoftCapabilityManifest,
+    SemanticProvenance,
+    NumericRevision,
+    ExecutableSignature,
+    PlantStateVectorCodec,
+    ControlVectorCodec,
+]:
+    capability_ids = [
+        constitutive,
+        FEM_EXACT_STATE_CODEC_CAPABILITY_ID,
+        FEM_EXACT_CONTROL_CODEC_CAPABILITY_ID,
+        FEM_ATOMIC_REPLAY_CAPABILITY_ID,
+    ]
+    if sensor_layout.displacement_region_ids:
+        capability_ids.append(FEM_REGION_DISPLACEMENT_SENSOR_CAPABILITY_ID)
+    if load_layout.pressure_region_ids:
+        capability_ids.append(FEM_PRESSURE_ACTUATION_CAPABILITY_ID)
+    if load_layout.fiber_channel_ids:
+        capability_ids.append(FEM_FIBER_ACTUATION_CAPABILITY_ID)
+    if load_layout.body_force_region_ids:
+        capability_ids.append(FEM_BODY_FORCE_ACTUATION_CAPABILITY_ID)
+    if sensor_layout.force_region_ids:
+        capability_ids.append(FEM_REGION_FORCE_SENSOR_CAPABILITY_ID)
+    capabilities = FEMSoftCapabilityManifest(capability_ids)
+    semantic = SemanticProvenance(
+        {
+            "kind": "fixed-mesh-contact-free-soft-fem-plant",
+            "dynamics_plan_id": dynamics_plan.plan_id,
+            "compilation_id": dynamics_plan.problem.compilation_id,
+            "material_layout_id": (
+                None
+                if initial_state.materials is None
+                else initial_state.materials.layout_id
+            ),
+            "material_sites": [
+                [template.site_id.key, template.model_id] for template in templates
+            ],
+            "constitutive_capability_id": constitutive,
+            "load_layout_id": load_layout.layout_id,
+            "sensor_layout_id": sensor_layout.layout_id,
+            "region_force_evaluator_id": evaluator_id,
+            "capability_manifest_id": capabilities.manifest_id,
+            "unsupported": sorted(_UNSUPPORTED_CAPABILITIES),
+        }
+    )
+    numeric = NumericRevision(
+        semantic,
+        {
+            "initial_state": fallback,
+            "parameters": parameters,
+            "mass_coefficient": dynamics_plan.mass_coefficient,
+            "damping_coefficient": dynamics_plan.damping_coefficient,
+            "initial_material_versions": tuple(
+                template.state_version for template in templates
+            ),
+            "initial_step_offset": initial_step_offset,
+            "initial_state_version_offset": initial_state_version_offset,
+        },
+    )
+    signature = ExecutableSignature(
+        shapes=tuple((f"state:{leaf.path}", leaf.shape) for leaf in state_schema.leaves)
+        + tuple((f"control:{leaf.path}", leaf.shape) for leaf in control_schema.leaves)
+        + tuple(
+            (f"parameter:{leaf.path}", leaf.shape) for leaf in parameter_schema.leaves
+        ),
+        dtypes=tuple((f"state:{leaf.path}", leaf.dtype) for leaf in state_schema.leaves)
+        + tuple((f"control:{leaf.path}", leaf.dtype) for leaf in control_schema.leaves)
+        + tuple(
+            (f"parameter:{leaf.path}", leaf.dtype) for leaf in parameter_schema.leaves
+        ),
+        space_ids={
+            "fem_state": dynamics_plan.problem.state_space.space_id,
+            "state_schema": state_schema.schema_id,
+            "control_schema": control_schema.schema_id,
+            "parameter_schema": parameter_schema.schema_id,
+        },
+        capacities={
+            "nodes": initial_state.displacement.shape[0],
+            "spatial_dimension": load_layout.spatial_dimension,
+            "pressure_regions": len(load_layout.pressure_region_ids),
+            "fiber_channels": len(load_layout.fiber_channel_ids),
+            "body_force_regions": len(load_layout.body_force_region_ids),
+            "displacement_sensors": len(sensor_layout.displacement_region_ids),
+            "force_sensors": len(sensor_layout.force_region_ids),
+        },
+        algorithm_facts={
+            "integrator": dynamics_plan.method.method_id,
+            "capabilities": capabilities.capability_ids,
+            "fixed_mesh": True,
+            "contact": False,
+        },
+        backend_facts={"implementation": "native-phydrax-fem"},
+    )
+    state_size = sum(prod(leaf.shape) for leaf in state_schema.leaves)
+    state_codec = PlantStateVectorCodec(
+        state_schema,
+        StateLayout(
+            (state_size,),
+            axes=("coordinate",),
+            local_space=ArraySpace((state_size,), dtype=dtype),
+            tangent_space=ArraySpace((state_size,), dtype=dtype),
+        ),
+        fallback,
+        semantic_provenance=semantic,
+        numeric_revision=numeric,
+        executable_signature=signature,
+    )
+    control_codec = ControlVectorCodec(
+        control_schema,
+        semantic_provenance=semantic,
+        numeric_revision=numeric,
+        executable_signature=signature,
+    )
+    return capabilities, semantic, numeric, signature, state_codec, control_codec
+
+
 class FEMSoftPlant(AbstractDiscretePlant, NonTrainableState):
     """Fixed-mesh, contact-free transient FEM as an atomic discrete plant."""
 
@@ -581,119 +716,24 @@ class FEMSoftPlant(AbstractDiscretePlant, NonTrainableState):
         control_schema = ArrayPyTreeSchema.from_tree(zero_command, case_ndim=0)
         parameter_schema = ArrayPyTreeSchema.from_tree(parameters, case_ndim=0)
 
-        capability_ids = [
-            constitutive,
-            FEM_EXACT_STATE_CODEC_CAPABILITY_ID,
-            FEM_EXACT_CONTROL_CODEC_CAPABILITY_ID,
-            FEM_ATOMIC_REPLAY_CAPABILITY_ID,
-        ]
-        if sensor_layout.displacement_region_ids:
-            capability_ids.append(FEM_REGION_DISPLACEMENT_SENSOR_CAPABILITY_ID)
-        if load_layout.pressure_region_ids:
-            capability_ids.append(FEM_PRESSURE_ACTUATION_CAPABILITY_ID)
-        if load_layout.fiber_channel_ids:
-            capability_ids.append(FEM_FIBER_ACTUATION_CAPABILITY_ID)
-        if load_layout.body_force_region_ids:
-            capability_ids.append(FEM_BODY_FORCE_ACTUATION_CAPABILITY_ID)
-        if sensor_layout.force_region_ids:
-            capability_ids.append(FEM_REGION_FORCE_SENSOR_CAPABILITY_ID)
-        capabilities = FEMSoftCapabilityManifest(capability_ids)
-        semantic = SemanticProvenance(
-            {
-                "kind": "fixed-mesh-contact-free-soft-fem-plant",
-                "dynamics_plan_id": dynamics_plan.plan_id,
-                "compilation_id": dynamics_plan.problem.compilation_id,
-                "material_layout_id": (
-                    None
-                    if initial_state.materials is None
-                    else initial_state.materials.layout_id
-                ),
-                "material_sites": [
-                    [template.site_id.key, template.model_id] for template in templates
-                ],
-                "constitutive_capability_id": constitutive,
-                "load_layout_id": load_layout.layout_id,
-                "sensor_layout_id": sensor_layout.layout_id,
-                "region_force_evaluator_id": evaluator_id,
-                "capability_manifest_id": capabilities.manifest_id,
-                "unsupported": sorted(_UNSUPPORTED_CAPABILITIES),
-            }
-        )
-        numeric = NumericRevision(
-            semantic,
-            {
-                "initial_state": fallback,
-                "parameters": parameters,
-                "mass_coefficient": dynamics_plan.mass_coefficient,
-                "damping_coefficient": dynamics_plan.damping_coefficient,
-                "initial_material_versions": tuple(
-                    template.state_version for template in templates
-                ),
-                "initial_step_offset": initial_step_offset,
-                "initial_state_version_offset": initial_state_version_offset,
-            },
-        )
-        signature = ExecutableSignature(
-            shapes=tuple(
-                (f"state:{leaf.path}", leaf.shape) for leaf in state_schema.leaves
+        capabilities, semantic, numeric, signature, state_codec, control_codec = (
+            _fem_soft_plant_bindings(
+                dynamics_plan,
+                initial_state,
+                parameters,
+                load_layout,
+                sensor_layout,
+                fallback,
+                templates,
+                state_schema,
+                control_schema,
+                parameter_schema,
+                constitutive=constitutive,
+                evaluator_id=evaluator_id,
+                initial_step_offset=initial_step_offset,
+                initial_state_version_offset=initial_state_version_offset,
+                dtype=dtype,
             )
-            + tuple(
-                (f"control:{leaf.path}", leaf.shape) for leaf in control_schema.leaves
-            )
-            + tuple(
-                (f"parameter:{leaf.path}", leaf.shape) for leaf in parameter_schema.leaves
-            ),
-            dtypes=tuple(
-                (f"state:{leaf.path}", leaf.dtype) for leaf in state_schema.leaves
-            )
-            + tuple(
-                (f"control:{leaf.path}", leaf.dtype) for leaf in control_schema.leaves
-            )
-            + tuple(
-                (f"parameter:{leaf.path}", leaf.dtype) for leaf in parameter_schema.leaves
-            ),
-            space_ids={
-                "fem_state": dynamics_plan.problem.state_space.space_id,
-                "state_schema": state_schema.schema_id,
-                "control_schema": control_schema.schema_id,
-                "parameter_schema": parameter_schema.schema_id,
-            },
-            capacities={
-                "nodes": initial_state.displacement.shape[0],
-                "spatial_dimension": load_layout.spatial_dimension,
-                "pressure_regions": len(load_layout.pressure_region_ids),
-                "fiber_channels": len(load_layout.fiber_channel_ids),
-                "body_force_regions": len(load_layout.body_force_region_ids),
-                "displacement_sensors": len(sensor_layout.displacement_region_ids),
-                "force_sensors": len(sensor_layout.force_region_ids),
-            },
-            algorithm_facts={
-                "integrator": dynamics_plan.method.method_id,
-                "capabilities": capabilities.capability_ids,
-                "fixed_mesh": True,
-                "contact": False,
-            },
-            backend_facts={"implementation": "native-phydrax-fem"},
-        )
-        state_size = sum(prod(leaf.shape) for leaf in state_schema.leaves)
-        state_codec = PlantStateVectorCodec(
-            state_schema,
-            StateLayout(
-                (state_size,),
-                axes=("coordinate",),
-                local_space=ArraySpace((state_size,), dtype=dtype),
-                tangent_space=ArraySpace((state_size,), dtype=dtype),
-            ),
-            fallback,
-            semantic_provenance=semantic,
-            numeric_revision=numeric,
-            executable_signature=signature,
-        )
-        control_codec = ControlVectorCodec(
-            control_schema,
-            semantic_provenance=semantic,
-            numeric_revision=numeric,
-            executable_signature=signature,
         )
 
         self.dynamics_plan = dynamics_plan

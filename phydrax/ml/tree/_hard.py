@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import math
+from collections import deque
+from functools import partial
 from typing import Any, assert_never, cast, Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
@@ -264,6 +266,43 @@ def _candidate_indices(
     )
 
 
+def _split_thresholds(
+    values: Array,
+    present: Array,
+    count: int,
+    categorical: bool,
+    search: SplitSearch,
+    max_bins: int,
+    key: Any,
+    /,
+) -> tuple[Array, Any]:
+    if categorical:
+        return jnp.sort(jnp.where(present, values, jnp.inf))[:count], key
+    if search == "random":
+        if key is None:
+            raise ValueError("Random thresholds require an explicit JAX key.")
+        key, draw_key = jax.random.split(key)
+        if count == 0:
+            return jnp.empty(0, dtype=values.dtype), key
+        minimum = jnp.min(jnp.where(present, values, jnp.inf))
+        maximum = jnp.max(jnp.where(present, values, -jnp.inf))
+        threshold = jax.random.uniform(
+            draw_key,
+            (),
+            dtype=values.dtype,
+            minval=minimum,
+            maxval=jnp.where(maximum > minimum, maximum, minimum + 1.0),
+        )
+        return threshold[None], key
+    rows = _candidate_indices(count, search, max_bins)
+    if not rows:
+        return jnp.empty(0, dtype=values.dtype), key
+    ordered = jnp.sort(jnp.where(present, values, jnp.inf))
+    positions = jnp.asarray(rows, dtype=jnp.int32)
+    lo, hi = ordered[positions], ordered[positions + 1]
+    return lo + (hi - lo) * 0.5, key
+
+
 def _build_tree(
     x: Array,
     weight: Array,
@@ -292,11 +331,24 @@ def _build_tree(
     gamma: float = 0.0,
     max_delta_step: float | None = None,
 ) -> dict[str, Array]:
-    newton = gradient is not None
-    if newton == (hessian is None) or newton == (y is not None):
+    if gradient is not None and hessian is not None and y is None:
+        target = gradient
+        newton = True
+        stats = partial(
+            _newton_stats,
+            gradient,
+            hessian,
+            l2_regularization=l2_regularization,
+            l1_regularization=l1_regularization,
+            max_delta_step=max_delta_step,
+        )
+    elif gradient is None and hessian is None and y is not None:
+        target = y
+        newton = False
+        stats = partial(_cart_stats, y, weight)
+    else:
         raise ValueError("Supply exactly y or both gradient and hessian.")
-    target = gradient if newton else y
-    assert target is not None
+    split_stats = jax.vmap(stats)
     tree = _empty_tree(
         node_capacity,
         target.shape[-1],
@@ -326,36 +378,26 @@ def _build_tree(
         raise ValueError("interaction_constraints contain an out-of-range feature.")
 
     value_dtype = target.real.dtype
-    queue: list[tuple[int, Array, int, tuple[int, ...], Array, Array]] = [
-        (
-            0,
-            root_mask,
-            0,
-            (),
-            jnp.asarray(-jnp.inf, dtype=value_dtype),
-            jnp.asarray(jnp.inf, dtype=value_dtype),
-        )
-    ]
+    queue: deque[tuple[int, Array, int, tuple[int, ...], Array, Array]] = deque(
+        [
+            (
+                0,
+                root_mask,
+                0,
+                (),
+                jnp.asarray(-jnp.inf, dtype=value_dtype),
+                jnp.asarray(jnp.inf, dtype=value_dtype),
+            )
+        ]
+    )
     next_node = 1
     leaf_count = 1
     node_key = key
     while queue:
-        node, node_samples, depth, used_features, lower_bound, upper_bound = queue.pop(0)
-        if newton:
-            assert gradient is not None and hessian is not None
-            parent_value, parent_metric, parent_cover, parent_count = _newton_stats(
-                gradient,
-                hessian,
-                node_samples,
-                l2_regularization=l2_regularization,
-                l1_regularization=l1_regularization,
-                max_delta_step=max_delta_step,
-            )
-        else:
-            assert y is not None
-            parent_value, parent_metric, parent_cover, parent_count = _cart_stats(
-                y, weight, node_samples
-            )
+        node, node_samples, depth, used_features, lower_bound, upper_bound = (
+            queue.popleft()
+        )
+        parent_value, parent_metric, parent_cover, parent_count = stats(node_samples)
         if monotonic_enabled:
             parent_value = jnp.clip(parent_value, lower_bound, upper_bound)
         tree["node_mask"] = tree["node_mask"].at[node].set(True)
@@ -372,107 +414,61 @@ def _build_tree(
         ):
             continue
 
-        feature_ids = jnp.arange(feature_count, dtype=jnp.int32)
+        bank = jnp.arange(feature_count, dtype=jnp.int32)
         if selected_feature_count < feature_count:
             if node_key is None:
                 raise ValueError(
                     "Random feature subsampling requires an explicit JAX key."
                 )
             node_key, feature_key = jax.random.split(node_key)
-            feature_ids = jax.random.permutation(feature_key, feature_ids)[
-                :selected_feature_count
-            ]
+            bank = jax.random.permutation(
+                feature_key, jnp.arange(feature_count, dtype=jnp.int32)
+            )[:selected_feature_count]
 
-        best_gain = jnp.asarray(-jnp.inf, dtype=jnp.asarray(parent_metric).real.dtype)
-        best_feature = -1
-        best_threshold = jnp.asarray(0.0, dtype=x.dtype)
-        best_default_left = False
-        best_kind = 0
-        best_categories = jnp.zeros((max_categories,), dtype=x.dtype)
-        best_category_mask = jnp.zeros((max_categories,), dtype=jnp.bool_)
-        best_left_mask = node_samples
-        best_right_mask = node_samples
-        best_left_value = parent_value
-        best_right_value = parent_value
+        def finite_count(feature: Array) -> Array:
+            return jnp.sum(node_samples & jnp.isfinite(x[:, feature]), dtype=jnp.int32)
 
-        for feature_position in range(selected_feature_count):
-            feature = int(jax.device_get(feature_ids[feature_position]))
+        feature_ids, counts = jax.device_get((bank, jax.lax.map(finite_count, bank)))
+        best_feature = jnp.asarray(-1, dtype=jnp.int32)
+        best: _SplitCarry = (
+            jnp.asarray(-jnp.inf, dtype=jnp.asarray(parent_metric).real.dtype),
+            jnp.zeros((), dtype=x.dtype),
+            jnp.asarray(False),
+            jnp.zeros((), dtype=tree["split_kind"].dtype),
+            jnp.zeros(max_categories, dtype=x.dtype),
+            jnp.zeros(max_categories, dtype=jnp.bool_),
+            node_samples,
+            node_samples,
+            parent_value,
+            parent_value,
+        )
+        for feature, present_count in zip(
+            feature_ids.tolist(), counts.tolist(), strict=True
+        ):
             if not _interaction_allowed(feature, used_features, interaction_constraints):
                 continue
             values = x[:, feature]
             present = node_samples & jnp.isfinite(values)
-            present_count = int(jax.device_get(jnp.sum(present)))
             categorical = feature_kinds[feature] in {"categorical", "boolean"}
-            candidates: list[tuple[Array, int, Array, Array]] = []
-            if categorical:
-                sorted_values = jnp.sort(jnp.where(present, values, jnp.inf))
-                for candidate_index in range(present_count):
-                    category = sorted_values[candidate_index]
-                    category_valid = jnp.isfinite(category)
-                    categories = (
-                        jnp.zeros((max_categories,), dtype=x.dtype)
-                        .at[0]
-                        .set(jnp.where(category_valid, category, 0.0))
-                    )
-                    category_mask = (
-                        jnp.zeros((max_categories,), dtype=jnp.bool_)
-                        .at[0]
-                        .set(category_valid)
-                    )
-                    candidates.append((category, 1, categories, category_mask))
-            elif split_search == "random":
-                if node_key is None:
-                    raise ValueError("Random thresholds require an explicit JAX key.")
-                node_key, threshold_key = jax.random.split(node_key)
-                minimum = jnp.min(jnp.where(present, values, jnp.inf))
-                maximum = jnp.max(jnp.where(present, values, -jnp.inf))
-                threshold = jax.random.uniform(
-                    threshold_key,
-                    (),
-                    dtype=x.dtype,
-                    minval=jnp.where(jnp.isfinite(minimum), minimum, 0.0),
-                    maxval=jnp.where(maximum > minimum, maximum, minimum + 1.0),
-                )
-                candidates.append(
-                    (
-                        threshold,
-                        0,
-                        jnp.zeros((max_categories,), dtype=x.dtype),
-                        jnp.zeros((max_categories,), dtype=jnp.bool_),
-                    )
-                )
-            else:
-                sorted_values = jnp.sort(jnp.where(present, values, jnp.inf))
-                for candidate_index in _candidate_indices(
-                    present_count, split_search, max_bins
-                ):
-                    lower = sorted_values[candidate_index]
-                    upper = sorted_values[candidate_index + 1]
-                    threshold = lower + (upper - lower) * 0.5
-                    candidates.append(
-                        (
-                            threshold,
-                            0,
-                            jnp.zeros((max_categories,), dtype=x.dtype),
-                            jnp.zeros((max_categories,), dtype=jnp.bool_),
-                        )
-                    )
-
-            if not candidates:
-                continue
-            candidate_values = jnp.stack(tuple(item[0] for item in candidates))
-            candidate_kinds = jnp.asarray(
-                tuple(item[1] for item in candidates),
-                dtype=jnp.int32,
+            candidate_values, node_key = _split_thresholds(
+                values,
+                present,
+                present_count,
+                categorical,
+                split_search,
+                max_bins,
+                node_key,
             )
-            candidate_categories = jnp.stack(tuple(item[2] for item in candidates))
-            candidate_category_masks = jnp.stack(tuple(item[3] for item in candidates))
+            if not candidate_values.size:
+                continue
+            kind = jnp.asarray(categorical, dtype=tree["split_kind"].dtype)
+            category_mask = (jnp.arange(max_categories) == 0) & categorical
             missing = node_samples & ~present
             defaults = jnp.asarray((False, True))
             monotonic = 0 if not monotonic_constraints else monotonic_constraints[feature]
 
             def evaluate_candidate(
-                carry: _SplitCarry, candidate: tuple[Array, Array, Array, Array]
+                carry: _SplitCarry, threshold: Array
             ) -> tuple[_SplitCarry, None]:
                 (
                     selected_gain,
@@ -486,51 +482,27 @@ def _build_tree(
                     selected_left_value,
                     selected_right_value,
                 ) = carry
-                threshold, kind, categories, category_mask = candidate
-                categorical_left = present & jnp.any(
-                    category_mask[None, :] & (values[:, None] == categories[None, :]),
-                    axis=-1,
+                categories = jnp.where(
+                    category_mask, threshold, jnp.zeros((), dtype=values.dtype)
                 )
-                ordered_left = present & (values <= threshold)
-                ordinary = jnp.where(kind == 1, categorical_left, ordered_left)
+                ordinary = present & (
+                    (values == threshold) if categorical else (values <= threshold)
+                )
                 left_masks = node_samples[None, :] & (
                     ordinary[None, :] | (missing[None, :] & defaults[:, None])
                 )
                 right_masks = node_samples[None, :] & ~(
                     ordinary[None, :] | (missing[None, :] & defaults[:, None])
                 )
-                if newton:
-                    assert gradient is not None and hessian is not None
-                    left_value, left_metric, left_cover, left_count = jax.vmap(
-                        lambda mask: _newton_stats(
-                            gradient,
-                            hessian,
-                            mask,
-                            l2_regularization=l2_regularization,
-                            l1_regularization=l1_regularization,
-                            max_delta_step=max_delta_step,
-                        )
-                    )(left_masks)
-                    right_value, right_metric, right_cover, right_count = jax.vmap(
-                        lambda mask: _newton_stats(
-                            gradient,
-                            hessian,
-                            mask,
-                            l2_regularization=l2_regularization,
-                            l1_regularization=l1_regularization,
-                            max_delta_step=max_delta_step,
-                        )
-                    )(right_masks)
-                    gain = left_metric + right_metric - parent_metric - gamma
-                else:
-                    assert y is not None
-                    left_value, left_metric, left_cover, left_count = jax.vmap(
-                        lambda mask: _cart_stats(y, weight, mask)
-                    )(left_masks)
-                    right_value, right_metric, right_cover, right_count = jax.vmap(
-                        lambda mask: _cart_stats(y, weight, mask)
-                    )(right_masks)
-                    gain = parent_metric - left_metric - right_metric - gamma
+                left_value, left_metric, left_cover, left_count = split_stats(left_masks)
+                right_value, right_metric, right_cover, right_count = split_stats(
+                    right_masks
+                )
+                gain = (
+                    left_metric + right_metric - parent_metric - gamma
+                    if newton
+                    else parent_metric - left_metric - right_metric - gamma
+                )
                 if monotonic_enabled:
                     left_value = jnp.clip(left_value, lower_bound, upper_bound)
                     right_value = jnp.clip(right_value, lower_bound, upper_bound)
@@ -566,43 +538,27 @@ def _build_tree(
                     choose(right_value[local_index], selected_right_value),
                 ), None
 
-            initial_value = jnp.zeros_like(parent_value)
-            local, _ = jax.lax.scan(
-                evaluate_candidate,
-                (
-                    jnp.asarray(-jnp.inf, dtype=best_gain.dtype),
-                    jnp.asarray(0.0, dtype=x.dtype),
-                    jnp.asarray(False),
-                    jnp.asarray(0, dtype=jnp.int32),
-                    jnp.zeros((max_categories,), dtype=x.dtype),
-                    jnp.zeros((max_categories,), dtype=jnp.bool_),
-                    jnp.zeros_like(node_samples),
-                    jnp.zeros_like(node_samples),
-                    initial_value,
-                    initial_value,
-                ),
-                (
-                    candidate_values,
-                    candidate_kinds,
-                    candidate_categories,
-                    candidate_category_masks,
-                ),
+            updated, _ = jax.lax.scan(evaluate_candidate, best, candidate_values)
+            best_feature = jnp.where(
+                updated[0] > best[0], jnp.asarray(feature, dtype=jnp.int32), best_feature
             )
-            local_gain = local[0]
-            if _as_bool(local_gain > best_gain):
-                best_gain = local_gain
-                best_feature = feature
-                best_threshold = local[1]
-                best_default_left = local[2]
-                best_kind = local[3]
-                best_categories = local[4]
-                best_category_mask = local[5]
-                best_left_mask = local[6]
-                best_right_mask = local[7]
-                best_left_value = local[8]
-                best_right_value = local[9]
+            best = updated
 
-        if best_feature < 0 or _as_float(best_gain) <= min_gain:
+        (
+            best_gain,
+            best_threshold,
+            best_default_left,
+            best_kind,
+            best_categories,
+            best_category_mask,
+            best_left_mask,
+            best_right_mask,
+            best_left_value,
+            best_right_value,
+        ) = best
+        winner, gain_at_node = jax.device_get((best_feature, best_gain))
+        chosen_feature = int(winner)
+        if chosen_feature < 0 or float(gain_at_node) <= min_gain:
             continue
         if next_node + 1 >= node_capacity:
             tree["capacity_exhausted"] = jnp.asarray(True)
@@ -611,7 +567,7 @@ def _build_tree(
         next_node += 2
         leaf_count += 1
         tree["leaf_mask"] = tree["leaf_mask"].at[node].set(False)
-        tree["feature_index"] = tree["feature_index"].at[node].set(best_feature)
+        tree["feature_index"] = tree["feature_index"].at[node].set(chosen_feature)
         tree["threshold"] = tree["threshold"].at[node].set(best_threshold)
         tree["left_child"] = tree["left_child"].at[node].set(left_node)
         tree["right_child"] = tree["right_child"].at[node].set(right_node)
@@ -620,11 +576,11 @@ def _build_tree(
         tree["category_values"] = tree["category_values"].at[node].set(best_categories)
         tree["category_mask"] = tree["category_mask"].at[node].set(best_category_mask)
         tree["node_gain"] = tree["node_gain"].at[node].set(best_gain)
-        next_used = tuple(sorted(set(used_features) | {best_feature}))
+        next_used = tuple(sorted(set(used_features) | {chosen_feature}))
         left_lower, left_upper = lower_bound, upper_bound
         right_lower, right_upper = lower_bound, upper_bound
         direction = (
-            0 if not monotonic_constraints else monotonic_constraints[best_feature]
+            0 if not monotonic_constraints else monotonic_constraints[chosen_feature]
         )
         if direction != 0:
             midpoint = 0.5 * (best_left_value[0] + best_right_value[0])

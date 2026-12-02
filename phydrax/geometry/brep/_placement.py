@@ -285,6 +285,121 @@ def edit_brep_occurrence_placement(
     )
 
 
+def _publish_materialized_occurrence_lineage(
+    model: BRepModel,
+    result_model: BRepModel,
+    occurrence_maps: list[tuple[tuple[str, ...], tuple[str, ...], _EntityIndexMap]],
+    certificate_id: str,
+) -> BRepPlacementResult:
+    geometry = model.geometry
+    source_revision = cad_revision_from_brep_model(model)
+    target_revision = cad_revision_from_brep_model(result_model)
+    source_entities = tuple(
+        sorted(
+            {
+                record.member
+                for record in geometry.qualified_entity_incidence(
+                    model.source_id, model.source_revision
+                )
+            }
+        )
+    )
+    target_by_source: dict[BRepEntityId, BRepEntityId] = {}
+    for source_path, target_path, maps in occurrence_maps:
+        for kind, local_map in maps.items():
+            for source_index, target_index in local_map.items():
+                source_entity = BRepEntityId(
+                    model.source_id,
+                    model.source_revision,
+                    kind,
+                    source_index,
+                    source_path,
+                )
+                target_entity = BRepEntityId(
+                    result_model.source_id,
+                    result_model.source_revision,
+                    kind,
+                    target_index,
+                    target_path,
+                )
+                if source_entity in target_by_source:
+                    raise ValueError(
+                        "A source entity occurrence was materialized more than once."
+                    )
+                target_by_source[source_entity] = target_entity
+    if set(target_by_source) != set(source_entities):
+        raise ValueError(
+            "Occurrence materialization did not map every source entity occurrence."
+        )
+    target_entities = tuple(target_by_source[entity] for entity in source_entities)
+    pairs = {
+        (
+            entity_occurrence(source),
+            entity_occurrence(target_by_source[source]),
+        )
+        for source in source_entities
+    }
+    source_namespace_paths = {
+        container.path for container in geometry.iter_assembly_containers()
+    } | {item.path for item in geometry.iter_occurrences()}
+    for source_path, target_path, _maps in occurrence_maps:
+        target_namespace_id = canonical_fingerprint(
+            {
+                "kind": "cad-instance-namespace",
+                "source_id": result_model.source_id,
+                "source_revision": result_model.source_revision,
+                "path": target_path,
+            }
+        )
+        for length in range(1, len(source_path) + 1):
+            namespace = source_path[:length]
+            if namespace in source_namespace_paths:
+                source_namespace_id = canonical_fingerprint(
+                    {
+                        "kind": "cad-instance-namespace",
+                        "source_id": model.source_id,
+                        "source_revision": model.source_revision,
+                        "path": namespace,
+                    }
+                )
+                pairs.add((source_namespace_id, target_namespace_id))
+    correspondences = tuple(
+        OccurrenceCorrespondence(source_id, target_id, certificate_id)
+        for source_id, target_id in sorted(pairs)
+    )
+    transaction = OccurrenceCorrespondenceTransaction(
+        certificate_id,
+        source_revision.revision_id,
+        target_revision.revision_id,
+        correspondences,
+        frozenset(),
+        frozenset(),
+        AssociationCoverageEvidence(
+            True,
+            True,
+            certificate_id,
+            "native-exact-affine-occurrence-materialization",
+        ),
+    )
+    graph = AssociationGraph(source_revision, target_revision, transaction)
+    mapped_source = {edge.source_occurrence_id for edge in correspondences}
+    deleted = tuple(
+        sorted(
+            item.occurrence_id
+            for item in source_revision.occurrences
+            if item.occurrence_id not in mapped_source
+        )
+    )
+    return BRepPlacementResult(
+        result_model,
+        source_entities,
+        target_entities,
+        graph,
+        certificate_id,
+        deleted,
+    )
+
+
 @checked
 def materialize_brep_occurrences(
     model: BRepModel,
@@ -661,111 +776,8 @@ def materialize_brep_occurrences(
         tessellation=tessellation,
         trim_domains=trims,
     )
-    source_revision = cad_revision_from_brep_model(model)
-    target_revision = cad_revision_from_brep_model(result_model)
-    source_entities = tuple(
-        sorted(
-            {
-                record.member
-                for record in geometry.qualified_entity_incidence(
-                    model.source_id, model.source_revision
-                )
-            }
-        )
-    )
-    target_by_source: dict[BRepEntityId, BRepEntityId] = {}
-    for source_path, target_path, maps in occurrence_maps:
-        for kind, local_map in maps.items():
-            for source_index, target_index in local_map.items():
-                source_entity = BRepEntityId(
-                    model.source_id,
-                    model.source_revision,
-                    kind,
-                    source_index,
-                    source_path,
-                )
-                target_entity = BRepEntityId(
-                    result_model.source_id,
-                    result_model.source_revision,
-                    kind,
-                    target_index,
-                    target_path,
-                )
-                if source_entity in target_by_source:
-                    raise ValueError(
-                        "A source entity occurrence was materialized more than once."
-                    )
-                target_by_source[source_entity] = target_entity
-    if set(target_by_source) != set(source_entities):
-        raise ValueError(
-            "Occurrence materialization did not map every source entity occurrence."
-        )
-    target_entities = tuple(target_by_source[entity] for entity in source_entities)
-    pairs = {
-        (
-            entity_occurrence(source),
-            entity_occurrence(target_by_source[source]),
-        )
-        for source in source_entities
-    }
-    source_namespace_paths = {
-        container.path for container in geometry.iter_assembly_containers()
-    } | {item.path for item in geometry.iter_occurrences()}
-    for source_path, target_path, _maps in occurrence_maps:
-        target_namespace_id = canonical_fingerprint(
-            {
-                "kind": "cad-instance-namespace",
-                "source_id": result_model.source_id,
-                "source_revision": result_model.source_revision,
-                "path": target_path,
-            }
-        )
-        for length in range(1, len(source_path) + 1):
-            namespace = source_path[:length]
-            if namespace in source_namespace_paths:
-                source_namespace_id = canonical_fingerprint(
-                    {
-                        "kind": "cad-instance-namespace",
-                        "source_id": model.source_id,
-                        "source_revision": model.source_revision,
-                        "path": namespace,
-                    }
-                )
-                pairs.add((source_namespace_id, target_namespace_id))
-    correspondences = tuple(
-        OccurrenceCorrespondence(source_id, target_id, certificate_id)
-        for source_id, target_id in sorted(pairs)
-    )
-    transaction = OccurrenceCorrespondenceTransaction(
-        certificate_id,
-        source_revision.revision_id,
-        target_revision.revision_id,
-        correspondences,
-        frozenset(),
-        frozenset(),
-        AssociationCoverageEvidence(
-            True,
-            True,
-            certificate_id,
-            "native-exact-affine-occurrence-materialization",
-        ),
-    )
-    graph = AssociationGraph(source_revision, target_revision, transaction)
-    mapped_source = {edge.source_occurrence_id for edge in correspondences}
-    deleted = tuple(
-        sorted(
-            item.occurrence_id
-            for item in source_revision.occurrences
-            if item.occurrence_id not in mapped_source
-        )
-    )
-    return BRepPlacementResult(
-        result_model,
-        source_entities,
-        target_entities,
-        graph,
-        certificate_id,
-        deleted,
+    return _publish_materialized_occurrence_lineage(
+        model, result_model, occurrence_maps, certificate_id
     )
 
 

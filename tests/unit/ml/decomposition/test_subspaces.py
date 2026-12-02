@@ -21,7 +21,7 @@ def _pivot_values(rows: Array) -> Array:
     return jnp.take_along_axis(rows, indices[..., None], axis=-1)[..., 0]
 
 
-def test_subspaces_scenario_1() -> None:
+def test_pca_preserves_case_sample_mask_weight_and_canonicalization_contracts() -> None:
     base = jnp.array(
         [
             [-2.0, 0.0, 1.0],
@@ -59,6 +59,9 @@ def test_subspaces_scenario_1() -> None:
     assert jnp.allclose(jnp.imag(pivots), 0.0)
     assert jnp.all(jnp.real(pivots) >= 0.0)
     assert result.derivative_contract.route is DerivativeRoute.SPECTRAL
+
+
+def test_truncated_svd_is_origin_anchored_jittable_and_vmappable() -> None:
     features = jnp.array([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 0.0]])
     result = TruncatedSVD(2).fit_batch(MLBatch(features))
     model = result.as_trainable()
@@ -73,6 +76,11 @@ def test_subspaces_scenario_1() -> None:
     # ty: ignore[unresolved-attribute]
     assert jax.vmap(model.transform)(points).shape == (2, 2)
     assert model.input_binding().batch_mode == "blockwise"
+
+
+def test_physical_pod_centering_mask_complex_phase_and_inverse_are_metric_correct() -> (
+    None
+):
     coefficients = jnp.array(
         [[-2.0, 0.0], [-1.0, 1.0], [0.0, -1.0], [1.0, 1.0], [2.0, -1.0]]
     )
@@ -151,7 +159,7 @@ def test_pca_projector_prediction_fit_feature_and_fit_weight_gradients_are_finit
     assert jnp.all(jnp.isfinite(weight_gradient))
 
 
-def test_subspaces_scenario_2() -> None:
+def test_repeated_spectrum_disables_canonical_basis_gradient_diagnostic() -> None:
     features = jnp.array([[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0], [0.0, -1.0]])
     result = PCA(1, differentiate="basis").fit_batch(MLBatch(features))
 
@@ -159,6 +167,9 @@ def test_subspaces_scenario_2() -> None:
     assert not result.diagnostics.canonicalization_valid
     assert not result.diagnostics.basis_gradient_supported
     assert jnp.isclose(result.diagnostics.minimum_eigengap, 0.0, atol=1e-6)
+
+
+def test_incremental_pca_merges_immutable_chunks_and_matches_batch_projector() -> None:
     features = jnp.array(
         [
             [-3.0, -1.0, -4.0],

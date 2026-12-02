@@ -311,7 +311,7 @@ def _quantum_device(*, left_mu: Any = 2.0, right_mu: Any = 2.0) -> Any:
     )
 
 
-def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
+def _coherent_dc_cases() -> tuple[dict[str, Any], dict[str, Any]]:
     bias = 1.0e-3
     landauer = semiconductor_quantum.integrate_coherent(
         _quantum_device(left_mu=2.0 + bias / 2, right_mu=2.0 - bias / 2),
@@ -363,8 +363,10 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
             jnp.abs(resonant_point.transmission - expected_transmission)
         ),
     }
+    return landauer_case, resonant_case
 
-    equilibrium = _quantum_device()
+
+def _coherent_ac_case(equilibrium: Any, /) -> dict[str, Any]:
     capacitance = semiconductor_quantum.QuantumCapacitance(
         jnp.asarray([[1.0e-18, 1.0e-18, 2.0e-18]])
     )
@@ -376,7 +378,7 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         lead_sites=96,
         tolerance=0.18,
     )
-    ac_case = {
+    return {
         "successful": bool(ac.successful),
         "gauge_error": float(ac.evidence.gauge_error),
         "kcl_error": float(ac.evidence.kcl_error),
@@ -386,6 +388,8 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         "recurrence_tail_bound": float(ac.evidence.recurrence_tail_bound),
     }
 
+
+def _coherent_transient_case(equilibrium: Any, /) -> dict[str, Any]:
     times = jnp.asarray([0.0, 1.0e-17, 2.0e-17])
     pulse = semiconductor_quantum.QuantumPulse(
         times, jnp.zeros((2, 1)), jnp.zeros((2, 2))
@@ -397,7 +401,7 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         lead_sites=8,
         tolerance=0.1,
     )
-    transient_case = {
+    return {
         "successful": bool(transient.successful),
         "recurrence_valid": bool(transient.evidence.recurrence_valid),
         "kernel_error": float(transient.evidence.kernel_error),
@@ -406,6 +410,8 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         "energy_error": float(transient.evidence.energy_error),
     }
 
+
+def _phonon_transport_case(equilibrium: Any, /) -> dict[str, Any]:
     bath = semiconductor_quantum.OpticalPhononBath(
         0.5 * _ELEMENTARY_CHARGE,
         0.03 * _ELEMENTARY_CHARGE,
@@ -427,7 +433,7 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         maximum_steps=100,
         damping=0.4,
     )
-    scba_case = {
+    return {
         "successful": bool(scba.successful),
         "fixed_point_error": float(scba.evidence.fixed_point_error),
         "spectral_identity_error": float(scba.evidence.spectral_identity_error),
@@ -437,6 +443,8 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         "equilibrium_kms_error": float(scba.evidence.equilibrium_kms_error),
     }
 
+
+def _quantum_transport_refusals() -> tuple[dict[str, Any], dict[str, Any]]:
     bound_lead = _quantum_lead(chemical_potential=4.0, onsite=0.0, coupling=-0.4)
     bound_device = semiconductor_quantum.CoherentDevice(
         semiconductor_quantum.ChainHamiltonian(
@@ -463,6 +471,16 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         ),
         "max_nodes",
     )
+    return bound_refusal, resource_refusal
+
+
+def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
+    landauer_case, resonant_case = _coherent_dc_cases()
+    equilibrium = _quantum_device()
+    ac_case = _coherent_ac_case(equilibrium)
+    transient_case = _coherent_transient_case(equilibrium)
+    scba_case = _phonon_transport_case(equilibrium)
+    bound_refusal, resource_refusal = _quantum_transport_refusals()
     cases = {
         "landauer_transparent": landauer_case,
         "landauer_resonant": resonant_case,
@@ -511,7 +529,6 @@ def _quantum_transport_cases() -> tuple[dict[str, object], dict[str, bool]]:
         <= 1.0e-10,
         "refusals": bound_refusal["refused"] and resource_refusal["refused"],
     }
-    # ty: ignore[invalid-return-type]
     return cases, criteria
 
 

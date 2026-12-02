@@ -64,7 +64,9 @@ def test_tpu_pallas_float32_distance_and_morton_leaves() -> None:
     np.testing.assert_array_equal(accelerated.valid, reference.valid)
 
 
-def test_spatial_backend_scenario_1(pallas_interpret: bool) -> None:
+def test_spatial_backend_squared_norm_matches_native_reference(
+    pallas_interpret: bool,
+) -> None:
     relative = jnp.arange(30.0).reshape((5, 2, 3)) / 10
     expected = spatial_squared_norm(relative, backend="jax")
     actual = jax.jit(
@@ -88,6 +90,11 @@ def test_spatial_backend_scenario_1(pallas_interpret: bool) -> None:
     np.testing.assert_allclose(actual, expected)
     np.testing.assert_allclose(gradient, 2 * relative)
     assert pallas_spatial_availability(interpret=True).available
+
+
+def test_spatial_backend_morton_source_preserves_addressing(
+    pallas_interpret: bool,
+) -> None:
     source = jnp.asarray([[0.1], [0.3], [0.6], [0.9]])
     target = jnp.asarray([[0.2], [0.8]])
     address = MortonAddressPlan((0.0,), (1.0,), 16)

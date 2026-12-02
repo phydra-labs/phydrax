@@ -94,7 +94,7 @@ def _runtime() -> Any:
     return system, potential, dynamics, thermodynamic, state
 
 
-def test_ecosystem_scenario_1() -> None:
+def test_atomistic_interaction_virtual_sites_preserve_material_geometry() -> None:
     physical_ids = np.asarray([10, 20, 30])
     sites = phx.atomistic.AtomisticInteractionSitePlan(
         # ty: ignore[invalid-argument-type]
@@ -127,6 +127,9 @@ def test_ecosystem_scenario_1() -> None:
     realized = system.coordinate_map.realize(positions)
     assert bool(realized.successful)
     np.testing.assert_allclose(realized.positions[3], [0.2, 0.1, 0.0], atol=1e-12)
+
+
+def test_atomistic_forcefield_execution_retains_term_and_provenance_evidence() -> None:
     system, units = _system()
     positions = jnp.asarray([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.0, 1.2, 0.0]])
     terms = [
@@ -157,6 +160,9 @@ def test_ecosystem_scenario_1() -> None:
     )
     assert dict(bundle.preparation.resource_counts)["interaction_sites"] == 3
     assert bundle.system.plan.units.unit_system_id == units.unit_system_id
+
+
+def test_atomistic_collective_variable_and_bias_terms_preserve_values() -> None:
     system, _, dynamics, thermodynamic, state = _runtime()
     cv = phx.atomistic.sampling.CollectiveVariablePlan(
         phx.atomistic.sampling.CollectiveVariableKind.DISTANCE, [0, 1]
@@ -238,7 +244,7 @@ def test_frame_xyz_h5md_and_rerun_roundtrip(tmp_path: Path) -> None:
     )
 
 
-def test_ecosystem_scenario_2() -> None:
+def test_atomistic_committee_and_auxiliary_routes_report_native_provenance() -> None:
     system, potential, _, _, state = _runtime()
     other = prepare_program(
         phx.atomistic.AtomisticPotentialProgram(
@@ -295,6 +301,9 @@ def test_ecosystem_scenario_2() -> None:
     np.testing.assert_allclose(
         np.sum(shares), np.asarray(state.force.potential_energy).sum(), atol=1.0e-12
     )
+
+
+def test_atomistic_collective_variable_resolves_virtual_interaction_site() -> None:
     physical_ids = np.asarray([10, 20, 30])
     sites = phx.atomistic.AtomisticInteractionSitePlan(
         # ty: ignore[invalid-argument-type]

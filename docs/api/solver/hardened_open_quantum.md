@@ -8,6 +8,8 @@ semantic-key, environment-contraction, and positivity-preserving workflows.
 Vector survival roots use the shared scalar-root substrate and named semantic
 random streams. MPS trajectories preserve matrix-product representations and
 refine integrated-hazard crossings within TEBD intervals.
+A budget or numerical refusal returns only reached states with their actual
+timestamps; a verified mid-step jump is not labeled as the next scheduled output.
 
 ::: phydrax.solver.QuantumTrajectoryPlan
 

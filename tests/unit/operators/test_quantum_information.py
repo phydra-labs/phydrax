@@ -17,7 +17,7 @@ def _density_from_state(time: Any, state: Any) -> Any:
     return phx.operators.density_from_factor(time.Function()(state[:, None]))
 
 
-def test_quantum_information_scenario_1() -> None:
+def test_purity_and_entropy_distinguish_pure_and_mixed_states() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     pure = _density_from_state(time, jnp.asarray([1.0, 0.0], dtype="complex128"))
     mixed = time.Function()(0.5 * jnp.eye(2, dtype="complex128"))
@@ -30,6 +30,9 @@ def test_quantum_information_scenario_1() -> None:
         phx.operators.von_neumann_entropy(mixed, base=jnp.e).func(),
         jnp.log(2.0),
     )
+
+
+def test_bell_state_has_one_bit_of_entanglement_entropy() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     zero = time.Function()(jnp.asarray([1.0, 0.0], dtype="complex128"))
     one = time.Function()(jnp.asarray([0.0, 1.0], dtype="complex128"))
@@ -44,6 +47,9 @@ def test_quantum_information_scenario_1() -> None:
     )
 
     assert jnp.allclose(phx.operators.von_neumann_entropy(reduced).func(), 1.0)
+
+
+def test_density_fidelity_matches_pure_and_commuting_state_formulas() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     zero = jnp.asarray([1.0, 0.0], dtype="complex128")
     plus = jnp.asarray([1.0, 1.0], dtype="complex128") / jnp.sqrt(2.0)
@@ -81,7 +87,7 @@ def test_state_fidelity_preserves_domain_dependencies_and_known_values() -> None
     assert jnp.allclose(phx.operators.state_fidelity(zero, one).func(), 0.0)
 
 
-def test_quantum_information_scenario_2() -> None:
+def test_trace_distance_matches_orthogonal_and_commuting_state_formulas() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     zero = _density_from_state(time, jnp.asarray([1.0, 0.0], dtype="complex128"))
     one = _density_from_state(time, jnp.asarray([0.0, 1.0], dtype="complex128"))
@@ -94,6 +100,9 @@ def test_quantum_information_scenario_2() -> None:
     left = time.Function()(jnp.diag(jnp.asarray([p, 1.0 - p])))
     right = time.Function()(jnp.diag(jnp.asarray([q, 1.0 - q])))
     assert jnp.allclose(phx.operators.trace_distance(left, right).func(), abs(p - q))
+
+
+def test_information_operators_reject_invalid_values() -> None:
     time = phx.domain.TimeInterval(0.0, 1.0)
     vector = time.Function()(jnp.ones((2,)))
     matrix = time.Function()(0.5 * jnp.eye(2))

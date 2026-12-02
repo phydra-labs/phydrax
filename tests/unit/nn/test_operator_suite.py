@@ -76,14 +76,6 @@ def test_operator_contracts() -> None:
     status = phx.nn.operator.operator_architecture_status("FNO")
     mutable_status: Any = status
     mutable_statuses: Any = phx.nn.operator.OPERATOR_ARCHITECTURE_STATUSES
-    assert (
-        phx.nn.operator.operator_architecture_status
-        is phx.nn.operator.operator_architecture_status
-    )
-    assert (
-        phx.nn.operator.OperatorArchitectureStatus
-        is phx.nn.operator.OperatorArchitectureStatus
-    )
     with pytest.raises(FrozenInstanceError):
         mutable_status.tier = "research"
     with pytest.raises(TypeError):
@@ -248,18 +240,24 @@ def test_operator_contracts() -> None:
     assert jnp.isfinite(physics.loss({"u": function}, key=jr.key(1)))
 
 
-def test_operator_suite_scenario_1() -> None:
+def test_tfno_is_an_fno_tucker_configuration_not_an_architecture_class() -> None:
     status = phx.nn.operator.operator_architecture_status("tensorized FNO")
     assert status.name == "TFNO"
     assert status.architecture == "FNO"
     assert status.configuration == (("factorization", "tucker"),)
     with pytest.raises(AttributeError):
         phx.nn.TFNO
+
+
+def test_mionet_is_a_deeponet_configuration() -> None:
     status = phx.nn.operator.operator_architecture_status(
         "multiple-input operator network"
     )
     assert status.architecture == "DeepONet"
     assert status.configuration == (("branch", "mapping"), ("fusion", "product"))
+
+
+def test_mionet_product_fusion_and_pod_decode() -> None:
     sensor_axis = _axis(6, name="sensor")
     query_axis = _axis(5)
     encoder_a = phx.nn.operator.architectures.IntegralBranchEncoder(
@@ -297,13 +295,16 @@ def test_operator_suite_scenario_1() -> None:
         case_axes=("case",),
     )
     assert model(batch).shape == (3, 5)
+
+
+def test_transolver_plus_plus_is_an_overlap_configuration() -> None:
     status = phx.nn.operator.operator_architecture_status("Transolver++")
     assert status.architecture == "Transolver"
     assert status.configuration == (("slice_top_k", "greater_than_one"),)
     assert not status.recommendation_eligible
 
 
-def test_operator_suite_scenario_2() -> None:
+def test_pod_and_graph_operator_statuses_are_configured_explicitly() -> None:
     pod = phx.nn.operator.operator_architecture_status("POD DeepONet")
     assert pod.architecture == "DeepONet"
     assert pod.configuration == (("trunk", "pod_basis"),)
@@ -311,6 +312,9 @@ def test_operator_suite_scenario_2() -> None:
     assert graph.name == "GraphNeuralOperator"
     assert graph.tier == "experimental"
     assert not graph.recommendation_eligible
+
+
+def test_function_samples_combine_quadrature_and_mask() -> None:
     x = phx.nn.operator.OperatorAxis(
         "x", jnp.arange(3.0), quadrature_weights=jnp.array([0.2, 0.3, 0.5])
     )
@@ -323,6 +327,9 @@ def test_operator_suite_scenario_2() -> None:
     expected = jnp.multiply.outer(x.quadrature_weights, y.quadrature_weights) * mask
     assert jnp.allclose(samples.weights(), expected)
     assert jnp.allclose(jnp.sum(samples.weights(normalized=True)), 1.0)
+
+
+def test_spectral_conv_nd_preserves_odd_even_shapes() -> None:
     for shape in ((9, 10), (10, 9), (9, 9), (10, 10)):
         layer = phx.nn.operator.architectures.SpectralConvND(
             in_channels=2,
@@ -333,6 +340,9 @@ def test_operator_suite_scenario_2() -> None:
         output = layer(jr.normal(jr.key(0), shape + (2,)))
         assert output.shape == shape + (3,)
         assert jnp.all(jnp.isfinite(output))
+
+
+def test_spectral_conv_nd_learns_negative_frequency_block() -> None:
     layer = phx.nn.operator.architectures.SpectralConvND(
         in_channels=1,
         out_channels=1,
@@ -347,6 +357,9 @@ def test_operator_suite_scenario_2() -> None:
     signal = jnp.cos(2.0 * jnp.pi * x / 12.0)[:, None] * jnp.ones((1, 10))
     output = layer(signal[..., None])
     assert jnp.linalg.norm(output) > 1e-6
+
+
+def test_spectral_factorizations_have_finite_gradients() -> None:
     for factorization in ("dense", "cp", "tucker"):
         layer = phx.nn.operator.architectures.SpectralConvND(
             in_channels=2,
@@ -361,6 +374,9 @@ def test_operator_suite_scenario_2() -> None:
         leaves = jax.tree_util.tree_leaves(eqx.filter(gradient, eqx.is_inexact_array))
         assert leaves
         assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in leaves)
+
+
+def test_spectral_convolution_refuses_signed_block_explosion_before_allocation() -> None:
     with pytest.raises(ValueError, match="maximum_signed_blocks"):
         phx.nn.operator.architectures.SpectralConvND(
             in_channels=1,
@@ -373,7 +389,7 @@ def test_operator_suite_scenario_2() -> None:
         )
 
 
-def test_operator_suite_scenario_3() -> None:
+def test_fno_native_batch_matches_vmap_and_resolution_independent_parameters() -> None:
     model = phx.nn.operator.architectures.FNO(
         n_modes=(4, 4),
         in_channels=2,
@@ -391,6 +407,9 @@ def test_operator_suite_scenario_3() -> None:
     count = _parameter_count(model)
     assert model((values[:, :7, :8], x_axis[:7], y_axis[:8])).shape == (3, 7, 8, 2)
     assert _parameter_count(model) == count
+
+
+def test_fno_prefers_explicit_channels_when_spatial_sizes_are_ambiguous() -> None:
     model = phx.nn.operator.architectures.FNO(
         n_modes=(2, 2),
         in_channels=4,
@@ -403,6 +422,9 @@ def test_operator_suite_scenario_3() -> None:
     values = jr.normal(jr.key(3), (2, 4, 4, 4))
 
     assert model((values, axis, axis)).shape == (2, 4, 4, 1)
+
+
+def test_fno_rejects_nonincreasing_runtime_axes() -> None:
     for axis in (
         jnp.asarray([1.0, 0.75, 0.5, 0.25]),
         jnp.asarray([0.0, 0.0, 0.0, 0.0]),
@@ -416,6 +438,9 @@ def test_operator_suite_scenario_3() -> None:
 
         with pytest.raises(eqx.EquinoxRuntimeError):
             model((jnp.ones((4,)), axis))
+
+
+def test_signal_resampling_preserves_constants_and_multiscale_shape() -> None:
     values = jnp.ones((2, 15, 17, 3))
     resized = phx.signal.fourier_resample(values, (8, 9), axes=(1, 2))
     assert resized.shape == (2, 8, 9, 3)
@@ -428,6 +453,9 @@ def test_operator_suite_scenario_3() -> None:
         key=jr.key(0),
     )
     assert layer(values).shape == (2, 15, 17, 4)
+
+
+def test_basis_spectral_policy_supports_nonuniform_nodes() -> None:
     for basis in ("fourier", "sine", "cosine", "legendre"):
         nodes = jnp.linspace(0.0, 1.0, 11) ** 2
         axis = phx.nn.operator.OperatorAxis(
@@ -449,7 +477,7 @@ def test_operator_suite_scenario_3() -> None:
         assert jnp.all(jnp.isfinite(output))
 
 
-def test_operator_suite_scenario_4() -> None:
+def test_integral_branch_is_permutation_invariant_and_mask_aware() -> None:
     coordinates = jnp.array([[0.0], [0.2], [0.7], [1.0]])
     weights = jnp.array([0.1, 0.2, 0.3, 0.4])
     mask = jnp.array([True, True, False, True])
@@ -482,6 +510,9 @@ def test_operator_suite_scenario_4() -> None:
         mask=mask,
     )
     assert jnp.allclose(encoded, encoder(changed_masked, case_ndim=0))
+
+
+def test_deeponet_chunked_and_unchunked_queries_agree() -> None:
     branch = phx.nn.models.MLP(
         in_size=4, out_size=5, width_size=8, depth=2, key=jr.key(0)
     )
@@ -498,6 +529,9 @@ def test_operator_suite_scenario_4() -> None:
     )
     inputs = (jnp.arange(4.0), jnp.linspace(0.0, 1.0, 11))
     assert jnp.allclose(full(inputs), chunked(inputs))
+
+
+def test_deeponet_accepts_frozen_array_models() -> None:
     branch = phx.nn.models.MLP(
         in_size=4, out_size=3, width_size=8, depth=2, key=jr.key(2)
     )
@@ -519,6 +553,9 @@ def test_operator_suite_scenario_4() -> None:
     inputs = (jnp.arange(4.0), jnp.linspace(0.0, 1.0, 7))
 
     assert jnp.allclose(ordinary(inputs), frozen(inputs))
+
+
+def test_deeponet_bias_is_explicitly_optional() -> None:
     branch = phx.nn.models.MLP(
         in_size=4, out_size=3, width_size=8, depth=2, key=jr.key(4)
     )
@@ -541,6 +578,9 @@ def test_operator_suite_scenario_4() -> None:
 
     assert unbiased.bias is None
     assert jnp.allclose(biased(inputs), unbiased(inputs) + 2.0)
+
+
+def test_local_differential_operator_annihilates_constants() -> None:
     axis = _axis(12)
     batch = _grid_batch(jnp.ones((2, 12)), (axis,), case_axes=("case",))
     model = phx.nn.operator.architectures.LocalDifferentialOperator(
@@ -583,7 +623,7 @@ def test_laplace_operator_has_stable_poles_real_output_and_strict_causality() ->
     assert jnp.allclose(output, changed_future)
 
 
-def test_operator_suite_scenario_5() -> None:
+def test_cno_family_handles_odd_grids_and_native_batches() -> None:
     for model_name in ("cno", "uno"):
         x_axis = jnp.arange(15, dtype="float64") / 15
         y_axis = jnp.arange(17, dtype="float64") / 17
@@ -623,6 +663,9 @@ def test_operator_suite_scenario_5() -> None:
         assert tuple_output.shape == values.shape
         assert jnp.all(jnp.isfinite(tuple_output))
         assert jnp.allclose(batch_output, tuple_output, atol=2e-6, rtol=2e-6)
+
+
+def test_sfno_is_finite_on_its_exact_s2fft_sampling() -> None:
     space = phx.discretization.SphericalSpectralPlan(3).prepare()
     plan = space.transform
     axes = (
@@ -656,6 +699,9 @@ def test_operator_suite_scenario_5() -> None:
     assert output.shape == (2, *plan.sample_shape)
     assert jnp.all(jnp.isfinite(output))
     assert _parameter_count(model) == count
+
+
+def test_external_operator_binding_has_the_manifest_as_its_single_authority() -> None:
     fields = dict(
         model_version="1.2.0",
         source_uri="https://example.test/source",

@@ -553,7 +553,6 @@ class NonlinearPrecisionPolicy(StrictModule, NonTrainableState):
             for term in terms[1:]:
                 result = result + term
             return result
-        assert isinstance(space, ArraySpace)
         left_array = space.validate(left)
         right_array = space.validate(right)
         target = _effective_dtype(

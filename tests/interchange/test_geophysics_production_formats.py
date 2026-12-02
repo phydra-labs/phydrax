@@ -290,14 +290,8 @@ def test_electrical_mt_gravity_and_geodetic_text_profiles(tmp_path: Any) -> None
     np.testing.assert_allclose(positions.ecef_m, [[1.0, 2.0, 3.0]])
 
 
-def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -> None:
-    obspy = pytest.importorskip("obspy")
+def test_geotiff_preserves_pixel_centers_and_enforces_cell_limit(tmp_path: Path) -> None:
     rasterio = pytest.importorskip("rasterio")
-    xr = pytest.importorskip("xarray")
-    pymseed = pytest.importorskip("pymseed")
-    # ty: ignore[unresolved-import]
-    from obspy.core.inventory import Channel, Inventory, Network, Site, Station
-
     # ty: ignore[unresolved-import]
     from rasterio.transform import from_origin
 
@@ -353,6 +347,11 @@ def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -
             expected_crs="EPSG:32610",
         )
 
+
+def test_cf_netcdf_preserves_grid_coordinates_and_values(tmp_path: Path) -> None:
+    xr = pytest.importorskip("xarray")
+    local = _local()
+
     netcdf = tmp_path / "grid.nc"
     xr.Dataset(
         {"z": (("y", "x"), np.asarray([[1.0, 2.0], [3.0, 4.0]]))},
@@ -373,10 +372,12 @@ def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -
     np.testing.assert_allclose(grid.y, [1.5, 0.5])
     np.testing.assert_array_equal(grid.valid, np.ones((2, 2), dtype=bool))
 
+
+def _waveform_utc() -> TimeReferenceContract:
     leap_resource = bounded_resource_from_bytes(
         b"leap", limits=ResourceLimits(100, 1, 1, 1, 0)
     ).manifest
-    utc = TimeReferenceContract(
+    return TimeReferenceContract(
         "utc",
         "unix",
         10.0,
@@ -384,6 +385,13 @@ def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -
         # ty: ignore[invalid-argument-type]
         leap_seconds=LeapSecondTable([], [], 10.0, leap_resource),
     )
+
+
+def test_sac_preserves_waveform_identity_and_enforces_sample_limit(
+    tmp_path: Path,
+) -> None:
+    obspy = pytest.importorskip("obspy")
+    utc = _waveform_utc()
     trace = obspy.Trace(np.asarray([1.0, 2.0, 3.0], dtype=np.float32))
     trace.stats.starttime = obspy.UTCDateTime(0)
     trace.stats.delta = 0.1
@@ -418,6 +426,9 @@ def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -
             sample_unit=PASCAL,
         )
 
+
+def test_miniseed3_preserves_waveform_identity_and_time_support(tmp_path: Path) -> None:
+    pymseed = pytest.importorskip("pymseed")
     mini = pymseed.MS3TraceList()
     mini.add_data(
         "FDSN:XX_AAA__B_H_Z",
@@ -438,7 +449,7 @@ def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -
         miniseed.name,
         trusted_root=tmp_path,
         limits=_limits(),
-        utc_time=utc,
+        utc_time=_waveform_utc(),
         sample_unit=PASCAL,
     )
     assert waveform3.format == "miniseed3"
@@ -452,6 +463,12 @@ def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -
     np.testing.assert_array_equal(
         waveform3.traces[0].series.sample_valid, [True, True, True]
     )
+
+
+def test_stationxml_preserves_channel_orientation_and_position(tmp_path: Path) -> None:
+    obspy = pytest.importorskip("obspy")
+    # ty: ignore[unresolved-import]
+    from obspy.core.inventory import Channel, Inventory, Network, Site, Station
 
     channel = Channel(
         code="BHZ",
@@ -491,6 +508,9 @@ def test_geotiff_netcdf_sac_stationxml_and_las_profiles_execute(tmp_path: Any) -
     np.testing.assert_allclose(metadata.channels[0].position, [-120.0, 45.0, 99.0])
     assert metadata.channels[0].sample_rate_hz == 10.0
 
+
+def test_las_curve_preserves_units_and_trajectory_identity(tmp_path: Path) -> None:
+    pytest.importorskip("lasio")
     trajectory = BoreholeTrajectory(
         "well",
         # ty: ignore[invalid-argument-type]

@@ -125,7 +125,7 @@ def _assert_filter_equivalent(
     )
 
 
-def test_gaussian_chain_scenario_1() -> None:
+def test_parallel_filter_matches_irregular_masked_padded_batch() -> None:
     problem = _problem()
     sequential = phx.uq.kalman_filter(problem, method="sequential")
     parallel = phx.uq.kalman_filter(problem, method="parallel")
@@ -133,6 +133,9 @@ def test_gaussian_chain_scenario_1() -> None:
     assert sequential.execution_method == "sequential"
     assert parallel.execution_method == "parallel"
     assert jnp.array_equal(parallel.filtered_means[1, -1], parallel.filtered_means[1, -2])
+
+
+def test_parallel_filter_preserves_multidimensional_case_batches() -> None:
     case_shape = (2, 2)
     num_steps = 5
     observations = phx.stochastic.ObservationSequence(
@@ -169,12 +172,18 @@ def test_gaussian_chain_scenario_1() -> None:
     parallel = phx.uq.kalman_filter(problem, method="parallel")
     _assert_filter_equivalent(sequential, parallel)
     assert parallel.filtered_means.shape == case_shape + (num_steps, 1)
+
+
+def test_parallel_filter_matches_float32_execution() -> None:
     with pxconfig.context(pxconfig.NumericsConfig(enable_x64=False)):
         problem = _problem(num_steps=12)
         sequential = phx.uq.kalman_filter(problem, method="sequential")
         parallel = phx.uq.kalman_filter(problem, method="parallel")
         _assert_filter_equivalent(sequential, parallel, tolerance=4e-5)
         assert parallel.filtered_means.dtype == jnp.float32
+
+
+def test_parallel_filter_freezes_failed_cases_exactly() -> None:
     problem = _problem(failed=True)
     sequential = phx.uq.kalman_filter(problem, method="sequential")
     parallel = phx.uq.kalman_filter(problem, method="parallel")
@@ -182,6 +191,11 @@ def test_gaussian_chain_scenario_1() -> None:
     assert not jnp.any(parallel.successful)
     assert jnp.array_equal(parallel.filtered_means, sequential.filtered_means)
     assert jnp.array_equal(parallel.status, sequential.status)
+
+
+def test_parallel_smoother_and_coherent_samples_are_equivalent_and_prefix_stable() -> (
+    None
+):
     problem = _problem()
     filtered = phx.uq.kalman_filter(problem, method="parallel")
     sequential = phx.uq.rts_smoother(filtered, method="sequential")
@@ -216,6 +230,9 @@ def test_gaussian_chain_scenario_1() -> None:
     assert jnp.allclose(compiled_paths, sequential_paths[:2], rtol=2e-9, atol=2e-9)
     increments = parallel_paths[:, 0, 1:, 0] - parallel_paths[:, 0, :-1, 0]
     assert jnp.any(jnp.abs(increments) > 0.0)
+
+
+def test_filter_methods_share_regularization_validation() -> None:
     for method in ("sequential", "parallel", "auto"):
         for regularization in (-1.0, jnp.nan):
             with pytest.raises(ValueError, match="must be finite and nonnegative"):
@@ -224,6 +241,9 @@ def test_gaussian_chain_scenario_1() -> None:
                     method=method,
                     covariance_regularization=regularization,
                 )
+
+
+def test_exact_state_space_threads_temporal_execution_separately() -> None:
     problem = _problem()
     likelihood = phx.uq.exact_state_space_log_likelihood(
         problem, method="kalman", temporal_method="parallel"

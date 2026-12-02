@@ -86,7 +86,9 @@ def _coefficient(function: Any) -> Any:
     return float(function.func.function.coefficient)
 
 
-def test_deep_picard_scenario_1() -> None:
+def test_semilinear_deep_picard_trains_global_time_field_and_removes_temporary_state() -> (
+    None
+):
     problem = _problem(
         generator=lambda time, state, value, control, args: jnp.asarray([1.0]),
         terminal=lambda state, args: jnp.asarray([0.0]),
@@ -126,6 +128,9 @@ def test_deep_picard_scenario_1() -> None:
     assert result.diagnostics.passed
     assert result.solver.terms == solver.terms == ()
     assert _coefficient(solver["value"]) == 0.0
+
+
+def test_deep_picard_martingale_targets_train_explicit_control() -> None:
     problem = _problem(
         generator=lambda time, state, value, control, args: jnp.zeros_like(value),
         terminal=lambda state, args: jnp.asarray([state[0]]),

@@ -18,9 +18,12 @@ from phydrax.applications.skeletal_muscle.electromyography import (
 )
 
 
-def test_skeletal_muscle_electromyography_scenario_1() -> None:
+def test_skeletal_muscle_parent_exports_electromyography_namespace() -> None:
     assert skeletal_muscle.electromyography is electromyography
     assert "electromyography" in skeletal_muscle.__all__
+
+
+def test_event_template_superposition_mask_and_fractional_delay() -> None:
     template = jnp.asarray([[[0.0, 1.0, 2.0, 1.0, 0.0]]])
     prepared = MotorUnitActionPotentialTemplatePlan(
         template,
@@ -45,6 +48,9 @@ def test_skeletal_muscle_electromyography_scenario_1() -> None:
     np.testing.assert_allclose(masked.voltage_V, single.voltage_V)
     np.testing.assert_allclose(double.voltage_V[0, 2], 2.0)
     np.testing.assert_allclose(half.voltage_V[0, 1], 0.5)
+
+
+def test_event_template_retains_aligned_final_nonzero_sample() -> None:
     prepared = MotorUnitActionPotentialTemplatePlan(
         jnp.asarray([[[1.0, 2.0, 3.0]]]),
         1.0,
@@ -63,6 +69,9 @@ def test_skeletal_muscle_electromyography_scenario_1() -> None:
     np.testing.assert_allclose(result.voltage_V[0], (1.0, 2.0, 3.0))
     assert bool(result.evidence.template_support_complete)
     assert bool(result.evidence.successful)
+
+
+def test_template_support_is_incomplete_when_any_active_event_is_clipped() -> None:
     prepared = MotorUnitActionPotentialTemplatePlan(
         jnp.asarray([[[1.0, 2.0, 3.0]]]),
         1.0,

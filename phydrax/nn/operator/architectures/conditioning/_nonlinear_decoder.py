@@ -278,7 +278,10 @@ class CoordinateConditionedOperator(AbstractEncodedOperatorModel):
                 latent = latent * value
         else:
             branch_mixer = self.branch_mixer
-            assert branch_mixer is not None
+            if branch_mixer is None:
+                raise RuntimeError(
+                    "Concatenated coordinate-decoder inputs require a branch mixer."
+                )
             concatenated = jnp.concatenate(encoded, axis=-1)
             flattened = concatenated.reshape((-1, concatenated.shape[-1]))
             latent = jax.vmap(lambda value: branch_mixer(value, key=keys[-1]))(

@@ -87,7 +87,7 @@ def test_aerodynamic_design_adapters_scenario_1() -> None:
         _geometry_bytes([(1.0, float("nan")), *points[1:]])
 
 
-def test_aerodynamic_design_adapters_scenario_2() -> None:
+def test_prepared_case_identity_tracks_design_mesh_and_convergence_policy() -> None:
     files, options, design = naca0012_dafoam_case(16, 16)
     _, base = _request(files, options, design, GEOMETRY_SOURCE, True, 8 * 1024**2)
     _, changed = _request(
@@ -124,6 +124,9 @@ def test_aerodynamic_design_adapters_scenario_2() -> None:
             True,
             8 * 1024**2,
         )
+
+
+def test_dafoam_design_kinds_are_closed() -> None:
     files, options, design = naca0012_dafoam_case(16, 16)
     unsupported = {
         **options,

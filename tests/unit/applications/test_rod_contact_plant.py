@@ -233,7 +233,7 @@ def _assert_tree_exact(actual: Any, expected: Any) -> None:
         np.testing.assert_array_equal(actual_leaf, expected_leaf)
 
 
-def test_rod_contact_plant_scenario_1() -> None:
+def test_contact_free_step_has_free_integrator_parity() -> None:
     plant = _prepared_plant(plane_offset=-10.0)
     source = _reset(plant)
     integration_source = ReducedRodIntegrationState(
@@ -263,6 +263,9 @@ def test_rod_contact_plant_scenario_1() -> None:
         result.accepted_state.payload.material_state.stretch_shear_history,
         free.accepted_state.material_state.stretch_shear_history,
     )
+
+
+def test_plane_impact_is_resolved_over_the_requested_interval() -> None:
     velocity = jnp.asarray((0.0, 0.0, -12.0, 0.0, 0.0, 0.0), dtype=jnp.float32)
     plant = _prepared_plant(plane_offset=0.0, velocity=velocity)
     source = _reset(plant)
@@ -276,6 +279,9 @@ def test_rod_contact_plant_scenario_1() -> None:
     assert result.evidence.final_minimum_gap >= -plant.gap_tolerance
     assert result.accepted_state.time == pytest.approx(source.time + 0.05)
     assert result.accepted_state.step_index == source.step_index + 1
+
+
+def test_sustained_plane_contact_retains_manifold_and_nonpenetration() -> None:
     velocity = jnp.asarray((0.0, 0.0, -12.0, 0.0, 0.0, 0.0), dtype=jnp.float32)
     plant = _prepared_plant(plane_offset=0.0, velocity=velocity)
     first = _step(plant, _reset(plant), 0.05)
@@ -295,7 +301,7 @@ def test_rod_contact_plant_scenario_1() -> None:
     )
 
 
-def test_rod_contact_plant_scenario_2() -> None:
+def test_nonadjacent_self_contact_uses_canonical_manifold_routes() -> None:
     plant = _prepared_plant(
         positions=_self_contact_positions(),
         plane_offset=-10.0,
@@ -314,6 +320,9 @@ def test_rod_contact_plant_scenario_2() -> None:
     assert jnp.unique(
         search.witnesses.route_keys[search.witnesses.valid]
     ).size == jnp.sum(search.witnesses.valid)
+
+
+def test_isotropic_coulomb_response_is_dissipative() -> None:
     velocity = jnp.asarray((0.0, 5.0, -12.0, 0.0, 0.0, 0.0), dtype=jnp.float32)
     plant = _prepared_plant(
         plane_offset=0.0,
@@ -368,6 +377,9 @@ def test_rod_contact_plant_scenario_2() -> None:
             rtol=2.0e-5,
             atol=2.0e-6,
         )
+
+
+def test_checkpoint_replay_reproduces_contact_history_clock_and_key() -> None:
     plant = _prepared_plant()
     source = _reset(plant)
     checkpoint = plant.checkpoint(source)

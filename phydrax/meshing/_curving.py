@@ -28,7 +28,7 @@ rolls back.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from fractions import Fraction
@@ -48,11 +48,13 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from .._validation import positive_finite_float
 from ..discretization import (
+    CellBlock,
     CellGeometrySpec,
     CellMesh,
     CellValidityCertificate,
     CellValidityPolicy,
     CellValidityStatus,
+    PolyhedralBlock,
     reference_cell_topology,
 )
 from ..discretization._cell_geometry import (
@@ -813,6 +815,126 @@ def _geometry_with_exact_coordinate_bank(
     )
 
 
+def _exact_straight_block_rows(
+    mesh: CellMesh,
+    block: CellBlock | PolyhedralBlock,
+    degree: int,
+    linear_geometry: CellGeometrySpec,
+    vertex_ids: np.ndarray,
+    exact_nodes: dict[tuple[object, ...], tuple[tuple[ExactScalar, ...], str]],
+    orientation_tokens: dict[tuple[int, ...], str],
+    vertex_node_rows: dict[tuple[object, ...], int],
+    vertex_coordinates: list[tuple[ExactScalar, ...] | None],
+    node_identity_payload: list[str],
+    /,
+) -> tuple[CellGeometryElement, np.ndarray, tuple[tuple[tuple[object, ...], ...], ...]]:
+    """Bind canonical exact image/identity and vertex ownership for one coordinate block."""
+    block_token = canonical_json(block.name)
+    element = lagrange_element(block.cell_kind, degree)
+    nodal_data = lagrange_reference_node_data(element)
+    if len(nodal_data) != element.local_dof_count or any(
+        node.local_dof != local_dof for local_dof, node in enumerate(nodal_data)
+    ):
+        raise ValueError("Exact nodal metadata does not align with local DOF order.")
+    execution_nodes = np.asarray(element.reference_nodes, dtype=np.float64)
+    nodal_shadows = np.asarray(
+        tuple(node.execution_shadow for node in nodal_data), dtype=np.float64
+    )
+    if not np.array_equal(execution_nodes, nodal_shadows):
+        raise ValueError("Exact nodal metadata shadows differ from the Lagrange element.")
+    if any(node.exact_point is None for node in nodal_data):
+        missing = tuple(node.local_dof for node in nodal_data if node.exact_point is None)
+        raise ValueError(
+            f"Exact straight-map evaluation lacks representable reference nodes {missing} "
+            f"for {block.cell_kind!r} degree {degree}."
+        )
+    reference_points = tuple(
+        cast(tuple[ExactScalar, ...], node.exact_point) for node in nodal_data
+    )
+    cells = np.asarray(block.vertices, dtype=np.int64)
+    cell_ids = np.asarray(block.global_ids, dtype=np.int64)
+    images = linear_geometry.evaluate_exact(
+        mesh,
+        cell_ids,
+        tuple(reference_points for _ in range(block.cell_count)),
+    )
+    route = np.full((block.cell_count, element.local_dof_count), -1, dtype=np.int32)
+    rows_for_cells: list[tuple[tuple[object, ...], ...]] = []
+    for cell_row in range(block.cell_count):
+        cell_vertices = tuple(
+            int(cells[cell_row, local_vertex]) for local_vertex in range(cells.shape[1])
+        )
+        cell_images = images[cell_row]
+        cell_vertex_ids = tuple(int(vertex_ids[int(index)]) for index in cell_vertices)
+        identity_row: list[tuple[object, ...]] = []
+        for local_dof, (node, image) in enumerate(
+            zip(nodal_data, cell_images, strict=True)
+        ):
+            identity, orientation = canonical_nodal_entity_identity(
+                node,
+                cell_vertex_ids,
+                cell_global_id=int(cell_ids[cell_row]),
+            )
+            if len(orientation) != len(node.entity_vertices):
+                raise ValueError(
+                    "Canonical nodal orientation does not match its owning entity."
+                )
+            exact_image = tuple(image)
+            if any(
+                not isinstance(value, (Fraction, RadicalElement)) for value in exact_image
+            ):
+                raise ValueError(
+                    "Straight source-map evaluation did not return exact scalar coordinates."
+                )
+            previous = exact_nodes.get(identity)
+            if previous is None:
+                identity_token = canonical_json(identity)
+                exact_nodes[identity] = exact_image, identity_token
+            else:
+                previous_image, identity_token = previous
+                if previous_image != exact_image:
+                    raise ValueError(
+                        "Adjacent cell maps disagree on an exact canonical nodal identity."
+                    )
+            if node.entity_dimension == 0:
+                if len(node.entity_vertices) != 1:
+                    raise ValueError("A vertex nodal functional needs one local vertex.")
+                vertex_row = int(cell_vertices[node.entity_vertices[0]])
+                if (
+                    int(vertex_ids[vertex_row])
+                    != cell_vertex_ids[node.entity_vertices[0]]
+                ):
+                    raise ValueError(
+                        "Vertex nodal identity disagrees with mesh connectivity."
+                    )
+                owner_row = vertex_node_rows.setdefault(identity, vertex_row)
+                if owner_row != vertex_row:
+                    raise ValueError(
+                        "One canonical vertex identity resolves to multiple mesh rows."
+                    )
+                vertex_image = vertex_coordinates[vertex_row]
+                if vertex_image is not None and vertex_image != exact_image:
+                    raise ValueError(
+                        "Shared mesh vertices have different exact straight-map images."
+                    )
+                vertex_coordinates[vertex_row] = exact_image
+            identity_row.append(identity)
+            orientation_token = orientation_tokens.get(orientation)
+            if orientation_token is None:
+                orientation_token = canonical_json(orientation)
+                orientation_tokens[orientation] = orientation_token
+            # These nodal identities contain JSON scalars and tuples only.
+            # The key order and encoding match canonical_fingerprint.
+            token = (
+                f'{{"block":{block_token},"cell_id":{int(cell_ids[cell_row])},'
+                f'"identity":{identity_token},"local_dof":{local_dof},'
+                f'"orientation":{orientation_token}}}'
+            )
+            node_identity_payload.append(sha256(token.encode("ascii")).hexdigest())
+        rows_for_cells.append(tuple(identity_row))
+    return element, route, tuple(rows_for_cells)
+
+
 def _straight_geometry(
     mesh: CellMesh,
     degree: int,
@@ -857,122 +979,21 @@ def _straight_geometry(
     node_identity_payload: list[str] = []
 
     for block in mesh.blocks:
-        block_token = canonical_json(block.name)
-        element = lagrange_element(block.cell_kind, degree)
-        nodal_data = lagrange_reference_node_data(element)
-        if len(nodal_data) != element.local_dof_count or any(
-            node.local_dof != local_dof for local_dof, node in enumerate(nodal_data)
-        ):
-            raise ValueError("Exact nodal metadata does not align with local DOF order.")
-        execution_nodes = np.asarray(element.reference_nodes, dtype=np.float64)
-        nodal_shadows = np.asarray(
-            tuple(node.execution_shadow for node in nodal_data), dtype=np.float64
-        )
-        if not np.array_equal(execution_nodes, nodal_shadows):
-            raise ValueError(
-                "Exact nodal metadata shadows differ from the Lagrange element."
-            )
-        if any(node.exact_point is None for node in nodal_data):
-            missing = tuple(
-                node.local_dof for node in nodal_data if node.exact_point is None
-            )
-            raise ValueError(
-                f"Exact straight-map evaluation lacks representable reference nodes {missing} "
-                f"for {block.cell_kind!r} degree {degree}."
-            )
-        reference_points = tuple(
-            cast(tuple[ExactScalar, ...], node.exact_point) for node in nodal_data
-        )
-        cells = np.asarray(block.vertices, dtype=np.int64)
-        cell_ids = np.asarray(block.global_ids, dtype=np.int64)
-        images = linear_geometry.evaluate_exact(
+        element, route, keys = _exact_straight_block_rows(
             mesh,
-            cell_ids,
-            tuple(reference_points for _ in range(block.cell_count)),
+            block,
+            degree,
+            linear_geometry,
+            vertex_ids,
+            exact_nodes,
+            orientation_tokens,
+            vertex_node_rows,
+            vertex_coordinates,
+            node_identity_payload,
         )
-        route = np.full((block.cell_count, element.local_dof_count), -1, dtype=np.int32)
-        rows_for_cells: list[tuple[tuple[object, ...], ...]] = []
-        for cell_row in range(block.cell_count):
-            cell_vertices = tuple(
-                int(cells[cell_row, local_vertex])
-                for local_vertex in range(cells.shape[1])
-            )
-            cell_images = images[cell_row]
-            cell_vertex_ids = tuple(
-                int(vertex_ids[int(index)]) for index in cell_vertices
-            )
-            identity_row: list[tuple[object, ...]] = []
-            for local_dof, (node, image) in enumerate(
-                zip(nodal_data, cell_images, strict=True)
-            ):
-                identity, orientation = canonical_nodal_entity_identity(
-                    node,
-                    cell_vertex_ids,
-                    cell_global_id=int(cell_ids[cell_row]),
-                )
-                if len(orientation) != len(node.entity_vertices):
-                    raise ValueError(
-                        "Canonical nodal orientation does not match its owning entity."
-                    )
-                exact_image = tuple(image)
-                if any(
-                    not isinstance(value, (Fraction, RadicalElement))
-                    for value in exact_image
-                ):
-                    raise ValueError(
-                        "Straight source-map evaluation did not return exact scalar coordinates."
-                    )
-                previous = exact_nodes.get(identity)
-                if previous is None:
-                    identity_token = canonical_json(identity)
-                    exact_nodes[identity] = exact_image, identity_token
-                else:
-                    previous_image, identity_token = previous
-                    if previous_image != exact_image:
-                        raise ValueError(
-                            "Adjacent cell maps disagree on an exact canonical nodal identity."
-                        )
-                if node.entity_dimension == 0:
-                    if len(node.entity_vertices) != 1:
-                        raise ValueError(
-                            "A vertex nodal functional needs one local vertex."
-                        )
-                    vertex_row = int(cell_vertices[node.entity_vertices[0]])
-                    if (
-                        int(vertex_ids[vertex_row])
-                        != cell_vertex_ids[node.entity_vertices[0]]
-                    ):
-                        raise ValueError(
-                            "Vertex nodal identity disagrees with mesh connectivity."
-                        )
-                    owner_row = vertex_node_rows.setdefault(identity, vertex_row)
-                    if owner_row != vertex_row:
-                        raise ValueError(
-                            "One canonical vertex identity resolves to multiple mesh rows."
-                        )
-                    vertex_image = vertex_coordinates[vertex_row]
-                    if vertex_image is not None and vertex_image != exact_image:
-                        raise ValueError(
-                            "Shared mesh vertices have different exact straight-map images."
-                        )
-                    vertex_coordinates[vertex_row] = exact_image
-                identity_row.append(identity)
-                orientation_token = orientation_tokens.get(orientation)
-                if orientation_token is None:
-                    orientation_token = canonical_json(orientation)
-                    orientation_tokens[orientation] = orientation_token
-                # These nodal identities contain JSON scalars and tuples only.
-                # The key order and encoding match canonical_fingerprint.
-                token = (
-                    f'{{"block":{block_token},"cell_id":{int(cell_ids[cell_row])},'
-                    f'"identity":{identity_token},"local_dof":{local_dof},'
-                    f'"orientation":{orientation_token}}}'
-                )
-                node_identity_payload.append(sha256(token.encode("ascii")).hexdigest())
-            rows_for_cells.append(tuple(identity_row))
         elements[block.name] = element
         routes[block.name] = route
-        local_keys[block.name] = tuple(rows_for_cells)
+        local_keys[block.name] = keys
 
     for row, exact_coordinate in enumerate(vertex_coordinates):
         if exact_coordinate is None:
@@ -2171,6 +2192,83 @@ def _project_constrained(
     return _apply_periodic(result, periodic), rows, projectors
 
 
+def _relax_curving_candidates(
+    coordinates: np.ndarray,
+    constrained_rows: np.ndarray,
+    projectors: np.ndarray,
+    classes: _NodeClasses,
+    pairs: _PeriodicNodes,
+    projection: AbstractBRepProjection,
+    projection_cache: _NodeProjectionCache,
+    blocks: tuple[_BlockDistortion, ...],
+    policy: HighOrderCurvingPolicy,
+    fixed: np.ndarray,
+    length: float,
+    candidates: list[tuple[int, np.ndarray, CellGeometrySpec, _LocalEvidence, bool]],
+    candidate_geometry: Callable[[np.ndarray], CellGeometrySpec],
+    record: Callable[[int, np.ndarray, bool], None],
+    /,
+) -> list[MinimizationResult]:
+    """Relax only the current unresolved neighborhood and record admissible probes in order."""
+    record(0, coordinates, True)
+    minimizations = []
+    for round_ in range(1, policy.relaxation_rounds + 1):
+        # Round k relaxes the k-ring star of the cells the latest certified
+        # candidate leaves unproven; relaxation ends once every cell is proven.
+        certificate = candidates[-1][3].computed_validity.certificate
+        if certificate.all_certified:
+            break
+        movable, star_blocks = _relaxation_star(blocks, certificate, fixed, round_)
+        if not np.any(movable):
+            break
+        relaxed_constraints = movable[constrained_rows]
+        relaxed_rows = constrained_rows[relaxed_constraints]
+        energy = _CurvingEnergy(
+            blocks=star_blocks,
+            constrained_rows=jnp.asarray(relaxed_rows, dtype=jnp.int32),
+            feet=jnp.asarray(coordinates[relaxed_rows]),
+            normal_projectors=jnp.asarray(projectors[relaxed_constraints]),
+            reference=jnp.asarray(coordinates),
+            weights=jnp.asarray(
+                (
+                    policy.distortion_weight,
+                    policy.tangent_weight / length**2,
+                    policy.displacement_weight / length**2,
+                ),
+                dtype=jnp.float64,
+            ),
+            regularization=jnp.asarray(policy.regularization, dtype=jnp.float64),
+        )
+        # Displacements in mean-edge units make the trust radius and the step
+        # tolerances independent of the model's length unit.
+        relaxed = optimize_cell_geometry_coordinates(
+            candidate_geometry(coordinates),
+            energy,
+            fixed_coordinates=~movable,
+            method=NewtonTrustRegion(),
+            termination=policy.termination,
+            length_scale=length,
+        )
+        minimizations.append(relaxed.minimization)
+        moved = np.asarray(relaxed.coordinates, dtype=np.float64)
+        if not np.all(np.isfinite(moved)):
+            break
+        coordinates, constrained_rows, projectors = _project_constrained(
+            projection,
+            moved,
+            classes,
+            pairs,
+            cache=projection_cache,
+        )
+        admissible = relaxed.converged or policy.accept_valid_nonconverged_relaxation
+        if not admissible and round_ < policy.relaxation_rounds:
+            # An intermediate candidate that may not replace the geometry needs
+            # no evidence; the last round's candidate is always certified.
+            continue
+        record(round_, coordinates, admissible)
+    return minimizations
+
+
 @collection_scope()
 def curve_cell_mesh(
     mesh: CellMesh,
@@ -2291,62 +2389,22 @@ def curve_cell_mesh(
         )
         candidates.append((round_, values, geometry, local, admissible))
 
-    record(0, coordinates, True)
-    minimizations = []
-    for round_ in range(1, policy.relaxation_rounds + 1):
-        # Round k relaxes the k-ring star of the cells the latest certified
-        # candidate leaves unproven; relaxation ends once every cell is proven.
-        certificate = candidates[-1][3].computed_validity.certificate
-        if certificate.all_certified:
-            break
-        movable, star_blocks = _relaxation_star(blocks, certificate, fixed, round_)
-        if not np.any(movable):
-            break
-        relaxed_constraints = movable[constrained_rows]
-        relaxed_rows = constrained_rows[relaxed_constraints]
-        energy = _CurvingEnergy(
-            blocks=star_blocks,
-            constrained_rows=jnp.asarray(relaxed_rows, dtype=jnp.int32),
-            feet=jnp.asarray(coordinates[relaxed_rows]),
-            normal_projectors=jnp.asarray(projectors[relaxed_constraints]),
-            reference=jnp.asarray(coordinates),
-            weights=jnp.asarray(
-                (
-                    policy.distortion_weight,
-                    policy.tangent_weight / length**2,
-                    policy.displacement_weight / length**2,
-                ),
-                dtype=jnp.float64,
-            ),
-            regularization=jnp.asarray(policy.regularization, dtype=jnp.float64),
-        )
-        # Displacements in mean-edge units make the trust radius and the step
-        # tolerances independent of the model's length unit.
-        relaxed = optimize_cell_geometry_coordinates(
-            candidate_geometry(coordinates),
-            energy,
-            fixed_coordinates=~movable,
-            method=NewtonTrustRegion(),
-            termination=policy.termination,
-            length_scale=length,
-        )
-        minimizations.append(relaxed.minimization)
-        moved = np.asarray(relaxed.coordinates, dtype=np.float64)
-        if not np.all(np.isfinite(moved)):
-            break
-        coordinates, constrained_rows, projectors = _project_constrained(
-            projection,
-            moved,
-            classes,
-            pairs,
-            cache=projection_cache,
-        )
-        admissible = relaxed.converged or policy.accept_valid_nonconverged_relaxation
-        if not admissible and round_ < policy.relaxation_rounds:
-            # An intermediate candidate that may not replace the geometry needs
-            # no evidence; the last round's candidate is always certified.
-            continue
-        record(round_, coordinates, admissible)
+    minimizations = _relax_curving_candidates(
+        coordinates,
+        constrained_rows,
+        projectors,
+        classes,
+        pairs,
+        projection,
+        projection_cache,
+        blocks,
+        policy,
+        fixed,
+        length,
+        candidates,
+        candidate_geometry,
+        record,
+    )
 
     def full_evidence(
         geometry: CellGeometrySpec, local: _LocalEvidence, /

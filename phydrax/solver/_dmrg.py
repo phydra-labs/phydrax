@@ -249,21 +249,33 @@ def plan_finite_dmrg(
         raise TypeError("policy must be a FiniteDMRGPolicy.")
     state = problem.initial_state
     operator = problem.hamiltonian
+    # A two-site split can grow a cut beyond its initial bond dimension. Bound
+    # every numerically reachable cut by the SVD cap and both physical sides.
+    limit = policy.maximum_bond_dimension
+    left, right = 1, 1
+    cut_bounds = [1] * (state.site_count + 1)
+    for cut, physical in enumerate(state.physical_dimensions[:-1], 1):
+        left = min(limit, left * physical)
+        cut_bounds[cut] = left
+    for cut in range(state.site_count - 1, 0, -1):
+        right = min(limit, right * state.physical_dimensions[cut])
+        initial_cut = state.bond_dimensions[cut - 1]
+        cut_bounds[cut] = max(initial_cut, min(cut_bounds[cut], right))
     environment_elements = sum(
         int(a * b * c)
         for a, b, c in zip(
-            (1,) + state.bond_dimensions,
+            cut_bounds[:-1],
             (1,) + operator.bond_dimensions,
-            (1,) + state.bond_dimensions,
+            cut_bounds[:-1],
             strict=True,
         )
     )
     maximum_local = max(
         int(
-            state.tensors[index].shape[0]
+            cut_bounds[index]
             * state.physical_dimensions[index]
             * state.physical_dimensions[index + 1]
-            * state.tensors[index + 1].shape[-1]
+            * cut_bounds[index + 2]
         )
         for index in range(state.site_count - 1)
     )
@@ -271,10 +283,10 @@ def plan_finite_dmrg(
     residual_elements = sum(
         int(
             operator.tensors[index].shape[0]
-            * state.tensors[index].shape[0]
+            * cut_bounds[index]
             * state.physical_dimensions[index]
             * operator.tensors[index].shape[-1]
-            * state.tensors[index].shape[-1]
+            * cut_bounds[index + 1]
         )
         for index in range(state.site_count)
     )
@@ -549,12 +561,15 @@ def solve_finite_dmrg(
     previous_energy = best_energy
     status = FiniteDMRGStatus.MAXIMUM_SWEEPS_REACHED
 
-    if not bool(
-        jax.device_get(
+    valid_hamiltonian, host_initial_energy = jax.device_get(
+        (
             jnp.isfinite(prepared.hermiticity_residual)
-            & (prepared.hermiticity_residual <= plan_policy.hermiticity_tolerance)
+            & (prepared.hermiticity_residual <= plan_policy.hermiticity_tolerance),
+            best_energy,
         )
-    ):
+    )
+    best_energy_host = float(host_initial_energy)
+    if not bool(valid_hamiltonian):
         status = FiniteDMRGStatus.INVALID_HAMILTONIAN
     else:
         for sweep in range(sweeps):
@@ -580,15 +595,18 @@ def solve_finite_dmrg(
                 )
                 residuals.append(residual)
                 discarded.append(truncation.discarded_weight)
-                local_success = local_success and bool(jax.device_get(successful))
+                # The next bond can have a different shape after the split.
+                # Keep the first failing candidate as final_state and never
+                # evaluate a later local problem against it.
+                if not bool(jax.device_get(successful)):
+                    local_success = False
+                    break
                 left_values[bond + 1] = _left_mps_mpo_step(
                     left_values[bond],
                     state.precision.accumulation(state.tensors[bond]),
                     state.precision.accumulation(hamiltonian.tensors[bond]),
                     state.precision.accumulation(state.tensors[bond]),
                 )
-                if not local_success:
-                    break
 
             if local_success:
                 reverse_environments = prepare_chain_environments(
@@ -611,15 +629,15 @@ def solve_finite_dmrg(
                     )
                     residuals.append(residual)
                     discarded.append(truncation.discarded_weight)
-                    local_success = local_success and bool(jax.device_get(successful))
+                    if not bool(jax.device_get(successful)):
+                        local_success = False
+                        break
                     right_values[bond + 1] = _right_mps_mpo_step(
                         right_values[bond + 2],
                         state.precision.accumulation(state.tensors[bond + 1]),
                         state.precision.accumulation(hamiltonian.tensors[bond + 1]),
                         state.precision.accumulation(state.tensors[bond + 1]),
                     )
-                    if not local_success:
-                        break
 
             if not local_success:
                 status = FiniteDMRGStatus.LOCAL_SOLVE_FAILED
@@ -661,16 +679,6 @@ def solve_finite_dmrg(
                 & jnp.all(jnp.isfinite(discarded_array))
                 & jnp.isfinite(canonical_residual)
             )
-            if not bool(jax.device_get(finite)):
-                status = FiniteDMRGStatus.NONFINITE_ITERATE
-                break
-            if float(jax.device_get(energy)) < float(jax.device_get(best_energy)):
-                best_energy = energy
-                best_state = state
-            if float(jax.device_get(energy_increase)) > plan_policy.energy_tolerance:
-                status = FiniteDMRGStatus.ENERGY_INCREASE
-                break
-
             truncation_floor = jnp.sqrt(jnp.max(discarded_array))
             residual_threshold = jnp.maximum(
                 plan_policy.residual_tolerance, truncation_floor
@@ -682,8 +690,23 @@ def solve_finite_dmrg(
                 & (energy_change <= plan_policy.energy_tolerance)
                 & (canonical_residual <= plan_policy.canonical_tolerance)
             )
+            # Inspect a completed sweep once. Widen the two host scalars before
+            # comparing to policy tolerances, just as for the original decision.
+            host_finite, host_energy, host_increase, host_converged = jax.device_get(
+                (finite, energy, energy_increase, converged)
+            )
+            if not bool(host_finite):
+                status = FiniteDMRGStatus.NONFINITE_ITERATE
+                break
+            if float(host_energy) < best_energy_host:
+                best_energy_host = float(host_energy)
+                best_energy = energy
+                best_state = state
+            if float(host_increase) > plan_policy.energy_tolerance:
+                status = FiniteDMRGStatus.ENERGY_INCREASE
+                break
             previous_energy = energy
-            if bool(jax.device_get(converged)):
+            if bool(host_converged):
                 status = FiniteDMRGStatus.SUCCESS
                 break
 

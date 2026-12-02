@@ -277,30 +277,18 @@ class PreparedGaussianDirectVortex2D(AbstractPreparedVortexVelocity):
             }
         )
 
-    def evaluate(
+    def _evaluate_chunks(
         self,
-        source: VortexSourceState,
-        target: VortexTargetState,
+        source_position: Array,
+        source_strength: Array,
+        source_core: Array,
+        source_active_mask: Array,
+        target_position: Array,
+        target_identity: Array,
+        request: VortexFieldRequest,
         /,
-        *,
-        request: VortexFieldRequest = DEFAULT_VORTEX_FIELD_REQUEST,
-    ) -> VortexVelocityEvaluation:
-        source, target = validate_vortex_velocity_evaluation(
-            self.capabilities,
-            self.compatibility,
-            source,
-            target,
-            request,
-        )
-        source_position = self.plan.precision.compute(source.safe_positions())
-        source_strength = self.plan.precision.compute(source.safe_strength())
-        source_core = self.plan.precision.compute(source.safe_core_radius())
-        target_position = self.plan.precision.compute(target.positions)
-        target_identity = (
-            -jnp.ones((self.target_capacity,), dtype=jnp.int32)
-            if target.source_indices is None
-            else target.source_indices
-        )
+    ) -> tuple[Array, Array, Array, Array, Array]:
+        """Evaluate ordered source/target tiles using identity-only self exclusion."""
         dtype = source_position.dtype
 
         source_chunk = self.resources.source_chunk_size
@@ -317,7 +305,7 @@ class PreparedGaussianDirectVortex2D(AbstractPreparedVortexVelocity):
             constant_values=1.0,
         )
         source_active = jnp.pad(
-            source.active_mask,
+            source_active_mask,
             ((0, source_padding),),
             constant_values=False,
         )
@@ -446,7 +434,53 @@ class PreparedGaussianDirectVortex2D(AbstractPreparedVortexVelocity):
         ]
         active_interactions = jnp.sum(chunk_outputs[3], dtype=jnp.int32)
         coincident_distinct = jnp.sum(chunk_outputs[4], dtype=jnp.int32)
+        return (
+            velocity_all,
+            gradient_all,
+            vorticity_all,
+            active_interactions,
+            coincident_distinct,
+        )
 
+    def evaluate(
+        self,
+        source: VortexSourceState,
+        target: VortexTargetState,
+        /,
+        *,
+        request: VortexFieldRequest = DEFAULT_VORTEX_FIELD_REQUEST,
+    ) -> VortexVelocityEvaluation:
+        source, target = validate_vortex_velocity_evaluation(
+            self.capabilities,
+            self.compatibility,
+            source,
+            target,
+            request,
+        )
+        source_position = self.plan.precision.compute(source.safe_positions())
+        source_strength = self.plan.precision.compute(source.safe_strength())
+        source_core = self.plan.precision.compute(source.safe_core_radius())
+        target_position = self.plan.precision.compute(target.positions)
+        target_identity = (
+            -jnp.ones((self.target_capacity,), dtype=jnp.int32)
+            if target.source_indices is None
+            else target.source_indices
+        )
+        (
+            velocity_all,
+            gradient_all,
+            vorticity_all,
+            active_interactions,
+            coincident_distinct,
+        ) = self._evaluate_chunks(
+            source_position,
+            source_strength,
+            source_core,
+            source.active_mask,
+            target_position,
+            target_identity,
+            request,
+        )
         velocity = self.plan.precision.output(velocity_all) if request.velocity else None
         gradient = (
             self.plan.precision.output(gradient_all)
@@ -491,7 +525,10 @@ class PreparedGaussianDirectVortex2D(AbstractPreparedVortexVelocity):
             self.resources,
             jnp.asarray(self.resources.source_chunk_count, dtype=jnp.int32),
             jnp.asarray(self.resources.target_chunk_count, dtype=jnp.int32),
-            jnp.asarray(source_chunk * target_chunk, dtype=jnp.int32),
+            jnp.asarray(
+                self.resources.source_chunk_size * self.resources.target_chunk_size,
+                dtype=jnp.int32,
+            ),
         )
         diagnostics = VortexVelocityDiagnostics(
             jnp.asarray(self.source_capacity, dtype=jnp.int32),

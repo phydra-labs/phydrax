@@ -14,12 +14,13 @@ from dataclasses import dataclass
 from fractions import Fraction
 from functools import lru_cache
 from itertools import product
-from typing import Any, cast, Sequence
+from typing import Any, cast, Literal, Sequence, TypeAlias
 
 import numpy as np
 
 from ..._polynomial._orthogonal import _legendre_coefficients
 from ...algebraic._exact_univariate import _derivative, isolate_real_roots
+from ...typing import parse
 from .._exact_algebraic_geometry import ExactScalar, RadicalElement
 
 
@@ -72,6 +73,11 @@ class LegendreLobattoRoot:
         )
 
 
+_NodalOperation: TypeAlias = Literal[
+    "constant", "root", "lobatto-unit", "power", "add", "multiply", "divide"
+]
+
+
 @dataclass(frozen=True, slots=True)
 class ExactNodalExpression:
     """Exact formula for one reference-node coordinate, with optional ExactScalar value."""
@@ -79,13 +85,56 @@ class ExactNodalExpression:
     operation: str
     arguments: tuple[object, ...]
 
+    def __post_init__(self) -> None:
+        op = parse(self.operation, _NodalOperation, "nodal expression operation")
+        args = self.arguments
+        if not isinstance(args, tuple):
+            raise TypeError("Exact nodal arguments must be an immutable tuple.")
+        match op:
+            case "constant" | "root":
+                if len(args) != 1:
+                    raise ValueError(f"Exact nodal {op} requires one argument.")
+                if op == "constant" and not isinstance(
+                    args[0], (Fraction, RadicalElement)
+                ):
+                    raise TypeError(
+                        "An exact nodal constant requires a rational or radical value."
+                    )
+                if op == "root" and not isinstance(args[0], LegendreLobattoRoot):
+                    raise TypeError(
+                        "An exact nodal root requires a Legendre-Lobatto root."
+                    )
+            case "lobatto-unit" | "power":
+                if len(args) != 2:
+                    raise ValueError(f"Exact nodal {op} requires two arguments.")
+                first, second = args
+                if not isinstance(second, int) or isinstance(second, bool):
+                    raise TypeError(
+                        f"Exact nodal {op} requires an integer index or exponent."
+                    )
+                if op == "lobatto-unit":
+                    if not isinstance(first, int) or isinstance(first, bool):
+                        raise TypeError("Legendre-Lobatto order must be an integer.")
+                    if first < 0 or not 0 <= second <= first:
+                        raise ValueError(
+                            "Legendre-Lobatto nodal index is outside its order."
+                        )
+                elif not isinstance(first, ExactNodalExpression):
+                    raise TypeError(
+                        "An exact nodal power requires a nodal expression base."
+                    )
+            case "divide" | "add" | "multiply":
+                if not args or (op == "divide" and len(args) != 2):
+                    raise ValueError(f"Invalid operand count for exact nodal {op}.")
+                if not all(isinstance(arg, ExactNodalExpression) for arg in args):
+                    raise TypeError(f"Exact nodal {op} requires expression operands.")
+
     @property
     def identity(self) -> tuple[object, ...]:
         if self.operation == "constant":
-            value = self.arguments[0]
+            value = cast(ExactScalar, self.arguments[0])
             if isinstance(value, Fraction):
                 return ("rational", value.numerator, value.denominator)
-            assert isinstance(value, RadicalElement)
             return (
                 "radical",
                 tuple(
@@ -101,9 +150,7 @@ class ExactNodalExpression:
                 else (self.operation, *self.arguments)
             )
         if self.operation == "root":
-            root = self.arguments[0]
-            assert isinstance(root, LegendreLobattoRoot)
-            return root.identity
+            return cast(LegendreLobattoRoot, self.arguments[0]).identity
         return (
             self.operation,
             *(
@@ -117,16 +164,11 @@ class ExactNodalExpression:
     @property
     def exact_value(self) -> ExactScalar | None:
         if self.operation == "constant":
-            value = self.arguments[0]
-            assert isinstance(value, (Fraction, RadicalElement))
-            return value
+            return cast(ExactScalar, self.arguments[0])
         if self.operation == "root":
-            root = self.arguments[0]
-            assert isinstance(root, LegendreLobattoRoot)
-            return root.exact_value
+            return cast(LegendreLobattoRoot, self.arguments[0]).exact_value
         if self.operation == "lobatto-unit":
-            order, index = self.arguments
-            assert isinstance(order, int) and isinstance(index, int)
+            order, index = cast(tuple[int, int], self.arguments)
             if order == 0:
                 return Fraction(1, 2)
             if index == 0:
@@ -143,55 +185,37 @@ class ExactNodalExpression:
             lower_unit = (Fraction(1) + value) / 2
             return lower_unit if index < opposite else Fraction(1) - lower_unit
         if self.operation == "power":
-            exponent = self.arguments[1]
-            assert isinstance(exponent, int)
-            value = self.arguments[0]
-            assert isinstance(value, ExactNodalExpression)
-            exact = value.exact_value
+            base, exponent = cast(tuple[ExactNodalExpression, int], self.arguments)
+            exact = base.exact_value
             return None if exact is None else exact**exponent
-        values = tuple(
-            cast(ExactNodalExpression, argument).exact_value
-            for argument in self.arguments
-        )
-        if any(value is None for value in values):
-            return None
-        first = values[0]
-        assert first is not None
-        if self.operation == "add":
-            result: ExactScalar = Fraction(0)
-            for value in values:
-                assert value is not None
-                result = result + value
-            return result
-        if self.operation == "multiply":
-            result = Fraction(1)
-            for value in values:
-                assert value is not None
-                result = result * value
-            return result
+        children = cast(tuple[ExactNodalExpression, ...], self.arguments)
         if self.operation == "divide":
-            denominator = values[1]
-            assert denominator is not None
-            return first / denominator
+            numerator, denominator = (child.exact_value for child in children)
+            return (
+                None
+                if numerator is None or denominator is None
+                else numerator / denominator
+            )
+        if self.operation in ("add", "multiply"):
+            addition = self.operation == "add"
+            result: ExactScalar = Fraction(0 if addition else 1)
+            for child in children:
+                value = child.exact_value
+                if value is None:
+                    return None
+                result = result + value if addition else result * value
+            return result
         raise ValueError(f"Unknown exact nodal expression {self.operation!r}.")
 
     def interval(self, /, *, bits: int = 192) -> tuple[Fraction, Fraction]:
         """Return an outward rational interval using exact root isolators."""
         if self.operation == "constant":
-            value = self.arguments[0]
-            assert isinstance(value, (Fraction, RadicalElement))
-            return (
-                value.interval(bits=bits)
-                if isinstance(value, RadicalElement)
-                else (value, value)
-            )
+            return _scalar_interval(cast(ExactScalar, self.arguments[0]), bits)
         if self.operation == "root":
-            root = self.arguments[0]
-            assert isinstance(root, LegendreLobattoRoot)
+            root = cast(LegendreLobattoRoot, self.arguments[0])
             return root.lower, root.upper
         if self.operation == "lobatto-unit":
-            order, index = self.arguments
-            assert isinstance(order, int) and isinstance(index, int)
+            order, index = cast(tuple[int, int], self.arguments)
             exact = self.exact_value
             if exact is not None:
                 return _scalar_interval(exact, bits)
@@ -202,8 +226,7 @@ class ExactNodalExpression:
                 return (Fraction(1) + lo) / 2, (Fraction(1) + hi) / 2
             return (Fraction(1) - hi) / 2, (Fraction(1) - lo) / 2
         if self.operation == "power":
-            base = self.arguments[0]
-            assert isinstance(base, ExactNodalExpression)
+            base = cast(ExactNodalExpression, self.arguments[0])
             intervals = (base.interval(bits=bits),)
         else:
             intervals = tuple(
@@ -242,8 +265,7 @@ class ExactNodalExpression:
             )
             return min(values), max(values)
         if self.operation == "power":
-            exponent = self.arguments[1]
-            assert isinstance(exponent, int)
+            exponent = cast(int, self.arguments[1])
             lower, upper = intervals[0]
             if exponent < 0:
                 positive = ExactNodalExpression(
@@ -293,11 +315,10 @@ def add(*values: ExactNodalExpression | ExactScalar | int) -> ExactNodalExpressi
     for raw in values:
         value = _as_expression(raw)
         if value.operation == "add":
-            children = value.arguments
+            children = cast(tuple[ExactNodalExpression, ...], value.arguments)
         else:
             children = (value,)
         for child in children:
-            assert isinstance(child, ExactNodalExpression)
             exact = child.exact_value
             if exact is not None:
                 scalar = scalar + exact
@@ -328,8 +349,7 @@ def subtract(
 def one_minus(value: ExactNodalExpression | ExactScalar | int, /) -> ExactNodalExpression:
     value_ = _as_expression(value)
     if value_.operation == "lobatto-unit":
-        order, index = value_.arguments
-        assert isinstance(order, int) and isinstance(index, int)
+        order, index = cast(tuple[int, int], value_.arguments)
         return lobatto_unit(order, order - index)
     return subtract(1, value_)
 
@@ -340,11 +360,10 @@ def multiply(*values: ExactNodalExpression | ExactScalar | int) -> ExactNodalExp
     for raw in values:
         value = _as_expression(raw)
         if value.operation == "multiply":
-            children = value.arguments
+            children = cast(tuple[ExactNodalExpression, ...], value.arguments)
         else:
             children = (value,)
         for child in children:
-            assert isinstance(child, ExactNodalExpression)
             exact = child.exact_value
             if exact is not None:
                 scalar = scalar * exact

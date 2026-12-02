@@ -138,7 +138,7 @@ def test_implicit_eigendirection_jvp_vjp_and_zero_cotangent(
         assert np.linalg.norm(residual) <= 1e-10 * np.linalg.norm(cotangent)
 
 
-def test_linear_solve_derivative_contract_scenario_1() -> None:
+def test_linear_solve_reports_the_contract_of_its_differentiation_mode() -> None:
     for case in CASES:
         result = _solve(case.mode)
         contract = result.derivative_contract
@@ -151,18 +151,26 @@ def test_linear_solve_derivative_contract_scenario_1() -> None:
             contract.level(surface) is GradientLevel.SMOOTH for surface in case.surfaces
         ), case.case_id
         assert contract.conditions == case.conditions, case.case_id
+
+
+def test_rhs_only_solves_stop_operator_derivatives() -> None:
     rhs_only = _solve("rhs-only").derivative_contract
     assert rhs_only.admit(DifferentiationRequest({RHS})).supported
     operator_admission = rhs_only.admit(DifferentiationRequest({OPERATOR}))
     assert not operator_admission.supported
     assert operator_admission.level(OPERATOR) is GradientLevel.NONE
 
+
+def test_unrolled_and_stopped_contracts_do_not_depend_on_convergence() -> None:
     unrolled = _solve("algorithmic", failing=True)
     stopped = _solve("none")
     assert not bool(unrolled.successful)
     assert bool(unrolled.derivative_valid)
     assert bool(stopped.successful)
     assert not bool(stopped.derivative_valid)
+
+
+def test_failed_mathematical_solve_reports_an_invalid_poisoned_derivative() -> None:
     failed = _solve("mathematical", failing=True)
     converged = _solve("mathematical")
     assert not bool(failed.successful)
@@ -174,6 +182,8 @@ def test_linear_solve_derivative_contract_scenario_1() -> None:
     )(VECTOR)
     assert not bool(jnp.all(jnp.isfinite(gradient)))
 
+
+def test_derivative_validity_is_reported_per_right_hand_side() -> None:
     stacked = jnp.stack([VECTOR, jnp.zeros(3)], axis=-1)
     batched = _solve(
         "mathematical",

@@ -22,7 +22,7 @@ from phydrax._admissibility import (
 )
 
 
-def test_admissibility_scenario_1() -> None:
+def test_admissibility_normalizes_nonfinite_and_composes_reasons() -> None:
     header = phx.AdmissibilityHeader(
         jnp.asarray((0.25, -0.1, jnp.nan)),
         jnp.asarray(
@@ -41,6 +41,9 @@ def test_admissibility_scenario_1() -> None:
     assert np.isneginf(np.asarray(header.margin)[2])
     assert int(header.reason_bits[2]) & int(phx.AdmissibilityReason.NONFINITE)
     assert not bool(header.globally_eligible)
+
+
+def test_combined_admissibility_preserves_worst_margin_and_reason_union() -> None:
     first = phx.AdmissibilityHeader(
         jnp.asarray((0.5, 0.2)),
         jnp.zeros((2,), dtype=jnp.uint32),
@@ -64,6 +67,11 @@ def test_admissibility_scenario_1() -> None:
     assert int(combined.reason_bits[1]) & int(
         phx.AdmissibilityReason.CAPACITY_INSUFFICIENT
     )
+
+
+def test_derivative_validity_guard_preserves_primal_and_poisons_both_orientations() -> (
+    None
+):
     value = jnp.asarray((1.0, -2.0))
     primal, valid_tangent = jax.jvp(
         lambda argument: guard_derivative_validity(argument, jnp.asarray(True)),
@@ -83,6 +91,9 @@ def test_admissibility_scenario_1() -> None:
     np.testing.assert_allclose(valid_tangent, jnp.ones_like(value))
     assert jnp.all(jnp.isnan(invalid_tangent))
     assert jnp.all(jnp.isnan(invalid_reverse))
+
+
+def test_derivative_validity_guard_error_mode_rejects_transformed_use() -> None:
     value = jnp.asarray((1.0, -2.0))
     with pytest.raises(eqx.EquinoxRuntimeError, match="invalid test derivative"):
         _, tangent = jax.jvp(

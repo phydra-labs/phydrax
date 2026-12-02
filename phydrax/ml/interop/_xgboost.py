@@ -13,6 +13,7 @@ import os
 import re
 import struct
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -853,6 +854,168 @@ class _TreeData:
         self.vector_leaf = vector_leaf
 
 
+def _terminal_weights(
+    tree: Mapping[str, Any],
+    path: str,
+    vector_leaf: bool,
+    node_count: int,
+    output_width: int,
+    is_leaf: np.ndarray,
+    right: np.ndarray,
+    base_weights: np.ndarray,
+    split_type: np.ndarray,
+    /,
+) -> np.ndarray:
+    if vector_leaf:
+        if base_weights.size != node_count * output_width:
+            raise UnsupportedConversionError(
+                f"{path}.base_weights does not use one split-weight vector per node."
+            )
+        leaf_weights = _float_array(
+            tree["leaf_weights"], f"{path}.leaf_weights", marker="d"
+        )
+        leaf_count = int(np.count_nonzero(is_leaf))
+        if leaf_weights.size != leaf_count * output_width:
+            raise ConversionError(
+                f"{path}.leaf_weights has inconsistent vector-leaf shape."
+            )
+        leaf_mapping = right[is_leaf]
+        if sorted(int(index) for index in leaf_mapping) != list(range(leaf_count)):
+            raise ConversionError(
+                f"{path} vector-leaf indices are not a complete permutation."
+            )
+    else:
+        if base_weights.size != node_count:
+            raise ConversionError(f"{path}.base_weights must have length num_nodes.")
+        leaf_weights = np.empty((0,), dtype=np.float32)
+        if np.any(right[is_leaf] != -1):
+            raise ConversionError(
+                f"Scalar leaves in {path} must have two invalid children."
+            )
+
+    if np.any(~np.isfinite(base_weights)) or np.any(~np.isfinite(leaf_weights)):
+        raise ConversionError(
+            f"Prediction and training weights in {path} must be finite."
+        )
+    if np.any(split_type[is_leaf] != 0):
+        raise UnsupportedConversionError(
+            f"Leaves in {path} cannot be categorical splits."
+        )
+    return leaf_weights
+
+
+def _validate_tree_routing(
+    path: str,
+    left: np.ndarray,
+    right: np.ndarray,
+    parents: np.ndarray,
+    indices: np.ndarray,
+    is_leaf: np.ndarray,
+    node_count: int,
+    num_feature: int,
+    /,
+) -> None:
+    internal = ~is_leaf
+    if np.any(right[internal] < 0) or np.any(left[internal] < 0):
+        raise ConversionError(f"Internal nodes in {path} must have two children.")
+    if np.any(right[internal] >= node_count) or np.any(left[internal] >= node_count):
+        raise ConversionError(f"Internal child index in {path} is out of range.")
+    if np.any(right[internal] == left[internal]):
+        raise ConversionError(f"Internal nodes in {path} must have distinct children.")
+    if np.any(indices[internal] >= num_feature):
+        raise ConversionError(f"Internal split feature in {path} is out of range.")
+
+    visited = {0}
+    stack = [0]
+    expected_parent = np.full((node_count,), -2, dtype=np.int64)
+    expected_parent[0] = -1
+    while stack:
+        node = stack.pop()
+        if is_leaf[node]:
+            continue
+        for child in (int(left[node]), int(right[node])):
+            if child in visited:
+                raise ConversionError(
+                    f"{path} routing graph has a cycle or shared child."
+                )
+            visited.add(child)
+            expected_parent[child] = node
+            stack.append(child)
+    if len(visited) != node_count:
+        raise ConversionError(f"{path} contains unreachable active nodes.")
+    if not np.array_equal(parents, expected_parent):
+        raise ConversionError(f"{path}.parents does not agree with child links.")
+
+
+def _decode_tree_categories(
+    tree: Mapping[str, Any],
+    path: str,
+    split_type: np.ndarray,
+    node_count: int,
+    /,
+) -> dict[int, tuple[int, ...]]:
+    category_nodes = _int_array(
+        tree["categories_nodes"],
+        f"{path}.categories_nodes",
+        minimum=0,
+        maximum=node_count - 1,
+        marker="l",
+    )
+    category_segments = _int_array(
+        tree["categories_segments"],
+        f"{path}.categories_segments",
+        minimum=0,
+        maximum=_INT32_MAX,
+        marker="L",
+    )
+    category_sizes = _int_array(
+        tree["categories_sizes"],
+        f"{path}.categories_sizes",
+        minimum=1,
+        maximum=_INT32_MAX,
+        marker="L",
+    )
+    category_values = _int_array(
+        tree["categories"],
+        f"{path}.categories",
+        minimum=0,
+        maximum=_MAX_CATEGORY - 1,
+        marker="l",
+    )
+    category_count = category_nodes.size
+    if category_segments.size != category_count or category_sizes.size != category_count:
+        raise UnsupportedConversionError(
+            f"Categorical split segment arrays in {path} have inconsistent cardinality."
+        )
+    expected_nodes = np.flatnonzero(split_type == 1).astype(np.int64)
+    if not np.array_equal(category_nodes, expected_nodes):
+        raise UnsupportedConversionError(
+            f"Categorical node IDs in {path} disagree with split_type."
+        )
+
+    categories: dict[int, tuple[int, ...]] = {}
+    offset = 0
+    for position, node in enumerate(category_nodes):
+        begin = int(category_segments[position])
+        size = int(category_sizes[position])
+        if begin != offset or begin + size > category_values.size:
+            raise UnsupportedConversionError(
+                f"Categorical segment {position} in {path} is not contiguous and valid."
+            )
+        selected = tuple(category_values[begin : begin + size])
+        if tuple(sorted(set(selected))) != selected:
+            raise UnsupportedConversionError(
+                f"Categorical values for node {int(node)} in {path} are not strictly ordered."
+            )
+        categories[int(node)] = selected
+        offset += size
+    if offset != category_values.size:
+        raise UnsupportedConversionError(
+            f"Categorical segments in {path} leave unused values."
+        )
+    return categories
+
+
 def _tree(
     value: Any,
     tree_index: int,
@@ -968,132 +1131,21 @@ def _tree(
     if parents[0] != -1:
         raise ConversionError(f"{path} root parent must be -1.")
 
-    if vector_leaf:
-        if base_weights.size != node_count * output_width:
-            raise UnsupportedConversionError(
-                f"{path}.base_weights does not use one split-weight vector per node."
-            )
-        leaf_weights = _float_array(
-            tree["leaf_weights"], f"{path}.leaf_weights", marker="d"
-        )
-        leaf_count = int(np.count_nonzero(is_leaf))
-        if leaf_weights.size != leaf_count * output_width:
-            raise ConversionError(
-                f"{path}.leaf_weights has inconsistent vector-leaf shape."
-            )
-        leaf_mapping = right[is_leaf]
-        if sorted(int(index) for index in leaf_mapping) != list(range(leaf_count)):
-            raise ConversionError(
-                f"{path} vector-leaf indices are not a complete permutation."
-            )
-    else:
-        if base_weights.size != node_count:
-            raise ConversionError(f"{path}.base_weights must have length num_nodes.")
-        leaf_weights = np.empty((0,), dtype=np.float32)
-        if np.any(right[is_leaf] != -1):
-            raise ConversionError(
-                f"Scalar leaves in {path} must have two invalid children."
-            )
-
-    if np.any(~np.isfinite(base_weights)) or np.any(~np.isfinite(leaf_weights)):
-        raise ConversionError(
-            f"Prediction and training weights in {path} must be finite."
-        )
-    if np.any(split_type[is_leaf] != 0):
-        raise UnsupportedConversionError(
-            f"Leaves in {path} cannot be categorical splits."
-        )
-
-    internal = ~is_leaf
-    if np.any(right[internal] < 0) or np.any(left[internal] < 0):
-        raise ConversionError(f"Internal nodes in {path} must have two children.")
-    if np.any(right[internal] >= node_count) or np.any(left[internal] >= node_count):
-        raise ConversionError(f"Internal child index in {path} is out of range.")
-    if np.any(right[internal] == left[internal]):
-        raise ConversionError(f"Internal nodes in {path} must have distinct children.")
-    if np.any(indices[internal] >= num_feature):
-        raise ConversionError(f"Internal split feature in {path} is out of range.")
-
-    visited = {0}
-    stack = [0]
-    expected_parent = np.full((node_count,), -2, dtype=np.int64)
-    expected_parent[0] = -1
-    while stack:
-        node = stack.pop()
-        if is_leaf[node]:
-            continue
-        for child in (int(left[node]), int(right[node])):
-            if child in visited:
-                raise ConversionError(
-                    f"{path} routing graph has a cycle or shared child."
-                )
-            visited.add(child)
-            expected_parent[child] = node
-            stack.append(child)
-    if len(visited) != node_count:
-        raise ConversionError(f"{path} contains unreachable active nodes.")
-    if not np.array_equal(parents, expected_parent):
-        raise ConversionError(f"{path}.parents does not agree with child links.")
-
-    category_nodes = _int_array(
-        tree["categories_nodes"],
-        f"{path}.categories_nodes",
-        minimum=0,
-        maximum=node_count - 1,
-        marker="l",
+    leaf_weights = _terminal_weights(
+        tree,
+        path,
+        vector_leaf,
+        node_count,
+        output_width,
+        is_leaf,
+        right,
+        base_weights,
+        split_type,
     )
-    category_segments = _int_array(
-        tree["categories_segments"],
-        f"{path}.categories_segments",
-        minimum=0,
-        maximum=_INT32_MAX,
-        marker="L",
+    _validate_tree_routing(
+        path, left, right, parents, indices, is_leaf, node_count, num_feature
     )
-    category_sizes = _int_array(
-        tree["categories_sizes"],
-        f"{path}.categories_sizes",
-        minimum=1,
-        maximum=_INT32_MAX,
-        marker="L",
-    )
-    category_values = _int_array(
-        tree["categories"],
-        f"{path}.categories",
-        minimum=0,
-        maximum=_MAX_CATEGORY - 1,
-        marker="l",
-    )
-    category_count = category_nodes.size
-    if category_segments.size != category_count or category_sizes.size != category_count:
-        raise UnsupportedConversionError(
-            f"Categorical split segment arrays in {path} have inconsistent cardinality."
-        )
-    expected_nodes = np.flatnonzero(split_type == 1).astype(np.int64)
-    if not np.array_equal(category_nodes, expected_nodes):
-        raise UnsupportedConversionError(
-            f"Categorical node IDs in {path} disagree with split_type."
-        )
-
-    categories: dict[int, tuple[int, ...]] = {}
-    offset = 0
-    for position, node in enumerate(category_nodes):
-        begin = int(category_segments[position])
-        size = int(category_sizes[position])
-        if begin != offset or begin + size > category_values.size:
-            raise UnsupportedConversionError(
-                f"Categorical segment {position} in {path} is not contiguous and valid."
-            )
-        selected = tuple(category_values[begin : begin + size])
-        if tuple(sorted(set(selected))) != selected:
-            raise UnsupportedConversionError(
-                f"Categorical values for node {int(node)} in {path} are not strictly ordered."
-            )
-        categories[int(node)] = selected
-        offset += size
-    if offset != category_values.size:
-        raise UnsupportedConversionError(
-            f"Categorical segments in {path} leave unused values."
-        )
+    categories = _decode_tree_categories(tree, path, split_type, node_count)
 
     threshold = np.zeros((node_count,), dtype=np.float32)
     native_left = left.astype(np.int32)
@@ -1146,74 +1198,9 @@ def _tree(
     return data
 
 
-def from_xgboost_artifact(source: Any, /) -> ConversionResult:
-    """Convert an XGBoost JSON/UBJSON saved model without importing XGBoost.
-
-    The accepted inference domain is a dense float32-compatible feature matrix using
-    NaN for missing values and finite integral codes for categorical features. The
-    returned model contains all prediction arrays and never retains or calls the source.
-    """
-
-    document, source_format, artifact_sha256 = _load_source(source)
-    _fields(document, _TOP_FIELDS, "saved model")
-
-    version_values = _array(document["version"], "version", untyped=True)
-    if len(version_values) != 3:
-        raise ConversionError("version must be an exact [major, minor, patch] triplet.")
-    version = tuple(
-        _integer(item, f"version[{index}]", minimum=0, maximum=_INT32_MAX)
-        for index, item in enumerate(version_values)
-    )
-    if version[0] not in {2, 3}:
-        raise UnsupportedConversionError(
-            f"XGBoost saved-model version {version!r} is outside the audited 2.x/3.x gate."
-        )
-
-    learner = _object(document["learner"], "learner")
-    _fields(learner, _LEARNER_FIELDS, "learner")
-    learner_param = _object(learner["learner_model_param"], "learner.learner_model_param")
-    _fields(learner_param, _LEARNER_PARAM_FIELDS, "learner.learner_model_param")
-
-    num_feature = _decimal(
-        learner_param["num_feature"], "learner.learner_model_param.num_feature", minimum=1
-    )
-    if num_feature > _INT32_MAX:
-        raise UnsupportedConversionError("num_feature exceeds native int32 capacity.")
-    num_class = _decimal(
-        learner_param["num_class"], "learner.learner_model_param.num_class"
-    )
-    num_target = _decimal(
-        learner_param["num_target"], "learner.learner_model_param.num_target", minimum=1
-    )
-    if num_class > 1 and num_target > 1:
-        raise UnsupportedConversionError(
-            "Simultaneous multiclass and multi-target output dimensions are ambiguous."
-        )
-    output_width = max(num_class, num_target, 1)
-    boost_from_average = _decimal(
-        learner_param["boost_from_average"],
-        "learner.learner_model_param.boost_from_average",
-    )
-    if boost_from_average not in {0, 1}:
-        raise UnsupportedConversionError("boost_from_average must be 0 or 1.")
-
-    objective_name, transform, margin_link, target_kind = _objective(
-        learner["objective"], num_class, output_width
-    )
-    source_base_score = _base_scores(
-        learner_param["base_score"], "learner.learner_model_param.base_score"
-    )
-    if version < (3, 1, 0) and len(source_base_score) != 1:
-        raise UnsupportedConversionError(
-            "Vector base_score serialization is supported only for XGBoost 3.1+."
-        )
-    base_score = _margin_base_score(source_base_score, output_width, margin_link)
-
-    attributes = _object(learner["attributes"], "learner.attributes")
-    for key, value in attributes.items():
-        if type(key) is not str or type(value) is not str:
-            raise ConversionError("learner.attributes must map strings to strings.")
-
+def _decode_feature_metadata(
+    learner: Mapping[str, Any], num_feature: int, /
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], dict[str, FeatureKind]]:
     feature_name_values = _array(
         learner["feature_names"], "learner.feature_names", untyped=True
     )
@@ -1252,7 +1239,24 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
         raise UnsupportedConversionError(
             f"Unsupported XGBoost feature types {unknown_types!r}."
         )
+    return feature_names, source_feature_names, feature_types, feature_kind_map
 
+
+@dataclass(frozen=True, slots=True)
+class _BoosterInventory:
+    name: str
+    num_trees: int
+    num_parallel_tree: int
+    tree_values: list[Any]
+    tree_info: np.ndarray
+    iteration_indptr: np.ndarray
+    tree_weights: np.ndarray
+    dart_weighted: bool
+
+
+def _decode_booster_inventory(
+    learner: Mapping[str, Any], version: tuple[int, ...], output_width: int, /
+) -> _BoosterInventory:
     gradient_booster = _object(learner["gradient_booster"], "learner.gradient_booster")
     _fields(
         gradient_booster,
@@ -1359,7 +1363,25 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
     else:
         tree_weights = np.ones((num_trees,), dtype=np.float32)
     dart_weighted = bool(num_trees and not np.all(tree_weights == np.float32(1.0)))
+    return _BoosterInventory(
+        booster_name,
+        num_trees,
+        num_parallel_tree,
+        tree_values,
+        tree_info,
+        iteration_indptr,
+        tree_weights,
+        dart_weighted,
+    )
 
+
+def _decode_booster_trees(
+    inventory: _BoosterInventory, num_feature: int, output_width: int, /
+) -> tuple[list[_TreeData], bool, set[int]]:
+    tree_values = inventory.tree_values
+    tree_info = inventory.tree_info
+    iteration_indptr = inventory.iteration_indptr
+    num_parallel_tree = inventory.num_parallel_tree
     tree_data = [
         _tree(
             tree,
@@ -1400,23 +1422,36 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
     categorical_features: set[int] = set()
     for tree in tree_data:
         categorical_features.update(tree.categorical_features)
-    if feature_types:
-        declared_categorical = {
-            index
-            for index, feature_type in enumerate(feature_types)
-            if feature_type == "c"
-        }
-        if not categorical_features.issubset(declared_categorical):
-            raise UnsupportedConversionError(
-                "Categorical split nodes disagree with learner feature_types metadata."
-            )
-        feature_kinds = tuple(feature_kind_map[item] for item in feature_types)
-    else:
-        feature_kinds = tuple(
-            "categorical" if index in categorical_features else "continuous"
-            for index in range(num_feature)
-        )
+    return tree_data, vector_leaf, categorical_features
 
+
+@dataclass(frozen=True, slots=True)
+class _NativeTreeBanks:
+    node_capacity: int
+    feature_index: np.ndarray
+    threshold: np.ndarray
+    left_child: np.ndarray
+    right_child: np.ndarray
+    default_left: np.ndarray
+    split_kind: np.ndarray
+    category_values: np.ndarray
+    category_mask: np.ndarray
+    leaf_value: np.ndarray
+    node_mask: np.ndarray
+    leaf_mask: np.ndarray
+    tree_mask: np.ndarray
+    native_tree_weight: np.ndarray
+    node_gain: np.ndarray
+    node_cover: np.ndarray
+
+
+def _pack_native_trees(
+    tree_data: list[_TreeData],
+    tree_weights: np.ndarray,
+    num_trees: int,
+    output_width: int,
+    /,
+) -> _NativeTreeBanks:
     tree_capacity = max(1, num_trees)
     node_capacity = max((tree.node_count for tree in tree_data), default=1)
     category_capacity = max(
@@ -1463,6 +1498,163 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
             size = len(categories)
             category_values[index, node, :size] = categories
             category_mask[index, node, :size] = True
+    return _NativeTreeBanks(
+        node_capacity,
+        feature_index,
+        threshold,
+        left_child,
+        right_child,
+        default_left,
+        split_kind,
+        category_values,
+        category_mask,
+        leaf_value,
+        node_mask,
+        leaf_mask,
+        tree_mask,
+        native_tree_weight,
+        node_gain,
+        node_cover,
+    )
+
+
+def _decode_margin_metadata(
+    learner: Mapping[str, Any],
+    version: tuple[int, ...],
+    /,
+) -> tuple[
+    int,
+    int,
+    int,
+    int,
+    int,
+    str,
+    ObjectiveTransform,
+    TargetKind,
+    tuple[np.float32, ...],
+    np.ndarray,
+]:
+    learner_param = _object(learner["learner_model_param"], "learner.learner_model_param")
+    _fields(learner_param, _LEARNER_PARAM_FIELDS, "learner.learner_model_param")
+
+    num_feature = _decimal(
+        learner_param["num_feature"], "learner.learner_model_param.num_feature", minimum=1
+    )
+    if num_feature > _INT32_MAX:
+        raise UnsupportedConversionError("num_feature exceeds native int32 capacity.")
+    num_class = _decimal(
+        learner_param["num_class"], "learner.learner_model_param.num_class"
+    )
+    num_target = _decimal(
+        learner_param["num_target"], "learner.learner_model_param.num_target", minimum=1
+    )
+    if num_class > 1 and num_target > 1:
+        raise UnsupportedConversionError(
+            "Simultaneous multiclass and multi-target output dimensions are ambiguous."
+        )
+    output_width = max(num_class, num_target, 1)
+    boost_from_average = _decimal(
+        learner_param["boost_from_average"],
+        "learner.learner_model_param.boost_from_average",
+    )
+    if boost_from_average not in {0, 1}:
+        raise UnsupportedConversionError("boost_from_average must be 0 or 1.")
+
+    objective_name, transform, margin_link, target_kind = _objective(
+        learner["objective"], num_class, output_width
+    )
+    source_base_score = _base_scores(
+        learner_param["base_score"], "learner.learner_model_param.base_score"
+    )
+    if version < (3, 1, 0) and len(source_base_score) != 1:
+        raise UnsupportedConversionError(
+            "Vector base_score serialization is supported only for XGBoost 3.1+."
+        )
+    base_score = _margin_base_score(source_base_score, output_width, margin_link)
+    return (
+        num_feature,
+        num_class,
+        num_target,
+        output_width,
+        boost_from_average,
+        objective_name,
+        transform,
+        target_kind,
+        source_base_score,
+        base_score,
+    )
+
+
+def from_xgboost_artifact(source: Any, /) -> ConversionResult:
+    """Convert an XGBoost JSON/UBJSON saved model without importing XGBoost.
+
+    The accepted inference domain is a dense float32-compatible feature matrix using
+    NaN for missing values and finite integral codes for categorical features. The
+    returned model contains all prediction arrays and never retains or calls the source.
+    """
+
+    document, source_format, artifact_sha256 = _load_source(source)
+    _fields(document, _TOP_FIELDS, "saved model")
+
+    version_values = _array(document["version"], "version", untyped=True)
+    if len(version_values) != 3:
+        raise ConversionError("version must be an exact [major, minor, patch] triplet.")
+    version = tuple(
+        _integer(item, f"version[{index}]", minimum=0, maximum=_INT32_MAX)
+        for index, item in enumerate(version_values)
+    )
+    if version[0] not in {2, 3}:
+        raise UnsupportedConversionError(
+            f"XGBoost saved-model version {version!r} is outside the audited 2.x/3.x gate."
+        )
+
+    learner = _object(document["learner"], "learner")
+    _fields(learner, _LEARNER_FIELDS, "learner")
+    (
+        num_feature,
+        num_class,
+        num_target,
+        output_width,
+        boost_from_average,
+        objective_name,
+        transform,
+        target_kind,
+        source_base_score,
+        base_score,
+    ) = _decode_margin_metadata(learner, version)
+
+    attributes = _object(learner["attributes"], "learner.attributes")
+    for key, value in attributes.items():
+        if type(key) is not str or type(value) is not str:
+            raise ConversionError("learner.attributes must map strings to strings.")
+
+    feature_names, source_feature_names, feature_types, feature_kind_map = (
+        _decode_feature_metadata(learner, num_feature)
+    )
+    inventory = _decode_booster_inventory(learner, version, output_width)
+    tree_data, vector_leaf, categorical_features = _decode_booster_trees(
+        inventory, num_feature, output_width
+    )
+    num_trees = inventory.num_trees
+    tree_weights = inventory.tree_weights
+    if feature_types:
+        declared_categorical = {
+            index
+            for index, feature_type in enumerate(feature_types)
+            if feature_type == "c"
+        }
+        if not categorical_features.issubset(declared_categorical):
+            raise UnsupportedConversionError(
+                "Categorical split nodes disagree with learner feature_types metadata."
+            )
+        feature_kinds = tuple(feature_kind_map[item] for item in feature_types)
+    else:
+        feature_kinds = tuple(
+            "categorical" if index in categorical_features else "continuous"
+            for index in range(num_feature)
+        )
+
+    banks = _pack_native_trees(tree_data, tree_weights, num_trees, output_width)
 
     feature_schema = FeatureSchema(
         feature_names,
@@ -1494,21 +1686,21 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
             "array_sha256": _native_array_checksum(
                 (
                     ("base_score", base_score),
-                    ("category_mask", category_mask),
-                    ("category_values", category_values),
-                    ("default_left", default_left),
-                    ("feature_index", feature_index),
-                    ("leaf_mask", leaf_mask),
-                    ("leaf_value", leaf_value),
-                    ("left_child", left_child),
-                    ("node_cover", node_cover),
-                    ("node_gain", node_gain),
-                    ("node_mask", node_mask),
-                    ("right_child", right_child),
-                    ("split_kind", split_kind),
-                    ("threshold", threshold),
-                    ("tree_mask", tree_mask),
-                    ("tree_weight", native_tree_weight),
+                    ("category_mask", banks.category_mask),
+                    ("category_values", banks.category_values),
+                    ("default_left", banks.default_left),
+                    ("feature_index", banks.feature_index),
+                    ("leaf_mask", banks.leaf_mask),
+                    ("leaf_value", banks.leaf_value),
+                    ("left_child", banks.left_child),
+                    ("node_cover", banks.node_cover),
+                    ("node_gain", banks.node_gain),
+                    ("node_mask", banks.node_mask),
+                    ("right_child", banks.right_child),
+                    ("split_kind", banks.split_kind),
+                    ("threshold", banks.threshold),
+                    ("tree_mask", banks.tree_mask),
+                    ("tree_weight", banks.native_tree_weight),
                 )
             ),
             "artifact_sha256": artifact_sha256,
@@ -1516,7 +1708,7 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
             "base_score_margin": margin_base,
             "base_score_source": source_base,
             "boost_from_average": boost_from_average,
-            "booster": booster_name,
+            "booster": inventory.name,
             "categorical_features": tuple(sorted(categorical_features)),
             "base_margin_policy": "external per-row base_margin overrides are unsupported",
             "categorical_input_domain": (
@@ -1525,14 +1717,14 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
             "categorical_routing": "selected categories route right; native children swapped",
             "converter_identity": _CONVERTER_IDENTITY,
             "converted_at": datetime.now(timezone.utc).isoformat(),
-            "dart_weighted": dart_weighted,
+            "dart_weighted": inventory.dart_weighted,
             "dense_input_domain": "finite float32 values with NaN missing sentinels",
             "feature_types": feature_types,
-            "iteration_indptr": tuple(int(value) for value in iteration_indptr),
+            "iteration_indptr": tuple(int(value) for value in inventory.iteration_indptr),
             "missing_routing": "NaN follows persisted default_left child",
             "num_class": num_class,
             "num_feature": num_feature,
-            "num_parallel_tree": num_parallel_tree,
+            "num_parallel_tree": inventory.num_parallel_tree,
             "num_target": num_target,
             "num_trees": num_trees,
             "numeric_routing": "XGBoost strict float32 '<' encoded by predecessor thresholds",
@@ -1546,7 +1738,7 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
                 "sparse absence must be normalized to NaN before native prediction",
                 "prediction is fully native and never imports or calls XGBoost",
             ),
-            "tree_info": tuple(int(value) for value in tree_info),
+            "tree_info": tuple(int(value) for value in inventory.tree_info),
             "tree_weights": weights_configuration,
             "vector_leaf": vector_leaf,
         },
@@ -1556,21 +1748,21 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
     )
 
     model = TreeEnsemble(
-        feature_index=feature_index,
-        threshold=threshold,
-        left_child=left_child,
-        right_child=right_child,
-        default_left=default_left,
-        split_kind=split_kind,
-        category_values=category_values,
-        category_mask=category_mask,
-        leaf_value=leaf_value,
-        node_mask=node_mask,
-        leaf_mask=leaf_mask,
-        tree_mask=tree_mask,
-        tree_weight=native_tree_weight,
-        node_gain=node_gain,
-        node_cover=node_cover,
+        feature_index=banks.feature_index,
+        threshold=banks.threshold,
+        left_child=banks.left_child,
+        right_child=banks.right_child,
+        default_left=banks.default_left,
+        split_kind=banks.split_kind,
+        category_values=banks.category_values,
+        category_mask=banks.category_mask,
+        leaf_value=banks.leaf_value,
+        node_mask=banks.node_mask,
+        leaf_mask=banks.leaf_mask,
+        tree_mask=banks.tree_mask,
+        tree_weight=banks.native_tree_weight,
+        node_gain=banks.node_gain,
+        node_cover=banks.node_cover,
         base_score=base_score,
         feature_schema=feature_schema,
         target_schema=target_schema,
@@ -1578,7 +1770,7 @@ def from_xgboost_artifact(source: Any, /) -> ConversionResult:
         aggregation="sum",
         input_dtype="float32",
         out_size="scalar" if output_width == 1 else output_width,
-        max_steps=node_capacity,
+        max_steps=banks.node_capacity,
     )
     return ConversionResult(model, provenance)
 

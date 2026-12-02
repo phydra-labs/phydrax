@@ -8,6 +8,7 @@ from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import phydrax as phx
 
@@ -55,25 +56,31 @@ def _compiled(transfer: Any, schedule: Any, *, fields: Any = None) -> Any:
     return compiled, arguments, state, velocity
 
 
-def test_mpm_transfer_family_scenario_1() -> None:
-    for transfer in [
+@pytest.mark.parametrize(
+    "transfer",
+    [
         phx.discretization.PICTransferPlan(),
         phx.discretization.FLIPTransferPlan(),
         phx.discretization.PICFLIPTransferPlan(0.25),
         phx.discretization.APICTransferPlan(),
-    ]:
-        compiled, arguments, state, velocity = _compiled(
-            transfer, phx.discretization.USLMPMSchedule()
-        )
-        detail = compiled.dynamics.step_detailed(state, 0.001, arguments)
-        assert bool(detail.successful)
+    ],
+)
+def test_transfer_family_preserves_constant_translation(transfer: Any) -> None:
+    compiled, arguments, state, velocity = _compiled(
+        transfer, phx.discretization.USLMPMSchedule()
+    )
+    detail = compiled.dynamics.step_detailed(state, 0.001, arguments)
+    assert bool(detail.successful)
+    np.testing.assert_allclose(
+        detail.accepted_state.particles.velocity, velocity, rtol=2e-10, atol=2e-10
+    )
+    if not transfer.requires_affine_state:
         np.testing.assert_allclose(
-            detail.accepted_state.particles.velocity, velocity, rtol=2e-10, atol=2e-10
+            detail.accepted_state.particles.affine_velocity, 0.0, atol=1e-14
         )
-        if not transfer.requires_affine_state:
-            np.testing.assert_allclose(
-                detail.accepted_state.particles.affine_velocity, 0.0, atol=1e-14
-            )
+
+
+def test_advection_plans_are_independent_of_velocity_transfer() -> None:
     transferred = jnp.asarray([[2.0, 0.0]])
     pic = jnp.asarray([[1.0, 0.0]])
     previous = jnp.asarray([[0.0, 0.0]])
@@ -90,19 +97,27 @@ def test_mpm_transfer_family_scenario_1() -> None:
         phx.discretization.MidpointAdvectionPlan().velocity(transferred, pic, previous),
         [[1.0, 0.0]],
     )
-    for schedule in [
+
+
+@pytest.mark.parametrize(
+    "schedule",
+    [
         phx.discretization.AffineMUSLMPMSchedule(),
         phx.discretization.PostAdvectionMUSLMPMSchedule(),
         phx.discretization.PostAdvectionMUSLMPMSchedule(affine_transfer=True),
-    ]:
-        compiled, arguments, state, _ = _compiled(
-            phx.discretization.APICTransferPlan(), schedule
-        )
-        detail = compiled.dynamics.step_detailed(state, 0.001, arguments)
-        assert bool(detail.successful)
-        assert bool(detail.diagnostics.schedule.second_momentum_extrapolation)
-        assert detail.diagnostics.schedule.second_transfer_mass_defect < 1e-10
-        assert detail.diagnostics.schedule.second_transfer_momentum_defect < 1e-9
+    ],
+)
+def test_remaining_musl_variants_rebuild_and_certify_second_transfer(
+    schedule: Any,
+) -> None:
+    compiled, arguments, state, _ = _compiled(
+        phx.discretization.APICTransferPlan(), schedule
+    )
+    detail = compiled.dynamics.step_detailed(state, 0.001, arguments)
+    assert bool(detail.successful)
+    assert bool(detail.diagnostics.schedule.second_momentum_extrapolation)
+    assert detail.diagnostics.schedule.second_transfer_mass_defect < 1e-10
+    assert detail.diagnostics.schedule.second_transfer_momentum_defect < 1e-9
 
 
 def test_multifield_schedules_reapply_simultaneous_constraints() -> None:

@@ -28,7 +28,7 @@ from phydrax.solver._runtime_lifecycle import (
 )
 
 
-def test_runtime_lifecycle_scenario_1() -> None:
+def test_trigger_graph_debounces_persistent_conditions_and_staggered_crossings() -> None:
     graph = AcceptedStepTriggerGraph(
         (
             AcceptedStepTrigger(1.0),
@@ -48,6 +48,9 @@ def test_runtime_lifecycle_scenario_1() -> None:
         fires.append(bool(fire))
     assert fires == [False, False, True]
     assert state.fire_count == 1
+
+
+def test_exact_schedule_observable_and_trigger_are_restartable() -> None:
     schedule = ExactTimeSchedule(jnp.asarray((0.25, 0.5, 1.0)))
     np.testing.assert_allclose(schedule.clamp_step(0.2, 0.2, 0), 0.05)
     assert schedule.advance_cursor(0.5, 0) == 2
@@ -74,6 +77,9 @@ def test_runtime_lifecycle_scenario_1() -> None:
     fire, trigger_state = trigger.evaluate(4.1, trigger_state, accepted=True)
     assert fire
     assert trigger_state.fire_count == 2
+
+
+def test_runtime_checkpoint_identity_is_content_derived() -> None:
     first = RuntimeCheckpointEnvelope(
         {"state": jnp.asarray((1.0, 2.0))},
         time=0.0,

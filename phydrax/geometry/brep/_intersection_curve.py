@@ -535,6 +535,51 @@ def _region_is_concrete(region: SurfaceRegion, /) -> bool:
     return not any(isinstance(leaf, Tracer) for leaf in jax.tree_util.tree_leaves(region))
 
 
+def _orthogonal_cylinder_chart_covers_family(
+    large_region: SurfaceRegion,
+    small_region: SurfaceRegion,
+    large_slope: Fraction,
+    small_slope: Fraction,
+    delta_large_axis: Fraction,
+    delta_small_axis: Fraction,
+    large_radius: Fraction,
+    small_radius: Fraction,
+    /,
+) -> bool:
+    """Require one exact turn and both whole-branch profile ranges."""
+    for region in (large_region, small_region):
+        patch = region.patch
+        if (
+            patch.native_period_symbols()[0] != "two_pi"
+            or patch.periods[0] is None
+            or Fraction.from_float(float(region.parameter_box[1, 0]))
+            - Fraction.from_float(float(region.parameter_box[0, 0]))
+            != Fraction.from_float(float(patch.periods[0]))
+        ):
+            return False
+    if large_slope == 0 or small_slope == 0:
+        return False
+    for region, slope, heights in (
+        (
+            large_region,
+            large_slope,
+            (delta_large_axis - small_radius, delta_large_axis + small_radius),
+        ),
+        (
+            small_region,
+            small_slope,
+            (-large_radius - delta_small_axis, large_radius - delta_small_axis),
+        ),
+    ):
+        profile = region.parameter_box
+        parameters = tuple(value / slope for value in heights)
+        if min(parameters) < Fraction.from_float(float(profile[0, 1])) or max(
+            parameters
+        ) > Fraction.from_float(float(profile[1, 1])):
+            return False
+    return True
+
+
 def _derive_orthogonal_cylinder_family(
     source_a: SurfaceRegion,
     source_b: SurfaceRegion,
@@ -592,7 +637,6 @@ def _derive_orthogonal_cylinder_family(
     ):
         return None
     first, second = first_patch, second_patch
-    patches = first, second
 
     def fraction_vector(
         values: tuple[ExactScalar, ...],
@@ -658,38 +702,28 @@ def _derive_orthogonal_cylinder_family(
     equal_radii = radii[0] == radii[1]
     large_index = 0 if equal_radii or radii[0] > radii[1] else 1
     small_index = 1 - large_index
-    large_patch, small_patch = patches[large_index], patches[small_index]
-    if not isinstance(large_patch, CylinderPatch) or not isinstance(
-        small_patch, CylinderPatch
-    ):
-        return None
-    large_axis = fraction_vector(large_patch.axis_exact)
-    small_axis = fraction_vector(small_patch.axis_exact)
-    large_origin = fraction_vector(large_patch.origin_exact)
-    small_origin = fraction_vector(small_patch.origin_exact)
-    small_radial = fraction_vector(small_patch.first_axis_exact)
-    small_tangent = fraction_vector(small_patch.second_axis_exact)
-    if any(
-        value is None
-        for value in (
-            large_axis,
-            small_axis,
-            large_origin,
-            small_origin,
-            small_radial,
-            small_tangent,
+    large_origin, large_axis, small_origin, small_axis, small_radial, small_tangent = (
+        (
+            first_origin,
+            first_axis,
+            second_origin,
+            second_axis,
+            second_radial,
+            second_tangent,
         )
-    ):
-        return None
-    large_axis = cast(tuple[Fraction, ...], large_axis)
-    small_axis = cast(tuple[Fraction, ...], small_axis)
-    large_origin = cast(tuple[Fraction, ...], large_origin)
-    small_origin = cast(tuple[Fraction, ...], small_origin)
-    small_radial = cast(tuple[Fraction, ...], small_radial)
-    small_tangent = cast(tuple[Fraction, ...], small_tangent)
+        if large_index == 0
+        else (
+            second_origin,
+            second_axis,
+            first_origin,
+            first_axis,
+            first_radial,
+            first_tangent,
+        )
+    )
+    # The exact orthonormal frames above already prove this cross product
+    # has unit norm in either radius ordering.
     normal = rational_cross(large_axis, small_axis)
-    if rational_dot(large_axis, small_axis) != 0 or rational_dot(normal, normal) != 1:
-        return None
     delta = tuple(
         end - start for start, end in zip(large_origin, small_origin, strict=True)
     )
@@ -700,43 +734,16 @@ def _derive_orthogonal_cylinder_family(
     small_radius = radii[small_index]
     if not equal_radii and abs(delta_n) + small_radius >= large_radius:
         return None
-    large_region = regions[large_index]
-    small_region = regions[small_index]
-    for region in (large_region, small_region):
-        patch = region.patch
-        if (
-            patch.native_period_symbols()[0] != "two_pi"
-            or patch.periods[0] is None
-            or Fraction.from_float(float(region.parameter_box[1, 0]))
-            - Fraction.from_float(float(region.parameter_box[0, 0]))
-            != Fraction.from_float(float(patch.periods[0]))
-        ):
-            return None
-    large_slope, small_slope = (
+    if not _orthogonal_cylinder_chart_covers_family(
+        regions[large_index],
+        regions[small_index],
         source_slopes[large_index],
         source_slopes[small_index],
-    )
-    if large_slope == 0 or small_slope == 0:
-        return None
-    large_profile = large_region.parameter_box
-    small_profile = small_region.parameter_box
-    large_height = (
-        delta_large_axis - small_radius,
-        delta_large_axis + small_radius,
-    )
-    large_parameter = tuple(value / large_slope for value in large_height)
-    if min(large_parameter) < Fraction.from_float(float(large_profile[0, 1])) or max(
-        large_parameter
-    ) > Fraction.from_float(float(large_profile[1, 1])):
-        return None
-    small_height = (
-        -large_radius - delta_small_axis,
-        large_radius - delta_small_axis,
-    )
-    small_parameter = tuple(value / small_slope for value in small_height)
-    if min(small_parameter) < Fraction.from_float(float(small_profile[0, 1])) or max(
-        small_parameter
-    ) > Fraction.from_float(float(small_profile[1, 1])):
+        delta_large_axis,
+        delta_small_axis,
+        large_radius,
+        small_radius,
+    ):
         return None
     small_normal_coefficients = (
         rational_dot(small_radial, normal),
@@ -3476,6 +3483,118 @@ class IntersectionCurve(AbstractCurve):
     branch_id: str = eqx.field(static=True)
     _fully_certified: bool = eqx.field(static=True)
 
+    @staticmethod
+    def _require_atlas_source_domains(
+        first: SurfaceRegion,
+        second: SurfaceRegion,
+        start: np.ndarray,
+        end: np.ndarray,
+        /,
+    ) -> None:
+        """Check every authored endpoint without clamping complete native turns."""
+        region_boxes = (
+            np.asarray(first.parameter_box, dtype=np.float64),
+            np.asarray(second.parameter_box, dtype=np.float64),
+        )
+        for index in range(len(start)):
+            for offset, region, region_box in (
+                (0, first, region_boxes[0]),
+                (2, second, region_boxes[1]),
+            ):
+                region_lower, region_upper = region_box
+                for endpoint in (start[index], end[index]):
+                    for local_axis, period in enumerate(region.patch.periods):
+                        axis = offset + local_axis
+                        value = float(endpoint[axis])
+                        if region_lower[local_axis] <= value <= region_upper[local_axis]:
+                            continue
+                        if (
+                            period is not None
+                            and region.patch.native_period_symbols()[local_axis]
+                            == "two_pi"
+                            and Fraction.from_float(float(region_upper[local_axis]))
+                            - Fraction.from_float(float(region_lower[local_axis]))
+                            == Fraction.from_float(float(period))
+                        ):
+                            # A complete exact native turn admits every source phase
+                            # without moving or clamping its authored endpoint.
+                            continue
+                        raise ValueError(
+                            "IntersectionCurve chart endpoint lies outside its source region and period deck."
+                        )
+
+    @staticmethod
+    def _require_isolated_atlas_nodes(
+        first: SurfaceRegion,
+        second: SurfaceRegion,
+        pair: SurfacePairSystem,
+        prepared: KrawczykEvaluator,
+        analytic: bool,
+        start: np.ndarray,
+        end: np.ndarray,
+        node_axis: np.ndarray,
+        node_value: np.ndarray,
+        node_lo: np.ndarray,
+        node_hi: np.ndarray,
+        node_shifts: np.ndarray,
+        periods: np.ndarray,
+        /,
+    ) -> None:
+        """Check each isolated node before testing its incoming and outgoing decks."""
+        n = len(start)
+        nodes = n + 1
+        for index in range(nodes):
+            if not (
+                node_lo[index, node_axis[index]]
+                <= node_value[index]
+                <= node_hi[index, node_axis[index]]
+            ):
+                raise ValueError(
+                    "IntersectionCurve node witness does not contain its fixed source coordinate."
+                )
+            if not analytic:
+                node_system = _NodeSystem(
+                    pair, int(node_axis[index]), float(node_value[index])
+                )
+                node_prepared = (
+                    _ExactAffineNodePrepared(
+                        prepared,
+                        int(node_axis[index]),
+                        float(node_value[index]),
+                    )
+                    if isinstance(prepared, _ExactAffinePairPrepared)
+                    else _PreparedNode(
+                        node_system,
+                        prepared,
+                        source_regions=(first, second),
+                    )
+                )
+                witness = krawczyk(
+                    node_prepared,
+                    node_lo[index : index + 1],
+                    node_hi[index : index + 1],
+                )
+                if not bool(witness.certified[0]):
+                    raise ValueError(
+                        "IntersectionCurve chart endpoint is not an isolated unique source root."
+                    )
+            if index < n:
+                outgoing = node_shifts[index, 1] * periods
+                if np.any(start[index] < node_lo[index] + outgoing) or np.any(
+                    start[index] > node_hi[index] + outgoing
+                ):
+                    raise ValueError(
+                        "IntersectionCurve chart start must bind its isolated node through the declared periodic deck."
+                    )
+            if index > 0:
+                incoming = node_shifts[index, 0] * periods
+                if np.any(end[index - 1] < node_lo[index] + incoming) or np.any(
+                    end[index - 1] > node_hi[index] + incoming
+                ):
+                    raise ValueError(
+                        "IntersectionCurve chart end must bind its isolated node through the declared periodic deck."
+                    )
+
     @checked
     def __init__(
         self,
@@ -3607,36 +3726,7 @@ class IntersectionCurve(AbstractCurve):
             chart_contractions = np.empty((n,), dtype=np.float64)
         else:
             chart_preconditioners, chart_contractions = analytic_certificate
-        region_boxes = (
-            np.asarray(first.parameter_box, dtype=np.float64),
-            np.asarray(second.parameter_box, dtype=np.float64),
-        )
-        for index in range(n):
-            for offset, region, region_box in (
-                (0, first, region_boxes[0]),
-                (2, second, region_boxes[1]),
-            ):
-                region_lower, region_upper = region_box
-                for endpoint in (start[index], end[index]):
-                    for local_axis, period in enumerate(region.patch.periods):
-                        axis = offset + local_axis
-                        value = float(endpoint[axis])
-                        if region_lower[local_axis] <= value <= region_upper[local_axis]:
-                            continue
-                        if (
-                            period is not None
-                            and region.patch.native_period_symbols()[local_axis]
-                            == "two_pi"
-                            and Fraction.from_float(float(region_upper[local_axis]))
-                            - Fraction.from_float(float(region_lower[local_axis]))
-                            == Fraction.from_float(float(period))
-                        ):
-                            # A complete exact native turn admits every source phase
-                            # without moving or clamping its authored endpoint.
-                            continue
-                        raise ValueError(
-                            "IntersectionCurve chart endpoint lies outside its source region and period deck."
-                        )
+        self._require_atlas_source_domains(first, second, start, end)
         if analytic_certificate is None:
             for index in range(n):
                 witness = krawczyk(
@@ -3651,57 +3741,21 @@ class IntersectionCurve(AbstractCurve):
                     )
                 chart_preconditioners[index] = witness.preconditioner[0]
                 chart_contractions[index] = witness.contraction[0]
-        for index in range(nodes):
-            if not (
-                node_lo[index, node_axis[index]]
-                <= node_value[index]
-                <= node_hi[index, node_axis[index]]
-            ):
-                raise ValueError(
-                    "IntersectionCurve node witness does not contain its fixed source coordinate."
-                )
-            if analytic_certificate is None:
-                node_system = _NodeSystem(
-                    pair, int(node_axis[index]), float(node_value[index])
-                )
-                node_prepared = (
-                    _ExactAffineNodePrepared(
-                        prepared,
-                        int(node_axis[index]),
-                        float(node_value[index]),
-                    )
-                    if isinstance(prepared, _ExactAffinePairPrepared)
-                    else _PreparedNode(
-                        node_system,
-                        prepared,
-                        source_regions=(first, second),
-                    )
-                )
-                witness = krawczyk(
-                    node_prepared,
-                    node_lo[index : index + 1],
-                    node_hi[index : index + 1],
-                )
-                if not bool(witness.certified[0]):
-                    raise ValueError(
-                        "IntersectionCurve chart endpoint is not an isolated unique source root."
-                    )
-            if index < n:
-                outgoing = node_shifts[index, 1] * periods
-                if np.any(start[index] < node_lo[index] + outgoing) or np.any(
-                    start[index] > node_hi[index] + outgoing
-                ):
-                    raise ValueError(
-                        "IntersectionCurve chart start must bind its isolated node through the declared periodic deck."
-                    )
-            if index > 0:
-                incoming = node_shifts[index, 0] * periods
-                if np.any(end[index - 1] < node_lo[index] + incoming) or np.any(
-                    end[index - 1] > node_hi[index] + incoming
-                ):
-                    raise ValueError(
-                        "IntersectionCurve chart end must bind its isolated node through the declared periodic deck."
-                    )
+        self._require_isolated_atlas_nodes(
+            first,
+            second,
+            pair,
+            prepared,
+            analytic_certificate is not None,
+            start,
+            end,
+            node_axis,
+            node_value,
+            node_lo,
+            node_hi,
+            node_shifts,
+            periods,
+        )
         self.first, self.second = first, second
         self.chart_axes = jnp.asarray(axes, dtype=jnp.int32)
         self.chart_start = jnp.asarray(start, dtype=jnp.float64)
@@ -4041,6 +4095,32 @@ class IntersectionCurve(AbstractCurve):
                     "A branch parameter interval must intersect at least one source chart."
                 )
             return np.stack(boxes)
+        return self._contract_parameter_enclosures(
+            first_chart,
+            last_chart,
+            lower_parameter,
+            upper_parameter,
+            chart_starts,
+            chart_ends,
+            node_axes,
+            node_lower,
+            node_upper,
+        )
+
+    def _contract_parameter_enclosures(
+        self,
+        first_chart: int,
+        last_chart: int,
+        lower_parameter: float,
+        upper_parameter: float,
+        chart_starts: np.ndarray,
+        chart_ends: np.ndarray,
+        node_axes: np.ndarray,
+        node_lower: np.ndarray,
+        node_upper: np.ndarray,
+        /,
+    ) -> np.ndarray:
+        """Contract generic charts and enclose exact boundary nodes on their decks."""
         prepared = _branch_prepared_pair(self)
         chart_axes = np.asarray(self.chart_axes)
         chart_lowers = np.asarray(self.chart_lower, dtype=np.float64)

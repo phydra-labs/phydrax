@@ -909,6 +909,133 @@ def _initial_term_value(
     return delayed_state
 
 
+def _bind_delay_state_geometry(
+    state: Array,
+    terms: tuple[DelayTerm, ...],
+    state_geometry: AbstractStateGeometry | None,
+    /,
+) -> tuple[Array, tuple[int, ...], tuple[int, ...], tuple[int, ...]]:
+    """Bind the initial point, tangent, and retraction chart to the delay terms."""
+    state_shape = tuple(state.shape)
+    if state_geometry is not None:
+        if not isinstance(state_geometry, AbstractStateGeometry):
+            raise TypeError("state_geometry must be an AbstractStateGeometry or None.")
+        membership = jnp.asarray(state_geometry.contains(state), dtype=jnp.bool_)
+        if membership.shape != ():
+            raise ValueError("State geometry contains() must return a scalar boolean.")
+        state = eqx.error_if(
+            state,
+            ~membership,
+            "DelayDifferentialProblem initial state is outside state_geometry.",
+        )
+        if not state_geometry.supports_exact_differential:
+            raise ValueError(
+                "Geometric delay problems require exact retraction differentials."
+            )
+        if not state_geometry.trivial and any(
+            isinstance(term, DerivativeDelay)
+            and term.transport is None
+            and not state_geometry.supports_transport
+            for term in terms
+        ):
+            raise ValueError(
+                "Manifold DerivativeDelay terms require explicit or state-geometry tangent transport."
+            )
+        if not state_geometry.trivial and any(
+            isinstance(term, DistributedDelay) and term.reducer is None for term in terms
+        ):
+            raise ValueError(
+                "Non-Euclidean DistributedDelay terms require an explicit reducer."
+            )
+    tangent_shape = state_shape
+    local_shape = state_shape
+    if state_geometry is not None:
+        tangent_zero = jnp.asarray(
+            state_geometry.project_tangent(state, jnp.zeros_like(state))
+        )
+        tangent_shape = tuple(tangent_zero.shape)
+        local_zero = jnp.asarray(
+            state_geometry.retraction_inverse_jvp(state, state, tangent_zero)
+        )
+        local_shape = tuple(local_zero.shape)
+        retracted_zero = jnp.asarray(state_geometry.retract(state, local_zero))
+        if retracted_zero.shape != state.shape:
+            raise ValueError(
+                "Delay state geometry retraction must return point shape "
+                f"{state.shape}; got {retracted_zero.shape}."
+            )
+        reconstructed_zero = jnp.asarray(
+            state_geometry.retraction_jvp(
+                state,
+                local_zero,
+                jnp.zeros_like(local_zero),
+            )
+        )
+        if reconstructed_zero.shape != tangent_shape:
+            raise ValueError(
+                "Delay state geometry differential must return physical tangent "
+                f"shape {tangent_shape}; got {reconstructed_zero.shape}."
+            )
+    return state, state_shape, tangent_shape, local_shape
+
+
+def _admit_initial_delay_memory(
+    terms: tuple[DelayTerm, ...],
+    names: tuple[str, ...],
+    start: Array,
+    state: Array,
+    history: DelayHistory,
+    history_derivative: DelayHistoryDerivative | None,
+    args: Any,
+    state_shape: tuple[int, ...],
+    tangent_shape: tuple[int, ...],
+    state_geometry: AbstractStateGeometry | None,
+    /,
+) -> DelayValues:
+    """Evaluate and validate the initial historical samples in declared term order."""
+    initial_values = tuple(
+        _initial_term_value(
+            term,
+            start,
+            state,
+            history,
+            history_derivative,
+            args,
+            state_shape,
+            tangent_shape,
+            state_geometry,
+        )
+        for term in terms
+    )
+    checked_initial_values = []
+    for term, value in zip(terms, initial_values, strict=True):
+        expected_shape = (
+            tangent_shape
+            if isinstance(term, FunctionalDelay)
+            and term.output_kind == "tangent"
+            or isinstance(term, DerivativeDelay)
+            else state_shape
+        )
+        if value.shape != expected_shape:
+            raise ValueError(
+                f"Delay term {term.name!r} must return shape {expected_shape}; got {value.shape}."
+            )
+        if state_geometry is not None and isinstance(term, DistributedDelay):
+            membership = jnp.asarray(state_geometry.contains(value), dtype=jnp.bool_)
+            if membership.shape != ():
+                raise ValueError(
+                    "State geometry contains() must return a scalar boolean."
+                )
+            value = eqx.error_if(
+                value,
+                ~membership,
+                f"DistributedDelay {term.name!r} reducer returned a point outside state_geometry.",
+            )
+        checked_initial_values.append(value)
+    initial_values = tuple(checked_initial_values)
+    return DelayValues(names, initial_values)
+
+
 class DelayDifferentialProblem(StrictModule):
     """Finite-dimensional delay differential problem with declared memory terms."""
 
@@ -998,113 +1125,21 @@ class DelayDifferentialProblem(StrictModule):
         )
 
         state = jnp.asarray(history(start, args))
-        state_shape = tuple(state.shape)
-        if state_geometry is not None:
-            if not isinstance(state_geometry, AbstractStateGeometry):
-                raise TypeError(
-                    "state_geometry must be an AbstractStateGeometry or None."
-                )
-            membership = jnp.asarray(state_geometry.contains(state), dtype=jnp.bool_)
-            if membership.shape != ():
-                raise ValueError(
-                    "State geometry contains() must return a scalar boolean."
-                )
-            state = eqx.error_if(
-                state,
-                ~membership,
-                "DelayDifferentialProblem initial state is outside state_geometry.",
-            )
-            if not state_geometry.supports_exact_differential:
-                raise ValueError(
-                    "Geometric delay problems require exact retraction differentials."
-                )
-            if not state_geometry.trivial and any(
-                isinstance(term, DerivativeDelay)
-                and term.transport is None
-                and not state_geometry.supports_transport
-                for term in terms
-            ):
-                raise ValueError(
-                    "Manifold DerivativeDelay terms require explicit or state-geometry tangent transport."
-                )
-            if not state_geometry.trivial and any(
-                isinstance(term, DistributedDelay) and term.reducer is None
-                for term in terms
-            ):
-                raise ValueError(
-                    "Non-Euclidean DistributedDelay terms require an explicit reducer."
-                )
-        tangent_shape = state_shape
-        local_shape = state_shape
-        if state_geometry is not None:
-            tangent_zero = jnp.asarray(
-                state_geometry.project_tangent(state, jnp.zeros_like(state))
-            )
-            tangent_shape = tuple(tangent_zero.shape)
-            local_zero = jnp.asarray(
-                state_geometry.retraction_inverse_jvp(state, state, tangent_zero)
-            )
-            local_shape = tuple(local_zero.shape)
-            retracted_zero = jnp.asarray(state_geometry.retract(state, local_zero))
-            if retracted_zero.shape != state.shape:
-                raise ValueError(
-                    "Delay state geometry retraction must return point shape "
-                    f"{state.shape}; got {retracted_zero.shape}."
-                )
-            reconstructed_zero = jnp.asarray(
-                state_geometry.retraction_jvp(
-                    state,
-                    local_zero,
-                    jnp.zeros_like(local_zero),
-                )
-            )
-            if reconstructed_zero.shape != tangent_shape:
-                raise ValueError(
-                    "Delay state geometry differential must return physical tangent "
-                    f"shape {tangent_shape}; got {reconstructed_zero.shape}."
-                )
-
-        initial_values = tuple(
-            _initial_term_value(
-                term,
-                start,
-                state,
-                history,
-                history_derivative,
-                args,
-                state_shape,
-                tangent_shape,
-                state_geometry,
-            )
-            for term in terms
+        state, state_shape, tangent_shape, local_shape = _bind_delay_state_geometry(
+            state, terms, state_geometry
         )
-        checked_initial_values = []
-        for term, value in zip(terms, initial_values, strict=True):
-            expected_shape = (
-                tangent_shape
-                if isinstance(term, FunctionalDelay)
-                and term.output_kind == "tangent"
-                or isinstance(term, DerivativeDelay)
-                else state_shape
-            )
-            if value.shape != expected_shape:
-                raise ValueError(
-                    f"Delay term {term.name!r} must return shape {expected_shape}; got {value.shape}."
-                )
-            if state_geometry is not None and isinstance(term, DistributedDelay):
-                membership = jnp.asarray(state_geometry.contains(value), dtype=jnp.bool_)
-                if membership.shape != ():
-                    raise ValueError(
-                        "State geometry contains() must return a scalar boolean."
-                    )
-                value = eqx.error_if(
-                    value,
-                    ~membership,
-                    f"DistributedDelay {term.name!r} reducer returned a point outside state_geometry.",
-                )
-            checked_initial_values.append(value)
-        initial_values = tuple(checked_initial_values)
-        memory = DelayValues(names, initial_values)
+        memory = _admit_initial_delay_memory(
+            terms,
+            names,
+            start,
+            state,
+            history,
+            history_derivative,
+            args,
+            state_shape,
+            tangent_shape,
+            state_geometry,
+        )
         drift_value = jnp.asarray(drift(start, state, memory, args))
         if drift_value.shape != tangent_shape:
             raise ValueError(

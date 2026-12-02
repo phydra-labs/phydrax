@@ -42,7 +42,7 @@ from benchmarks._runtime import (
 from phydrax._fingerprint import canonical_fingerprint
 
 
-def test_benchmark_runtime_scenario_1() -> None:
+def test_duration_distribution_derives_both_unit_views_from_raw_samples() -> None:
     distribution = DurationDistribution((0.001, 0.003, 0.002))
 
     assert distribution.count == 3
@@ -63,6 +63,9 @@ def test_benchmark_runtime_scenario_1() -> None:
         "std_ms": pytest.approx(float(np.std([1.0, 3.0, 2.0]))),
         "max_ms": 3.0,
     }
+
+
+def test_duration_distribution_empty_and_invalid_contracts() -> None:
     assert DurationDistribution(()).to_seconds_dict() == {
         "count": 0,
         "samples_seconds": [],
@@ -77,6 +80,9 @@ def test_benchmark_runtime_scenario_1() -> None:
             DurationDistribution(samples)
     with pytest.raises(ValueError, match="Duration unit"):
         DurationDistribution((1.0,)).to_dict(unit="minutes")  # ty: ignore[invalid-argument-type]
+
+
+def test_synchronize_and_logical_bytes_cover_nested_pytrees() -> None:
     value = _NestedArrays(
         {"array": jnp.ones((2,), dtype=jnp.float32)},
         (np.ones((3,), dtype=np.float64), "host"),
@@ -84,6 +90,11 @@ def test_benchmark_runtime_scenario_1() -> None:
 
     assert synchronize(value) is value
     assert logical_array_bytes(value) == 2 * 4 + 3 * 8
+
+
+def test_compiler_evidence_distinguishes_values_unavailability_and_not_applicable() -> (
+    None
+):
     evidence = compiler_evidence(
         {"flops": 101.2, "bytes accessed": 202.4},
         # ty: ignore[invalid-argument-type]

@@ -52,7 +52,7 @@ def _brute_coefficients(
     return coefficients
 
 
-def test_smolyak_numerics_scenario_1() -> None:
+def test_anisotropic_smolyak_indices_and_coefficients_match_brute_force() -> None:
     cases = (
         (1, 5, (1.0,)),
         (2, 4, (1.0, 1.0)),
@@ -75,6 +75,9 @@ def test_smolyak_numerics_scenario_1() -> None:
             level,
             anisotropy,
         )
+
+
+def test_anisotropic_smolyak_downset_is_canonical_under_permutation() -> None:
     indices = {
         dense_index(index, 2) for index in weighted_total_degree_indices(2, 2, (0.1, 0.2))
     }
@@ -86,6 +89,9 @@ def test_smolyak_numerics_scenario_1() -> None:
     assert (10, 0) in indices
     assert (0, 5) in indices
     assert indices == permuted
+
+
+def test_smolyak_rejects_invalid_anisotropy() -> None:
     cases = (
         (1.0,),
         (1.0, 2.0, 3.0),
@@ -99,13 +105,16 @@ def test_smolyak_numerics_scenario_1() -> None:
             weighted_total_degree_indices(2, 3, anisotropy)
 
 
-def test_smolyak_numerics_scenario_2() -> None:
+def test_high_dimensional_low_level_construction_is_sparse() -> None:
     indices = weighted_total_degree_indices(32, 3)
     terms = smolyak_terms(32, 3)
 
     assert len(indices) == 561
     assert len(terms) == 561
     assert max(len(index) for index in indices) == 2
+
+
+def test_clenshaw_curtis_has_one_point_base_and_structural_nested_ids() -> None:
     base = clenshaw_curtis_data(1)
     assert jnp.array_equal(base.nodes, jnp.asarray([0.0]))
     assert jnp.array_equal(base.weights, jnp.asarray([2.0]))
@@ -120,6 +129,9 @@ def test_smolyak_numerics_scenario_2() -> None:
     assert smolyak_axis_data("clenshaw-curtis", 0).node_ids[0] in set(
         smolyak_axis_data("clenshaw-curtis", 4).node_ids
     )
+
+
+def test_leja_sequence_is_nested_by_identity() -> None:
     previous = ()
     for level in range(8):
         current = smolyak_axis_data("leja", level)

@@ -78,7 +78,7 @@ def _resources(*, components: Any = 4) -> Any:
     )
 
 
-def test_block_amr_cut_complex_3d_scenario_1() -> None:
+def test_canonical_hierarchy_preflight_accounts_component_capacity() -> None:
     hierarchy = phx.discretization.canonicalize_patch_hierarchy(_topology())
     evidence = _resources(components=3).preflight(
         hierarchy,
@@ -91,6 +91,9 @@ def test_block_amr_cut_complex_3d_scenario_1() -> None:
     assert evidence.cell_slots == 1
     assert evidence.control_volume_slots == 3
     assert evidence.reserved_device_bytes > 3 * 5 * 8
+
+
+def test_three_dimensional_plane_cut_closes_volume_and_faces() -> None:
     body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: points[:, 0] - 0.37,
         "plane-x-0.37",
@@ -121,6 +124,9 @@ def test_block_amr_cut_complex_3d_scenario_1() -> None:
         atol=2.0e-6,
     )
     assert np.count_nonzero(np.asarray(complex_.face_kinds) == 2) > 0
+
+
+def test_subcell_piecewise_linear_field_preserves_disconnected_components() -> None:
     body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: (points[:, 0] - 0.3) * (points[:, 0] - 0.7),
         "solid-slab",
@@ -397,7 +403,7 @@ def test_relative_cut_transfer_adjoint_restricts_coupled_gram_before_solving() -
 
 @pytest.mark.meshcore
 @requires_meshcore
-def test_block_amr_cut_complex_3d_scenario_2() -> None:
+def test_metric_common_refinement_preserves_content_and_transpose_pairing() -> None:
     body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: points[:, 0] - 0.37,
         "plane-transition",
@@ -443,6 +449,11 @@ def test_block_amr_cut_complex_3d_scenario_2() -> None:
     lhs = jnp.vdot(result.target_content, target_cotangent)
     rhs = jnp.vdot(source_content, pullback)
     np.testing.assert_allclose(lhs, rhs, rtol=2.0e-6, atol=2.0e-7)
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_nonmatching_regrid_transition_conserves_content_and_constants() -> None:
     # Source cells [0, 1/2], [1/2, 1] and target cells [0, 1/3], [1/3, 2/3],
     # [2/3, 1] share only the fluid region x > 0.37.
     source = _plane_complex(0.37, 2)
@@ -481,6 +492,11 @@ def test_block_amr_cut_complex_3d_scenario_2() -> None:
         4.0,
         rtol=1.0e-12,
     )
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_nonmatching_regrid_transition_reports_incomplete_coverage() -> None:
     source = _plane_complex(0.37, 2)
     target = _plane_complex(0.45, 3)
 
@@ -511,6 +527,11 @@ def test_block_amr_cut_complex_3d_scenario_2() -> None:
     np.testing.assert_allclose(
         transition.apply_average(constant)[:target_count], 4.0, rtol=1.0e-12
     )
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_multivalued_small_cell_redistribution_uses_aperture_neighbor() -> None:
     body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: points[:, 0] - 0.49,
         "small-sliver",
@@ -540,6 +561,11 @@ def test_block_amr_cut_complex_3d_scenario_2() -> None:
     assert result.activated
     np.testing.assert_allclose(jnp.sum(result.redistributed_rate), 1.0)
     np.testing.assert_allclose(result.redistributed_rate[source, 0], 0.2, atol=2.0e-6)
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_multivalued_composite_diffusion_solves_each_connected_nullspace() -> None:
     body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: jnp.ones((points.shape[0],)),
         "full-fluid-diffusion",
@@ -599,7 +625,7 @@ def _ordered_components(complex_: Any) -> Any:
 
 @pytest.mark.meshcore
 @requires_meshcore
-def test_block_amr_cut_complex_3d_scenario_3() -> None:
+def test_polyhedral_viscous_residual_vanishes_for_constant_state() -> None:
     body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: points[:, 0] - 0.37,
         "viscous-plane",
@@ -633,6 +659,11 @@ def test_block_amr_cut_complex_3d_scenario_3() -> None:
     )
 
     np.testing.assert_allclose(residual, 0.0, atol=2.0e-7)
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_moving_cut_cell_transaction_closes_swept_volume_and_content() -> None:
     body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: points[:, 0] - (0.35 + 0.01 * time),
         "moving-plane",
@@ -672,6 +703,11 @@ def test_block_amr_cut_complex_3d_scenario_3() -> None:
         rtol=3.0e-6,
         atol=3.0e-7,
     )
+
+
+@pytest.mark.meshcore
+@requires_meshcore
+def test_embedded_body_set_supports_tagged_union_and_difference_csg() -> None:
     left = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: points[:, 0] - 0.25,
         "left-solid",

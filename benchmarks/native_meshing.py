@@ -363,6 +363,7 @@ def _rows(
         (frozenset({"cad-sphere-p2", "cad-sphere-p3"}), _cad_sphere_rows),
         (frozenset({"cad-step-washer"}), _cad_step_washer_rows),
         (frozenset({"improve-sphere"}), lambda: _improve_rows(improve_inputs)),
+        (frozenset({"edge-ring-workspace"}), _ring_workspace_rows),
         (
             frozenset({"overset-hex", "overset-tet"}),
             lambda: _overset_rows(sizes, overset_inputs),
@@ -541,6 +542,7 @@ def _surface_to_tets(
     ):
         raise RuntimeError(f"Refinement failed with status {refined.status!r}.")
     improved = mesh.improve(radius_edge_bound=2.0, min_dihedral_degrees=15.0)
+    improved.require_ring_budget()
     return _VolumeResult(mesh.arrays().tetrahedra.shape[0], improved.unmet_cells)
 
 
@@ -1262,11 +1264,20 @@ def _cad_curved_quality(
 
 class _ImproveResult(NamedTuple):
     mesh: _meshcore.TetMesh3D
-    unmet: int
+    run: _meshcore.TetMeshRun
 
 
 def _improve(
-    points: np.ndarray, cells: np.ndarray, faces: np.ndarray, dihedral: float, /
+    points: np.ndarray,
+    cells: np.ndarray,
+    faces: np.ndarray,
+    dihedral: float,
+    /,
+    *,
+    radius_bound: float = 2.0,
+    protect_vertices: bool = False,
+    boundary_policy: _meshcore.PlcBoundaryPolicy = _meshcore.PlcBoundaryPolicy.FIXED,
+    workspace: int | None = None,
 ) -> _ImproveResult:
     # State creation on the given mesh with its boundary fixed, then
     # improvement to radius-edge 2 and the given minimum dihedral.
@@ -1279,15 +1290,26 @@ def _improve(
         np.zeros((faces.shape[0],), dtype=np.int32),
         np.empty((0, 2), dtype=np.int32),
         empty,
-        boundary_policy=_meshcore.PlcBoundaryPolicy.FIXED,
+        boundary_policy=boundary_policy,
+        protected_vertices=np.ones(points.shape[0], dtype=np.int8)
+        if protect_vertices
+        else None,
     )
-    run = mesh.improve(radius_edge_bound=2.0, min_dihedral_degrees=dihedral)
+    if workspace is None:
+        run = mesh.improve(radius_edge_bound=radius_bound, min_dihedral_degrees=dihedral)
+    else:
+        run = mesh.improve(
+            radius_edge_bound=radius_bound,
+            min_dihedral_degrees=dihedral,
+            max_ring_workspace_bytes=workspace,
+        )
+    run.require_ring_budget()
     if run.status not in (
         _meshcore.MeshcoreStatus.OK,
         _meshcore.MeshcoreStatus.UNRESOLVED,
     ):
         raise RuntimeError(f"Improvement failed with status {run.status!r}.")
-    return _ImproveResult(mesh, run.unmet_cells)
+    return _ImproveResult(mesh, run)
 
 
 def _boundary_faces(cells: np.ndarray, /) -> np.ndarray:
@@ -1304,6 +1326,95 @@ def _boundary_faces(cells: np.ndarray, /) -> np.ndarray:
         np.sort(faces, axis=1), axis=0, return_index=True, return_counts=True
     )
     return faces[first[count == 1]]
+
+
+def _ring_workspace_rows() -> tuple[_Row, ...]:
+    rows = []
+    for size in (6, 8, 12):
+        theta = 2.0 * np.pi * np.arange(size, dtype=np.float64) / size
+        points = np.zeros((size + 2, 3), dtype=np.float64)
+        points[:size, 0] = np.cos(theta)
+        points[:size, 1] = np.sin(theta)
+        points[size:, 2] = (-1.5, 1.5)
+        edge = np.arange(size, dtype=np.int32)
+        cells = np.column_stack(
+            (
+                np.full_like(edge, size),
+                np.full_like(edge, size + 1),
+                edge,
+                (edge + 1) % size,
+            )
+        )
+        faces = _boundary_faces(cells)
+        run = partial(
+            _improve,
+            points,
+            cells,
+            faces,
+            10.0,
+            radius_bound=1.5,
+            protect_vertices=True,
+            boundary_policy=_meshcore.PlcBoundaryPolicy.CONFORMING,
+        )
+
+        def quality(
+            result: object,
+            points: np.ndarray = points,
+            cells: np.ndarray = cells,
+            faces: np.ndarray = faces,
+        ) -> tuple[int, dict[str, float]]:
+            outcome = _improved_result(result)
+            peak = outcome.run.required_ring_workspace_bytes
+            budget = outcome.run.max_ring_workspace_bytes
+            if budget is None or not 0 < peak <= budget:
+                raise ValueError(
+                    "Ring benchmark did not execute an admitted reconnection search."
+                )
+            # Rebind the measured exact budget to an independent copy of the
+            # input; a resource policy may not change an admitted scientific result.
+            replay = _improve(
+                points,
+                cells,
+                faces,
+                10.0,
+                radius_bound=1.5,
+                protect_vertices=True,
+                workspace=peak,
+                boundary_policy=_meshcore.PlcBoundaryPolicy.CONFORMING,
+            )
+            observed, repeated = outcome.mesh.arrays(), replay.mesh.arrays()
+            if (
+                outcome.run.status != replay.run.status
+                or outcome.run.unmet_cells != replay.run.unmet_cells
+                or not np.array_equal(observed.points, repeated.points)
+                or not np.array_equal(observed.tetrahedra, repeated.tetrahedra)
+            ):
+                raise RuntimeError(
+                    "Admitted edge-ring budgets changed geometry or qualification status."
+                )
+            missed, metrics = _improved_quality(
+                result, points, faces, 10.0, radius_bound=1.5
+            )
+            return missed, {
+                **metrics,
+                "required_ring_workspace_bytes": float(peak),
+                "admitted_ring_workspace_bytes": float(budget),
+                "replayed_ring_workspace_bytes": float(
+                    replay.run.required_ring_workspace_bytes
+                ),
+            }
+
+        rows.append(
+            _Row(
+                "edge-ring-workspace",
+                size,
+                run,
+                _improved_cells,
+                _improved_unmet,
+                quality=quality,
+            )
+        )
+    return tuple(rows)
 
 
 def _improve_rows(directory: Path | None, /) -> tuple[_Row, ...]:
@@ -1356,11 +1467,17 @@ def _improved_cells(result: object, /) -> int:
 
 
 def _improved_unmet(result: object, /) -> int:
-    return _improved_result(result).unmet
+    return _improved_result(result).run.unmet_cells
 
 
 def _improved_quality(
-    result: object, given_points: np.ndarray, given_faces: np.ndarray, target: float, /
+    result: object,
+    given_points: np.ndarray,
+    given_faces: np.ndarray,
+    target: float,
+    /,
+    *,
+    radius_bound: float = 2.0,
 ) -> tuple[int, dict[str, float]]:
     # Targets: the minimum dihedral `target`, radius-edge 2, the given closed
     # boundary kept exactly (FIXED: its triangles, by vertex coordinates), no
@@ -1397,7 +1514,7 @@ def _improved_quality(
     }
     missed = (
         int(np.sum(np.min(dihedral, axis=1) < target))
-        + int(np.sum(radius_edge > 2.0))
+        + int(np.sum(radius_edge > radius_bound))
         + inverted
         + int(not closed)
     )
@@ -3312,6 +3429,7 @@ def _layered_mesh(case: _LayerCase, /) -> _LayerResult:
     ):
         raise RuntimeError(f"Core refinement failed with status {refined.status!r}.")
     improved = mesh.improve(radius_edge_bound=2.0, min_dihedral_degrees=15.0)
+    improved.require_ring_budget()
     core = mesh.arrays()
     if not np.array_equal(core.points[:count], cap_points):
         raise RuntimeError("The core must keep the cap's vertices first.")

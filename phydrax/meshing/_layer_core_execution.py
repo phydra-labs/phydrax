@@ -677,6 +677,107 @@ def _build_execution_segments(
     return segments, segment_ids, segment_paths
 
 
+def _build_layer_execution_triangle_rows(
+    complex_: PiecewiseLinearComplex,
+    polygons: tuple[_Triangle, ...],
+    cap_children: dict[int, list[_Triangle]],
+    seam_polygons: set[int],
+    seam_triangles: _StripTriangles,
+    strip_rows: set[int],
+    strips: _StripTriangles,
+    top_children: dict[int, list[_Triangle]],
+    edge_points: dict[_EdgeKey, list[tuple[Fraction, int]]],
+    /,
+) -> tuple[
+    list[_Triangle], list[tuple[int, ...]], list[int], list[bool], list[int], np.ndarray
+]:
+    """Choose oriented cap, periodic, side or retained triangles in source polygon order."""
+    output: list[_Triangle] = []
+    sources: list[tuple[int, ...]] = []
+    owners: list[int] = []
+    protected: list[bool] = []
+    output_caps: list[int] = []
+    source_facets = np.asarray(complex_.polygon_facets, dtype=np.int64)
+    for row, polygon in enumerate(polygons):
+        if row in cap_children:
+            triangles = [(triangle, (row,)) for triangle in cap_children[row]]
+            is_protected = True
+        elif row in seam_polygons:
+            triangles = seam_triangles.get(row, [])
+            is_protected = True
+        elif row in strip_rows:
+            triangles = strips.get(row, [])
+            is_protected = False
+        elif row in top_children:
+            triangles = [(triangle, (row,)) for triangle in top_children[row]]
+            is_protected = False
+        else:
+            triangles = [
+                (triangle, (row,)) for triangle in _split_triangle(polygon, edge_points)
+            ]
+            is_protected = False
+        for triangle, ancestry in triangles:
+            if row in cap_children:
+                output_caps.append(len(output))
+            output.append(triangle)
+            sources.append(ancestry)
+            owners.append(int(source_facets[row]))
+            protected.append(is_protected)
+    return output, sources, owners, protected, output_caps, source_facets
+
+
+def _bind_layer_execution_facet_groups(
+    source: NativeLayerCoreSource,
+    owners: list[int],
+    protected: list[bool],
+    sources: list[tuple[int, ...]],
+    components: list[int],
+    /,
+) -> tuple[
+    tuple[tuple[int, bool, int], ...],
+    list[int],
+    tuple[str, ...],
+    tuple[str, ...],
+    tuple[tuple[str, ...], ...],
+    list[set[int]],
+]:
+    """Assign native facet IDs without merging protected and refinable triangle sources."""
+    # Facet groups must not mix protected and refinable triangles.
+    groups: dict[tuple[int, bool, int], int] = {}
+    polygon_facets: list[int] = []
+    for output_row, (facet, guard, ancestry) in enumerate(
+        zip(owners, protected, sources, strict=True)
+    ):
+        discriminator = (
+            output_row + 1 if guard else (-min(ancestry) - 1 if len(ancestry) > 1 else 0)
+        )
+        if source.noncap_refinement == "conforming" and not guard:
+            representative = components[output_row]
+            key = (owners[representative], False, -representative - 1)
+        else:
+            key = (facet, guard, discriminator)
+        if key not in groups:
+            groups[key] = len(groups)
+        polygon_facets.append(groups[key])
+    ordered_groups = tuple(groups)
+    facet_ids = tuple(
+        f"execution-{source.binding_id}-facet-{row}" for row in range(len(ordered_groups))
+    )
+    execution_path = ("execution", source.binding_id)
+    facet_paths = (execution_path,) * len(ordered_groups)
+    candidates: list[set[int]] = [set() for _ in ordered_groups]
+    for facet, ancestry in zip(polygon_facets, sources, strict=True):
+        candidates[facet].update(ancestry)
+    return (
+        ordered_groups,
+        polygon_facets,
+        facet_ids,
+        execution_path,
+        facet_paths,
+        candidates,
+    )
+
+
 def build_layer_core_execution(
     source: NativeLayerCoreSource,
     partition: NestedLayerPartition,
@@ -767,37 +868,19 @@ def build_layer_core_execution(
     )
     edge_points = _collect_edge_points(bank.stencils)
 
-    output: list[_Triangle] = []
-    sources: list[tuple[int, ...]] = []
-    owners: list[int] = []
-    protected: list[bool] = []
-    output_caps: list[int] = []
-    source_facets = np.asarray(complex_.polygon_facets, dtype=np.int64)
-    for row, polygon in enumerate(polygons):
-        if row in cap_children:
-            triangles = [(triangle, (row,)) for triangle in cap_children[row]]
-            is_protected = True
-        elif row in seam_polygons:
-            triangles = seam_triangles.get(row, [])
-            is_protected = True
-        elif row in strip_rows:
-            triangles = strips.get(row, [])
-            is_protected = False
-        elif row in top_children:
-            triangles = [(triangle, (row,)) for triangle in top_children[row]]
-            is_protected = False
-        else:
-            triangles = [
-                (triangle, (row,)) for triangle in _split_triangle(polygon, edge_points)
-            ]
-            is_protected = False
-        for triangle, ancestry in triangles:
-            if row in cap_children:
-                output_caps.append(len(output))
-            output.append(triangle)
-            sources.append(ancestry)
-            owners.append(int(source_facets[row]))
-            protected.append(is_protected)
+    output, sources, owners, protected, output_caps, source_facets = (
+        _build_layer_execution_triangle_rows(
+            complex_,
+            polygons,
+            cap_children,
+            seam_polygons,
+            seam_triangles,
+            strip_rows,
+            strips,
+            top_children,
+            edge_points,
+        )
+    )
 
     components = _merge_conforming_coplanar_components(
         source,
@@ -810,32 +893,9 @@ def build_layer_core_execution(
         bank,
     )
 
-    # Facet groups must not mix protected and refinable triangles.
-    groups: dict[tuple[int, bool, int], int] = {}
-    polygon_facets: list[int] = []
-    for output_row, (facet, guard, ancestry) in enumerate(
-        zip(owners, protected, sources, strict=True)
-    ):
-        discriminator = (
-            output_row + 1 if guard else (-min(ancestry) - 1 if len(ancestry) > 1 else 0)
-        )
-        if source.noncap_refinement == "conforming" and not guard:
-            representative = components[output_row]
-            key = (owners[representative], False, -representative - 1)
-        else:
-            key = (facet, guard, discriminator)
-        if key not in groups:
-            groups[key] = len(groups)
-        polygon_facets.append(groups[key])
-    ordered_groups = tuple(groups)
-    facet_ids = tuple(
-        f"execution-{source.binding_id}-facet-{row}" for row in range(len(ordered_groups))
+    ordered_groups, polygon_facets, facet_ids, execution_path, facet_paths, candidates = (
+        _bind_layer_execution_facet_groups(source, owners, protected, sources, components)
     )
-    execution_path = ("execution", source.binding_id)
-    facet_paths = (execution_path,) * len(ordered_groups)
-    candidates: list[set[int]] = [set() for _ in ordered_groups]
-    for facet, ancestry in zip(polygon_facets, sources, strict=True):
-        candidates[facet].update(ancestry)
 
     points = np.asarray(
         [

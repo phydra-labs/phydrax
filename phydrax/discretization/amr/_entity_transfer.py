@@ -197,6 +197,83 @@ def _restriction_routes(
     return source, target, coefficients
 
 
+def _qualify_entity_transfer_routes(
+    coarse: VariablePatchEntityComplex,
+    fine: VariablePatchEntityComplex,
+    dimension: int,
+    raw: Sequence[tuple[SparseCoordinateOperator, SparseCoordinateOperator]],
+    /,
+) -> tuple[list[CompatibleEntityTransfer], list[float], float]:
+    """Qualify the constant, roundtrip, and de Rham actions of the exact routes."""
+    prolongation_matrices = tuple(_scipy_matrix(value[0]) for value in raw)
+    restriction_matrices = tuple(_scipy_matrix(value[1]) for value in raw)
+    commuting_defects: list[float] = []
+    transfers = []
+    tolerance = 1.0e-12
+    for degree, (prolongation, restriction) in enumerate(raw):
+        coarse_active = np.asarray(
+            coarse.complex.entities(degree).active_mask, dtype=np.bool_
+        )
+        fine_active = np.asarray(
+            fine.complex.entities(degree).active_mask, dtype=np.bool_
+        )
+        if degree == 0:
+            constant = prolongation_matrices[degree] @ coarse_active.astype(np.float64)
+            constant_defect = float(
+                np.max(np.abs(constant[fine_active] - 1.0), initial=0.0)
+            )
+        else:
+            constant_defect = 0.0
+        roundtrip = (
+            restriction_matrices[degree] @ prolongation_matrices[degree]
+        ).tocsr() - sp.identity(coarse.capacity[degree], format="csr")
+        supported_coarse = (
+            restriction_matrices[degree].getnnz(axis=1) > 0
+        ) & coarse_active
+        roundtrip_defect = float(
+            np.max(np.abs(roundtrip[supported_coarse].data), initial=0.0)
+        )
+        if degree < dimension:
+            coarse_derivative = (
+                coarse.complex.incidences[degree].scipy_boundary().transpose()
+            )
+            fine_derivative = fine.complex.incidences[degree].scipy_boundary().transpose()
+            commutator = (
+                fine_derivative @ prolongation_matrices[degree]
+                - prolongation_matrices[degree + 1] @ coarse_derivative
+            )
+            commuting_defect = float(np.max(np.abs(commutator.data), initial=0.0))
+        else:
+            commuting_defect = 0.0
+        if degree < dimension:
+            commuting_defects.append(commuting_defect)
+        if max(constant_defect, roundtrip_defect, commuting_defect) > tolerance:
+            raise ValueError(
+                "Variable patch entity transfer failed constant/roundtrip/commuting qualification."
+            )
+        transfer_id = canonical_fingerprint(
+            {
+                "kind": "compatible-variable-patch-entity-transfer",
+                "degree": degree,
+                "prolongation": prolongation.operator_id,
+                "restriction": restriction.operator_id,
+            }
+        )
+        transfers.append(
+            CompatibleEntityTransfer(
+                degree,
+                prolongation,
+                restriction,
+                dual_transpose(prolongation),
+                adjoint(prolongation),
+                constant_defect,
+                roundtrip_defect,
+                transfer_id,
+            )
+        )
+    return transfers, commuting_defects, tolerance
+
+
 @final
 class CompatibleEntityTransferFamily(StrictModule, NonTrainableState):
     """Joint tensor-product transfer satisfying the discrete de Rham commutator."""
@@ -324,76 +401,9 @@ class CompatibleEntityTransferFamily(StrictModule, NonTrainableState):
                 ),
             )
             raw.append((prolongation, restriction))
-        prolongation_matrices = tuple(_scipy_matrix(value[0]) for value in raw)
-        restriction_matrices = tuple(_scipy_matrix(value[1]) for value in raw)
-        commuting_defects: list[float] = []
-        transfers = []
-        tolerance = 1.0e-12
-        for degree, (prolongation, restriction) in enumerate(raw):
-            coarse_active = np.asarray(
-                coarse.complex.entities(degree).active_mask, dtype=np.bool_
-            )
-            fine_active = np.asarray(
-                fine.complex.entities(degree).active_mask, dtype=np.bool_
-            )
-            if degree == 0:
-                constant = prolongation_matrices[degree] @ coarse_active.astype(
-                    np.float64
-                )
-                constant_defect = float(
-                    np.max(np.abs(constant[fine_active] - 1.0), initial=0.0)
-                )
-            else:
-                constant_defect = 0.0
-            roundtrip = (
-                restriction_matrices[degree] @ prolongation_matrices[degree]
-            ).tocsr() - sp.identity(coarse.capacity[degree], format="csr")
-            supported_coarse = (
-                restriction_matrices[degree].getnnz(axis=1) > 0
-            ) & coarse_active
-            roundtrip_defect = float(
-                np.max(np.abs(roundtrip[supported_coarse].data), initial=0.0)
-            )
-            if degree < dimension:
-                coarse_derivative = (
-                    coarse.complex.incidences[degree].scipy_boundary().transpose()
-                )
-                fine_derivative = (
-                    fine.complex.incidences[degree].scipy_boundary().transpose()
-                )
-                commutator = (
-                    fine_derivative @ prolongation_matrices[degree]
-                    - prolongation_matrices[degree + 1] @ coarse_derivative
-                )
-                commuting_defect = float(np.max(np.abs(commutator.data), initial=0.0))
-            else:
-                commuting_defect = 0.0
-            if degree < dimension:
-                commuting_defects.append(commuting_defect)
-            if max(constant_defect, roundtrip_defect, commuting_defect) > tolerance:
-                raise ValueError(
-                    "Variable patch entity transfer failed constant/roundtrip/commuting qualification."
-                )
-            transfer_id = canonical_fingerprint(
-                {
-                    "kind": "compatible-variable-patch-entity-transfer",
-                    "degree": degree,
-                    "prolongation": prolongation.operator_id,
-                    "restriction": restriction.operator_id,
-                }
-            )
-            transfers.append(
-                CompatibleEntityTransfer(
-                    degree,
-                    prolongation,
-                    restriction,
-                    dual_transpose(prolongation),
-                    adjoint(prolongation),
-                    constant_defect,
-                    roundtrip_defect,
-                    transfer_id,
-                )
-            )
+        transfers, commuting_defects, tolerance = _qualify_entity_transfer_routes(
+            coarse, fine, dimension, raw
+        )
         self.coarse = coarse
         self.fine = fine
         self.refinement_ratio = ratio

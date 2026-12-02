@@ -104,7 +104,7 @@ def _gate(artifact: Any, category: Any, name: Any) -> Any:
     return next(value for value in artifact["gates"][category] if value["name"] == name)
 
 
-def test_commercial_flow_qualification_tools_scenario_1() -> None:
+def test_flow_qualification_catalog_preserves_route_and_gate_inventory() -> None:
     assert set(incompressible.ROUTES) == {
         "weighted-pressure",
         "open-pressure",
@@ -193,6 +193,9 @@ def test_commercial_flow_qualification_tools_scenario_1() -> None:
         "reacting-production",
         "learned-chemistry",
     }
+
+
+def test_flow_qualification_candidate_binds_evidence_and_status() -> None:
     definition = incompressible.ROUTES["mac-controller"]
     request = _request(incompressible.CAPABILITY, definition)
     artifact = incompressible.produce_candidate("mac-controller", request)
@@ -230,6 +233,9 @@ def test_commercial_flow_qualification_tools_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="exact SupportTuple"):
         incompressible.produce_candidate("mac-controller", bad_request)
+
+
+def test_flow_qualification_candidate_reports_failed_open_pressure_residual() -> None:
     definition = incompressible.ROUTES["open-pressure"]
     failed_request = _request(incompressible.CAPABILITY, definition)
     failed_request["observations"]["open-pressure-residual"] = False
@@ -301,7 +307,7 @@ def test_serialization_and_metric_identity_are_deterministic_and_content_derived
     assert output_path.read_text().endswith("\n")
 
 
-def test_commercial_flow_qualification_tools_scenario_2() -> None:
+def test_flow_qualification_rejects_inadmissible_timing_measurements() -> None:
     with pytest.raises(ValueError, match="Timing measurements"):
         GateDefinition(
             "wall-clock-seconds",
@@ -319,6 +325,9 @@ def test_commercial_flow_qualification_tools_scenario_2() -> None:
     }
     with pytest.raises(ValueError, match="Timing measurements"):
         incompressible.produce_candidate("weighted-pressure", request)
+
+
+def test_compressible_flow_evidence_cannot_inherit_dns_claim() -> None:
     definition = compressible.ROUTES["smooth-dgsem"]
     request = _request(compressible.CAPABILITY, definition)
     artifact = compressible.produce_candidate("smooth-dgsem", request)
@@ -370,7 +379,7 @@ def test_commercial_flow_qualification_tools_scenario_2() -> None:
             )
 
 
-def test_commercial_flow_qualification_tools_scenario_3() -> None:
+def test_distributed_flow_qualification_refuses_missing_or_unqualified_devices() -> None:
     slab_definition = distributed.ROUTES["slab-roundtrip"]
     absent_request = _request(distributed.CAPABILITY, slab_definition)
     absent = distributed.produce_candidate("slab-roundtrip", absent_request)
@@ -440,11 +449,16 @@ def test_commercial_flow_qualification_tools_scenario_3() -> None:
         in _gate(same_host, "operational", "physical-multi-host")["reason"]
     )
 
+
+def test_reacting_flow_qualification_marks_unavailable_provider_inconclusive() -> None:
     cantera_definition = reacting.ROUTES["cantera-boundary"]
     cantera_request = _request(reacting.CAPABILITY, cantera_definition)
     cantera = reacting.produce_candidate("cantera-boundary", cantera_request)
     assert cantera["status"] == "inconclusive"
     assert _gate(cantera, "operational", "cantera-provider")["outcome"] == "inconclusive"
+
+
+def test_reacting_flow_qualification_binds_observed_resource_evidence() -> None:
     definition = distributed.ROUTES["scale-resource"]
     request = _request(distributed.CAPABILITY, definition)
     context = request["evidence_context"]
@@ -506,6 +520,9 @@ def test_commercial_flow_qualification_tools_scenario_3() -> None:
         raise TypeError("Qualification extra evidence must be a dictionary.")
     assert extra["les_evidence_inherited"] is False
     assert extra["pic_evidence_inherited"] is False
+
+
+def test_reacting_flow_qualification_candidate_binds_gate_artifact_identity() -> None:
     definition = reacting.ROUTES["statistics"]
     request = _request(reacting.CAPABILITY, definition)
     artifact = reacting.produce_candidate("statistics", request)

@@ -460,9 +460,10 @@ class OffResonanceMRIEncodingPlan(StrictModule, NonTrainableState):
         translations: ArrayLike | None = None,
     ) -> None:
         field = np.asarray(off_resonance_hz)
+        sample_times = base.support.sample_times
         if (
             field.shape != base.coils.values.shape[1:]
-            or base.support.sample_times is None
+            or sample_times is None
             or not np.all(np.isfinite(field))
         ):
             raise ValueError(
@@ -477,8 +478,6 @@ class OffResonanceMRIEncodingPlan(StrictModule, NonTrainableState):
             np.isfinite(translation)
         ):
             raise ValueError("translations must be finite with shape (sample_count, 2).")
-        sample_times = base.support.sample_times
-        assert sample_times is not None
         times_seconds = sample_times.values_in(SECOND)
         self.base = base
         self.off_resonance_hz = jnp.asarray(field)

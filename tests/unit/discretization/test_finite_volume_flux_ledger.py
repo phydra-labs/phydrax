@@ -99,7 +99,7 @@ def _integrate(
     )
 
 
-def test_finite_volume_flux_ledger_scenario_1() -> None:
+def test_stage_scatter_uses_owner_outward_signs_and_adds_source_rate() -> None:
     ledger = _stage(
         [[2.0, 3.0], [5.0, 7.0]],
         [[0.5, 1.0], [1.5, 2.0]],
@@ -111,11 +111,19 @@ def test_finite_volume_flux_ledger_scenario_1() -> None:
     )
     assert ledger.units == "content/time"
     assert ledger.blocks[0].units == "content/time"
+
+
+def test_stage_rate_block_schema_contains_no_time_increment() -> None:
     field_names = {field.name for field in fields(ConservationStageFluxRateBlock)}
 
     assert "flux_rate" in field_names
     assert "dt" not in field_names
     assert "time_increment" not in field_names
+
+
+def test_stage_evidence_identity_requires_canonical_policy_and_scalar_integer_version() -> (
+    None
+):
     ledger = _stage(
         [[1.0], [2.0]],
         [[0.0], [0.0]],
@@ -135,6 +143,11 @@ def test_finite_volume_flux_ledger_scenario_1() -> None:
         _stage([[1.0], [2.0]], [[0.0], [0.0]], evidence_version=[1])
     with pytest.raises(TypeError, match="integer dtype"):
         _stage([[1.0], [2.0]], [[0.0], [0.0]], evidence_version=1.0)
+
+
+def test_accepted_ledger_retains_dynamic_temporal_provenance_without_fingerprinting_it() -> (
+    None
+):
     stage = _stage([[1.0], [2.0]], [[0.0], [0.0]])
     field_names = {field.name for field in fields(AcceptedConservationIntegralLedger)}
     assert {"start_time", "end_time", "accepted_step"} <= field_names
@@ -163,6 +176,9 @@ def test_finite_volume_flux_ledger_scenario_1() -> None:
     assert float(first.end_time) == pytest.approx(1.75)
     assert int(first.accepted_step) == 8
     assert first.ledger_id == second.ledger_id
+
+
+def test_accepted_ledger_rejects_nonzero_source_integral_on_inactive_cells() -> None:
     with pytest.raises(Exception, match="exactly zero on inactive cells"):
         AcceptedConservationIntegralLedger(
             (),
@@ -187,6 +203,11 @@ def test_finite_volume_flux_ledger_scenario_1() -> None:
             end_time=jnp.asarray(0.1),
             accepted_step=jnp.asarray(1),
         )
+
+
+def test_accepted_geometry_and_evidence_endpoints_are_retained_and_match_stage_one() -> (
+    None
+):
     stages = tuple(
         _stage(
             [[1.0], [2.0]],
@@ -231,6 +252,9 @@ def test_finite_volume_flux_ledger_scenario_1() -> None:
             start_evidence_version=69,
         )
         jax.block_until_ready(invalid.source_integral)
+
+
+def test_accepted_conservation_sums_use_content_without_measure_division() -> None:
     stage = _stage(
         [[2.0, 3.0], [5.0, 7.0]],
         [[1.0, 2.0], [3.0, 4.0]],
@@ -241,6 +265,11 @@ def test_finite_volume_flux_ledger_scenario_1() -> None:
     np.testing.assert_allclose(source_sum, np.asarray([2.0, 3.0]))
     np.testing.assert_allclose(boundary_outward_sum, np.asarray([2.5, 3.5]))
     np.testing.assert_allclose(net_cell_sum, source_sum - boundary_outward_sum)
+
+
+def test_repeated_semantic_block_kinds_are_allowed_when_ids_and_routes_are_unique() -> (
+    None
+):
     left_patch = ConservationStageFluxRateBlock(
         jnp.asarray([[2.0]]),
         jnp.asarray([0], dtype=jnp.int32),
@@ -494,7 +523,7 @@ def test_accepted_ledger_requires_nonnegative_scalar_integer_step(
         jax.block_until_ready(invalid.source_integral)
 
 
-def test_finite_volume_flux_ledger_scenario_2() -> None:
+def test_ledger_rejects_duplicate_block_ids_and_duplicate_routes() -> None:
     first = ConservationStageFluxRateBlock(
         jnp.ones((1, 1)),
         jnp.asarray([0], dtype=jnp.int32),
@@ -544,6 +573,9 @@ def test_finite_volume_flux_ledger_scenario_2() -> None:
             # ty: ignore[invalid-argument-type]
             **kwargs,
         )
+
+
+def test_ledger_validates_routes_components_masks_and_finiteness() -> None:
     with pytest.raises(TypeError, match="boolean dtype"):
         ConservationStageFluxRateBlock(
             jnp.ones((1, 2)),
@@ -566,10 +598,16 @@ def test_finite_volume_flux_ledger_scenario_2() -> None:
         _stage([[jnp.nan], [0.0]], [[0.0], [0.0]])
     with pytest.raises(Exception, match="finite values"):
         _stage([[0.0], [0.0]], [[jnp.inf], [0.0]])
+
+
+def test_active_cell_mask_is_exact_boolean_and_has_one_entry_per_cell() -> None:
     with pytest.raises(TypeError, match="boolean dtype"):
         _stage([[1.0], [2.0]], [[0.0], [0.0]], active_cell_mask=(1, 1))
     with pytest.raises(ValueError, match="one value per cell"):
         _stage([[1.0], [2.0]], [[0.0], [0.0]], active_cell_mask=(True,))
+
+
+def test_active_face_routes_cannot_own_or_neighbor_an_inactive_cell() -> None:
     with pytest.raises(Exception, match="active route through an inactive cell"):
         _stage(
             [[1.0], [0.0]],
@@ -579,6 +617,9 @@ def test_finite_volume_flux_ledger_scenario_2() -> None:
             neighbor=(1, -1),
             active=(True, False),
         )
+
+
+def test_geometry_versions_are_dynamic_scalar_integers() -> None:
     with pytest.raises(ValueError, match="scalar"):
         _stage([[1.0], [2.0]], [[0.0], [0.0]], geometry_version=[1])
     with pytest.raises(TypeError, match="integer dtype"):
@@ -744,7 +785,7 @@ def test_ssprk33_rejects_invalid_time_increment(dt: Any, message: Any) -> None:
         jax.block_until_ready(invalid.source_integral)
 
 
-def test_finite_volume_flux_ledger_scenario_3() -> None:
+def test_inactive_faces_are_zeroed_before_scatter_and_accepted_integration() -> None:
     stage1 = _stage(
         [[2.0, 4.0], [1000.0, 2000.0]],
         [[0.0, 0.0], [0.0, 0.0]],
@@ -770,6 +811,9 @@ def test_finite_volume_flux_ledger_scenario_3() -> None:
     np.testing.assert_array_equal(stage1.blocks[0].flux_rate[1], np.zeros(2))
     accepted = _integrate(stage1, stage2, stage3, 0.5, start_version=1)
     np.testing.assert_array_equal(accepted.blocks[0].flux_integral[1], np.zeros(2))
+
+
+def test_static_ledger_ids_include_evidence_policy_but_exclude_dynamic_versions() -> None:
     first = _stage(
         [[1.0], [2.0]],
         [[0.0], [0.0]],
@@ -839,6 +883,9 @@ def test_finite_volume_flux_ledger_scenario_3() -> None:
     assert accepted1.ledger_id != changed_policy_accepted.ledger_id
     assert first.blocks[0].rate_block_id != ""
     assert accepted1.blocks[0].integral_block_id != ""
+
+
+def test_empty_block_ledger_derives_concrete_shape_and_is_immutable() -> None:
     ledger = ConservationStageLedger(
         (),
         jnp.asarray([[1.0, 2.0], [3.0, 4.0]]),

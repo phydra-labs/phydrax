@@ -39,7 +39,7 @@ def test_as_array_converts_host_values_once_and_preserves_category_dtypes(
     np.testing.assert_array_equal(matrix, [[1.0, 2.0], [3.0, 4.0]])
 
 
-def test_convert_scenario_1() -> None:
+def test_native_array_conversion_preserves_jax_values_and_constraints() -> None:
     for invalid in ("1.0", b"1.0", {"a": 1.0}, ["a", "b"]):
         with pytest.raises(TypeError):
             # ty: ignore[invalid-argument-type]
@@ -53,6 +53,8 @@ def test_convert_scenario_1() -> None:
     with pytest.raises(TypeError):
         pt.as_array(np.zeros((2,), dtype=np.int32), pt.Float[NodeDim], "integers")
 
+
+def test_native_host_and_device_conversion_refuse_incompatible_input() -> None:
     flags = pt.as_array([True, False], pt.Float64[NodeDim], "flags")
     assert flags.dtype == jnp.float64
     with pytest.raises(TypeError):

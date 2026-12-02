@@ -58,7 +58,7 @@ def _edges() -> tuple[MigrationEdge, MigrationEdge]:
     )
 
 
-def test_migration_registry_scenario_1() -> None:
+def test_registry_migrates_to_current_writer_with_digest_lineage() -> None:
     first, second = _edges()
     registry = CompatibilityRegistry("current-format", (second, first))
 
@@ -74,6 +74,9 @@ def test_migration_registry_scenario_1() -> None:
     )
     assert len(set(report.lineage)) == 3
     assert not report.lossy
+
+
+def test_registry_preserves_existing_lineage_and_requires_continuity() -> None:
     registry = CompatibilityRegistry("current-format", _edges())
     initial = registry.resolve({"value": 7}, source_format_id="source-format")
     ancestor = "0" * 64
@@ -92,6 +95,9 @@ def test_migration_registry_scenario_1() -> None:
             source_format_id="source-format",
             lineage=(ancestor,),
         )
+
+
+def test_registry_rejects_ambiguous_and_unsupported_paths() -> None:
     edges = (
         MigrationEdge("v1", "left", _identity_copy, migration_id="to-left"),
         MigrationEdge("left", "v3", _identity_copy, migration_id="left-current"),
@@ -104,6 +110,9 @@ def test_migration_registry_scenario_1() -> None:
         registry.resolve({"value": 1}, source_format_id="v1")
     with pytest.raises(UnsupportedMigrationError, match="cannot migrate"):
         registry.resolve({"value": 1}, source_format_id="unknown")
+
+
+def test_registry_rejects_cycles_and_outgoing_current_writer_edges() -> None:
     cycle = (
         MigrationEdge("v1", "v2", _identity_copy, migration_id="forward"),
         MigrationEdge("v2", "v1", _identity_copy, migration_id="backward"),
@@ -116,6 +125,9 @@ def test_migration_registry_scenario_1() -> None:
             "v3",
             (MigrationEdge("v3", "v2", _identity_copy, migration_id="reverse-write"),),
         )
+
+
+def test_registry_selects_unique_shortest_path_deterministically() -> None:
     first, second = _edges()
     direct = MigrationEdge(
         "source-format",
@@ -129,6 +141,9 @@ def test_migration_registry_scenario_1() -> None:
 
     assert report.migration_ids == ("direct-value",)
     assert report.output_record == {"payload": 11}
+
+
+def test_registry_identity_is_independent_of_edge_order() -> None:
     first, second = _edges()
 
     left = CompatibilityRegistry("current-format", (first, second))
@@ -136,6 +151,9 @@ def test_migration_registry_scenario_1() -> None:
 
     assert left.registry_id == right.registry_id
     assert left.to_record() == right.to_record()
+
+
+def test_lossy_migration_requires_explicit_authorization() -> None:
     registry = CompatibilityRegistry(
         "v2",
         (
@@ -153,6 +171,9 @@ def test_migration_registry_scenario_1() -> None:
         registry.resolve({"value": 1}, source_format_id="v1")
     report = registry.resolve({"value": 1}, source_format_id="v1", allow_lossy=True)
     assert report.lossy
+
+
+def test_report_reconstruction_and_rollback_select_the_parent_artifact() -> None:
     registry = CompatibilityRegistry("current-format", _edges())
     report = registry.resolve({"value": 19}, source_format_id="source-format")
 
@@ -173,7 +194,7 @@ def test_migration_registry_scenario_1() -> None:
     assert restored.rollback_artifact_id == report.input_digest
 
 
-def test_migration_registry_scenario_2() -> None:
+def test_canonical_load_is_strict_and_rejects_nonfinite_values() -> None:
     registry = CompatibilityRegistry("current-format", _edges())
     request = {
         "format_id": "source-format",
@@ -200,6 +221,9 @@ def test_migration_registry_scenario_2() -> None:
                 }
             )
         )
+
+
+def test_migration_transform_cannot_rewrite_its_input_in_place() -> None:
     registry = CompatibilityRegistry(
         "v2",
         (MigrationEdge("v1", "v2", _mutate_input, migration_id="mutating-transition"),),

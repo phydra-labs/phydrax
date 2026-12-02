@@ -770,41 +770,22 @@ def _dual_hex_source_edge_ancestry(
     return edge_source_ids, parameter_numerators, parameter_denominators
 
 
-@checked
-def extract_volume_hexes(
+def _tetrahedral_dual_vertex_bank(
     source: CellMesh,
     /,
-    *,
-    source_geometry: CellGeometrySpec | None = None,
-) -> DualExtraction:
-    """Partition tetrahedra into vertex-star hexes by explicit dual conversion.
-
-    This is not a general PLC or all-hex solver. Material/source blocks remain
-    distinct in the output. Non-affine coordinate charts are restricted exactly
-    through each parent tetrahedron. Domain coverage, embedding, and source
-    fidelity remain canonical acceptance duties.
-    """
-    if (
-        source.topological_dimension != 3
-        or source.ambient_dimension != 3
-        or not source.blocks
-        or any(
-            not _is_tetrahedron_family(block.cell_kind) or block.cell_count == 0
-            for block in source.blocks
-        )
-    ):
-        raise ValueError(
-            "Dual hex extraction requires a three-dimensional tetrahedral source mesh."
-        )
-    if source_geometry is None:
-        source_geometry = CellGeometrySpec.affine(source)
-    elif not isinstance(source_geometry, CellGeometrySpec):
-        raise TypeError("source_geometry must be a CellGeometrySpec or None.")
-    affine_source = _affine_geometry_matches(source, source_geometry)
-    source_validity = certify_cell_geometry_validity(source_geometry, mesh=source)
-    if source_validity.invalid_count or source_validity.unresolved_count:
-        raise ValueError("Dual hex source tetrahedra must be certified positive.")
-
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    int,
+    int,
+    int,
+    int,
+]:
+    """Construct canonical tetrahedral vertex/edge/face/cell nodes and correctly rounded exact dual barycenters."""
     cells = np.concatenate(
         tuple(np.asarray(block.vertices, dtype=np.int64) for block in source.blocks),
         axis=0,
@@ -896,6 +877,67 @@ def extract_volume_hexes(
         raise ValueError(
             "Native tetrahedral dual extraction returned an invalid cell extent."
         )
+    return (
+        cells,
+        block_offsets,
+        edges,
+        faces,
+        coordinates,
+        hexes,
+        original,
+        edge_count,
+        face_count,
+        cell_count,
+    )
+
+
+@checked
+def extract_volume_hexes(
+    source: CellMesh,
+    /,
+    *,
+    source_geometry: CellGeometrySpec | None = None,
+) -> DualExtraction:
+    """Partition tetrahedra into vertex-star hexes by explicit dual conversion.
+
+    This is not a general PLC or all-hex solver. Material/source blocks remain
+    distinct in the output. Non-affine coordinate charts are restricted exactly
+    through each parent tetrahedron. Domain coverage, embedding, and source
+    fidelity remain canonical acceptance duties.
+    """
+    if (
+        source.topological_dimension != 3
+        or source.ambient_dimension != 3
+        or not source.blocks
+        or any(
+            not _is_tetrahedron_family(block.cell_kind) or block.cell_count == 0
+            for block in source.blocks
+        )
+    ):
+        raise ValueError(
+            "Dual hex extraction requires a three-dimensional tetrahedral source mesh."
+        )
+    if source_geometry is None:
+        source_geometry = CellGeometrySpec.affine(source)
+    elif not isinstance(source_geometry, CellGeometrySpec):
+        raise TypeError("source_geometry must be a CellGeometrySpec or None.")
+    affine_source = _affine_geometry_matches(source, source_geometry)
+    source_validity = certify_cell_geometry_validity(source_geometry, mesh=source)
+    if source_validity.invalid_count or source_validity.unresolved_count:
+        raise ValueError("Dual hex source tetrahedra must be certified positive.")
+
+    (
+        cells,
+        block_offsets,
+        edges,
+        faces,
+        coordinates,
+        hexes,
+        original,
+        edge_count,
+        face_count,
+        cell_count,
+    ) = _tetrahedral_dual_vertex_bank(source)
     if len(source.blocks) == 1:
         target_blocks = (CellBlock("cells", "hexahedron", hexes),)
     else:
@@ -1481,6 +1523,112 @@ def _exact_coordinate_row(values: tuple[object, ...], /) -> tuple[ExactScalar, .
     return tuple(result)
 
 
+def _bind_exact_mapped_grid_lattice(
+    domain: MappedReferenceDomain,
+    root_id: int,
+    root_cell: np.ndarray,
+    root_row: int,
+    counts: tuple[int, int, int],
+    vertex_ids: np.ndarray,
+    edge_lookup: dict[tuple[int, int], int],
+    face_lookup: dict[tuple[int, int, int, int], int],
+    vertex_rows: dict[_RootGridNodeKey, int],
+    vertex_keys: list[_RootGridNodeKey],
+    vertex_root_rows: list[int],
+    vertex_reference_points: list[tuple[Fraction, Fraction, Fraction]],
+    exact_vertex_coordinates: list[tuple[ExactScalar, ...]],
+    /,
+) -> dict[tuple[int, int, int], int]:
+    """Evaluate a root lattice exactly and reconcile shared grid-node keys before issuing children."""
+    lattice: tuple[tuple[int, int, int], ...] = tuple(
+        (first, second, third)
+        for first in range(counts[0] + 1)
+        for second in range(counts[1] + 1)
+        for third in range(counts[2] + 1)
+    )
+    local_points: tuple[tuple[Fraction, Fraction, Fraction], ...] = tuple(
+        (
+            Fraction(index[0], counts[0]),
+            Fraction(index[1], counts[1]),
+            Fraction(index[2], counts[2]),
+        )
+        for index in lattice
+    )
+    raw_exact_points = domain.source_geometry.evaluate_exact(
+        domain.reference_mesh,
+        np.asarray((root_id,), dtype=np.int64),
+        (local_points,),
+    )[0]
+    exact_points = tuple(
+        _exact_coordinate_row(tuple(point)) for point in raw_exact_points
+    )
+    local_rows: dict[tuple[int, int, int], int] = {}
+    for index, point, exact_point in zip(
+        lattice, local_points, exact_points, strict=True
+    ):
+        key = _root_grid_node_key(
+            point,
+            root_cell,
+            root_id,
+            vertex_ids,
+            edge_lookup,
+            face_lookup,
+        )
+        existing = vertex_rows.get(key)
+        if existing is None:
+            existing = len(vertex_keys)
+            vertex_rows[key] = existing
+            vertex_keys.append(key)
+            vertex_root_rows.append(root_row)
+            vertex_reference_points.append(point)
+            exact_vertex_coordinates.append(tuple(exact_point))
+        elif exact_vertex_coordinates[existing] != tuple(exact_point):
+            raise ValueError(
+                "Adjacent mapped root charts disagree on an exact shared grid vertex."
+            )
+        local_rows[index] = existing
+    return local_rows
+
+
+def _record_mapped_grid_source_strata(
+    cell_nodes: tuple[int, ...],
+    reference_cell: tuple[tuple[Fraction, Fraction, Fraction], ...],
+    root_cell: np.ndarray,
+    root_id: int,
+    vertex_ids: np.ndarray,
+    edge_lookup: dict[tuple[int, int], int],
+    face_lookup: dict[tuple[int, int, int, int], int],
+    entity_sources: list[dict[tuple[int, ...], tuple[int, int]]],
+    /,
+) -> None:
+    """Require one exact shared source stratum for every entity of a mapped child."""
+    for dimension in range(4):
+        for local_entity in _HEX_TOPOLOGY.entities[dimension]:
+            target_vertices = tuple(cell_nodes[int(index)] for index in local_entity)
+            key = (
+                (target_vertices[0],)
+                if dimension == 0
+                else tuple(sorted(target_vertices))
+            )
+            if dimension == 3:
+                parent_stratum = (3, root_id)
+            else:
+                parent_stratum = _mapped_reference_stratum(
+                    tuple(reference_cell[int(index)] for index in local_entity),
+                    root_cell,
+                    root_id,
+                    vertex_ids,
+                    edge_lookup,
+                    face_lookup,
+                )
+            previous = entity_sources[dimension].get(key)
+            if previous is not None and previous != parent_stratum:
+                raise ValueError(
+                    "Shared mapped root-grid entities disagree on source stratum ancestry."
+                )
+            entity_sources[dimension][key] = parent_stratum
+
+
 @checked
 def generate_integer_grid_hexes(
     domain: MappedReferenceDomain,
@@ -1560,53 +1708,21 @@ def generate_integer_grid_hexes(
             int(root_axis_counts[root_row, 1]),
             int(root_axis_counts[root_row, 2]),
         )
-        lattice: tuple[tuple[int, int, int], ...] = tuple(
-            (first, second, third)
-            for first in range(counts[0] + 1)
-            for second in range(counts[1] + 1)
-            for third in range(counts[2] + 1)
+        local_rows = _bind_exact_mapped_grid_lattice(
+            domain,
+            root_id,
+            root_cell,
+            root_row,
+            counts,
+            vertex_ids,
+            edge_lookup,
+            face_lookup,
+            vertex_rows,
+            vertex_keys,
+            vertex_root_rows,
+            vertex_reference_points,
+            exact_vertex_coordinates,
         )
-        local_points: tuple[tuple[Fraction, Fraction, Fraction], ...] = tuple(
-            (
-                Fraction(index[0], counts[0]),
-                Fraction(index[1], counts[1]),
-                Fraction(index[2], counts[2]),
-            )
-            for index in lattice
-        )
-        raw_exact_points = domain.source_geometry.evaluate_exact(
-            domain.reference_mesh,
-            np.asarray((root_id,), dtype=np.int64),
-            (local_points,),
-        )[0]
-        exact_points = tuple(
-            _exact_coordinate_row(tuple(point)) for point in raw_exact_points
-        )
-        local_rows: dict[tuple[int, int, int], int] = {}
-        for index, point, exact_point in zip(
-            lattice, local_points, exact_points, strict=True
-        ):
-            key = _root_grid_node_key(
-                point,
-                root_cell,
-                root_id,
-                vertex_ids,
-                edge_lookup,
-                face_lookup,
-            )
-            existing = vertex_rows.get(key)
-            if existing is None:
-                existing = len(vertex_keys)
-                vertex_rows[key] = existing
-                vertex_keys.append(key)
-                vertex_root_rows.append(root_row)
-                vertex_reference_points.append(point)
-                exact_vertex_coordinates.append(tuple(exact_point))
-            elif exact_vertex_coordinates[existing] != tuple(exact_point):
-                raise ValueError(
-                    "Adjacent mapped root charts disagree on an exact shared grid vertex."
-                )
-            local_rows[index] = existing
         for lower_values in product(*(range(value) for value in counts)):
             lower = (
                 int(lower_values[0]),
@@ -1648,33 +1764,16 @@ def generate_integer_grid_hexes(
             block_parent_rows[block_index].append(source_row)
             block_regions[block_index].append(int(root_counts[root_row]))
             block_reference_vertices[block_index].append(reference_cell)
-            for dimension in range(4):
-                for local_entity in _HEX_TOPOLOGY.entities[dimension]:
-                    target_vertices = tuple(
-                        cell_nodes[int(index)] for index in local_entity
-                    )
-                    key = (
-                        (target_vertices[0],)
-                        if dimension == 0
-                        else tuple(sorted(target_vertices))
-                    )
-                    if dimension == 3:
-                        parent_stratum = (3, root_id)
-                    else:
-                        parent_stratum = _mapped_reference_stratum(
-                            tuple(reference_cell[int(index)] for index in local_entity),
-                            root_cell,
-                            root_id,
-                            vertex_ids,
-                            edge_lookup,
-                            face_lookup,
-                        )
-                    previous = entity_sources[dimension].get(key)
-                    if previous is not None and previous != parent_stratum:
-                        raise ValueError(
-                            "Shared mapped root-grid entities disagree on source stratum ancestry."
-                        )
-                    entity_sources[dimension][key] = parent_stratum
+            _record_mapped_grid_source_strata(
+                cell_nodes,
+                reference_cell,
+                root_cell,
+                root_id,
+                vertex_ids,
+                edge_lookup,
+                face_lookup,
+                entity_sources,
+            )
     grid_id = canonical_fingerprint(
         {
             "kind": "mapped-root-integer-grid",
@@ -1833,6 +1932,137 @@ def _two_thirds_power_lower(value: float, /) -> float:
     return result
 
 
+def _mapped_jacobian_aspect_upper(
+    jacobian: tuple[tuple[Expression, ...], ...],
+    bounds: tuple[tuple[tuple[Fraction, Fraction], ...], ...],
+    center: tuple[Fraction, Fraction, Fraction],
+    identity: tuple[tuple[Fraction, ...], ...],
+    /,
+) -> float:
+    """Transport outward interval Gram bounds through exact represented left and right rotations."""
+    center_jacobian = np.asarray(
+        [
+            [
+                float(evaluate_expression(jacobian[physical][axis], center))
+                for axis in range(3)
+            ]
+            for physical in range(3)
+        ],
+        dtype=np.float64,
+    )
+    left, _, right = np.linalg.svd(center_jacobian, full_matrices=False)
+    left_rotation = tuple(
+        tuple(Fraction.from_float(float(left[column, row])) for column in range(3))
+        for row in range(3)
+    )
+    right_rotation = tuple(
+        tuple(Fraction.from_float(float(right[column, row])) for column in range(3))
+        for row in range(3)
+    )
+    inverse_left = solve_exact(left_rotation, [list(row) for row in identity])
+    inverse_right = solve_exact(right_rotation, [list(row) for row in identity])
+    left_bounds: list[tuple[tuple[Fraction, Fraction], ...]] = []
+    for output_axis in range(3):
+        row_bounds = []
+        for reference_axis in range(3):
+            lower = Fraction(0)
+            upper = Fraction(0)
+            for physical_axis in range(3):
+                coefficient = left_rotation[output_axis][physical_axis]
+                interval_lower, interval_upper = bounds[physical_axis][reference_axis]
+                if coefficient >= 0:
+                    lower += coefficient * interval_lower
+                    upper += coefficient * interval_upper
+                else:
+                    lower += coefficient * interval_upper
+                    upper += coefficient * interval_lower
+            row_bounds.append((lower, upper))
+        left_bounds.append(tuple(row_bounds))
+    rotated_bounds: list[tuple[tuple[Fraction, Fraction], ...]] = []
+    for output_axis in range(3):
+        row_bounds = []
+        for output_reference_axis in range(3):
+            lower = Fraction(0)
+            upper = Fraction(0)
+            for source_reference_axis in range(3):
+                coefficient = right_rotation[source_reference_axis][output_reference_axis]
+                interval_lower, interval_upper = left_bounds[output_axis][
+                    source_reference_axis
+                ]
+                if coefficient >= 0:
+                    lower += coefficient * interval_lower
+                    upper += coefficient * interval_upper
+                else:
+                    lower += coefficient * interval_upper
+                    upper += coefficient * interval_lower
+            row_bounds.append((lower, upper))
+        rotated_bounds.append(tuple(row_bounds))
+    eigen_lower, eigen_upper = _interval_gram_bounds(tuple(rotated_bounds))
+    left_norm_upper = _matrix_norm_squared_upper(left_rotation)
+    right_norm_upper = _matrix_norm_squared_upper(right_rotation)
+    inverse_left_norm_upper = _matrix_norm_squared_upper(
+        tuple(tuple(value for value in row) for row in inverse_left)
+    )
+    inverse_right_norm_upper = _matrix_norm_squared_upper(
+        tuple(tuple(value for value in row) for row in inverse_right)
+    )
+    if (
+        eigen_lower <= 0
+        or eigen_upper <= 0
+        or left_norm_upper <= 0
+        or right_norm_upper <= 0
+        or inverse_left_norm_upper <= 0
+        or inverse_right_norm_upper <= 0
+    ):
+        raise ValueError(
+            "Mapped root-cell metric lacks a positive certified singular-value bound."
+        )
+    minimum_eigenvalue = float(np.nextafter(float(eigen_lower), -np.inf))
+    maximum_eigenvalue = float(np.nextafter(float(eigen_upper), np.inf))
+    if minimum_eigenvalue <= 0.0:
+        raise ValueError(
+            "Mapped root-cell metric lacks a positive certified singular-value bound."
+        )
+    minimum_rotated = float(
+        np.nextafter(math.sqrt(np.nextafter(minimum_eigenvalue, -np.inf)), -np.inf)
+    )
+    maximum_rotated = float(np.nextafter(math.sqrt(maximum_eigenvalue), np.inf))
+    left_op_upper = float(
+        np.nextafter(
+            math.sqrt(float(np.nextafter(float(left_norm_upper), np.inf))), np.inf
+        )
+    )
+    right_op_upper = float(
+        np.nextafter(
+            math.sqrt(float(np.nextafter(float(right_norm_upper), np.inf))),
+            np.inf,
+        )
+    )
+    inverse_left_op_upper = float(
+        np.nextafter(
+            math.sqrt(float(np.nextafter(float(inverse_left_norm_upper), np.inf))),
+            np.inf,
+        )
+    )
+    inverse_right_op_upper = float(
+        np.nextafter(
+            math.sqrt(float(np.nextafter(float(inverse_right_norm_upper), np.inf))),
+            np.inf,
+        )
+    )
+    minimum_denominator = float(np.nextafter(left_op_upper * right_op_upper, np.inf))
+    maximum_multiplier = float(
+        np.nextafter(inverse_left_op_upper * inverse_right_op_upper, np.inf)
+    )
+    minimum_singular = float(np.nextafter(minimum_rotated / minimum_denominator, -np.inf))
+    maximum_singular = float(np.nextafter(maximum_rotated * maximum_multiplier, np.inf))
+    if minimum_singular <= 0.0 or not math.isfinite(maximum_singular):
+        raise ValueError(
+            "Mapped root-cell metric lacks a positive certified singular-value bound."
+        )
+    return float(np.nextafter(maximum_singular / minimum_singular, np.inf))
+
+
 def _mapped_root_quality(
     mesh: CellMesh, geometry: CellGeometrySpec, /
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -1955,151 +2185,10 @@ def _mapped_root_quality(
             mean_lower = float(
                 np.nextafter(mean_numerator_lower / frobenius_squared_upper, -np.inf)
             )
-            center_jacobian = np.asarray(
-                [
-                    [
-                        float(evaluate_expression(jacobian[physical][axis], center))
-                        for axis in range(3)
-                    ]
-                    for physical in range(3)
-                ],
-                dtype=np.float64,
-            )
-            left, _, right = np.linalg.svd(center_jacobian, full_matrices=False)
-            left_rotation = tuple(
-                tuple(
-                    Fraction.from_float(float(left[column, row])) for column in range(3)
-                )
-                for row in range(3)
-            )
-            right_rotation = tuple(
-                tuple(
-                    Fraction.from_float(float(right[column, row])) for column in range(3)
-                )
-                for row in range(3)
-            )
-            inverse_left = solve_exact(left_rotation, [list(row) for row in identity])
-            inverse_right = solve_exact(right_rotation, [list(row) for row in identity])
-            left_bounds: list[tuple[tuple[Fraction, Fraction], ...]] = []
-            for output_axis in range(3):
-                row_bounds = []
-                for reference_axis in range(3):
-                    lower = Fraction(0)
-                    upper = Fraction(0)
-                    for physical_axis in range(3):
-                        coefficient = left_rotation[output_axis][physical_axis]
-                        interval_lower, interval_upper = bounds[physical_axis][
-                            reference_axis
-                        ]
-                        if coefficient >= 0:
-                            lower += coefficient * interval_lower
-                            upper += coefficient * interval_upper
-                        else:
-                            lower += coefficient * interval_upper
-                            upper += coefficient * interval_lower
-                    row_bounds.append((lower, upper))
-                left_bounds.append(tuple(row_bounds))
-            rotated_bounds: list[tuple[tuple[Fraction, Fraction], ...]] = []
-            for output_axis in range(3):
-                row_bounds = []
-                for output_reference_axis in range(3):
-                    lower = Fraction(0)
-                    upper = Fraction(0)
-                    for source_reference_axis in range(3):
-                        coefficient = right_rotation[source_reference_axis][
-                            output_reference_axis
-                        ]
-                        interval_lower, interval_upper = left_bounds[output_axis][
-                            source_reference_axis
-                        ]
-                        if coefficient >= 0:
-                            lower += coefficient * interval_lower
-                            upper += coefficient * interval_upper
-                        else:
-                            lower += coefficient * interval_upper
-                            upper += coefficient * interval_lower
-                    row_bounds.append((lower, upper))
-                rotated_bounds.append(tuple(row_bounds))
-            eigen_lower, eigen_upper = _interval_gram_bounds(tuple(rotated_bounds))
-            left_norm_upper = _matrix_norm_squared_upper(left_rotation)
-            right_norm_upper = _matrix_norm_squared_upper(right_rotation)
-            inverse_left_norm_upper = _matrix_norm_squared_upper(
-                tuple(tuple(value for value in row) for row in inverse_left)
-            )
-            inverse_right_norm_upper = _matrix_norm_squared_upper(
-                tuple(tuple(value for value in row) for row in inverse_right)
-            )
-            if (
-                eigen_lower <= 0
-                or eigen_upper <= 0
-                or left_norm_upper <= 0
-                or right_norm_upper <= 0
-                or inverse_left_norm_upper <= 0
-                or inverse_right_norm_upper <= 0
-            ):
-                raise ValueError(
-                    "Mapped root-cell metric lacks a positive certified singular-value bound."
-                )
-            minimum_eigenvalue = float(np.nextafter(float(eigen_lower), -np.inf))
-            maximum_eigenvalue = float(np.nextafter(float(eigen_upper), np.inf))
-            if minimum_eigenvalue <= 0.0:
-                raise ValueError(
-                    "Mapped root-cell metric lacks a positive certified singular-value bound."
-                )
-            minimum_rotated = float(
-                np.nextafter(
-                    math.sqrt(np.nextafter(minimum_eigenvalue, -np.inf)), -np.inf
-                )
-            )
-            maximum_rotated = float(np.nextafter(math.sqrt(maximum_eigenvalue), np.inf))
-            left_op_upper = float(
-                np.nextafter(
-                    math.sqrt(float(np.nextafter(float(left_norm_upper), np.inf))), np.inf
-                )
-            )
-            right_op_upper = float(
-                np.nextafter(
-                    math.sqrt(float(np.nextafter(float(right_norm_upper), np.inf))),
-                    np.inf,
-                )
-            )
-            inverse_left_op_upper = float(
-                np.nextafter(
-                    math.sqrt(
-                        float(np.nextafter(float(inverse_left_norm_upper), np.inf))
-                    ),
-                    np.inf,
-                )
-            )
-            inverse_right_op_upper = float(
-                np.nextafter(
-                    math.sqrt(
-                        float(np.nextafter(float(inverse_right_norm_upper), np.inf))
-                    ),
-                    np.inf,
-                )
-            )
-            minimum_denominator = float(
-                np.nextafter(left_op_upper * right_op_upper, np.inf)
-            )
-            maximum_multiplier = float(
-                np.nextafter(inverse_left_op_upper * inverse_right_op_upper, np.inf)
-            )
-            minimum_singular = float(
-                np.nextafter(minimum_rotated / minimum_denominator, -np.inf)
-            )
-            maximum_singular = float(
-                np.nextafter(maximum_rotated * maximum_multiplier, np.inf)
-            )
-            if minimum_singular <= 0.0 or not math.isfinite(maximum_singular):
-                raise ValueError(
-                    "Mapped root-cell metric lacks a positive certified singular-value bound."
-                )
+            aspect = _mapped_jacobian_aspect_upper(jacobian, bounds, center, identity)
             scaled_values.append(scaled_lower)
             mean_values.append(mean_lower)
-            aspect_values.append(
-                float(np.nextafter(maximum_singular / minimum_singular, np.inf))
-            )
+            aspect_values.append(aspect)
     return (
         np.asarray(scaled_values, dtype=np.float64),
         np.asarray(mean_values, dtype=np.float64),
@@ -2138,105 +2227,15 @@ def _target_entity_rows(mesh: CellMesh, dimension: int, /) -> np.ndarray:
     )
 
 
-@checked
-def realize_mapped_grid_hexes(
+def _compose_mapped_grid_geometry(
     grid: _MappedRootIntegerGrid,
     domain: MappedReferenceDomain,
     frame: PreparedSourceHexFrame,
-    schedule: _NativeHexGridSchedule,
+    target: CellMesh,
+    source_vertex_ids: np.ndarray,
     /,
-) -> tuple[MappedGridHexConstruction, ComputedCellValidity]:
-    """Compose each integer source-root cell through its exact curved map."""
-    if (
-        grid.domain_id != domain.domain_id
-        or grid.reference_mesh_id != domain.reference_mesh.mesh_id
-        or grid.source_geometry_id != cell_geometry_id(domain.source_geometry)
-        or grid.frame_id != frame.frame_id
-        or grid.schedule_id != schedule.schedule_id
-        or frame.geometry is not domain.source_geometry
-    ):
-        raise ValueError(
-            "Mapped grid realization requires its exact root geometry and frame inputs."
-        )
-    point_count = len(grid.vertex_keys)
-    exact_points: list[tuple[ExactScalar, ...] | None] = [None] * point_count
-    root_ids = np.asarray(frame.root_cell_ids, dtype=np.int64)
-    for root_row in range(root_ids.size):
-        rows = np.flatnonzero(np.asarray(grid.vertex_root_rows) == root_row)
-        if not rows.size:
-            continue
-        parameters = tuple(
-            grid.vertex_reference_points[int(row)] for row in rows.tolist()
-        )
-        evaluated = domain.source_geometry.evaluate_exact(
-            domain.reference_mesh,
-            np.asarray((int(root_ids[root_row]),), dtype=np.int64),
-            (parameters,),
-        )[0]
-        for row, point in zip(rows.tolist(), evaluated, strict=True):
-            exact_points[int(row)] = _exact_coordinate_row(tuple(point))
-    exact_coordinate_rows: list[tuple[ExactScalar, ...]] = []
-    for point in exact_points:
-        if point is None:
-            raise ValueError(
-                "Every mapped grid vertex must retain one exact root-chart owner."
-            )
-        exact_coordinate_rows.append(point)
-    coordinates = np.asarray(
-        [[float(value) for value in point] for point in exact_coordinate_rows],
-        dtype=np.float64,
-    )
-    if not np.all(np.isfinite(coordinates)):
-        raise ValueError("Mapped root-coordinate realization must remain finite.")
-    source_vertex_ids = np.asarray(
-        domain.reference_mesh.vertex_global_ids, dtype=np.int64
-    )
-    added = sum(key[0] != "vertex" for key in grid.vertex_keys)
-    generated_ids = fresh_vertex_global_ids(domain.reference_mesh, added)[
-        source_vertex_ids.size :
-    ]
-    target_vertex_ids: list[int] = []
-    generated_row = 0
-    for key in grid.vertex_keys:
-        if key[0] == "vertex":
-            vertex_id = key[1]
-            if not isinstance(vertex_id, int):
-                raise TypeError("Mapped root vertex keys must retain integer global IDs.")
-            target_vertex_ids.append(vertex_id)
-        elif key[0] in {"edge", "face", "cell"}:
-            target_vertex_ids.append(int(generated_ids[generated_row]))
-            generated_row += 1
-        else:
-            raise ValueError(
-                "Mapped root grid contains an unknown exact vertex key kind."
-            )
-    blocks = tuple(
-        CellBlock(
-            f"mapped:{source_block.name}",
-            "hexahedron",
-            cells,
-            global_ids=identifiers,
-        )
-        for source_block, cells, identifiers in zip(
-            domain.reference_mesh.blocks,
-            grid.block_cells,
-            grid.block_global_ids,
-            strict=True,
-        )
-    )
-    target = CellMesh(
-        coordinates,
-        blocks,
-        vertex_global_ids=np.asarray(target_vertex_ids, dtype=np.int64),
-        numeric_version=canonical_fingerprint(
-            {
-                "kind": "mapped-root-grid-numeric-view",
-                "domain": domain.domain_id,
-                "grid": grid.grid_id,
-                "coordinates": coordinates,
-            }
-        ),
-    )
+) -> tuple[CellGeometrySpec, list[np.ndarray], list[ReferenceCellMapWitnesses]]:
+    """Bind each output cell to its exact root tensor chart, source rows and retained carrier."""
     elements, source_routes, _ = domain.source_geometry.resolve(domain.reference_mesh)
     routes_by_block: dict[str, np.ndarray] = {}
     elements_by_block: dict[str, ScalarCoordinateElement] = {}
@@ -2352,6 +2351,111 @@ def realize_mapped_grid_hexes(
         source_map=restricted_map,
         source_mesh=target if restricted_map is not None else None,
         restriction_source=restriction,
+    )
+    return geometry, source_parent_rows, output_reference_maps
+
+
+@checked
+def realize_mapped_grid_hexes(
+    grid: _MappedRootIntegerGrid,
+    domain: MappedReferenceDomain,
+    frame: PreparedSourceHexFrame,
+    schedule: _NativeHexGridSchedule,
+    /,
+) -> tuple[MappedGridHexConstruction, ComputedCellValidity]:
+    """Compose each integer source-root cell through its exact curved map."""
+    if (
+        grid.domain_id != domain.domain_id
+        or grid.reference_mesh_id != domain.reference_mesh.mesh_id
+        or grid.source_geometry_id != cell_geometry_id(domain.source_geometry)
+        or grid.frame_id != frame.frame_id
+        or grid.schedule_id != schedule.schedule_id
+        or frame.geometry is not domain.source_geometry
+    ):
+        raise ValueError(
+            "Mapped grid realization requires its exact root geometry and frame inputs."
+        )
+    point_count = len(grid.vertex_keys)
+    exact_points: list[tuple[ExactScalar, ...] | None] = [None] * point_count
+    root_ids = np.asarray(frame.root_cell_ids, dtype=np.int64)
+    for root_row in range(root_ids.size):
+        rows = np.flatnonzero(np.asarray(grid.vertex_root_rows) == root_row)
+        if not rows.size:
+            continue
+        parameters = tuple(
+            grid.vertex_reference_points[int(row)] for row in rows.tolist()
+        )
+        evaluated = domain.source_geometry.evaluate_exact(
+            domain.reference_mesh,
+            np.asarray((int(root_ids[root_row]),), dtype=np.int64),
+            (parameters,),
+        )[0]
+        for row, point in zip(rows.tolist(), evaluated, strict=True):
+            exact_points[int(row)] = _exact_coordinate_row(tuple(point))
+    exact_coordinate_rows: list[tuple[ExactScalar, ...]] = []
+    for point in exact_points:
+        if point is None:
+            raise ValueError(
+                "Every mapped grid vertex must retain one exact root-chart owner."
+            )
+        exact_coordinate_rows.append(point)
+    coordinates = np.asarray(
+        [[float(value) for value in point] for point in exact_coordinate_rows],
+        dtype=np.float64,
+    )
+    if not np.all(np.isfinite(coordinates)):
+        raise ValueError("Mapped root-coordinate realization must remain finite.")
+    source_vertex_ids = np.asarray(
+        domain.reference_mesh.vertex_global_ids, dtype=np.int64
+    )
+    added = sum(key[0] != "vertex" for key in grid.vertex_keys)
+    generated_ids = fresh_vertex_global_ids(domain.reference_mesh, added)[
+        source_vertex_ids.size :
+    ]
+    target_vertex_ids: list[int] = []
+    generated_row = 0
+    for key in grid.vertex_keys:
+        if key[0] == "vertex":
+            vertex_id = key[1]
+            if not isinstance(vertex_id, int):
+                raise TypeError("Mapped root vertex keys must retain integer global IDs.")
+            target_vertex_ids.append(vertex_id)
+        elif key[0] in {"edge", "face", "cell"}:
+            target_vertex_ids.append(int(generated_ids[generated_row]))
+            generated_row += 1
+        else:
+            raise ValueError(
+                "Mapped root grid contains an unknown exact vertex key kind."
+            )
+    blocks = tuple(
+        CellBlock(
+            f"mapped:{source_block.name}",
+            "hexahedron",
+            cells,
+            global_ids=identifiers,
+        )
+        for source_block, cells, identifiers in zip(
+            domain.reference_mesh.blocks,
+            grid.block_cells,
+            grid.block_global_ids,
+            strict=True,
+        )
+    )
+    target = CellMesh(
+        coordinates,
+        blocks,
+        vertex_global_ids=np.asarray(target_vertex_ids, dtype=np.int64),
+        numeric_version=canonical_fingerprint(
+            {
+                "kind": "mapped-root-grid-numeric-view",
+                "domain": domain.domain_id,
+                "grid": grid.grid_id,
+                "coordinates": coordinates,
+            }
+        ),
+    )
+    geometry, source_parent_rows, output_reference_maps = _compose_mapped_grid_geometry(
+        grid, domain, frame, target, source_vertex_ids
     )
     computed_validity = ComputedCellValidity(geometry, target, CellValidityPolicy(), None)
     validity = computed_validity.certificate

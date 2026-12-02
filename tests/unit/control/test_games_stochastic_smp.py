@@ -116,7 +116,7 @@ def _evaluate(
     )
 
 
-def test_games_stochastic_smp_scenario_1() -> None:
+def test_game_smp_retains_only_each_players_owned_action_rows() -> None:
     paths = _paths(
         states=[[[0.0], [0.0]]],
         actions=[[[0.0, 0.0]]],
@@ -148,6 +148,9 @@ def test_games_stochastic_smp_scenario_1() -> None:
     assert not result.feedback_claim
     assert not result.feedback_nash_claim
     assert not result.markov_perfect_claim
+
+
+def test_game_smp_preserves_common_private_information_and_cluster_evidence() -> None:
     paths = _paths(
         states=[
             [[0.0], [0.0]],
@@ -196,6 +199,9 @@ def test_games_stochastic_smp_scenario_1() -> None:
     assert result.path_evidence.sample_id == "game-holdout-4"
     assert not result.feedback_claim
     assert not result.markov_perfect_claim
+
+
+def test_zero_empirical_game_smp_residual_does_not_claim_open_loop_nash() -> None:
     for sample_role in ["training", "holdout"]:
         paths = _paths(
             states=[[[0.0], [0.0]], [[0.0], [0.0]]],

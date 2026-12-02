@@ -86,7 +86,7 @@ def test_normalization_is_training_only_invertible_and_persisted(tmp_path: Any) 
     assert "format_version" not in policy.to_dict()
 
 
-def test_operator_training_scenario_1() -> None:
+def test_coordinate_normalization_rescales_explicit_tensor_grid_weights() -> None:
     axes = (
         phx.nn.operator.OperatorAxis("x", jnp.asarray([0.0, 2.0])),
         phx.nn.operator.OperatorAxis("y", jnp.asarray([-3.0, 0.0, 3.0])),
@@ -128,6 +128,9 @@ def test_operator_training_scenario_1() -> None:
     # ty: ignore[invalid-argument-type]
     assert jnp.allclose(restored.function_input("state").quadrature_weights, weights)
     assert normalized.input("state").has_physical_quadrature
+
+
+def test_dataset_splitting_and_variable_cardinality_adapter_are_deterministic() -> None:
     dataset = _dataset(cases=12)
     policy = phx.nn.operator.training.OperatorSplitPolicy(seed=3)
     first = phx.nn.operator.training.split_operator_dataset(dataset, policy=policy)
@@ -173,6 +176,9 @@ def test_operator_training_scenario_1() -> None:
             ]
         ),
     )
+
+
+def test_dataset_preserves_named_multi_query_target_contracts() -> None:
     axis = phx.nn.operator.OperatorAxis("x", jnp.linspace(0.0, 1.0, 3))
     batch = phx.nn.operator.OperatorBatch(
         inputs={
@@ -216,6 +222,9 @@ def test_operator_training_scenario_1() -> None:
     assert selected.targets.field("flux").values.shape == (1, 4, 2)
     assert selected.targets.field("flux").query_name == "flux-query"
     assert selected.targets.field("flux").spec.component_names == ("x", "y")
+
+
+def test_provenance_group_and_chronological_splits_prevent_leakage() -> None:
     base = _dataset(cases=12)
     grouped_provenance = tuple(
         phx.nn.operator.OperatorCaseProvenance(
@@ -654,7 +663,7 @@ def test_checkpoint_binding_tracks_nested_code_of_plain_static_callable(
         load()
 
 
-def test_operator_training_scenario_2() -> None:
+def test_dtype_and_prefetch_loader_apply_explicit_device_policy() -> None:
     dataset = _dataset(cases=8)
     dtype_policy = phx.nn.operator.training.OperatorDTypePolicy(
         parameter_dtype="float32",
@@ -689,6 +698,9 @@ def test_operator_training_scenario_2() -> None:
         leaf.dtype in (jnp.dtype(jnp.float32), jnp.dtype(jnp.complex64))
         for leaf in leaves
     )
+
+
+def test_fit_operator_compiles_accumulates_normalizes_and_composes_losses() -> None:
     dataset = _dataset(cases=8)
     result = phx.nn.operator.training.fit_operator(
         _fit_model(),
@@ -720,6 +732,9 @@ def test_operator_training_scenario_2() -> None:
         for metrics in result.history.train_metrics
     )
     assert jnp.isfinite(result.final_loss)
+
+
+def test_fit_operator_returns_task_bound_physical_operator() -> None:
     dataset = _dataset(cases=4)
     task = phx.nn.operator.OperatorTask(
         "scaled-map",
@@ -793,6 +808,9 @@ def test_operator_training_scenario_2() -> None:
             case_shape=dataset.batch.case_shape,
         ),
     )
+
+
+def test_weighted_masked_accumulation_matches_one_logical_batch() -> None:
     base = _dataset(cases=4)
     dataset = phx.nn.operator.training.OperatorDataset(
         base.batch,
@@ -873,7 +891,7 @@ def _assert_operator_models_close(left: Any, right: Any) -> None:
             assert jnp.allclose(left_leaf, right_leaf, rtol=2e-5, atol=2e-6)
 
 
-def test_operator_training_scenario_3() -> None:
+def test_extreme_log_weights_and_uneven_tail_are_partition_invariant() -> None:
     base = _dataset(cases=3)
     dataset = phx.nn.operator.training.OperatorDataset(
         base.batch,
@@ -911,6 +929,9 @@ def test_operator_training_scenario_3() -> None:
         accumulated.last_execution_model,
     )
     assert jnp.isfinite(accumulated.final_loss)
+
+
+def test_zero_support_window_skips_every_update_lifecycle_transition() -> None:
     base = _dataset(cases=4)
     dataset = phx.nn.operator.training.OperatorDataset(
         base.batch,
@@ -945,6 +966,9 @@ def test_operator_training_scenario_3() -> None:
     assert result.completed_steps == 1
     assert result.progress.microstep == 2
     assert events.count(TrainingIterationKind.UPDATE) == 1
+
+
+def test_accumulation_rejects_nonadditive_operator_reductions() -> None:
     for term in (
         phx.nn.operator.training.SupervisedOperatorLoss(reduction="sum"),
         phx.nn.operator.training.OperatorLossTerm(

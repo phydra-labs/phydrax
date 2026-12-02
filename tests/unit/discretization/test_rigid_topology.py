@@ -92,7 +92,7 @@ def _no_transactions(prepared: Any, state: Any) -> Any:
     )
 
 
-def test_rigid_topology_scenario_1() -> None:
+def test_break_is_one_time_irreversible_and_dissipation_is_monotone() -> None:
     law = BreakableRigidJointLawPlan(
         jnp.asarray([7]),
         jnp.asarray([1.0]),
@@ -131,6 +131,9 @@ def test_rigid_topology_scenario_1() -> None:
     assert repeated.accepted_state.break_step.tolist() == [4]
     assert repeated.accepted_state.break_event_id.tolist() == [0]
     assert repeated.accepted_state.next_event_id == 1
+
+
+def test_unload_arms_high_initial_load_and_reload_crossing_breaks() -> None:
     law = BreakableRigidJointLawPlan(
         jnp.asarray([8]),
         1.0,
@@ -162,6 +165,9 @@ def test_rigid_topology_scenario_1() -> None:
     assert reloaded.successful
     assert reloaded.newly_broken_mask.tolist() == [True]
     assert reloaded.accepted_state.damage.tolist() == [1.0]
+
+
+def test_simultaneous_breaks_are_journaled_in_stable_id_order() -> None:
     prepared = _two_joint_topology()
     state = prepared.initialize_state()
     result = apply_rigid_topology_transactions(
@@ -188,7 +194,7 @@ def test_rigid_topology_scenario_1() -> None:
     assert result.accepted_state.replay_digest != state.replay_digest
 
 
-def test_rigid_topology_scenario_2() -> None:
+def test_event_capacity_overflow_rolls_back_entire_composite() -> None:
     prepared = _two_joint_topology(event_capacity=1)
     state = prepared.initialize_state()
     result = apply_rigid_topology_transactions(
@@ -210,6 +216,9 @@ def test_rigid_topology_scenario_2() -> None:
     assert jnp.array_equal(result.accepted_state.journal.valid, state.journal.valid)
     assert result.accepted_state.replay_digest == state.replay_digest
     assert not jnp.any(result.multiplier_reset_joint_mask)
+
+
+def test_inactive_dual_gauge_and_multiplier_reset_follow_foundation_layout() -> None:
     prepared = _two_joint_topology()
     state = prepared.initialize_state()
     result = apply_rigid_topology_transactions(
@@ -231,6 +240,9 @@ def test_rigid_topology_scenario_2() -> None:
     )
     assert jnp.all(result.dual_gauge.gauge_rhs == 0.0)
     assert result.dual_gauge.finite_evidence
+
+
+def test_predeclared_joint_activation_and_body_successor_transaction() -> None:
     prepared = _two_joint_topology(initial_active=(False, True))
     activation_plan = RigidTopologyPlan(
         prepared.plan.breakable_joints,
@@ -290,7 +302,7 @@ def test_rigid_topology_scenario_2() -> None:
     assert body_result.accepted_state.contact_cache_epoch == 1
 
 
-def test_rigid_topology_scenario_3() -> None:
+def test_prepared_identity_and_replay_digest_are_enforced() -> None:
     prepared = _two_joint_topology()
     alternate = _two_joint_topology(plan_id="different-topology")
     state = prepared.initialize_state()
@@ -325,6 +337,9 @@ def test_rigid_topology_scenario_3() -> None:
     assert jnp.array_equal(
         rejected.accepted_state.joint_state.damage, state.joint_state.damage
     )
+
+
+def test_invalid_derivative_margins_and_runtime_derivatives_are_rejected() -> None:
     with pytest.raises(ValueError, match="derivative margins"):
         BreakableRigidJointLawPlan(
             jnp.asarray([1]), 1.0, 2.0, 1.0, minimum_loading_rate=0.0

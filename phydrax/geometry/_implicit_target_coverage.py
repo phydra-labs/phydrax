@@ -12,7 +12,7 @@ object graphs do not scale with the volume-cell count.
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import Any, TYPE_CHECKING
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -42,41 +42,40 @@ from ._rational import rational_cross, rational_dot, rational_sub
 
 if TYPE_CHECKING:
     from ..discretization._cell_geometry import CellGeometrySpec
-    from ..discretization._cell_mesh import CellMesh
+    from ..discretization._cell_mesh import CellBlock, CellMesh, PolyhedralBlock
     from ._implicit_source_coverage import _SortedIntegerKeys
     from ._source_boundary_records import SourceBoundaryChartWitness
     from .implicit._adaptive_discovery import _FieldEnclosures, AdaptiveImplicitScaffold
 
 
-def prove_implicit_target_coverage(
+type _ImplicitTargetBlock = tuple[
+    int,
+    int,
+    CellBlock | PolyhedralBlock,
+    ScalarCoordinateElement,
+    np.ndarray,
+    tuple[tuple[Fraction, ...], ...],
+    tuple[tuple[int, ...], ...],
+    tuple[int, ...],
+]
+
+
+def _prepare_target_face_incidence(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
     cell_regions: np.ndarray,
-    witness: SourceBoundaryChartWitness,
-    bounds: _FieldEnclosures,
-    source_vertices: np.ndarray,
-    source_face_rows: np.ndarray,
-    triangle_cells: np.ndarray,
-    triangle_roots: np.ndarray,
-    root_keys: _SortedIntegerKeys,
-    scaffold: AdaptiveImplicitScaffold,
+    cell_count: int,
     /,
-) -> None:
-    """Prove complete oriented target/root correspondence without volume objects."""
-    from ._implicit_source_coverage import _SourceTriangles
-
-    cell_count = sum(block.cell_count for block in mesh.blocks)
-    if cell_regions.shape != (cell_count,):
-        raise SourceCoverageUnavailable(
-            "Target boundary extraction failed: cell_regions must align with every target cell.",
-            status="unresolved",
-        )
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, list[_ImplicitTargetBlock], np.ndarray, np.ndarray
+]:
+    """Index oriented reference faces and identify exposed incidence and region seams."""
     elements, routes, _ = geometry.resolve(mesh)
     vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
     cell_ids = np.empty(cell_count, dtype=np.int64)
     offsets = np.empty(cell_count + 1, dtype=np.int64)
     offsets[0] = 0
-    blocks: list[tuple[int, int, Any, Any, np.ndarray, tuple, tuple, tuple]] = []
+    blocks: list[_ImplicitTargetBlock] = []
     cursor = 0
     for block, element, route in zip(mesh.blocks, elements, routes, strict=True):
         if block.cell_kind in ("polygon", "polyhedron"):
@@ -195,8 +194,35 @@ def prove_implicit_target_coverage(
     partners = second[required]
     boundary_order = np.argsort(representatives, kind="stable")
     representatives, partners = representatives[boundary_order], partners[boundary_order]
-    del keys, order, sorted_keys, equal, starts, ends, first, second
-    del paired, required, boundary_order, representative, first_cells
+    return vertex_ids, cell_ids, offsets, blocks, representatives, partners
+
+
+def prove_implicit_target_coverage(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    cell_regions: np.ndarray,
+    witness: SourceBoundaryChartWitness,
+    bounds: _FieldEnclosures,
+    source_vertices: np.ndarray,
+    source_face_rows: np.ndarray,
+    triangle_cells: np.ndarray,
+    triangle_roots: np.ndarray,
+    root_keys: _SortedIntegerKeys,
+    scaffold: AdaptiveImplicitScaffold,
+    /,
+) -> None:
+    """Prove complete oriented target/root correspondence without volume objects."""
+    from ._implicit_source_coverage import _SourceTriangles
+
+    cell_count = sum(block.cell_count for block in mesh.blocks)
+    if cell_regions.shape != (cell_count,):
+        raise SourceCoverageUnavailable(
+            "Target boundary extraction failed: cell_regions must align with every target cell.",
+            status="unresolved",
+        )
+    vertex_ids, cell_ids, offsets, blocks, representatives, partners = (
+        _prepare_target_face_incidence(mesh, geometry, cell_regions, cell_count)
+    )
 
     def face_data(
         face_row: int, *, include_chart: bool = True

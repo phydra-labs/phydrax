@@ -64,8 +64,6 @@ if TYPE_CHECKING:
     from phydrax.graph._partition import GraphPartitionPlan
     from phydrax.linalg._spaces import AbstractVectorSpace
     from phydrax.meshing._boundary_layer import BoundaryLayerMesh, BoundaryLayerPolicy
-    from phydrax.meshing._contracts import SurfaceMeshingSpec, VolumeMeshingSpec
-    from phydrax.meshing._controls import BoundaryLayerControl
     from phydrax.meshing._layer_curving import LayerCurvingConstructionResult
     from phydrax.meshing._layer_curving_records import LayerCurvingSourceEvidence
     from phydrax.meshing._lineage import (
@@ -323,10 +321,23 @@ from phydrax.meshing._certification_schedule import MeshCertificationSchedule
 from phydrax.meshing._contracts import (
     CellFamilyPolicy,
     CellMeshingTarget,
+    MeshQualityTarget,
+    SurfaceMeshingSpec,
     VolumeFillStrategy,
     VolumeMeshingSpec,
 )
-from phydrax.meshing._controls import ProtectedFeature
+from phydrax.meshing._controls import (
+    BoundaryLayerControl,
+    BoundaryLayerRoute,
+    FeatureKind,
+    HoleSeed,
+    LayerSchedule,
+    PatchControl,
+    PeriodicConstraint,
+    ProtectedFeature,
+    RegionControl,
+    RegionSeed,
+)
 from phydrax.meshing._curving import _ExactCoordinateBankMap
 from phydrax.meshing._distribution import MeshDistribution, MeshPartitionKind
 from phydrax.meshing._dual_extraction import _RestrictedCoordinateMap
@@ -357,10 +368,18 @@ from phydrax.meshing._organization import (
     MeshPatch,
     MeshZone,
     RegionBoundaryEvidence,
+    RegionRole,
 )
 from phydrax.meshing._plc_source import PiecewiseLinearComplex
 from phydrax.meshing._result import CellMeshingResult
 from phydrax.meshing._scope import MeshingEntityKind, MeshingScope
+from phydrax.meshing._sizing import (
+    CurvatureSizeControl,
+    SizeCombinationPolicy,
+    SizeCompliancePolicy,
+    SizeControlStrength,
+    UniformSizeControl,
+)
 from phydrax.meshing._surface_envelope import SurfaceEnvelopeSource
 from phydrax.meshing._volume_generation import NativeVolumeSchedule
 from phydrax.meshing.providers._native_implicit import prepare_native_implicit
@@ -2152,85 +2171,12 @@ def _reconstructed_source_archive_fixture() -> tuple[
     return reordered.archive_recipe, reordered
 
 
-def _continuation_composition(
-    contract: SpatialCoordinateContract, /
-) -> tuple[Composition, FiniteElementRestartManifest]:
-    source = _square_model(contract)
-    (
-        volume_chain,
-        volume_root_mesh,
-        volume_root_geometry,
-        volume_refined_mesh,
-        volume_refined_geometry,
-        material_reference,
-        material_deformations,
-    ) = _curved_volume_material_chain()
-    shape = 3
-    vertex_rows = np.arange(shape * shape, dtype=np.int64).reshape((shape, shape))
-    lattice = np.stack(
-        np.meshgrid(np.arange(shape), np.arange(shape), indexing="ij"), axis=-1
-    ).reshape((-1, 2))
-    coordinates = lattice.astype(np.float64) / 2.0
-    representatives = vertex_rows[
-        np.arange(shape)[:, None] % 2, np.arange(shape)[None, :] % 2
-    ].reshape(-1)
-    shifts = np.stack(
-        np.meshgrid(np.arange(shape) // 2, np.arange(shape) // 2, indexing="ij"),
-        axis=-1,
-    ).reshape((-1, 2))
-    triangles = []
-    for i in range(shape - 1):
-        for j in range(shape - 1):
-            a = int(vertex_rows[i, j])
-            b = int(vertex_rows[i + 1, j])
-            c = int(vertex_rows[i + 1, j + 1])
-            d = int(vertex_rows[i, j + 1])
-            triangles.extend(((a, b, c), (a, c, d)))
-    block = CellBlock(
-        "triangles",
-        "triangle",
-        np.asarray(triangles, dtype=np.int32),
-        global_ids=np.arange(500, 508, dtype=np.int64),
-    )
-    lifted = CellMesh(
-        coordinates,
-        (block,),
-        vertex_global_ids=np.arange(shape * shape, dtype=np.int64),
-    )
-    periodic_cell = PeriodicCell(np.eye(2, dtype=np.float64))
-    topology = PeriodicMeshTopology(lifted, periodic_cell, representatives, shifts)
-    mesh = CellMesh(
-        coordinates,
-        (block,),
-        vertex_global_ids=np.arange(shape * shape, dtype=np.int64),
-        periodic_topology=topology,
-    )
-    coordinate_element = RationalComposedCellGeometryElement(
-        lagrange_element("triangle", 1),
-        "triangle",
-        (
-            RationalPolynomial({(1, 0): Fraction(1, 3)}, {(0, 0): Fraction(1, 3)}),
-            RationalPolynomial({(0, 1): Fraction(1, 3)}, {(0, 0): Fraction(1, 3)}),
-        ),
-    )
-    geometry = CellGeometrySpec(
-        {block.name: coordinate_element},
-        {block.name: block.vertices},
-        coordinates,
-    )
-    result = certify_cell_mesh(mesh, contract, geometry=geometry)
-    mesh, geometry = result.mesh, result.geometry
-    periodic = mesh.periodic_topology
-    if periodic is None:
-        raise TypeError("Periodic continuation fixture lost its quotient topology.")
-    part = MeshPart("periodic-cell-mesh", result)
-    distribution = MeshDistribution(
-        part,
-        CellPartition(np.zeros((mesh.blocks[0].cell_count,), dtype=np.int32), 1),
-        halo_width=0,
-        partition_kind=MeshPartitionKind.SUPPLIED,
-        partition_provenance="archive-test-owner",
-    )
+def _continuation_fe_restart_manifest(
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    contract: SpatialCoordinateContract,
+    distribution: MeshDistribution,
+) -> tuple[FiniteElementAcceptedState, MaterialTransaction, FiniteElementRestartManifest]:
     scalar_field_spec = FiniteElementFieldSpec(
         "temperature", lagrange_element("triangle", 1)
     )
@@ -2360,92 +2306,27 @@ def _continuation_composition(
             ),
         ),
     )
+    return state, materials, restart_manifest
 
-    source_entry = CompositionEntry(
-        source,
-        entry_id="cad/source",
-        role="topology",
-        owner_id="phydrax.geometry.brep",
-        structure_id=source.geometry.geometry_id,
-        revision_id=source.source_revision,
-        semantics_id="native-source-brep",
-    )
-    mesh_entry = CompositionEntry(
-        mesh,
-        entry_id="mesh/topology",
-        role="topology",
-        owner_id="phydrax.discretization",
-        structure_id=mesh.topology_id,
-        revision_id=mesh.mesh_id,
-        semantics_id="cell-mesh",
-    )
-    geometry_entry = CompositionEntry(
-        geometry,
-        entry_id="mesh/geometry",
-        role="discretization",
-        owner_id="phydrax.discretization",
-        structure_id=geometry.geometry_layout_id,
-        revision_id=mesh.geometry_id,
-        semantics_id="cell-coordinate-map",
-        dependencies=(mesh_entry.binding("structure"),),
-    )
-    result_entry = CompositionEntry(
-        result,
-        entry_id="mesh/result",
-        role="discretization",
-        owner_id="phydrax.meshing",
-        structure_id=mesh.topology_id,
-        revision_id=result.result_id,
-        semantics_id="accepted-cell-meshing-result",
-        dependencies=(
-            mesh_entry.binding("structure"),
-            geometry_entry.binding("structure"),
-        ),
-    )
-    state_entry = CompositionEntry(
-        state,
-        entry_id="solver/state",
-        role="physical-state",
-        owner_id="phydrax.solver.finite-element",
-        structure_id=mesh.topology_id,
-        revision_id=state.accepted_id,
-        semantics_id="accepted-fe-state",
-        dependencies=(
-            mesh_entry.binding("structure"),
-            geometry_entry.binding("structure"),
-            result_entry.binding("revision"),
-        ),
-    )
-    material_entry = CompositionEntry(
-        materials,
-        entry_id="solver/materials",
-        role="model-state",
-        owner_id="phydrax.equations.material",
-        structure_id=materials.layout_id,
-        revision_id=materials.transaction_id,
-        semantics_id="constitutive-material-state",
-        dependencies=(state_entry.binding("structure"),),
-    )
-    periodic_entry = CompositionEntry(
-        periodic,
-        entry_id="mesh/periodicity",
-        role="topology",
-        owner_id="phydrax.discretization",
-        structure_id=periodic.periodic_topology_id,
-        revision_id=periodic.periodic_topology_id,
-        semantics_id="periodic-mesh-quotient",
-        dependencies=(mesh_entry.binding("structure"),),
-    )
-    distribution_entry = CompositionEntry(
-        distribution,
-        entry_id="mesh/distribution",
-        role="discretization",
-        owner_id="phydrax.meshing",
-        structure_id=distribution.part.part_id,
-        revision_id=distribution.distribution_id,
-        semantics_id="distributed-mesh-ownership",
-        dependencies=(result_entry.binding("revision"),),
-    )
+
+def _continuation_material_entries(
+    volume_root_mesh: CellMesh,
+    volume_root_geometry: CellGeometrySpec,
+    volume_refined_mesh: CellMesh,
+    volume_refined_geometry: CellGeometrySpec,
+    material_reference: MaterialReferenceDeclaration,
+    material_deformations: tuple[VolumeMaterialDeformation, ...],
+    volume_chain: VolumeMaterialChain,
+) -> tuple[
+    CompositionEntry,
+    CompositionEntry,
+    CompositionEntry,
+    CompositionEntry,
+    CompositionEntry,
+    CompositionEntry,
+    CompositionEntry,
+    CompositionEntry,
+]:
     volume_root_mesh_entry = CompositionEntry(
         volume_root_mesh,
         entry_id="material/root-mesh",
@@ -2566,6 +2447,213 @@ def _continuation_composition(
             refinement_deformation_entry.binding("revision"),
             coarsening_deformation_entry.binding("revision"),
         ),
+    )
+    return (
+        volume_root_mesh_entry,
+        volume_root_geometry_entry,
+        volume_refined_mesh_entry,
+        volume_refined_geometry_entry,
+        material_reference_entry,
+        refinement_deformation_entry,
+        coarsening_deformation_entry,
+        volume_chain_entry,
+    )
+
+
+def _continuation_periodic_mesh(
+    contract: SpatialCoordinateContract,
+) -> tuple[
+    CellMesh, CellGeometrySpec, CellMeshingResult, PeriodicMeshTopology, MeshDistribution
+]:
+    shape = 3
+    vertex_rows = np.arange(shape * shape, dtype=np.int64).reshape((shape, shape))
+    lattice = np.stack(
+        np.meshgrid(np.arange(shape), np.arange(shape), indexing="ij"), axis=-1
+    ).reshape((-1, 2))
+    coordinates = lattice.astype(np.float64) / 2.0
+    representatives = vertex_rows[
+        np.arange(shape)[:, None] % 2, np.arange(shape)[None, :] % 2
+    ].reshape(-1)
+    shifts = np.stack(
+        np.meshgrid(np.arange(shape) // 2, np.arange(shape) // 2, indexing="ij"),
+        axis=-1,
+    ).reshape((-1, 2))
+    triangles = []
+    for i in range(shape - 1):
+        for j in range(shape - 1):
+            a = int(vertex_rows[i, j])
+            b = int(vertex_rows[i + 1, j])
+            c = int(vertex_rows[i + 1, j + 1])
+            d = int(vertex_rows[i, j + 1])
+            triangles.extend(((a, b, c), (a, c, d)))
+    block = CellBlock(
+        "triangles",
+        "triangle",
+        np.asarray(triangles, dtype=np.int32),
+        global_ids=np.arange(500, 508, dtype=np.int64),
+    )
+    lifted = CellMesh(
+        coordinates,
+        (block,),
+        vertex_global_ids=np.arange(shape * shape, dtype=np.int64),
+    )
+    periodic_cell = PeriodicCell(np.eye(2, dtype=np.float64))
+    topology = PeriodicMeshTopology(lifted, periodic_cell, representatives, shifts)
+    mesh = CellMesh(
+        coordinates,
+        (block,),
+        vertex_global_ids=np.arange(shape * shape, dtype=np.int64),
+        periodic_topology=topology,
+    )
+    coordinate_element = RationalComposedCellGeometryElement(
+        lagrange_element("triangle", 1),
+        "triangle",
+        (
+            RationalPolynomial({(1, 0): Fraction(1, 3)}, {(0, 0): Fraction(1, 3)}),
+            RationalPolynomial({(0, 1): Fraction(1, 3)}, {(0, 0): Fraction(1, 3)}),
+        ),
+    )
+    geometry = CellGeometrySpec(
+        {block.name: coordinate_element},
+        {block.name: block.vertices},
+        coordinates,
+    )
+    result = certify_cell_mesh(mesh, contract, geometry=geometry)
+    mesh, geometry = result.mesh, result.geometry
+    periodic = mesh.periodic_topology
+    if periodic is None:
+        raise TypeError("Periodic continuation fixture lost its quotient topology.")
+    part = MeshPart("periodic-cell-mesh", result)
+    distribution = MeshDistribution(
+        part,
+        CellPartition(np.zeros((mesh.blocks[0].cell_count,), dtype=np.int32), 1),
+        halo_width=0,
+        partition_kind=MeshPartitionKind.SUPPLIED,
+        partition_provenance="archive-test-owner",
+    )
+    return mesh, geometry, result, periodic, distribution
+
+
+def _continuation_composition(
+    contract: SpatialCoordinateContract, /
+) -> tuple[Composition, FiniteElementRestartManifest]:
+    source = _square_model(contract)
+    (
+        volume_chain,
+        volume_root_mesh,
+        volume_root_geometry,
+        volume_refined_mesh,
+        volume_refined_geometry,
+        material_reference,
+        material_deformations,
+    ) = _curved_volume_material_chain()
+    mesh, geometry, result, periodic, distribution = _continuation_periodic_mesh(contract)
+    state, materials, restart_manifest = _continuation_fe_restart_manifest(
+        mesh, geometry, contract, distribution
+    )
+
+    source_entry = CompositionEntry(
+        source,
+        entry_id="cad/source",
+        role="topology",
+        owner_id="phydrax.geometry.brep",
+        structure_id=source.geometry.geometry_id,
+        revision_id=source.source_revision,
+        semantics_id="native-source-brep",
+    )
+    mesh_entry = CompositionEntry(
+        mesh,
+        entry_id="mesh/topology",
+        role="topology",
+        owner_id="phydrax.discretization",
+        structure_id=mesh.topology_id,
+        revision_id=mesh.mesh_id,
+        semantics_id="cell-mesh",
+    )
+    geometry_entry = CompositionEntry(
+        geometry,
+        entry_id="mesh/geometry",
+        role="discretization",
+        owner_id="phydrax.discretization",
+        structure_id=geometry.geometry_layout_id,
+        revision_id=mesh.geometry_id,
+        semantics_id="cell-coordinate-map",
+        dependencies=(mesh_entry.binding("structure"),),
+    )
+    result_entry = CompositionEntry(
+        result,
+        entry_id="mesh/result",
+        role="discretization",
+        owner_id="phydrax.meshing",
+        structure_id=mesh.topology_id,
+        revision_id=result.result_id,
+        semantics_id="accepted-cell-meshing-result",
+        dependencies=(
+            mesh_entry.binding("structure"),
+            geometry_entry.binding("structure"),
+        ),
+    )
+    state_entry = CompositionEntry(
+        state,
+        entry_id="solver/state",
+        role="physical-state",
+        owner_id="phydrax.solver.finite-element",
+        structure_id=mesh.topology_id,
+        revision_id=state.accepted_id,
+        semantics_id="accepted-fe-state",
+        dependencies=(
+            mesh_entry.binding("structure"),
+            geometry_entry.binding("structure"),
+            result_entry.binding("revision"),
+        ),
+    )
+    material_entry = CompositionEntry(
+        materials,
+        entry_id="solver/materials",
+        role="model-state",
+        owner_id="phydrax.equations.material",
+        structure_id=materials.layout_id,
+        revision_id=materials.transaction_id,
+        semantics_id="constitutive-material-state",
+        dependencies=(state_entry.binding("structure"),),
+    )
+    periodic_entry = CompositionEntry(
+        periodic,
+        entry_id="mesh/periodicity",
+        role="topology",
+        owner_id="phydrax.discretization",
+        structure_id=periodic.periodic_topology_id,
+        revision_id=periodic.periodic_topology_id,
+        semantics_id="periodic-mesh-quotient",
+        dependencies=(mesh_entry.binding("structure"),),
+    )
+    distribution_entry = CompositionEntry(
+        distribution,
+        entry_id="mesh/distribution",
+        role="discretization",
+        owner_id="phydrax.meshing",
+        structure_id=distribution.part.part_id,
+        revision_id=distribution.distribution_id,
+        semantics_id="distributed-mesh-ownership",
+        dependencies=(result_entry.binding("revision"),),
+    )
+    (
+        volume_root_mesh_entry,
+        volume_root_geometry_entry,
+        volume_refined_mesh_entry,
+        volume_refined_geometry_entry,
+        material_reference_entry,
+        refinement_deformation_entry,
+        coarsening_deformation_entry,
+        volume_chain_entry,
+    ) = _continuation_material_entries(
+        volume_root_mesh,
+        volume_root_geometry,
+        volume_refined_mesh,
+        volume_refined_geometry,
+        material_reference,
+        material_deformations,
+        volume_chain,
     )
     composition = Composition(
         (
@@ -4753,13 +4841,10 @@ def _rebuild_reconstructed_triangle_patch(value: object, /) -> object:
     return rebuilt
 
 
-def _rebuild_continuation_value(
-    value: object,
-    /,
-    *,
-    source_mesh: CellMesh | None = None,
-    actual_geometry: CellGeometrySpec | None = None,
-) -> object:
+_UNHANDLED_ARCHIVE_VALUE = object()
+
+
+def _restore_archive_surface_models_and_exact_roots(value: object) -> object:
     if (
         type(value).__module__ == "phydrax.geometry.reconstruction._core"
         and type(value).__name__ == "_ReconstructedTrianglePatch"
@@ -4886,6 +4971,12 @@ def _rebuild_continuation_value(
         if schedule.schedule_id != value.schedule_id:
             raise ValueError("Stored native hex schedule identity changed.")
         return schedule
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_boundary_witnesses(
+    value: object, source_mesh: CellMesh | None
+) -> object:
     if isinstance(value, PiecewiseLinearDomain):
         domain = PiecewiseLinearDomain(
             value.vertices,
@@ -5136,6 +5227,10 @@ def _rebuild_continuation_value(
         if witness.witness_id != value.witness_id:
             raise ValueError("Surface envelope distance witness identity changed.")
         return witness
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_surface_and_implicit_boundary_sources(value: object) -> object:
     if type(value) is SurfaceEnvelopeSourceArchiveRecipe:
         original = _rebuild_continuation_value(value.original)
         contract = _rebuild_continuation_value(value.coordinate_contract)
@@ -5348,6 +5443,10 @@ def _rebuild_continuation_value(
             raise ValueError("Meshing-domain boundary scope identity changed.")
         query.require_current()
         return query
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_meshing_boundary_organization(value: object) -> object:
     if isinstance(value, SurfaceSourceChartsArchiveRecipe):
         from phydrax.meshing._surface_source_archive import restore_surface_source_charts
 
@@ -5525,6 +5624,10 @@ def _rebuild_continuation_value(
         return LineCurve(value.origin, value.direction)
     if isinstance(value, ExactLineCurve):
         return ExactLineCurve(value.first_exact, value.last_exact)
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_native_geometry_and_material_reference(value: object) -> object:
     if isinstance(value, (AbstractCurve, AbstractSurfacePatch, BRepGeometry)):
         from phydrax.interchange._cad_archive import _reconstruct_brep_graph
 
@@ -5625,6 +5728,12 @@ def _rebuild_continuation_value(
         return MaterialReferenceDeclaration.revalidate(
             value, root_mesh, root_geometry, source_map, root_coverage
         )
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_material_transfers_and_validity_policies(
+    value: object, source_mesh: CellMesh | None
+) -> object:
     if isinstance(value, VolumeMaterialDeformation):
         from phydrax.geometry._common_root_volume_overlap import (
             MaterialReferenceVolumeWitness,
@@ -5790,6 +5899,12 @@ def _rebuild_continuation_value(
             source_coverage=source_coverage,
             target_coverage=target_coverage,
         )
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_meshing_certificate(
+    value: object, source_mesh: CellMesh | None, actual_geometry: CellGeometrySpec | None
+) -> object:
     if isinstance(value, CellValidityPolicy):
         policy = CellValidityPolicy(
             relative_determinant_floor=value.relative_determinant_floor,
@@ -5915,6 +6030,12 @@ def _rebuild_continuation_value(
                 "Mesh certification inputs differ from their retained source evidence."
             )
         return inputs
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_meshing_result(
+    value: object, source_mesh: CellMesh | None, actual_geometry: CellGeometrySpec | None
+) -> object:
     if isinstance(value, CellMeshingResult):
         if source_mesh is None:
             mesh, geometry = _rebuild_mesh_geometry_pair(value.mesh, value.geometry)
@@ -6133,6 +6254,12 @@ def _rebuild_continuation_value(
                 "Stored cell meshing result differs from its revalidated owner evidence."
             )
         return result
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_coordinate_map_and_mesh_geometry(
+    value: object, source_mesh: CellMesh | None, actual_geometry: CellGeometrySpec | None
+) -> object:
     if isinstance(value, CellMeshTransition):
         return _rebuild_cell_mesh_transition(value)
     if type(value) is CellMesh:
@@ -6286,6 +6413,10 @@ def _rebuild_continuation_value(
             restriction_source=restriction_source,
             elements=elements,
         )
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _restore_archive_finite_element_and_distributed_state(value: object) -> object:
     if isinstance(value, MaterialSiteId):
         return MaterialSiteId(value.key)
     if isinstance(value, MaterialState):
@@ -6408,6 +6539,50 @@ def _rebuild_continuation_value(
             partition_provenance=value.evidence.provenance,
             partition_feasible=value.evidence.feasible,
         )
+    return _UNHANDLED_ARCHIVE_VALUE
+
+
+def _rebuild_continuation_value(
+    value: object,
+    /,
+    *,
+    source_mesh: CellMesh | None = None,
+    actual_geometry: CellGeometrySpec | None = None,
+) -> object:
+    restored = _restore_archive_surface_models_and_exact_roots(value)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_boundary_witnesses(value, source_mesh)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_surface_and_implicit_boundary_sources(value)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_meshing_boundary_organization(value)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_native_geometry_and_material_reference(value)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_material_transfers_and_validity_policies(
+        value, source_mesh
+    )
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_meshing_certificate(value, source_mesh, actual_geometry)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_meshing_result(value, source_mesh, actual_geometry)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_coordinate_map_and_mesh_geometry(
+        value, source_mesh, actual_geometry
+    )
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
+    restored = _restore_archive_finite_element_and_distributed_state(value)
+    if restored is not _UNHANDLED_ARCHIVE_VALUE:
+        return restored
     if isinstance(value, tuple):
         return tuple(_rebuild_continuation_value(item) for item in value)
     if value is None or isinstance(value, (str, bool, int, float, np.ndarray, jax.Array)):
@@ -6424,10 +6599,17 @@ def _canonical_dependencies(
     return tuple(sorted(dependencies, key=lambda item: (item.entry_id, item.facet)))
 
 
-def _rebuild_composition(value: object, /) -> Composition:
-    if not isinstance(value, Composition):
-        raise TypeError("value must be the Composition root type.")
-    entries = {entry.entry_id: entry for entry in value.entries}
+def _rebuild_material_continuation_values(
+    entries: dict[str, CompositionEntry],
+) -> tuple[
+    CellMesh,
+    CellGeometrySpec,
+    CellMesh,
+    CellGeometrySpec,
+    MaterialReferenceDeclaration,
+    tuple[VolumeMaterialDeformation, ...],
+    VolumeMaterialChain,
+]:
     volume_root_mesh = _rebuild_as(entries["material/root-mesh"].value, CellMesh)
     volume_root_geometry = _rebuild_geometry_for_mesh(
         entries["material/root-geometry"].value, volume_root_mesh
@@ -6600,6 +6782,20 @@ def _rebuild_composition(value: object, /) -> Composition:
         raise ValueError(
             "Curved material chain endpoints differ from the independent composition owners."
         )
+    return (
+        volume_root_mesh,
+        volume_root_geometry,
+        volume_refined_mesh,
+        volume_refined_geometry,
+        material_reference,
+        material_deformations,
+        volume_chain,
+    )
+
+
+def _rebuild_periodic_continuation_mesh(
+    entries: dict[str, CompositionEntry],
+) -> tuple[CellMesh, CellGeometrySpec, CellMeshingResult, PeriodicMeshTopology]:
     mesh, geometry = _rebuild_mesh_geometry_pair(
         entries["mesh/topology"].value,
         entries["mesh/geometry"].value,
@@ -6685,6 +6881,23 @@ def _rebuild_composition(value: object, /) -> Composition:
         != periodic.periodic_topology_id
     ):
         raise ValueError("Composition periodicity entry does not match its mesh result.")
+    return mesh, geometry, result, periodic
+
+
+def _rebuild_composition(value: object, /) -> Composition:
+    if not isinstance(value, Composition):
+        raise TypeError("value must be the Composition root type.")
+    entries = {entry.entry_id: entry for entry in value.entries}
+    (
+        volume_root_mesh,
+        volume_root_geometry,
+        volume_refined_mesh,
+        volume_refined_geometry,
+        material_reference,
+        material_deformations,
+        volume_chain,
+    ) = _rebuild_material_continuation_values(entries)
+    mesh, geometry, result, periodic = _rebuild_periodic_continuation_mesh(entries)
     rebuilt_values = {
         "mesh/result": result,
         "mesh/topology": mesh,
@@ -10230,7 +10443,7 @@ def _read_mapped_reference_boundary_query(
     print("mapped-reference-boundary-query-cold-restored")
 
 
-def _coordinate_map_composition() -> Composition:
+def _power_coordinate_archive_entries() -> tuple[CompositionEntry, ...]:
     points = np.asarray(
         ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
         dtype=np.float64,
@@ -10300,59 +10513,6 @@ def _coordinate_map_composition() -> Composition:
     if type(power_refined_geometry.source_map) is not _RestrictedCoordinateMap:
         raise TypeError(
             "Refined power-map fixture did not retain its restricted map owner."
-        )
-
-    from phydrax.meshing._hex_frame_records import HexFrameIntegerLayout
-    from tests.unit.meshing.test_hex_cut_generation import _simplex_plc_and_fill
-
-    cut_source, cut_fill = _simplex_plc_and_fill()
-    cut_schedule = NativeHexGridSchedule(
-        "frame_grid",
-        minimum_scaled_jacobian=1.0e-8,
-        minimum_mean_ratio=1.0e-8,
-        maximum_aspect_ratio=1.0e8,
-    )
-    axis = tuple(Fraction(value, 4) for value in (-1, 1, 3, 5))
-    frame_layout = HexFrameIntegerLayout(
-        np.asarray(cut_fill.blocks[0].global_ids, dtype=np.int64),
-        np.zeros((cut_fill.blocks[0].cell_count,), dtype=np.int64),
-        np.zeros((cut_fill.blocks[0].cell_count, 3), dtype=np.int64),
-        np.eye(3, dtype=np.float64)[None, :, :],
-        np.zeros((1, 3), dtype=np.float64),
-        ((axis, axis, axis),),
-        np.empty((0, 4), dtype=np.int64),
-        np.empty((0, 3, 3), dtype=np.int64),
-        np.empty((0, 3), dtype=np.int64),
-        np.ones((1,), dtype=np.int8),
-        cut_source.complex_id,
-        cut_fill.mesh_id,
-        cut_fill.topology_id,
-        cut_schedule.schedule_id,
-        "archive-cut-frame",
-    )
-    if not isinstance(frame_layout, _HexFrameIntegerLayout):
-        raise TypeError(
-            "Archive cut fixture must retain its exact frame-layout protocol."
-        )
-    cut_plan = prepare_balanced_cut_grid(
-        cut_source,
-        cut_fill,
-        cut_schedule,
-        0.5,
-        source_id="archive-cut-source",
-        source_revision="archive-cut-r3",
-        frame_layout=frame_layout,
-    )
-    cut_result = generate_balanced_cut_hexes(
-        cut_source,
-        cut_fill,
-        np.asarray((0,), dtype=np.int64),
-        cut_plan,
-        cut_schedule,
-    )
-    if type(cut_result.geometry.source_map) is not _CutCoordinateMap:
-        raise TypeError(
-            "Cut-map archive fixture did not retain the native coordinate map."
         )
 
     power_domain_entry = CompositionEntry(
@@ -10450,6 +10610,72 @@ def _coordinate_map_composition() -> Composition:
             power_geometry_entry.binding("revision"),
         ),
     )
+    return (
+        power_domain_entry,
+        power_carrier_entry,
+        power_mesh_entry,
+        power_geometry_entry,
+        selected_mesh_entry,
+        selected_geometry_entry,
+        power_refined_mesh_entry,
+        power_refined_geometry_entry,
+    )
+
+
+def _cut_coordinate_archive_entries() -> tuple[CompositionEntry, ...]:
+    from phydrax.meshing._hex_frame_records import HexFrameIntegerLayout
+    from tests.unit.meshing.test_hex_cut_generation import _simplex_plc_and_fill
+
+    cut_source, cut_fill = _simplex_plc_and_fill()
+    cut_schedule = NativeHexGridSchedule(
+        "frame_grid",
+        minimum_scaled_jacobian=1.0e-8,
+        minimum_mean_ratio=1.0e-8,
+        maximum_aspect_ratio=1.0e8,
+    )
+    axis = tuple(Fraction(value, 4) for value in (-1, 1, 3, 5))
+    frame_layout = HexFrameIntegerLayout(
+        np.asarray(cut_fill.blocks[0].global_ids, dtype=np.int64),
+        np.zeros((cut_fill.blocks[0].cell_count,), dtype=np.int64),
+        np.zeros((cut_fill.blocks[0].cell_count, 3), dtype=np.int64),
+        np.eye(3, dtype=np.float64)[None, :, :],
+        np.zeros((1, 3), dtype=np.float64),
+        ((axis, axis, axis),),
+        np.empty((0, 4), dtype=np.int64),
+        np.empty((0, 3, 3), dtype=np.int64),
+        np.empty((0, 3), dtype=np.int64),
+        np.ones((1,), dtype=np.int8),
+        cut_source.complex_id,
+        cut_fill.mesh_id,
+        cut_fill.topology_id,
+        cut_schedule.schedule_id,
+        "archive-cut-frame",
+    )
+    if not isinstance(frame_layout, _HexFrameIntegerLayout):
+        raise TypeError(
+            "Archive cut fixture must retain its exact frame-layout protocol."
+        )
+    cut_plan = prepare_balanced_cut_grid(
+        cut_source,
+        cut_fill,
+        cut_schedule,
+        0.5,
+        source_id="archive-cut-source",
+        source_revision="archive-cut-r3",
+        frame_layout=frame_layout,
+    )
+    cut_result = generate_balanced_cut_hexes(
+        cut_source,
+        cut_fill,
+        np.asarray((0,), dtype=np.int64),
+        cut_plan,
+        cut_schedule,
+    )
+    if type(cut_result.geometry.source_map) is not _CutCoordinateMap:
+        raise TypeError(
+            "Cut-map archive fixture did not retain the native coordinate map."
+        )
+
     cut_domain_entry = CompositionEntry(
         cut_source,
         entry_id="cut/domain",
@@ -10492,21 +10718,17 @@ def _coordinate_map_composition() -> Composition:
             cut_mesh_entry.binding("structure"),
         ),
     )
+    return (
+        cut_domain_entry,
+        cut_fill_entry,
+        cut_mesh_entry,
+        cut_geometry_entry,
+    )
+
+
+def _coordinate_map_composition() -> Composition:
     return Composition(
-        (
-            power_domain_entry,
-            power_carrier_entry,
-            power_mesh_entry,
-            power_geometry_entry,
-            selected_mesh_entry,
-            selected_geometry_entry,
-            power_refined_mesh_entry,
-            power_refined_geometry_entry,
-            cut_domain_entry,
-            cut_fill_entry,
-            cut_mesh_entry,
-            cut_geometry_entry,
-        ),
+        (*_power_coordinate_archive_entries(), *_cut_coordinate_archive_entries()),
         boundary_id="native-coordinate-map-continuation",
     )
 
@@ -11622,38 +11844,37 @@ def _read_owner_local_periodic_adaptive_archive(
     print("owner-local-periodic-adaptive-reattached-cold-restored")
 
 
-def _meshing_spec_archive_composition() -> tuple[
-    Composition, SurfaceMeshingSpec, VolumeMeshingSpec, SurfaceMeshingSpec
-]:
-    from phydrax.meshing._contracts import (
-        CellFamilyPolicy,
-        CellMeshingTarget,
-        MeshQualityTarget,
-        SurfaceMeshingSpec,
-        VolumeFillStrategy,
-        VolumeMeshingSpec,
+def _build_planar_archive_specification() -> SurfaceMeshingSpec:
+    planar_source = (
+        "archive-spec-planar-surface",
+        "revision-3",
+        MeshingEntityKind.GEOMETRY,
     )
-    from phydrax.meshing._controls import (
-        BoundaryLayerControl,
-        BoundaryLayerRoute,
-        FeatureKind,
-        HoleSeed,
-        LayerSchedule,
-        PatchControl,
-        PeriodicConstraint,
-        ProtectedFeature,
-        RegionControl,
-        RegionSeed,
+    planar_scope = MeshingScope(
+        *planar_source,
+        2,
+        "planar-faces",
+        np.asarray((300,), dtype=np.int64),
     )
-    from phydrax.meshing._organization import RegionRole
-    from phydrax.meshing._sizing import (
-        CurvatureSizeControl,
-        SizeCombinationPolicy,
-        SizeCompliancePolicy,
-        SizeControlStrength,
-        UniformSizeControl,
+    planar_specification = SurfaceMeshingSpec(
+        CellMeshingTarget(
+            2,
+            2,
+            CellFamilyPolicy(required=("triangle",)),
+        ),
+        planar_scope,
+        planar_embedding=PlanarEmbedding(
+            (0.0, 0.0, 0.0),
+            (1.0, 0.0, 0.0),
+            (0.0, 1.0, 0.0),
+            (0.0, 0.0, 1.0),
+        ),
+        size_controls=(UniformSizeControl(planar_scope, 0.4),),
     )
+    return planar_specification
 
+
+def _build_surface_archive_specification() -> SurfaceMeshingSpec:
     surface_source = ("archive-spec-surface", "revision-1", MeshingEntityKind.GEOMETRY)
     surface_scope = MeshingScope(
         *surface_source,
@@ -11735,7 +11956,10 @@ def _meshing_spec_archive_composition() -> tuple[
         maximum_normal_deviation=0.1,
         quality_target=MeshQualityTarget(minimum_angle=0.2, hard=False),
     )
+    return surface_specification
 
+
+def _build_volume_archive_specification() -> VolumeMeshingSpec:
     volume_source = ("archive-spec-volume", "revision-2", MeshingEntityKind.GEOMETRY)
     volume_boundary_scope = MeshingScope(
         *volume_source,
@@ -11838,33 +12062,17 @@ def _meshing_spec_archive_composition() -> tuple[
         maximum_deviation=0.1,
         deterministic=False,
     )
+    return volume_specification
 
-    planar_source = (
-        "archive-spec-planar-surface",
-        "revision-3",
-        MeshingEntityKind.GEOMETRY,
-    )
-    planar_scope = MeshingScope(
-        *planar_source,
-        2,
-        "planar-faces",
-        np.asarray((300,), dtype=np.int64),
-    )
-    planar_specification = SurfaceMeshingSpec(
-        CellMeshingTarget(
-            2,
-            2,
-            CellFamilyPolicy(required=("triangle",)),
-        ),
-        planar_scope,
-        planar_embedding=PlanarEmbedding(
-            (0.0, 0.0, 0.0),
-            (1.0, 0.0, 0.0),
-            (0.0, 1.0, 0.0),
-            (0.0, 0.0, 1.0),
-        ),
-        size_controls=(UniformSizeControl(planar_scope, 0.4),),
-    )
+
+def _meshing_spec_archive_composition() -> tuple[
+    Composition, SurfaceMeshingSpec, VolumeMeshingSpec, SurfaceMeshingSpec
+]:
+    surface_specification = _build_surface_archive_specification()
+
+    volume_specification = _build_volume_archive_specification()
+
+    planar_specification = _build_planar_archive_specification()
 
     specifications = (
         (
@@ -12838,6 +13046,112 @@ def _read_surface_chart_witness(
     return archived
 
 
+def _finite_element_continuation_expected(
+    continuation: Composition,
+    restart_manifest: FiniteElementRestartManifest,
+) -> dict[str, object]:
+    fe_state = continuation.value("solver/state")
+    fe_ownership = fe_state.field_ownership
+    auxiliary_layouts = restart_manifest.auxiliary_layouts
+    integrator_layouts = restart_manifest.integrator_layouts
+    material_layouts = restart_manifest.material_layouts
+    if (
+        fe_ownership is None
+        or auxiliary_layouts is None
+        or integrator_layouts is None
+        or material_layouts is None
+    ):
+        raise TypeError("FE continuation archive lost explicit state ownership layouts.")
+    restart_integrator_state = dict(restart_manifest.integrator_state)
+    restart_rng_key = restart_integrator_state["rng"]
+    return {
+        "composition_id": continuation.composition_id,
+        "structure_id": continuation.structure_id,
+        "source_revision": continuation.value("cad/source").source_revision,
+        "result_id": continuation.value("mesh/result").result_id,
+        "mesh_id": continuation.value("mesh/topology").mesh_id,
+        "mesh_topology_id": continuation.value("mesh/topology").topology_id,
+        "geometry_layout_id": continuation.value("mesh/geometry").geometry_layout_id,
+        "coordinate_element_id": continuation.value("mesh/geometry")
+        .elements[0]
+        .element_id,
+        "accepted_id": continuation.value("solver/state").accepted_id,
+        "field_layout_ids": [
+            layout.layout_id
+            for layout in continuation.value("solver/state").field_layouts
+        ],
+        "field_spec_ids": [
+            layout.field_spec.field_spec_id
+            for layout in continuation.value("solver/state").field_layouts
+        ],
+        "field_form_identities": [
+            layout.form_identity
+            for layout in continuation.value("solver/state").field_layouts
+        ],
+        "field_storage_kinds": [
+            layout.storage_kind
+            for layout in continuation.value("solver/state").field_layouts
+        ],
+        "field_periodic_quotients": [
+            layout.periodic_quotient
+            for layout in continuation.value("solver/state").field_layouts
+        ],
+        "field_transfer_semantics": [
+            layout.transfer_semantics.value
+            for layout in continuation.value("solver/state").field_layouts
+        ],
+        "field_ownership_ids": [item.ownership_id for item in fe_ownership],
+        "field_dof_keys": [
+            np.asarray(item.dof_keys, dtype=np.int64).tolist() for item in fe_ownership
+        ],
+        "fe_field_values": [np.asarray(item).tolist() for item in fe_state.fields],
+        "restart_auxiliary_names": [name for name, _ in restart_manifest.auxiliary_state],
+        "restart_auxiliary_values": [
+            np.asarray(item).tolist() for _, item in restart_manifest.auxiliary_state
+        ],
+        "restart_integrator_names": [
+            name for name, _ in restart_manifest.integrator_state
+        ],
+        "restart_previous_step": np.asarray(
+            dict(restart_manifest.integrator_state)["previous_step"]
+        ).tolist(),
+        "restart_manifest_id": restart_manifest.manifest_id,
+        "restart_auxiliary_layout_ids": [
+            layout.layout_id for layout in auxiliary_layouts
+        ],
+        "restart_integrator_layout_ids": [
+            layout.layout_id for layout in integrator_layouts
+        ],
+        "restart_material_layout_ids": [layout.layout_id for layout in material_layouts],
+        "restart_rng_implementation": str(jax.random.key_impl(restart_rng_key)),
+        "restart_rng_key_data": np.asarray(
+            jax.random.key_data(restart_rng_key), dtype=np.uint32
+        ).tolist(),
+        "material_id": continuation.value("solver/materials").transaction_id,
+        "periodic_id": continuation.value("mesh/periodicity").periodic_topology_id,
+        "distribution_id": continuation.value("mesh/distribution").distribution_id,
+        "volume_chain_id": continuation.value("material/volume-chain").chain_id,
+        "volume_reference_id": continuation.value(
+            "material/reference-declaration"
+        ).declaration_id,
+        "volume_deformation_ids": [
+            continuation.value("material/refinement-deformation").deformation_id,
+            continuation.value("material/coarsening-deformation").deformation_id,
+        ],
+        "volume_map_ids": [
+            item.map_id for item in continuation.value("material/volume-chain").maps
+        ],
+        "volume_root_mesh_id": continuation.value("material/root-mesh").mesh_id,
+        "volume_root_geometry_id": cell_geometry_id(
+            continuation.value("material/root-geometry")
+        ),
+        "volume_refined_mesh_id": continuation.value("material/refined-mesh").mesh_id,
+        "volume_refined_geometry_id": cell_geometry_id(
+            continuation.value("material/refined-geometry")
+        ),
+    }
+
+
 def _write(directory: Path, /) -> None:
     contract = SpatialCoordinateContract.si()
     sphere = brep_sphere(1.0, coordinate_contract=contract)
@@ -12889,20 +13203,6 @@ def _write(directory: Path, /) -> None:
     write_model_artifact(
         directory / "finite-element-restart.phx", restart_manifest, limits=None
     )
-    fe_state = continuation.value("solver/state")
-    fe_ownership = fe_state.field_ownership
-    auxiliary_layouts = restart_manifest.auxiliary_layouts
-    integrator_layouts = restart_manifest.integrator_layouts
-    material_layouts = restart_manifest.material_layouts
-    if (
-        fe_ownership is None
-        or auxiliary_layouts is None
-        or integrator_layouts is None
-        or material_layouts is None
-    ):
-        raise TypeError("FE continuation archive lost explicit state ownership layouts.")
-    restart_integrator_state = dict(restart_manifest.integrator_state)
-    restart_rng_key = restart_integrator_state["rng"]
     tspline_patch = refined.patches[0]
     if not isinstance(tspline_patch, TSplineSurfacePatch):
         raise TypeError("The exact-transfer fixture must contain a T-spline patch.")
@@ -13025,140 +13325,17 @@ def _write(directory: Path, /) -> None:
                 "source_piece_ids": [
                     list(piece) for piece in source_chart_witness.source_piece_ids
                 ],
-                "continuation": {
-                    "composition_id": continuation.composition_id,
-                    "structure_id": continuation.structure_id,
-                    "source_revision": continuation.value("cad/source").source_revision,
-                    "result_id": continuation.value("mesh/result").result_id,
-                    "mesh_id": continuation.value("mesh/topology").mesh_id,
-                    "mesh_topology_id": continuation.value("mesh/topology").topology_id,
-                    "geometry_layout_id": continuation.value(
-                        "mesh/geometry"
-                    ).geometry_layout_id,
-                    "coordinate_element_id": continuation.value("mesh/geometry")
-                    .elements[0]
-                    .element_id,
-                    "accepted_id": continuation.value("solver/state").accepted_id,
-                    "field_layout_ids": [
-                        layout.layout_id
-                        for layout in continuation.value("solver/state").field_layouts
-                    ],
-                    "field_spec_ids": [
-                        layout.field_spec.field_spec_id
-                        for layout in continuation.value("solver/state").field_layouts
-                    ],
-                    "field_form_identities": [
-                        layout.form_identity
-                        for layout in continuation.value("solver/state").field_layouts
-                    ],
-                    "field_storage_kinds": [
-                        layout.storage_kind
-                        for layout in continuation.value("solver/state").field_layouts
-                    ],
-                    "field_periodic_quotients": [
-                        layout.periodic_quotient
-                        for layout in continuation.value("solver/state").field_layouts
-                    ],
-                    "field_transfer_semantics": [
-                        layout.transfer_semantics.value
-                        for layout in continuation.value("solver/state").field_layouts
-                    ],
-                    "field_ownership_ids": [item.ownership_id for item in fe_ownership],
-                    "field_dof_keys": [
-                        np.asarray(item.dof_keys, dtype=np.int64).tolist()
-                        for item in fe_ownership
-                    ],
-                    "fe_field_values": [
-                        np.asarray(item).tolist() for item in fe_state.fields
-                    ],
-                    "restart_auxiliary_names": [
-                        name for name, _ in restart_manifest.auxiliary_state
-                    ],
-                    "restart_auxiliary_values": [
-                        np.asarray(item).tolist()
-                        for _, item in restart_manifest.auxiliary_state
-                    ],
-                    "restart_integrator_names": [
-                        name for name, _ in restart_manifest.integrator_state
-                    ],
-                    "restart_previous_step": np.asarray(
-                        dict(restart_manifest.integrator_state)["previous_step"]
-                    ).tolist(),
-                    "restart_manifest_id": restart_manifest.manifest_id,
-                    "restart_auxiliary_layout_ids": [
-                        layout.layout_id for layout in auxiliary_layouts
-                    ],
-                    "restart_integrator_layout_ids": [
-                        layout.layout_id for layout in integrator_layouts
-                    ],
-                    "restart_material_layout_ids": [
-                        layout.layout_id for layout in material_layouts
-                    ],
-                    "restart_rng_implementation": str(
-                        jax.random.key_impl(restart_rng_key)
-                    ),
-                    "restart_rng_key_data": np.asarray(
-                        jax.random.key_data(restart_rng_key), dtype=np.uint32
-                    ).tolist(),
-                    "material_id": continuation.value("solver/materials").transaction_id,
-                    "periodic_id": continuation.value(
-                        "mesh/periodicity"
-                    ).periodic_topology_id,
-                    "distribution_id": continuation.value(
-                        "mesh/distribution"
-                    ).distribution_id,
-                    "volume_chain_id": continuation.value(
-                        "material/volume-chain"
-                    ).chain_id,
-                    "volume_reference_id": continuation.value(
-                        "material/reference-declaration"
-                    ).declaration_id,
-                    "volume_deformation_ids": [
-                        continuation.value(
-                            "material/refinement-deformation"
-                        ).deformation_id,
-                        continuation.value(
-                            "material/coarsening-deformation"
-                        ).deformation_id,
-                    ],
-                    "volume_map_ids": [
-                        item.map_id
-                        for item in continuation.value("material/volume-chain").maps
-                    ],
-                    "volume_root_mesh_id": continuation.value(
-                        "material/root-mesh"
-                    ).mesh_id,
-                    "volume_root_geometry_id": cell_geometry_id(
-                        continuation.value("material/root-geometry")
-                    ),
-                    "volume_refined_mesh_id": continuation.value(
-                        "material/refined-mesh"
-                    ).mesh_id,
-                    "volume_refined_geometry_id": cell_geometry_id(
-                        continuation.value("material/refined-geometry")
-                    ),
-                },
+                "continuation": _finite_element_continuation_expected(
+                    continuation, restart_manifest
+                ),
             }
         )
     )
 
 
-def _read_continuation(path: Path, expected: dict[str, object], /) -> None:
-    composition = read_model_artifact(
-        path,
-        expected_type=Composition,
-        restore=_rebuild_composition,
-        limits=None,
-    )
-    restart_manifest = read_model_artifact(
-        path.with_name("finite-element-restart.phx"),
-        expected_type=FiniteElementRestartManifest,
-        restore=FiniteElementRestartManifest.from_stored_fields,
-        limits=None,
-    )
-    assert composition.composition_id == expected["composition_id"]
-    assert composition.structure_id == expected["structure_id"]
-
+def _verify_cold_cad_and_mesh_geometry(
+    composition: Composition, expected: dict[str, object]
+) -> CellMesh:
     source = composition.value("cad/source")
     assert isinstance(source, BRepModel)
     assert source.source_revision == expected["source_revision"]
@@ -13249,7 +13426,14 @@ def _read_continuation(path: Path, expected: dict[str, object], /) -> None:
         np.asarray(routes[0]), np.asarray(mesh.blocks[0].vertices)
     )
     np.testing.assert_array_equal(point[:2], np.asarray(mesh.coordinates)[4])
+    return mesh
 
+
+def _verify_cold_finite_element_state(
+    composition: Composition,
+    expected: dict[str, object],
+    restart_manifest: FiniteElementRestartManifest,
+) -> None:
     state = composition.value("solver/state")
     materials = composition.value("solver/materials")
     assert type(state) is FiniteElementAcceptedState
@@ -13339,27 +13523,10 @@ def _read_continuation(path: Path, expected: dict[str, object], /) -> None:
         np.asarray(materials.state("steel:integration-site:0").trial), (2.75, 3.75)
     )
 
-    periodic = composition.value("mesh/periodicity")
-    assert isinstance(periodic, PeriodicMeshTopology)
-    assert periodic.periodic_topology_id == expected["periodic_id"]
-    assert mesh.periodic_topology is not None
-    assert mesh.periodic_topology.periodic_topology_id == periodic.periodic_topology_id
-    periodic_cell = periodic.cell
-    if not isinstance(periodic_cell, PeriodicCell):
-        raise TypeError("Cold field continuation requires its periodic lattice owner.")
-    wrapped, shifts = periodic_cell.wrap(np.asarray((1.25, -0.25), dtype=np.float64))
-    np.testing.assert_array_equal(np.asarray(wrapped), (0.25, 0.75))
-    np.testing.assert_array_equal(np.asarray(shifts), (1, -1))
 
-    distribution = composition.value("mesh/distribution")
-    assert isinstance(distribution, MeshDistribution)
-    assert distribution.distribution_id == expected["distribution_id"]
-    assert distribution.part.carrier.result_id == expected["result_id"]
-    sample = np.arange(mesh.blocks[0].cell_count, dtype=np.float64) + 10.0
-    np.testing.assert_array_equal(
-        np.asarray(distribution.gather(0, sample)),
-        sample[np.asarray(distribution.owned_rows[0])],
-    )
+def _verify_cold_material_transfer_chain(
+    composition: Composition, expected: dict[str, object]
+) -> None:
     volume_root_mesh = composition.value("material/root-mesh")
     volume_root_geometry = composition.value("material/root-geometry")
     volume_refined_mesh = composition.value("material/refined-mesh")
@@ -13475,149 +13642,57 @@ def _read_continuation(path: Path, expected: dict[str, object], /) -> None:
     )
 
 
-def _read(directory: Path, expected: dict[str, object], /) -> None:
-    if (
-        expected["offset_volume_status"] != "unresolved"
-        or expected["offset_volume_enclosure"] is not None
-    ):
-        raise ValueError("Sphere offset fixture must retain unresolved volume status.")
-    sphere = load_brep_archive(directory / "sphere.phx")
-    assert sphere.source_revision == expected["sphere_revision"]
-    assert sphere.report.origin_revision == expected["sphere_origin"]
-    assert sphere.geometry.geometry_id == expected["sphere_geometry"]
-    assert sphere.tessellation is None
-    assert isinstance(sphere.patches[0], RevolutionSurface)
-    parameters = jnp.asarray(
-        np.mean(np.asarray(sphere.parameter_bounds[0]), axis=0)[None, :],
-        dtype=jnp.float64,
+def _read_continuation(path: Path, expected: dict[str, object], /) -> None:
+    composition = read_model_artifact(
+        path,
+        expected_type=Composition,
+        restore=_rebuild_composition,
+        limits=None,
     )
-    point = np.asarray(
-        sphere.evaluate_face_carrier(jnp.asarray((0,), dtype=jnp.int32), parameters)
-    )[0]
-    np.testing.assert_allclose(np.linalg.norm(point), 1.0, rtol=0.0, atol=2e-14)
-    assert sphere.geometry.curves and sphere.geometry.pcurves
-    tessellated_box = load_brep_archive(directory / "tessellated-box.phx")
-    tessellation = tessellated_box.tessellation
-    if tessellation is None:
-        raise ValueError("Cold B-Rep archive lost its retained tessellation.")
-    witness = tessellation.source_chart_witness
-    stored_tessellation_raw = expected.get("tessellation")
-    if not isinstance(stored_tessellation_raw, dict):
-        raise TypeError(
-            "Cold tessellation evidence must retain its nested metadata object."
-        )
-    stored_tessellation = stored_tessellation_raw
-    assert tessellated_box.source_revision == stored_tessellation["source_revision"]
-    assert tessellation.source_revision == tessellated_box.source_revision
-    assert tessellation.tessellation_id == stored_tessellation["tessellation_id"]
-    assert witness.witness_id == stored_tessellation["source_chart_witness_id"]
-    np.testing.assert_array_equal(
-        np.asarray(tessellation.vertex_global_ids),
-        stored_tessellation["vertex_global_ids"],
+    restart_manifest = read_model_artifact(
+        path.with_name("finite-element-restart.phx"),
+        expected_type=FiniteElementRestartManifest,
+        restore=FiniteElementRestartManifest.from_stored_fields,
+        limits=None,
     )
-    np.testing.assert_array_equal(
-        np.asarray(tessellation.triangle_global_ids),
-        stored_tessellation["triangle_global_ids"],
-    )
-    np.testing.assert_array_equal(
-        np.asarray(tessellation.face_ids), stored_tessellation["face_ids"]
-    )
-    assert len(tessellated_box.patches) == 6
-    np.testing.assert_array_equal(
-        np.unique(np.asarray(tessellation.face_ids)), np.arange(6, dtype=np.int32)
-    )
-    np.testing.assert_array_equal(
-        np.asarray(witness.source_root_cell_ids),
-        stored_tessellation["source_root_cell_ids"],
-    )
-    assert (
-        _surface_root_binding_tokens(witness)
-        == stored_tessellation["root_mesh_cell_bindings"]
-    )
-    assert witness.source_piece_ids == tuple(
-        tuple(row) for row in stored_tessellation["source_piece_ids"]
-    )
-    assert witness.geometry_entity_ids == tuple(
-        stored_tessellation["geometry_entity_ids"]
-    )
-    assert witness.occurrence_paths == tuple(
-        tuple(path) for path in stored_tessellation["occurrence_paths"]
-    )
-    chart_tokens = [
-        [
-            [[int(numerator), int(denominator)] for numerator, denominator in point]
-            for point in triangle
-        ]
-        for triangle in witness.chart_rational_tokens
-    ]
-    assert chart_tokens == stored_tessellation["chart_rational_tokens"]
+    assert composition.composition_id == expected["composition_id"]
+    assert composition.structure_id == expected["structure_id"]
 
-    box = load_brep_archive(directory / "box.phx")
-    placed = load_brep_archive(directory / "placed.phx")
-    assert box.source_revision == expected["box_revision"]
-    assert placed.source_revision == expected["placed_revision"]
-    assert placed.source_revision != box.source_revision
-    bspline_surface = load_brep_archive(directory / "bspline-surface.phx")
-    surface_patch = bspline_surface.patches[0]
-    assert isinstance(surface_patch, BSplineSurfacePatch)
-    assert surface_patch.control_point_ids == ((101, 102), (103, 104))
-    assert surface_patch.exact_control_points == (
-        (
-            (Fraction(0), Fraction(0), Fraction(0)),
-            (Fraction(0), Fraction(1), Fraction(0)),
-        ),
-        (
-            (Fraction(1), Fraction(0), Fraction(0)),
-            (Fraction(1), Fraction(1), Fraction(0)),
-        ),
-    )
-    assert surface_patch.exact_weights == (
-        (Fraction(1), Fraction(1)),
-        (Fraction(1), Fraction(1)),
-    )
-    assert surface_patch.exact_u_knots == (
-        Fraction(0),
-        Fraction(0),
-        Fraction(1),
-        Fraction(1),
-    )
-    assert surface_patch.exact_v_knots == (
-        Fraction(0),
-        Fraction(0),
-        Fraction(1),
-        Fraction(1),
-    )
-    offset_ruled = load_brep_archive(directory / "offset-ruled.phx")
-    ruled_surface = offset_ruled.patches[0]
-    assert isinstance(ruled_surface, RuledSurface)
-    assert isinstance(ruled_surface.first, OffsetCurve)
-    assert ruled_surface.first.distance_exact == Fraction(1, 3)
+    mesh = _verify_cold_cad_and_mesh_geometry(composition, expected)
+
+    _verify_cold_finite_element_state(composition, expected, restart_manifest)
+
+    periodic = composition.value("mesh/periodicity")
+    assert isinstance(periodic, PeriodicMeshTopology)
+    assert periodic.periodic_topology_id == expected["periodic_id"]
+    assert mesh.periodic_topology is not None
+    assert mesh.periodic_topology.periodic_topology_id == periodic.periodic_topology_id
+    periodic_cell = periodic.cell
+    if not isinstance(periodic_cell, PeriodicCell):
+        raise TypeError("Cold field continuation requires its periodic lattice owner.")
+    wrapped, shifts = periodic_cell.wrap(np.asarray((1.25, -0.25), dtype=np.float64))
+    np.testing.assert_array_equal(np.asarray(wrapped), (0.25, 0.75))
+    np.testing.assert_array_equal(np.asarray(shifts), (1, -1))
+
+    distribution = composition.value("mesh/distribution")
+    assert isinstance(distribution, MeshDistribution)
+    assert distribution.distribution_id == expected["distribution_id"]
+    assert distribution.part.carrier.result_id == expected["result_id"]
+    sample = np.arange(mesh.blocks[0].cell_count, dtype=np.float64) + 10.0
     np.testing.assert_array_equal(
-        np.asarray(ruled_surface.first.distance), np.asarray(float(Fraction(1, 3)))
+        np.asarray(distribution.gather(0, sample)),
+        sample[np.asarray(distribution.owned_rows[0])],
     )
-    np.testing.assert_array_equal(
-        np.asarray(ruled_surface.first.direction), np.asarray((0.0, 0.0, 1.0))
-    )
-    np.testing.assert_allclose(
-        np.asarray(ruled_surface.evaluate(jnp.asarray((0.5, 0.5), dtype=jnp.float64))),
-        (0.5, float(Fraction(1, 6)), 0.0),
-        rtol=0.0,
-        atol=1e-15,
-    )
-    mapped = load_brep_archive(directory / "mapped.phx")
-    assert mapped.source_revision == expected["mapped_revision"]
-    mapped_curve = mapped.geometry.curves[0]
-    assert isinstance(mapped_curve, SurfaceMappedCurve)
-    assert isinstance(mapped_curve.surface, PlanePatch)
-    assert isinstance(mapped_curve.pcurve, LineCurve)
-    assert array_tree_fingerprint(mapped_curve.surface) == array_tree_fingerprint(
-        mapped.patches[0]
-    )
-    assert array_tree_fingerprint(mapped_curve.pcurve) == array_tree_fingerprint(
-        mapped.geometry.pcurves[0]
-    )
-    mapped_point = np.asarray(mapped_curve.evaluate(jnp.asarray(0.5, dtype=jnp.float64)))
-    np.testing.assert_array_equal(mapped_point, (0.5, 0.0, 0.0))
+    _verify_cold_material_transfer_chain(composition, expected)
+
+
+def _verify_boolean_and_placed_brep_archives(
+    directory: Path,
+    expected: dict[str, object],
+    box: BRepModel,
+    placed: BRepModel,
+    sphere: BRepModel,
+) -> None:
     boolean_carriers = load_brep_archive(directory / "boolean-carriers.phx")
     assert boolean_carriers.source_revision == expected["boolean_carrier_revision"]
     exact_curve = boolean_carriers.geometry.curves[0]
@@ -13753,6 +13828,71 @@ def _read(directory: Path, expected: dict[str, object], /) -> None:
     }
 
     assert sphere.model_id == expected["offset_source_model_id"]
+
+
+def _verify_brep_tessellation_archive(
+    directory: Path, expected: dict[str, object]
+) -> None:
+    tessellated_box = load_brep_archive(directory / "tessellated-box.phx")
+    tessellation = tessellated_box.tessellation
+    if tessellation is None:
+        raise ValueError("Cold B-Rep archive lost its retained tessellation.")
+    witness = tessellation.source_chart_witness
+    stored_tessellation_raw = expected.get("tessellation")
+    if not isinstance(stored_tessellation_raw, dict):
+        raise TypeError(
+            "Cold tessellation evidence must retain its nested metadata object."
+        )
+    stored_tessellation = stored_tessellation_raw
+    assert tessellated_box.source_revision == stored_tessellation["source_revision"]
+    assert tessellation.source_revision == tessellated_box.source_revision
+    assert tessellation.tessellation_id == stored_tessellation["tessellation_id"]
+    assert witness.witness_id == stored_tessellation["source_chart_witness_id"]
+    np.testing.assert_array_equal(
+        np.asarray(tessellation.vertex_global_ids),
+        stored_tessellation["vertex_global_ids"],
+    )
+    np.testing.assert_array_equal(
+        np.asarray(tessellation.triangle_global_ids),
+        stored_tessellation["triangle_global_ids"],
+    )
+    np.testing.assert_array_equal(
+        np.asarray(tessellation.face_ids), stored_tessellation["face_ids"]
+    )
+    assert len(tessellated_box.patches) == 6
+    np.testing.assert_array_equal(
+        np.unique(np.asarray(tessellation.face_ids)), np.arange(6, dtype=np.int32)
+    )
+    np.testing.assert_array_equal(
+        np.asarray(witness.source_root_cell_ids),
+        stored_tessellation["source_root_cell_ids"],
+    )
+    assert (
+        _surface_root_binding_tokens(witness)
+        == stored_tessellation["root_mesh_cell_bindings"]
+    )
+    assert witness.source_piece_ids == tuple(
+        tuple(row) for row in stored_tessellation["source_piece_ids"]
+    )
+    assert witness.geometry_entity_ids == tuple(
+        stored_tessellation["geometry_entity_ids"]
+    )
+    assert witness.occurrence_paths == tuple(
+        tuple(path) for path in stored_tessellation["occurrence_paths"]
+    )
+    chart_tokens = [
+        [
+            [[int(numerator), int(denominator)] for numerator, denominator in point]
+            for point in triangle
+        ]
+        for triangle in witness.chart_rational_tokens
+    ]
+    assert chart_tokens == stored_tessellation["chart_rational_tokens"]
+
+
+def _verify_exact_sphere_offset_archive(
+    directory: Path, expected: dict[str, object], sphere: BRepModel
+) -> None:
     offset = load_brep_archive(directory / "offset.phx")
     assert offset.source_revision == expected["offset_revision"]
     offset_patch = offset.patches[0]
@@ -13782,6 +13922,28 @@ def _read(directory: Path, expected: dict[str, object], /) -> None:
         rtol=0.0,
         atol=3e-15,
     )
+
+
+def _verify_mapped_surface_archive(directory: Path, expected: dict[str, object]) -> None:
+    mapped = load_brep_archive(directory / "mapped.phx")
+    assert mapped.source_revision == expected["mapped_revision"]
+    mapped_curve = mapped.geometry.curves[0]
+    assert isinstance(mapped_curve, SurfaceMappedCurve)
+    assert isinstance(mapped_curve.surface, PlanePatch)
+    assert isinstance(mapped_curve.pcurve, LineCurve)
+    assert array_tree_fingerprint(mapped_curve.surface) == array_tree_fingerprint(
+        mapped.patches[0]
+    )
+    assert array_tree_fingerprint(mapped_curve.pcurve) == array_tree_fingerprint(
+        mapped.geometry.pcurves[0]
+    )
+    mapped_point = np.asarray(mapped_curve.evaluate(jnp.asarray(0.5, dtype=jnp.float64)))
+    np.testing.assert_array_equal(mapped_point, (0.5, 0.0, 0.0))
+
+
+def _verify_rational_refinement_archive(
+    directory: Path, expected: dict[str, object]
+) -> None:
     refined = load_brep_archive(directory / "refined.phx")
     assert refined.source_revision == expected["refined_revision"]
     assert isinstance(refined.geometry.curves[0], ExactLineCurve)
@@ -13876,6 +14038,93 @@ def _read(directory: Path, expected: dict[str, object], /) -> None:
             ]
         ),
     )
+
+
+def _verify_spline_and_ruled_surface_archives(
+    directory: Path, expected: dict[str, object]
+) -> None:
+    bspline_surface = load_brep_archive(directory / "bspline-surface.phx")
+    surface_patch = bspline_surface.patches[0]
+    assert isinstance(surface_patch, BSplineSurfacePatch)
+    assert surface_patch.control_point_ids == ((101, 102), (103, 104))
+    assert surface_patch.exact_control_points == (
+        (
+            (Fraction(0), Fraction(0), Fraction(0)),
+            (Fraction(0), Fraction(1), Fraction(0)),
+        ),
+        (
+            (Fraction(1), Fraction(0), Fraction(0)),
+            (Fraction(1), Fraction(1), Fraction(0)),
+        ),
+    )
+    assert surface_patch.exact_weights == (
+        (Fraction(1), Fraction(1)),
+        (Fraction(1), Fraction(1)),
+    )
+    assert surface_patch.exact_u_knots == (
+        Fraction(0),
+        Fraction(0),
+        Fraction(1),
+        Fraction(1),
+    )
+    assert surface_patch.exact_v_knots == (
+        Fraction(0),
+        Fraction(0),
+        Fraction(1),
+        Fraction(1),
+    )
+    offset_ruled = load_brep_archive(directory / "offset-ruled.phx")
+    ruled_surface = offset_ruled.patches[0]
+    assert isinstance(ruled_surface, RuledSurface)
+    assert isinstance(ruled_surface.first, OffsetCurve)
+    assert ruled_surface.first.distance_exact == Fraction(1, 3)
+    np.testing.assert_array_equal(
+        np.asarray(ruled_surface.first.distance), np.asarray(float(Fraction(1, 3)))
+    )
+    np.testing.assert_array_equal(
+        np.asarray(ruled_surface.first.direction), np.asarray((0.0, 0.0, 1.0))
+    )
+    np.testing.assert_allclose(
+        np.asarray(ruled_surface.evaluate(jnp.asarray((0.5, 0.5), dtype=jnp.float64))),
+        (0.5, float(Fraction(1, 6)), 0.0),
+        rtol=0.0,
+        atol=1e-15,
+    )
+
+
+def _read(directory: Path, expected: dict[str, object], /) -> None:
+    if (
+        expected["offset_volume_status"] != "unresolved"
+        or expected["offset_volume_enclosure"] is not None
+    ):
+        raise ValueError("Sphere offset fixture must retain unresolved volume status.")
+    sphere = load_brep_archive(directory / "sphere.phx")
+    assert sphere.source_revision == expected["sphere_revision"]
+    assert sphere.report.origin_revision == expected["sphere_origin"]
+    assert sphere.geometry.geometry_id == expected["sphere_geometry"]
+    assert sphere.tessellation is None
+    assert isinstance(sphere.patches[0], RevolutionSurface)
+    parameters = jnp.asarray(
+        np.mean(np.asarray(sphere.parameter_bounds[0]), axis=0)[None, :],
+        dtype=jnp.float64,
+    )
+    point = np.asarray(
+        sphere.evaluate_face_carrier(jnp.asarray((0,), dtype=jnp.int32), parameters)
+    )[0]
+    np.testing.assert_allclose(np.linalg.norm(point), 1.0, rtol=0.0, atol=2e-14)
+    assert sphere.geometry.curves and sphere.geometry.pcurves
+    _verify_brep_tessellation_archive(directory, expected)
+
+    box = load_brep_archive(directory / "box.phx")
+    placed = load_brep_archive(directory / "placed.phx")
+    assert box.source_revision == expected["box_revision"]
+    assert placed.source_revision == expected["placed_revision"]
+    assert placed.source_revision != box.source_revision
+    _verify_spline_and_ruled_surface_archives(directory, expected)
+    _verify_mapped_surface_archive(directory, expected)
+    _verify_boolean_and_placed_brep_archives(directory, expected, box, placed, sphere)
+    _verify_exact_sphere_offset_archive(directory, expected, sphere)
+    _verify_rational_refinement_archive(directory, expected)
     continuation_expected = _expected_object_mapping(expected["continuation"])
     _read_continuation(directory / "continuation.phx", continuation_expected)
     print("cold-restored")

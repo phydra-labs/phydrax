@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
 from typing import Any, cast, TYPE_CHECKING
 
@@ -771,6 +771,63 @@ def _owner_local_periodic_delaunay_candidate(
     }
 
 
+def _measure_periodic_delaunay_cells(
+    point_ids: np.ndarray,
+    source_rows: np.ndarray,
+    cell_vertex_shifts: np.ndarray,
+    vertex_row_by_key: dict[tuple[int, tuple[int, ...]], int],
+    exact_vertex_bank: tuple[tuple[Fraction, ...], ...],
+    dimension: int,
+    /,
+) -> tuple[np.ndarray, np.ndarray, tuple[Fraction, ...], np.ndarray]:
+    """Bind lifted cell corner routes and prove positive exact simplex measures."""
+    cell_count, arity = source_rows.shape
+    cells = np.empty((cell_count, arity), dtype=np.int32)
+    cell_measures = np.empty((cell_count,), dtype=np.float64)
+    exact_cell_measures: list[Fraction] = []
+    cell_windings = np.empty((cell_count, dimension), dtype=np.int64)
+    for cell in range(cell_count):
+        exact_cell_points = []
+        anchor_local = min(
+            range(arity),
+            key=lambda local: (
+                int(point_ids[int(source_rows[cell, local])]),
+                tuple(int(value) for value in cell_vertex_shifts[cell, local]),
+            ),
+        )
+        cell_windings[cell] = cell_vertex_shifts[cell, anchor_local]
+        for local in range(arity):
+            key = (
+                int(point_ids[int(source_rows[cell, local])]),
+                tuple(int(value) for value in cell_vertex_shifts[cell, local]),
+            )
+            cells[cell, local] = vertex_row_by_key[key]
+            exact_cell_points.append(exact_vertex_bank[int(cells[cell, local])])
+        origin = exact_cell_points[0]
+        edges = tuple(
+            tuple(
+                exact_cell_points[row][axis] - origin[axis] for axis in range(dimension)
+            )
+            for row in range(1, arity)
+        )
+        if dimension == 2:
+            determinant = edges[0][0] * edges[1][1] - edges[0][1] * edges[1][0]
+            measure = determinant / 2
+        else:
+            first, second, third = edges
+            determinant = (
+                first[0] * (second[1] * third[2] - second[2] * third[1])
+                - first[1] * (second[0] * third[2] - second[2] * third[0])
+                + first[2] * (second[0] * third[1] - second[1] * third[0])
+            )
+            measure = determinant / 6
+        if measure <= 0:
+            raise ValueError("Native periodic simplex has nonpositive exact measure.")
+        exact_cell_measures.append(measure)
+        cell_measures[cell] = float(measure)
+    return cells, cell_measures, tuple(exact_cell_measures), cell_windings
+
+
 def _owner_local_periodic_delaunay_mesh_data(
     source: NativePeriodicSource,
     candidate: dict[str, Any],
@@ -910,49 +967,16 @@ def _owner_local_periodic_delaunay_mesh_data(
     )
     vertex_rows = np.arange(vertex_ids.size, dtype=np.int64)
     coordinate_rows = np.arange(vertex_ids.size, dtype=np.int64)
-    cells = np.empty((selected.size, arity), dtype=np.int32)
-    cell_measures = np.empty((selected.size,), dtype=np.float64)
-    exact_cell_measures: list[Fraction] = []
-    cell_windings = np.empty((selected.size, dimension), dtype=np.int64)
-    for cell in range(selected.size):
-        exact_cell_points = []
-        anchor_local = min(
-            range(arity),
-            key=lambda local: (
-                int(point_ids[int(source_rows[cell, local])]),
-                tuple(int(value) for value in cell_vertex_shifts[cell, local]),
-            ),
+    cells, cell_measures, exact_cell_measures, cell_windings = (
+        _measure_periodic_delaunay_cells(
+            point_ids,
+            source_rows,
+            cell_vertex_shifts,
+            vertex_row_by_key,
+            exact_vertex_bank,
+            dimension,
         )
-        cell_windings[cell] = cell_vertex_shifts[cell, anchor_local]
-        for local in range(arity):
-            key = (
-                int(point_ids[int(source_rows[cell, local])]),
-                tuple(int(value) for value in cell_vertex_shifts[cell, local]),
-            )
-            cells[cell, local] = vertex_row_by_key[key]
-            exact_cell_points.append(exact_vertex_bank[int(cells[cell, local])])
-        origin = exact_cell_points[0]
-        edges = tuple(
-            tuple(
-                exact_cell_points[row][axis] - origin[axis] for axis in range(dimension)
-            )
-            for row in range(1, arity)
-        )
-        if dimension == 2:
-            determinant = edges[0][0] * edges[1][1] - edges[0][1] * edges[1][0]
-            measure = determinant / 2
-        else:
-            first, second, third = edges
-            determinant = (
-                first[0] * (second[1] * third[2] - second[2] * third[1])
-                - first[1] * (second[0] * third[2] - second[2] * third[0])
-                + first[2] * (second[0] * third[1] - second[1] * third[0])
-            )
-            measure = determinant / 6
-        if measure <= 0:
-            raise ValueError("Native periodic simplex has nonpositive exact measure.")
-        exact_cell_measures.append(measure)
-        cell_measures[cell] = float(measure)
+    )
 
     cell_rows = np.arange(cell_ids.size, dtype=np.int64)
     cell_kind = "triangle" if dimension == 2 else "tetrahedron"
@@ -1047,7 +1071,7 @@ def _owner_local_periodic_delaunay_mesh_data(
         "cell_ids": cell_ids,
         "owned": cell_owner_ranks == rank,
         "cell_measures": cell_measures,
-        "exact_cell_measures": tuple(exact_cell_measures),
+        "exact_cell_measures": exact_cell_measures,
         "cell_owner_ranks": cell_owner_ranks,
         "support_cell_mask": np.ones(cell_ids.shape, dtype=np.bool_),
         "vertices": cells,
@@ -2178,6 +2202,216 @@ def _owner_local_periodic_delaunay_view_mesh_data(
     }
 
 
+def _exchange_periodic_neighbor_payloads(
+    missing_by_owner: dict[int, set[int]],
+    local_cell_rows: dict[int, int],
+    cell_owners: np.ndarray,
+    cell_payload: Callable[[int, int], _PeriodicGraphCellPayload],
+    source_point_bank: dict[int, _PeriodicGraphSourcePointPayload],
+    dimension: int,
+    rank: int,
+    execution_group: ExecutionGroup,
+    axis_name: str,
+    /,
+) -> tuple[
+    dict[int, _PeriodicGraphCellPayload], dict[int, _PeriodicGraphSourcePointPayload]
+]:
+    """Complete the neighbor request/response exchange and authenticate its row banks."""
+    import json
+
+    from ..._distribution import _owner_exchange_message_banks, _owner_group_fail_if_any
+
+    owner_count = len(execution_group.spec.process_indices)
+    arity = dimension + 1
+
+    def referenced_source_points(
+        cell: _PeriodicGraphCellPayload, /
+    ) -> list[_PeriodicGraphSourcePointPayload]:
+        # Adapted vertices are their own quotient keys; their exact source-site
+        # roots are the active rows of the cumulative coordinate ancestry. Only
+        # ancestry-free (initial) vertices and their cell keys are source sites.
+        identifiers: set[int] = set()
+        ancestry_free = True
+        for vertex in cell["vertices"]:
+            ancestry = vertex["coordinate_ancestry"]
+            if ancestry is None:
+                identifiers.add(int(vertex["source_id"]))
+            else:
+                ancestry_free = False
+                identifiers.update(int(value) for value in ancestry["source_ids"])
+        if ancestry_free:
+            identifiers.update(int(value) for value in cell["key_source_ids"])
+        absent = sorted(identifiers.difference(source_point_bank))
+        if absent:
+            raise ValueError(
+                "Periodic neighbor-cell owner lacks referenced source points "
+                f"{absent[:8]}."
+            )
+        return [source_point_bank[identifier] for identifier in sorted(identifiers)]
+
+    outgoing_requests = [
+        np.asarray(sorted(missing_by_owner.get(owner, ())), dtype=np.int64).reshape(
+            (-1, 1)
+        )
+        for owner in range(owner_count)
+    ]
+    incoming_requests = _owner_exchange_message_banks(
+        tuple(outgoing_requests), rank, execution_group, axis_name
+    )
+    response_banks = [np.zeros((0, 1), dtype=np.uint8) for _ in range(owner_count)]
+    local_error = None
+    for requester, bank in incoming_requests.items():
+        requests = np.asarray(bank, dtype=np.int64)
+        if requests.ndim != 2 or requests.shape[1] != 1:
+            local_error = "Periodic neighbor-cell requests are malformed."
+            continue
+        encoded = bytearray()
+        for raw_cell_id in requests[:, 0]:
+            cell_id = int(raw_cell_id)
+            row = local_cell_rows.get(cell_id)
+            if row is None or int(cell_owners[row]) != rank:
+                local_error = "Periodic neighbor-cell owner lacks its exact cell row."
+                continue
+            try:
+                cell = cell_payload(row, int(requester))
+                payload: _PeriodicHaloCellPayload = {
+                    "cell": cell,
+                    "source_points": referenced_source_points(cell),
+                }
+                raw = json.dumps(
+                    payload,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                ).encode("utf-8")
+                encoded.extend(len(raw).to_bytes(8, byteorder="big", signed=False))
+                encoded.extend(raw)
+            except Exception as error:
+                local_error = f"{type(error).__name__}: {error}"
+        response_banks[requester] = (
+            np.frombuffer(bytes(encoded), dtype=np.uint8).reshape((-1, 1)).copy()
+            if encoded
+            else np.zeros((0, 1), dtype=np.uint8)
+        )
+    _owner_group_fail_if_any(
+        local_error, execution_group, axis_name, "periodic neighbor-cell packing"
+    )
+    incoming_payloads = _owner_exchange_message_banks(
+        tuple(response_banks), rank, execution_group, axis_name
+    )
+
+    def decode_payloads(bank: object, /) -> list[dict[str, Any]]:
+        raw = np.asarray(bank, dtype=np.uint8).reshape(-1).tobytes()
+        records: list[dict[str, Any]] = []
+        cursor = 0
+        while cursor < len(raw):
+            if cursor + 8 > len(raw):
+                raise ValueError("Periodic neighbor-cell byte stream is truncated.")
+            size = int.from_bytes(raw[cursor : cursor + 8], "big", signed=False)
+            cursor += 8
+            if size == 0 or cursor + size > len(raw):
+                raise ValueError("Periodic neighbor-cell payload has invalid length.")
+            record = json.loads(raw[cursor : cursor + size])
+            cursor += size
+            if not isinstance(record, dict):
+                raise TypeError("Periodic neighbor-cell payload must be an object.")
+            records.append(record)
+        return records
+
+    expected_cell_fields = {
+        "cell_id",
+        "source_owner",
+        "target_owner",
+        "vertices",
+        "cell_vertex_shifts",
+        "key_source_ids",
+        "key_relative_windings",
+        "cell_winding",
+        "measure",
+        "support_lower_bits",
+        "support_upper_bits",
+        "neighbors",
+        "neighbor_owners",
+        "neighbor_weights",
+    }
+    expected_vertex_fields = {
+        "vertex_id",
+        "coordinate_bits",
+        "exact_coordinates",
+        "source_id",
+        "owner_rank",
+        "absolute_winding",
+        "representative_id",
+        "quotient_winding",
+        "coordinate_ancestry",
+    }
+    incoming_cells: dict[int, _PeriodicGraphCellPayload] = {}
+    resident_source_points = dict(source_point_bank)
+    local_error = None
+    for owner, bank in incoming_payloads.items():
+        try:
+            responses = decode_payloads(bank)
+            if any(
+                set(response) != {"cell", "source_points"}
+                or not isinstance(response["cell"], dict)
+                or not isinstance(response["source_points"], list)
+                for response in responses
+            ):
+                raise ValueError("Neighbor-cell response violates its exact schema.")
+            records = [response["cell"] for response in responses]
+            expected = set(
+                int(value) for value in outgoing_requests[owner].reshape(-1).tolist()
+            )
+            identifiers = [int(record.get("cell_id", -1)) for record in records]
+            if len(set(identifiers)) != len(identifiers) or set(identifiers) != expected:
+                raise ValueError("Neighbor-cell payload IDs differ from their requests.")
+            for record in records:
+                if (
+                    set(record) != expected_cell_fields
+                    or record["source_owner"] != owner
+                    or record["target_owner"] != rank
+                    or not isinstance(record["vertices"], list)
+                    or len(record["vertices"]) != arity
+                    or any(
+                        not isinstance(vertex, dict)
+                        or set(vertex) != expected_vertex_fields
+                        for vertex in record["vertices"]
+                    )
+                ):
+                    raise ValueError("Neighbor-cell payload violates its exact schema.")
+                incoming_cells[int(record["cell_id"])] = cast(
+                    _PeriodicGraphCellPayload, record
+                )
+            for response in responses:
+                for point in response["source_points"]:
+                    if (
+                        not isinstance(point, dict)
+                        or set(point) != {"point_id", "owner_rank", "coordinate_bits"}
+                        or not isinstance(point["coordinate_bits"], list)
+                        or len(point["coordinate_bits"]) != dimension
+                        or not 0 <= int(point["owner_rank"]) < owner_count
+                    ):
+                        raise ValueError(
+                            "Neighbor-cell source-point row violates its exact schema."
+                        )
+                    identifier = int(point["point_id"])
+                    previous = resident_source_points.get(identifier)
+                    if previous is not None and previous != point:
+                        raise ValueError(
+                            "Periodic neighbor cells disagree on an authored source "
+                            f"point ({identifier})."
+                        )
+                    resident_source_points[identifier] = cast(
+                        _PeriodicGraphSourcePointPayload, point
+                    )
+        except Exception as error:
+            local_error = f"{type(error).__name__}: {error}"
+    _owner_group_fail_if_any(
+        local_error, execution_group, axis_name, "periodic neighbor-cell validation"
+    )
+    return incoming_cells, resident_source_points
+
+
 def _owner_local_periodic_delaunay_neighbor_halo(
     mesh_data: dict[str, Any],
     candidate: dict[str, Any],
@@ -2187,13 +2421,12 @@ def _owner_local_periodic_delaunay_neighbor_halo(
     axis_name: str,
     /,
 ) -> None:
-    import json
 
     from ...._execution_runtime import ExecutionGroup
     from ....discretization._cell_mesh import CellBlock, CellMesh
     from ....discretization._periodic_topology import _entity_vertex_rows
     from ....discretization.fem._reference import lagrange_element
-    from ..._distribution import _owner_exchange_message_banks, _owner_group_fail_if_any
+    from ..._distribution import _owner_group_fail_if_any
     from ..._periodic import PeriodicPointOrbits
 
     if (
@@ -2443,190 +2676,16 @@ def _owner_local_periodic_delaunay_neighbor_halo(
         )
     }
 
-    def referenced_source_points(
-        cell: _PeriodicGraphCellPayload, /
-    ) -> list[_PeriodicGraphSourcePointPayload]:
-        # Adapted vertices are their own quotient keys; their exact source-site
-        # roots are the active rows of the cumulative coordinate ancestry. Only
-        # ancestry-free (initial) vertices and their cell keys are source sites.
-        identifiers: set[int] = set()
-        ancestry_free = True
-        for vertex in cell["vertices"]:
-            ancestry = vertex["coordinate_ancestry"]
-            if ancestry is None:
-                identifiers.add(int(vertex["source_id"]))
-            else:
-                ancestry_free = False
-                identifiers.update(int(value) for value in ancestry["source_ids"])
-        if ancestry_free:
-            identifiers.update(int(value) for value in cell["key_source_ids"])
-        absent = sorted(identifiers.difference(source_point_bank))
-        if absent:
-            raise ValueError(
-                "Periodic neighbor-cell owner lacks referenced source points "
-                f"{absent[:8]}."
-            )
-        return [source_point_bank[identifier] for identifier in sorted(identifiers)]
-
-    outgoing_requests = [
-        np.asarray(sorted(missing_by_owner.get(owner, ())), dtype=np.int64).reshape(
-            (-1, 1)
-        )
-        for owner in range(owner_count)
-    ]
-    incoming_requests = _owner_exchange_message_banks(
-        tuple(outgoing_requests), rank, execution_group, axis_name
-    )
-    response_banks = [np.zeros((0, 1), dtype=np.uint8) for _ in range(owner_count)]
-    local_error = None
-    for requester, bank in incoming_requests.items():
-        requests = np.asarray(bank, dtype=np.int64)
-        if requests.ndim != 2 or requests.shape[1] != 1:
-            local_error = "Periodic neighbor-cell requests are malformed."
-            continue
-        encoded = bytearray()
-        for raw_cell_id in requests[:, 0]:
-            cell_id = int(raw_cell_id)
-            row = local_cell_rows.get(cell_id)
-            if row is None or int(cell_owners[row]) != rank:
-                local_error = "Periodic neighbor-cell owner lacks its exact cell row."
-                continue
-            try:
-                cell = cell_payload(row, int(requester))
-                payload: _PeriodicHaloCellPayload = {
-                    "cell": cell,
-                    "source_points": referenced_source_points(cell),
-                }
-                raw = json.dumps(
-                    payload,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    allow_nan=False,
-                ).encode("utf-8")
-                encoded.extend(len(raw).to_bytes(8, byteorder="big", signed=False))
-                encoded.extend(raw)
-            except Exception as error:
-                local_error = f"{type(error).__name__}: {error}"
-        response_banks[requester] = (
-            np.frombuffer(bytes(encoded), dtype=np.uint8).reshape((-1, 1)).copy()
-            if encoded
-            else np.zeros((0, 1), dtype=np.uint8)
-        )
-    _owner_group_fail_if_any(
-        local_error, execution_group, axis_name, "periodic neighbor-cell packing"
-    )
-    incoming_payloads = _owner_exchange_message_banks(
-        tuple(response_banks), rank, execution_group, axis_name
-    )
-
-    def decode_payloads(bank: object, /) -> list[dict[str, Any]]:
-        raw = np.asarray(bank, dtype=np.uint8).reshape(-1).tobytes()
-        records: list[dict[str, Any]] = []
-        cursor = 0
-        while cursor < len(raw):
-            if cursor + 8 > len(raw):
-                raise ValueError("Periodic neighbor-cell byte stream is truncated.")
-            size = int.from_bytes(raw[cursor : cursor + 8], "big", signed=False)
-            cursor += 8
-            if size == 0 or cursor + size > len(raw):
-                raise ValueError("Periodic neighbor-cell payload has invalid length.")
-            record = json.loads(raw[cursor : cursor + size])
-            cursor += size
-            if not isinstance(record, dict):
-                raise TypeError("Periodic neighbor-cell payload must be an object.")
-            records.append(record)
-        return records
-
-    expected_cell_fields = {
-        "cell_id",
-        "source_owner",
-        "target_owner",
-        "vertices",
-        "cell_vertex_shifts",
-        "key_source_ids",
-        "key_relative_windings",
-        "cell_winding",
-        "measure",
-        "support_lower_bits",
-        "support_upper_bits",
-        "neighbors",
-        "neighbor_owners",
-        "neighbor_weights",
-    }
-    expected_vertex_fields = {
-        "vertex_id",
-        "coordinate_bits",
-        "exact_coordinates",
-        "source_id",
-        "owner_rank",
-        "absolute_winding",
-        "representative_id",
-        "quotient_winding",
-        "coordinate_ancestry",
-    }
-    incoming_cells: dict[int, _PeriodicGraphCellPayload] = {}
-    resident_source_points = dict(source_point_bank)
-    local_error = None
-    for owner, bank in incoming_payloads.items():
-        try:
-            responses = decode_payloads(bank)
-            if any(
-                set(response) != {"cell", "source_points"}
-                or not isinstance(response["cell"], dict)
-                or not isinstance(response["source_points"], list)
-                for response in responses
-            ):
-                raise ValueError("Neighbor-cell response violates its exact schema.")
-            records = [response["cell"] for response in responses]
-            expected = set(
-                int(value) for value in outgoing_requests[owner].reshape(-1).tolist()
-            )
-            identifiers = [int(record.get("cell_id", -1)) for record in records]
-            if len(set(identifiers)) != len(identifiers) or set(identifiers) != expected:
-                raise ValueError("Neighbor-cell payload IDs differ from their requests.")
-            for record in records:
-                if (
-                    set(record) != expected_cell_fields
-                    or record["source_owner"] != owner
-                    or record["target_owner"] != rank
-                    or not isinstance(record["vertices"], list)
-                    or len(record["vertices"]) != arity
-                    or any(
-                        not isinstance(vertex, dict)
-                        or set(vertex) != expected_vertex_fields
-                        for vertex in record["vertices"]
-                    )
-                ):
-                    raise ValueError("Neighbor-cell payload violates its exact schema.")
-                incoming_cells[int(record["cell_id"])] = cast(
-                    _PeriodicGraphCellPayload, record
-                )
-            for response in responses:
-                for point in response["source_points"]:
-                    if (
-                        not isinstance(point, dict)
-                        or set(point) != {"point_id", "owner_rank", "coordinate_bits"}
-                        or not isinstance(point["coordinate_bits"], list)
-                        or len(point["coordinate_bits"]) != dimension
-                        or not 0 <= int(point["owner_rank"]) < owner_count
-                    ):
-                        raise ValueError(
-                            "Neighbor-cell source-point row violates its exact schema."
-                        )
-                    identifier = int(point["point_id"])
-                    previous = resident_source_points.get(identifier)
-                    if previous is not None and previous != point:
-                        raise ValueError(
-                            "Periodic neighbor cells disagree on an authored source "
-                            f"point ({identifier})."
-                        )
-                    resident_source_points[identifier] = cast(
-                        _PeriodicGraphSourcePointPayload, point
-                    )
-        except Exception as error:
-            local_error = f"{type(error).__name__}: {error}"
-    _owner_group_fail_if_any(
-        local_error, execution_group, axis_name, "periodic neighbor-cell validation"
+    incoming_cells, resident_source_points = _exchange_periodic_neighbor_payloads(
+        missing_by_owner,
+        local_cell_rows,
+        cell_owners,
+        cell_payload,
+        source_point_bank,
+        dimension,
+        rank,
+        execution_group,
+        axis_name,
     )
 
     try:

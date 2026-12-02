@@ -198,7 +198,7 @@ def _replace_journal(state: Any, journal: Any, *, content_state: Any = None) -> 
     )
 
 
-def test_finite_volume_persistence_scenario_1() -> None:
+def test_case_schema_is_content_addressed_and_strict() -> None:
     runtime, _, _ = _prepared_runtime()
     execution = phx.solver.FiniteVolumeExecutionSpec(1.0, 1000)
     case = phx.solver.FiniteVolumeCaseSpec(
@@ -218,6 +218,9 @@ def test_finite_volume_persistence_scenario_1() -> None:
         phx.solver.FiniteVolumeCaseSpec.validate_dict(
             {**payload, "misspelled_flux": "HLLC"}
         )
+
+
+def test_topology_archive_reconstruction_rejects_malformed_epoch_and_event() -> None:
     _, _, state = _prepared_runtime()
     initial = state.topology_journal.epoch_table[0]
     malformed_epoch = initial.to_archive_record()
@@ -249,6 +252,9 @@ def test_finite_volume_persistence_scenario_1() -> None:
             malformed_journal,
             journal.archive_arrays(),
         )
+
+
+def test_allowlisted_case_loader_builds_portable_runtime() -> None:
     payload = {
         "name": "loaded-euler",
         "grid": {

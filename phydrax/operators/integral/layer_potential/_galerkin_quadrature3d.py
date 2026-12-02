@@ -424,6 +424,91 @@ def _regular_face_quadrature(
     return jnp.asarray(mapped), jnp.asarray(physical_weights)
 
 
+def _require_surface_pair_bytes(
+    face_count: int,
+    exception_count: int,
+    class_workspace_bytes: tuple[int, int, int, int, int],
+    regular_point_count: int,
+    max_workspace_bytes: int,
+    max_resident_bytes: int,
+    /,
+) -> tuple[int, int]:
+    """Refuse work storage before considering the retained quadrature state."""
+    workspace_bytes = _preparation_workspace_byte_estimate(
+        face_count, exception_count, class_workspace_bytes
+    )
+    if workspace_bytes > int(max_workspace_bytes):
+        raise ValueError(
+            "[preparation-bytes] Surface pair preparation exceeds its workspace-byte budget."
+        )
+    resident_bytes = _resident_byte_estimate(
+        face_count, exception_count, regular_point_count
+    )
+    if resident_bytes > int(max_resident_bytes):
+        raise ValueError(
+            "[resident-bytes] Surface pair state exceeds its resident-byte budget."
+        )
+    return workspace_bytes, resident_bytes
+
+
+def _integrate_surface_exceptions(
+    triangles: np.ndarray,
+    faces: np.ndarray,
+    records: np.ndarray,
+    singular_order: int,
+    near_order: int,
+    near_max_depth: int,
+    absolute_tolerance: float,
+    relative_tolerance: float,
+    regular_evidence: tuple[float, float, int],
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate non-regular corrections in route order and collect class evidence."""
+    values = np.empty((len(records),), dtype=np.float64)
+    classes = np.empty((len(records),), dtype=np.int32)
+    errors = np.zeros((5,), dtype=np.float64)
+    tolerances = np.zeros((5,), dtype=np.float64)
+    evaluations = np.zeros((5,), dtype=np.int64)
+    counts = np.zeros((4,), dtype=np.int64)
+    high_singular = singular_order + 2
+    high_near = near_order + 2
+    errors[4], tolerances[4], evaluations[4] = regular_evidence
+    for index, (target, source, pair_class) in enumerate(records):
+        if pair_class < 3:
+            adjacency = _PAIR_NAMES[pair_class]
+            low = _singular_pair_value(
+                triangles, faces, target, source, adjacency, singular_order
+            )
+            high = _singular_pair_value(
+                triangles, faces, target, source, adjacency, high_singular
+            )
+            error = abs(high - low)
+            count = (singular_order**4 + high_singular**4) * (6, 5, 2)[pair_class]
+            threshold = absolute_tolerance + relative_tolerance * abs(high)
+            if error > threshold:
+                raise ValueError(
+                    f"[quadrature-{adjacency}] {adjacency} quadrature exceeds its tolerance."
+                )
+            value = high
+        else:
+            value, error, count, threshold = _near_pair_value(
+                triangles[target],
+                triangles[source],
+                low_order=near_order,
+                high_order=high_near,
+                max_depth=near_max_depth,
+                absolute_tolerance=absolute_tolerance,
+                relative_tolerance=relative_tolerance,
+            )
+        values[index] = value
+        classes[index] = pair_class
+        errors[pair_class] = max(errors[pair_class], error)
+        tolerances[pair_class] = max(tolerances[pair_class], threshold)
+        evaluations[pair_class] += count
+        counts[pair_class] += 1
+    return values, classes, errors, tolerances, evaluations, counts
+
+
 def _prepare_surface_pairs_3d(
     vertices: Array,
     faces: Array,
@@ -453,24 +538,14 @@ def _prepare_surface_pairs_3d(
         raise ValueError(
             "[exception-capacity] Surface pair exceptions exceed max_exception_pairs."
         )
-    minimum_workspace = _preparation_workspace_byte_estimate(
+    _require_surface_pair_bytes(
         face_count,
         minimum_exception_count,
         class_workspace_bytes,
-    )
-    if minimum_workspace > int(max_preparation_workspace_bytes):
-        raise ValueError(
-            "[preparation-bytes] Surface pair preparation exceeds its workspace-byte budget."
-        )
-    minimum_resident = _resident_byte_estimate(
-        face_count,
-        minimum_exception_count,
         regular_point_count,
+        max_preparation_workspace_bytes,
+        max_resident_bytes,
     )
-    if minimum_resident > int(max_resident_bytes):
-        raise ValueError(
-            "[resident-bytes] Surface pair state exceeds its resident-byte budget."
-        )
 
     triangles = vertices_host[faces_host]
     bounds_min = np.min(triangles, axis=1)
@@ -503,24 +578,14 @@ def _prepare_surface_pairs_3d(
                 )
             exception_count += 1
 
-    estimated_workspace = _preparation_workspace_byte_estimate(
+    estimated_workspace, resident_bytes = _require_surface_pair_bytes(
         face_count,
         exception_count,
         class_workspace_bytes,
-    )
-    if estimated_workspace > int(max_preparation_workspace_bytes):
-        raise ValueError(
-            "[preparation-bytes] Surface pair preparation exceeds its workspace-byte budget."
-        )
-    resident_bytes = _resident_byte_estimate(
-        face_count,
-        exception_count,
         regular_point_count,
+        max_preparation_workspace_bytes,
+        max_resident_bytes,
     )
-    if resident_bytes > int(max_resident_bytes):
-        raise ValueError(
-            "[resident-bytes] Surface pair state exceeds its resident-byte budget."
-        )
 
     records = np.empty((exception_count, 3), dtype=np.int32)
     record_index = 0
@@ -554,58 +619,19 @@ def _prepare_surface_pairs_3d(
                 continue
             records[record_index] = (target, source, pair_class)
             record_index += 1
-    values = np.empty((exception_count,), dtype=np.float64)
-    classes = np.empty((exception_count,), dtype=np.int32)
-    errors = np.zeros((5,), dtype=np.float64)
-    tolerances = np.zeros((5,), dtype=np.float64)
-    evaluations = np.zeros((5,), dtype=np.int64)
-    counts = np.zeros((4,), dtype=np.int64)
-    high_singular = singular_order + 2
-    high_near = near_order + 2
-    errors[4] = regular_error
-    tolerances[4] = regular_tolerance
-    evaluations[4] = regular_evaluations
-    for index, (target, source, pair_class) in enumerate(records):
-        if pair_class == 0:
-            adjacency = "coincident"
-        elif pair_class == 1:
-            adjacency = "shared-edge"
-        elif pair_class == 2:
-            adjacency = "shared-vertex"
-        else:
-            adjacency = "near"
-        if pair_class < 3:
-            low = _singular_pair_value(
-                triangles, faces_host, target, source, adjacency, singular_order
-            )
-            high = _singular_pair_value(
-                triangles, faces_host, target, source, adjacency, high_singular
-            )
-            error = abs(high - low)
-            count = (singular_order**4 + high_singular**4) * (6, 5, 2)[pair_class]
-            threshold = absolute_tolerance + relative_tolerance * abs(high)
-            if error > threshold:
-                raise ValueError(
-                    f"[quadrature-{_PAIR_NAMES[pair_class]}] "
-                    f"{_PAIR_NAMES[pair_class]} quadrature exceeds its tolerance."
-                )
-            value = high
-        else:
-            value, error, count, threshold = _near_pair_value(
-                triangles[target],
-                triangles[source],
-                low_order=near_order,
-                high_order=high_near,
-                max_depth=near_max_depth,
-                absolute_tolerance=absolute_tolerance,
-                relative_tolerance=relative_tolerance,
-            )
-        values[index] = value
-        classes[index] = pair_class
-        errors[pair_class] = max(errors[pair_class], error)
-        tolerances[pair_class] = max(tolerances[pair_class], threshold)
-        evaluations[pair_class] += count
-        counts[pair_class] += 1
+    values, classes, errors, tolerances, evaluations, counts = (
+        _integrate_surface_exceptions(
+            triangles,
+            faces_host,
+            records,
+            singular_order,
+            near_order,
+            near_max_depth,
+            absolute_tolerance,
+            relative_tolerance,
+            (regular_error, regular_tolerance, regular_evaluations),
+        )
+    )
 
     if exception_count:
         targets = records[:, 0]

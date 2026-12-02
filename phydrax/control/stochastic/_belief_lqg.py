@@ -13,6 +13,7 @@ from typing import TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.typing import ArrayLike, DTypeLike
 
@@ -640,61 +641,14 @@ class CentralizedLQGResult(StrictModule):
         return self.policy.feedforward
 
 
-def finite_horizon_centralized_lqg(
+def _filter_covariances(
     problem: CentralizedLQGProblem,
+    initial_covariance: Array,
+    dtype: np.dtype,
     /,
-    *,
-    policy_id: str = "lqg:finite-horizon-centralized-belief",
-    tolerance: float = 1.0e-9,
-    cost_tolerance: float = 1.0e-10,
-) -> CentralizedLQGResult:
-    """Solve the checked classical centralized Gaussian-belief LQG problem.
-
-    The Riccati recursion is deterministic and the controller acts only on the
-    posterior mean. The forward Kalman schedule uses native dense solves and a
-    Joseph covariance update. An exactly zero innovation and zero state-
-    observation cross covariance is the exact inactive-observation branch with
-    zero gain; every other singular innovation is invalid. No inverse,
-    pseudoinverse, covariance projection, or symmetry repair is performed.
-    """
-    if not isinstance(problem, CentralizedLQGProblem):
-        raise TypeError("problem must be a CentralizedLQGProblem.")
-    resolved_policy_id = _identifier(policy_id, "policy_id")
-    deterministic = finite_horizon_lqr(
-        problem.dynamics_matrices,
-        problem.control_matrices,
-        problem.state_costs,
-        problem.control_costs,
-        problem.terminal_state_cost,
-        dynamics_bias=problem.dynamics_bias,
-        state_control_cross=problem.state_control_cross,
-        state_linear=problem.state_linear,
-        control_linear=problem.control_linear,
-        stage_constants=problem.stage_constants,
-        terminal_linear=problem.terminal_linear,
-        terminal_constant=problem.terminal_constant,
-        time_grid=problem.time_grid,
-        policy_id=resolved_policy_id,
-        tolerance=tolerance,
-        cost_tolerance=cost_tolerance,
-    )
-
-    cases = problem.case_shape
-    state_size = problem.state_size
-    dtype = inexact_result_type(
-        problem.dynamics_matrices,
-        problem.observation_matrices,
-        problem.measurement_covariances,
-        problem.initial_belief.mean,
-        problem.initial_belief.covariance,
-    )
-    initial_mean = jnp.broadcast_to(
-        problem.initial_belief.mean.astype(dtype), cases + (state_size,)
-    )
-    initial_covariance = jnp.broadcast_to(
-        problem.initial_belief.covariance.astype(dtype),
-        cases + (state_size, state_size),
-    )
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
+    """Propagate the pre-action Joseph filter and preserve innovation solve evidence."""
+    cases, state_size = problem.case_shape, problem.state_size
     identity = jnp.broadcast_to(
         jnp.eye(state_size, dtype=dtype), cases + (state_size, state_size)
     )
@@ -806,6 +760,85 @@ def finite_horizon_centralized_lqg(
         innovation_solve_relative_residuals_tm, 1
     )
     innovation_inactive = _from_time_major(innovation_inactive_tm, 0)
+    return (
+        terminal_covariance,
+        predicted_covariances,
+        innovation_covariances,
+        kalman_gains,
+        posterior_covariances,
+        innovation_solve_residuals,
+        innovation_solve_statuses,
+        innovation_solve_relative_residuals,
+        innovation_inactive,
+    )
+
+
+def finite_horizon_centralized_lqg(
+    problem: CentralizedLQGProblem,
+    /,
+    *,
+    policy_id: str = "lqg:finite-horizon-centralized-belief",
+    tolerance: float = 1.0e-9,
+    cost_tolerance: float = 1.0e-10,
+) -> CentralizedLQGResult:
+    """Solve the checked classical centralized Gaussian-belief LQG problem.
+
+    The Riccati recursion is deterministic and the controller acts only on the
+    posterior mean. The forward Kalman schedule uses native dense solves and a
+    Joseph covariance update. An exactly zero innovation and zero state-
+    observation cross covariance is the exact inactive-observation branch with
+    zero gain; every other singular innovation is invalid. No inverse,
+    pseudoinverse, covariance projection, or symmetry repair is performed.
+    """
+    if not isinstance(problem, CentralizedLQGProblem):
+        raise TypeError("problem must be a CentralizedLQGProblem.")
+    resolved_policy_id = _identifier(policy_id, "policy_id")
+    deterministic = finite_horizon_lqr(
+        problem.dynamics_matrices,
+        problem.control_matrices,
+        problem.state_costs,
+        problem.control_costs,
+        problem.terminal_state_cost,
+        dynamics_bias=problem.dynamics_bias,
+        state_control_cross=problem.state_control_cross,
+        state_linear=problem.state_linear,
+        control_linear=problem.control_linear,
+        stage_constants=problem.stage_constants,
+        terminal_linear=problem.terminal_linear,
+        terminal_constant=problem.terminal_constant,
+        time_grid=problem.time_grid,
+        policy_id=resolved_policy_id,
+        tolerance=tolerance,
+        cost_tolerance=cost_tolerance,
+    )
+
+    cases = problem.case_shape
+    state_size = problem.state_size
+    dtype = inexact_result_type(
+        problem.dynamics_matrices,
+        problem.observation_matrices,
+        problem.measurement_covariances,
+        problem.initial_belief.mean,
+        problem.initial_belief.covariance,
+    )
+    initial_mean = jnp.broadcast_to(
+        problem.initial_belief.mean.astype(dtype), cases + (state_size,)
+    )
+    initial_covariance = jnp.broadcast_to(
+        problem.initial_belief.covariance.astype(dtype),
+        cases + (state_size, state_size),
+    )
+    (
+        terminal_covariance,
+        predicted_covariances,
+        innovation_covariances,
+        kalman_gains,
+        posterior_covariances,
+        innovation_solve_residuals,
+        innovation_solve_statuses,
+        innovation_solve_relative_residuals,
+        innovation_inactive,
+    ) = _filter_covariances(problem, initial_covariance, dtype)
 
     mean_inputs = (
         _to_time_major(problem.dynamics_matrices.astype(dtype), 2),
@@ -1017,11 +1050,10 @@ def finite_horizon_centralized_lqg(
         ),
     ).astype(jnp.int32)
 
-    assert deterministic.value.time_grid is not None
     policy = BeliefFeedbackPolicy(
         deterministic.feedback_gain,
         deterministic.feedforward,
-        time_grid=deterministic.value.time_grid,
+        time_grid=problem.time_grid,
         case_shape=cases,
         state_size=state_size,
         observation_timing=problem.observation_timing,

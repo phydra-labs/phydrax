@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from typing import Any, cast
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -134,7 +135,10 @@ class HybridSchedulePlan(StrictModule, NonTrainableState):
         A committed reset ends that bracket. The next bracket therefore represents
         the continuous segment restarted from the recorded post-reset state.
         """
-        if any(scheduled.event is None for scheduled in self.events):
+        events = tuple(
+            scheduled.event for scheduled in self.events if scheduled.event is not None
+        )
+        if len(events) != len(self.events):
             raise ValueError(
                 "Explicit-ODE schedule execution requires an event action per guard."
             )
@@ -172,17 +176,23 @@ class HybridSchedulePlan(StrictModule, NonTrainableState):
             sample,
             schedule_id=self.plan_id,
         )
-        count = jnp.asarray(0, dtype=jnp.int32)
-        last_time = jnp.asarray(-jnp.inf, dtype=intervals.dtype)
-        stopped = jnp.asarray(False)
-        capacity_exceeded = jnp.asarray(False)
+        initial_time = jnp.asarray(-jnp.inf, dtype=intervals.dtype)
+        type Carry = tuple[HybridEventTape, Array]
 
-        for bracket_index in range(intervals.shape[0]):
-            left, right = intervals[bracket_index]
+        def commit(carry: Carry, interval: Array) -> tuple[Carry, None]:
+            tape, last_time = carry
+            count, stopped, capacity_exceeded = (
+                tape.event_count,
+                tape.terminal,
+                tape.capacity_exceeded,
+            )
+            left, right = interval
+            left_state, right_state = (
+                state_at_time(left, args),
+                state_at_time(right, args),
+            )
             candidates = []
-            for event_index, scheduled in enumerate(self.events):
-                left_state = state_at_time(left, args)
-                right_state = state_at_time(right, args)
+            for scheduled, event in zip(self.events, events, strict=True):
                 left_guard = scheduled.guard.guard(left, left_state, args)
                 right_guard = scheduled.guard.guard(right, right_state, args)
                 crossed = left_guard * right_guard <= 0.0
@@ -191,9 +201,8 @@ class HybridSchedulePlan(StrictModule, NonTrainableState):
                     | ((scheduled.guard.direction > 0) & (right_guard > left_guard))
                     | ((scheduled.guard.direction < 0) & (right_guard < left_guard))
                 )
-                assert scheduled.event is not None
                 localized = localize_hybrid_event(
-                    scheduled.event,
+                    event,
                     state_at_time,
                     left,
                     right,
@@ -337,18 +346,9 @@ class HybridSchedulePlan(StrictModule, NonTrainableState):
                 tape.policy_id,
                 tape.schedule_id,
             )
-            count = tape.event_count
-            last_time = jnp.where(write, winner_event_time, last_time)
-            stopped = tape.terminal
+            return (tape, jnp.where(write, winner_event_time, last_time)), None
 
-        tape = eqx.tree_at(
-            lambda value: (value.capacity_exceeded, value.status),
-            tape,
-            (
-                capacity_exceeded,
-                jnp.where(capacity_exceeded, policy.failure, tape.status),
-            ),
-        )
+        (tape, _), _ = jax.lax.scan(commit, (tape, initial_time), intervals)
         return HybridScheduleResult(
             tape.event_times,
             tape.event_indices,

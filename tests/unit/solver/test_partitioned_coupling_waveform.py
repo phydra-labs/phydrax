@@ -34,7 +34,7 @@ def _linear_interpolation() -> Any:
     )
 
 
-def test_partitioned_coupling_waveform_scenario_1() -> None:
+def test_barycentric_waveform_interpolation_is_exact_and_capacity_padded() -> None:
     space = phx.linalg.ArraySpace((1,), dtype=jnp.float64, space_id="waveform-scalar")
     source_plan = cpl.CouplingWaveformPlan(4, 2, (0.0, 0.5, 1.0))
     target_plan = cpl.CouplingWaveformPlan(5, 2, (0.0, 0.25, 0.75, 1.0))
@@ -56,6 +56,9 @@ def test_partitioned_coupling_waveform_scenario_1() -> None:
     )
     assert not transferred.grid.active[-1]
     assert transferred.values[-1, 0] == 0.0
+
+
+def test_waveform_fixed_point_and_jit_certify_every_canonical_sample() -> None:
     graph, states, values = _waveform_graph()
     prepared = cpl.prepare_coupling(
         graph, states, values, policy=_waveform_fixed_point_policy()
@@ -77,6 +80,9 @@ def test_partitioned_coupling_waveform_scenario_1() -> None:
         jnp.full((3, 1), 2.0 / 3.0),
         atol=1e-8,
     )
+
+
+def test_waveform_adaptation_activates_one_candidate_and_requests_growth() -> None:
     adaptation = cpl.CouplingWaveformAdaptationPolicy(
         (0.25, 0.75), observable_tolerance=0.1
     )
@@ -94,6 +100,9 @@ def test_partitioned_coupling_waveform_scenario_1() -> None:
     )
     assert exhausted.capacity_exhausted
     assert request.required_samples == 4
+
+
+def test_field_transfer_is_applied_samplewise_to_waveform_exchanges() -> None:
     waveform_plan = cpl.CouplingWaveformPlan(
         3, 1, (0.0, 0.5, 1.0), plan_id="field-waveform-grid"
     )

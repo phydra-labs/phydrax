@@ -29,7 +29,28 @@ if TYPE_CHECKING:
     from ..discretization._cell_geometry import CellGeometrySpec
     from ..discretization._cell_mesh import CellMesh
     from ..discretization._exact_algebraic_geometry import RadicalElement
-    from ..meshing._association import GeometryAssociation
+    from ..discretization._sphere_chart_records import PreparedSphereChartDeformation
+    from ..geometry._domain_boundary import MeshingDomainBoundarySource
+    from ..geometry._mapped_reference_boundary import MappedReferenceBoundarySource
+    from ..geometry._meshing_domain import MeshingDomain
+    from ..geometry._piecewise_linear_boundary import PiecewiseLinearBoundarySource
+    from ..geometry._source_contracts import AbstractGeometryAssociation
+    from ..geometry._sphere_material_atlas import SphereMaterialCellAtlas
+    from ..geometry._surface_source_support import (
+        PreparedSurfaceSourceSupport,
+        SurfaceNativeRestrictionBoundarySource,
+        SurfaceSourceCharts,
+    )
+    from ..meshing._motion_source import NativePlanarMotionSource
+    from ..meshing._surface_boundary_sources import SurfaceChartBoundarySource
+    from ..meshing._surface_envelope import SurfaceEnvelopeSource
+    from ..meshing.providers._native_implicit import _NativeImplicitBoundaryQuery
+    from ..meshing.providers._native_sources import (
+        NativeImplicitSource,
+        NativeMappedHexSource,
+        NativePlanarSource,
+        NativePlcSource,
+    )
 
 from .._archive_columns import (
     ExactTensorArchiveRecipe,
@@ -380,7 +401,7 @@ class SurfaceSourceChartsArchiveRecipe(NamedTuple):
     # Exact chart corners as canonical rational text; source pieces as int rows.
     root_parameter_exact: ExactTensorArchiveRecipe
     root_patches: np.ndarray
-    associations: tuple[GeometryAssociation, ...]
+    associations: tuple[AbstractGeometryAssociation, ...]
     boundary_source: MeshingDomainBoundarySourceArchiveRecipe
     source_root_cell_ids: np.ndarray
     boundary_occurrences: np.ndarray
@@ -1356,6 +1377,420 @@ def _canonical_recipe_payload(recipe: Mapping[str, Any], /) -> bytes:
         raise ValueError("Model artifact recipe is not canonical finite JSON.") from error
 
 
+def _project_planar_motion_source(value: NativePlanarMotionSource, /) -> object:
+    from ..meshing._motion_source import NativePlanarMotionSource
+
+    rebuilt = NativePlanarMotionSource.from_stored_fields(value)
+    source = _source_query_archive_recipe(rebuilt.source)
+    if type(source) is not NativePlanarSourceArchiveRecipe:
+        raise TypeError("Planar motion lost its independent source recipe.")
+    return NativePlanarMotionSourceArchiveRecipe(
+        source,
+        rebuilt.translation,
+        rebuilt.successor.binding_id,
+        rebuilt.transition_id,
+    )
+
+
+def _project_planar_source(value: NativePlanarSource, /) -> object:
+    from ..meshing._motion_source import _rebuild_planar_source
+
+    source = _rebuild_planar_source(value)
+    embedded = source.embedded
+    return NativePlanarSourceArchiveRecipe(
+        source.region.vertices,
+        source.region.edges,
+        source.region.loop_offsets,
+        source.source_id,
+        source.declared_source_revision,
+        None if embedded is None else embedded.vertices,
+        None if embedded is None else embedded.edges,
+        None if embedded is None else embedded.source_id,
+        source.region_scope_entity_ids,
+        source.vertex_entity_ids,
+        source.edge_entity_ids,
+        None if embedded is None else source.embedded_vertex_entity_ids,
+        None if embedded is None else source.embedded_edge_entity_ids,
+        source.binding_id,
+    )
+
+
+def _project_meshing_domain(value: MeshingDomain, /) -> object:
+    value.require_current(value.source_id, value.source_revision)
+    return MeshingDomainArchiveRecipe(
+        value.patches,
+        value.curves,
+        int(value.corner_points.shape[0]),
+        value.source_id,
+        value.source_revision,
+        value.regions,
+        value.tolerance,
+        value.accuracy,
+        value.source_indices,
+        value.source_occurrences,
+        value.region_source_indices,
+        value.region_source_occurrences,
+        value.source_kinds,
+        value.authority_id,
+        value.brep_authority,
+        value.corner_points,
+        value.corner_points_authored,
+        value.domain_id,
+    )
+
+
+def _project_meshing_domain_boundary(value: MeshingDomainBoundarySource, /) -> object:
+    value.require_current()
+    domain_recipe = _source_query_archive_recipe(value.domain)
+    if type(domain_recipe) is not MeshingDomainArchiveRecipe:
+        raise TypeError("Meshing-domain boundary source lost its exact domain recipe.")
+    return MeshingDomainBoundarySourceArchiveRecipe(
+        domain_recipe,
+        value.patches,
+        value.resolution,
+        value.boundary_occurrences,
+        value.boundary_cell_ids,
+        value.boundary_patch_ids,
+        value.source_scope_id,
+    )
+
+
+def _project_surface_charts(value: SurfaceSourceCharts, /) -> object:
+    value.require_current()
+    domain_recipe = _source_query_archive_recipe(value.domain)
+    boundary_recipe = _source_query_archive_recipe(value.boundary_source)
+    if (
+        type(domain_recipe) is not MeshingDomainArchiveRecipe
+        or type(boundary_recipe) is not MeshingDomainBoundarySourceArchiveRecipe
+    ):
+        raise TypeError("Surface source charts lost their exact source recipes.")
+    return SurfaceSourceChartsArchiveRecipe(
+        domain_recipe,
+        value.mesh,
+        value.geometry,
+        value.coordinate_contract,
+        value.root_parameters,
+        ExactTensorArchiveRecipe.encode(value.root_parameter_exact, rational=True),
+        value.root_patches,
+        value.associations,
+        boundary_recipe,
+        value.source_root_cell_ids,
+        value.boundary_occurrences,
+        IntegerRowsArchiveRecipe.encode(value.source_piece_ids),
+        ExactTensorArchiveRecipe.encode(
+            tuple(
+                (
+                    Fraction(root.patch),
+                    Fraction(root.loop),
+                    Fraction(root.use),
+                    root.first,
+                    root.last,
+                    *root.first_uv,
+                    *root.last_uv,
+                )
+                for root in value.trim_roots
+            ),
+            rational=True,
+        ),
+        value.source_chart_id,
+    )
+
+
+def _project_prepared_surface_support(value: PreparedSurfaceSourceSupport, /) -> object:
+    value.require_current()
+    domain_recipe = _source_query_archive_recipe(value.domain)
+    boundary_recipe = _source_query_archive_recipe(value.root_boundary_source)
+    if (
+        type(domain_recipe) is not MeshingDomainArchiveRecipe
+        or type(boundary_recipe) is not MeshingDomainBoundarySourceArchiveRecipe
+    ):
+        raise TypeError("Prepared surface support lost its exact source recipes.")
+    return PreparedSurfaceSourceSupportArchiveRecipe(
+        domain_recipe,
+        value.original,
+        value.root_parameters,
+        boundary_recipe,
+        value.support_id,
+    )
+
+
+def _project_surface_native_restriction(
+    value: SurfaceNativeRestrictionBoundarySource, /
+) -> object:
+    value.require_current()
+    root_recipe = _source_query_archive_recipe(value.root)
+    support_recipe = _source_query_archive_recipe(value.support)
+    if (
+        type(root_recipe) is not MeshingDomainBoundarySourceArchiveRecipe
+        or type(support_recipe) is not PreparedSurfaceSourceSupportArchiveRecipe
+    ):
+        raise TypeError("Native restriction query lost its exact source recipes.")
+    return SurfaceNativeRestrictionBoundarySourceArchiveRecipe(
+        root_recipe,
+        support_recipe,
+        value.mesh,
+        value.geometry,
+        value.source_id,
+        value.source_revision,
+        value.source_scope_id,
+    )
+
+
+def _project_surface_envelope(value: SurfaceEnvelopeSource, /) -> object:
+    from ..geometry.reconstruction._core import ReconstructedGeometrySourceArchiveRecipe
+    from ..geometry.reconstruction._sheet import AuthoredTriangleSheetArchiveRecipe
+
+    value.require_current()
+    original_recipe = _source_query_archive_recipe(value.original)
+    if type(original_recipe) not in (
+        ReconstructedGeometrySourceArchiveRecipe,
+        AuthoredTriangleSheetArchiveRecipe,
+    ):
+        raise TypeError(
+            "Surface envelope lost its exact reconstructed or authored source recipe."
+        )
+    return SurfaceEnvelopeSourceArchiveRecipe(
+        original_recipe,
+        value.source_id,
+        value.coordinate_contract,
+        value.offset,
+        value.spacing,
+        value.certificate_spacing,
+        value.maximum_deviation,
+        value.envelope_mode,
+        value.source_revision,
+        value.envelope_id,
+    )
+
+
+def _project_piecewise_linear_boundary(value: PiecewiseLinearBoundarySource, /) -> object:
+    from ..geometry._piecewise_linear_boundary import PiecewiseLinearDomainBoundaryOwner
+
+    value.require_current()
+    owner_recipe = (
+        value.owner
+        if type(value.owner) is PiecewiseLinearDomainBoundaryOwner
+        else _source_query_archive_recipe(value.owner)
+    )
+    if type(owner_recipe) not in (
+        SurfaceEnvelopeSourceArchiveRecipe,
+        PiecewiseLinearDomainBoundaryOwner,
+        PlcCurveAuthorityArchiveRecipe,
+    ):
+        raise TypeError("Piecewise-linear boundary query lost its exact source owner.")
+    return PiecewiseLinearBoundarySourceArchiveRecipe(
+        owner_recipe,
+        value.entity_dimension,
+        value.entity_ids,
+        value.source_query_id,
+    )
+
+
+def _project_native_plc(value: NativePlcSource, /) -> object:
+    from ..meshing._plc_source import PiecewiseLinearComplex
+    from ..meshing.providers._native_sources import NativePlcSource
+
+    complex_ = PiecewiseLinearComplex.from_stored_fields(value.complex)
+    rebuilt = NativePlcSource(
+        complex_,
+        value.source_id,
+        value.source_revision,
+        mapped_domain=value.mapped_domain,
+        fidelity_source=value.fidelity_source,
+        maximum_deviation=value.maximum_deviation,
+        plc_vertex_root_global_ids=value.plc_vertex_root_global_ids,
+    )
+    if rebuilt.binding_id != value.binding_id:
+        raise ValueError(
+            "Native PLC source binding identity differs from its exact inputs."
+        )
+    fidelity_recipe = (
+        None
+        if value.fidelity_source is None
+        else _source_query_archive_recipe(value.fidelity_source)
+    )
+    if value.fidelity_source is not None and fidelity_recipe is None:
+        raise TypeError("Native PLC source lost its exact fidelity-query recipe.")
+    return NativePlcSourceArchiveRecipe(
+        complex_,
+        value.source_id,
+        value.source_revision,
+        value.mapped_domain,
+        fidelity_recipe,
+        value.maximum_deviation,
+        value.plc_vertex_root_global_ids,
+        value.binding_id,
+    )
+
+
+def _project_sphere_atlas(value: SphereMaterialCellAtlas, /) -> object:
+    value.require_bound(value.source_mesh, value.source_geometry)
+    profile_recipe = _source_query_archive_recipe(value.source_profile)
+    if type(profile_recipe) is not AnalyticImplicitProfileArchiveRecipe:
+        raise TypeError("Sphere material atlas lost its exact analytic profile recipe.")
+    return SphereMaterialCellAtlasArchiveRecipe(
+        profile_recipe,
+        value.source_mesh,
+        value.source_geometry,
+        value.source_validity,
+        value.source_embedding,
+        value.atlas_id,
+    )
+
+
+def _project_sphere_deformation(value: PreparedSphereChartDeformation, /) -> object:
+    value.require_bound(
+        value.source_mesh,
+        value.source_geometry,
+        value.target_mesh,
+        value.target_geometry,
+    )
+    source_recipe = _source_query_archive_recipe(value.source_atlas)
+    target_recipe = _source_query_archive_recipe(value.target_atlas)
+    if (
+        type(source_recipe) is not SphereMaterialCellAtlasArchiveRecipe
+        or type(target_recipe) is not SphereMaterialCellAtlasArchiveRecipe
+    ):
+        raise TypeError("Sphere deformation lost one of its exact atlas recipes.")
+    return PreparedSphereChartDeformationArchiveRecipe(
+        source_recipe, target_recipe, value.deformation_id
+    )
+
+
+def _project_native_mapped_hex(value: NativeMappedHexSource, /) -> object:
+    value.validate_restored()
+    reference_recipe = _source_query_archive_recipe(value.reference)
+    if type(reference_recipe) is not NativePlcSourceArchiveRecipe:
+        raise TypeError(
+            "Mapped hex authority lost its exact native PLC reference recipe."
+        )
+    return NativeMappedHexSourceArchiveRecipe(
+        reference_recipe,
+        value.domain,
+        value.root_relation.vertex_root_global_ids,
+        value.source_id,
+        value.source_revision,
+        value.binding_id,
+        value.root_relation.relation_id,
+    )
+
+
+def _project_surface_chart_boundary(value: SurfaceChartBoundarySource, /) -> object:
+    from ..geometry._domain_boundary import MeshingDomainBoundarySource
+
+    value.require_current()
+    from ..discretization._sphere_chart_records import (
+        PreparedSphereChartDeformation,
+    )
+    from ..meshing._surface_boundary_sources import (
+        SurfaceSubdivisionBoundarySource,
+    )
+
+    deformation = value.deformation
+    source_profile_id = None
+    source_profile_revision = None
+    source_atlas_id = target_atlas_id = None
+    if type(deformation) is PreparedSphereChartDeformation:
+        source_atlas = deformation.source_atlas
+        target_atlas = deformation.target_atlas
+        source_profile_id = source_atlas.source_profile.source_id
+        source_profile_revision = source_atlas.source_profile.source_revision
+        source_atlas_id = source_atlas.atlas_id
+        target_atlas_id = target_atlas.atlas_id
+    if isinstance(value.root, MeshingDomainBoundarySource):
+        root_scope_id = value.root.source_scope_id
+    elif isinstance(value.root, SurfaceSubdivisionBoundarySource):
+        root_scope_id = value.root.current_boundary_source.source_scope_id
+    else:
+        raise TypeError("Surface chart boundary source has an unregistered root query.")
+    return SurfaceChartBoundarySourceArchiveRecipe(
+        value.root,
+        value.support,
+        deformation,
+        value.predecessor_fidelity,
+        value.source_id,
+        value.source_revision,
+        value.source_query_id,
+        root_scope_id,
+        value.domain.domain_id,
+        value.support.support_id,
+        deformation.domain_id,
+        deformation.deformation_id,
+        value.predecessor_fidelity.certificate_id,
+        source_profile_id,
+        source_profile_revision,
+        source_atlas_id,
+        target_atlas_id,
+    )
+
+
+def _project_mapped_reference_boundary(value: MappedReferenceBoundarySource, /) -> object:
+    value.require_current()
+    authority_recipe = _source_query_archive_recipe(value.authority)
+    if not isinstance(
+        authority_recipe,
+        (
+            NativeMappedHexSourceArchiveRecipe,
+            NativePlcSourceArchiveRecipe,
+            MappedCoreFacetAuthorityArchiveRecipe,
+        ),
+    ) or type(authority_recipe) not in (
+        NativeMappedHexSourceArchiveRecipe,
+        NativePlcSourceArchiveRecipe,
+        MappedCoreFacetAuthorityArchiveRecipe,
+    ):
+        raise TypeError("Mapped boundary query lost its exact root authority recipe.")
+    return MappedReferenceBoundarySourceArchiveRecipe(
+        authority_recipe,
+        value.face_scope_keys,
+        value.edge_scope_keys,
+        value.source_query_id,
+    )
+
+
+def _project_native_implicit_query(value: _NativeImplicitBoundaryQuery, /) -> object:
+    value.require_current()
+    query_recipe = _source_query_archive_recipe(value.query)
+    if type(query_recipe) is not AdaptiveImplicitBoundarySourceArchiveRecipe:
+        raise TypeError("Native implicit query lost its adaptive source recipe.")
+    profile_recipe: AnalyticImplicitProfileArchiveRecipe | None = None
+    if value.authoring_profile is not None:
+        recipe = _source_query_archive_recipe(value.authoring_profile)
+        if type(recipe) is not AnalyticImplicitProfileArchiveRecipe:
+            raise TypeError(
+                "Native implicit query lost its exact authoring-profile recipe."
+            )
+        profile_recipe = recipe
+    return NativeImplicitBoundaryQueryArchiveRecipe(
+        query_recipe,
+        value.source_id,
+        value.source_revision,
+        value.frame_id,
+        profile_recipe,
+        value.query_id,
+    )
+
+
+def _project_native_implicit_source(value: NativeImplicitSource, /) -> object:
+    implicit_profile: AnalyticImplicitProfileArchiveRecipe | None = None
+    if value.authoring_profile is not None:
+        recipe = _source_query_archive_recipe(value.authoring_profile)
+        if type(recipe) is not AnalyticImplicitProfileArchiveRecipe:
+            raise TypeError(
+                "Native implicit source lost its exact authoring-profile recipe."
+            )
+        implicit_profile = recipe
+    return NativeImplicitSourceArchiveRecipe(
+        value.geometry,
+        value.grid,
+        None if value.discovery is None else value.discovery.archive_recipe,
+        implicit_profile,
+        value.source_id,
+        value.source_revision,
+        value.binding_id,
+    )
+
+
 def _source_query_archive_recipe(value: Any, /) -> object | None:
     """Project query owners onto their exact inputs, excluding prepared caches."""
     if type(value).__module__ not in {
@@ -1386,10 +1821,7 @@ def _source_query_archive_recipe(value: Any, /) -> object | None:
     from ..geometry._domain_boundary import MeshingDomainBoundarySource
     from ..geometry._mapped_reference_boundary import MappedReferenceBoundarySource
     from ..geometry._meshing_domain import MeshingDomain
-    from ..geometry._piecewise_linear_boundary import (
-        PiecewiseLinearBoundarySource,
-        PiecewiseLinearDomainBoundaryOwner,
-    )
+    from ..geometry._piecewise_linear_boundary import PiecewiseLinearBoundarySource
     from ..geometry._source_boundary_records import SourceBoundaryQuery
     from ..geometry._sphere_material_atlas import SphereMaterialCellAtlas
     from ..geometry._surface_source_support import (
@@ -1403,15 +1835,8 @@ def _source_query_archive_recipe(value: Any, /) -> object | None:
     )
     from ..geometry.implicit._analytic_profile import AnalyticImplicitProfile
     from ..geometry.reconstruction._boundary import ReconstructedTriangleBoundarySource
-    from ..geometry.reconstruction._core import (
-        ReconstructedGeometrySource,
-        ReconstructedGeometrySourceArchiveRecipe,
-    )
-    from ..geometry.reconstruction._sheet import (
-        AuthoredTriangleSheet,
-        AuthoredTriangleSheetArchiveRecipe,
-    )
-    from ..meshing._plc_source import PiecewiseLinearComplex
+    from ..geometry.reconstruction._core import ReconstructedGeometrySource
+    from ..geometry.reconstruction._sheet import AuthoredTriangleSheet
     from ..meshing._surface_boundary_sources import (
         _boundary_occurrence_identity,
         SurfaceChartBoundarySource,
@@ -1429,37 +1854,9 @@ def _source_query_archive_recipe(value: Any, /) -> object | None:
         from ..meshing._motion_source import NativePlanarMotionSource
 
         if type(value) is NativePlanarMotionSource:
-            rebuilt = NativePlanarMotionSource.from_stored_fields(value)
-            source = _source_query_archive_recipe(rebuilt.source)
-            if type(source) is not NativePlanarSourceArchiveRecipe:
-                raise TypeError("Planar motion lost its independent source recipe.")
-            return NativePlanarMotionSourceArchiveRecipe(
-                source,
-                rebuilt.translation,
-                rebuilt.successor.binding_id,
-                rebuilt.transition_id,
-            )
+            return _project_planar_motion_source(value)
     if type(value) is NativePlanarSource:
-        from ..meshing._motion_source import _rebuild_planar_source
-
-        source = _rebuild_planar_source(value)
-        embedded = source.embedded
-        return NativePlanarSourceArchiveRecipe(
-            source.region.vertices,
-            source.region.edges,
-            source.region.loop_offsets,
-            source.source_id,
-            source.declared_source_revision,
-            None if embedded is None else embedded.vertices,
-            None if embedded is None else embedded.edges,
-            None if embedded is None else embedded.source_id,
-            source.region_scope_entity_ids,
-            source.vertex_entity_ids,
-            source.edge_entity_ids,
-            None if embedded is None else source.embedded_vertex_entity_ids,
-            None if embedded is None else source.embedded_edge_entity_ids,
-            source.binding_id,
-        )
+        return _project_planar_source(value)
 
     if type(value) is AnalyticImplicitProfile:
         return AnalyticImplicitProfileArchiveRecipe(
@@ -1504,138 +1901,17 @@ def _source_query_archive_recipe(value: Any, /) -> object | None:
             value.source_revision,
         )
     if type(value) is MeshingDomain:
-        value.require_current(value.source_id, value.source_revision)
-        return MeshingDomainArchiveRecipe(
-            value.patches,
-            value.curves,
-            int(value.corner_points.shape[0]),
-            value.source_id,
-            value.source_revision,
-            value.regions,
-            value.tolerance,
-            value.accuracy,
-            value.source_indices,
-            value.source_occurrences,
-            value.region_source_indices,
-            value.region_source_occurrences,
-            value.source_kinds,
-            value.authority_id,
-            value.brep_authority,
-            value.corner_points,
-            value.corner_points_authored,
-            value.domain_id,
-        )
+        return _project_meshing_domain(value)
     if type(value) is MeshingDomainBoundarySource:
-        value.require_current()
-        domain_recipe = _source_query_archive_recipe(value.domain)
-        if type(domain_recipe) is not MeshingDomainArchiveRecipe:
-            raise TypeError(
-                "Meshing-domain boundary source lost its exact domain recipe."
-            )
-        return MeshingDomainBoundarySourceArchiveRecipe(
-            domain_recipe,
-            value.patches,
-            value.resolution,
-            value.boundary_occurrences,
-            value.boundary_cell_ids,
-            value.boundary_patch_ids,
-            value.source_scope_id,
-        )
+        return _project_meshing_domain_boundary(value)
     if type(value) is SurfaceSourceCharts:
-        value.require_current()
-        domain_recipe = _source_query_archive_recipe(value.domain)
-        boundary_recipe = _source_query_archive_recipe(value.boundary_source)
-        if (
-            type(domain_recipe) is not MeshingDomainArchiveRecipe
-            or type(boundary_recipe) is not MeshingDomainBoundarySourceArchiveRecipe
-        ):
-            raise TypeError("Surface source charts lost their exact source recipes.")
-        return SurfaceSourceChartsArchiveRecipe(
-            domain_recipe,
-            value.mesh,
-            value.geometry,
-            value.coordinate_contract,
-            value.root_parameters,
-            ExactTensorArchiveRecipe.encode(value.root_parameter_exact, rational=True),
-            value.root_patches,
-            value.associations,
-            boundary_recipe,
-            value.source_root_cell_ids,
-            value.boundary_occurrences,
-            IntegerRowsArchiveRecipe.encode(value.source_piece_ids),
-            ExactTensorArchiveRecipe.encode(
-                tuple(
-                    (
-                        Fraction(root.patch),
-                        Fraction(root.loop),
-                        Fraction(root.use),
-                        root.first,
-                        root.last,
-                        *root.first_uv,
-                        *root.last_uv,
-                    )
-                    for root in value.trim_roots
-                ),
-                rational=True,
-            ),
-            value.source_chart_id,
-        )
+        return _project_surface_charts(value)
     if type(value) is PreparedSurfaceSourceSupport:
-        value.require_current()
-        domain_recipe = _source_query_archive_recipe(value.domain)
-        boundary_recipe = _source_query_archive_recipe(value.root_boundary_source)
-        if (
-            type(domain_recipe) is not MeshingDomainArchiveRecipe
-            or type(boundary_recipe) is not MeshingDomainBoundarySourceArchiveRecipe
-        ):
-            raise TypeError("Prepared surface support lost its exact source recipes.")
-        return PreparedSurfaceSourceSupportArchiveRecipe(
-            domain_recipe,
-            value.original,
-            value.root_parameters,
-            boundary_recipe,
-            value.support_id,
-        )
+        return _project_prepared_surface_support(value)
     if type(value) is SurfaceNativeRestrictionBoundarySource:
-        value.require_current()
-        root_recipe = _source_query_archive_recipe(value.root)
-        support_recipe = _source_query_archive_recipe(value.support)
-        if (
-            type(root_recipe) is not MeshingDomainBoundarySourceArchiveRecipe
-            or type(support_recipe) is not PreparedSurfaceSourceSupportArchiveRecipe
-        ):
-            raise TypeError("Native restriction query lost its exact source recipes.")
-        return SurfaceNativeRestrictionBoundarySourceArchiveRecipe(
-            root_recipe,
-            support_recipe,
-            value.mesh,
-            value.geometry,
-            value.source_id,
-            value.source_revision,
-            value.source_scope_id,
-        )
+        return _project_surface_native_restriction(value)
     if type(value) is SurfaceEnvelopeSource:
-        value.require_current()
-        original_recipe = _source_query_archive_recipe(value.original)
-        if type(original_recipe) not in (
-            ReconstructedGeometrySourceArchiveRecipe,
-            AuthoredTriangleSheetArchiveRecipe,
-        ):
-            raise TypeError(
-                "Surface envelope lost its exact reconstructed or authored source recipe."
-            )
-        return SurfaceEnvelopeSourceArchiveRecipe(
-            original_recipe,
-            value.source_id,
-            value.coordinate_contract,
-            value.offset,
-            value.spacing,
-            value.certificate_spacing,
-            value.maximum_deviation,
-            value.envelope_mode,
-            value.source_revision,
-            value.envelope_id,
-        )
+        return _project_surface_envelope(value)
     if type(value) is _PlcCurveAuthority:
         value.require_current()
         source_recipe = _source_query_archive_recipe(value.source)
@@ -1645,58 +1921,9 @@ def _source_query_archive_recipe(value: Any, /) -> object | None:
             source_recipe, value.domain.reference_domain, value.domain.domain_id
         )
     if type(value) is PiecewiseLinearBoundarySource:
-        value.require_current()
-        owner_recipe = (
-            value.owner
-            if type(value.owner) is PiecewiseLinearDomainBoundaryOwner
-            else _source_query_archive_recipe(value.owner)
-        )
-        if type(owner_recipe) not in (
-            SurfaceEnvelopeSourceArchiveRecipe,
-            PiecewiseLinearDomainBoundaryOwner,
-            PlcCurveAuthorityArchiveRecipe,
-        ):
-            raise TypeError(
-                "Piecewise-linear boundary query lost its exact source owner."
-            )
-        return PiecewiseLinearBoundarySourceArchiveRecipe(
-            owner_recipe,
-            value.entity_dimension,
-            value.entity_ids,
-            value.source_query_id,
-        )
+        return _project_piecewise_linear_boundary(value)
     if type(value) is NativePlcSource:
-        complex_ = PiecewiseLinearComplex.from_stored_fields(value.complex)
-        rebuilt = NativePlcSource(
-            complex_,
-            value.source_id,
-            value.source_revision,
-            mapped_domain=value.mapped_domain,
-            fidelity_source=value.fidelity_source,
-            maximum_deviation=value.maximum_deviation,
-            plc_vertex_root_global_ids=value.plc_vertex_root_global_ids,
-        )
-        if rebuilt.binding_id != value.binding_id:
-            raise ValueError(
-                "Native PLC source binding identity differs from its exact inputs."
-            )
-        fidelity_recipe = (
-            None
-            if value.fidelity_source is None
-            else _source_query_archive_recipe(value.fidelity_source)
-        )
-        if value.fidelity_source is not None and fidelity_recipe is None:
-            raise TypeError("Native PLC source lost its exact fidelity-query recipe.")
-        return NativePlcSourceArchiveRecipe(
-            complex_,
-            value.source_id,
-            value.source_revision,
-            value.mapped_domain,
-            fidelity_recipe,
-            value.maximum_deviation,
-            value.plc_vertex_root_global_ids,
-            value.binding_id,
-        )
+        return _project_native_plc(value)
     if type(value) is SurfaceSubdivisionBoundarySource:
         value.require_current()
         root_recipe = _source_query_archive_recipe(value.root)
@@ -1714,37 +1941,9 @@ def _source_query_archive_recipe(value: Any, /) -> object | None:
             _boundary_occurrence_identity(value.current_boundary_source),
         )
     if type(value) is SphereMaterialCellAtlas:
-        value.require_bound(value.source_mesh, value.source_geometry)
-        profile_recipe = _source_query_archive_recipe(value.source_profile)
-        if type(profile_recipe) is not AnalyticImplicitProfileArchiveRecipe:
-            raise TypeError(
-                "Sphere material atlas lost its exact analytic profile recipe."
-            )
-        return SphereMaterialCellAtlasArchiveRecipe(
-            profile_recipe,
-            value.source_mesh,
-            value.source_geometry,
-            value.source_validity,
-            value.source_embedding,
-            value.atlas_id,
-        )
+        return _project_sphere_atlas(value)
     if type(value) is PreparedSphereChartDeformation:
-        value.require_bound(
-            value.source_mesh,
-            value.source_geometry,
-            value.target_mesh,
-            value.target_geometry,
-        )
-        source_recipe = _source_query_archive_recipe(value.source_atlas)
-        target_recipe = _source_query_archive_recipe(value.target_atlas)
-        if (
-            type(source_recipe) is not SphereMaterialCellAtlasArchiveRecipe
-            or type(target_recipe) is not SphereMaterialCellAtlasArchiveRecipe
-        ):
-            raise TypeError("Sphere deformation lost one of its exact atlas recipes.")
-        return PreparedSphereChartDeformationArchiveRecipe(
-            source_recipe, target_recipe, value.deformation_id
-        )
+        return _project_sphere_deformation(value)
     if type(value).__module__ == "phydrax.meshing._layer_core_facet_authority":
         from ..meshing._layer_core_facet_authority import MappedCoreFacetAuthority
 
@@ -1759,135 +1958,21 @@ def _source_query_archive_recipe(value: Any, /) -> object | None:
                 value.root_relation.relation_id,
             )
     if type(value) is NativeMappedHexSource:
-        value.validate_restored()
-        reference_recipe = _source_query_archive_recipe(value.reference)
-        if type(reference_recipe) is not NativePlcSourceArchiveRecipe:
-            raise TypeError(
-                "Mapped hex authority lost its exact native PLC reference recipe."
-            )
-        return NativeMappedHexSourceArchiveRecipe(
-            reference_recipe,
-            value.domain,
-            value.root_relation.vertex_root_global_ids,
-            value.source_id,
-            value.source_revision,
-            value.binding_id,
-            value.root_relation.relation_id,
-        )
+        return _project_native_mapped_hex(value)
     if type(value) is SurfaceChartBoundarySource:
-        value.require_current()
-        from ..discretization._sphere_chart_records import (
-            PreparedSphereChartDeformation,
-        )
-        from ..meshing._surface_boundary_sources import (
-            SurfaceSubdivisionBoundarySource,
-        )
-
-        deformation = value.deformation
-        source_profile_id = None
-        source_profile_revision = None
-        source_atlas_id = target_atlas_id = None
-        if type(deformation) is PreparedSphereChartDeformation:
-            source_atlas = deformation.source_atlas
-            target_atlas = deformation.target_atlas
-            source_profile_id = source_atlas.source_profile.source_id
-            source_profile_revision = source_atlas.source_profile.source_revision
-            source_atlas_id = source_atlas.atlas_id
-            target_atlas_id = target_atlas.atlas_id
-        if isinstance(value.root, MeshingDomainBoundarySource):
-            root_scope_id = value.root.source_scope_id
-        elif isinstance(value.root, SurfaceSubdivisionBoundarySource):
-            root_scope_id = value.root.current_boundary_source.source_scope_id
-        else:
-            raise TypeError(
-                "Surface chart boundary source has an unregistered root query."
-            )
-        return SurfaceChartBoundarySourceArchiveRecipe(
-            value.root,
-            value.support,
-            deformation,
-            value.predecessor_fidelity,
-            value.source_id,
-            value.source_revision,
-            value.source_query_id,
-            root_scope_id,
-            value.domain.domain_id,
-            value.support.support_id,
-            deformation.domain_id,
-            deformation.deformation_id,
-            value.predecessor_fidelity.certificate_id,
-            source_profile_id,
-            source_profile_revision,
-            source_atlas_id,
-            target_atlas_id,
-        )
+        return _project_surface_chart_boundary(value)
     if type(value) is MappedReferenceBoundarySource:
-        value.require_current()
-        authority_recipe = _source_query_archive_recipe(value.authority)
-        if not isinstance(
-            authority_recipe,
-            (
-                NativeMappedHexSourceArchiveRecipe,
-                NativePlcSourceArchiveRecipe,
-                MappedCoreFacetAuthorityArchiveRecipe,
-            ),
-        ) or type(authority_recipe) not in (
-            NativeMappedHexSourceArchiveRecipe,
-            NativePlcSourceArchiveRecipe,
-            MappedCoreFacetAuthorityArchiveRecipe,
-        ):
-            raise TypeError("Mapped boundary query lost its exact root authority recipe.")
-        return MappedReferenceBoundarySourceArchiveRecipe(
-            authority_recipe,
-            value.face_scope_keys,
-            value.edge_scope_keys,
-            value.source_query_id,
-        )
+        return _project_mapped_reference_boundary(value)
     if type(value).__module__ == "phydrax.meshing.providers._native_implicit":
         from ..meshing.providers._native_implicit import _NativeImplicitBoundaryQuery
 
         if type(value) is _NativeImplicitBoundaryQuery:
-            value.require_current()
-            query_recipe = _source_query_archive_recipe(value.query)
-            if type(query_recipe) is not AdaptiveImplicitBoundarySourceArchiveRecipe:
-                raise TypeError("Native implicit query lost its adaptive source recipe.")
-            profile_recipe: AnalyticImplicitProfileArchiveRecipe | None = None
-            if value.authoring_profile is not None:
-                recipe = _source_query_archive_recipe(value.authoring_profile)
-                if type(recipe) is not AnalyticImplicitProfileArchiveRecipe:
-                    raise TypeError(
-                        "Native implicit query lost its exact authoring-profile recipe."
-                    )
-                profile_recipe = recipe
-            return NativeImplicitBoundaryQueryArchiveRecipe(
-                query_recipe,
-                value.source_id,
-                value.source_revision,
-                value.frame_id,
-                profile_recipe,
-                value.query_id,
-            )
+            return _project_native_implicit_query(value)
     if type(value).__module__ == "phydrax.meshing.providers._native_sources":
         from ..meshing.providers._native_sources import NativeImplicitSource
 
         if type(value) is NativeImplicitSource:
-            implicit_profile: AnalyticImplicitProfileArchiveRecipe | None = None
-            if value.authoring_profile is not None:
-                recipe = _source_query_archive_recipe(value.authoring_profile)
-                if type(recipe) is not AnalyticImplicitProfileArchiveRecipe:
-                    raise TypeError(
-                        "Native implicit source lost its exact authoring-profile recipe."
-                    )
-                implicit_profile = recipe
-            return NativeImplicitSourceArchiveRecipe(
-                value.geometry,
-                value.grid,
-                None if value.discovery is None else value.discovery.archive_recipe,
-                implicit_profile,
-                value.source_id,
-                value.source_revision,
-                value.binding_id,
-            )
+            return _project_native_implicit_source(value)
     if isinstance(value, SourceBoundaryQuery):
         raise TypeError(
             f"No explicit source-query archive recipe is registered for {type(value).__name__}."
@@ -2512,8 +2597,7 @@ _RUNTIME_TELEMETRY_FIELDS: dict[tuple[str, str], frozenset[str]] = {
 }
 
 
-def model_archive_projection(value: Any, /) -> Any:
-    """Return a structural archive view with query caches replaced by owner inputs."""
+def _project_epoch_and_layer_inputs(value: Any, /) -> object | None:
     if (
         type(value).__module__ == "phydrax.discretization.fem._hp_runtime"
         and type(value).__name__ == "FiniteElementHPEpoch"
@@ -2559,6 +2643,10 @@ def model_archive_projection(value: Any, /) -> Any:
                 for field in dataclasses.fields(value)
             }
             return _restore_dataclass(type(value), fields)
+    return None
+
+
+def _project_image_records(value: Any, /) -> object | None:
     if type(value).__module__ == "phydrax.imaging._core":
         from ..imaging._core import ImageIndexAffine, LabelVolume
 
@@ -2616,6 +2704,10 @@ def model_archive_projection(value: Any, /) -> Any:
             return ImageQualityFlagArchiveRecipe(
                 value.name, value.mask, value.meaning, value.flag_id
             )
+    return None
+
+
+def _project_geometry_authority(value: Any, /) -> object | None:
     if type(value).__module__ == "phydrax.geometry._compartments":
         from ..geometry._compartments import CompartmentMeshingSource
 
@@ -2706,6 +2798,10 @@ def model_archive_projection(value: Any, /) -> Any:
             else:
                 fields[field.name] = model_archive_projection(item)
         return PiecewiseLinearComplexArchiveRecipe(fields)
+    return None
+
+
+def _project_cad_topology(value: Any, /) -> object | None:
     if type(value).__module__ == "phydrax.geometry._cad_revision":
         from ..geometry._cad_revision import (
             AssociationGraph,
@@ -2812,6 +2908,10 @@ def model_archive_projection(value: Any, /) -> Any:
             model_archive_projection(value.plan),
             value.tessellation_policy,
         )
+    return None
+
+
+def _project_implicit_chart_observations(value: Any, /) -> object | None:
     if (
         type(value).__module__ == "phydrax.geometry.implicit._source_charts"
         and type(value).__name__ == "ImplicitRootChartEvidence"
@@ -2853,7 +2953,10 @@ def model_archive_projection(value: Any, /) -> Any:
                 source_geometry=model_archive_projection(recipe.source_geometry),
                 field=model_archive_projection(recipe.field),
             )
+    return None
 
+
+def _project_runtime_archive_recipes(value: Any, /) -> object | None:
     state_recipe = _finite_element_accepted_state_archive_recipe(value)
     if state_recipe is not None:
         return model_archive_projection(state_recipe)
@@ -2887,6 +2990,10 @@ def model_archive_projection(value: Any, /) -> Any:
     recipe = _source_query_archive_recipe(value)
     if recipe is not None:
         return model_archive_projection(recipe)
+    return None
+
+
+def _project_linear_archive_records(value: Any, /) -> object | None:
     if (
         type(value).__module__ == "phydrax.linalg._spaces"
         and type(value).__name__ == "ArraySpace"
@@ -2941,6 +3048,10 @@ def model_archive_projection(value: Any, /) -> Any:
             value.accumulation_dtype,
             value.block_shape,
         )
+    return None
+
+
+def _project_archive_children(value: Any, /) -> Any:
     if isinstance(value, (jax.Array, np.ndarray)) or _is_prng_key(value):
         return value
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
@@ -3013,6 +3124,59 @@ def model_archive_projection(value: Any, /) -> Any:
             return MappingProxyType(dict(pairs))
         return dict(pairs)
     return value
+
+
+def model_archive_projection(value: Any, /) -> Any:
+    """Return a structural archive view with query caches replaced by owner inputs."""
+    module = type(value).__module__
+    match module:
+        case (
+            "phydrax.discretization.fem._hp_runtime"
+            | "phydrax.meshing._certification_inputs"
+        ):
+            projected = _project_epoch_and_layer_inputs(value)
+        case (
+            "phydrax.imaging._core"
+            | "phydrax.imaging._asset"
+            | "phydrax.measurement._field"
+        ):
+            projected = _project_image_records(value)
+        case (
+            "phydrax.geometry._compartments"
+            | "phydrax.geometry._affine_plc_domain"
+            | "phydrax.geometry._affine_plc_geometry"
+            | "phydrax.geometry._affine_plc_boundary"
+            | "phydrax.geometry._source_boundary_records"
+            | "phydrax.meshing._plc_source"
+        ):
+            projected = _project_geometry_authority(value)
+        case (
+            "phydrax.geometry._cad_revision"
+            | "phydrax.geometry.brep._partition"
+            | "phydrax.geometry.brep._planar"
+        ):
+            projected = _project_cad_topology(value)
+        case (
+            "phydrax.geometry.implicit._source_charts"
+            | "phydrax.meshing._dual_extraction"
+        ):
+            projected = _project_implicit_chart_observations(value)
+        case _:
+            projected = None
+    if projected is not None:
+        return projected
+    projected = _project_runtime_archive_recipes(value)
+    if projected is not None:
+        return projected
+    if module in (
+        "phydrax.linalg._spaces",
+        "phydrax.linalg._operator_pairing",
+        "phydrax.sparse._linear",
+    ):
+        projected = _project_linear_archive_records(value)
+        if projected is not None:
+            return projected
+    return _project_archive_children(value)
 
 
 def _recipe_contains_array(recipe: Mapping[str, Any], /) -> bool:
@@ -3466,6 +3630,342 @@ def validate_model_structure_recipe(
     _validate_model_structure_recipe(recipe, limits, _OccurrenceRecipeOwners())
 
 
+type _PendingRecipeNodes = list[tuple[Any, int, str]]
+
+
+def _recipe_buffer_size(
+    node: dict[str, Any],
+    kind: str,
+    limits: ArrayArchiveLimits | None,
+    path: str,
+    /,
+) -> tuple[int, int]:
+    if kind == "array":
+        _recipe_fields(node, {"kind", "shape", "dtype", "backend"}, path)
+        if node["backend"] not in ("jax", "numpy"):
+            raise ValueError(f"{path} has an invalid array backend.")
+        _, _, elements, byte_count = _recipe_array_spec(
+            node["shape"], node["dtype"], limits, path
+        )
+        return elements, byte_count
+
+    # The caller has already selected the PRNG-key route.
+    _recipe_fields(node, {"kind", "shape", "implementation"}, path)
+    implementation = node["implementation"]
+    if (
+        not isinstance(implementation, str)
+        or implementation not in _PRNG_IMPLEMENTATION_WORDS
+    ):
+        raise ValueError(f"{path} has an unsupported PRNG implementation.")
+    shape, _, elements, byte_count = _recipe_array_spec(
+        node["shape"], np.dtype(np.uint32).str, limits, path
+    )
+    if not shape or shape[-1] != _PRNG_IMPLEMENTATION_WORDS[implementation]:
+        raise ValueError(f"{path} PRNG key-data shape is incompatible.")
+    return elements, byte_count
+
+
+def _charge_recipe_buffer(
+    elements: int,
+    byte_count: int,
+    total_elements: int,
+    total_bytes: int,
+    maximum_addressable: int,
+    limits: ArrayArchiveLimits | None,
+    /,
+) -> tuple[int, int]:
+    if limits is None:
+        if total_elements > maximum_addressable - elements:
+            raise ValueError("Model recipe exceeds addressable total elements.")
+        if total_bytes > maximum_addressable - byte_count:
+            raise ValueError("Model recipe exceeds addressable total bytes.")
+    else:
+        if total_elements > limits.max_total_array_elements - elements:
+            raise ValueError("Model artifact recipe exceeds its total element limit.")
+        if total_bytes > limits.max_aggregate_bytes - byte_count:
+            raise ValueError("Model artifact recipe exceeds its total array-byte limit.")
+    return total_elements + elements, total_bytes + byte_count
+
+
+def _admit_value_recipe(
+    node: dict[str, Any],
+    kind: str,
+    depth: int,
+    path: str,
+    limits: ArrayArchiveLimits | None,
+    pending: _PendingRecipeNodes,
+    /,
+) -> bool:
+    """Validate closed non-registry value recipes before any reconstruction."""
+    match kind:
+        case "literal":
+            _recipe_fields(node, {"kind", "value"}, path)
+            value = node["value"]
+            if value is not None and type(value) not in (str, bool, int, float):
+                raise TypeError(f"{path} literal has an invalid type.")
+            if isinstance(value, float) and not np.isfinite(value):
+                raise ValueError(f"{path} literal must be finite.")
+            return True
+        case "fraction":
+            _recipe_fields(node, {"kind", "numerator", "denominator"}, path)
+            numerator = node["numerator"]
+            denominator = node["denominator"]
+            if (
+                type(numerator) is not int
+                or type(denominator) is not int
+                or denominator <= 0
+                or math.gcd(numerator, denominator) != 1
+            ):
+                raise ValueError(f"{path} fraction must be a reduced exact rational.")
+            return True
+        case "complex":
+            _recipe_fields(node, {"kind", "real", "imag"}, path)
+            components = (node["real"], node["imag"])
+            if any(
+                type(component) not in (int, float) or not np.isfinite(component)
+                for component in components
+            ):
+                raise ValueError(f"{path} complex components must be finite numbers.")
+            return True
+        case "dtype":
+            _recipe_fields(node, {"kind", "value"}, path)
+            if not isinstance(node["value"], str):
+                raise TypeError(f"{path} dtype value must be text.")
+            _recipe_array_spec([], node["value"], limits, path)
+            return True
+        case "bytes":
+            _recipe_fields(node, {"kind", "value"}, path)
+            if not isinstance(node["value"], str):
+                raise TypeError(f"{path} bytes value must be base64 text.")
+            try:
+                decoded = base64.b64decode(node["value"].encode("ascii"), validate=True)
+            except (UnicodeEncodeError, ValueError) as error:
+                raise ValueError(f"{path} bytes value is invalid base64.") from error
+            if limits is not None and len(decoded) > limits.max_member_bytes:
+                raise ValueError(f"{path} bytes value exceeds the static-byte limit.")
+            return True
+        case "path":
+            _recipe_fields(node, {"kind", "value"}, path)
+            if not isinstance(node["value"], str):
+                raise TypeError(f"{path} path value must be text.")
+            return True
+        case "slice":
+            _recipe_fields(node, {"kind", "start", "stop", "step"}, path)
+            pending.extend(
+                (
+                    (node["start"], depth + 1, f"{path}.start"),
+                    (node["stop"], depth + 1, f"{path}.stop"),
+                    (node["step"], depth + 1, f"{path}.step"),
+                )
+            )
+            return True
+        case "ellipsis":
+            _recipe_fields(node, {"kind"}, path)
+            return True
+    return False
+
+
+def _validate_radical_recipe(node: dict[str, Any], path: str, /) -> None:
+    _recipe_fields(node, {"kind", "type", "terms"}, path)
+    radical_type = _radical_element_type()
+    if (
+        node["type"] != _RADICAL_TYPE_ID
+        or artifact_value(node["type"]) is not radical_type
+    ):
+        raise TypeError(f"{path} radical type is not the registered exact scalar.")
+    terms = node["terms"]
+    if not isinstance(terms, list):
+        raise TypeError(f"{path} radical terms must be a list.")
+    previous_radicand = 0
+    for term in terms:
+        if (
+            not isinstance(term, list)
+            or len(term) != 3
+            or type(term[0]) is not int
+            or term[0] <= previous_radicand
+            or type(term[1]) is not int
+            or type(term[2]) is not int
+            or term[1] == 0
+            or term[2] <= 0
+            or math.gcd(term[1], term[2]) != 1
+        ):
+            raise ValueError(f"{path} radical terms are not canonical rationals.")
+        previous_radicand = term[0]
+
+
+def _queue_rational_polynomial_recipe(
+    node: dict[str, Any], depth: int, path: str, pending: _PendingRecipeNodes, /
+) -> None:
+    _recipe_fields(node, {"kind", "type", "numerator", "denominator"}, path)
+    polynomial_type = _rational_polynomial_type()
+    if (
+        node["type"] != _RATIONAL_POLYNOMIAL_TYPE_ID
+        or artifact_value(node["type"]) is not polynomial_type
+    ):
+        raise TypeError(
+            f"{path} rational polynomial type is not the registered exact scalar."
+        )
+    for name in ("numerator", "denominator"):
+        child = node[name]
+        if not isinstance(child, dict) or child.get("kind") != "mappingproxy":
+            raise TypeError(f"{path}.{name} must be an immutable exact polynomial map.")
+        pending.append((child, depth + 1, f"{path}.{name}"))
+
+
+def _queue_finite_element_recipe(
+    node: dict[str, Any], depth: int, path: str, pending: _PendingRecipeNodes, /
+) -> None:
+    _recipe_fields(node, {"kind", "type", "recipe"}, path)
+    element_type, recipe_type = _finite_element_archive_types()
+    type_id = node["type"]
+    if (
+        not isinstance(type_id, str)
+        or type_id != artifact_value_id(element_type)
+        or artifact_value(type_id) is not element_type
+    ):
+        raise TypeError(f"{path} FE projection has an unregistered element type.")
+    recipe = node["recipe"]
+    if (
+        not isinstance(recipe, dict)
+        or recipe.get("kind") != "dataclass"
+        or recipe.get("type") != artifact_value_id(recipe_type)
+        or artifact_value(recipe["type"]) is not recipe_type
+    ):
+        raise TypeError(f"{path} FE projection lost its exact element recipe.")
+    pending.append((recipe, depth + 1, f"{path}.recipe"))
+
+
+def _queue_strict_value_recipe(
+    node: dict[str, Any], depth: int, path: str, pending: _PendingRecipeNodes, /
+) -> None:
+    _recipe_fields(node, {"kind", "type", "fields"}, path)
+    type_id = node["type"]
+    if not isinstance(type_id, str):
+        raise TypeError(f"{path} strict value identity must be text.")
+    value_type = artifact_value(type_id)
+    if not isinstance(value_type, type) or artifact_value_id(value_type) != type_id:
+        raise TypeError(f"{path} strict value type is not canonically registered.")
+    expected = _strict_value_field_names(value_type)
+    fields = node["fields"]
+    if expected is None:
+        raise TypeError(f"{path} strict value type is not admitted.")
+    if not isinstance(fields, dict):
+        raise TypeError(f"{path} strict value fields must be an object.")
+    if set(fields) != set(expected):
+        raise ValueError(f"{path} strict value fields do not match their type.")
+    pending.extend(
+        (fields[name], depth + 1, f"{path}.fields.{name}") for name in expected
+    )
+
+
+def _admit_registered_recipe(
+    node: dict[str, Any],
+    kind: str,
+    depth: int,
+    path: str,
+    pending: _PendingRecipeNodes,
+    /,
+) -> bool:
+    """Bind registered owners and queue their fields in declaration order."""
+    match kind:
+        case "enum":
+            _recipe_fields(node, {"kind", "type", "name"}, path)
+            if not isinstance(node["type"], str) or not isinstance(node["name"], str):
+                raise TypeError(f"{path} enum identity must contain text.")
+            enum_type = artifact_value(node["type"])
+            if not isinstance(enum_type, type) or not issubclass(enum_type, enum.Enum):
+                raise TypeError(f"{path} enum identity does not resolve to an enum.")
+            if node["name"] not in enum_type.__members__:
+                raise ValueError(f"{path} enum member is unknown.")
+            return True
+        case "type" | "callable":
+            _recipe_fields(node, {"kind", "value"}, path)
+            if not isinstance(node["value"], str):
+                raise TypeError(f"{path} artifact identity must be text.")
+            resolved = artifact_value(node["value"])
+            if kind == "type" and not isinstance(resolved, type):
+                raise TypeError(f"{path} does not resolve to a type.")
+            if kind == "callable" and not callable(resolved):
+                raise TypeError(f"{path} does not resolve to a callable.")
+            return True
+        case "namedtuple":
+            _recipe_fields(node, {"kind", "type", "items"}, path)
+            cls = artifact_value(node["type"]) if isinstance(node["type"], str) else None
+            if not isinstance(cls, type) or "_fields" not in vars(cls):
+                raise TypeError(f"{path} identity does not resolve to a named tuple.")
+            items = node["items"]
+            if not isinstance(items, list) or len(items) != len(cls._fields):
+                raise ValueError(f"{path} named-tuple fields are invalid.")
+            pending.extend(
+                (item, depth + 1, f"{path}.items[{index}]")
+                for index, item in enumerate(items)
+            )
+            return True
+        case "finite_element_spec":
+            _queue_finite_element_recipe(node, depth, path, pending)
+            return True
+        case "dataclass":
+            _recipe_fields(node, {"kind", "type", "fields"}, path)
+            cls = artifact_value(node["type"]) if isinstance(node["type"], str) else None
+            fields = node["fields"]
+            if not isinstance(cls, type) or not dataclasses.is_dataclass(cls):
+                raise TypeError(f"{path} identity does not resolve to a dataclass.")
+            if not isinstance(fields, dict):
+                raise TypeError(f"{path} dataclass fields must be an object.")
+            expected = tuple(field.name for field in dataclasses.fields(cls))
+            if set(fields) != set(expected):
+                raise ValueError(f"{path} dataclass fields do not match their type.")
+            pending.extend(
+                (fields[name], depth + 1, f"{path}.fields.{name}") for name in expected
+            )
+            return True
+        case "strict_value":
+            _queue_strict_value_recipe(node, depth, path, pending)
+            return True
+    return False
+
+
+type _CanonicalRecipeGroups = list[tuple[str, list[Mapping[str, Any]]]]
+
+
+def _queue_recipe_collection(
+    node: dict[str, Any],
+    kind: str,
+    depth: int,
+    path: str,
+    pending: _PendingRecipeNodes,
+    canonical_sets: _CanonicalRecipeGroups,
+    canonical_mappings: _CanonicalRecipeGroups,
+    /,
+) -> None:
+    """Queue collection children and defer canonical ordering until after admission."""
+    if kind in ("tuple", "list", "set", "frozenset"):
+        _recipe_fields(node, {"kind", "items"}, path)
+        items = node["items"]
+        if not isinstance(items, list):
+            raise TypeError(f"{path} items must be a list.")
+        if kind in ("set", "frozenset"):
+            canonical_sets.append((path, items))
+        pending.extend(
+            (item, depth + 1, f"{path}.items[{index}]")
+            for index, item in enumerate(items)
+        )
+    elif kind in ("mapping", "frozendict", "mappingproxy"):
+        _recipe_fields(node, {"kind", "items"}, path)
+        items = node["items"]
+        if not isinstance(items, list) or any(
+            not isinstance(pair, list) or len(pair) != 2 for pair in items
+        ):
+            raise TypeError(f"{path} mapping items must be key/value pairs.")
+        keys = [pair[0] for pair in items]
+        canonical_mappings.append((path, keys))
+        for index, (key, value) in enumerate(items):
+            pending.append((key, depth + 1, f"{path}.items[{index}].key"))
+            pending.append((value, depth + 1, f"{path}.items[{index}].value"))
+    else:
+        raise ValueError(f"Unknown model artifact recipe kind {kind!r}.")
+
+
 def _validate_model_structure_recipe(
     recipe: Mapping[str, Any],
     limits: ArrayArchiveLimits | None,
@@ -3474,9 +3974,9 @@ def _validate_model_structure_recipe(
 ) -> None:
     if limits is not None and not isinstance(limits, ArrayArchiveLimits):
         raise TypeError("limits must be an ArrayArchiveLimits instance.")
-    pending: list[tuple[Any, int, str]] = [(recipe, 1, "recipe")]
-    canonical_sets: list[tuple[str, list[Mapping[str, Any]]]] = []
-    canonical_mappings: list[tuple[str, list[Mapping[str, Any]]]] = []
+    pending: _PendingRecipeNodes = [(recipe, 1, "recipe")]
+    canonical_sets: _CanonicalRecipeGroups = []
+    canonical_mappings: _CanonicalRecipeGroups = []
     total_elements = 0
     total_bytes = 0
     node_count = 0
@@ -3494,284 +3994,33 @@ def _validate_model_structure_recipe(
         if not isinstance(kind, str):
             raise ValueError(f"{path} has no valid recipe kind.")
 
-        if kind == "array":
-            _recipe_fields(node, {"kind", "shape", "dtype", "backend"}, path)
-            if node["backend"] not in ("jax", "numpy"):
-                raise ValueError(f"{path} has an invalid array backend.")
-            _, _, elements, byte_count = _recipe_array_spec(
-                node["shape"], node["dtype"], limits, path
-            )
-        elif kind == "prng_key":
-            _recipe_fields(node, {"kind", "shape", "implementation"}, path)
-            implementation = node["implementation"]
-            if (
-                not isinstance(implementation, str)
-                or implementation not in _PRNG_IMPLEMENTATION_WORDS
-            ):
-                raise ValueError(f"{path} has an unsupported PRNG implementation.")
-            shape, _, elements, byte_count = _recipe_array_spec(
-                node["shape"], np.dtype(np.uint32).str, limits, path
-            )
-            if not shape or shape[-1] != _PRNG_IMPLEMENTATION_WORDS[implementation]:
-                raise ValueError(f"{path} PRNG key-data shape is incompatible.")
-        else:
-            elements = 0
-            byte_count = 0
-        # Elements and bytes are charged once per stored owner: an immutable
-        # physical owner when writing, an authenticated shared node when reading
-        # immutably, and every occurrence for expanded APIs. Owner constructors
-        # reuse the restored immutable arrays rather than copying each
-        # occurrence, so restored array memory follows the stored bytes.
-        if elements and owners.charge(node):
-            if limits is None:
-                if total_elements > maximum_addressable - elements:
-                    raise ValueError("Model recipe exceeds addressable total elements.")
-                if total_bytes > maximum_addressable - byte_count:
-                    raise ValueError("Model recipe exceeds addressable total bytes.")
-            else:
-                if total_elements > limits.max_total_array_elements - elements:
-                    raise ValueError(
-                        "Model artifact recipe exceeds its total element limit."
-                    )
-                if total_bytes > limits.max_aggregate_bytes - byte_count:
-                    raise ValueError(
-                        "Model artifact recipe exceeds its total array-byte limit."
-                    )
-            total_elements += elements
-            total_bytes += byte_count
-
         if kind in ("array", "prng_key"):
+            elements, byte_count = _recipe_buffer_size(node, kind, limits, path)
+            # Expanded reads charge occurrences; writes and immutable reads
+            # charge their actual authenticated physical owner once.
+            if elements and owners.charge(node):
+                total_elements, total_bytes = _charge_recipe_buffer(
+                    elements,
+                    byte_count,
+                    total_elements,
+                    total_bytes,
+                    maximum_addressable,
+                    limits,
+                )
             continue
-        if kind == "literal":
-            _recipe_fields(node, {"kind", "value"}, path)
-            value = node["value"]
-            if value is not None and type(value) not in (str, bool, int, float):
-                raise TypeError(f"{path} literal has an invalid type.")
-            if isinstance(value, float) and not np.isfinite(value):
-                raise ValueError(f"{path} literal must be finite.")
-            continue
-        if kind == "fraction":
-            _recipe_fields(node, {"kind", "numerator", "denominator"}, path)
-            numerator = node["numerator"]
-            denominator = node["denominator"]
-            if (
-                type(numerator) is not int
-                or type(denominator) is not int
-                or denominator <= 0
-                or math.gcd(numerator, denominator) != 1
-            ):
-                raise ValueError(f"{path} fraction must be a reduced exact rational.")
+        if _admit_value_recipe(node, kind, depth, path, limits, pending):
             continue
         if kind == "radical":
-            _recipe_fields(node, {"kind", "type", "terms"}, path)
-            radical_type = _radical_element_type()
-            if (
-                node["type"] != _RADICAL_TYPE_ID
-                or artifact_value(node["type"]) is not radical_type
-            ):
-                raise TypeError(
-                    f"{path} radical type is not the registered exact scalar."
-                )
-            terms = node["terms"]
-            if not isinstance(terms, list):
-                raise TypeError(f"{path} radical terms must be a list.")
-            previous_radicand = 0
-            for term in terms:
-                if (
-                    not isinstance(term, list)
-                    or len(term) != 3
-                    or type(term[0]) is not int
-                    or term[0] <= previous_radicand
-                    or type(term[1]) is not int
-                    or type(term[2]) is not int
-                    or term[1] == 0
-                    or term[2] <= 0
-                    or math.gcd(term[1], term[2]) != 1
-                ):
-                    raise ValueError(f"{path} radical terms are not canonical rationals.")
-                previous_radicand = term[0]
+            _validate_radical_recipe(node, path)
             continue
         if kind == "rational_polynomial":
-            _recipe_fields(node, {"kind", "type", "numerator", "denominator"}, path)
-            polynomial_type = _rational_polynomial_type()
-            if (
-                node["type"] != _RATIONAL_POLYNOMIAL_TYPE_ID
-                or artifact_value(node["type"]) is not polynomial_type
-            ):
-                raise TypeError(
-                    f"{path} rational polynomial type is not the registered exact scalar."
-                )
-            for name in ("numerator", "denominator"):
-                child = node[name]
-                if not isinstance(child, dict) or child.get("kind") != "mappingproxy":
-                    raise TypeError(
-                        f"{path}.{name} must be an immutable exact polynomial map."
-                    )
-                pending.append((child, depth + 1, f"{path}.{name}"))
+            _queue_rational_polynomial_recipe(node, depth, path, pending)
             continue
-        if kind == "complex":
-            _recipe_fields(node, {"kind", "real", "imag"}, path)
-            components = (node["real"], node["imag"])
-            if any(
-                type(component) not in (int, float) or not np.isfinite(component)
-                for component in components
-            ):
-                raise ValueError(f"{path} complex components must be finite numbers.")
+        if _admit_registered_recipe(node, kind, depth, path, pending):
             continue
-        if kind == "dtype":
-            _recipe_fields(node, {"kind", "value"}, path)
-            if not isinstance(node["value"], str):
-                raise TypeError(f"{path} dtype value must be text.")
-            _recipe_array_spec([], node["value"], limits, path)
-            continue
-        if kind == "bytes":
-            _recipe_fields(node, {"kind", "value"}, path)
-            if not isinstance(node["value"], str):
-                raise TypeError(f"{path} bytes value must be base64 text.")
-            try:
-                decoded = base64.b64decode(node["value"].encode("ascii"), validate=True)
-            except (UnicodeEncodeError, ValueError) as error:
-                raise ValueError(f"{path} bytes value is invalid base64.") from error
-            if limits is not None and len(decoded) > limits.max_member_bytes:
-                raise ValueError(f"{path} bytes value exceeds the static-byte limit.")
-            continue
-        if kind == "path":
-            _recipe_fields(node, {"kind", "value"}, path)
-            if not isinstance(node["value"], str):
-                raise TypeError(f"{path} path value must be text.")
-            continue
-        if kind == "slice":
-            _recipe_fields(node, {"kind", "start", "stop", "step"}, path)
-            pending.extend(
-                (
-                    (node["start"], depth + 1, f"{path}.start"),
-                    (node["stop"], depth + 1, f"{path}.stop"),
-                    (node["step"], depth + 1, f"{path}.step"),
-                )
-            )
-            continue
-        if kind == "ellipsis":
-            _recipe_fields(node, {"kind"}, path)
-            continue
-        if kind == "enum":
-            _recipe_fields(node, {"kind", "type", "name"}, path)
-            if not isinstance(node["type"], str) or not isinstance(node["name"], str):
-                raise TypeError(f"{path} enum identity must contain text.")
-            enum_type = artifact_value(node["type"])
-            if not isinstance(enum_type, type) or not issubclass(enum_type, enum.Enum):
-                raise TypeError(f"{path} enum identity does not resolve to an enum.")
-            if node["name"] not in enum_type.__members__:
-                raise ValueError(f"{path} enum member is unknown.")
-            continue
-        if kind in ("type", "callable"):
-            _recipe_fields(node, {"kind", "value"}, path)
-            if not isinstance(node["value"], str):
-                raise TypeError(f"{path} artifact identity must be text.")
-            resolved = artifact_value(node["value"])
-            if kind == "type" and not isinstance(resolved, type):
-                raise TypeError(f"{path} does not resolve to a type.")
-            if kind == "callable" and not callable(resolved):
-                raise TypeError(f"{path} does not resolve to a callable.")
-            continue
-        if kind == "namedtuple":
-            _recipe_fields(node, {"kind", "type", "items"}, path)
-            cls = artifact_value(node["type"]) if isinstance(node["type"], str) else None
-            if not isinstance(cls, type) or "_fields" not in vars(cls):
-                raise TypeError(f"{path} identity does not resolve to a named tuple.")
-            items = node["items"]
-            if not isinstance(items, list) or len(items) != len(cls._fields):
-                raise ValueError(f"{path} named-tuple fields are invalid.")
-            pending.extend(
-                (item, depth + 1, f"{path}.items[{index}]")
-                for index, item in enumerate(items)
-            )
-            continue
-        if kind == "finite_element_spec":
-            _recipe_fields(node, {"kind", "type", "recipe"}, path)
-            element_type, recipe_type = _finite_element_archive_types()
-            type_id = node["type"]
-            if (
-                not isinstance(type_id, str)
-                or type_id != artifact_value_id(element_type)
-                or artifact_value(type_id) is not element_type
-            ):
-                raise TypeError(f"{path} FE projection has an unregistered element type.")
-            recipe = node["recipe"]
-            if (
-                not isinstance(recipe, dict)
-                or recipe.get("kind") != "dataclass"
-                or recipe.get("type") != artifact_value_id(recipe_type)
-                or artifact_value(recipe["type"]) is not recipe_type
-            ):
-                raise TypeError(f"{path} FE projection lost its exact element recipe.")
-            pending.append((recipe, depth + 1, f"{path}.recipe"))
-            continue
-        if kind == "dataclass":
-            _recipe_fields(node, {"kind", "type", "fields"}, path)
-            cls = artifact_value(node["type"]) if isinstance(node["type"], str) else None
-            fields = node["fields"]
-            if not isinstance(cls, type) or not dataclasses.is_dataclass(cls):
-                raise TypeError(f"{path} identity does not resolve to a dataclass.")
-            if not isinstance(fields, dict):
-                raise TypeError(f"{path} dataclass fields must be an object.")
-            expected = tuple(field.name for field in dataclasses.fields(cls))
-            if set(fields) != set(expected):
-                raise ValueError(f"{path} dataclass fields do not match their type.")
-            pending.extend(
-                (fields[name], depth + 1, f"{path}.fields.{name}") for name in expected
-            )
-            continue
-        if kind == "strict_value":
-            _recipe_fields(node, {"kind", "type", "fields"}, path)
-            type_id = node["type"]
-            if not isinstance(type_id, str):
-                raise TypeError(f"{path} strict value identity must be text.")
-            value_type = artifact_value(type_id)
-            if (
-                not isinstance(value_type, type)
-                or artifact_value_id(value_type) != type_id
-            ):
-                raise TypeError(
-                    f"{path} strict value type is not canonically registered."
-                )
-            expected = _strict_value_field_names(value_type)
-            fields = node["fields"]
-            if expected is None:
-                raise TypeError(f"{path} strict value type is not admitted.")
-            if not isinstance(fields, dict):
-                raise TypeError(f"{path} strict value fields must be an object.")
-            if set(fields) != set(expected):
-                raise ValueError(f"{path} strict value fields do not match their type.")
-            pending.extend(
-                (fields[name], depth + 1, f"{path}.fields.{name}") for name in expected
-            )
-            continue
-        if kind in ("tuple", "list", "set", "frozenset"):
-            _recipe_fields(node, {"kind", "items"}, path)
-            items = node["items"]
-            if not isinstance(items, list):
-                raise TypeError(f"{path} items must be a list.")
-            if kind in ("set", "frozenset"):
-                canonical_sets.append((path, items))
-            pending.extend(
-                (item, depth + 1, f"{path}.items[{index}]")
-                for index, item in enumerate(items)
-            )
-            continue
-        if kind in ("mapping", "frozendict", "mappingproxy"):
-            _recipe_fields(node, {"kind", "items"}, path)
-            items = node["items"]
-            if not isinstance(items, list) or any(
-                not isinstance(pair, list) or len(pair) != 2 for pair in items
-            ):
-                raise TypeError(f"{path} mapping items must be key/value pairs.")
-            keys = [pair[0] for pair in items]
-            canonical_mappings.append((path, keys))
-            for index, (key, value) in enumerate(items):
-                pending.append((key, depth + 1, f"{path}.items[{index}].key"))
-                pending.append((value, depth + 1, f"{path}.items[{index}].value"))
-            continue
-        raise ValueError(f"Unknown model artifact recipe kind {kind!r}.")
+        _queue_recipe_collection(
+            node, kind, depth, path, pending, canonical_sets, canonical_mappings
+        )
 
     for path, items in canonical_sets:
         payloads = [_canonical_recipe_payload(item) for item in items]

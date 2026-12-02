@@ -10,6 +10,7 @@ from collections import defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from fractions import Fraction
+from functools import partial
 from itertools import combinations
 from typing import Any, cast, final
 
@@ -370,6 +371,343 @@ def _replacement_keys(
     return cached
 
 
+type _QueuedReplacement = tuple[
+    tuple[int, ...],
+    tuple[int, ...],
+    tuple[int, ...],
+    int,
+    int,
+    np.ndarray,
+    tuple[tuple[int, ...], tuple[tuple[tuple[int, int, int], int, int], ...]] | None,
+]
+
+
+def _replacement_cell_edge_keys(
+    vertex_ids: np.ndarray,
+    rows: np.ndarray,
+    /,
+) -> set[tuple[int, int]]:
+    """Extract canonical edge keys of local replacement cells."""
+    corners = vertex_ids[rows].tolist()
+    return {
+        (cell[first], cell[second])
+        if cell[first] <= cell[second]
+        else (cell[second], cell[first])
+        for cell in corners
+        for first, second in _TETRA_EDGE_CORNERS
+    }
+
+
+def _admit_batched_tetra_replacements(
+    pending: list[_QueuedReplacement],
+    points: np.ndarray,
+    metrics: np.ndarray,
+    cells: np.ndarray,
+    mode: PredicateMode,
+    protected: dict[tuple[int, int], bool],
+    topology: _TetTopology,
+    vertex_ids: np.ndarray,
+    state: _NativeState,
+    candidates: list[dict[str, Any]],
+    /,
+) -> dict[tuple[int, ...], dict[str, Any]]:
+    """Admit batched orientation, relative determinant, quality and metric-edge improvements."""
+
+    def split_rows(values: np.ndarray, counts: list[int]) -> list[np.ndarray]:
+        return np.split(values, np.cumsum(counts)[:-1]) if counts else []
+
+    queued = list(pending)
+    pending.clear()
+    admitted: dict[tuple[int, ...], dict[str, Any]] = {}
+    if not queued:
+        return admitted
+    # Flip cells are listed in one consistent corner order: all positive,
+    # or all mirrored (then reversed together); a mixed set is not a flip.
+    signs = split_rows(
+        _tetra_orientation(
+            points, np.concatenate([record[5] for record in queued]), mode
+        ),
+        [record[5].shape[0] for record in queued],
+    )
+    oriented_records = []
+    for record, sign in zip(queued, signs, strict=True):
+        local = record[5]
+        if np.all(sign == 1):
+            oriented_records.append((record, local))
+        elif np.all(sign == -1):
+            local = local.copy()
+            local[:, [2, 3]] = local[:, [3, 2]]
+            oriented_records.append((record, local))
+    if not oriented_records:
+        return admitted
+    before_rows = [
+        cells[np.asarray(record[1], dtype=np.int64)] for record, _ in oriented_records
+    ]
+    after_rows = [oriented for _, oriented in oriented_records]
+    before_counts = [rows.shape[0] for rows in before_rows]
+    after_counts = [rows.shape[0] for rows in after_rows]
+    qualities = metric_tetra_quality(
+        points, metrics, np.concatenate([*before_rows, *after_rows])
+    )
+    before_qualities = split_rows(qualities[: sum(before_counts)], before_counts)
+    after_qualities = split_rows(qualities[sum(before_counts) :], after_counts)
+    _, relative = metric_relative_determinants(points[np.concatenate(after_rows)])
+    floors = split_rows(relative > _DETERMINANT_FLOOR, after_counts)
+    survivors = []
+    for index, (record, oriented) in enumerate(oriented_records):
+        before, after = before_qualities[index], after_qualities[index]
+        if (
+            before.size == 0
+            or after.size == 0
+            or not np.all(np.isfinite(after))
+            or np.any(after <= 0.0)
+            or not bool(np.all(floors[index]))
+        ):
+            continue
+        old_edges = _replacement_cell_edge_keys(vertex_ids, before_rows[index])
+        new_edges = _replacement_cell_edge_keys(vertex_ids, oriented)
+        removed_edges = sorted(
+            edge for edge in old_edges - new_edges if not protected[edge]
+        )
+        added_edges = sorted(new_edges - old_edges)
+        survivors.append((record, oriented, before, after, removed_edges, added_edges))
+    if not survivors:
+        return admitted
+    edge_counts = [
+        count
+        for *_, removed_edges, added_edges in survivors
+        for count in (len(removed_edges), len(added_edges))
+    ]
+    lengths = split_rows(
+        _edge_set_lengths(
+            points,
+            metrics,
+            topology,
+            [
+                edge
+                for *_, removed_edges, added_edges in survivors
+                for edge in (*removed_edges, *added_edges)
+            ],
+        ),
+        edge_counts,
+    )
+    for index, (record, oriented, before, after, _, _) in enumerate(survivors):
+        key, _, cavity_ids, region, block, _, boundary = record
+        if not _objective_decreases(
+            lengths[2 * index],
+            lengths[2 * index + 1],
+            float(np.min(after)) > float(np.min(before)) + _IMPROVEMENT,
+        ):
+            continue
+        vertices = vertex_ids[oriented]
+        ancestors = sorted(
+            {
+                int(source_id)
+                for cell_id in cavity_ids
+                for source_id in state.cell_ancestry[cell_id]
+            }
+        )
+        proposal = {
+            "candidate_key": key,
+            "removed_cell_ids": cavity_ids,
+            "replacement_cell_vertices": vertices,
+            "replacement_regions": np.full((vertices.shape[0],), region, dtype=np.int32),
+            "block": block,
+            "source_ancestors": tuple(ancestors),
+            "lineage_kind": EntityLineageKind.SWAPPED_FROM,
+            "cavity": frozenset(cavity_ids),
+            "gain": float(np.min(after) - np.min(before)),
+            "removed_facet_ids": () if boundary is None else boundary[0],
+            "replacement_facets": () if boundary is None else boundary[1],
+        }
+        candidates.append(proposal)
+        admitted[key] = proposal
+    return admitted
+
+
+def _reconnection_ring_signature(
+    state: _NativeState,
+    topology: _TetTopology,
+    rows: tuple[int, ...],
+    ring: tuple[int, ...],
+    points: np.ndarray,
+    metrics: np.ndarray,
+    cell_ids: np.ndarray,
+    regions: np.ndarray,
+    protected: dict[tuple[int, int], bool],
+    classes: dict[tuple[int, int], int],
+    /,
+) -> tuple[Any, ...]:
+    """Fingerprint every relevant closure operand for rejecting an already-seen ring."""
+    vertices = tuple(
+        sorted({int(v) for row in rows for v in topology.cell_vertex_ids[row]})
+    )
+    vertex_rows = np.asarray([topology.vertex_row[v] for v in vertices], dtype=np.int64)
+    candidate_edges = tuple(
+        (
+            _edge_key(pair),
+            _edge_key(pair) in topology.edge_cells,
+            protected.get(_edge_key(pair)),
+            classes.get(_edge_key(pair)),
+        )
+        for pair in combinations(vertices, 2)
+    )
+    return (
+        tuple(sorted(int(cell_ids[row]) for row in rows)),
+        tuple((int(regions[row]), state.cell_blocks[int(cell_ids[row])]) for row in rows),
+        tuple(tuple(int(v) for v in topology.cell_vertex_ids[row]) for row in rows),
+        ring,
+        vertices,
+        points[vertex_rows].tobytes(),
+        metrics[vertex_rows].tobytes(),
+        candidate_edges,
+    )
+
+
+def _queue_tetra_face_flip23(
+    state: _NativeState,
+    topology: _TetTopology,
+    propose: Callable[
+        [tuple[int, ...], tuple[int, ...], list[tuple[int, int, int, int]]], None
+    ],
+    face: tuple[int, ...],
+    rows: tuple[int, ...],
+    /,
+) -> None:
+    """Require one opposing vertex per incident tetrahedron and an unclaimed new edge."""
+    first, second = rows
+    first_vertices = topology.cell_vertex_ids[first]
+    second_vertices = topology.cell_vertex_ids[second]
+    opposite_first = [int(value) for value in first_vertices if int(value) not in face]
+    opposite_second = [int(value) for value in second_vertices if int(value) not in face]
+    if len(opposite_first) != 1 or len(opposite_second) != 1:
+        return
+    u, v = opposite_first[0], opposite_second[0]
+    new_edge = (min(u, v), max(u, v))
+    target_edge = tuple(sorted(state.vertex_target_ids[vertex] for vertex in new_edge))
+    if (
+        new_edge in topology.edge_cells
+        or new_edge in topology.segment_row
+        or target_edge in state.protected_edge_ids
+        or state.edge_classes.get(target_edge, 0) > 0
+    ):
+        return
+    a, b, c = face
+    propose(
+        face,
+        rows,
+        [
+            (u, v, a, b),
+            (u, v, b, c),
+            (u, v, c, a),
+        ],
+    )
+
+
+def _scan_tetra_replacement_keys(
+    name: str,
+    table: dict[tuple[int, ...], dict[str, Any] | None] | None,
+    found: dict[tuple[int, ...], dict[str, Any]] | None,
+    evaluate: Callable[[tuple[int, ...]], None],
+    state: _NativeState,
+    topology: _TetTopology,
+    blocked: set[tuple[int, ...]],
+    candidates: list[dict[str, Any]],
+    flush: Callable[[], dict[tuple[int, ...], dict[str, Any]]],
+    negative_rings: dict[tuple[int, int], tuple[Any, ...]] | None,
+    ring_signatures: dict[tuple[int, int], tuple[Any, ...]],
+) -> None:
+    """Reuse only closures untouched by the previous commit and update exact rejected-ring witnesses."""
+    ordered, members = _replacement_keys(state, topology, name)
+    if table is None or found is None:
+        missing: list[tuple[int, ...]] = [key for key in ordered if key not in blocked]
+    else:
+        candidates.extend(
+            proposal
+            for key, proposal in found.items()
+            if key in members and key not in blocked
+        )
+        missing = sorted(members - blocked - table.keys())
+    for key in missing:
+        evaluate(key)
+    admitted = flush()
+    if negative_rings is not None:
+        for edge, signature in ring_signatures.items():
+            if edge in admitted:
+                negative_rings.pop(edge, None)
+            else:
+                negative_rings[edge] = signature
+    ring_signatures.clear()
+    if table is not None and found is not None:
+        for key in missing:
+            proposal = admitted.get(key)
+            table[key] = proposal
+            if proposal is not None:
+                found[key] = proposal
+
+
+def _queue_tetra_ring_replacement(
+    state: _NativeState,
+    topology: _TetTopology,
+    kind: TetMeshEditKind,
+    edge: tuple[int, int],
+    rows: tuple[int, ...],
+    points: np.ndarray,
+    metrics: np.ndarray,
+    cell_ids: np.ndarray,
+    regions: np.ndarray,
+    protected: dict[tuple[int, int], bool],
+    classes: dict[tuple[int, int], int],
+    mode: PredicateMode,
+    negative_rings: dict[tuple[int, int], tuple[Any, ...]] | None,
+    ring_signatures: dict[tuple[int, int], tuple[Any, ...]],
+    propose: Callable[
+        [tuple[int, ...], tuple[int, ...], list[tuple[int, int, int, int]]], None
+    ],
+    /,
+) -> None:
+    """Prove an interior ring and preserve the exact rejected-closure memo."""
+    ring = _edge_ring(topology, edge, rows)
+    if ring is None:
+        return
+    signature = None
+    if negative_rings is not None and kind is TetMeshEditKind.RECONNECT:
+        signature = _reconnection_ring_signature(
+            state,
+            topology,
+            rows,
+            ring,
+            points,
+            metrics,
+            cell_ids,
+            regions,
+            protected,
+            classes,
+        )
+        if negative_rings.get(edge) == signature:
+            return
+    if kind is TetMeshEditKind.FLIP32:
+        if len(ring) != 3:
+            return
+        a, b, c = ring
+        raw = [
+            (a, b, c, edge[0]),
+            (a, c, b, edge[1]),
+        ]
+    else:
+        triangulation = _best_ring_triangulation(
+            points, metrics, topology, edge, ring, mode
+        )
+        if triangulation is None:
+            if signature is not None and negative_rings is not None:
+                negative_rings[edge] = signature
+            return
+        raw = list(triangulation[0])
+    if signature is not None:
+        ring_signatures[edge] = signature
+    propose(edge, rows, raw)
+
+
 def _replacement_candidates(
     state: _NativeState,
     kind: TetMeshEditKind,
@@ -396,31 +734,10 @@ def _replacement_candidates(
 
     vertex_ids = np.asarray(state.snapshot.vertex_ids, dtype=np.int64)
 
-    def cell_edges(rows: np.ndarray) -> set[tuple[int, int]]:
-        corners = vertex_ids[rows].tolist()
-        return {
-            (cell[first], cell[second])
-            if cell[first] <= cell[second]
-            else (cell[second], cell[first])
-            for cell in corners
-            for first, second in _TETRA_EDGE_CORNERS
-        }
-
     # Proposals are queued and evaluated together by ``flush``: every kernel
     # (exact orientation, quality, determinant floor, metric length) is
     # row-independent, so each proposal's values are those of its own call.
-    pending: list[
-        tuple[
-            tuple[int, ...],
-            tuple[int, ...],
-            tuple[int, ...],
-            int,
-            int,
-            np.ndarray,
-            tuple[tuple[int, ...], tuple[tuple[tuple[int, int, int], int, int], ...]]
-            | None,
-        ]
-    ] = []
+    pending: list[_QueuedReplacement] = []
 
     def propose(
         key: tuple[int, ...],
@@ -454,165 +771,33 @@ def _replacement_candidates(
             )
         )
 
-    def split_rows(values: np.ndarray, counts: list[int]) -> list[np.ndarray]:
-        return np.split(values, np.cumsum(counts)[:-1]) if counts else []
-
-    def flush() -> dict[tuple[int, ...], dict[str, Any]]:
-        """Evaluate the queued proposals; append and return those admitted."""
-        queued = list(pending)
-        pending.clear()
-        admitted: dict[tuple[int, ...], dict[str, Any]] = {}
-        if not queued:
-            return admitted
-        # Flip cells are listed in one consistent corner order: all positive,
-        # or all mirrored (then reversed together); a mixed set is not a flip.
-        signs = split_rows(
-            _tetra_orientation(
-                points, np.concatenate([record[5] for record in queued]), mode
-            ),
-            [record[5].shape[0] for record in queued],
-        )
-        oriented_records = []
-        for record, sign in zip(queued, signs, strict=True):
-            local = record[5]
-            if np.all(sign == 1):
-                oriented_records.append((record, local))
-            elif np.all(sign == -1):
-                local = local.copy()
-                local[:, [2, 3]] = local[:, [3, 2]]
-                oriented_records.append((record, local))
-        if not oriented_records:
-            return admitted
-        before_rows = [
-            cells[np.asarray(record[1], dtype=np.int64)] for record, _ in oriented_records
-        ]
-        after_rows = [oriented for _, oriented in oriented_records]
-        before_counts = [rows.shape[0] for rows in before_rows]
-        after_counts = [rows.shape[0] for rows in after_rows]
-        qualities = metric_tetra_quality(
-            points, metrics, np.concatenate([*before_rows, *after_rows])
-        )
-        before_qualities = split_rows(qualities[: sum(before_counts)], before_counts)
-        after_qualities = split_rows(qualities[sum(before_counts) :], after_counts)
-        _, relative = metric_relative_determinants(points[np.concatenate(after_rows)])
-        floors = split_rows(relative > _DETERMINANT_FLOOR, after_counts)
-        survivors = []
-        for index, (record, oriented) in enumerate(oriented_records):
-            before, after = before_qualities[index], after_qualities[index]
-            if (
-                before.size == 0
-                or after.size == 0
-                or not np.all(np.isfinite(after))
-                or np.any(after <= 0.0)
-                or not bool(np.all(floors[index]))
-            ):
-                continue
-            old_edges = cell_edges(before_rows[index])
-            new_edges = cell_edges(oriented)
-            removed_edges = sorted(
-                edge for edge in old_edges - new_edges if not protected[edge]
-            )
-            added_edges = sorted(new_edges - old_edges)
-            survivors.append(
-                (record, oriented, before, after, removed_edges, added_edges)
-            )
-        if not survivors:
-            return admitted
-        edge_counts = [
-            count
-            for *_, removed_edges, added_edges in survivors
-            for count in (len(removed_edges), len(added_edges))
-        ]
-        lengths = split_rows(
-            _edge_set_lengths(
-                points,
-                metrics,
-                topology,
-                [
-                    edge
-                    for *_, removed_edges, added_edges in survivors
-                    for edge in (*removed_edges, *added_edges)
-                ],
-            ),
-            edge_counts,
-        )
-        for index, (record, oriented, before, after, _, _) in enumerate(survivors):
-            key, _, cavity_ids, region, block, _, boundary = record
-            if not _objective_decreases(
-                lengths[2 * index],
-                lengths[2 * index + 1],
-                float(np.min(after)) > float(np.min(before)) + _IMPROVEMENT,
-            ):
-                continue
-            vertices = vertex_ids[oriented]
-            ancestors = sorted(
-                {
-                    int(source_id)
-                    for cell_id in cavity_ids
-                    for source_id in state.cell_ancestry[cell_id]
-                }
-            )
-            proposal = {
-                "candidate_key": key,
-                "removed_cell_ids": cavity_ids,
-                "replacement_cell_vertices": vertices,
-                "replacement_regions": np.full(
-                    (vertices.shape[0],), region, dtype=np.int32
-                ),
-                "block": block,
-                "source_ancestors": tuple(ancestors),
-                "lineage_kind": EntityLineageKind.SWAPPED_FROM,
-                "cavity": frozenset(cavity_ids),
-                "gain": float(np.min(after) - np.min(before)),
-                "removed_facet_ids": () if boundary is None else boundary[0],
-                "replacement_facets": () if boundary is None else boundary[1],
-            }
-            candidates.append(proposal)
-            admitted[key] = proposal
-        return admitted
+    flush = partial(
+        _admit_batched_tetra_replacements,
+        pending,
+        points,
+        metrics,
+        cells,
+        mode,
+        protected,
+        topology,
+        vertex_ids,
+        state,
+        candidates,
+    )
 
     # Edges whose ring proposal awaits ``flush``, with their ring signature.
     ring_signatures: dict[tuple[int, int], tuple[Any, ...]] = {}
 
-    def scan(
-        name: str,
-        table: dict[tuple[int, ...], dict[str, Any] | None] | None,
-        found: dict[tuple[int, ...], dict[str, Any]] | None,
-        evaluate: Callable[[tuple[int, ...]], None],
-    ) -> None:
-        """Propose every unblocked key of ``name`` (``_replacement_keys``).
-
-        With a memo, a key keeps its proposal while its closure is untouched
-        (``_refresh_replacement_memo``) and only keys without one are
-        evaluated; the proposals and hence the sorted groups are unchanged."""
-        ordered, members = _replacement_keys(state, topology, name)
-        if table is None or found is None:
-            missing: list[tuple[int, ...]] = [
-                key for key in ordered if key not in blocked
-            ]
-        else:
-            candidates.extend(
-                proposal
-                for key, proposal in found.items()
-                if key in members and key not in blocked
-            )
-            missing = sorted(members - blocked - table.keys())
-        for key in missing:
-            evaluate(key)
-        admitted = flush()
-        if negative_rings is not None:
-            for edge, signature in ring_signatures.items():
-                if edge in admitted:
-                    negative_rings.pop(edge, None)
-                else:
-                    negative_rings[edge] = signature
-        ring_signatures.clear()
-        if table is not None and found is not None:
-            for key in missing:
-                proposal = admitted.get(key)
-                table[key] = proposal
-                if proposal is not None:
-                    found[key] = proposal
+    scan = partial(
+        _scan_tetra_replacement_keys,
+        state=state,
+        topology=topology,
+        blocked=blocked,
+        candidates=candidates,
+        flush=flush,
+        negative_rings=negative_rings,
+        ring_signatures=ring_signatures,
+    )
 
     if memo is not None:
         _refresh_replacement_memo(state, memo, topology, metrics)
@@ -620,48 +805,16 @@ def _replacement_candidates(
     interior_found = None if memo is None else memo.interior_found
 
     if kind is TetMeshEditKind.FLIP23:
-
-        def flip23(face: tuple[int, ...], rows: tuple[int, ...]) -> None:
-            first, second = rows
-            first_vertices = topology.cell_vertex_ids[first]
-            second_vertices = topology.cell_vertex_ids[second]
-            opposite_first = [
-                int(value) for value in first_vertices if int(value) not in face
-            ]
-            opposite_second = [
-                int(value) for value in second_vertices if int(value) not in face
-            ]
-            if len(opposite_first) != 1 or len(opposite_second) != 1:
-                return
-            u, v = opposite_first[0], opposite_second[0]
-            new_edge = (min(u, v), max(u, v))
-            target_edge = tuple(
-                sorted(state.vertex_target_ids[vertex] for vertex in new_edge)
-            )
-            if (
-                new_edge in topology.edge_cells
-                or new_edge in topology.segment_row
-                or target_edge in state.protected_edge_ids
-                or state.edge_classes.get(target_edge, 0) > 0
-            ):
-                return
-            a, b, c = face
-            propose(
-                face,
-                rows,
-                [
-                    (u, v, a, b),
-                    (u, v, b, c),
-                    (u, v, c, a),
-                ],
-            )
-
         scan(
             "flip23",
             interior,
             interior_found,
-            lambda face: flip23(
-                face, topology.face_cells[cast("tuple[int, int, int]", face)]
+            lambda face: _queue_tetra_face_flip23(
+                state,
+                topology,
+                propose,
+                face,
+                topology.face_cells[cast("tuple[int, int, int]", face)],
             ),
         )
         return _group_periodic_replacement_candidates(state, candidates, 2)
@@ -671,72 +824,26 @@ def _replacement_candidates(
             "Replacement candidate kind must be FLIP23, FLIP32, or RECONNECT."
         )
 
-    def ring_edit(edge: tuple[int, int], rows: tuple[int, ...]) -> None:
-        ring = _edge_ring(topology, edge, rows)
-        if ring is None:
-            return
-        signature = None
-        if negative_rings is not None and kind is TetMeshEditKind.RECONNECT:
-            vertices = tuple(
-                sorted({int(v) for row in rows for v in topology.cell_vertex_ids[row]})
-            )
-            vertex_rows = np.asarray(
-                [topology.vertex_row[v] for v in vertices], dtype=np.int64
-            )
-            candidate_edges = tuple(
-                (
-                    _edge_key(pair),
-                    _edge_key(pair) in topology.edge_cells,
-                    protected.get(_edge_key(pair)),
-                    classes.get(_edge_key(pair)),
-                )
-                for pair in combinations(vertices, 2)
-            )
-            signature = (
-                tuple(sorted(int(cell_ids[row]) for row in rows)),
-                tuple(
-                    (int(regions[row]), state.cell_blocks[int(cell_ids[row])])
-                    for row in rows
-                ),
-                tuple(
-                    tuple(int(v) for v in topology.cell_vertex_ids[row]) for row in rows
-                ),
-                ring,
-                vertices,
-                points[vertex_rows].tobytes(),
-                metrics[vertex_rows].tobytes(),
-                candidate_edges,
-            )
-            if negative_rings.get(edge) == signature:
-                return
-        if kind is TetMeshEditKind.FLIP32:
-            if len(ring) != 3:
-                return
-            a, b, c = ring
-            raw = [
-                (a, b, c, edge[0]),
-                (a, c, b, edge[1]),
-            ]
-        else:
-            triangulation = _best_ring_triangulation(
-                points, metrics, topology, edge, ring, mode
-            )
-            if triangulation is None:
-                if signature is not None and negative_rings is not None:
-                    negative_rings[edge] = signature
-                return
-            raw = list(triangulation[0])
-        if signature is not None:
-            ring_signatures[edge] = signature
-        propose(edge, rows, raw)
-
     scan(
         "flip32" if kind is TetMeshEditKind.FLIP32 else "reconnect",
         interior,
         interior_found,
-        lambda edge: ring_edit(
+        lambda edge: _queue_tetra_ring_replacement(
+            state,
+            topology,
+            kind,
             cast("tuple[int, int]", edge),
             topology.edge_cells[cast("tuple[int, int]", edge)],
+            points,
+            metrics,
+            cell_ids,
+            regions,
+            protected,
+            classes,
+            mode,
+            negative_rings,
+            ring_signatures,
+            propose,
         ),
     )
     if kind is TetMeshEditKind.RECONNECT and state.target_mesh.periodic_topology is None:

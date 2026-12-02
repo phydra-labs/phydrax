@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -80,8 +81,9 @@ class CrossflowMembraneModule:
         permeate_inlet_molar_flow_mol_s: ArrayLike,
         /,
     ) -> MembraneModuleResult:
-        feed = jnp.asarray(feed_inlet_molar_flow_mol_s)
-        permeate = jnp.asarray(permeate_inlet_molar_flow_mol_s)
+        dtype = self.species_permeance_mol_m2_s_pa.dtype
+        feed = jnp.asarray(feed_inlet_molar_flow_mol_s, dtype=dtype)
+        permeate = jnp.asarray(permeate_inlet_molar_flow_mol_s, dtype=dtype)
         species = self.species_permeance_mol_m2_s_pa.shape[1]
         if feed.shape != (species,) or permeate.shape != (species,):
             raise ValueError("Membrane inlet species flows do not match permeance data.")
@@ -96,10 +98,13 @@ class CrossflowMembraneModule:
             "Membrane inlet species flows must be finite and non-negative.",
         )
         initial = feed + permeate
-        feed_profile = [feed]
-        permeate_profile = [permeate]
-        flux_profile = []
-        for segment in range(self.segment_area_m2.size):
+        initial_feed, initial_permeate = feed, permeate
+        type Carry = tuple[Array, Array]
+
+        def advance(
+            carry: Carry, segment: Array
+        ) -> tuple[Carry, tuple[Array, Array, Array]]:
+            feed, permeate = carry
             feed_total = jnp.sum(feed)
             permeate_total = jnp.sum(permeate)
             feed_fraction = jnp.where(
@@ -125,15 +130,18 @@ class CrossflowMembraneModule:
             flux = transfer / self.segment_area_m2[segment]
             feed = feed - transfer
             permeate = permeate + transfer
-            feed_profile.append(feed)
-            permeate_profile.append(permeate)
-            flux_profile.append(flux)
-        feed_values = jnp.stack(feed_profile)
-        permeate_values = jnp.stack(permeate_profile)
-        flux_values = jnp.stack(flux_profile)
+            return (feed, permeate), (feed, permeate, flux)
+
+        (feed, permeate), (feed_tail, permeate_tail, flux_values) = jax.lax.scan(
+            advance,
+            (feed, permeate),
+            jnp.arange(self.segment_area_m2.size, dtype=jnp.int32),
+        )
+        feed_values = jnp.concatenate((initial_feed[None, :], feed_tail))
+        permeate_values = jnp.concatenate((initial_permeate[None, :], permeate_tail))
         balance = feed + permeate - initial
-        transferred_total = jnp.sum(permeate - permeate_profile[0])
-        inlet_feed_total = jnp.sum(jnp.asarray(feed_inlet_molar_flow_mol_s))
+        transferred_total = jnp.sum(permeate - initial_permeate)
+        inlet_feed_total = jnp.sum(initial_feed)
         safe_feed_total = jnp.where(inlet_feed_total > 0, inlet_feed_total, 1.0)
         stage_cut = transferred_total / safe_feed_total
         successful = (

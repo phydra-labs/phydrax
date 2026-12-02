@@ -1201,7 +1201,7 @@ class _AbstractPeriodicGenerationSampler(AbstractPreparedAtomisticSampler):
     def vacant_method(self, lanes: int, /) -> AtomisticPeriodicSamplerMethod:
         count = _positive_count(lanes, "lanes")
         capacity = self.support.atom_capacity
-        dtype = jnp.result_type(float)
+        dtype = jax.dtypes.canonicalize_dtype(jnp.float64)
         variable_cell = self.diffusion.cell_chart is not None
         return AtomisticPeriodicSamplerMethod(
             fractional=jnp.zeros((count, capacity, 3), dtype=dtype),

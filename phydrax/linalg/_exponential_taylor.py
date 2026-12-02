@@ -16,6 +16,7 @@ from jax.typing import ArrayLike
 from jaxtyping import PyTree
 
 from .._admissibility import guard_derivative_validity
+from ..typing import PRNGKey
 from ._exponential_taylor_planning import (
     plan_taylor_exponential_action,
     prepare_taylor_exponential_action,
@@ -173,7 +174,7 @@ def execute_taylor_exponential_action(
     /,
     *,
     policy: TaylorExponentialPolicy | None = None,
-    key: Array | None = None,
+    key: PRNGKey | None = None,
     trace: ArrayLike | None = None,
 ) -> MatrixFunctionResult:
     """Compute exp(scale*A) vector with fixed-degree, fixed-capacity JAX loops.

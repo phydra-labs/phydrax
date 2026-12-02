@@ -260,6 +260,64 @@ def advance_reactive_cfd_dem_window(
     )
 
 
+def _stage_dem_morphology(
+    plan: ReactiveCFDDEMCouplingPlan,
+    dem: DEMRuntimeState,
+    conversion: ParticleConversionState,
+    time: Array,
+    step_size: Array,
+    args: Any,
+    /,
+) -> tuple[
+    DEMRuntimeState, ParticleConversionState, ParticleMorphologyEvaluation | None, Array
+]:
+    """Bind the optional shape update to the current DEM body-property receipt."""
+    morphology = None
+    morphology_successful = jnp.asarray(True)
+    if plan.morphology is not None:
+        morphology = plan.morphology.evaluate(
+            plan.conversion.batches,
+            conversion,
+            tuple(
+                item.thermodynamics.schema.molar_masses
+                for item in plan.conversion.problem.materials
+            ),
+        )
+        conversion = plan.morphology.apply(conversion, morphology)
+        shapes = plan.dem.shapes
+        if not isinstance(shapes, PreparedRigidSphereSet):
+            raise ValueError("Particle morphology requires sphere contact shapes.")
+        morphology_properties = morphology.body_properties
+        dimension = plan.dem.bodies.ambient_dimension
+        if dimension == 2:
+            inertia_com = morphology_properties.inertias
+            inverse_inertia_com = morphology_properties.inverse_inertias
+        else:
+            identity = jnp.eye(3, dtype=morphology_properties.inertias.dtype)
+            inertia_com = morphology_properties.inertias[:, None, None] * identity
+            inverse_inertia_com = (
+                morphology_properties.inverse_inertias[:, None, None] * identity
+            )
+        body_properties = CompliantDEMBodyProperties(
+            morphology_properties.population,
+            morphology_properties.inverse_masses,
+            morphology_properties.radii / shapes.radii,
+            inertia_com,
+            inverse_inertia_com,
+            shapes.shape_id,
+        )
+        body_update = plan.dem.apply_body_properties(
+            time + step_size,
+            dem,
+            body_properties,
+            morphology.neighborhood_rebuild_required,
+            args=args,
+        )
+        dem = body_update.accepted_state
+        morphology_successful = morphology.successful & body_update.successful
+    return dem, conversion, morphology, morphology_successful
+
+
 def _advance_once(
     plan: ReactiveCFDDEMCouplingPlan,
     schedule: ReactiveParticleCouplingSchedulePlan,
@@ -435,46 +493,9 @@ def _advance_once(
         0.5 * step_size,
         continuum=True,
     )
-    morphology = None
-    morphology_successful = jnp.asarray(True)
-    if plan.morphology is not None:
-        morphology = plan.morphology.evaluate(
-            batches,
-            conversion,
-            tuple(material.schema.molar_masses for material in thermodynamics),
-        )
-        conversion = plan.morphology.apply(conversion, morphology)
-        shapes = plan.dem.shapes
-        if not isinstance(shapes, PreparedRigidSphereSet):
-            raise ValueError("Particle morphology requires sphere contact shapes.")
-        morphology_properties = morphology.body_properties
-        dimension = plan.dem.bodies.ambient_dimension
-        if dimension == 2:
-            inertia_com = morphology_properties.inertias
-            inverse_inertia_com = morphology_properties.inverse_inertias
-        else:
-            identity = jnp.eye(3, dtype=morphology_properties.inertias.dtype)
-            inertia_com = morphology_properties.inertias[:, None, None] * identity
-            inverse_inertia_com = (
-                morphology_properties.inverse_inertias[:, None, None] * identity
-            )
-        body_properties = CompliantDEMBodyProperties(
-            morphology_properties.population,
-            morphology_properties.inverse_masses,
-            morphology_properties.radii / shapes.radii,
-            inertia_com,
-            inverse_inertia_com,
-            shapes.shape_id,
-        )
-        body_update = plan.dem.apply_body_properties(
-            time + step_size,
-            dem,
-            body_properties,
-            morphology.neighborhood_rebuild_required,
-            args=args,
-        )
-        dem = body_update.accepted_state
-        morphology_successful = morphology.successful & body_update.successful
+    dem, conversion, morphology, morphology_successful = _stage_dem_morphology(
+        plan, dem, conversion, time, step_size, args
+    )
     fluid_energy_increment = (
         0.5
         * step_size

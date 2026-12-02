@@ -241,6 +241,118 @@ def _differential_value_type(
             raise ValueError(f"Unsupported differential operation {node.op!r}.")
 
 
+def _variadic_value_type(
+    node: PDEExpression, args: tuple[PDEValueType, ...], /
+) -> PDEValueType:
+    """Combine matching additive types, or multiply by scalar values."""
+    op = node.op
+    if len(args) < 2:
+        raise ValueError(f"{op} requires at least two operands.")
+    if op == "add":
+        # A dimensionless literal zero is neutral for an explicitly typed form.
+        has_form = any(value.form is not None for value in args)
+        nonzero = tuple(
+            item
+            for item, argument in zip(args, node.args, strict=True)
+            if not (_is_zero(argument) and has_form)
+        )
+        first = nonzero[0] if nonzero else args[0]
+        if any(not _same_value(item, first) for item in nonzero):
+            raise ValueError("Addition requires matching representations and dimensions.")
+        return first
+    non_scalar = [item for item in args if item.form is not None or not item.is_scalar]
+    if len(non_scalar) > 1:
+        raise ValueError("Multiplication supports at most one non-scalar operand.")
+    result = non_scalar[0] if non_scalar else args[0]
+    dimension = DIMENSIONLESS
+    for item in args:
+        dimension = dimension * item.dimension
+    return PDEValueType(result.representation, result.components, dimension, result.form)
+
+
+def _power_value_type(
+    node: PDEExpression, args: tuple[PDEValueType, ...], /
+) -> PDEValueType:
+    if (
+        len(args) != 2
+        or not args[0].is_scalar
+        or node.args[1].op != "constant"
+        or node.args[1].value is None
+        or not args[1].dimension.is_dimensionless
+    ):
+        raise ValueError(
+            "Power requires a scalar base and dimensionless constant exponent."
+        )
+    if args[0].form is not None:
+        raise ValueError("Power requires an explicit scalar-value view, not a form.")
+    exponent = node.args[1].value
+    base_dimension = args[0].dimension
+    if base_dimension.is_dimensionless:
+        dimension = DIMENSIONLESS
+    elif isinstance(exponent, (int, Fraction)):
+        dimension = base_dimension**exponent
+    else:
+        raise TypeError(
+            "A dimensionful base requires an exact integer or Fraction exponent."
+        )
+    return PDEValueType(args[0].representation, 1, dimension)
+
+
+def _scalar_function_value_type(
+    op: str, args: tuple[PDEValueType, ...], /
+) -> PDEValueType:
+    if op == "sqrt":
+        if len(args) != 1 or not args[0].is_scalar:
+            raise ValueError("sqrt requires one scalar operand.")
+        if args[0].form is not None:
+            raise ValueError("sqrt requires an explicit scalar-value view.")
+        return PDEValueType(
+            args[0].representation,
+            1,
+            args[0].dimension ** Fraction(1, 2),
+        )
+    if len(args) != 1 or not args[0].is_scalar or not args[0].dimension.is_dimensionless:
+        raise ValueError(f"{op} requires one dimensionless scalar operand.")
+    if args[0].form is not None:
+        raise ValueError("Scalar functions require an explicit scalar-value view.")
+    return PDEValueType(args[0].representation, 1, DIMENSIONLESS)
+
+
+def _cartesian_component_type(
+    node: PDEExpression, args: tuple[PDEValueType, ...], /
+) -> PDEValueType:
+    """Propagate Cartesian parity without implicitly converting form proxies."""
+    if node.op == "component":
+        if len(args) != 1 or args[0].components <= 1 or node.axis is None:
+            raise ValueError("component requires a non-scalar operand and axis.")
+        if args[0].form is not None:
+            raise ValueError(
+                "Form components require an explicit component-view conversion."
+            )
+        if node.axis < 0 or node.axis >= args[0].components:
+            raise ValueError("Expression component axis is out of range.")
+        representation = (
+            "pseudoscalar"
+            if args[0].representation in ("pseudovector", "pseudotensor")
+            else "scalar"
+        )
+        return PDEValueType(representation, 1, args[0].dimension)
+    if (
+        len(args) != 2
+        or args[0].components <= 1
+        or args[0].components != args[1].components
+    ):
+        raise ValueError("dot requires two equal-size vector-like operands.")
+    if any(item.form is not None for item in args):
+        raise ValueError("dot does not implicitly reinterpret exterior proxies.")
+    odd = (args[0].representation.startswith("pseudo")) ^ (
+        args[1].representation.startswith("pseudo")
+    )
+    return PDEValueType(
+        "pseudoscalar" if odd else "scalar", 1, args[0].dimension * args[1].dimension
+    )
+
+
 def infer_expression_type(
     expression: PDEExpression,
     problem: PDEProblemIR,
@@ -306,43 +418,7 @@ def infer_expression_type(
         ):
             return _exterior_value_type(node, args, problem)
         if op in ("add", "multiply"):
-            if len(args) < 2:
-                raise ValueError(f"{op} requires at least two operands.")
-            if op == "add":
-                nonzero = tuple(
-                    item
-                    for item, argument in zip(args, node.args, strict=True)
-                    if not (
-                        _is_zero(argument)
-                        and any(value.form is not None for value in args)
-                    )
-                )
-                first = nonzero[0] if nonzero else args[0]
-                if any(
-                    item.representation != first.representation
-                    or item.components != first.components
-                    or item.dimension != first.dimension
-                    or not _same_form(item.form, first.form)
-                    for item in nonzero
-                ):
-                    raise ValueError(
-                        "Addition requires matching representations and dimensions."
-                    )
-                return first
-            non_scalar = [
-                item for item in args if item.form is not None or not item.is_scalar
-            ]
-            if len(non_scalar) > 1:
-                raise ValueError(
-                    "Multiplication supports at most one non-scalar operand."
-                )
-            result = non_scalar[0] if non_scalar else args[0]
-            dimension = DIMENSIONLESS
-            for item in args:
-                dimension = dimension * item.dimension
-            return PDEValueType(
-                result.representation, result.components, dimension, result.form
-            )
+            return _variadic_value_type(node, args)
         if op == "divide":
             if len(args) != 2 or not args[1].is_scalar or args[1].form is not None:
                 raise ValueError("Division requires one scalar denominator.")
@@ -357,85 +433,11 @@ def infer_expression_type(
                 raise ValueError("Negation requires one operand.")
             return args[0]
         if op == "power":
-            if (
-                len(args) != 2
-                or not args[0].is_scalar
-                or node.args[1].op != "constant"
-                or node.args[1].value is None
-                or not args[1].dimension.is_dimensionless
-            ):
-                raise ValueError(
-                    "Power requires a scalar base and dimensionless constant exponent."
-                )
-            if args[0].form is not None:
-                raise ValueError(
-                    "Power requires an explicit scalar-value view, not a form."
-                )
-            exponent = node.args[1].value
-            base_dimension = args[0].dimension
-            if base_dimension.is_dimensionless:
-                dimension = DIMENSIONLESS
-            elif isinstance(exponent, (int, Fraction)):
-                dimension = base_dimension**exponent
-            else:
-                raise TypeError(
-                    "A dimensionful base requires an exact integer or Fraction exponent."
-                )
-            return PDEValueType(args[0].representation, 1, dimension)
-        if op in ("sin", "cos", "exp", "log"):
-            if (
-                len(args) != 1
-                or not args[0].is_scalar
-                or not args[0].dimension.is_dimensionless
-            ):
-                raise ValueError(f"{op} requires one dimensionless scalar operand.")
-            if args[0].form is not None:
-                raise ValueError(
-                    "Scalar functions require an explicit scalar-value view."
-                )
-            return PDEValueType(args[0].representation, 1, DIMENSIONLESS)
-        if op == "sqrt":
-            if len(args) != 1 or not args[0].is_scalar:
-                raise ValueError("sqrt requires one scalar operand.")
-            if args[0].form is not None:
-                raise ValueError("sqrt requires an explicit scalar-value view.")
-            return PDEValueType(
-                args[0].representation,
-                1,
-                args[0].dimension ** Fraction(1, 2),
-            )
-        if op == "component":
-            if len(args) != 1 or args[0].components <= 1 or node.axis is None:
-                raise ValueError("component requires a non-scalar operand and axis.")
-            if args[0].form is not None:
-                raise ValueError(
-                    "Form components require an explicit component-view conversion."
-                )
-            if node.axis < 0 or node.axis >= args[0].components:
-                raise ValueError("Expression component axis is out of range.")
-            representation = (
-                "pseudoscalar"
-                if args[0].representation in ("pseudovector", "pseudotensor")
-                else "scalar"
-            )
-            return PDEValueType(representation, 1, args[0].dimension)
-        if op == "dot":
-            if (
-                len(args) != 2
-                or args[0].components <= 1
-                or args[0].components != args[1].components
-            ):
-                raise ValueError("dot requires two equal-size vector-like operands.")
-            if any(item.form is not None for item in args):
-                raise ValueError("dot does not implicitly reinterpret exterior proxies.")
-            odd = (args[0].representation.startswith("pseudo")) ^ (
-                args[1].representation.startswith("pseudo")
-            )
-            return PDEValueType(
-                "pseudoscalar" if odd else "scalar",
-                1,
-                args[0].dimension * args[1].dimension,
-            )
+            return _power_value_type(node, args)
+        if op in ("sin", "cos", "exp", "log", "sqrt"):
+            return _scalar_function_value_type(op, args)
+        if op in ("component", "dot"):
+            return _cartesian_component_type(node, args)
         if op in (
             "derivative",
             "gradient",

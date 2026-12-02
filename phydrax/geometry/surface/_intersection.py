@@ -252,6 +252,92 @@ def _section_result(
     return PlaneSurfaceSection(loops, evidence)
 
 
+def _trace_section_loops(
+    segment_edges: list[tuple[tuple[int, int], tuple[int, int]]],
+    incident_segments: dict[tuple[int, int], list[int]],
+    edge_points: dict[tuple[int, int], np.ndarray],
+    edge_global_ids: dict[tuple[int, int], tuple[int, int]],
+    segment_charts: list[int],
+    segment_cells: list[int],
+    /,
+) -> tuple[tuple[PlaneSectionLoop, ...], str | None]:
+    """Trace a degree-two section graph in canonical point order."""
+
+    def node_order(edge: tuple[int, int]) -> tuple[float, float, float, int, int]:
+        point = edge_points[edge]
+        return (float(point[0]), float(point[1]), float(point[2]), edge[0], edge[1])
+
+    unused = set(range(len(segment_edges)))
+    loops: list[PlaneSectionLoop] = []
+    while unused:
+        active_nodes = {node for segment in unused for node in segment_edges[segment]}
+        first_node = min(active_nodes, key=node_order)
+        candidates = incident_segments[first_node]
+        first_segment = min(
+            candidates,
+            key=lambda segment: node_order(
+                segment_edges[segment][1]
+                if segment_edges[segment][0] == first_node
+                else segment_edges[segment][0]
+            ),
+        )
+        loop_nodes: list[tuple[int, int]] = []
+        loop_segments: list[int] = []
+        current_node = first_node
+        current_segment = first_segment
+        while True:
+            if current_segment not in unused:
+                return (), "section traversal encountered an already consumed segment"
+            unused.remove(current_segment)
+            loop_nodes.append(current_node)
+            loop_segments.append(current_segment)
+            first, second = segment_edges[current_segment]
+            next_node = second if first == current_node else first
+            if next_node == first_node:
+                break
+            following = tuple(
+                segment
+                for segment in incident_segments[next_node]
+                if segment != current_segment
+            )
+            if len(following) != 1:
+                return (), "section traversal did not have one continuation"
+            current_node = next_node
+            current_segment = following[0]
+        if len(loop_nodes) < 3:
+            return (), "section graph contains a loop with fewer than three segments"
+        loop_points = np.stack(tuple(edge_points[node] for node in loop_nodes))
+        loop_chart_ids = np.asarray(
+            tuple(segment_charts[segment] for segment in loop_segments),
+            dtype=np.int32,
+        )
+        loop_cell_ids = np.asarray(
+            tuple(segment_cells[segment] for segment in loop_segments),
+            dtype=np.int64,
+        )
+        loop_edge_ids = np.asarray(
+            tuple(edge_global_ids[node] for node in loop_nodes),
+            dtype=np.int64,
+        )
+        loops.append(
+            PlaneSectionLoop(
+                points=loop_points,
+                source_chart_ids=loop_chart_ids,
+                source_cell_global_ids=loop_cell_ids,
+                source_edge_vertex_global_ids=loop_edge_ids,
+            )
+        )
+    loops_ = tuple(
+        sorted(
+            loops,
+            key=lambda loop: tuple(
+                float(value) for value in np.asarray(loop.points[0]).tolist()
+            ),
+        )
+    )
+    return loops_, None
+
+
 def intersect_plane_surface(
     realization: SurfaceRealization,
     origin: ArrayLike,
@@ -404,105 +490,25 @@ def intersect_plane_surface(
             cells,
         )
 
-    def node_order(edge: tuple[int, int]) -> tuple[float, float, float, int, int]:
-        point = edge_points[edge]
-        return (float(point[0]), float(point[1]), float(point[2]), edge[0], edge[1])
-
-    unused = set(range(len(segment_edges)))
-    loops: list[PlaneSectionLoop] = []
-    while unused:
-        active_nodes = {node for segment in unused for node in segment_edges[segment]}
-        first_node = min(active_nodes, key=node_order)
-        candidates = incident_segments[first_node]
-        first_segment = min(
-            candidates,
-            key=lambda segment: node_order(
-                segment_edges[segment][1]
-                if segment_edges[segment][0] == first_node
-                else segment_edges[segment][0]
-            ),
-        )
-        loop_nodes: list[tuple[int, int]] = []
-        loop_segments: list[int] = []
-        current_node = first_node
-        current_segment = first_segment
-        while True:
-            if current_segment not in unused:
-                return _section_result(
-                    realization,
-                    origin_,
-                    normal_unit,
-                    tolerance_,
-                    PlaneSectionStatus.UNRESOLVED_BRANCH,
-                    "section traversal encountered an already consumed segment",
-                    charts,
-                    cells,
-                )
-            unused.remove(current_segment)
-            loop_nodes.append(current_node)
-            loop_segments.append(current_segment)
-            first, second = segment_edges[current_segment]
-            next_node = second if first == current_node else first
-            if next_node == first_node:
-                break
-            following = tuple(
-                segment
-                for segment in incident_segments[next_node]
-                if segment != current_segment
-            )
-            if len(following) != 1:
-                return _section_result(
-                    realization,
-                    origin_,
-                    normal_unit,
-                    tolerance_,
-                    PlaneSectionStatus.UNRESOLVED_BRANCH,
-                    "section traversal did not have one continuation",
-                    charts,
-                    cells,
-                )
-            current_node = next_node
-            current_segment = following[0]
-        if len(loop_nodes) < 3:
-            return _section_result(
-                realization,
-                origin_,
-                normal_unit,
-                tolerance_,
-                PlaneSectionStatus.UNRESOLVED_BRANCH,
-                "section graph contains a loop with fewer than three segments",
-                charts,
-                cells,
-            )
-        loop_points = np.stack(tuple(edge_points[node] for node in loop_nodes))
-        loop_chart_ids = np.asarray(
-            tuple(segment_charts[segment] for segment in loop_segments),
-            dtype=np.int32,
-        )
-        loop_cell_ids = np.asarray(
-            tuple(segment_cells[segment] for segment in loop_segments),
-            dtype=np.int64,
-        )
-        loop_edge_ids = np.asarray(
-            tuple(edge_global_ids[node] for node in loop_nodes),
-            dtype=np.int64,
-        )
-        loops.append(
-            PlaneSectionLoop(
-                points=loop_points,
-                source_chart_ids=loop_chart_ids,
-                source_cell_global_ids=loop_cell_ids,
-                source_edge_vertex_global_ids=loop_edge_ids,
-            )
-        )
-    loops_ = tuple(
-        sorted(
-            loops,
-            key=lambda loop: tuple(
-                float(value) for value in np.asarray(loop.points[0]).tolist()
-            ),
-        )
+    loops, reason = _trace_section_loops(
+        segment_edges,
+        incident_segments,
+        edge_points,
+        edge_global_ids,
+        segment_charts,
+        segment_cells,
     )
+    if reason is not None:
+        return _section_result(
+            realization,
+            origin_,
+            normal_unit,
+            tolerance_,
+            PlaneSectionStatus.UNRESOLVED_BRANCH,
+            reason,
+            charts,
+            cells,
+        )
     return _section_result(
         realization,
         origin_,
@@ -512,7 +518,7 @@ def intersect_plane_surface(
         "all intersection segments form deterministic closed loops",
         charts,
         cells,
-        loops=loops_,
+        loops=loops,
     )
 
 

@@ -131,7 +131,7 @@ def _lattice_case(
     return plan, frame, state, spectral
 
 
-def test_cosmology_weak_field_relativistic_pm_scenario_1() -> None:
+def test_uniform_source_has_zero_mean_modes() -> None:
     plan, frame, state, _ = _lattice_case()
     result = plan.solve_stress(state, frame)
 
@@ -144,6 +144,9 @@ def test_cosmology_weak_field_relativistic_pm_scenario_1() -> None:
     assert result.scalar_residual < 2e-5
     assert result.vector_residual < 2e-5
     assert result.tensor_residual < 2e-5
+
+
+def test_cold_plane_wave_recovers_the_newtonian_poisson_limit() -> None:
     count = 4
     particle_count = count**3
     x = jnp.repeat(jnp.arange(count) / count, count * count)
@@ -171,6 +174,9 @@ def test_cosmology_weak_field_relativistic_pm_scenario_1() -> None:
     np.testing.assert_allclose(result.metric.phi, expected, rtol=3e-4, atol=3e-6)
     np.testing.assert_allclose(result.metric.shift_vector, 0.0, atol=2e-7)
     np.testing.assert_allclose(result.metric.tensor_metric, 0.0, atol=2e-7)
+
+
+def test_plane_wave_scalar_source_solves_poisson_and_anisotropic_stress_slip() -> None:
     count = 5
     x = jnp.repeat(jnp.arange(count) / count, count * count)
     modulation = 1.0 + 0.2 * jnp.cos(2.0 * jnp.pi * x)
@@ -194,7 +200,7 @@ def test_cosmology_weak_field_relativistic_pm_scenario_1() -> None:
     assert jnp.max(jnp.abs(result.stress_evidence.anisotropic_stress)) > 0.0
 
 
-def test_cosmology_weak_field_relativistic_pm_scenario_2() -> None:
+def test_transverse_vector_and_tt_tensor_projections_close_gauge_constraints() -> None:
     count = 5
     x = jnp.repeat(jnp.arange(count) / count, count * count)
     momenta = jnp.zeros((count**3, 3)).at[:, 1].set(0.45 * jnp.cos(2.0 * jnp.pi * x))
@@ -219,6 +225,9 @@ def test_cosmology_weak_field_relativistic_pm_scenario_2() -> None:
     assert result.vector_residual < 2e-4
     assert result.tensor_residual < 2e-4
     assert result.spectral_support_defect < 2e-4
+
+
+def test_unrepresentable_tensor_nyquist_source_is_reported_and_refused() -> None:
     count = 4
     x = jnp.repeat(jnp.arange(count) / count, count * count)
     momenta = jnp.zeros((count**3, 3)).at[:, 0].set(0.35 * jnp.cos(2.0 * jnp.pi * x))
@@ -227,6 +236,9 @@ def test_cosmology_weak_field_relativistic_pm_scenario_2() -> None:
 
     assert result.spectral_support_defect > 0.0
     assert not bool(result.successful)
+
+
+def test_scalar_only_profile_refuses_unbounded_omitted_vector_tensor_channels() -> None:
     count = 5
     x = jnp.repeat(jnp.arange(count) / count, count * count)
     momenta = jnp.zeros((count**3, 3)).at[:, 1].set(0.5 * jnp.cos(2.0 * jnp.pi * x))
@@ -240,7 +252,7 @@ def test_cosmology_weak_field_relativistic_pm_scenario_2() -> None:
     np.testing.assert_allclose(result.metric.tensor_metric, 0.0, atol=0.0)
 
 
-def test_cosmology_weak_field_relativistic_pm_scenario_3() -> None:
+def test_relativistic_geodesic_step_and_resource_evidence() -> None:
     count = 3
     capacity = count**3
     momenta = jnp.broadcast_to(jnp.asarray([0.6, 0.0, 0.0]), (capacity, 3))
@@ -275,6 +287,9 @@ def test_cosmology_weak_field_relativistic_pm_scenario_3() -> None:
     assert int(result.diagnostics.status) == 0
     assert plan.grid_points == count**3
     assert plan.workspace_bytes > 0
+
+
+def test_static_resource_gate_refuses_oversized_grid_before_execution() -> None:
     plan, _, _, spectral = _lattice_case(count=3)
     policy = WeakFieldRelativisticPMPolicy(maximum_grid_points=1)
 
@@ -286,6 +301,9 @@ def test_cosmology_weak_field_relativistic_pm_scenario_3() -> None:
             gravitational_constant=plan.gravitational_constant,
             policy=policy,
         )
+
+
+def test_failed_time_step_rolls_back_particle_and_metric_state_atomically() -> None:
     count = 3
     capacity = count**3
     momenta = jnp.broadcast_to(jnp.asarray([0.8, 0.0, 0.0]), (capacity, 3))

@@ -425,6 +425,43 @@ def _build_association_graph(
     tgt_occ_paths = tuple(occ.path for occ in tgt_occs)
     tgt_path_set = frozenset(tgt_occ_paths)
 
+    def collect_images(
+        kind: Literal["face", "edge", "vertex"],
+        mapping: Mapping[int, Sequence[int]],
+        source_path: tuple[str, ...],
+        target_paths: tuple[tuple[str, ...], ...],
+    ) -> None:
+        for source_index, target_indices in sorted(mapping.items()):
+            source_id = src_ent.get((kind, source_index, source_path))
+            if source_id is None:
+                continue
+            for target_index in target_indices:
+                for target_path in target_paths:
+                    target_id = tgt_ent.get((kind, target_index, target_path))
+                    if target_id is not None:
+                        pair_set.add((source_id, target_id))
+
+    def collect_solid_entity_changes(
+        source_path: tuple[str, ...], target_paths: tuple[tuple[str, ...], ...]
+    ) -> None:
+        for kind, mapping, deleted, created in (
+            ("face", face_map, deleted_source_faces, created_target_faces),
+            ("edge", edge_map, deleted_source_edges, created_target_edges),
+            ("vertex", vertex_map, deleted_source_vertices, created_target_vertices),
+        ):
+            if mapping is None:
+                continue
+            collect_images(kind, mapping, source_path, target_paths)
+            for index in deleted:
+                source_id = src_ent.get((kind, index, source_path))
+                if source_id is not None:
+                    declared_deleted_src.add(source_id)
+            for index in created:
+                for target_path in target_paths:
+                    target_id = tgt_ent.get((kind, index, target_path))
+                    if target_id is not None:
+                        declared_created_tgt.add(target_id)
+
     # Map every shared assembly container namespace.
     for ns, s_oid in src_ns.items():
         t_oid = tgt_ns.get(ns)
@@ -440,56 +477,7 @@ def _build_association_graph(
                 t_sol = tgt_ent.get(("solid", occ.solid_index, path))
                 if s_sol is not None and t_sol is not None:
                     pair_set.add((s_sol, t_sol))
-                for src_f, tgt_fs in sorted(face_map.items()):
-                    sf_oid = src_ent.get(("face", src_f, path))
-                    if sf_oid is None:
-                        continue
-                    for tgt_f in tgt_fs:
-                        tf_oid = tgt_ent.get(("face", tgt_f, path))
-                        if tf_oid is not None:
-                            pair_set.add((sf_oid, tf_oid))
-                for df in deleted_source_faces:
-                    df_oid = src_ent.get(("face", df, path))
-                    if df_oid is not None:
-                        declared_deleted_src.add(df_oid)
-                for cf in created_target_faces:
-                    cf_oid = tgt_ent.get(("face", cf, path))
-                    if cf_oid is not None:
-                        declared_created_tgt.add(cf_oid)
-                if edge_map is not None:
-                    for src_e, tgt_es in sorted(edge_map.items()):
-                        se_oid = src_ent.get(("edge", src_e, path))
-                        if se_oid is None:
-                            continue
-                        for tgt_e in tgt_es:
-                            te_oid = tgt_ent.get(("edge", tgt_e, path))
-                            if te_oid is not None:
-                                pair_set.add((se_oid, te_oid))
-                    for de in deleted_source_edges:
-                        de_oid = src_ent.get(("edge", de, path))
-                        if de_oid is not None:
-                            declared_deleted_src.add(de_oid)
-                    for ce in created_target_edges:
-                        ce_oid = tgt_ent.get(("edge", ce, path))
-                        if ce_oid is not None:
-                            declared_created_tgt.add(ce_oid)
-                if vertex_map is not None:
-                    for src_v, tgt_vs in sorted(vertex_map.items()):
-                        sv_oid = src_ent.get(("vertex", src_v, path))
-                        if sv_oid is None:
-                            continue
-                        for tgt_v in tgt_vs:
-                            tv_oid = tgt_ent.get(("vertex", tgt_v, path))
-                            if tv_oid is not None:
-                                pair_set.add((sv_oid, tv_oid))
-                    for dv in deleted_source_vertices:
-                        dv_oid = src_ent.get(("vertex", dv, path))
-                        if dv_oid is not None:
-                            declared_deleted_src.add(dv_oid)
-                    for cv in created_target_vertices:
-                        cv_oid = tgt_ent.get(("vertex", cv, path))
-                        if cv_oid is not None:
-                            declared_created_tgt.add(cv_oid)
+                collect_solid_entity_changes(path, (path,))
         else:
             # Disconnected shell split: 1 source solid -> K target solids.
             s_path = src_occs[0].path
@@ -502,62 +490,7 @@ def _build_association_graph(
                 t_ns_oid = tgt_ns.get(t_occ.path)
                 if s_ns is not None and t_ns_oid is not None:
                     pair_set.add((s_ns, t_ns_oid))
-            for src_f, tgt_fs in sorted(face_map.items()):
-                sf_oid = src_ent.get(("face", src_f, s_path))
-                if sf_oid is None:
-                    continue
-                for tgt_f in tgt_fs:
-                    for t_occ in tgt_occs:
-                        tf_oid = tgt_ent.get(("face", tgt_f, t_occ.path))
-                        if tf_oid is not None:
-                            pair_set.add((sf_oid, tf_oid))
-            for df in deleted_source_faces:
-                df_oid = src_ent.get(("face", df, s_path))
-                if df_oid is not None:
-                    declared_deleted_src.add(df_oid)
-            for cf in created_target_faces:
-                for t_occ in tgt_occs:
-                    cf_oid = tgt_ent.get(("face", cf, t_occ.path))
-                    if cf_oid is not None:
-                        declared_created_tgt.add(cf_oid)
-            if edge_map is not None:
-                for src_e, tgt_es in sorted(edge_map.items()):
-                    se_oid = src_ent.get(("edge", src_e, s_path))
-                    if se_oid is None:
-                        continue
-                    for tgt_e in tgt_es:
-                        for t_occ in tgt_occs:
-                            te_oid = tgt_ent.get(("edge", tgt_e, t_occ.path))
-                            if te_oid is not None:
-                                pair_set.add((se_oid, te_oid))
-                for de in deleted_source_edges:
-                    de_oid = src_ent.get(("edge", de, s_path))
-                    if de_oid is not None:
-                        declared_deleted_src.add(de_oid)
-                for ce in created_target_edges:
-                    for t_occ in tgt_occs:
-                        ce_oid = tgt_ent.get(("edge", ce, t_occ.path))
-                        if ce_oid is not None:
-                            declared_created_tgt.add(ce_oid)
-            if vertex_map is not None:
-                for src_v, tgt_vs in sorted(vertex_map.items()):
-                    sv_oid = src_ent.get(("vertex", src_v, s_path))
-                    if sv_oid is None:
-                        continue
-                    for tgt_v in tgt_vs:
-                        for t_occ in tgt_occs:
-                            tv_oid = tgt_ent.get(("vertex", tgt_v, t_occ.path))
-                            if tv_oid is not None:
-                                pair_set.add((sv_oid, tv_oid))
-                for dv in deleted_source_vertices:
-                    dv_oid = src_ent.get(("vertex", dv, s_path))
-                    if dv_oid is not None:
-                        declared_deleted_src.add(dv_oid)
-                for cv in created_target_vertices:
-                    for t_occ in tgt_occs:
-                        cv_oid = tgt_ent.get(("vertex", cv, t_occ.path))
-                        if cv_oid is not None:
-                            declared_created_tgt.add(cv_oid)
+            collect_solid_entity_changes(s_path, tgt_occ_paths)
     else:
         # Open-sheet thickening: source entities have path (), target entities live under tgt_occs.
         tgt_paths = tgt_occ_paths if tgt_occ_paths else ((),)
@@ -569,15 +502,7 @@ def _build_association_graph(
             t_sol = tgt_ent.get(("solid", t_occ.solid_index, t_occ.path))
             if t_sol is not None:
                 declared_created_tgt.add(t_sol)
-        for src_f, tgt_fs in sorted(face_map.items()):
-            sf_oid = src_ent.get(("face", src_f, ()))
-            if sf_oid is None:
-                continue
-            for tgt_f in tgt_fs:
-                for t_path in tgt_paths:
-                    tf_oid = tgt_ent.get(("face", tgt_f, t_path))
-                    if tf_oid is not None:
-                        pair_set.add((sf_oid, tf_oid))
+        collect_images("face", face_map, (), tgt_paths)
         for cf in created_target_faces:
             for t_path in tgt_paths:
                 cf_oid = tgt_ent.get(("face", cf, t_path))
@@ -4332,6 +4257,53 @@ def _shell_planar_solid(
     )
 
 
+def _publish_nested_analytic_shell(
+    model: BRepModel,
+    published: BRepModel | None,
+    face_map: Mapping[int, Sequence[int]],
+    error: str,
+    removed: tuple[BRepEntityId, ...],
+    thickness: float,
+    corner_mode: ShellCornerMode,
+    *,
+    reason: str,
+) -> BRepShellResult:
+    if published is None:
+        return _shell_refusal(model, removed, thickness, corner_mode, "unresolved", error)
+    edge_count = len(model.geometry.edge_vertices)
+    vertex_count = model.geometry.topology.num_vertices
+    edge_map = (
+        {i: [i, i + edge_count] for i in range(edge_count)}
+        if len(published.geometry.edge_vertices) == 2 * edge_count
+        else None
+    )
+    vertex_map = (
+        {i: [i, i + vertex_count] for i in range(vertex_count)}
+        if published.geometry.topology.num_vertices == 2 * vertex_count
+        else None
+    )
+    graph = _build_association_graph(
+        model,
+        published,
+        operation="shell",
+        face_map=face_map,
+        include_solid_pair=True,
+        edge_map=edge_map,
+        vertex_map=vertex_map,
+    )
+    return BRepShellResult(
+        status="certified",
+        reason=reason,
+        source_model_id=model.source_revision,
+        removed_faces=removed,
+        thickness=thickness,
+        corner_mode=corner_mode,
+        model=published,
+        evidence=None,
+        association_graph=graph,
+    )
+
+
 @checked
 def brep_shell(
     model: BRepModel,
@@ -4449,41 +4421,15 @@ def brep_shell(
             source_id=source_id,
             tessellation=tessellation,
         )
-        if published is None:
-            return _shell_refusal(
-                model, removed, thickness_, corner_mode_, "unresolved", err
-            )
-        ne_o = len(model.geometry.edge_vertices)
-        nv_o = model.geometry.topology.num_vertices
-        edge_map_s = (
-            {i: [i, i + ne_o] for i in range(ne_o)}
-            if len(published.geometry.edge_vertices) == 2 * ne_o
-            else None
-        )
-        vert_map_s = (
-            {i: [i, i + nv_o] for i in range(nv_o)}
-            if published.geometry.topology.num_vertices == 2 * nv_o
-            else None
-        )
-        graph = _build_association_graph(
+        return _publish_nested_analytic_shell(
             model,
             published,
-            operation="shell",
-            face_map=fmap,
-            include_solid_pair=True,
-            edge_map=edge_map_s,
-            vertex_map=vert_map_s,
-        )
-        return BRepShellResult(
-            status="certified",
+            fmap,
+            err,
+            removed,
+            thickness_,
+            corner_mode_,
             reason="certified exact hollow spherical shell",
-            source_model_id=model.source_revision,
-            removed_faces=removed,
-            thickness=thickness_,
-            corner_mode=corner_mode_,
-            model=published,
-            evidence=None,
-            association_graph=graph,
         )
 
     torus_info = _detect_torus(model)
@@ -4496,41 +4442,15 @@ def brep_shell(
             source_id=source_id,
             tessellation=tessellation,
         )
-        if published is None:
-            return _shell_refusal(
-                model, removed, thickness_, corner_mode_, "unresolved", err
-            )
-        ne_o = len(model.geometry.edge_vertices)
-        nv_o = model.geometry.topology.num_vertices
-        edge_map_t = (
-            {i: [i, i + ne_o] for i in range(ne_o)}
-            if len(published.geometry.edge_vertices) == 2 * ne_o
-            else None
-        )
-        vert_map_t = (
-            {i: [i, i + nv_o] for i in range(nv_o)}
-            if published.geometry.topology.num_vertices == 2 * nv_o
-            else None
-        )
-        graph = _build_association_graph(
+        return _publish_nested_analytic_shell(
             model,
             published,
-            operation="shell",
-            face_map=fmap,
-            include_solid_pair=True,
-            edge_map=edge_map_t,
-            vertex_map=vert_map_t,
-        )
-        return BRepShellResult(
-            status="certified",
+            fmap,
+            err,
+            removed,
+            thickness_,
+            corner_mode_,
             reason="certified exact hollow toroidal shell",
-            source_model_id=model.source_revision,
-            removed_faces=removed,
-            thickness=thickness_,
-            corner_mode=corner_mode_,
-            model=published,
-            evidence=None,
-            association_graph=graph,
         )
 
     return _shell_refusal(

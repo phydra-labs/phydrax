@@ -36,7 +36,7 @@ def _gaussian_problem() -> Any:
     return problem, likelihood_precision
 
 
-def test_laplace_scenario_1() -> None:
+def test_dense_laplace_recovers_correlated_gaussian_and_predicts_named_fields() -> None:
     problem, likelihood_precision = _gaussian_problem()
     expected_covariance = jnp.linalg.inv(likelihood_precision + jnp.eye(6))
 
@@ -64,6 +64,9 @@ def test_laplace_scenario_1() -> None:
     assert prediction.samples.dims == ("__phydra_uq_draw", "x")
     assert prediction.samples.shape == (19, 2)
     assert jnp.all(jnp.asarray(prediction.valid.data))
+
+
+def test_dense_laplace_linearized_prediction_matches_covariance_and_draws() -> None:
     problem, likelihood_precision = _gaussian_problem()
     result = phx.uq.fit_laplace(problem, jnp.zeros(6))
     assert isinstance(result, phx.uq.LaplaceResult)
@@ -90,6 +93,9 @@ def test_laplace_scenario_1() -> None:
         rtol=0.03,
         atol=3e-3,
     )
+
+
+def test_dense_laplace_transports_covariance_through_parameter_bijectors() -> None:
     center = jnp.log(jnp.asarray(2.0))
     precision = 999.0
     space = phx.uq.ParameterSpace(
@@ -115,6 +121,9 @@ def test_laplace_scenario_1() -> None:
     assert jnp.allclose(
         jnp.asarray(prediction.exact_variance().data), 64.0 / (precision + 1.0)
     )
+
+
+def test_structured_laplax_curvatures_match_their_declared_approximations() -> None:
     problem, likelihood_precision = _gaussian_problem()
     probe = jnp.arange(1.0, 7.0)
     exact_covariance = jnp.linalg.inv(likelihood_precision + jnp.eye(6))
@@ -163,6 +172,9 @@ def test_laplace_scenario_1() -> None:
         assert draw.shape == (8, 6)
         assert jnp.all(jnp.isfinite(draw))
         assert jnp.all(jnp.isfinite(result.covariance_vector_product(probe)))
+
+
+def test_structured_laplace_linearized_prediction_stays_matrix_free() -> None:
     problem, likelihood_precision = _gaussian_problem()
     result = phx.uq.fit_laplace(
         problem,
@@ -194,6 +206,9 @@ def test_laplace_scenario_1() -> None:
     assert jnp.allclose(
         jnp.asarray(estimate.variance.data), jnp.diag(expected), atol=0.02
     )
+
+
+def test_laplace_rejects_nonstationary_centers_and_implicit_regularization() -> None:
     problem, _ = _gaussian_problem()
 
     with pytest.raises(phx.uq.LaplaceCurvatureError, match="not stationary"):

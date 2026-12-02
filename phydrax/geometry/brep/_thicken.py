@@ -1107,6 +1107,28 @@ def _bspline_thicken_unresolved(
     )
 
 
+def _certify_sheet_offset_pair(
+    lower: BSplineSurfacePatch,
+    upper: BSplineSurfacePatch,
+    *,
+    u_closed: bool,
+    v_closed: bool,
+) -> tuple[bool, str | None]:
+    certified = True
+    for patches, reason in (
+        ((lower,), "Lower offset surface self-intersects globally"),
+        ((upper,), "Upper offset surface self-intersects globally"),
+        ((lower, upper), "Opposite offset surfaces intersect globally"),
+    ):
+        ok, conflict, message = certify_bspline_patches_embedding(
+            patches, closed_u=u_closed, closed_v=v_closed, strip_chain=False
+        )
+        if conflict:
+            return False, f"{reason}: {message}"
+        certified &= ok
+    return certified, None
+
+
 def _thicken_bspline_sheet(
     sheet: BRepModel,
     patch: BSplineSurfacePatch,
@@ -1214,11 +1236,10 @@ def _thicken_bspline_sheet(
     u_closed = _hom_boundaries_coincide(base_west, base_east)
     v_closed = _hom_boundaries_coincide(base_south, base_north)
 
-    # Global non-self-intersection proof across s_lo, s_hi, and (s_lo vs s_hi).
-    nsi_lo_ok, nsi_lo_conf, nsi_lo_msg = certify_bspline_patches_embedding(
-        (s_lo,), closed_u=u_closed, closed_v=v_closed, strip_chain=False
+    nsi_ok, conflict = _certify_sheet_offset_pair(
+        s_lo, s_hi, u_closed=u_closed, v_closed=v_closed
     )
-    if nsi_lo_conf:
+    if conflict is not None:
         return _bspline_thicken_unresolved(
             sheet,
             thickness,
@@ -1226,35 +1247,8 @@ def _thicken_bspline_sheet(
             approximation_policy.policy_id,
             max(pos_lo, pos_hi),
             max(ang_lo, ang_hi),
-            f"Lower offset surface self-intersects globally: {nsi_lo_msg}",
+            conflict,
         )
-    nsi_hi_ok, nsi_hi_conf, nsi_hi_msg = certify_bspline_patches_embedding(
-        (s_hi,), closed_u=u_closed, closed_v=v_closed, strip_chain=False
-    )
-    if nsi_hi_conf:
-        return _bspline_thicken_unresolved(
-            sheet,
-            thickness,
-            direction,
-            approximation_policy.policy_id,
-            max(pos_lo, pos_hi),
-            max(ang_lo, ang_hi),
-            f"Upper offset surface self-intersects globally: {nsi_hi_msg}",
-        )
-    nsi_pair_ok, nsi_pair_conf, nsi_pair_msg = certify_bspline_patches_embedding(
-        (s_lo, s_hi), closed_u=u_closed, closed_v=v_closed, strip_chain=False
-    )
-    if nsi_pair_conf:
-        return _bspline_thicken_unresolved(
-            sheet,
-            thickness,
-            direction,
-            approximation_policy.policy_id,
-            max(pos_lo, pos_hi),
-            max(ang_lo, ang_hi),
-            f"Opposite offset surfaces intersect globally: {nsi_pair_msg}",
-        )
-    nsi_ok = nsi_lo_ok and nsi_hi_ok and nsi_pair_ok
 
     solid, created_walls, asm_err = _assemble_thickened_bspline_solid(
         s_lo,

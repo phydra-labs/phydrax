@@ -47,7 +47,7 @@ def _pair_resources(routes: int, degree: int) -> dict[str, Any]:
     }
 
 
-def test_dynamics_periodic_scenario_1() -> None:
+def test_triclinic_minimum_image_matches_brute_lattice_enumeration() -> None:
     cell = _cell()
     displacement = jnp.asarray([2.7, 1.9, -2.2])
     observed = cell.minimum_image(displacement)
@@ -60,6 +60,9 @@ def test_dynamics_periodic_scenario_1() -> None:
     )
     expected = candidates[np.argmin(np.sum(candidates * candidates, axis=1))]
     np.testing.assert_allclose(observed, expected, atol=1.0e-12)
+
+
+def test_metric_cell_list_matches_dense_physical_pairs() -> None:
     cell = _cell()
     units = phx.atomistic.AtomisticUnitSystem.reduced()
     system = phx.atomistic.AtomisticSystemPlan(
@@ -110,6 +113,9 @@ def test_dynamics_periodic_scenario_1() -> None:
         if valid
     }
     assert metric_pairs == dense_pairs
+
+
+def test_verlet_cell_deformation_enters_rebuild_certificate() -> None:
     cell = _cell()
     particles = phx.discretization.ParticleSetPlan(
         # ty: ignore[invalid-argument-type]
@@ -130,7 +136,7 @@ def test_dynamics_periodic_scenario_1() -> None:
     assert float(updated.maximum_cell_deformation) > 0.1
 
 
-def test_dynamics_periodic_scenario_2() -> None:
+def test_periodic_atomistic_dynamics_preserves_wrapped_particle_identity() -> None:
     cell = _cell()
     units = phx.atomistic.AtomisticUnitSystem.reduced()
     system = phx.atomistic.AtomisticSystemPlan(
@@ -161,6 +167,9 @@ def test_dynamics_periodic_scenario_2() -> None:
     assert bool(result.successful)
     assert bool(jnp.all(jnp.isfinite(result.stress)))
     np.testing.assert_allclose(result.stress, result.stress.T, atol=1.0e-12)
+
+
+def test_atomistic_dynamics_requires_consistent_units() -> None:
     model_units = (
         phx.atomistic.AtomisticUnitSystem.electronvolt_angstrom_dalton_femtosecond()
     )

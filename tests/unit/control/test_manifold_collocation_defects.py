@@ -93,7 +93,7 @@ def test_euclidean_implicit_dae_residual_uses_stage_rates() -> None:
     assert result.valid
 
 
-def test_manifold_collocation_defects_scenario_1() -> None:
+def test_constant_lie_algebra_velocity_preserves_so_stages_and_endpoint() -> None:
     for dimension in [2, 3]:
         method = RadauIIAMethod(3)
         geometry = SpecialOrthogonalStateGeometry(dimension, tolerance=2.0e-5)
@@ -128,6 +128,9 @@ def test_manifold_collocation_defects_scenario_1() -> None:
         assert result.chart_valid
         assert result.equation_valid
         assert result.valid
+
+
+def test_quaternion_pose_uses_six_local_coordinates_and_ignores_sign() -> None:
     method = RadauIIAMethod(2)
     geometry = QuaternionPoseStateGeometry()
     pose = jnp.asarray([1.0, 0.0, 0.0, 0.0, 0.2, -0.4, 0.7])
@@ -152,6 +155,9 @@ def test_manifold_collocation_defects_scenario_1() -> None:
     assert jnp.allclose(result.stage_defects, 0.0)
     assert jnp.allclose(result.endpoint_defects, 0.0)
     assert result.valid
+
+
+def test_unavailable_exact_differential_returns_typed_invalid_evidence() -> None:
     method = RadauIIAMethod(2)
 
     def unavailable_dynamics(time: Any, state: Any, control: Any, args: Any) -> None:
@@ -299,7 +305,7 @@ def _additive_embedded_geometry(
     )
 
 
-def test_manifold_collocation_defects_scenario_2() -> None:
+def test_inconsistent_exact_differential_fails_chart_and_equation_evidence() -> None:
     method = RadauIIAMethod(2)
     result = manifold_radau_collocation_defects(
         method,
@@ -320,6 +326,9 @@ def test_manifold_collocation_defects_scenario_2() -> None:
     assert not result.chart_valid
     assert not result.equation_valid
     assert not result.valid
+
+
+def test_nonfinite_local_stage_rate_fails_typed_evidence() -> None:
     method = RadauIIAMethod(2)
     rates = jnp.zeros((1, method.stage_count, 1)).at[0, 0, 0].set(jnp.nan)
     result = manifold_radau_collocation_defects(

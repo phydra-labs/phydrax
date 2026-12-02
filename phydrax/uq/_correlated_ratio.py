@@ -12,8 +12,10 @@ from enum import IntFlag
 from typing import assert_never, Literal, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
+from jax import Array
 from jax.ops import segment_sum
 from jax.typing import ArrayLike
 
@@ -478,20 +480,15 @@ def _select_complete_blocks(
     blocks, _group_index, block_count = synchronous_block_indices(
         retained.reshape((-1,)), runs.reshape((-1,)), flat_group, draw, length
     )
-    counts = np.zeros((group_count,), dtype=np.int32)
-    block_groups = np.empty((block_count,), dtype=np.int32)
-    for block in range(block_count):
-        selected = blocks == block
-        group = int(flat_group[np.nonzero(selected)[0][0]])
-        block_groups[block] = group
-        counts[group] += 1
+    keep = blocks >= 0
+    block_groups = np.empty(block_count, dtype=np.int32)
+    # Every occurrence of a block has the same declared dependence group.
+    block_groups[blocks[keep]] = flat_group[keep]
+    counts = np.bincount(block_groups, minlength=group_count).astype(np.int32)
     if not deterministic and not (deterministic_relation and not np.any(varying)):
         if np.any(counts < policy.minimum_blocks):
             status |= CorrelatedRatioStatus.INSUFFICIENT_BLOCKS
-    sizes = np.asarray(
-        [np.sum(retained[groups == group]) for group in range(group_count)],
-        dtype=np.float64,
-    )
+    sizes = np.bincount(flat_group[keep], minlength=group_count).astype(np.float64)
     total = float(np.sum(sizes))
     weights = sizes / total if total > 0.0 else np.zeros(sizes.shape, dtype=np.float64)
     if total == 0.0:
@@ -536,14 +533,33 @@ def _batch_mean_covariance(
         mask.reshape((-1,)).astype(jnp.float64), block_index, block_count
     )
     all_batches = block_sums / block_sizes[:, None]
-    for group in range(selection.block_counts.size):
-        indices = np.nonzero(selection.block_groups == group)[0]
-        if indices.size < 2:
-            return means, jnp.full(covariance.shape, jnp.nan, dtype=jnp.float64)
-        batches = all_batches[jnp.asarray(indices)]
-        centered = batches - jnp.mean(batches, axis=0, keepdims=True)
-        group_covariance = centered.T @ centered / (indices.size * (indices.size - 1))
-        covariance = covariance + selection.group_weights[group] ** 2 * group_covariance
+    counts = selection.block_counts
+    if np.any(counts < 2):
+        return means, jnp.full_like(covariance, jnp.nan)
+    # Stable grouping preserves block order within each independent estimate.
+    # Group equal consecutive lengths into one compiled scan without padding
+    # every group to the maximum capacity or changing the covariance sum order.
+    order = np.argsort(selection.block_groups, kind="stable")
+    boundaries = np.flatnonzero(counts[:-1] != counts[1:]) + 1
+    first = offset = 0
+    for stop in (*boundaries, counts.size):
+        width = counts[first].item()
+        end = offset + (stop - first) * width
+        indices = jnp.asarray(order[offset:end].reshape(-1, width))
+
+        def accumulate(current: Array, entry: tuple[Array, Array]) -> tuple[Array, None]:
+            index, weight = entry
+            batches = all_batches[index]
+            centered = batches - jnp.mean(batches, axis=0, keepdims=True)
+            estimate = centered.T @ centered / (width * (width - 1))
+            return current + weight**2 * estimate, None
+
+        covariance, _ = jax.lax.scan(
+            accumulate,
+            covariance,
+            (indices, jnp.asarray(selection.group_weights[first:stop])),
+        )
+        first, offset = stop, end
     return means, covariance
 
 

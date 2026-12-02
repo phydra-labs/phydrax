@@ -13,7 +13,7 @@ from phydrax.applications.incompressible_flow._boundary_turbulence import (
 )
 
 
-def test_incompressible_flow_boundary_turbulence_scenario_1() -> None:
+def test_vector_wall_stress_is_orientation_invariant_and_opposes_slip() -> None:
     prepared = VectorEquilibriumWallStressPlan().prepare(3)
     velocity = jnp.asarray(((0.0, 3.0, 4.0), (0.0, 3.0, 4.0)))
     normals = jnp.asarray(((2.0, 0.0, 0.0), (-5.0, 0.0, 0.0)))
@@ -31,6 +31,9 @@ def test_incompressible_flow_boundary_turbulence_scenario_1() -> None:
     )
     assert bool(rough.successful[0])
     assert float(rough.wall_shear_magnitude[0]) > float(result.wall_shear_magnitude[0])
+
+
+def test_vector_wall_stress_has_exact_zero_and_viscous_limits() -> None:
     prepared = VectorEquilibriumWallStressPlan(root_tolerance=1.0e-10).prepare(2)
     normal = jnp.asarray((1.0, 0.0))
     zero = prepared.evaluate(jnp.zeros((2,)), normal, 0.01, 1.2, 1.8e-5)
@@ -49,6 +52,9 @@ def test_incompressible_flow_boundary_turbulence_scenario_1() -> None:
     np.testing.assert_allclose(laminar.traction[1], -expected_shear, rtol=2.0e-3)
     assert float(laminar.evidence.y_plus) < 1.0e-2
     assert bool(laminar.successful)
+
+
+def test_vector_wall_stress_refuses_nonconvergence_and_invalid_support() -> None:
     underresolved = VectorEquilibriumWallStressPlan(
         root_iterations=1,
         bracket_iterations=1,
@@ -76,6 +82,9 @@ def test_incompressible_flow_boundary_turbulence_scenario_1() -> None:
     )
     assert not bool(unsupported_roughness.evidence.roughness_valid)
     assert not bool(unsupported_roughness.successful)
+
+
+def test_vector_wall_stress_jit_preserves_result_and_evidence() -> None:
     prepared = VectorEquilibriumWallStressPlan().prepare(3)
     arguments = (
         jnp.asarray(((0.0, 2.0, -1.0), (0.0, -3.0, 0.5))),
@@ -89,6 +98,9 @@ def test_incompressible_flow_boundary_turbulence_scenario_1() -> None:
     np.testing.assert_allclose(compiled.traction, eager.traction, rtol=1e-12)
     np.testing.assert_allclose(compiled.friction_velocity, eager.friction_velocity)
     np.testing.assert_array_equal(compiled.successful, eager.successful)
+
+
+def test_inflow_prng_lineage_reproducibility_and_restart_are_exact() -> None:
     prepared, _ = _compact_prepared()
     with pytest.raises(ValueError, match="typed JAX PRNG key"):
         prepared.initialize(jnp.asarray((0, 1), dtype=jnp.uint32))
@@ -140,6 +152,9 @@ def test_incompressible_flow_boundary_turbulence_scenario_1() -> None:
     )
     with pytest.raises(eqx.EquinoxRuntimeError, match="sample_index is exhausted"):
         prepared.sample(exhausted)
+
+
+def test_spectral_inflow_certifies_surface_divergence_mass_and_jit() -> None:
     angles = 0.5 * jnp.pi * jnp.arange(4)
     coordinates = jnp.stack((jnp.zeros_like(angles), angles), axis=-1)
     velocity_covariance = jnp.asarray(((0.7, 0.0), (0.0, 0.0)))

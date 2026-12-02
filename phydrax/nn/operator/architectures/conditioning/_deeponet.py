@@ -516,7 +516,10 @@ class PODBasis(AbstractBasisTrunk, NonTrainableState):
                     "POD query axis nodes do not match the fit layout.",
                 )
         if self.query_coordinates is not None:
-            assert query.coordinates is not None
+            if query.coordinates is None:
+                raise ValueError(
+                    "POD basis point-cloud coordinate dimension does not match its fit layout."
+                )
             if self.query_coordinates.shape != query.coordinates.shape:
                 raise ValueError(
                     "POD point coordinates do not have the fitted query shape."

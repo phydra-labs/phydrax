@@ -359,6 +359,86 @@ def _continuous_feasible(
     )
 
 
+def _exact_convex_certificate(
+    plan: BoundedControlCertificatePlan,
+    root_bound: ControlRelaxationBound,
+    root_relaxation_valid: Array,
+    tolerance: float,
+) -> BoundedControlOptimalityCertificate | None:
+    candidate = jnp.asarray(root_bound.candidate, dtype=plan.lower.dtype)
+    if candidate.shape != plan.lower.shape:
+        return None
+    candidate_objective = jnp.asarray(plan.objective(candidate)).reshape(())
+    candidate_in_box = (
+        jnp.all(jnp.isfinite(candidate))
+        & jnp.all(candidate >= plan.lower)
+        & jnp.all(candidate <= plan.upper)
+    )
+    continuous = _continuous_feasible(plan, candidate)
+    objective_matches = jnp.isfinite(candidate_objective) & (
+        jnp.abs(candidate_objective - root_bound.candidate_objective) <= tolerance
+    )
+    global_lower_bound = jnp.minimum(root_bound.lower_bound, candidate_objective)
+    absolute_gap = candidate_objective - global_lower_bound
+    exact = (
+        root_relaxation_valid
+        & candidate_in_box
+        & continuous
+        & objective_matches
+        & jnp.isfinite(root_bound.primal_dual_gap)
+        & (root_bound.primal_dual_gap >= 0.0)
+        & (root_bound.primal_dual_gap <= tolerance)
+        & (absolute_gap <= tolerance)
+    )
+    if not bool(np.asarray(exact)):
+        return None
+    relative_gap = absolute_gap / jnp.maximum(jnp.abs(candidate_objective), 1.0)
+    return BoundedControlOptimalityCertificate(
+        candidate,
+        candidate_objective,
+        global_lower_bound,
+        absolute_gap,
+        relative_gap,
+        jnp.asarray(1, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(True),
+        continuous,
+        root_relaxation_valid,
+        exact,
+        jnp.asarray(False),
+        jnp.asarray(int(BranchAndBoundStatus.OPTIMAL), dtype=jnp.int32),
+        plan.plan_id,
+    )
+
+
+def _admitted_incumbent(
+    plan: BoundedControlCertificatePlan, incumbent: ArrayLike | None, /
+) -> tuple[Array | None, Array, Array]:
+    absent = (None, jnp.asarray(jnp.inf), jnp.asarray(False))
+    if incumbent is None:
+        return absent
+    candidate = jnp.asarray(incumbent)
+    if candidate.shape != plan.lower.shape or jnp.issubdtype(
+        candidate.dtype, jnp.complexfloating
+    ):
+        return absent
+    in_box = (
+        jnp.all(jnp.isfinite(candidate))
+        & jnp.all(candidate >= plan.lower)
+        & jnp.all(candidate <= plan.upper)
+    )
+    if not bool(np.asarray(in_box)):
+        return absent
+    continuous = _continuous_feasible(plan, candidate)
+    if not bool(np.asarray(continuous)):
+        return absent
+    objective = jnp.asarray(plan.objective(candidate)).reshape(())
+    if not bool(np.asarray(jnp.isfinite(objective))):
+        return absent
+    return candidate, objective, continuous
+
+
 def certify_bounded_control_optimum(
     plan: BoundedControlCertificatePlan,
     incumbent: ArrayLike | None = None,
@@ -375,75 +455,15 @@ def certify_bounded_control_optimum(
         & (~root_bound.feasibility_excluded)
     )
     if isinstance(plan.relaxation, ConvexTranscriptionRelaxation):
-        candidate = jnp.asarray(root_bound.candidate, dtype=plan.lower.dtype)
-        candidate_shape_valid = candidate.shape == plan.lower.shape
-        if candidate_shape_valid:
-            candidate_objective = jnp.asarray(plan.objective(candidate)).reshape(())
-            candidate_in_box = (
-                jnp.all(jnp.isfinite(candidate))
-                & jnp.all(candidate >= plan.lower)
-                & jnp.all(candidate <= plan.upper)
-            )
-            continuous = _continuous_feasible(plan, candidate)
-            tolerance = plan.relaxation.gap_tolerance
-            objective_matches = jnp.isfinite(candidate_objective) & (
-                jnp.abs(candidate_objective - root_bound.candidate_objective) <= tolerance
-            )
-            global_lower_bound = jnp.minimum(root_bound.lower_bound, candidate_objective)
-            absolute_gap = candidate_objective - global_lower_bound
-            exact = (
-                root_relaxation_valid
-                & candidate_in_box
-                & continuous
-                & objective_matches
-                & jnp.isfinite(root_bound.primal_dual_gap)
-                & (root_bound.primal_dual_gap >= 0.0)
-                & (root_bound.primal_dual_gap <= tolerance)
-                & (absolute_gap <= tolerance)
-            )
-            if bool(np.asarray(exact)):
-                relative_gap = absolute_gap / jnp.maximum(
-                    jnp.abs(candidate_objective), 1.0
-                )
-                return BoundedControlOptimalityCertificate(
-                    candidate,
-                    candidate_objective,
-                    global_lower_bound,
-                    absolute_gap,
-                    relative_gap,
-                    jnp.asarray(1, dtype=jnp.int32),
-                    jnp.asarray(0, dtype=jnp.int32),
-                    jnp.asarray(0, dtype=jnp.int32),
-                    jnp.asarray(True),
-                    continuous,
-                    root_relaxation_valid,
-                    exact,
-                    jnp.asarray(False),
-                    jnp.asarray(int(BranchAndBoundStatus.OPTIMAL), dtype=jnp.int32),
-                    plan.plan_id,
-                )
+        exact_certificate = _exact_convex_certificate(
+            plan, root_bound, root_relaxation_valid, plan.relaxation.gap_tolerance
+        )
+        if exact_certificate is not None:
+            return exact_certificate
 
-    supplied_candidate = None
-    supplied_objective = jnp.asarray(jnp.inf)
-    supplied_continuous = jnp.asarray(False)
-    if incumbent is not None:
-        candidate_ = jnp.asarray(incumbent)
-        candidate_shape_valid = candidate_.shape == plan.lower.shape
-        candidate_real = not jnp.issubdtype(candidate_.dtype, jnp.complexfloating)
-        if candidate_shape_valid and candidate_real:
-            candidate_in_box = (
-                jnp.all(jnp.isfinite(candidate_))
-                & jnp.all(candidate_ >= plan.lower)
-                & jnp.all(candidate_ <= plan.upper)
-            )
-            if bool(np.asarray(candidate_in_box)):
-                continuous_ = _continuous_feasible(plan, candidate_)
-                if bool(np.asarray(continuous_)):
-                    objective_ = jnp.asarray(plan.objective(candidate_)).reshape(())
-                    if bool(np.asarray(jnp.isfinite(objective_))):
-                        supplied_candidate = candidate_
-                        supplied_objective = objective_
-                        supplied_continuous = continuous_
+    supplied_candidate, supplied_objective, supplied_continuous = _admitted_incumbent(
+        plan, incumbent
+    )
 
     problem = _BoundedControlBranchProblem(plan)
     initial_candidate = (

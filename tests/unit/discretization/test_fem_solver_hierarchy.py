@@ -70,7 +70,7 @@ def _dense_endomorphism(matrix: Any, space: Any) -> Any:
     )
 
 
-def test_fem_solver_hierarchy_scenario_1() -> None:
+def test_p_transfer_keeps_dual_pairing_and_physical_mass_roles_distinct() -> None:
     coarse = ReferenceNodalFamily("quadrilateral", 1).finite_element()
     fine = ReferenceNodalFamily("quadrilateral", 2).finite_element()
     coarse_pairing = jnp.diag(jnp.asarray([1.0, 2.0, 3.0, 4.0]))
@@ -105,6 +105,9 @@ def test_fem_solver_hierarchy_scenario_1() -> None:
     )
     # ty: ignore[invalid-argument-type]
     assert not jnp.allclose(transfer.pairing_adjoint, transfer.mass_projection)
+
+
+def test_p_multigrid_selects_direct_or_galerkin_coarse_operators() -> None:
     fine_space = ArraySpace((4,))
     coarse_space = ArraySpace((2,))
     fine_matrix = jnp.diag(jnp.asarray([2.0, 3.0, 4.0, 5.0]))
@@ -165,6 +168,9 @@ def test_fem_solver_hierarchy_scenario_1() -> None:
         coarse,
         prolongation_matrix.T @ fine_matrix @ prolongation_matrix,
     )
+
+
+def test_anisotropic_p_transfer_accepts_nested_axes_and_rejects_axis_coarsening() -> None:
     coarse = ReferenceNodalFamily("quadrilateral", (2, 3))
     fine = ReferenceNodalFamily("quadrilateral", (2, 5))
     transfer = quadrilateral_p_transfer(coarse, fine)
@@ -175,6 +181,9 @@ def test_fem_solver_hierarchy_scenario_1() -> None:
             coarse,
             ReferenceNodalFamily("quadrilateral", (1, 5)),
         )
+
+
+def test_anisotropic_half_dof_hierarchy_is_strict_and_bounded() -> None:
     fine_order = (15, 5, 3)
     sequence = FiniteElementPMultigridPolicy("half-dofs").degree_sequence(
         "hexahedron",
@@ -186,6 +195,9 @@ def test_fem_solver_hierarchy_scenario_1() -> None:
     assert sequence[-1] == (1, 1, 1)
     assert all(left > right for left, right in zip(counts, counts[1:]))
     assert len(sequence) <= 1 + sum(value - 1 for value in fine_order)
+
+
+def test_tensor_fast_diagonalization_matches_dense_separable_solve() -> None:
     axis = ArraySpace((2,))
     mass_x_values = jnp.asarray([2.0, 3.0])
     mass_y_values = jnp.asarray([5.0, 7.0])
@@ -232,7 +244,7 @@ def test_fem_solver_hierarchy_scenario_1() -> None:
     assert jnp.allclose(preconditioner.apply(right_hand_side), dense.value)
 
 
-def test_fem_solver_hierarchy_scenario_2() -> None:
+def test_one_ring_schwarz_weights_form_partition_of_unity() -> None:
     plan = FiniteElementPatchPlan(
         jnp.asarray([[0, 1], [1, 2]], dtype=jnp.int32),
         jnp.ones((2, 2), dtype="bool"),
@@ -250,6 +262,9 @@ def test_fem_solver_hierarchy_scenario_2() -> None:
 
     assert plan.partition_residual == 0.0
     assert jnp.allclose(preconditioner.apply(value), value)
+
+
+def test_low_order_auxiliary_builder_uses_generic_subspace_correction() -> None:
     mesh = CellMesh.from_triangles(
         jnp.asarray(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))),
         jnp.asarray(((0, 1, 2),), dtype=jnp.int32),

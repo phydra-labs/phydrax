@@ -188,7 +188,7 @@ class PreparedCoordinateSupport(StrictModule, NonTrainableState):
         model's case-level inputs. No charge state is inferred.
         """
         spec = require_coordinate_conditioning(conditioning, self.resources)
-        mask = np.asarray(self.template.atom_mask[0], dtype=bool)
+        mask = np.asarray(self.template.atom_mask[0], dtype=np.bool_)
         numbers = np.where(mask, np.asarray(self.template.atomic_numbers[0]), 0)
         masses = np.asarray(self.template.masses[0], dtype=np.float64)
         vocabulary = tuple(int(value) for value in np.unique(numbers[mask]))

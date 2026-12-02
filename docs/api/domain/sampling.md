@@ -7,6 +7,13 @@ semantics for operators, models, constraints, and integration.
 For the conceptual model, see
 [Guides → Domains and sampling](../../guides_domain.md).
 
+Filtered interval and box sampling uses one stateful design stream with a finite
+`RejectionSamplingPlan`. `sample_result` (scalar intervals) or
+`sample_interior_result` / `sample_boundary_result` (geometries) return the
+fixed bank, validity mask, and counts. Array-only sampling raises on exhaustion.
+An explicit per-round limit must admit the initial requested design size.
+Filtered results retain the exact physical coordinates passed to the predicate. Endpoint derivatives follow the admitted reference design; the discrete selection itself is not differentiated.
+
 ## Sampling plans
 
 - `PointSampling` materializes a `PointBatch`. Its `SampleLayout` partitions

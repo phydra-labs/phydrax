@@ -190,7 +190,10 @@ class SupervisedDatasetTerm(AbstractSamplingTerm):
             indices=self.indices,
         )
         layout = self.sampling.layout
-        assert layout is not None
+        if layout is None:
+            raise RuntimeError(
+                "Supervised dataset sampling requires a normalized layout."
+            )
         points = domain.points_from_indices(indices, structure=layout)
         return SupervisedDatasetBatch(
             points=points,

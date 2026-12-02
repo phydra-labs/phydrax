@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import phydrax.graph as vx
 
 
-def test_index_ops_scenario_1() -> None:
+def test_coalesce_add_merges_duplicate_edges() -> None:
     edge_index = jnp.array([[0, 0, 1], [1, 1, 0]], dtype=jnp.int32)
     edge_attr = jnp.array([1.0, 2.0, 3.0])
 
@@ -12,6 +12,9 @@ def test_index_ops_scenario_1() -> None:
     assert out_index.shape == (2, 2)
     assert out_attr.shape == (2,)
     assert jnp.allclose(jnp.sort(out_attr), jnp.array([3.0, 3.0]))
+
+
+def test_to_undirected_makes_symmetric_pairs() -> None:
     edge_index = jnp.array([[0, 1], [1, 2]], dtype=jnp.int32)
     out_index, _ = vx.to_undirected(edge_index)
 
@@ -20,6 +23,9 @@ def test_index_ops_scenario_1() -> None:
     assert (1, 0) in pairs
     assert (1, 2) in pairs
     assert (2, 1) in pairs
+
+
+def test_add_remaining_self_loops() -> None:
     edge_index = jnp.array([[0, 1], [1, 0]], dtype=jnp.int32)
     out_index, _ = vx.add_remaining_self_loops(edge_index, num_nodes=2)
     pairs = set(tuple(x.tolist()) for x in out_index.T)

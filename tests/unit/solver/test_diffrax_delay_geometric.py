@@ -62,7 +62,7 @@ def _geometric_solver(name: Any, geometry: Any) -> Any:
     raise AssertionError(name)
 
 
-def test_diffrax_delay_geometric_scenario_1() -> None:
+def test_fixed_geometric_delay_solvers_preserve_so_and_dense_history() -> None:
     for solver_name in (
         "euler",
         "rkmk-midpoint",
@@ -95,6 +95,9 @@ def test_diffrax_delay_geometric_scenario_1() -> None:
         assert solution.interpolation.history.computed_history.interpolation_cls is (
             phx.solver.GeometricLocalInterpolation
         )
+
+
+def test_geometric_stage_contract_is_static_explicit_and_causal_bound_is_closed() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     euler = phx.solver.GeometricEuler(geometry)
     midpoint = phx.solver.RKMK(geometry, method="midpoint")
@@ -135,6 +138,9 @@ def test_diffrax_delay_geometric_scenario_1() -> None:
             initial_discontinuities=(),
             max_steps=8,
         )
+
+
+def test_geometric_delay_rejects_stochastic_ito_geometry() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     noise = phx.solver.DelayWienerTerm(
         "rotation",
@@ -166,6 +172,9 @@ def test_diffrax_delay_geometric_scenario_1() -> None:
             solver=phx.solver.SRKMK(geometry),
             dt0=0.05,
         )
+
+
+def test_non_euclidean_distributed_and_neutral_delays_require_geometry_maps() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     history = lambda time, args: jnp.eye(2)
     tangent_drift = lambda time, state, memory, args: state @ _GENERATOR
@@ -455,7 +464,7 @@ def test_geometric_delay_rejects_solver_geometry_drift_history_and_controller_mi
         )
 
 
-def test_diffrax_delay_geometric_scenario_2() -> None:
+def test_stratonovich_geometric_delay_preserves_manifold_and_replays_path() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     noise = phx.solver.DelayWienerTerm(
         "rotation",
@@ -518,6 +527,9 @@ def test_diffrax_delay_geometric_scenario_2() -> None:
     assert solution.solver_name == "SRKMK"
     assert solution.solver_id == replay.solver_id
     assert solution.stats["continuous_extension"] == "srkmk-wiener-path"
+
+
+def test_stratonovich_geometric_delay_rejects_normal_diffusion() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     noise = phx.solver.DelayWienerTerm(
         "normal",
@@ -554,6 +566,9 @@ def test_diffrax_delay_geometric_scenario_2() -> None:
             dt0=0.05,
             max_steps=8,
         )
+
+
+def test_commutator_free_tableau_rejects_noncausal_stage_abscissa() -> None:
     with pytest.raises(ValueError, match="finite and nonnegative"):
         phx.solver.CommutatorFreeTableau(
             abscissae=(0.0, -0.5),
@@ -562,6 +577,9 @@ def test_diffrax_delay_geometric_scenario_2() -> None:
             order=2,
             tableau_id="tableau:invalid-negative-stage",
         )
+
+
+def test_quaternion_delay_uses_physical_tangent_and_local_spaces() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     base = jnp.asarray([1.0, 0.0, 0.0, 0.0])
     angular_velocity = jnp.asarray([0.2, -0.1, 0.3])
@@ -591,6 +609,9 @@ def test_diffrax_delay_geometric_scenario_2() -> None:
     assert jnp.all(jax.vmap(geometry.contains)(solution.states))
     # ty: ignore[unresolved-attribute]
     assert solution.interpolation.derivative(jnp.asarray(0.15)).shape == (3,)
+
+
+def test_quaternion_delay_rejects_point_storage_drift_shape() -> None:
     geometry = phx.metrix.ScalarFirstQuaternionStateGeometry()
     with pytest.raises(ValueError, match="physical tangent shape"):
         phx.solver.DelayDifferentialProblem(

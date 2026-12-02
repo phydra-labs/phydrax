@@ -333,7 +333,7 @@ class MACEEdgeCouplingSpec(StrictModule):
         ):
             index = np.asarray([row.component for row in rows], dtype=np.int32)
             pieces.append(table[index[:, 0], index[:, 1], index[:, 2]])
-            unsupported = np.ones(table.shape, dtype=bool)
+            unsupported = np.ones(table.shape, dtype=np.bool_)
             unsupported[index[:, 0], index[:, 1], index[:, 2]] = False
             outside = outside | jnp.any(jnp.where(unsupported, table, 0) != 0)
         return eqx.error_if(

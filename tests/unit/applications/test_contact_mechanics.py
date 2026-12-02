@@ -163,7 +163,7 @@ def test_collision_surface_search_is_deterministic_and_fixed_epoch_residual_is_d
     assert jnp.all(jnp.isfinite(action))
 
 
-def test_contact_mechanics_scenario_1() -> None:
+def test_closure_candidate_history_is_committed_or_rolled_back_explicitly() -> None:
     case = _canonical_pair(friction=True)
     rates = (
         jnp.broadcast_to(jnp.asarray([0.2, -0.05]), case[4][0].shape),
@@ -179,6 +179,9 @@ def test_contact_mechanics_scenario_1() -> None:
     np.testing.assert_allclose(
         attempt.assembly.action_reaction_residual, 0.0, atol=1.0e-12
     )
+
+
+def test_mortar_and_nitsche_evidence_are_derived_from_discrete_actions() -> None:
     mortar = contact.ContactMortarSpace(
         jnp.asarray([[1.0, 0.0], [0.0, 1.0]]),
         jnp.asarray([[0.75, 0.25], [0.25, 0.75]]),
@@ -209,6 +212,9 @@ def test_contact_mechanics_scenario_1() -> None:
     )
     assert bool(nitsche_evidence.adjoint_consistent)
     assert bool(nitsche_evidence.coercive)
+
+
+def test_mpm_participant_uses_canonical_manifold_and_conservative_pullback() -> None:
     query_space = phx.linalg.ArraySpace((1, 2), dtype=np.float64)
     query = contact.prepare_point_contact_participant(
         query_space,

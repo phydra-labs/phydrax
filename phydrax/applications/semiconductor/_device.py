@@ -11,6 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
+from numpy.typing import NDArray
 
 from ..._strict import StrictModule
 from ...meshing import MeshAttribute, MeshPatch, MeshZone, MeshZoneRole
@@ -346,6 +347,75 @@ class DevicePlan(StrictModule):
                 "Every transport edge requires a finite positive physical length."
             )
         self.edge_lengths = jnp.asarray(lengths)
+        (
+            self.permittivity,
+            self.intrinsic_density,
+            self.electron_lifetime,
+            self.hole_lifetime,
+            semiconductor,
+            energy_reference,
+            explicit_bands,
+        ) = self._resolve_material_fields(models, masks, count)
+        self.semiconductor_mask = jnp.asarray(semiconductor)
+        donors = _resolve_dopants(
+            support,
+            _nodal_density(donor_density, density_unit, count, "donor density"),
+            donor_attributes,
+            "donor",
+        )
+        acceptors = _resolve_dopants(
+            support,
+            _nodal_density(acceptor_density, density_unit, count, "acceptor density"),
+            acceptor_attributes,
+            "acceptor",
+        )
+        total_dopants = donors + acceptors
+        if np.any(np.asarray(total_dopants)[~semiconductor] != 0):
+            raise ValueError("Dielectric nodes cannot carry semiconductor dopants.")
+        self.donor_density, self.acceptor_density = donors, acceptors
+        self.electron_mobility, self.hole_mobility = self._mobilities(total_dopants)
+        self.electrothermal, self.carrier_energy = electrothermal, carrier_energy
+        self.interfaces, self.traps = interfaces, traps
+        self.thermal_ports, self.tunneling = thermal_ports, tunneling
+        self.ionization = ionization
+        self.interface_nodes, self.interface_materials = self._bind_material_interfaces(
+            tail, head, material_index
+        )
+        self._validate_device_couplings(
+            count, semiconductor, material_index, energy_reference
+        )
+        capacities = self._lattice_heat_capacities(count, explicit_bands)
+        self.layout = SemiconductorStateLayout(
+            count,
+            electrothermal=electrothermal,
+            carrier_energy=carrier_energy,
+            interfaces=interfaces,
+            traps=traps,
+        )
+        count_reference = support.volumes * jnp.maximum(
+            self.intrinsic_density, total_dopants
+        )
+        carrier_energy_scale = BOLTZMANN_CONSTANT_SI * self.temperature * count_reference
+        lattice_energy_scale = (
+            support.volumes * capacities * self.temperature
+            if electrothermal
+            else jnp.zeros_like(carrier_energy_scale)
+        )
+        self.energy_scale = jnp.maximum(carrier_energy_scale, lattice_energy_scale)
+        (
+            self.terminal_names,
+            self.terminal_index,
+            self.ohmic_mask,
+            self.potential_mask,
+            self.contact_potential_offset,
+        ) = self._prepare_contacts(contacts, count, semiconductor)
+
+    def _resolve_material_fields(
+        self,
+        models: tuple[Material, ...],
+        masks: tuple[NDArray[np.bool_], ...],
+        count: int,
+    ) -> tuple[Array, Array, Array, Array, NDArray[np.bool_], str | None, bool]:
         permittivity = jnp.zeros(count)
         ni, tau_n, tau_p = jnp.ones(count), jnp.ones(count), jnp.ones(count)
         semiconductor = np.zeros(count, dtype=np.bool_)
@@ -407,30 +477,24 @@ class DevicePlan(StrictModule):
             raise ValueError(
                 "Explicit aligned bands cannot be mixed with reference-free intrinsic-density bands."
             )
-        self.permittivity, self.intrinsic_density = permittivity, ni
-        self.electron_lifetime, self.hole_lifetime = tau_n, tau_p
-        self.semiconductor_mask = jnp.asarray(semiconductor)
-        donors = _resolve_dopants(
-            support,
-            _nodal_density(donor_density, density_unit, count, "donor density"),
-            donor_attributes,
-            "donor",
+        return (
+            permittivity,
+            ni,
+            tau_n,
+            tau_p,
+            semiconductor,
+            energy_reference,
+            explicit_bands,
         )
-        acceptors = _resolve_dopants(
-            support,
-            _nodal_density(acceptor_density, density_unit, count, "acceptor density"),
-            acceptor_attributes,
-            "acceptor",
-        )
-        if np.any(np.asarray(donors + acceptors)[~semiconductor] != 0):
-            raise ValueError("Dielectric nodes cannot carry semiconductor dopants.")
-        self.donor_density, self.acceptor_density = donors, acceptors
-        self.electron_mobility, self.hole_mobility = self._mobilities(donors + acceptors)
-        self.electrothermal, self.carrier_energy = electrothermal, carrier_energy
-        self.interfaces, self.traps = interfaces, traps
-        self.thermal_ports, self.tunneling = thermal_ports, tunneling
-        self.ionization = ionization
 
+    def _bind_material_interfaces(
+        self,
+        tail: NDArray[np.integer],
+        head: NDArray[np.integer],
+        material_index: NDArray[np.int32],
+    ) -> tuple[tuple[tuple[int, int], ...], tuple[tuple[int, int], ...]]:
+        interfaces = self.interfaces
+        models = self.material_models
         edge_count = tail.size
         interface_edges = tuple(interface.edge for interface in interfaces)
         if len(set(interface_edges)) != len(interface_edges) or any(
@@ -439,17 +503,15 @@ class DevicePlan(StrictModule):
             raise ValueError(
                 "Material interfaces must bind distinct in-range support edges."
             )
-        self.interface_nodes = tuple(
+        interface_nodes = tuple(
             (int(tail[interface.edge]), int(head[interface.edge]))
             for interface in interfaces
         )
-        self.interface_materials = tuple(
+        interface_materials = tuple(
             (int(material_index[left]), int(material_index[right]))
-            for left, right in self.interface_nodes
+            for left, right in interface_nodes
         )
-        for interface, material_pair in zip(
-            interfaces, self.interface_materials, strict=True
-        ):
+        for interface, material_pair in zip(interfaces, interface_materials, strict=True):
             electron_law, hole_law = interface.electron_law, interface.hole_law
             if electron_law is None or hole_law is None:
                 continue
@@ -477,6 +539,21 @@ class DevicePlan(StrictModule):
                     "Thermionic carrier barriers and both materials require one energy reference."
                 )
 
+        return interface_nodes, interface_materials
+
+    def _validate_device_couplings(
+        self,
+        count: int,
+        semiconductor: NDArray[np.bool_],
+        material_index: NDArray[np.int32],
+        energy_reference: str | None,
+    ) -> None:
+        support = self.support
+        models = self.material_models
+        interfaces = self.interfaces
+        traps = self.traps
+        thermal_ports = self.thermal_ports
+        tunneling = self.tunneling
         for binding in traps:
             if binding.trap.population_kind == "bulk":
                 if binding.location >= count or not semiconductor[binding.location]:
@@ -528,13 +605,14 @@ class DevicePlan(StrictModule):
                     "Tunneling barriers require the device electronic energy reference."
                 )
 
+    def _lattice_heat_capacities(self, count: int, explicit_bands: bool) -> Array:
         capacities = jnp.zeros((count,), dtype=self.temperature.dtype)
-        if electrothermal:
+        if self.electrothermal:
             if not explicit_bands:
                 raise ValueError(
                     "Electrothermal storage requires explicit DOS band thermodynamics."
                 )
-            for index, model in enumerate(models):
+            for index, model in enumerate(self.material_models):
                 if model.lattice_heat_capacity is None:
                     raise ValueError(
                         "Every electrothermal material requires lattice heat capacity."
@@ -551,7 +629,7 @@ class DevicePlan(StrictModule):
                 )
                 if (
                     isinstance(model, SemiconductorMaterial)
-                    and carrier_energy
+                    and self.carrier_energy
                     and (
                         model.electron_energy_transport is None
                         or model.hole_energy_transport is None
@@ -563,21 +641,15 @@ class DevicePlan(StrictModule):
                         "Carrier-energy evolution requires transport and relaxation for both carriers."
                     )
 
-        self.layout = SemiconductorStateLayout(
-            count,
-            electrothermal=electrothermal,
-            carrier_energy=carrier_energy,
-            interfaces=interfaces,
-            traps=traps,
-        )
-        count_reference = support.volumes * jnp.maximum(ni, donors + acceptors)
-        carrier_energy_scale = BOLTZMANN_CONSTANT_SI * self.temperature * count_reference
-        lattice_energy_scale = (
-            support.volumes * capacities * self.temperature
-            if electrothermal
-            else jnp.zeros_like(carrier_energy_scale)
-        )
-        self.energy_scale = jnp.maximum(carrier_energy_scale, lattice_energy_scale)
+        return capacities
+
+    def _prepare_contacts(
+        self,
+        contacts: tuple[OhmicContact | GateContact, ...],
+        count: int,
+        semiconductor: NDArray[np.bool_],
+    ) -> tuple[tuple[str, ...], Array, Array, Array, Array]:
+        support = self.support
         if not all(
             isinstance(contact, (OhmicContact, GateContact)) for contact in contacts
         ):
@@ -616,9 +688,10 @@ class DevicePlan(StrictModule):
                     )
                 offsets = jnp.where(mask, contact.potential_offset, offsets)
         _require_pins(support, semiconductor, potential, ohmic)
-        self.terminal_names = names
-        self.terminal_index, self.ohmic_mask = jnp.asarray(terminal), jnp.asarray(ohmic)
-        self.potential_mask, self.contact_potential_offset = (
+        return (
+            names,
+            jnp.asarray(terminal),
+            jnp.asarray(ohmic),
             jnp.asarray(potential),
             offsets,
         )

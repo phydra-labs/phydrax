@@ -35,7 +35,9 @@ def _transport(order: Any = 5, points: Any = 64) -> Any:
     return phx.equations.compile_conservation_problem(problem, discretization, method)
 
 
-def test_reconstruction_splitting_scenario_1() -> None:
+def test_weno_rusanov_flux_difference_preserves_constants_and_global_conservation() -> (
+    None
+):
     dynamics = _transport()
     constant = jnp.full((64, 1), 2.5)
     varying = jnp.sin(2.0 * jnp.pi * jnp.arange(64) / 64.0)[:, None]
@@ -45,6 +47,9 @@ def test_reconstruction_splitting_scenario_1() -> None:
 
     assert jnp.allclose(constant_rate, 0.0)
     assert jnp.allclose(jnp.sum(varying_rate), 0.0, atol=1e-5)
+
+
+def test_ssprk3_step_preserves_constant_transport_state() -> None:
     dynamics = _transport().dynamics
     state = jnp.ones((64, 1))
 

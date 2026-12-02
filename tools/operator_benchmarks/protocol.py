@@ -1408,44 +1408,19 @@ def audit_operator_scenario(
     )
 
 
-def audit_geometry_scenario(
-    scenario: OperatorBenchmarkScenario,
+def _geometry_host(value: Any, /) -> np.ndarray:
+    return np.asarray(jax.device_get(value))
+
+
+def _audit_geometry_batches(
+    records: list[
+        tuple[
+            phx.nn.operator.OperatorBatch, jax.Array | phx.nn.operator.OperatorTargetBatch
+        ]
+    ],
+    tolerance: float,
     /,
-    *,
-    tolerance: float = 1e-8,
-) -> GeometryScenarioIntegrityAudit:
-    """Audit per-case geometry, measures, boundary data, and isolated shifts."""
-
-    required_inputs = {
-        "forcing",
-        "diffusivity",
-        "boundary_value",
-        "boundary_indicator",
-    }
-    if not required_inputs.issubset(scenario.train_batch.inputs):
-        raise ValueError(
-            "Geometry scenario audits require forcing, diffusivity, boundary_value, and boundary_indicator inputs."
-        )
-    records = [(scenario.train_batch, scenario.train_target)]
-    if scenario.validation is not None:
-        records.append((scenario.validation.batch, scenario.validation.target))
-    records.extend(
-        (evaluation.batch, evaluation.target) for evaluation in scenario.evaluations
-    )
-
-    def host(value: Any) -> Any:
-        return np.asarray(jax.device_get(value))
-
-    def same(left: Any, right: Any) -> Any:
-        left_array = host(left)
-        right_array = host(right)
-        return left_array.shape == right_array.shape and np.allclose(
-            left_array,
-            right_array,
-            rtol=float(tolerance),
-            atol=float(tolerance),
-        )
-
+) -> tuple[bool, bool, bool, bool, bool]:
     per_case_geometry = True
     independent_source_query = True
     quadrature_positive = True
@@ -1453,8 +1428,8 @@ def audit_geometry_scenario(
     boundary_data_consistent = True
     for batch, target in records:
         source = batch.function_input("forcing")
-        source_coordinates = host(source.coordinates)
-        query_coordinates = host(batch.require_single_query().coordinates)
+        source_coordinates = _geometry_host(source.coordinates)
+        query_coordinates = _geometry_host(batch.require_single_query().coordinates)
         case_count = int(np.prod(batch.case_shape, dtype=np.int64))
         if (
             source_coordinates.ndim != 3
@@ -1475,7 +1450,7 @@ def audit_geometry_scenario(
             )
         for name in batch.inputs:
             samples = batch.function_input(name)
-            weights = host(samples.quadrature_weights)
+            weights = _geometry_host(samples.quadrature_weights)
             quadrature_positive &= bool(
                 np.all(np.isfinite(weights)) and np.all(weights > 0.0)
             )
@@ -1488,15 +1463,15 @@ def audit_geometry_scenario(
                 )
             )
 
-        indicator = host(batch.function_input("boundary_indicator").values).reshape(
-            (case_count, -1)
-        )
-        boundary_value = host(batch.function_input("boundary_value").values).reshape(
-            (case_count, -1)
-        )
+        indicator = _geometry_host(
+            batch.function_input("boundary_indicator").values
+        ).reshape((case_count, -1))
+        boundary_value = _geometry_host(
+            batch.function_input("boundary_value").values
+        ).reshape((case_count, -1))
         source_coordinates = source_coordinates.reshape((case_count, -1, 2))
         query_coordinates = query_coordinates.reshape((case_count, -1, 2))
-        target_array = host(target).reshape((case_count, -1))
+        target_array = _geometry_host(target).reshape((case_count, -1))
         for case in range(case_count):
             boundary = indicator[case] > 0.5
             on_physical_boundary = np.any(
@@ -1553,6 +1528,30 @@ def audit_geometry_scenario(
                     atol=float(tolerance),
                 )
             )
+    return (
+        per_case_geometry,
+        independent_source_query,
+        quadrature_positive,
+        quadrature_conservative,
+        boundary_data_consistent,
+    )
+
+
+def _audit_geometry_shifts(
+    scenario: OperatorBenchmarkScenario,
+    required_inputs: set[str],
+    tolerance: float,
+    /,
+) -> bool:
+    def same(left: Any, right: Any) -> Any:
+        left_array = _geometry_host(left)
+        right_array = _geometry_host(right)
+        return left_array.shape == right_array.shape and np.allclose(
+            left_array,
+            right_array,
+            rtol=float(tolerance),
+            atol=float(tolerance),
+        )
 
     evaluations = {evaluation.name: evaluation for evaluation in scenario.evaluations}
     required_evaluations = {
@@ -1607,7 +1606,7 @@ def audit_geometry_scenario(
             )
             for name in required_inputs
         )
-        sensor_mask = host(sensor.function_input("forcing").mask)
+        sensor_mask = _geometry_host(sensor.function_input("forcing").mask)
         shifts_isolated &= bool(np.any(~sensor_mask) and np.any(sensor_mask))
         shifts_isolated &= (
             same(
@@ -1623,6 +1622,42 @@ def audit_geometry_scenario(
                 boundary.function_input("forcing").values,
             )
         )
+    return shifts_isolated
+
+
+def audit_geometry_scenario(
+    scenario: OperatorBenchmarkScenario,
+    /,
+    *,
+    tolerance: float = 1e-8,
+) -> GeometryScenarioIntegrityAudit:
+    """Audit per-case geometry, measures, boundary data, and isolated shifts."""
+
+    required_inputs = {
+        "forcing",
+        "diffusivity",
+        "boundary_value",
+        "boundary_indicator",
+    }
+    if not required_inputs.issubset(scenario.train_batch.inputs):
+        raise ValueError(
+            "Geometry scenario audits require forcing, diffusivity, boundary_value, and boundary_indicator inputs."
+        )
+    records = [(scenario.train_batch, scenario.train_target)]
+    if scenario.validation is not None:
+        records.append((scenario.validation.batch, scenario.validation.target))
+    records.extend(
+        (evaluation.batch, evaluation.target) for evaluation in scenario.evaluations
+    )
+
+    (
+        per_case_geometry,
+        independent_source_query,
+        quadrature_positive,
+        quadrature_conservative,
+        boundary_data_consistent,
+    ) = _audit_geometry_batches(records, tolerance)
+    shifts_isolated = _audit_geometry_shifts(scenario, required_inputs, tolerance)
 
     train_ids, validation_ids, evaluation_ids = _split_ids(scenario)
     physical_split_disjoint = bool(
@@ -1906,9 +1941,7 @@ def _relative_array_error(left: Any, right: Any) -> float:
     return float(numerator / denominator)
 
 
-@cache
-def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
-    """Run independent dense/recurrent/equivariance checks for native kernels."""
+def _factorized_spectral_kernel_parity() -> tuple[KernelParityCheck, ...]:
     checks = []
     values = jr.normal(jr.key(100), (8, 10, 2))
     for factorization in ("cp", "tucker"):
@@ -1946,7 +1979,10 @@ def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
                 passed=error <= 1e-11,
             )
         )
+    return tuple(checks)
 
+
+def _deeponet_kernel_parity() -> KernelParityCheck:
     source_axis = phx.nn.operator.OperatorAxis("x", jnp.linspace(0.0, 1.0, 7))
     query_axis = phx.nn.operator.OperatorAxis("x", jnp.linspace(0.0, 1.0, 11))
     deeponet_batch = phx.nn.operator.OperatorBatch(
@@ -1991,17 +2027,17 @@ def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
     # ty: ignore[not-subscriptable]
     explicit = explicit + deeponet.bias[0]
     deeponet_error = _relative_array_error(deeponet(deeponet_batch), explicit)
-    checks.append(
-        KernelParityCheck(
-            name="deeponet_explicit_contraction",
-            family="branch_trunk",
-            reference="explicit branch-trunk dot product",
-            relative_error=deeponet_error,
-            tolerance=1e-11,
-            passed=deeponet_error <= 1e-11,
-        )
+    return KernelParityCheck(
+        name="deeponet_explicit_contraction",
+        family="branch_trunk",
+        reference="explicit branch-trunk dot product",
+        relative_error=deeponet_error,
+        tolerance=1e-11,
+        passed=deeponet_error <= 1e-11,
     )
 
+
+def _laplace_kernel_parity() -> KernelParityCheck:
     time_axis = phx.nn.operator.OperatorAxis("t", jnp.linspace(0.0, 2.0, 33))
     temporal_batch = phx.nn.operator.OperatorBatch(
         inputs={
@@ -2021,17 +2057,17 @@ def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
         laplace.recurrent(temporal_batch),
         laplace(temporal_batch),
     )
-    checks.append(
-        KernelParityCheck(
-            name="laplace_direct_recurrent",
-            family="laplace_temporal",
-            reference="direct causal quadrature",
-            relative_error=laplace_error,
-            tolerance=1e-11,
-            passed=laplace_error <= 1e-11,
-        )
+    return KernelParityCheck(
+        name="laplace_direct_recurrent",
+        family="laplace_temporal",
+        reference="direct causal quadrature",
+        relative_error=laplace_error,
+        tolerance=1e-11,
+        passed=laplace_error <= 1e-11,
     )
 
+
+def _spherical_kernel_parity() -> KernelParityCheck:
     spherical_plan = phx.discretization.SphericalHarmonicPlan(
         4,
         sampling="mw",
@@ -2055,16 +2091,17 @@ def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
         spherical_plan,
     )
     spherical_error = _relative_array_error(actual, expected)
-    checks.append(
-        KernelParityCheck(
-            name="spherical_longitude_equivariance",
-            family="spherical_spectral",
-            reference="discrete longitude rotation",
-            relative_error=spherical_error,
-            tolerance=1e-10,
-            passed=spherical_error <= 1e-10,
-        )
+    return KernelParityCheck(
+        name="spherical_longitude_equivariance",
+        family="spherical_spectral",
+        reference="discrete longitude rotation",
+        relative_error=spherical_error,
+        tolerance=1e-10,
+        passed=spherical_error <= 1e-10,
     )
+
+
+def _graph_integral_kernel_parity() -> KernelParityCheck:
     source_values = jnp.array([[1.5], [-0.5], [2.0]])
     source_measure = jnp.array([0.2, 0.3, 0.5])
     edge_kernel = jnp.array([1.0, 0.5, 2.0, -1.0, 1.5, 0.25])
@@ -2097,17 +2134,17 @@ def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
         graph_integral.nodes["integral"][3:, 0],
         explicit_integral,
     )
-    checks.append(
-        KernelParityCheck(
-            name="gino_weighted_integral_transform",
-            family="geometry_informed",
-            reference="official GINO weighted linear integral transform",
-            relative_error=integral_error,
-            tolerance=1e-12,
-            passed=integral_error <= 1e-12,
-        )
+    return KernelParityCheck(
+        name="gino_weighted_integral_transform",
+        family="geometry_informed",
+        reference="official GINO weighted linear integral transform",
+        relative_error=integral_error,
+        tolerance=1e-12,
+        passed=integral_error <= 1e-12,
     )
 
+
+def _regional_graph_kernel_parity() -> KernelParityCheck:
     regional_processor = phx.nn.operator.layers.RegionalGraphProcessor(
         4,
         2,
@@ -2144,17 +2181,17 @@ def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
         regional_permuted,
         regional_reference,
     )
-    checks.append(
-        KernelParityCheck(
-            name="rigno_regional_permutation_equivariance",
-            family="regional_graph",
-            reference="official RIGNO regional graph permutation equivariance",
-            relative_error=regional_error,
-            tolerance=1e-10,
-            passed=regional_error <= 1e-10,
-        )
+    return KernelParityCheck(
+        name="rigno_regional_permutation_equivariance",
+        family="regional_graph",
+        reference="official RIGNO regional graph permutation equivariance",
+        relative_error=regional_error,
+        tolerance=1e-10,
+        passed=regional_error <= 1e-10,
     )
 
+
+def _geometry_transformer_kernel_parity() -> KernelParityCheck:
     transformer_processor = phx.nn.operator.layers.OperatorTransformerProcessor(
         (2, 2),
         2,
@@ -2213,17 +2250,28 @@ def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
         attention_actual,
         attention_explicit,
     )
-    checks.append(
-        KernelParityCheck(
-            name="gaot_measure_aware_scaled_dot_product_attention",
-            family="geometry_transformer",
-            reference="official GAOT scaled dot-product self-attention",
-            relative_error=attention_error,
-            tolerance=1e-12,
-            passed=attention_error <= 1e-12,
-        )
+    return KernelParityCheck(
+        name="gaot_measure_aware_scaled_dot_product_attention",
+        family="geometry_transformer",
+        reference="official GAOT scaled dot-product self-attention",
+        relative_error=attention_error,
+        tolerance=1e-12,
+        passed=attention_error <= 1e-12,
     )
-    return tuple(checks)
+
+
+@cache
+def native_kernel_parity_checks() -> tuple[KernelParityCheck, ...]:
+    """Run independent dense/recurrent/equivariance checks for native kernels."""
+    return (
+        *_factorized_spectral_kernel_parity(),
+        _deeponet_kernel_parity(),
+        _laplace_kernel_parity(),
+        _spherical_kernel_parity(),
+        _graph_integral_kernel_parity(),
+        _regional_graph_kernel_parity(),
+        _geometry_transformer_kernel_parity(),
+    )
 
 
 def kernel_parity_checks(
@@ -3289,29 +3337,17 @@ def _sample_efficiency_curve(
     )
 
 
-def _run_operator_benchmark_scenario(
-    scenario: Any,
-    architectures: Any,
-    protocol: Any,
-    scopes: Any,
-    selected_names: Any,
-    comparisons: list[Any],
-    trials: list[Any],
-    selected_results: list[Any],
-    sample_efficiency: list[Any],
-    symmetry_results: list[Any],
+type _ArchitectureProfile = tuple[OperatorArchitecture, float, int, int, int, int, int]
+
+
+def _architecture_profiles(
+    architectures: tuple[OperatorArchitecture, ...],
+    scenario: OperatorBenchmarkScenario,
+    protocol: OperatorBenchmarkProtocol,
+    target_parameters: int,
     /,
-) -> None:
-    if selected_names is not None:
-        architectures = tuple(
-            architecture
-            for architecture in architectures
-            if architecture.name in selected_names
-        )
-    if not architectures:
-        raise ValueError(f"No compatible architectures for {scenario.name!r}.")
-    target_parameters = _target_parameters(architectures, scenario, protocol)
-    profiles = []
+) -> list[_ArchitectureProfile]:
+    profiles: list[_ArchitectureProfile] = []
     for architecture in architectures:
         training_scenario = architecture.training_scenario(scenario)
         parameter_counts = _architecture_parameter_counts(
@@ -3372,6 +3408,12 @@ def _run_operator_benchmark_scenario(
                     step_bytes,
                 )
             )
+    return profiles
+
+
+def _scenario_compute_budget(
+    protocol: OperatorBenchmarkProtocol, profiles: list[_ArchitectureProfile], /
+) -> int | None:
     if protocol.comparison == "compute":
         measured_flops = [
             step_flops
@@ -3393,6 +3435,149 @@ def _run_operator_benchmark_scenario(
             target_compute = 1
     else:
         target_compute = None
+    return target_compute
+
+
+def _run_seed_trials(
+    architecture: OperatorArchitecture,
+    scenario: OperatorBenchmarkScenario,
+    training_scenario: OperatorBenchmarkScenario,
+    protocol: OperatorBenchmarkProtocol,
+    /,
+    *,
+    seed: int,
+    size_scale: float,
+    planned_steps: int,
+) -> list[tuple[Any, OperatorBenchmarkResult, float, str]]:
+    rates = (
+        protocol.learning_rates
+        if architecture.trainable
+        else (protocol.learning_rates[0],)
+    )
+    trial_results: list[tuple[Any, OperatorBenchmarkResult, float, str]] = []
+    for learning_rate in rates:
+        model = architecture.build(
+            scenario,
+            seed,
+            size_scale=size_scale,
+        )
+        model, normalization = _normalized_model(
+            model,
+            training_scenario,
+            architecture,
+            protocol,
+        )
+        checkpoint_path, checkpoint_metadata = _trial_checkpoint_path(
+            protocol,
+            scenario,
+            architecture,
+            seed=seed,
+            learning_rate=learning_rate,
+            size_scale=size_scale,
+            normalization=normalization,
+        )
+        trained, result = run_operator_benchmark(
+            model,
+            training_scenario,
+            steps=planned_steps,
+            learning_rate=learning_rate,
+            repeats=protocol.repeats,
+            size_scale=size_scale,
+            architecture=architecture.name,
+            family=architecture.family,
+            architecture_configuration=architecture.configuration(
+                scenario,
+                size_scale=size_scale,
+            ),
+            seed=seed,
+            trainable=architecture.trainable,
+            validation_interval=protocol.validation_interval,
+            patience=protocol.patience,
+            minimum_delta=protocol.minimum_delta,
+            relative_minimum_delta=protocol.relative_minimum_delta,
+            checkpoint_path=checkpoint_path,
+            resume=protocol.resume,
+            checkpoint_metadata=checkpoint_metadata,
+            checkpoint_key=jr.key(seed),
+            run_evaluations=False,
+        )
+        trial_results.append((trained, result, learning_rate, normalization))
+    return trial_results
+
+
+def _record_seed_hyperparameter_results(
+    architecture: OperatorArchitecture,
+    scenario: OperatorBenchmarkScenario,
+    trial_results: list[tuple[Any, OperatorBenchmarkResult, float, str]],
+    trials: list[HyperparameterTrial],
+    /,
+    *,
+    seed: int,
+    size_scale: float,
+    selected_index: int,
+) -> None:
+    for index, (_, result, learning_rate, normalization) in enumerate(trial_results):
+        trials.append(
+            HyperparameterTrial(
+                scenario=scenario.name,
+                architecture=architecture.name,
+                family=architecture.family,
+                seed=int(seed),
+                learning_rate=float(learning_rate),
+                size_scale=float(size_scale),
+                normalization=normalization,
+                architecture_configuration=json.dumps(
+                    dict(
+                        architecture.configuration(
+                            scenario,
+                            size_scale=size_scale,
+                        )
+                    ),
+                    sort_keys=True,
+                ),
+                parameter_count=result.parameter_count,
+                training_steps=result.training_steps,
+                training_seconds=result.training_seconds,
+                initial_loss=result.initial_loss,
+                final_loss=result.final_loss,
+                validation_loss=result.validation_loss,
+                learning_curve=result.losses,
+                selected=index == selected_index,
+                validation_steps=result.validation_steps,
+                validation_curve=result.validation_losses,
+                stopped_early=result.stopped_early,
+                converged=result.converged,
+                resumed_from_step=result.resumed_from_step,
+            )
+        )
+
+
+def _run_operator_benchmark_scenario(
+    scenario: Any,
+    architectures: Any,
+    protocol: Any,
+    scopes: Any,
+    selected_names: Any,
+    comparisons: list[Any],
+    trials: list[Any],
+    selected_results: list[Any],
+    sample_efficiency: list[Any],
+    symmetry_results: list[Any],
+    /,
+) -> None:
+    if selected_names is not None:
+        architectures = tuple(
+            architecture
+            for architecture in architectures
+            if architecture.name in selected_names
+        )
+    if not architectures:
+        raise ValueError(f"No compatible architectures for {scenario.name!r}.")
+    target_parameters = _target_parameters(architectures, scenario, protocol)
+    profiles = _architecture_profiles(
+        architectures, scenario, protocol, target_parameters
+    )
+    target_compute = _scenario_compute_budget(protocol, profiles)
     for (
         architecture,
         size_scale,
@@ -3422,59 +3607,15 @@ def _run_operator_benchmark_scenario(
         )
         seeds = protocol.seeds if architecture.trainable else (protocol.seeds[0],)
         for seed in seeds:
-            rates = (
-                protocol.learning_rates
-                if architecture.trainable
-                else (protocol.learning_rates[0],)
+            trial_results = _run_seed_trials(
+                architecture,
+                scenario,
+                training_scenario,
+                protocol,
+                seed=seed,
+                size_scale=size_scale,
+                planned_steps=comparison.planned_steps,
             )
-            trial_results = []
-            for learning_rate in rates:
-                model = architecture.build(
-                    scenario,
-                    seed,
-                    size_scale=size_scale,
-                )
-                model, normalization = _normalized_model(
-                    model,
-                    training_scenario,
-                    architecture,
-                    protocol,
-                )
-                checkpoint_path, checkpoint_metadata = _trial_checkpoint_path(
-                    protocol,
-                    scenario,
-                    architecture,
-                    seed=seed,
-                    learning_rate=learning_rate,
-                    size_scale=size_scale,
-                    normalization=normalization,
-                )
-                trained, result = run_operator_benchmark(
-                    model,
-                    training_scenario,
-                    steps=comparison.planned_steps,
-                    learning_rate=learning_rate,
-                    repeats=protocol.repeats,
-                    size_scale=size_scale,
-                    architecture=architecture.name,
-                    family=architecture.family,
-                    architecture_configuration=architecture.configuration(
-                        scenario,
-                        size_scale=size_scale,
-                    ),
-                    seed=seed,
-                    trainable=architecture.trainable,
-                    validation_interval=protocol.validation_interval,
-                    patience=protocol.patience,
-                    minimum_delta=protocol.minimum_delta,
-                    relative_minimum_delta=protocol.relative_minimum_delta,
-                    checkpoint_path=checkpoint_path,
-                    resume=protocol.resume,
-                    checkpoint_metadata=checkpoint_metadata,
-                    checkpoint_key=jr.key(seed),
-                    run_evaluations=False,
-                )
-                trial_results.append((trained, result, learning_rate, normalization))
             selected_index = _selected_trial_index(
                 [result for _, result, _, _ in trial_results]
             )
@@ -3562,42 +3703,15 @@ def _run_operator_benchmark_scenario(
                         ),
                     )
                 )
-            for index, (_, result, learning_rate, normalization) in enumerate(
-                trial_results
-            ):
-                trials.append(
-                    HyperparameterTrial(
-                        scenario=scenario.name,
-                        architecture=architecture.name,
-                        family=architecture.family,
-                        seed=int(seed),
-                        learning_rate=float(learning_rate),
-                        size_scale=float(size_scale),
-                        normalization=normalization,
-                        architecture_configuration=json.dumps(
-                            dict(
-                                architecture.configuration(
-                                    scenario,
-                                    size_scale=size_scale,
-                                )
-                            ),
-                            sort_keys=True,
-                        ),
-                        parameter_count=result.parameter_count,
-                        training_steps=result.training_steps,
-                        training_seconds=result.training_seconds,
-                        initial_loss=result.initial_loss,
-                        final_loss=result.final_loss,
-                        validation_loss=result.validation_loss,
-                        learning_curve=result.losses,
-                        selected=index == selected_index,
-                        validation_steps=result.validation_steps,
-                        validation_curve=result.validation_losses,
-                        stopped_early=result.stopped_early,
-                        converged=result.converged,
-                        resumed_from_step=result.resumed_from_step,
-                    )
-                )
+            _record_seed_hyperparameter_results(
+                architecture,
+                scenario,
+                trial_results,
+                trials,
+                seed=seed,
+                size_scale=size_scale,
+                selected_index=selected_index,
+            )
 
 
 def run_operator_benchmark_protocol(

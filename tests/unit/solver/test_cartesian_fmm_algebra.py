@@ -14,7 +14,7 @@ from phydrax.solver import CartesianExpansionSpace, CartesianFMMOperators, Unifo
 from phydrax.sparse import RelationAccumulation
 
 
-def test_cartesian_fmm_algebra_scenario_1() -> None:
+def test_cartesian_expansion_layout_reaches_order_seven() -> None:
     expected = {1: 4, 2: 10, 3: 20, 5: 56, 7: 120}
     for order, count in expected.items():
         space = CartesianExpansionSpace(order)
@@ -24,6 +24,9 @@ def test_cartesian_fmm_algebra_scenario_1() -> None:
         for exponent, degree in zip(space.exponents, space.degrees, strict=True):
             assert degree <= order
             assert all(component >= 0 for component in exponent)
+
+
+def test_scaled_m2m_matches_direct_parent_moments() -> None:
     operators = CartesianFMMOperators(CartesianExpansionSpace(5), 1.0, 0.03)
     positions = jnp.asarray(
         [[0.03, -0.02, 0.01], [0.11, 0.04, -0.03], [-0.07, 0.02, 0.05]]
@@ -52,6 +55,9 @@ def test_cartesian_fmm_algebra_scenario_1() -> None:
         scale=parent_scale,
     )
     np.testing.assert_allclose(translated, direct, rtol=2e-11, atol=2e-11)
+
+
+def test_scaled_l2l_preserves_polynomial_value_and_gradient() -> None:
     space = CartesianExpansionSpace(5)
     operators = CartesianFMMOperators(space, 1.0, 0.03)
     parent_scale = jnp.asarray(2.0)
@@ -77,6 +83,9 @@ def test_cartesian_fmm_algebra_scenario_1() -> None:
     )
     np.testing.assert_allclose(child_value, parent_value, rtol=2e-11, atol=2e-11)
     np.testing.assert_allclose(child_force, parent_force, rtol=2e-11, atol=2e-11)
+
+
+def test_m2l_force_converges_to_direct_plummer_force() -> None:
     source = jnp.asarray([[-0.08, 0.02, 0.01], [0.05, -0.04, 0.03], [0.02, 0.07, -0.02]])
     masses = jnp.asarray([1.0, 1.5, 0.75])
     source_center = jnp.zeros((3,))

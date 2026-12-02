@@ -164,6 +164,10 @@ class LearnedPIVDataset(StrictModule, NonTrainableState):
                 target_mask = target_mask & jnp.all(
                     jnp.isfinite(backward_target), axis=-1
                 )
+            if forward_target is not None:
+                forward_target = jnp.where(target_mask[..., None], forward_target, 0.0)
+            if backward_target is not None:
+                backward_target = jnp.where(target_mask[..., None], backward_target, 0.0)
         if geometry is not None:
             if not isinstance(geometry, ImagePlaneSupport):
                 raise TypeError("geometry must be an ImagePlaneSupport or None.")
@@ -186,12 +190,6 @@ class LearnedPIVDataset(StrictModule, NonTrainableState):
 
         first = jnp.where(first_mask[..., None], first, 0.0)
         second = jnp.where(second_mask[..., None], second, 0.0)
-        if forward_target is not None:
-            assert target_mask is not None
-            forward_target = jnp.where(target_mask[..., None], forward_target, 0.0)
-        if backward_target is not None:
-            assert target_mask is not None
-            backward_target = jnp.where(target_mask[..., None], backward_target, 0.0)
         content_fingerprint = array_tree_fingerprint(
             {
                 "first_images": first,
@@ -417,7 +415,7 @@ def _dataset_loss(
 
     if target_forward is None and target_backward is None:
         results = jax.vmap(case_without_targets)(first, second, first_valid, second_valid)
-    elif target_forward is not None and target_backward is None:
+    elif target_backward is None:
         if target_valid is None:
             results = jax.vmap(
                 lambda a, b, ma, mb, forward: _per_case_loss(
@@ -430,7 +428,7 @@ def _dataset_loss(
                     model, loss, a, b, ma, mb, forward, None, mt
                 )
             )(first, second, first_valid, second_valid, target_forward, target_valid)
-    elif target_forward is None and target_backward is not None:
+    elif target_forward is None:
         if target_valid is None:
             results = jax.vmap(
                 lambda a, b, ma, mb, backward: _per_case_loss(
@@ -444,7 +442,6 @@ def _dataset_loss(
                 )
             )(first, second, first_valid, second_valid, target_backward, target_valid)
     else:
-        assert target_forward is not None and target_backward is not None
         if target_valid is None:
             results = jax.vmap(
                 lambda a, b, ma, mb, forward, backward: _per_case_loss(

@@ -41,6 +41,7 @@ from .._meshcore import (
     TetMeshUnmet,
     TetMeshUnmetReason,
 )
+from .._meshcore._tetmesh_records import DEFAULT_RING_WORKSPACE_BYTES
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from .._validation import finite_real_scalar
@@ -107,12 +108,13 @@ class NativeVolumeSchedule(StrictModule, NonTrainableState):
     representability, size, fidelity and coverage stay hard for both. Soft
     strength enters ``schedule_id``; hard schedules keep their identity.
 
-    ``plc_search_budget`` is the one work allowance: the declared budget of
+    ``plc_search_budget`` is the work allowance for
     the exhaustive Steiner-free suppression search of PLC recovery
     (``PlcSearchBudget``; NP-complete, so it has no structural bound). Over
     it, recovery refuses ``STEINER_SUPPRESSION`` with search evidence. A
     budget other than the documented ``PLC_SEARCH_BUDGET`` enters
     ``schedule_id``; default schedules keep their identity.
+    ``max_ring_workspace_bytes`` bounds native reconnection scratch, not the mesh itself.
     """
 
     radius_edge_bound: float | None = eqx.field(static=True)
@@ -120,6 +122,7 @@ class NativeVolumeSchedule(StrictModule, NonTrainableState):
     minimum_relative_determinant: float = eqx.field(static=True)
     shape_strength: SizeControlStrength = eqx.field(static=True)
     plc_search_budget: PlcSearchBudget = eqx.field(static=True)
+    max_ring_workspace_bytes: int = eqx.field(static=True)
     schedule_id: str = eqx.field(static=True)
 
     def __init__(
@@ -129,6 +132,7 @@ class NativeVolumeSchedule(StrictModule, NonTrainableState):
         minimum_dihedral_degrees: float = 10.0,
         shape_strength: SizeControlStrength = SizeControlStrength.HARD,
         plc_search_budget: PlcSearchBudget = PLC_SEARCH_BUDGET,
+        max_ring_workspace_bytes: int = DEFAULT_RING_WORKSPACE_BYTES,
     ) -> None:
         strength = parse(
             shape_strength, SizeControlStrength, "NativeVolumeSchedule.shape_strength"
@@ -155,6 +159,12 @@ class NativeVolumeSchedule(StrictModule, NonTrainableState):
             raise ValueError(
                 "plc_search_budget must be a PlcSearchBudget of positive int64 values."
             )
+        if (
+            type(max_ring_workspace_bytes) is not int
+            or not 0 < max_ring_workspace_bytes < 2**64
+        ):
+            raise ValueError("max_ring_workspace_bytes must be a positive uint64 count.")
+        self.max_ring_workspace_bytes = max_ring_workspace_bytes
         self.radius_edge_bound = radius_edge
         self.minimum_dihedral_degrees = dihedral
         self.minimum_relative_determinant = (
@@ -167,6 +177,7 @@ class NativeVolumeSchedule(StrictModule, NonTrainableState):
             "radius_edge_bound": radius_edge,
             "minimum_dihedral_degrees": dihedral,
             "minimum_relative_determinant": self.minimum_relative_determinant,
+            "max_ring_workspace_bytes": max_ring_workspace_bytes,
         }
         if not _shape_targets_gated(self):
             identity["shape_strength"] = strength.value
@@ -2383,7 +2394,9 @@ def generate_plc_volume(
             radius_edge_bound=schedule.radius_edge_bound,
             min_dihedral_degrees=schedule.minimum_dihedral_degrees,
             minimum_relative_determinant=schedule.minimum_relative_determinant,
+            max_ring_workspace_bytes=schedule.max_ring_workspace_bytes,
         )
+        improvement.require_ring_budget()
         if improvement.edit_status is not TetMeshEditStatus.APPLIED:
             raise MeshcoreError(
                 MeshcoreStatus.INTERNAL_ERROR,
@@ -2415,7 +2428,9 @@ def generate_plc_volume(
                 minimum_relative_determinant=schedule.minimum_relative_determinant,
                 boundary_collapse_quality=True,
                 original_vertex_ids=original_vertex_ids,
+                max_ring_workspace_bytes=schedule.max_ring_workspace_bytes,
             )
+            boundary_repair.require_ring_budget()
             if boundary_repair.edit_status is not TetMeshEditStatus.APPLIED:
                 if (
                     boundary_repair.edit_status is not TetMeshEditStatus.REJECTED_TOPOLOGY

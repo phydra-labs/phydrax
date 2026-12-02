@@ -561,6 +561,206 @@ def build_cardiovascular_release_artifacts(
         raise TypeError("distribution_artifacts must be a mapping.")
 
     blockers: list[str] = []
+    (
+        commit,
+        clean_tree,
+        lock_sha,
+        project_sha,
+        lock,
+        project_table,
+        project_name,
+        project_version,
+    ) = _read_release_source_inputs(root, blockers)
+
+    distributions: dict[str, dict[str, object]] = {}
+    for kind, value in sorted((distribution_artifacts or {}).items()):
+        if kind not in _DISTRIBUTION_ARTIFACT_KINDS:
+            blockers.append(f"distribution-artifact-kind:unsupported:{kind}")
+            continue
+        path = Path(value).expanduser()
+        if not path.is_absolute():
+            path = root / path
+        record, failures = _inspect_record(path.absolute())
+        record["kind"] = kind
+        distributions[kind] = record
+        blockers.extend(f"distribution-artifact-{kind}:{item}" for item in failures)
+    if not distributions:
+        blockers.append("distribution-artifact:missing")
+    distribution_hashes = {
+        kind: str(record["sha256"])
+        for kind, record in distributions.items()
+        if "sha256" in record
+    }
+
+    external_values = {
+        "commercial-license": commercial_license_record,
+        "data-rights": data_rights_record,
+        "signer": signer_record,
+        "verifier": verifier_record,
+        "vulnerability-report": vulnerability_report,
+        "license-report": license_report,
+        "supply-chain-attestation": supply_chain_attestation,
+    }
+    external, external_documents, attestation_subjects, verifier_subjects = (
+        _load_release_attestations(
+            external_values, commit, lock_sha, distribution_hashes, blockers
+        )
+    )
+
+    package_items, root_package = _bind_locked_project_package(
+        lock, root, project_name, project_version, distribution_hashes, blockers
+    )
+
+    scan_indexes = _index_release_package_scans(
+        external_documents, package_items, blockers
+    )
+
+    spdx_packages, cyclonedx_components = _release_package_records(
+        package_items, root_package, scan_indexes, blockers
+    )
+
+    dependency_edges, spdx_relationships = _release_dependency_graph(
+        package_items, root_package, root, blockers
+    )
+
+    unique_relationships = {
+        json.dumps(relationship, sort_keys=True, separators=(",", ":")): relationship
+        for relationship in spdx_relationships
+    }
+    spdx = {
+        "spdxVersion": "SPDX-2.3",
+        "dataLicense": "CC0-1.0",
+        "SPDXID": "SPDXRef-DOCUMENT",
+        "name": "phydrax-cardiovascular-release",
+        "documentNamespace": f"https://phydra.ai/spdx/{commit}/{lock_sha}",
+        "creationInfo": {"creators": ["Tool: cardiovascular_release_qualification.py"]},
+        "packages": spdx_packages,
+        "relationships": [
+            unique_relationships[key] for key in sorted(unique_relationships)
+        ],
+    }
+    root_component = (
+        next(
+            component
+            for component in cyclonedx_components
+            if root_package is not None
+            and component["bom-ref"] == root_package["bom_ref"]
+        )
+        if root_package is not None
+        else {
+            "type": "application",
+            "name": project_name or "phydrax",
+            "version": project_version,
+            "bom-ref": "urn:phydrax:unresolved-project",
+        }
+    )
+    cyclonedx = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "metadata": {"component": root_component},
+        "components": [
+            component
+            for component in cyclonedx_components
+            if component is not root_component
+        ],
+        "dependencies": [
+            {"ref": reference, "dependsOn": sorted(dependencies)}
+            for reference, dependencies in sorted(dependency_edges.items())
+        ],
+    }
+
+    provenance = {
+        "kind": "cardiovascular-build-provenance",
+        "source_commit": commit,
+        "source_tree_clean": clean_tree,
+        "dependency_lock": {"path": "uv.lock", "sha256": lock_sha},
+        "project_metadata": {"path": "pyproject.toml", "sha256": project_sha},
+        "distribution_artifacts": distributions,
+        "builder": {
+            "python": platform.python_version(),
+            "implementation": platform.python_implementation(),
+            "platform": platform.platform(),
+        },
+    }
+
+    commercial_record = external["commercial-license"]
+    commercial_document = external_documents["commercial-license"]
+    notice_audit, notice_blockers = _audit_core_notice(
+        root,
+        project_table.get("license-files"),
+        project_sha,
+        alternate_terms_allowed=(
+            isinstance(commercial_record, Mapping)
+            and commercial_record.get("status") == "valid-bound-signed-record"
+            and commercial_document is not None
+            and commercial_document.get("authorization_status") == "authorized"
+        ),
+    )
+    blockers.extend(notice_blockers)
+
+    return _publish_release_evidence(
+        output,
+        commit,
+        lock_sha,
+        len(package_items),
+        blockers,
+        spdx,
+        cyclonedx,
+        provenance,
+        notice_audit,
+        external,
+        distributions,
+        distribution_hashes,
+        attestation_subjects,
+        verifier_subjects,
+    )
+
+
+def _bind_locked_project_package(
+    lock: Mapping[str, object],
+    root: Path,
+    project_name: str,
+    project_version: str,
+    distribution_hashes: Mapping[str, str],
+    blockers: list[str],
+) -> tuple[list[dict[str, object]], dict[str, object] | None]:
+    raw_records = lock.get("package", ())
+    package_items: list[dict[str, object]] = []
+    if not isinstance(raw_records, list):
+        blockers.append("dependency-lock:package-table-invalid")
+        raw_records = []
+    _collect_distribution_package_records(raw_records, root, package_items, blockers)
+    package_items.sort(
+        key=lambda item: (
+            str(item["name"]).lower(),
+            str(item["version"]),
+            str(item["source"]),
+            str(item["bom_ref"]),
+        )
+    )
+
+    normalized_project_name = project_name.lower().replace("_", "-")
+    root_packages = [
+        item
+        for item in package_items
+        if str(item["name"]).lower().replace("_", "-") == normalized_project_name
+        and str(item["version"]) == project_version
+    ]
+    if len(root_packages) != 1:
+        blockers.append("dependency-lock:project-package-unresolved")
+    root_package = root_packages[0] if len(root_packages) == 1 else None
+    if root_package is not None:
+        root_package["hashes"] = tuple(
+            # ty: ignore[invalid-argument-type]
+            sorted(set(root_package["hashes"]) | set(distribution_hashes.values()))
+        )
+    return package_items, root_package
+
+
+def _read_release_source_inputs(
+    root: Path, blockers: list[str]
+) -> tuple[str, bool, str, str, Mapping[str, object], Mapping[str, object], str, str]:
     lock_path = root / "uv.lock"
     project_path = root / "pyproject.toml"
     if not lock_path.is_file() or lock_path.is_symlink() or lock_path.stat().st_size == 0:
@@ -627,36 +827,30 @@ def build_cardiovascular_release_artifacts(
     project_version = str(project_table.get("version", "")).strip()
     if not project_name or not project_version:
         blockers.append("project-metadata:project-identity-missing")
+    return (
+        commit,
+        clean_tree,
+        lock_sha,
+        project_sha,
+        lock,
+        project_table,
+        project_name,
+        project_version,
+    )
 
-    distributions: dict[str, dict[str, object]] = {}
-    for kind, value in sorted((distribution_artifacts or {}).items()):
-        if kind not in _DISTRIBUTION_ARTIFACT_KINDS:
-            blockers.append(f"distribution-artifact-kind:unsupported:{kind}")
-            continue
-        path = Path(value).expanduser()
-        if not path.is_absolute():
-            path = root / path
-        record, failures = _inspect_record(path.absolute())
-        record["kind"] = kind
-        distributions[kind] = record
-        blockers.extend(f"distribution-artifact-{kind}:{item}" for item in failures)
-    if not distributions:
-        blockers.append("distribution-artifact:missing")
-    distribution_hashes = {
-        kind: str(record["sha256"])
-        for kind, record in distributions.items()
-        if "sha256" in record
-    }
 
-    external_values = {
-        "commercial-license": commercial_license_record,
-        "data-rights": data_rights_record,
-        "signer": signer_record,
-        "verifier": verifier_record,
-        "vulnerability-report": vulnerability_report,
-        "license-report": license_report,
-        "supply-chain-attestation": supply_chain_attestation,
-    }
+def _load_release_attestations(
+    external_values: Mapping[str, Path | str | None],
+    commit: str,
+    lock_sha: str,
+    distribution_hashes: Mapping[str, str],
+    blockers: list[str],
+) -> tuple[
+    dict[str, object],
+    dict[str, Mapping[str, object] | None],
+    dict[str, str],
+    dict[str, str],
+]:
     external: dict[str, object] = {}
     external_documents: dict[str, Mapping[str, object] | None] = {}
     for label, value in external_values.items():
@@ -726,38 +920,14 @@ def build_cardiovascular_release_artifacts(
         external_documents["verifier"], verifier_subjects
     ):
         blockers.append(f"external-verifier-record:{failure}")
+    return external, external_documents, attestation_subjects, verifier_subjects
 
-    raw_records = lock.get("package", ())
-    package_items: list[dict[str, object]] = []
-    if not isinstance(raw_records, list):
-        blockers.append("dependency-lock:package-table-invalid")
-        raw_records = []
-    _collect_distribution_package_records(raw_records, root, package_items, blockers)
-    package_items.sort(
-        key=lambda item: (
-            str(item["name"]).lower(),
-            str(item["version"]),
-            str(item["source"]),
-            str(item["bom_ref"]),
-        )
-    )
 
-    normalized_project_name = project_name.lower().replace("_", "-")
-    root_packages = [
-        item
-        for item in package_items
-        if str(item["name"]).lower().replace("_", "-") == normalized_project_name
-        and str(item["version"]) == project_version
-    ]
-    if len(root_packages) != 1:
-        blockers.append("dependency-lock:project-package-unresolved")
-    root_package = root_packages[0] if len(root_packages) == 1 else None
-    if root_package is not None:
-        root_package["hashes"] = tuple(
-            # ty: ignore[invalid-argument-type]
-            sorted(set(root_package["hashes"]) | set(distribution_hashes.values()))
-        )
-
+def _index_release_package_scans(
+    external_documents: Mapping[str, Mapping[str, object] | None],
+    package_items: Sequence[dict[str, object]],
+    blockers: list[str],
+) -> dict[str, dict[tuple[str, str], Mapping[str, object]]]:
     scan_indexes: dict[str, dict[tuple[str, str], Mapping[str, object]]] = {}
     for label in ("license-report", "vulnerability-report"):
         document = external_documents[label]
@@ -800,7 +970,50 @@ def build_cardiovascular_release_artifacts(
             blockers.append(
                 f"external-{label}-record:package-not-locked:{name}@{version}"
             )
+    return scan_indexes
 
+
+def _check_release_package_hashes(
+    item: dict[str, object],
+    identity: str,
+    expected_hashes: set[str],
+    license_entry: Mapping[str, object] | None,
+    vulnerability_entry: Mapping[str, object] | None,
+    blockers: list[str],
+) -> None:
+    for label, entry in (
+        ("license-report", license_entry),
+        ("vulnerability-report", vulnerability_entry),
+    ):
+        if entry is None:
+            blockers.append(f"external-{label}-record:package-missing:{identity}")
+            continue
+        entry_source = entry.get("source")
+        if entry_source is not None and entry_source != item["source"]:
+            blockers.append(f"external-{label}-record:package-source-mismatch:{identity}")
+        raw_reported_hashes = entry.get("hashes")
+        if not isinstance(raw_reported_hashes, list):
+            blockers.append(f"external-{label}-record:package-hashes-invalid:{identity}")
+        else:
+            for reported_hash in raw_reported_hashes:
+                if _sha256_value(reported_hash) is None:
+                    blockers.append(
+                        f"external-{label}-record:package-hash-invalid:{identity}"
+                    )
+                    break
+        reported_hashes = set(_hashes_from_record(entry.get("hashes")))
+        for digest in sorted(expected_hashes - reported_hashes):
+            blockers.append(
+                f"external-{label}-record:package-hash-missing:{identity}:{digest}"
+            )
+
+
+def _release_package_records(
+    package_items: Sequence[dict[str, object]],
+    root_package: dict[str, object] | None,
+    scan_indexes: Mapping[str, Mapping[tuple[str, str], Mapping[str, object]]],
+    blockers: list[str],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
     spdx_packages: list[dict[str, object]] = []
     cyclonedx_components: list[dict[str, object]] = []
     for item in package_items:
@@ -815,35 +1028,9 @@ def build_cardiovascular_release_artifacts(
 
         license_entry = scan_indexes["license-report"].get(key)
         vulnerability_entry = scan_indexes["vulnerability-report"].get(key)
-        for label, entry in (
-            ("license-report", license_entry),
-            ("vulnerability-report", vulnerability_entry),
-        ):
-            if entry is None:
-                blockers.append(f"external-{label}-record:package-missing:{identity}")
-                continue
-            entry_source = entry.get("source")
-            if entry_source is not None and entry_source != item["source"]:
-                blockers.append(
-                    f"external-{label}-record:package-source-mismatch:{identity}"
-                )
-            raw_reported_hashes = entry.get("hashes")
-            if not isinstance(raw_reported_hashes, list):
-                blockers.append(
-                    f"external-{label}-record:package-hashes-invalid:{identity}"
-                )
-            else:
-                for reported_hash in raw_reported_hashes:
-                    if _sha256_value(reported_hash) is None:
-                        blockers.append(
-                            f"external-{label}-record:package-hash-invalid:{identity}"
-                        )
-                        break
-            reported_hashes = set(_hashes_from_record(entry.get("hashes")))
-            for digest in sorted(expected_hashes - reported_hashes):
-                blockers.append(
-                    f"external-{label}-record:package-hash-missing:{identity}:{digest}"
-                )
+        _check_release_package_hashes(
+            item, identity, expected_hashes, license_entry, vulnerability_entry, blockers
+        )
 
         locked_record = item["record"]
         assert isinstance(locked_record, Mapping)
@@ -961,7 +1148,15 @@ def build_cardiovascular_release_artifacts(
                 {"type": "distribution", "url": asserted_download}
             ]
         cyclonedx_components.append(component)
+    return spdx_packages, cyclonedx_components
 
+
+def _release_dependency_graph(
+    package_items: Sequence[dict[str, object]],
+    root_package: dict[str, object] | None,
+    root: Path,
+    blockers: list[str],
+) -> tuple[dict[str, set[str]], list[dict[str, object]]]:
     packages_by_name: dict[str, list[dict[str, object]]] = {}
     for item in package_items:
         packages_by_name.setdefault(
@@ -1068,83 +1263,25 @@ def build_cardiovascular_release_artifacts(
                     relationship_context, sort_keys=True, separators=(",", ":")
                 )
                 spdx_relationships.append(relationship)
+    return dependency_edges, spdx_relationships
 
-    unique_relationships = {
-        json.dumps(relationship, sort_keys=True, separators=(",", ":")): relationship
-        for relationship in spdx_relationships
-    }
-    spdx = {
-        "spdxVersion": "SPDX-2.3",
-        "dataLicense": "CC0-1.0",
-        "SPDXID": "SPDXRef-DOCUMENT",
-        "name": "phydrax-cardiovascular-release",
-        "documentNamespace": f"https://phydra.ai/spdx/{commit}/{lock_sha}",
-        "creationInfo": {"creators": ["Tool: cardiovascular_release_qualification.py"]},
-        "packages": spdx_packages,
-        "relationships": [
-            unique_relationships[key] for key in sorted(unique_relationships)
-        ],
-    }
-    root_component = (
-        next(
-            component
-            for component in cyclonedx_components
-            if root_package is not None
-            and component["bom-ref"] == root_package["bom_ref"]
-        )
-        if root_package is not None
-        else {
-            "type": "application",
-            "name": project_name or "phydrax",
-            "version": project_version,
-            "bom-ref": "urn:phydrax:unresolved-project",
-        }
-    )
-    cyclonedx = {
-        "bomFormat": "CycloneDX",
-        "specVersion": "1.6",
-        "version": 1,
-        "metadata": {"component": root_component},
-        "components": [
-            component
-            for component in cyclonedx_components
-            if component is not root_component
-        ],
-        "dependencies": [
-            {"ref": reference, "dependsOn": sorted(dependencies)}
-            for reference, dependencies in sorted(dependency_edges.items())
-        ],
-    }
 
-    provenance = {
-        "kind": "cardiovascular-build-provenance",
-        "source_commit": commit,
-        "source_tree_clean": clean_tree,
-        "dependency_lock": {"path": "uv.lock", "sha256": lock_sha},
-        "project_metadata": {"path": "pyproject.toml", "sha256": project_sha},
-        "distribution_artifacts": distributions,
-        "builder": {
-            "python": platform.python_version(),
-            "implementation": platform.python_implementation(),
-            "platform": platform.platform(),
-        },
-    }
-
-    commercial_record = external["commercial-license"]
-    commercial_document = external_documents["commercial-license"]
-    notice_audit, notice_blockers = _audit_core_notice(
-        root,
-        project_table.get("license-files"),
-        project_sha,
-        alternate_terms_allowed=(
-            isinstance(commercial_record, Mapping)
-            and commercial_record.get("status") == "valid-bound-signed-record"
-            and commercial_document is not None
-            and commercial_document.get("authorization_status") == "authorized"
-        ),
-    )
-    blockers.extend(notice_blockers)
-
+def _publish_release_evidence(
+    output: Path,
+    commit: str,
+    lock_sha: str,
+    dependency_package_count: int,
+    blockers: list[str],
+    spdx: dict[str, object],
+    cyclonedx: dict[str, object],
+    provenance: dict[str, object],
+    notice_audit: Mapping[str, object],
+    external: dict[str, object],
+    distributions: dict[str, dict[str, object]],
+    distribution_hashes: Mapping[str, str],
+    attestation_subjects: Mapping[str, str],
+    verifier_subjects: Mapping[str, str],
+) -> dict[str, object]:
     blockers = list(dict.fromkeys(blockers))
     g5_evidence_ready = not blockers
     generated: dict[str, dict[str, object]] = {
@@ -1157,7 +1294,7 @@ def build_cardiovascular_release_artifacts(
         "kind": "cardiovascular-supply-chain-evidence-manifest",
         "source_commit": commit,
         "lock_sha256": lock_sha,
-        "dependency_package_count": len(package_items),
+        "dependency_package_count": dependency_package_count,
         "dependency_graph_complete": not any(
             blocker.startswith("dependency-") for blocker in blockers
         ),

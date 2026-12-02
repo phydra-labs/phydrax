@@ -222,6 +222,47 @@ class _AMRCoarseTemporalStageTrace(StrictModule, NonTrainableState):
         return jnp.where(mask, state, trace)
 
 
+def _rebind_amr_successor_content(
+    state: FiniteVolumeRuntimeState,
+    average: Array,
+    epoch: TopologyEpoch,
+    source_runtime: PreparedFiniteVolumeRuntime,
+    target_runtime: PreparedFiniteVolumeRuntime,
+    /,
+) -> FiniteVolumeConservativeContentState:
+    """Bind remapped conservative content to the exact prepared successor epoch."""
+    source = state.content_state
+    current = state.topology_journal.epoch_table[-1]
+    if epoch.index != current.index + 1 or (
+        epoch.topology_id == current.topology_id
+        and epoch.partition_id == current.partition_id
+    ):
+        raise ValueError("AMR content rebind received a stale successor epoch.")
+    if source.geometry_family_id != source_runtime.geometry_family_id:
+        raise ValueError("AMR source content geometry family is stale.")
+    if target_runtime.topology_epoch_id != epoch.epoch_id:
+        raise ValueError("AMR target runtime does not own the successor epoch.")
+    if source_runtime.geometry_family_id != target_runtime.geometry_family_id:
+        raise ValueError("AMR successor runtime changed the canonical geometry family.")
+    content = average * source.effective_cell_volumes.reshape(
+        (-1,) + (1,) * (average.ndim - 1)
+    )
+    return FiniteVolumeConservativeContentState(
+        content,
+        source.effective_cell_volumes,
+        source.active_cell_mask,
+        state.time,
+        topology_epoch_id=epoch.epoch_id,
+        geometry_family_id=target_runtime.geometry_family_id,
+        geometry_layout_id=source.geometry_layout_id,
+        geometry_version=source.geometry_version,
+        evidence_policy_id=source.evidence_policy_id,
+        evidence_version=source.evidence_version,
+        precision=source.precision,
+        owned_cell_mask=source.owned_cell_mask,
+    )
+
+
 class PreparedUnstructuredAMRRuntime(StrictModule):
     """Single-device fixed-hierarchy AMR orchestration over prepared FV runtimes.
 
@@ -1038,6 +1079,215 @@ class PreparedUnstructuredAMRRuntime(StrictModule):
             output_cursor=state.output_cursor,
         )
 
+    def _commit_accepted_selection_regrid(
+        self,
+        coarse_synced: FiniteVolumeRuntimeState,
+        fine_final: FiniteVolumeRuntimeState,
+        predecessor_selection: UnstructuredAMRSelection,
+        successor_selection: UnstructuredAMRSelection,
+        request: FiniteVolumeTopologyEventRequest,
+        /,
+    ) -> tuple[
+        FiniteVolumeRuntimeState, FiniteVolumeRuntimeState, PreparedUnstructuredAMRRuntime
+    ]:
+        """Prepare and validate both level successors before publishing either one."""
+        realized_topology_id = canonical_fingerprint(
+            {
+                "kind": "unstructured-amr-selection-topology",
+                "hierarchy": self.hierarchy.plan_id,
+                "coarse_refined": array_tree_fingerprint(
+                    np.asarray(successor_selection.coarse_refined)
+                ),
+                "fine_active": array_tree_fingerprint(
+                    np.asarray(successor_selection.fine_active)
+                ),
+            }
+        )
+        coarse_current = coarse_synced.topology_journal.epoch_table[-1]
+        fine_current = fine_final.topology_journal.epoch_table[-1]
+        coarse_epoch = TopologyEpoch(
+            coarse_current.index + 1,
+            coarse_current.geometry_id,
+            realized_topology_id,
+            coarse_current.partition_id,
+        )
+        coarse_artifacts = FiniteVolumeTopologyArtifacts(
+            coarse_epoch,
+            self.hierarchy.coarse.prepared_id,
+            topology_artifact_id=self.hierarchy.plan_id,
+            metrics_artifact_id=self.hierarchy.plan_id,
+            operators_artifact_id=request.request_id,
+        )
+        fine_epoch = TopologyEpoch(
+            fine_current.index + 1,
+            fine_current.geometry_id,
+            realized_topology_id,
+            fine_current.partition_id,
+        )
+        fine_artifacts = FiniteVolumeTopologyArtifacts(
+            fine_epoch,
+            self.hierarchy.fine.prepared_id,
+            topology_artifact_id=self.hierarchy.plan_id,
+            metrics_artifact_id=self.hierarchy.plan_id,
+            operators_artifact_id=request.request_id,
+        )
+        coarse_reprepared = self.coarse_runtime.reprepare_for_epoch(
+            coarse_epoch, coarse_artifacts
+        )
+        fine_reprepared = self.fine_runtime.reprepare_for_epoch(
+            fine_epoch, fine_artifacts
+        )
+        old_coarse_average = coarse_synced.content_state.cell_average()
+        old_fine_average = fine_final.content_state.cell_average()
+        prolongated = self.hierarchy.prolong(old_coarse_average)
+        newly_active = (
+            successor_selection.fine_active & ~predecessor_selection.fine_active
+        )
+        new_fine_average = jnp.where(newly_active[:, None], prolongated, old_fine_average)
+        # Fine content remains physically valid on inactive composite cells;
+        # ownership is represented only by the successor selection mask.
+        restricted_old = self.hierarchy.restrict(old_fine_average)
+        newly_unrefined = (
+            ~successor_selection.coarse_refined & predecessor_selection.coarse_refined
+        )
+        new_coarse_average = jnp.where(
+            newly_unrefined[:, None], restricted_old, old_coarse_average
+        )
+        old_composite = self.hierarchy.composite_integral(
+            old_coarse_average, old_fine_average, predecessor_selection
+        )
+        new_composite = self.hierarchy.composite_integral(
+            new_coarse_average,
+            new_fine_average,
+            successor_selection,
+        )
+        composite_defect = new_composite - old_composite
+        new_coarse_content = _rebind_amr_successor_content(
+            coarse_synced,
+            new_coarse_average,
+            coarse_epoch,
+            self.coarse_runtime,
+            coarse_reprepared,
+        )
+        new_fine_content = _rebind_amr_successor_content(
+            fine_final,
+            new_fine_average,
+            fine_epoch,
+            self.fine_runtime,
+            fine_reprepared,
+        )
+        coarse_artifact = UnstructuredAMRRegridArtifact(
+            new_coarse_content,
+            composite_defect,
+            successor_selection,
+            self.hierarchy.plan_id,
+        )
+        fine_artifact = UnstructuredAMRRegridArtifact(
+            new_fine_content,
+            composite_defect,
+            successor_selection,
+            self.hierarchy.plan_id,
+        )
+        fine_request = FiniteVolumeTopologyEventRequest(
+            request.kind,
+            fine_final.content_state.topology_epoch_id,
+            request.requested_spec_id,
+            payload_id=request.payload_id,
+            reason=request.reason,
+        )
+        coarse_tx = FiniteVolumeTopologyEventTransaction(
+            coarse_synced.topology_journal,
+            (request,),
+            coarse_synced.accepted_step,
+            coarse_synced.time,
+            accepted=True,
+            artifact=coarse_artifact,
+            candidate_epoch=coarse_epoch,
+            candidate_artifacts=coarse_artifacts,
+            remap=coarse_artifact,
+            metrics=coarse_artifact,
+            evidence=coarse_artifact,
+            status=TopologyEventStatus.SUCCESS,
+        )
+        fine_tx = FiniteVolumeTopologyEventTransaction(
+            fine_final.topology_journal,
+            (fine_request,),
+            fine_final.accepted_step,
+            fine_final.time,
+            accepted=True,
+            artifact=fine_artifact,
+            candidate_epoch=fine_epoch,
+            candidate_artifacts=fine_artifacts,
+            remap=fine_artifact,
+            metrics=fine_artifact,
+            evidence=fine_artifact,
+            status=TopologyEventStatus.SUCCESS,
+        )
+        coarse_event_result = coarse_tx.execute(
+            coarse_synced.content_state,
+            artifact=coarse_artifact,
+            candidate_epoch=coarse_epoch,
+            candidate_artifacts=coarse_artifacts,
+            remap=coarse_artifact,
+            metrics=coarse_artifact,
+            evidence=coarse_artifact,
+            status=TopologyEventStatus.SUCCESS,
+            result_id=coarse_epoch.epoch_id,
+            payload_ids=(request.payload_id,),
+        )
+        fine_event_result = fine_tx.execute(
+            fine_final.content_state,
+            artifact=fine_artifact,
+            candidate_epoch=fine_epoch,
+            candidate_artifacts=fine_artifacts,
+            remap=fine_artifact,
+            metrics=fine_artifact,
+            evidence=fine_artifact,
+            status=TopologyEventStatus.SUCCESS,
+            result_id=fine_epoch.epoch_id,
+            payload_ids=(request.payload_id,),
+        )
+        if not coarse_event_result.committed or not fine_event_result.committed:
+            raise ValueError(
+                "AMR regrid transaction failed atomically: "
+                f"coarse={coarse_event_result.failure!r}, "
+                f"fine={fine_event_result.failure!r}, "
+                f"passed={np.asarray(coarse_artifact.passed)!r}, "
+                f"status={np.asarray(coarse_artifact.status)!r}."
+            )
+        journal_coarse = coarse_event_result.journal
+        journal_fine = fine_event_result.journal
+        coarse_synced = FiniteVolumeRuntimeState(
+            new_coarse_content,
+            journal_coarse,
+            coarse_synced.step_size,
+            accepted_step=coarse_synced.accepted_step,
+            last_status=coarse_synced.last_status,
+            controller_state=coarse_synced.controller_state,
+            integrator_state=coarse_synced.integrator_state,
+            output_cursor=coarse_synced.output_cursor,
+        )
+        fine_final = FiniteVolumeRuntimeState(
+            new_fine_content,
+            journal_fine,
+            fine_final.step_size,
+            accepted_step=fine_final.accepted_step,
+            last_status=fine_final.last_status,
+            controller_state=fine_final.controller_state,
+            integrator_state=fine_final.integrator_state,
+            output_cursor=fine_final.output_cursor,
+        )
+        self._validate_level_state(coarse_synced, coarse_reprepared)
+        self._validate_level_state(fine_final, fine_reprepared)
+        successor_runtime = PreparedUnstructuredAMRRuntime(
+            self.hierarchy,
+            coarse_reprepared,
+            fine_reprepared,
+            refinement_ratio=self.refinement_ratio,
+            policy=self.policy,
+        )
+        return coarse_synced, fine_final, successor_runtime
+
     def advance(
         self,
         runtime_state: UnstructuredAMRRuntimeState | FiniteVolumeRuntimeState,
@@ -1291,248 +1541,14 @@ class PreparedUnstructuredAMRRuntime(StrictModule):
         successor_runtime = None
         regrid_committed = jnp.asarray(False)
         if request is not None:
-            realized_topology_id = canonical_fingerprint(
-                {
-                    "kind": "unstructured-amr-selection-topology",
-                    "hierarchy": self.hierarchy.plan_id,
-                    "coarse_refined": array_tree_fingerprint(
-                        np.asarray(successor_selection.coarse_refined)
-                    ),
-                    "fine_active": array_tree_fingerprint(
-                        np.asarray(successor_selection.fine_active)
-                    ),
-                }
-            )
-            coarse_current = coarse_synced.topology_journal.epoch_table[-1]
-            fine_current = fine_final.topology_journal.epoch_table[-1]
-            coarse_epoch = TopologyEpoch(
-                coarse_current.index + 1,
-                coarse_current.geometry_id,
-                realized_topology_id,
-                coarse_current.partition_id,
-            )
-            coarse_artifacts = FiniteVolumeTopologyArtifacts(
-                coarse_epoch,
-                self.hierarchy.coarse.prepared_id,
-                topology_artifact_id=self.hierarchy.plan_id,
-                metrics_artifact_id=self.hierarchy.plan_id,
-                operators_artifact_id=request.request_id,
-            )
-            fine_epoch = TopologyEpoch(
-                fine_current.index + 1,
-                fine_current.geometry_id,
-                realized_topology_id,
-                fine_current.partition_id,
-            )
-            fine_artifacts = FiniteVolumeTopologyArtifacts(
-                fine_epoch,
-                self.hierarchy.fine.prepared_id,
-                topology_artifact_id=self.hierarchy.plan_id,
-                metrics_artifact_id=self.hierarchy.plan_id,
-                operators_artifact_id=request.request_id,
-            )
-            coarse_reprepared = self.coarse_runtime.reprepare_for_epoch(
-                coarse_epoch, coarse_artifacts
-            )
-            fine_reprepared = self.fine_runtime.reprepare_for_epoch(
-                fine_epoch, fine_artifacts
-            )
-            old_coarse_average = coarse_synced.content_state.cell_average()
-            old_fine_average = fine_final.content_state.cell_average()
-            prolongated = self.hierarchy.prolong(old_coarse_average)
-            newly_active = (
-                successor_selection.fine_active & ~runtime_state.selection.fine_active
-            )
-            new_fine_average = jnp.where(
-                newly_active[:, None], prolongated, old_fine_average
-            )
-            # Fine content remains physically valid on inactive composite cells;
-            # ownership is represented only by the successor selection mask.
-            restricted_old = self.hierarchy.restrict(old_fine_average)
-            newly_unrefined = (
-                ~successor_selection.coarse_refined
-                & runtime_state.selection.coarse_refined
-            )
-            new_coarse_average = jnp.where(
-                newly_unrefined[:, None], restricted_old, old_coarse_average
-            )
-            old_composite = self.hierarchy.composite_integral(
-                old_coarse_average, old_fine_average, runtime_state.selection
-            )
-            new_composite = self.hierarchy.composite_integral(
-                new_coarse_average,
-                new_fine_average,
-                successor_selection,
-            )
-            composite_defect = new_composite - old_composite
-
-            def rebind(
-                state: FiniteVolumeRuntimeState,
-                average: Array,
-                epoch: TopologyEpoch,
-                source_runtime: PreparedFiniteVolumeRuntime,
-                target_runtime: PreparedFiniteVolumeRuntime,
-            ) -> FiniteVolumeConservativeContentState:
-                source = state.content_state
-                current = state.topology_journal.epoch_table[-1]
-                if epoch.index != current.index + 1 or (
-                    epoch.topology_id == current.topology_id
-                    and epoch.partition_id == current.partition_id
-                ):
-                    raise ValueError(
-                        "AMR content rebind received a stale successor epoch."
-                    )
-                if source.geometry_family_id != source_runtime.geometry_family_id:
-                    raise ValueError("AMR source content geometry family is stale.")
-                if target_runtime.topology_epoch_id != epoch.epoch_id:
-                    raise ValueError(
-                        "AMR target runtime does not own the successor epoch."
-                    )
-                if source_runtime.geometry_family_id != target_runtime.geometry_family_id:
-                    raise ValueError(
-                        "AMR successor runtime changed the canonical geometry family."
-                    )
-                content = average * source.effective_cell_volumes.reshape(
-                    (-1,) + (1,) * (average.ndim - 1)
+            coarse_synced, fine_final, successor_runtime = (
+                self._commit_accepted_selection_regrid(
+                    coarse_synced,
+                    fine_final,
+                    runtime_state.selection,
+                    successor_selection,
+                    request,
                 )
-                return FiniteVolumeConservativeContentState(
-                    content,
-                    source.effective_cell_volumes,
-                    source.active_cell_mask,
-                    state.time,
-                    topology_epoch_id=epoch.epoch_id,
-                    geometry_family_id=target_runtime.geometry_family_id,
-                    geometry_layout_id=source.geometry_layout_id,
-                    geometry_version=source.geometry_version,
-                    evidence_policy_id=source.evidence_policy_id,
-                    evidence_version=source.evidence_version,
-                    precision=source.precision,
-                    owned_cell_mask=source.owned_cell_mask,
-                )
-
-            new_coarse_content = rebind(
-                coarse_synced,
-                new_coarse_average,
-                coarse_epoch,
-                self.coarse_runtime,
-                coarse_reprepared,
-            )
-            new_fine_content = rebind(
-                fine_final,
-                new_fine_average,
-                fine_epoch,
-                self.fine_runtime,
-                fine_reprepared,
-            )
-            coarse_artifact = UnstructuredAMRRegridArtifact(
-                new_coarse_content,
-                composite_defect,
-                successor_selection,
-                self.hierarchy.plan_id,
-            )
-            fine_artifact = UnstructuredAMRRegridArtifact(
-                new_fine_content,
-                composite_defect,
-                successor_selection,
-                self.hierarchy.plan_id,
-            )
-            fine_request = FiniteVolumeTopologyEventRequest(
-                request.kind,
-                fine_final.content_state.topology_epoch_id,
-                request.requested_spec_id,
-                payload_id=request.payload_id,
-                reason=request.reason,
-            )
-            coarse_tx = FiniteVolumeTopologyEventTransaction(
-                coarse_synced.topology_journal,
-                (request,),
-                coarse_synced.accepted_step,
-                coarse_synced.time,
-                accepted=True,
-                artifact=coarse_artifact,
-                candidate_epoch=coarse_epoch,
-                candidate_artifacts=coarse_artifacts,
-                remap=coarse_artifact,
-                metrics=coarse_artifact,
-                evidence=coarse_artifact,
-                status=TopologyEventStatus.SUCCESS,
-            )
-            fine_tx = FiniteVolumeTopologyEventTransaction(
-                fine_final.topology_journal,
-                (fine_request,),
-                fine_final.accepted_step,
-                fine_final.time,
-                accepted=True,
-                artifact=fine_artifact,
-                candidate_epoch=fine_epoch,
-                candidate_artifacts=fine_artifacts,
-                remap=fine_artifact,
-                metrics=fine_artifact,
-                evidence=fine_artifact,
-                status=TopologyEventStatus.SUCCESS,
-            )
-            coarse_event_result = coarse_tx.execute(
-                coarse_synced.content_state,
-                artifact=coarse_artifact,
-                candidate_epoch=coarse_epoch,
-                candidate_artifacts=coarse_artifacts,
-                remap=coarse_artifact,
-                metrics=coarse_artifact,
-                evidence=coarse_artifact,
-                status=TopologyEventStatus.SUCCESS,
-                result_id=coarse_epoch.epoch_id,
-                payload_ids=(request.payload_id,),
-            )
-            fine_event_result = fine_tx.execute(
-                fine_final.content_state,
-                artifact=fine_artifact,
-                candidate_epoch=fine_epoch,
-                candidate_artifacts=fine_artifacts,
-                remap=fine_artifact,
-                metrics=fine_artifact,
-                evidence=fine_artifact,
-                status=TopologyEventStatus.SUCCESS,
-                result_id=fine_epoch.epoch_id,
-                payload_ids=(request.payload_id,),
-            )
-            if not coarse_event_result.committed or not fine_event_result.committed:
-                raise ValueError(
-                    "AMR regrid transaction failed atomically: "
-                    f"coarse={coarse_event_result.failure!r}, "
-                    f"fine={fine_event_result.failure!r}, "
-                    f"passed={np.asarray(coarse_artifact.passed)!r}, "
-                    f"status={np.asarray(coarse_artifact.status)!r}."
-                )
-            journal_coarse = coarse_event_result.journal
-            journal_fine = fine_event_result.journal
-            coarse_synced = FiniteVolumeRuntimeState(
-                new_coarse_content,
-                journal_coarse,
-                coarse_synced.step_size,
-                accepted_step=coarse_synced.accepted_step,
-                last_status=coarse_synced.last_status,
-                controller_state=coarse_synced.controller_state,
-                integrator_state=coarse_synced.integrator_state,
-                output_cursor=coarse_synced.output_cursor,
-            )
-            fine_final = FiniteVolumeRuntimeState(
-                new_fine_content,
-                journal_fine,
-                fine_final.step_size,
-                accepted_step=fine_final.accepted_step,
-                last_status=fine_final.last_status,
-                controller_state=fine_final.controller_state,
-                integrator_state=fine_final.integrator_state,
-                output_cursor=fine_final.output_cursor,
-            )
-            self._validate_level_state(coarse_synced, coarse_reprepared)
-            self._validate_level_state(fine_final, fine_reprepared)
-            successor_runtime = PreparedUnstructuredAMRRuntime(
-                self.hierarchy,
-                coarse_reprepared,
-                fine_reprepared,
-                refinement_ratio=self.refinement_ratio,
-                policy=self.policy,
             )
             selection = successor_selection
             regrid_committed = jnp.asarray(True)

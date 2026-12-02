@@ -330,7 +330,8 @@ def solve_jump_delay(
             max_root_iterations=max_root_iterations,
             throw=True,
         )
-        assert continuous.interpolation is not None
+        if continuous.interpolation is None:
+            raise RuntimeError("Jump-delay continuation requires dense interval history.")
         starts.append(float(current_time))
         ends.append(boundary)
         interpolations.append(continuous.interpolation)

@@ -19,6 +19,7 @@ import numpy as np
 from jax import Array
 from jaxtyping import PyTree
 
+from .._fingerprint import iter_array_bytes
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization._cochain_hodge import DiagonalHodge
@@ -116,7 +117,8 @@ def operator_graph_fingerprint(graph: GraphIR, /) -> str:
         array = np.asarray(jax.device_get(leaf))
         digest.update(str(array.dtype).encode("utf-8"))
         digest.update(repr(array.shape).encode("utf-8"))
-        digest.update(array.tobytes(order="C"))
+        for chunk in iter_array_bytes(array):
+            digest.update(chunk)
     return digest.hexdigest()
 
 

@@ -1511,13 +1511,29 @@ def test_openfoam_fv_bridge_zero_face_patches_and_cyclic_metadata(
         assert int(np.sum(patch_ids == idx)) == bp.n_faces
 
 
-def test_openfoam_fv_bridge_fail_closed_invalid_inputs(tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def two_hex_openfoam_import(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> OpenFoamImportResult:
     mesh = _two_hex_mesh()
     policy = OpenFoamInteropPolicy()
-    out_dir = tmp_path / "of_invalid_inputs"
+    root = tmp_path_factory.mktemp("of_bridge")
+    out_dir = root / "polyMesh"
     write_openfoam_polymesh(out_dir, mesh, policy, file_format="ascii")
-    imp = read_openfoam_polymesh(out_dir, policy, trusted_root=tmp_path)
-    bridge = unstructured_fv_plan_from_openfoam(imp)
+    return read_openfoam_polymesh(out_dir, policy, trusted_root=root)
+
+
+@pytest.fixture(scope="module")
+def two_hex_openfoam_bridge(
+    two_hex_openfoam_import: OpenFoamImportResult,
+) -> OpenFoamFiniteVolumeBridge:
+    return unstructured_fv_plan_from_openfoam(two_hex_openfoam_import)
+
+
+def test_openfoam_fv_bridge_rejects_wrong_object_kinds(
+    two_hex_openfoam_bridge: OpenFoamFiniteVolumeBridge,
+) -> None:
+    bridge = two_hex_openfoam_bridge
 
     # @checked runtime type enforcement.
     with pytest.raises(TypeError):
@@ -1530,6 +1546,11 @@ def test_openfoam_fv_bridge_fail_closed_invalid_inputs(tmp_path: Path) -> None:
             bridge.mesh_cell_to_openfoam_cell,
         )
 
+
+def test_openfoam_fv_bridge_rejects_incompatible_cell_field_axes(
+    two_hex_openfoam_bridge: OpenFoamFiniteVolumeBridge,
+) -> None:
+    bridge = two_hex_openfoam_bridge
     # Cell field mapping rejects scalar (0-D) and mismatched leading axis.
     with pytest.raises(ValueError, match="leading axis"):
         bridge.map_openfoam_cell_field(1.0)
@@ -1538,6 +1559,11 @@ def test_openfoam_fv_bridge_fail_closed_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="leading axis"):
         bridge.map_mesh_cell_field_to_openfoam(np.zeros((3, 3), dtype=np.float64))
 
+
+def test_openfoam_fv_bridge_rejects_patch_metadata_and_permutation_mismatches(
+    two_hex_openfoam_bridge: OpenFoamFiniteVolumeBridge,
+) -> None:
+    bridge = two_hex_openfoam_bridge
     # Bridge constructor rejects bad metadata and non-inverse permutations.
     with pytest.raises(TypeError, match="OpenFoamBoundaryPatch"):
         OpenFoamFiniteVolumeBridge(
@@ -1575,6 +1601,11 @@ def test_openfoam_fv_bridge_fail_closed_invalid_inputs(tmp_path: Path) -> None:
             np.asarray([0, 1], dtype=np.int32),
         )
 
+
+def test_openfoam_fv_plan_rejects_inconsistent_boundary_patch_inventory(
+    two_hex_openfoam_import: OpenFoamImportResult,
+) -> None:
+    imp = two_hex_openfoam_import
     # Missing OpenFoamBoundaryPatch metadata for a MeshPatch.
     bad_no_meta = OpenFoamImportResult(
         imp.mesh,
@@ -1662,6 +1693,11 @@ def test_openfoam_fv_bridge_fail_closed_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="scope does not match"):
         unstructured_fv_plan_from_openfoam(bad_dim_result)
 
+
+def test_openfoam_fv_plan_rejects_non_volume_mesh_and_non_permutation_cell_ids(
+    two_hex_openfoam_import: OpenFoamImportResult,
+) -> None:
+    imp = two_hex_openfoam_import
     # Non-3D mesh (2D triangle mesh) fails closed.
     tri_mesh = CellMesh(
         np.asarray([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64),
@@ -1716,6 +1752,11 @@ def test_openfoam_fv_bridge_fail_closed_invalid_inputs(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="permutation of 0..n_cells-1"):
         unstructured_fv_plan_from_openfoam(bad_cell_gids_result)
 
+
+def test_openfoam_fv_plan_preserves_tetrahedral_patch_ids_and_volume(
+    two_hex_openfoam_import: OpenFoamImportResult,
+) -> None:
+    imp = two_hex_openfoam_import
     # Valid direct TetrahedralConnectivity OpenFoamImportResult with non-identity face_global_ids.
     valid_tet_mesh = _two_tet_mesh()
     valid_tet_fids = np.asarray(valid_tet_mesh.entity_set(2).entity_ids, dtype=np.int64)

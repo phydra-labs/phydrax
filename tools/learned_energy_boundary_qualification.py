@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import jax.numpy as jnp
 import numpy as np
+from jax import Array
 
 from benchmarks._io import write_json_atomic
 from phydrax import config as pxconfig
@@ -18,7 +20,10 @@ from phydrax._fingerprint import canonical_fingerprint
 from phydrax.discretization.discrete_velocity._energy_equilibrium import (
     PositiveEnergyEquilibriumPlan,
 )
-from phydrax.discretization.discrete_velocity._quadrature import d2v17_quadrature
+from phydrax.discretization.discrete_velocity._quadrature import (
+    CertifiedDiscreteVelocityQuadrature,
+    d2v17_quadrature,
+)
 from phydrax.discretization.discrete_velocity._smooth_compressible import (
     SmoothCompressibleD2VKineticMethod,
     SmoothCompressibleKineticState,
@@ -468,14 +473,13 @@ def _specular_adiabatic(
     }
 
 
-def _maxwell_thermal(
-    quadrature: Any,
+def _maxwell_specular_limit(
+    quadrature: CertifiedDiscreteVelocityQuadrature,
+    state: SmoothCompressibleKineticState,
+    diffuse_particles: Array,
+    diffuse_energy: Array,
     /,
-) -> tuple[dict[str, Any], MaxwellThermalD2VBoundaryPlan]:
-    diffuse_particles = quadrature.weights
-    diffuse_energy = 3.0 * diffuse_particles
-    state = _unique_state()
-
+) -> tuple[bool, Callable[[], dict[str, Any]]]:
     zero_plan = MaxwellThermalD2VBoundaryPlan(
         quadrature,
         SPATIAL_SHAPE,
@@ -530,6 +534,25 @@ def _maxwell_thermal(
         and _array_equal(zero_result.wall_work, zero_specular_result.wall_work)
     )
 
+    def record() -> dict[str, Any]:
+        return {
+            "passed": zero_matches_specular,
+            "plan_id": zero_plan.plan_id,
+            "reference_specular_plan_id": zero_specular_plan.plan_id,
+            "status": SmoothCompressibleD2VBoundaryStatus(int(zero_result.status)).name,
+            "coupled_state_and_ledgers_exactly_equal": zero_matches_specular,
+        }
+
+    return zero_matches_specular, record
+
+
+def _maxwell_positive_accommodation(
+    quadrature: CertifiedDiscreteVelocityQuadrature,
+    state: SmoothCompressibleKineticState,
+    diffuse_particles: Array,
+    diffuse_energy: Array,
+    /,
+) -> tuple[MaxwellThermalD2VBoundaryPlan, bool, Callable[[], dict[str, Any]]]:
     wall_velocity = jnp.asarray(
         (
             (0.0, 0.2),
@@ -626,6 +649,63 @@ def _maxwell_thermal(
         and heat_and_work_separated
         and heat_and_work_close_energy
         and positive_result.history is not None
+    )
+
+    def record() -> dict[str, Any]:
+        return {
+            "passed": positive_accommodation_passed,
+            "plan_id": positive_plan.plan_id,
+            "status": SmoothCompressibleD2VBoundaryStatus(
+                int(positive_result.status)
+            ).name,
+            "accommodation": list(positive_plan.accommodation),
+            "tangential_wall_velocity": [
+                [float(value) for value in row] for row in np.asarray(wall_velocity)
+            ],
+            "face_link_counts": {
+                face.name: face_link_counts[int(face)]
+                for face in SmoothCompressibleD2VBoundaryFace
+            },
+            "face_half_range_mass_flux_residuals": {
+                face.name: face_flux_residuals[int(face)]
+                for face in SmoothCompressibleD2VBoundaryFace
+            },
+            "mass_flux_absolute_tolerance": mass_flux_tolerance,
+            "half_range_mass_flux_closed": half_range_mass_flux_closed,
+            "reported_mass_momentum_energy_exchange": [
+                float(value) for value in reported_exchange
+            ],
+            "independent_mass_momentum_energy_exchange": [
+                float(value) for value in actual_exchange
+            ],
+            "accepted_energy_exchange": accepted_energy_exchange,
+            "heat_exchange": heat_exchange,
+            "heat_plus_work_residual": heat_work_residual,
+            "heat_plus_work_tolerance": energy_tolerance,
+            "reported_exchange_tolerance": exchange_tolerance,
+            "tangential_wall_work": wall_work,
+            "heat_and_tangential_wall_work_both_exercised": heat_and_work_separated,
+            "heat_plus_work_equals_accepted_energy_exchange": heat_and_work_close_energy,
+        }
+
+    return positive_plan, positive_accommodation_passed, record
+
+
+def _maxwell_thermal(
+    quadrature: Any,
+    /,
+) -> tuple[dict[str, Any], MaxwellThermalD2VBoundaryPlan]:
+    diffuse_particles = quadrature.weights
+    diffuse_energy = 3.0 * diffuse_particles
+    state = _unique_state()
+
+    zero_matches_specular, zero_record = _maxwell_specular_limit(
+        quadrature, state, diffuse_particles, diffuse_energy
+    )
+    positive_plan, positive_accommodation_passed, positive_record = (
+        _maxwell_positive_accommodation(
+            quadrature, state, diffuse_particles, diffuse_energy
+        )
     )
 
     tiny = np.asarray(1.0e-300, dtype=np.float64)
@@ -730,46 +810,8 @@ def _maxwell_thermal(
         and nonpositive_ledger_zero
     )
 
-    zero_case = {
-        "passed": zero_matches_specular,
-        "plan_id": zero_plan.plan_id,
-        "reference_specular_plan_id": zero_specular_plan.plan_id,
-        "status": SmoothCompressibleD2VBoundaryStatus(int(zero_result.status)).name,
-        "coupled_state_and_ledgers_exactly_equal": zero_matches_specular,
-    }
-    positive_case = {
-        "passed": positive_accommodation_passed,
-        "plan_id": positive_plan.plan_id,
-        "status": SmoothCompressibleD2VBoundaryStatus(int(positive_result.status)).name,
-        "accommodation": list(positive_plan.accommodation),
-        "tangential_wall_velocity": [
-            [float(value) for value in row] for row in np.asarray(wall_velocity)
-        ],
-        "face_link_counts": {
-            face.name: face_link_counts[int(face)]
-            for face in SmoothCompressibleD2VBoundaryFace
-        },
-        "face_half_range_mass_flux_residuals": {
-            face.name: face_flux_residuals[int(face)]
-            for face in SmoothCompressibleD2VBoundaryFace
-        },
-        "mass_flux_absolute_tolerance": mass_flux_tolerance,
-        "half_range_mass_flux_closed": half_range_mass_flux_closed,
-        "reported_mass_momentum_energy_exchange": [
-            float(value) for value in reported_exchange
-        ],
-        "independent_mass_momentum_energy_exchange": [
-            float(value) for value in actual_exchange
-        ],
-        "accepted_energy_exchange": accepted_energy_exchange,
-        "heat_exchange": heat_exchange,
-        "heat_plus_work_residual": heat_work_residual,
-        "heat_plus_work_tolerance": energy_tolerance,
-        "reported_exchange_tolerance": exchange_tolerance,
-        "tangential_wall_work": wall_work,
-        "heat_and_tangential_wall_work_both_exercised": heat_and_work_separated,
-        "heat_plus_work_equals_accepted_energy_exchange": heat_and_work_close_energy,
-    }
+    zero_case = zero_record()
+    positive_case = positive_record()
     refusal_case = {
         "passed": bool(degenerate_refused and nonpositive_refused),
         "degenerate_diffuse_target": {

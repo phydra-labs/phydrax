@@ -435,51 +435,33 @@ class VertexTissuePlan(StrictModule, NonTrainableState):
     topology_id: str = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
-    def __init__(
-        self,
-        dimension: VertexTissueDimension,
-        vertex_ids: ArrayLike,
-        edge_ids: ArrayLike,
-        edge_vertex_indices: ArrayLike,
-        cell_ids: ArrayLike,
+    @staticmethod
+    def _admit_incidence(
+        dimension_: VertexTissueDimension,
+        edge_vertices: np.ndarray,
+        edge_active: np.ndarray,
+        vertex_active: np.ndarray,
+        cell_active: np.ndarray,
+        cell_count: int,
+        edge_count: int,
         interface_cell_indices: ArrayLike,
-        target_cell_measure: ArrayLike,
-        cell_measure_stiffness: ArrayLike,
-        target_boundary_measure: ArrayLike,
-        boundary_stiffness: ArrayLike,
-        /,
-        *,
-        face_ids: ArrayLike | None = None,
-        face_vertex_indices: ArrayLike | None = None,
-        cell_edge_indices: ArrayLike | None = None,
-        cell_edge_orientations: ArrayLike | None = None,
-        cell_face_indices: ArrayLike | None = None,
-        cell_face_orientations: ArrayLike | None = None,
-        interface_tension: ArrayLike = 0.0,
-        cell_types: ArrayLike | None = None,
-        adhesion_matrix: ArrayLike | None = None,
-        active_contractility: ArrayLike = 0.0,
-        cell_traction: ArrayLike | None = None,
-        vertex_drag: ArrayLike = 1.0,
-        cell_parent_ids: ArrayLike | None = None,
-        cell_generation: ArrayLike | None = None,
-        field_names: tuple[str, ...] = (),
-        minimum_edge_length: float = 1.0e-8,
-        minimum_cell_measure: float = 1.0e-10,
-    ) -> None:
-        dimension_ = parse(dimension, VertexTissueDimension, "dimension")
-        vertices, vertex_active = _identifier_array("vertex_ids", vertex_ids)
-        edges, edge_active = _identifier_array("edge_ids", edge_ids)
-        cells, cell_active = _identifier_array("cell_ids", cell_ids)
-        if not np.any(cell_active):
-            raise ValueError("At least one cell capacity slot must be active.")
-        if not np.any(vertex_active) or not np.any(edge_active):
-            raise ValueError("A tissue requires active vertices and edges.")
-        edge_vertices = _integer_array("edge_vertex_indices", edge_vertex_indices, 2)
-        _validate_edge_rows(edge_vertices, edge_active, vertex_active)
-        cell_count = cells.size
-        edge_count = edges.size
-
+        face_ids: ArrayLike | None,
+        face_vertex_indices: ArrayLike | None,
+        cell_edge_indices: ArrayLike | None,
+        cell_edge_orientations: ArrayLike | None,
+        cell_face_indices: ArrayLike | None,
+        cell_face_orientations: ArrayLike | None,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        int,
+        np.ndarray,
+    ]:
         if dimension_ == 2:
             if face_ids is not None or face_vertex_indices is not None:
                 raise ValueError("Polygonal tissue does not accept face incidence.")
@@ -542,88 +524,117 @@ class VertexTissuePlan(StrictModule, NonTrainableState):
                 face_orientations,
                 interfaces,
             )
-
-        target = _parameter(
-            "target_cell_measure",
-            target_cell_measure,
-            cell_count,
-            positive_active=cell_active,
-        )
-        measure_stiffness = _parameter(
-            "cell_measure_stiffness",
-            cell_measure_stiffness,
-            cell_count,
-            nonnegative=True,
-        )
-        boundary_target = _parameter(
-            "target_boundary_measure",
-            target_boundary_measure,
-            cell_count,
-            positive_active=cell_active,
-        )
-        boundary_modulus = _parameter(
-            "boundary_stiffness", boundary_stiffness, cell_count, nonnegative=True
-        )
-        tension = _parameter(
-            "interface_tension", interface_tension, interface_count, nonnegative=True
-        )
-        contractility = _parameter(
-            "active_contractility", active_contractility, cell_count, nonnegative=True
-        )
-        drag = _parameter(
-            "vertex_drag",
-            vertex_drag,
-            vertices.size,
-            positive_active=vertex_active,
+        return (
+            faces,
+            face_active,
+            face_vertices,
+            cell_edges,
+            edge_orientations,
+            cell_faces,
+            face_orientations,
+            interface_count,
+            interfaces,
         )
 
-        types = (
-            np.where(cell_active, 0, -1).astype(np.int32)
-            if cell_types is None
-            else _integer_array("cell_types", cell_types, 1)
+    def __init__(
+        self,
+        dimension: VertexTissueDimension,
+        vertex_ids: ArrayLike,
+        edge_ids: ArrayLike,
+        edge_vertex_indices: ArrayLike,
+        cell_ids: ArrayLike,
+        interface_cell_indices: ArrayLike,
+        target_cell_measure: ArrayLike,
+        cell_measure_stiffness: ArrayLike,
+        target_boundary_measure: ArrayLike,
+        boundary_stiffness: ArrayLike,
+        /,
+        *,
+        face_ids: ArrayLike | None = None,
+        face_vertex_indices: ArrayLike | None = None,
+        cell_edge_indices: ArrayLike | None = None,
+        cell_edge_orientations: ArrayLike | None = None,
+        cell_face_indices: ArrayLike | None = None,
+        cell_face_orientations: ArrayLike | None = None,
+        interface_tension: ArrayLike = 0.0,
+        cell_types: ArrayLike | None = None,
+        adhesion_matrix: ArrayLike | None = None,
+        active_contractility: ArrayLike = 0.0,
+        cell_traction: ArrayLike | None = None,
+        vertex_drag: ArrayLike = 1.0,
+        cell_parent_ids: ArrayLike | None = None,
+        cell_generation: ArrayLike | None = None,
+        field_names: tuple[str, ...] = (),
+        minimum_edge_length: float = 1.0e-8,
+        minimum_cell_measure: float = 1.0e-10,
+    ) -> None:
+        dimension_ = parse(dimension, VertexTissueDimension, "dimension")
+        vertices, vertex_active = _identifier_array("vertex_ids", vertex_ids)
+        edges, edge_active = _identifier_array("edge_ids", edge_ids)
+        cells, cell_active = _identifier_array("cell_ids", cell_ids)
+        if not np.any(cell_active):
+            raise ValueError("At least one cell capacity slot must be active.")
+        if not np.any(vertex_active) or not np.any(edge_active):
+            raise ValueError("A tissue requires active vertices and edges.")
+        edge_vertices = _integer_array("edge_vertex_indices", edge_vertex_indices, 2)
+        _validate_edge_rows(edge_vertices, edge_active, vertex_active)
+        cell_count = cells.size
+        edge_count = edges.size
+
+        (
+            faces,
+            face_active,
+            face_vertices,
+            cell_edges,
+            edge_orientations,
+            cell_faces,
+            face_orientations,
+            interface_count,
+            interfaces,
+        ) = self._admit_incidence(
+            dimension_,
+            edge_vertices,
+            edge_active,
+            vertex_active,
+            cell_active,
+            cell_count,
+            edge_count,
+            interface_cell_indices,
+            face_ids,
+            face_vertex_indices,
+            cell_edge_indices,
+            cell_edge_orientations,
+            cell_face_indices,
+            cell_face_orientations,
         )
-        if (
-            types.shape != (cell_count,)
-            or np.any(types[~cell_active] != -1)
-            or np.any(types[cell_active] < 0)
-        ):
-            raise ValueError(
-                "cell_types must be nonnegative on active cells and -1 otherwise."
-            )
-        type_count = int(np.max(types[cell_active])) + 1
-        adhesion = (
-            np.zeros((type_count, type_count), dtype=target.dtype)
-            if adhesion_matrix is None
-            else _real_array("adhesion_matrix", adhesion_matrix, 2)
-        )
-        if adhesion.shape != (type_count, type_count):
-            raise ValueError(
-                f"adhesion_matrix must have shape ({type_count}, {type_count})."
-            )
-        tolerance = (
-            100.0
-            * np.finfo(adhesion.dtype).eps
-            * max(1.0, float(np.max(np.abs(adhesion))))
-        )
-        if np.any(adhesion < 0.0) or not np.allclose(
+
+        (
+            target,
+            measure_stiffness,
+            boundary_target,
+            boundary_modulus,
+            tension,
+            contractility,
+            drag,
+            types,
             adhesion,
-            adhesion.T,
-            rtol=100.0 * np.finfo(adhesion.dtype).eps,
-            atol=tolerance,
-        ):
-            raise ValueError("adhesion_matrix must be symmetric and nonnegative.")
-
-        traction = (
-            np.zeros((cell_count, dimension_), dtype=target.dtype)
-            if cell_traction is None
-            else _real_array("cell_traction", cell_traction, 2)
+            traction,
+        ) = self._prepare_constitutive(
+            vertex_active,
+            cell_active,
+            interface_count,
+            dimension_,
+            target_cell_measure,
+            cell_measure_stiffness,
+            target_boundary_measure,
+            boundary_stiffness,
+            interface_tension,
+            active_contractility,
+            vertex_drag,
+            cell_types,
+            adhesion_matrix,
+            cell_traction,
         )
-        if traction.shape != (cell_count, dimension_):
-            raise ValueError(
-                f"cell_traction must have shape ({cell_count}, {dimension_})."
-            )
-        if np.any(traction[~cell_active] != 0.0):
-            raise ValueError("Inactive cells must have zero traction.")
 
         parents = (
             np.where(cell_active, cells, -1).astype(np.int32)
@@ -743,6 +754,129 @@ class VertexTissuePlan(StrictModule, NonTrainableState):
         self.minimum_cell_measure = minimum_measure
         self.topology_id = topology_id
         self.plan_id = plan_id
+
+    @staticmethod
+    def _prepare_constitutive(
+        vertex_active: np.ndarray,
+        cell_active: np.ndarray,
+        interface_count: int,
+        dimension_: VertexTissueDimension,
+        target_cell_measure: ArrayLike,
+        cell_measure_stiffness: ArrayLike,
+        target_boundary_measure: ArrayLike,
+        boundary_stiffness: ArrayLike,
+        interface_tension: ArrayLike,
+        active_contractility: ArrayLike,
+        vertex_drag: ArrayLike,
+        cell_types: ArrayLike | None,
+        adhesion_matrix: ArrayLike | None,
+        cell_traction: ArrayLike | None,
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+    ]:
+        cell_count = cell_active.size
+        target = _parameter(
+            "target_cell_measure",
+            target_cell_measure,
+            cell_count,
+            positive_active=cell_active,
+        )
+        measure_stiffness = _parameter(
+            "cell_measure_stiffness",
+            cell_measure_stiffness,
+            cell_count,
+            nonnegative=True,
+        )
+        boundary_target = _parameter(
+            "target_boundary_measure",
+            target_boundary_measure,
+            cell_count,
+            positive_active=cell_active,
+        )
+        boundary_modulus = _parameter(
+            "boundary_stiffness", boundary_stiffness, cell_count, nonnegative=True
+        )
+        tension = _parameter(
+            "interface_tension", interface_tension, interface_count, nonnegative=True
+        )
+        contractility = _parameter(
+            "active_contractility", active_contractility, cell_count, nonnegative=True
+        )
+        drag = _parameter(
+            "vertex_drag",
+            vertex_drag,
+            vertex_active.size,
+            positive_active=vertex_active,
+        )
+
+        types = (
+            np.where(cell_active, 0, -1).astype(np.int32)
+            if cell_types is None
+            else _integer_array("cell_types", cell_types, 1)
+        )
+        if (
+            types.shape != (cell_count,)
+            or np.any(types[~cell_active] != -1)
+            or np.any(types[cell_active] < 0)
+        ):
+            raise ValueError(
+                "cell_types must be nonnegative on active cells and -1 otherwise."
+            )
+        type_count = int(np.max(types[cell_active])) + 1
+        adhesion = (
+            np.zeros((type_count, type_count), dtype=target.dtype)
+            if adhesion_matrix is None
+            else _real_array("adhesion_matrix", adhesion_matrix, 2)
+        )
+        if adhesion.shape != (type_count, type_count):
+            raise ValueError(
+                f"adhesion_matrix must have shape ({type_count}, {type_count})."
+            )
+        tolerance = (
+            100.0
+            * np.finfo(adhesion.dtype).eps
+            * max(1.0, float(np.max(np.abs(adhesion))))
+        )
+        if np.any(adhesion < 0.0) or not np.allclose(
+            adhesion,
+            adhesion.T,
+            rtol=100.0 * np.finfo(adhesion.dtype).eps,
+            atol=tolerance,
+        ):
+            raise ValueError("adhesion_matrix must be symmetric and nonnegative.")
+
+        traction = (
+            np.zeros((cell_count, dimension_), dtype=target.dtype)
+            if cell_traction is None
+            else _real_array("cell_traction", cell_traction, 2)
+        )
+        if traction.shape != (cell_count, dimension_):
+            raise ValueError(
+                f"cell_traction must have shape ({cell_count}, {dimension_})."
+            )
+        if np.any(traction[~cell_active] != 0.0):
+            raise ValueError("Inactive cells must have zero traction.")
+        return (
+            target,
+            measure_stiffness,
+            boundary_target,
+            boundary_modulus,
+            tension,
+            contractility,
+            drag,
+            types,
+            adhesion,
+            traction,
+        )
 
     @property
     def vertex_capacity(self) -> int:

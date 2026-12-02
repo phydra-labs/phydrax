@@ -1,5 +1,6 @@
 from typing import Any
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 
@@ -130,3 +131,15 @@ def test_dimer_refines_double_well_saddle_and_rates_propagate_conservatively() -
     assert bool(rate.successful) and float(rate.rate) > float(rate.classical_rate)
     assert bool(network.successful)
     np.testing.assert_allclose(np.sum(network.populations, axis=1), 1.0, atol=1.0e-12)
+
+
+def test_reaction_action_keeps_unsorted_repeated_times_and_status() -> None:
+    plan = phx.chemistry.ReactionNetworkPlan(np.array([[0.0, 2.0], [1.0, 0.0]]))
+    times = jnp.array([0.6, 0.0, 0.3, 0.6])
+    result = jax.jit(phx.chemistry.ReactionNetworkPlan.propagate)(
+        plan, jnp.array([1.0, 0.0]), times
+    )
+    expected = 1 / 3 + 2 / 3 * np.exp(-3 * np.asarray(times))
+    np.testing.assert_allclose(result.populations[:, 0], expected, atol=2e-13)
+    assert result.successful and np.all(result.action_diagnostics.converged)
+    assert result.action_provenance.method == "taylor"

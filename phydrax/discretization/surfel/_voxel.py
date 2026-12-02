@@ -57,6 +57,35 @@ class SurfelVoxelProjectionResult(StrictModule):
     successful: Array
 
 
+def _accumulate_surfel_voxel_attributes(
+    attribute_value: Array | None,
+    route_weight: Array,
+    safe_surfel: Array,
+    flat_slot: Array,
+    flat_capacity: int,
+    safe_denominator: Array,
+    /,
+) -> Array | None:
+    attribute_result = None
+    if attribute_value is not None:
+        trailing_shape = attribute_value.shape[1:]
+        attribute_weight = route_weight.reshape(
+            route_weight.shape + (1,) * len(trailing_shape)
+        )
+        attribute_numerator = (
+            jnp.zeros(
+                (flat_capacity,) + trailing_shape,
+                dtype=attribute_value.dtype,
+            )
+            .at[flat_slot]
+            .add(attribute_weight * attribute_value[safe_surfel])
+        )
+        attribute_result = attribute_numerator / safe_denominator.reshape(
+            safe_denominator.shape + (1,) * len(trailing_shape)
+        )
+    return attribute_result
+
+
 class PreparedSurfelVoxelProjection(StrictModule):
     plan: SurfelVoxelProjectionPlan
     surfel_slots: Array
@@ -204,23 +233,14 @@ class PreparedSurfelVoxelProjection(StrictModule):
         conflicting = supported & (coherence < self.plan.minimum_normal_coherence)
         supported = supported & ~conflicting
         implicit_value = signed_numerator / safe_denominator
-        attribute_result = None
-        if attribute_value is not None:
-            trailing_shape = attribute_value.shape[1:]
-            attribute_weight = route_weight.reshape(
-                route_weight.shape + (1,) * len(trailing_shape)
-            )
-            attribute_numerator = (
-                jnp.zeros(
-                    (flat_capacity,) + trailing_shape,
-                    dtype=attribute_value.dtype,
-                )
-                .at[flat_slot]
-                .add(attribute_weight * attribute_value[safe_surfel])
-            )
-            attribute_result = attribute_numerator / safe_denominator.reshape(
-                safe_denominator.shape + (1,) * len(trailing_shape)
-            )
+        attribute_result = _accumulate_surfel_voxel_attributes(
+            attribute_value,
+            route_weight,
+            safe_surfel,
+            flat_slot,
+            flat_capacity,
+            safe_denominator,
+        )
         output_shape = (
             self.plan.grid.brick_capacity,
             self.plan.grid.voxels_per_brick,

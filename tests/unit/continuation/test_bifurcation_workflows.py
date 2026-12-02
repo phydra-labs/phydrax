@@ -89,7 +89,7 @@ def _successful_linear_solve(solution_function: Any, *, condition: Any = 1.0) ->
     )
 
 
-def test_bifurcation_workflows_scenario_1() -> None:
+def test_fold_extended_system_exposes_blocks_and_requires_certificate() -> None:
     dtype = jnp.float32
     state_space = phx.linalg.PyTreeSpace({"x": jnp.asarray(0.0, dtype=dtype)})
     problem = ct.ParameterContinuationProblem(
@@ -141,6 +141,9 @@ def test_bifurcation_workflows_scenario_1() -> None:
     assert bool(certificate.certified)
     assert bool(normal_form.successful)
     np.testing.assert_allclose(float(normal_form.coefficient), 1.0, rtol=1e-6)
+
+
+def test_pitchfork_certificate_drives_two_automatic_switches() -> None:
     dtype = jnp.float32
     state_space = phx.linalg.ArraySpace((), dtype=dtype)
     problem = ct.ParameterContinuationProblem(
@@ -203,6 +206,9 @@ def test_bifurcation_workflows_scenario_1() -> None:
     assert bool(pitchfork.certified)
     np.testing.assert_allclose(float(seeds[0][0]), 0.05, rtol=1e-6)
     np.testing.assert_allclose(float(seeds[1][0]), -0.05, rtol=1e-6)
+
+
+def test_transcritical_certificate_requires_two_nondegenerate_reduced_terms() -> None:
     dtype = jnp.float32
     state_space = phx.linalg.ArraySpace((), dtype=dtype)
     problem = ct.ParameterContinuationProblem(
@@ -357,7 +363,7 @@ def test_hopf_extended_system_and_spectral_certificate_are_distinct() -> None:
     assert float(normal_form.first_lyapunov_coefficient) < 0.0
 
 
-def test_bifurcation_workflows_scenario_2() -> None:
+def test_incomplete_or_ill_conditioned_evidence_never_certifies() -> None:
     dtype = jnp.float32
     state_space = phx.linalg.ArraySpace((), dtype=dtype)
     problem = ct.ParameterContinuationProblem(
@@ -418,6 +424,9 @@ def test_bifurcation_workflows_scenario_2() -> None:
     )
     assert not bool(ill_conditioned.successful)
     assert int(ill_conditioned.status) == int(ct.NormalFormStatus.ILL_CONDITIONED)
+
+
+def test_linear_and_parameter_homotopies_have_exact_endpoints() -> None:
     dtype = jnp.float32
     start = nl.NonlinearSystemProblem(
         lambda state, args: state - 1.0,
@@ -457,6 +466,9 @@ def test_bifurcation_workflows_scenario_2() -> None:
         0.0,
         atol=1e-7,
     )
+
+
+def test_linear_homotopy_preserves_and_validates_declared_spaces() -> None:
     space = phx.linalg.ArraySpace((), dtype=jnp.float64)
     start = nl.NonlinearSystemProblem(
         lambda state, args: state - 1.0,
@@ -486,6 +498,9 @@ def test_bifurcation_workflows_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="residual spaces"):
         ct.linear_homotopy(start, incompatible)
+
+
+def test_metric_deflation_rejects_known_root_and_preserves_other_root() -> None:
     dtype = jnp.float32
     problem = nl.NonlinearSystemProblem(
         lambda state, args: state * (state - 1.0),
@@ -535,7 +550,7 @@ def test_bifurcation_workflows_scenario_2() -> None:
     assert float(other.minimum_known_root_distance) == pytest.approx(2.0)
 
 
-def test_bifurcation_workflows_scenario_3() -> None:
+def test_public_continuation_namespace_owns_workflows() -> None:
     names = (
         "FoldProblem",
         "HopfProblem",
@@ -548,6 +563,9 @@ def test_bifurcation_workflows_scenario_3() -> None:
     assert all(hasattr(phx.continuation, name) for name in names)
     assert not hasattr(phx.dynamics.analysis, "ContinuationProblem")
     assert not hasattr(phx.dynamics.analysis, "branch_switch_seed")
+
+
+def test_nullspace_evidence_respects_distinct_state_and_residual_spaces() -> None:
     state_space = phx.linalg.PyTreeSpace(
         {"x": jnp.zeros((1,), dtype=jnp.float64)},
         space_id="nullspace-state",
@@ -587,6 +605,9 @@ def test_bifurcation_workflows_scenario_3() -> None:
     assert float(evidence.left_residual_norm) == 0.0
     assert float(evidence.right_norm) == 1.0
     assert float(evidence.left_norm) == 1.0
+
+
+def test_deflation_preserves_original_domain_and_acceptance_guards() -> None:
     space = phx.linalg.ArraySpace((), dtype=jnp.float64)
     problem = nl.NonlinearSystemProblem(
         lambda state, args: jnp.log(state),

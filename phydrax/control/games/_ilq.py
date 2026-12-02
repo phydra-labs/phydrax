@@ -27,6 +27,7 @@ from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
 from ..._validation import positive_finite_float
 from ...dynamics import DiscreteStepContext, DiscreteTransitionEvidence
+from .._dynamics import _control_input_layout
 from .._lqr import AffineFeedbackPolicy
 from .._trajectory import (
     CONTROL_DYNAMICS_FAILED,
@@ -458,8 +459,7 @@ def _validate_initial_policy(
     /,
 ) -> None:
     _policy_identity(policy)
-    system_layout = problem.dynamics.system.input_layout
-    assert system_layout is not None
+    system_layout = _control_input_layout(problem.dynamics.system)
     if policy.state_shape != problem.state_shape:
         raise ValueError("initial_policy state_shape must match the problem.")
     if policy.control_shape != problem.control_shape:
@@ -1413,6 +1413,506 @@ def _history_arrays(
     )
 
 
+def _search_ilq_direction(
+    plan: ILQFeedbackGamePlan,
+    problem: DeterministicFeedbackGameProblem,
+    dtype: np.dtype,
+    current: GamePolicyEvaluation,
+    residual: NominalNashResidual,
+    current_gain: Array,
+    direction_gain: Array,
+    direction_bias: Array,
+    current_merit: Array,
+    search_active: Array,
+    runtime_policy_id: str,
+    /,
+) -> _SearchCarry:
+    """Evaluate fixed-capacity Armijo trials without committing the incumbent."""
+    cases = problem.case_shape
+    search_initial = (
+        jnp.zeros(cases, dtype=jnp.bool_),
+        current,
+        residual,
+        current_gain,
+        jnp.zeros(cases, dtype=dtype),
+        jnp.full(cases, jnp.nan, dtype=dtype),
+        jnp.full(cases, jnp.nan, dtype=dtype),
+        jnp.full(cases, jnp.nan, dtype=dtype),
+        jnp.full(cases, jnp.nan, dtype=dtype),
+        jnp.zeros(cases, dtype=jnp.int32),
+        jnp.zeros(cases + (plan.maximum_line_search_steps,), dtype=jnp.bool_),
+        jnp.full(
+            cases + (plan.maximum_line_search_steps,),
+            int(ILQFeedbackGameTrialReason.NOT_EVALUATED),
+            dtype=jnp.int32,
+        ),
+        jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
+        jnp.zeros(cases + (plan.maximum_line_search_steps,), dtype=jnp.bool_),
+        jnp.zeros(cases + (plan.maximum_line_search_steps,), dtype=jnp.bool_),
+        jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
+        jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
+        jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
+        jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
+        jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
+        jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
+        jnp.full(
+            cases + (plan.maximum_line_search_steps, problem.num_players),
+            jnp.nan,
+            dtype=dtype,
+        ),
+    )
+
+    def search(search_index: Array, search_loop: _SearchCarry) -> _SearchCarry:
+        (
+            found,
+            best_evaluation,
+            best_residual,
+            best_gain,
+            best_alpha,
+            best_state_rms,
+            best_state_infinity,
+            best_control_rms,
+            best_control_infinity,
+            evaluations,
+            row_valid,
+            row_reason,
+            row_alpha,
+            row_evaluation_valid,
+            row_residual_valid,
+            row_merit,
+            row_bound,
+            row_state_rms,
+            row_state_infinity,
+            row_control_rms,
+            row_control_infinity,
+            row_costs,
+        ) = search_loop
+        alpha = jnp.asarray(
+            plan.initial_alpha * plan.alpha_contraction**search_index,
+            dtype=dtype,
+        )
+        trial = _evaluate_local_direction(
+            problem,
+            current,
+            direction_gain,
+            direction_bias,
+            alpha,
+            runtime_policy_id,
+        )
+        trial_residual = nominal_nash_residual(problem, trial, plan.scaling)
+        trial_merit = _residual_merit(trial_residual)
+        state_rms, state_inf, control_rms, control_inf, step_finite = (
+            _scaled_step_metrics(current, trial, plan.scaling)
+        )
+        armijo_bound = (1.0 - plan.armijo * alpha) * current_merit
+        attempted = search_active & ~found
+        acceptable = (
+            attempted
+            & trial.successful
+            & trial_residual.successful
+            & step_finite
+            & (state_inf <= plan.maximum_scaled_state_step)
+            & (control_inf <= plan.maximum_scaled_control_step)
+            & jnp.isfinite(trial_merit)
+            & jnp.isfinite(armijo_bound)
+            & (trial_merit <= armijo_bound)
+        )
+        reason = jnp.where(
+            ~trial.successful,
+            int(ILQFeedbackGameTrialReason.NONFINITE_OR_INVALID_ROLLOUT),
+            jnp.where(
+                ~trial_residual.successful,
+                int(ILQFeedbackGameTrialReason.NONFINITE_OR_INVALID_RESIDUAL),
+                jnp.where(
+                    ~step_finite,
+                    int(ILQFeedbackGameTrialReason.NONFINITE_SCALED_STEP),
+                    jnp.where(
+                        state_inf > plan.maximum_scaled_state_step,
+                        int(ILQFeedbackGameTrialReason.SCALED_STATE_STEP_GUARD_EXCEEDED),
+                        jnp.where(
+                            control_inf > plan.maximum_scaled_control_step,
+                            int(
+                                ILQFeedbackGameTrialReason.SCALED_CONTROL_STEP_GUARD_EXCEEDED
+                            ),
+                            jnp.where(
+                                acceptable,
+                                int(ILQFeedbackGameTrialReason.ACCEPTED),
+                                int(
+                                    ILQFeedbackGameTrialReason.ORIGINAL_RESIDUAL_ARMIJO_FAILED
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+        ).astype(jnp.int32)
+        reason = jnp.where(
+            attempted,
+            reason,
+            int(ILQFeedbackGameTrialReason.NOT_EVALUATED),
+        ).astype(jnp.int32)
+        next_evaluation = _select_case_tree(acceptable, trial, best_evaluation, cases)
+        next_residual = _select_case_tree(
+            acceptable, trial_residual, best_residual, cases
+        )
+        next_gain = _case_where(acceptable, direction_gain, best_gain)
+        next_found = found | acceptable
+        return (
+            next_found,
+            next_evaluation,
+            next_residual,
+            next_gain,
+            jnp.where(acceptable, alpha, best_alpha),
+            jnp.where(acceptable, state_rms, best_state_rms),
+            jnp.where(acceptable, state_inf, best_state_infinity),
+            jnp.where(acceptable, control_rms, best_control_rms),
+            jnp.where(acceptable, control_inf, best_control_infinity),
+            evaluations + attempted.astype(jnp.int32),
+            row_valid.at[..., search_index].set(attempted),
+            row_reason.at[..., search_index].set(reason),
+            row_alpha.at[..., search_index].set(jnp.where(attempted, alpha, jnp.nan)),
+            row_evaluation_valid.at[..., search_index].set(attempted & trial.successful),
+            row_residual_valid.at[..., search_index].set(
+                attempted & trial_residual.successful
+            ),
+            row_merit.at[..., search_index].set(
+                jnp.where(attempted, trial_merit, jnp.nan)
+            ),
+            row_bound.at[..., search_index].set(
+                jnp.where(attempted, armijo_bound, jnp.nan)
+            ),
+            row_state_rms.at[..., search_index].set(
+                jnp.where(attempted, state_rms, jnp.nan)
+            ),
+            row_state_infinity.at[..., search_index].set(
+                jnp.where(attempted, state_inf, jnp.nan)
+            ),
+            row_control_rms.at[..., search_index].set(
+                jnp.where(attempted, control_rms, jnp.nan)
+            ),
+            row_control_infinity.at[..., search_index].set(
+                jnp.where(attempted, control_inf, jnp.nan)
+            ),
+            row_costs.at[..., search_index, :].set(
+                jnp.where(attempted[..., None], trial.total_costs, jnp.nan)
+            ),
+        )
+
+    return jax.lax.fori_loop(0, plan.maximum_line_search_steps, search, search_initial)
+
+
+def _commit_ilq_iteration(
+    iteration_index: Array,
+    loop: _IterationCarry,
+    plan: ILQFeedbackGamePlan,
+    problem: DeterministicFeedbackGameProblem,
+    dtype: np.dtype,
+    zero_bias: Array,
+    runtime_policy_id: str,
+    suggestion_id: str,
+    regularized_policy_id: str,
+    /,
+) -> _IterationCarry:
+    """Evaluate one incumbent and commit accepted case state with its audit history."""
+    (
+        current_states,
+        current_controls,
+        current_gain,
+        active,
+        status,
+        regularization,
+        iterations,
+        accepted_iterations,
+        history_valid,
+        accepted_history,
+        evaluation_valid_history,
+        residual_valid_history,
+        unregularized_local_valid_history,
+        unregularized_local_status_history,
+        direction_valid_history,
+        direction_status_history,
+        proximal_regularization_history,
+        residual_merit_history,
+        stationarity_rms_history,
+        stationarity_infinity_history,
+        dynamics_rms_history,
+        dynamics_infinity_history,
+        player_cost_history,
+        accepted_alpha_history,
+        accepted_state_step_rms_history,
+        accepted_state_step_infinity_history,
+        accepted_control_step_rms_history,
+        accepted_control_step_infinity_history,
+        line_search_evaluations_history,
+        trial_history_valid,
+        trial_reason_history,
+        trial_alpha_history,
+        trial_evaluation_valid_history,
+        trial_residual_valid_history,
+        trial_residual_merit_history,
+        trial_armijo_bound_history,
+        trial_state_step_rms_history,
+        trial_state_step_infinity_history,
+        trial_control_step_rms_history,
+        trial_control_step_infinity_history,
+        trial_player_cost_history,
+    ) = loop
+
+    current = _evaluate_affine_profile(
+        problem,
+        law_kind="local",
+        nominal_states=current_states,
+        nominal_controls=current_controls,
+        feedback_gain=current_gain,
+        feedforward=zero_bias,
+        feedforward_scale=jnp.asarray(0.0, dtype=dtype),
+        policy_id=runtime_policy_id,
+    )
+    residual = nominal_nash_residual(problem, current, plan.scaling)
+    unregularized = _suggest(plan, problem, current, suggestion_id)
+    full_unregularized_trial = _evaluate_local_direction(
+        problem,
+        current,
+        unregularized.feedback_gain,
+        unregularized.feedforward,
+        jnp.asarray(1.0, dtype=dtype),
+        runtime_policy_id,
+    )
+    unregularized_step = _scaled_step_metrics(
+        current, full_unregularized_trial, plan.scaling
+    )
+    converged_here = active & _stationary(
+        plan, current, residual, unregularized, unregularized_step
+    )
+    residual_failed = active & ~current.successful
+    residual_failed = residual_failed | (
+        active & current.successful & ~residual.successful
+    )
+
+    regularized = _regularized_direction(
+        plan,
+        problem,
+        unregularized,
+        regularization,
+        regularized_policy_id,
+    )
+    use_regularized = regularization > 0.0
+    direction_gain = _case_where(
+        use_regularized,
+        regularized.feedback_gain,
+        unregularized.feedback_gain,
+    )
+    direction_bias = _case_where(
+        use_regularized,
+        regularized.feedforward,
+        unregularized.feedforward,
+    )
+    direction_valid = jnp.where(
+        use_regularized, regularized.valid, unregularized.successful
+    )
+    direction_status = jnp.where(
+        use_regularized, regularized.status, unregularized.status
+    ).astype(jnp.int32)
+    search_active = (
+        active
+        & current.successful
+        & residual.successful
+        & ~converged_here
+        & direction_valid
+    )
+    current_merit = _residual_merit(residual)
+
+    searched = _search_ilq_direction(
+        plan,
+        problem,
+        dtype,
+        current,
+        residual,
+        current_gain,
+        direction_gain,
+        direction_bias,
+        current_merit,
+        search_active,
+        runtime_policy_id,
+    )
+    (
+        accepted,
+        accepted_evaluation,
+        accepted_residual,
+        accepted_gain,
+        accepted_alpha,
+        accepted_state_rms,
+        accepted_state_infinity,
+        accepted_control_rms,
+        accepted_control_infinity,
+        search_evaluations,
+        row_valid,
+        row_reason,
+        row_alpha,
+        row_evaluation_valid,
+        row_residual_valid,
+        row_merit,
+        row_bound,
+        row_state_rms,
+        row_state_infinity,
+        row_control_rms,
+        row_control_infinity,
+        row_costs,
+    ) = searched
+    del accepted_residual
+
+    configured_regularization = plan.initial_proximal_regularization > 0.0
+    below_maximum = regularization < plan.maximum_proximal_regularization
+    retry = (
+        active
+        & current.successful
+        & residual.successful
+        & ~converged_here
+        & ~accepted
+        & configured_regularization
+        & below_maximum
+    )
+    first_regularization = jnp.asarray(plan.initial_proximal_regularization, dtype=dtype)
+    grown_regularization = jnp.minimum(
+        jnp.where(
+            regularization > 0.0,
+            regularization * plan.proximal_regularization_growth,
+            first_regularization,
+        ),
+        plan.maximum_proximal_regularization,
+    )
+    next_regularization = jnp.where(
+        accepted,
+        0.0,
+        jnp.where(retry, grown_regularization, regularization),
+    )
+    local_failed = (
+        active
+        & current.successful
+        & residual.successful
+        & ~converged_here
+        & ~accepted
+        & ~direction_valid
+        & ~retry
+    )
+    line_search_failed = (
+        active
+        & current.successful
+        & residual.successful
+        & ~converged_here
+        & ~accepted
+        & direction_valid
+        & ~retry
+    )
+    next_status = jnp.where(
+        converged_here,
+        int(ILQFeedbackGameStatus.SUCCESS),
+        jnp.where(
+            residual_failed,
+            int(ILQFeedbackGameStatus.NOMINAL_RESIDUAL_FAILED),
+            jnp.where(
+                local_failed,
+                int(ILQFeedbackGameStatus.LOCAL_LQ_FAILED),
+                jnp.where(
+                    line_search_failed,
+                    int(ILQFeedbackGameStatus.LINE_SEARCH_FAILED),
+                    status,
+                ),
+            ),
+        ),
+    ).astype(jnp.int32)
+    next_active = accepted | retry
+    next_states = _case_where(
+        accepted, accepted_evaluation.trajectory.states, current_states
+    )
+    next_controls = _case_where(
+        accepted, accepted_evaluation.trajectory.controls, current_controls
+    )
+    next_gain = _case_where(accepted, accepted_gain, current_gain)
+
+    return (
+        next_states,
+        next_controls,
+        next_gain,
+        next_active,
+        next_status,
+        next_regularization,
+        iterations + active.astype(jnp.int32),
+        accepted_iterations + accepted.astype(jnp.int32),
+        history_valid.at[..., iteration_index].set(active),
+        accepted_history.at[..., iteration_index].set(accepted),
+        evaluation_valid_history.at[..., iteration_index].set(
+            active & current.successful
+        ),
+        residual_valid_history.at[..., iteration_index].set(active & residual.successful),
+        unregularized_local_valid_history.at[..., iteration_index].set(
+            active & unregularized.successful
+        ),
+        unregularized_local_status_history.at[..., iteration_index].set(
+            jnp.where(active, unregularized.status, -1)
+        ),
+        direction_valid_history.at[..., iteration_index].set(active & direction_valid),
+        direction_status_history.at[..., iteration_index].set(
+            jnp.where(active, direction_status, -1)
+        ),
+        proximal_regularization_history.at[..., iteration_index].set(
+            jnp.where(active, regularization, jnp.nan)
+        ),
+        residual_merit_history.at[..., iteration_index].set(
+            jnp.where(active, current_merit, jnp.nan)
+        ),
+        stationarity_rms_history.at[..., iteration_index].set(
+            jnp.where(active, residual.stationarity_rms_norm, jnp.nan)
+        ),
+        stationarity_infinity_history.at[..., iteration_index].set(
+            jnp.where(active, residual.stationarity_infinity_norm, jnp.nan)
+        ),
+        dynamics_rms_history.at[..., iteration_index].set(
+            jnp.where(active, residual.dynamics_defect_rms_norm, jnp.nan)
+        ),
+        dynamics_infinity_history.at[..., iteration_index].set(
+            jnp.where(active, residual.dynamics_defect_infinity_norm, jnp.nan)
+        ),
+        player_cost_history.at[..., iteration_index, :].set(
+            jnp.where(active[..., None], current.total_costs, jnp.nan)
+        ),
+        accepted_alpha_history.at[..., iteration_index].set(
+            jnp.where(accepted, accepted_alpha, jnp.nan)
+        ),
+        accepted_state_step_rms_history.at[..., iteration_index].set(
+            jnp.where(accepted, accepted_state_rms, jnp.nan)
+        ),
+        accepted_state_step_infinity_history.at[..., iteration_index].set(
+            jnp.where(accepted, accepted_state_infinity, jnp.nan)
+        ),
+        accepted_control_step_rms_history.at[..., iteration_index].set(
+            jnp.where(accepted, accepted_control_rms, jnp.nan)
+        ),
+        accepted_control_step_infinity_history.at[..., iteration_index].set(
+            jnp.where(accepted, accepted_control_infinity, jnp.nan)
+        ),
+        line_search_evaluations_history.at[..., iteration_index].set(search_evaluations),
+        trial_history_valid.at[..., iteration_index, :].set(row_valid),
+        trial_reason_history.at[..., iteration_index, :].set(row_reason),
+        trial_alpha_history.at[..., iteration_index, :].set(row_alpha),
+        trial_evaluation_valid_history.at[..., iteration_index, :].set(
+            row_evaluation_valid
+        ),
+        trial_residual_valid_history.at[..., iteration_index, :].set(row_residual_valid),
+        trial_residual_merit_history.at[..., iteration_index, :].set(row_merit),
+        trial_armijo_bound_history.at[..., iteration_index, :].set(row_bound),
+        trial_state_step_rms_history.at[..., iteration_index, :].set(row_state_rms),
+        trial_state_step_infinity_history.at[..., iteration_index, :].set(
+            row_state_infinity
+        ),
+        trial_control_step_rms_history.at[..., iteration_index, :].set(row_control_rms),
+        trial_control_step_infinity_history.at[..., iteration_index, :].set(
+            row_control_infinity
+        ),
+        trial_player_cost_history.at[..., iteration_index, :, :].set(row_costs),
+    )
+
+
 def solve_prepared_ilq_feedback_game(
     prepared: PreparedILQFeedbackGame,
     /,
@@ -1492,477 +1992,16 @@ def solve_prepared_ilq_feedback_game(
     )
 
     def iteration(iteration_index: Array, loop: _IterationCarry) -> _IterationCarry:
-        (
-            current_states,
-            current_controls,
-            current_gain,
-            active,
-            status,
-            regularization,
-            iterations,
-            accepted_iterations,
-            history_valid,
-            accepted_history,
-            evaluation_valid_history,
-            residual_valid_history,
-            unregularized_local_valid_history,
-            unregularized_local_status_history,
-            direction_valid_history,
-            direction_status_history,
-            proximal_regularization_history,
-            residual_merit_history,
-            stationarity_rms_history,
-            stationarity_infinity_history,
-            dynamics_rms_history,
-            dynamics_infinity_history,
-            player_cost_history,
-            accepted_alpha_history,
-            accepted_state_step_rms_history,
-            accepted_state_step_infinity_history,
-            accepted_control_step_rms_history,
-            accepted_control_step_infinity_history,
-            line_search_evaluations_history,
-            trial_history_valid,
-            trial_reason_history,
-            trial_alpha_history,
-            trial_evaluation_valid_history,
-            trial_residual_valid_history,
-            trial_residual_merit_history,
-            trial_armijo_bound_history,
-            trial_state_step_rms_history,
-            trial_state_step_infinity_history,
-            trial_control_step_rms_history,
-            trial_control_step_infinity_history,
-            trial_player_cost_history,
-        ) = loop
-
-        current = _evaluate_affine_profile(
-            problem,
-            law_kind="local",
-            nominal_states=current_states,
-            nominal_controls=current_controls,
-            feedback_gain=current_gain,
-            feedforward=zero_bias,
-            feedforward_scale=jnp.asarray(0.0, dtype=dtype),
-            policy_id=runtime_policy_id,
-        )
-        residual = nominal_nash_residual(problem, current, plan.scaling)
-        unregularized = _suggest(plan, problem, current, suggestion_id)
-        full_unregularized_trial = _evaluate_local_direction(
-            problem,
-            current,
-            unregularized.feedback_gain,
-            unregularized.feedforward,
-            jnp.asarray(1.0, dtype=dtype),
-            runtime_policy_id,
-        )
-        unregularized_step = _scaled_step_metrics(
-            current, full_unregularized_trial, plan.scaling
-        )
-        converged_here = active & _stationary(
-            plan, current, residual, unregularized, unregularized_step
-        )
-        residual_failed = active & ~current.successful
-        residual_failed = residual_failed | (
-            active & current.successful & ~residual.successful
-        )
-
-        regularized = _regularized_direction(
+        return _commit_ilq_iteration(
+            iteration_index,
+            loop,
             plan,
             problem,
-            unregularized,
-            regularization,
+            dtype,
+            zero_bias,
+            runtime_policy_id,
+            suggestion_id,
             regularized_policy_id,
-        )
-        use_regularized = regularization > 0.0
-        direction_gain = _case_where(
-            use_regularized,
-            regularized.feedback_gain,
-            unregularized.feedback_gain,
-        )
-        direction_bias = _case_where(
-            use_regularized,
-            regularized.feedforward,
-            unregularized.feedforward,
-        )
-        direction_valid = jnp.where(
-            use_regularized, regularized.valid, unregularized.successful
-        )
-        direction_status = jnp.where(
-            use_regularized, regularized.status, unregularized.status
-        ).astype(jnp.int32)
-        search_active = (
-            active
-            & current.successful
-            & residual.successful
-            & ~converged_here
-            & direction_valid
-        )
-        current_merit = _residual_merit(residual)
-
-        search_initial = (
-            jnp.zeros(cases, dtype=jnp.bool_),
-            current,
-            residual,
-            current_gain,
-            jnp.zeros(cases, dtype=dtype),
-            jnp.full(cases, jnp.nan, dtype=dtype),
-            jnp.full(cases, jnp.nan, dtype=dtype),
-            jnp.full(cases, jnp.nan, dtype=dtype),
-            jnp.full(cases, jnp.nan, dtype=dtype),
-            jnp.zeros(cases, dtype=jnp.int32),
-            jnp.zeros(cases + (plan.maximum_line_search_steps,), dtype=jnp.bool_),
-            jnp.full(
-                cases + (plan.maximum_line_search_steps,),
-                int(ILQFeedbackGameTrialReason.NOT_EVALUATED),
-                dtype=jnp.int32,
-            ),
-            jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
-            jnp.zeros(cases + (plan.maximum_line_search_steps,), dtype=jnp.bool_),
-            jnp.zeros(cases + (plan.maximum_line_search_steps,), dtype=jnp.bool_),
-            jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
-            jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
-            jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
-            jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
-            jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
-            jnp.full(cases + (plan.maximum_line_search_steps,), jnp.nan, dtype=dtype),
-            jnp.full(
-                cases + (plan.maximum_line_search_steps, problem.num_players),
-                jnp.nan,
-                dtype=dtype,
-            ),
-        )
-
-        def search(search_index: Array, search_loop: _SearchCarry) -> _SearchCarry:
-            (
-                found,
-                best_evaluation,
-                best_residual,
-                best_gain,
-                best_alpha,
-                best_state_rms,
-                best_state_infinity,
-                best_control_rms,
-                best_control_infinity,
-                evaluations,
-                row_valid,
-                row_reason,
-                row_alpha,
-                row_evaluation_valid,
-                row_residual_valid,
-                row_merit,
-                row_bound,
-                row_state_rms,
-                row_state_infinity,
-                row_control_rms,
-                row_control_infinity,
-                row_costs,
-            ) = search_loop
-            alpha = jnp.asarray(
-                plan.initial_alpha * plan.alpha_contraction**search_index,
-                dtype=dtype,
-            )
-            trial = _evaluate_local_direction(
-                problem,
-                current,
-                direction_gain,
-                direction_bias,
-                alpha,
-                runtime_policy_id,
-            )
-            trial_residual = nominal_nash_residual(problem, trial, plan.scaling)
-            trial_merit = _residual_merit(trial_residual)
-            state_rms, state_inf, control_rms, control_inf, step_finite = (
-                _scaled_step_metrics(current, trial, plan.scaling)
-            )
-            armijo_bound = (1.0 - plan.armijo * alpha) * current_merit
-            attempted = search_active & ~found
-            acceptable = (
-                attempted
-                & trial.successful
-                & trial_residual.successful
-                & step_finite
-                & (state_inf <= plan.maximum_scaled_state_step)
-                & (control_inf <= plan.maximum_scaled_control_step)
-                & jnp.isfinite(trial_merit)
-                & jnp.isfinite(armijo_bound)
-                & (trial_merit <= armijo_bound)
-            )
-            reason = jnp.where(
-                ~trial.successful,
-                int(ILQFeedbackGameTrialReason.NONFINITE_OR_INVALID_ROLLOUT),
-                jnp.where(
-                    ~trial_residual.successful,
-                    int(ILQFeedbackGameTrialReason.NONFINITE_OR_INVALID_RESIDUAL),
-                    jnp.where(
-                        ~step_finite,
-                        int(ILQFeedbackGameTrialReason.NONFINITE_SCALED_STEP),
-                        jnp.where(
-                            state_inf > plan.maximum_scaled_state_step,
-                            int(
-                                ILQFeedbackGameTrialReason.SCALED_STATE_STEP_GUARD_EXCEEDED
-                            ),
-                            jnp.where(
-                                control_inf > plan.maximum_scaled_control_step,
-                                int(
-                                    ILQFeedbackGameTrialReason.SCALED_CONTROL_STEP_GUARD_EXCEEDED
-                                ),
-                                jnp.where(
-                                    acceptable,
-                                    int(ILQFeedbackGameTrialReason.ACCEPTED),
-                                    int(
-                                        ILQFeedbackGameTrialReason.ORIGINAL_RESIDUAL_ARMIJO_FAILED
-                                    ),
-                                ),
-                            ),
-                        ),
-                    ),
-                ),
-            ).astype(jnp.int32)
-            reason = jnp.where(
-                attempted,
-                reason,
-                int(ILQFeedbackGameTrialReason.NOT_EVALUATED),
-            ).astype(jnp.int32)
-            next_evaluation = _select_case_tree(acceptable, trial, best_evaluation, cases)
-            next_residual = _select_case_tree(
-                acceptable, trial_residual, best_residual, cases
-            )
-            next_gain = _case_where(acceptable, direction_gain, best_gain)
-            next_found = found | acceptable
-            return (
-                next_found,
-                next_evaluation,
-                next_residual,
-                next_gain,
-                jnp.where(acceptable, alpha, best_alpha),
-                jnp.where(acceptable, state_rms, best_state_rms),
-                jnp.where(acceptable, state_inf, best_state_infinity),
-                jnp.where(acceptable, control_rms, best_control_rms),
-                jnp.where(acceptable, control_inf, best_control_infinity),
-                evaluations + attempted.astype(jnp.int32),
-                row_valid.at[..., search_index].set(attempted),
-                row_reason.at[..., search_index].set(reason),
-                row_alpha.at[..., search_index].set(jnp.where(attempted, alpha, jnp.nan)),
-                row_evaluation_valid.at[..., search_index].set(
-                    attempted & trial.successful
-                ),
-                row_residual_valid.at[..., search_index].set(
-                    attempted & trial_residual.successful
-                ),
-                row_merit.at[..., search_index].set(
-                    jnp.where(attempted, trial_merit, jnp.nan)
-                ),
-                row_bound.at[..., search_index].set(
-                    jnp.where(attempted, armijo_bound, jnp.nan)
-                ),
-                row_state_rms.at[..., search_index].set(
-                    jnp.where(attempted, state_rms, jnp.nan)
-                ),
-                row_state_infinity.at[..., search_index].set(
-                    jnp.where(attempted, state_inf, jnp.nan)
-                ),
-                row_control_rms.at[..., search_index].set(
-                    jnp.where(attempted, control_rms, jnp.nan)
-                ),
-                row_control_infinity.at[..., search_index].set(
-                    jnp.where(attempted, control_inf, jnp.nan)
-                ),
-                row_costs.at[..., search_index, :].set(
-                    jnp.where(attempted[..., None], trial.total_costs, jnp.nan)
-                ),
-            )
-
-        searched = jax.lax.fori_loop(
-            0, plan.maximum_line_search_steps, search, search_initial
-        )
-        (
-            accepted,
-            accepted_evaluation,
-            accepted_residual,
-            accepted_gain,
-            accepted_alpha,
-            accepted_state_rms,
-            accepted_state_infinity,
-            accepted_control_rms,
-            accepted_control_infinity,
-            search_evaluations,
-            row_valid,
-            row_reason,
-            row_alpha,
-            row_evaluation_valid,
-            row_residual_valid,
-            row_merit,
-            row_bound,
-            row_state_rms,
-            row_state_infinity,
-            row_control_rms,
-            row_control_infinity,
-            row_costs,
-        ) = searched
-        del accepted_residual
-
-        configured_regularization = plan.initial_proximal_regularization > 0.0
-        below_maximum = regularization < plan.maximum_proximal_regularization
-        retry = (
-            active
-            & current.successful
-            & residual.successful
-            & ~converged_here
-            & ~accepted
-            & configured_regularization
-            & below_maximum
-        )
-        first_regularization = jnp.asarray(
-            plan.initial_proximal_regularization, dtype=dtype
-        )
-        grown_regularization = jnp.minimum(
-            jnp.where(
-                regularization > 0.0,
-                regularization * plan.proximal_regularization_growth,
-                first_regularization,
-            ),
-            plan.maximum_proximal_regularization,
-        )
-        next_regularization = jnp.where(
-            accepted,
-            0.0,
-            jnp.where(retry, grown_regularization, regularization),
-        )
-        local_failed = (
-            active
-            & current.successful
-            & residual.successful
-            & ~converged_here
-            & ~accepted
-            & ~direction_valid
-            & ~retry
-        )
-        line_search_failed = (
-            active
-            & current.successful
-            & residual.successful
-            & ~converged_here
-            & ~accepted
-            & direction_valid
-            & ~retry
-        )
-        next_status = jnp.where(
-            converged_here,
-            int(ILQFeedbackGameStatus.SUCCESS),
-            jnp.where(
-                residual_failed,
-                int(ILQFeedbackGameStatus.NOMINAL_RESIDUAL_FAILED),
-                jnp.where(
-                    local_failed,
-                    int(ILQFeedbackGameStatus.LOCAL_LQ_FAILED),
-                    jnp.where(
-                        line_search_failed,
-                        int(ILQFeedbackGameStatus.LINE_SEARCH_FAILED),
-                        status,
-                    ),
-                ),
-            ),
-        ).astype(jnp.int32)
-        next_active = accepted | retry
-        next_states = _case_where(
-            accepted, accepted_evaluation.trajectory.states, current_states
-        )
-        next_controls = _case_where(
-            accepted, accepted_evaluation.trajectory.controls, current_controls
-        )
-        next_gain = _case_where(accepted, accepted_gain, current_gain)
-
-        return (
-            next_states,
-            next_controls,
-            next_gain,
-            next_active,
-            next_status,
-            next_regularization,
-            iterations + active.astype(jnp.int32),
-            accepted_iterations + accepted.astype(jnp.int32),
-            history_valid.at[..., iteration_index].set(active),
-            accepted_history.at[..., iteration_index].set(accepted),
-            evaluation_valid_history.at[..., iteration_index].set(
-                active & current.successful
-            ),
-            residual_valid_history.at[..., iteration_index].set(
-                active & residual.successful
-            ),
-            unregularized_local_valid_history.at[..., iteration_index].set(
-                active & unregularized.successful
-            ),
-            unregularized_local_status_history.at[..., iteration_index].set(
-                jnp.where(active, unregularized.status, -1)
-            ),
-            direction_valid_history.at[..., iteration_index].set(
-                active & direction_valid
-            ),
-            direction_status_history.at[..., iteration_index].set(
-                jnp.where(active, direction_status, -1)
-            ),
-            proximal_regularization_history.at[..., iteration_index].set(
-                jnp.where(active, regularization, jnp.nan)
-            ),
-            residual_merit_history.at[..., iteration_index].set(
-                jnp.where(active, current_merit, jnp.nan)
-            ),
-            stationarity_rms_history.at[..., iteration_index].set(
-                jnp.where(active, residual.stationarity_rms_norm, jnp.nan)
-            ),
-            stationarity_infinity_history.at[..., iteration_index].set(
-                jnp.where(active, residual.stationarity_infinity_norm, jnp.nan)
-            ),
-            dynamics_rms_history.at[..., iteration_index].set(
-                jnp.where(active, residual.dynamics_defect_rms_norm, jnp.nan)
-            ),
-            dynamics_infinity_history.at[..., iteration_index].set(
-                jnp.where(active, residual.dynamics_defect_infinity_norm, jnp.nan)
-            ),
-            player_cost_history.at[..., iteration_index, :].set(
-                jnp.where(active[..., None], current.total_costs, jnp.nan)
-            ),
-            accepted_alpha_history.at[..., iteration_index].set(
-                jnp.where(accepted, accepted_alpha, jnp.nan)
-            ),
-            accepted_state_step_rms_history.at[..., iteration_index].set(
-                jnp.where(accepted, accepted_state_rms, jnp.nan)
-            ),
-            accepted_state_step_infinity_history.at[..., iteration_index].set(
-                jnp.where(accepted, accepted_state_infinity, jnp.nan)
-            ),
-            accepted_control_step_rms_history.at[..., iteration_index].set(
-                jnp.where(accepted, accepted_control_rms, jnp.nan)
-            ),
-            accepted_control_step_infinity_history.at[..., iteration_index].set(
-                jnp.where(accepted, accepted_control_infinity, jnp.nan)
-            ),
-            line_search_evaluations_history.at[..., iteration_index].set(
-                search_evaluations
-            ),
-            trial_history_valid.at[..., iteration_index, :].set(row_valid),
-            trial_reason_history.at[..., iteration_index, :].set(row_reason),
-            trial_alpha_history.at[..., iteration_index, :].set(row_alpha),
-            trial_evaluation_valid_history.at[..., iteration_index, :].set(
-                row_evaluation_valid
-            ),
-            trial_residual_valid_history.at[..., iteration_index, :].set(
-                row_residual_valid
-            ),
-            trial_residual_merit_history.at[..., iteration_index, :].set(row_merit),
-            trial_armijo_bound_history.at[..., iteration_index, :].set(row_bound),
-            trial_state_step_rms_history.at[..., iteration_index, :].set(row_state_rms),
-            trial_state_step_infinity_history.at[..., iteration_index, :].set(
-                row_state_infinity
-            ),
-            trial_control_step_rms_history.at[..., iteration_index, :].set(
-                row_control_rms
-            ),
-            trial_control_step_infinity_history.at[..., iteration_index, :].set(
-                row_control_infinity
-            ),
-            trial_player_cost_history.at[..., iteration_index, :, :].set(row_costs),
         )
 
     final_loop: _IterationCarry = jax.lax.fori_loop(
@@ -2037,8 +2076,7 @@ def solve_prepared_ilq_feedback_game(
     ).astype(jnp.int32)
     converged = final_status == int(ILQFeedbackGameStatus.SUCCESS)
     final_policy_gain = _case_where(converged, final_suggestion.feedback_gain, final_gain)
-    system_input_layout = problem.dynamics.system.input_layout
-    assert system_input_layout is not None
+    system_input_layout = _control_input_layout(problem.dynamics.system)
     final_policy = LocalAffineGamePolicy(
         final_evaluation.trajectory.states,
         final_evaluation.trajectory.controls,

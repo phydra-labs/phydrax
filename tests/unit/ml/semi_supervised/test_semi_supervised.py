@@ -183,7 +183,7 @@ def _soft_batch() -> Any:
     )
 
 
-def test_semi_supervised_scenario_1() -> None:
+def test_label_propagation_spreading_schema_masks_weights_cases_jit_and_grad() -> None:
     batch = _graph_batch(case=True)
     propagation = LabelPropagationRecipe(iterations=80, tolerance=1e-3).fit_batch(batch)
     spreading = LabelSpreadingRecipe(alpha=0.7, iterations=80, tolerance=1e-3).fit_batch(
@@ -207,6 +207,9 @@ def test_semi_supervised_scenario_1() -> None:
     )
     assert gradient.shape == batch.dense_features().shape
     assert jnp.all(jnp.isfinite(gradient))
+
+
+def test_hard_label_reporting_is_distinct_and_preserves_external_vocabulary() -> None:
     batch = _graph_batch(case=False)
     result = HardLabelPropagationRecipe(
         LabelPropagationRecipe(iterations=80, tolerance=1e-3)
@@ -220,6 +223,11 @@ def test_semi_supervised_scenario_1() -> None:
     assert probabilities.shape == (6, 2)
     assert jnp.issubdtype(probabilities.dtype, jnp.inexact)
     assert result.derivative_contract.level(DerivativeSurface.INPUT) is GradientLevel.NONE
+
+
+def test_graph_models_fail_closed_for_complex_features_vocabularies_and_partial_masks() -> (
+    None
+):
     batch = _graph_batch(case=False)
     with pytest.raises(TypeError, match="real-valued features"):
         LabelPropagationRecipe().fit_batch(

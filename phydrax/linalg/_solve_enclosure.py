@@ -926,6 +926,8 @@ def verify_linear_solve_enclosure(
             resources=resources,
         )
         replayed = _replay(source, receipt, resources)
+    except ExactProofResourceError:
+        raise
     except (ValueError, TypeError):
         return False
     return replayed is not None and _matches_replay(receipt, replayed, len(source.rhs))

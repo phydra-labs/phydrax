@@ -297,29 +297,25 @@ def solve_dense_transformed(
     raise TypeError("Transformed direct solves require prepared LU or Cholesky state.")
 
 
+def _lu_singular(matrix: Array, factor: Array, finite: Array, /) -> Array:
+    n = matrix.shape[-1]
+    if n == 0:
+        return ~finite
+    pivots = jnp.abs(jnp.diagonal(factor, axis1=-2, axis2=-1))
+    relative = jnp.asarray(jnp.finfo(matrix.real.dtype).eps * n, dtype=matrix.real.dtype)
+    threshold = relative * jnp.max(jnp.abs(matrix), axis=(-2, -1))
+    return ~finite | jnp.any(
+        ~jnp.isfinite(pivots) | (pivots <= threshold[..., None]), axis=-1
+    )
+
+
 def _prepare_lu(matrix: Array, batch_shape: tuple[int, ...], /) -> DenseLUState:
     size = matrix.shape[-1]
     count = prod(batch_shape) if batch_shape else 1
     flattened = matrix.reshape((count, size, size))
     factor, pivots = jax.vmap(jsp.linalg.lu_factor)(flattened)
-    real_dtype = matrix.real.dtype
     matrix_finite = jnp.all(jnp.isfinite(flattened), axis=(-2, -1))
-    if size == 0:
-        singular = ~matrix_finite
-    else:
-        diagonal = jnp.diagonal(factor, axis1=-2, axis2=-1)
-        scale = jnp.maximum(
-            jnp.max(jnp.abs(flattened), axis=(-2, -1)),
-            jnp.asarray(1.0, dtype=real_dtype),
-        )
-        threshold = (
-            jnp.asarray(jnp.finfo(real_dtype).eps, dtype=real_dtype)
-            * jnp.asarray(size, dtype=real_dtype)
-            * scale
-        )
-        singular = jnp.any(jnp.abs(diagonal) <= threshold[:, None], axis=-1) | (
-            ~matrix_finite
-        )
+    singular = _lu_singular(flattened, factor, matrix_finite)
     return DenseLUState(
         matrix=matrix,
         factor=factor.reshape(batch_shape + (size, size)),
@@ -525,22 +521,7 @@ def _prepare_mixed_precision_lu(
     factor, pivots = jax.vmap(jsp.linalg.lu_factor)(flattened)
     low_real_dtype = flattened.real.dtype
     low_nonfinite = jnp.any(~jnp.isfinite(flattened), axis=(-2, -1))
-    if size == 0:
-        singular = low_nonfinite
-    else:
-        diagonal = jnp.diagonal(factor, axis1=-2, axis2=-1)
-        scale = jnp.maximum(
-            jnp.max(jnp.abs(flattened), axis=(-2, -1)),
-            jnp.asarray(1.0, dtype=low_real_dtype),
-        )
-        threshold = (
-            jnp.asarray(jnp.finfo(low_real_dtype).eps, dtype=low_real_dtype)
-            * jnp.asarray(size, dtype=low_real_dtype)
-            * scale
-        )
-        singular = jnp.any(jnp.abs(diagonal) <= threshold[:, None], axis=-1) | (
-            low_nonfinite
-        )
+    singular = _lu_singular(flattened, factor, ~low_nonfinite)
 
     raw_condition = jax.vmap(_estimate_lu_condition_1norm)(factor, pivots, flattened)
     inf_low = jnp.asarray(jnp.inf, dtype=low_real_dtype)
@@ -1041,6 +1022,14 @@ def _solve_qr(
         condition_estimate=state.condition_estimate,
         singular_values=None,
     )
+
+
+def _square_qr_inverse_adjoint(state: DenseQRState, rhs: Array, /) -> Array:
+    """Coordinate dual of R⁻¹ Qᴴ W½ on the admitted full-rank square QR route."""
+    dual = state.q @ jsp.linalg.solve_triangular(state.r, rhs, trans="C", lower=False)
+    if state.square_root_weights is not None:
+        dual = state.square_root_weights.astype(dual.dtype) * dual
+    return dual
 
 
 def _solve_svd(

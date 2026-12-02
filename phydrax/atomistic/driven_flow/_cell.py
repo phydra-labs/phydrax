@@ -19,6 +19,7 @@ from phydrax.ein import contract
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
 from ..._trainable import NonTrainableState
+from ...algebraic._exact_integer import exact_integer_determinant, invert_unimodular
 from ...discretization import PeriodicCell
 from ...linalg import DenseLinearOperator, matrix_exponential_action
 from ...typing import checked
@@ -392,11 +393,15 @@ class GeneralizedKraynikReineltPlan(StrictModule, NonTrainableState):
     ) -> None:
         vectors = np.asarray(reference_vectors, dtype=np.float64)
         gradient = np.asarray(velocity_gradient, dtype=np.float64)
-        matrix = np.asarray(remap_matrix, dtype=np.int64)
+        raw_matrix = np.asarray(remap_matrix)
         recurrence = float(period)
         tolerance_ = float(tolerance)
         condition_limit = float(maximum_condition_number)
-        if vectors.shape != (3, 3) or gradient.shape != (3, 3) or matrix.shape != (3, 3):
+        if (
+            vectors.shape != (3, 3)
+            or gradient.shape != (3, 3)
+            or raw_matrix.shape != (3, 3)
+        ):
             raise ValueError("Generalized KR arrays must all have shape (3, 3).")
         if (
             not math.isfinite(condition_limit)
@@ -407,11 +412,14 @@ class GeneralizedKraynikReineltPlan(StrictModule, NonTrainableState):
                 "Generalized KR maximum_condition_number must cover the reference "
                 "lattice and not exceed the bounded value 16."
             )
-        determinant = round(float(np.linalg.det(matrix)))
-        if determinant not in (-1, 1) or not np.array_equal(
-            matrix @ np.rint(np.linalg.inv(matrix)).astype(np.int64),
-            np.eye(3, dtype=np.int64),
+        if not np.issubdtype(raw_matrix.dtype, np.integer):
+            raise TypeError("remap_matrix must contain integer coordinates.")
+        if np.any(raw_matrix < np.iinfo(np.int32).min) or np.any(
+            raw_matrix > np.iinfo(np.int32).max
         ):
+            raise ValueError("remap_matrix must fit the int32 execution coordinates.")
+        matrix = raw_matrix.astype(np.int64, copy=False)
+        if abs(exact_integer_determinant(matrix)) != 1:
             raise ValueError("remap_matrix must be an exactly unimodular integer matrix.")
         if not math.isfinite(recurrence) or recurrence <= 0.0:
             raise ValueError("KR period must be finite and positive.")
@@ -587,7 +595,7 @@ class PlanarKraynikReineltPlan(StrictModule, NonTrainableState):
         gradient = np.diag([rate, -rate, 0.0])
         period = math.log(float(eigenvalues[0])) / rate
         remap = np.eye(3, dtype=np.int64)
-        remap[:2, :2] = np.rint(np.linalg.inv(automorphism)).astype(np.int64)
+        remap[:2, :2] = invert_unimodular(automorphism).astype(np.int64)
         generalized = GeneralizedKraynikReineltPlan(
             vectors,
             gradient,

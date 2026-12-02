@@ -676,6 +676,77 @@ def _bounded_sag_intersection(
     )
 
 
+def _require_admissible_surface_rows(
+    kinds: tuple[SurfaceKind, ...],
+    routes: tuple[SurfaceInteraction, ...],
+    curvature: np.ndarray,
+    conic: np.ndarray,
+    coefficients: np.ndarray,
+    active_coefficients: np.ndarray,
+    aperture_radius: np.ndarray,
+    active_aperture: np.ndarray,
+    indices: np.ndarray,
+) -> None:
+    for index, (kind, route) in enumerate(zip(kinds, routes, strict=True)):
+        _require_surface_sag(
+            kind,
+            curvature[index],
+            conic[index],
+            coefficients[index],
+            active_coefficients[index],
+        )
+        if active_aperture[index] and kind != "plane":
+            radial_domain = (
+                1.0
+                - (1.0 + conic[index])
+                * curvature[index] ** 2
+                * aperture_radius[index] ** 2
+            )
+            if radial_domain < 0.0:
+                raise ValueError(
+                    "The clear aperture leaves the vertex-connected sag domain."
+                )
+        if route == "reflect" and indices[index + 1] != indices[index]:
+            raise ValueError(
+                "A reflective interaction must retain the incident refractive index."
+            )
+
+
+def _require_surface_sag(
+    kind: SurfaceKind,
+    curvature: np.float64,
+    conic: np.float64,
+    coefficients: np.ndarray,
+    active_coefficients: np.ndarray,
+) -> None:
+    match kind:
+        case "plane":
+            if (
+                curvature != 0.0
+                or conic != 0.0
+                or np.any(coefficients != 0.0)
+                or np.any(active_coefficients)
+            ):
+                raise ValueError("Plane rows must have exactly neutral sag data.")
+        case "sphere":
+            if curvature == 0.0:
+                raise ValueError("Sphere curvature must be nonzero.")
+            if conic != 0.0 or np.any(coefficients != 0.0) or np.any(active_coefficients):
+                raise ValueError(
+                    "Sphere rows must have exactly neutral conic/asphere data."
+                )
+        case "conic":
+            if np.any(coefficients != 0.0) or np.any(active_coefficients):
+                raise ValueError("Conic rows must have exactly neutral asphere data.")
+        case "even-asphere":
+            if not np.any(active_coefficients):
+                raise ValueError(
+                    "Even-asphere rows must declare at least one active coefficient."
+                )
+        case _:
+            assert_never(kind)
+
+
 class SequentialOpticsPlan(StrictModule, NonTrainableState):
     """Immutable fixed-layout prescription for one declared optical route.
 
@@ -838,56 +909,17 @@ class SequentialOpticsPlan(StrictModule, NonTrainableState):
         if np.any((~active_coefficients) & (coefficients != 0.0)):
             raise ValueError("Inactive even-asphere coefficients must be exactly zero.")
 
-        for index, (kind, route) in enumerate(zip(kinds, routes, strict=True)):
-            match kind:
-                case "plane":
-                    if (
-                        curvature[index] != 0.0
-                        or conic[index] != 0.0
-                        or np.any(coefficients[index] != 0.0)
-                        or np.any(active_coefficients[index])
-                    ):
-                        raise ValueError("Plane rows must have exactly neutral sag data.")
-                case "sphere":
-                    if curvature[index] == 0.0:
-                        raise ValueError("Sphere curvature must be nonzero.")
-                    if (
-                        conic[index] != 0.0
-                        or np.any(coefficients[index] != 0.0)
-                        or np.any(active_coefficients[index])
-                    ):
-                        raise ValueError(
-                            "Sphere rows must have exactly neutral conic/asphere data."
-                        )
-                case "conic":
-                    if np.any(coefficients[index] != 0.0) or np.any(
-                        active_coefficients[index]
-                    ):
-                        raise ValueError(
-                            "Conic rows must have exactly neutral asphere data."
-                        )
-                case "even-asphere":
-                    if not np.any(active_coefficients[index]):
-                        raise ValueError(
-                            "Even-asphere rows must declare at least one active coefficient."
-                        )
-                case _:
-                    assert_never(kind)
-            if active_aperture[index] and kind != "plane":
-                radial_domain = (
-                    1.0
-                    - (1.0 + conic[index])
-                    * curvature[index] ** 2
-                    * aperture_radius[index] ** 2
-                )
-                if radial_domain < 0.0:
-                    raise ValueError(
-                        "The clear aperture leaves the vertex-connected sag domain."
-                    )
-            if route == "reflect" and indices[index + 1] != indices[index]:
-                raise ValueError(
-                    "A reflective interaction must retain the incident refractive index."
-                )
+        _require_admissible_surface_rows(
+            kinds,
+            routes,
+            curvature,
+            conic,
+            coefficients,
+            active_coefficients,
+            aperture_radius,
+            active_aperture,
+            indices,
+        )
 
         self.frames = frame_tuple
         self.surface_kinds = kinds

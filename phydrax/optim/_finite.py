@@ -9,7 +9,7 @@ import math
 from collections.abc import Callable, Sequence
 from enum import IntEnum
 from numbers import Integral
-from typing import Any, TypeAlias
+from typing import Any, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax
@@ -100,7 +100,6 @@ class FiniteAxis(StrictModule):
         paths: list[str] = []
         payload_shapes: list[tuple[int, ...]] = []
         dtypes: list[str] = []
-        axis_size: int | None = None
         for path, raw in path_leaves:
             if isinstance(raw, (str, bytes)):
                 raise TypeError("FiniteAxis leaves must be numerical or boolean arrays.")
@@ -114,21 +113,18 @@ class FiniteAxis(StrictModule):
             leading = array.shape[0]
             if leading == 0:
                 raise ValueError("FiniteAxis candidate dimensions must be nonempty.")
-            if axis_size is None:
-                axis_size = leading
-            elif leading != axis_size:
+            if arrays and leading != arrays[0].shape[0]:
                 raise ValueError(
                     "Every FiniteAxis leaf must have the same leading candidate "
-                    f"dimension; {_path_name(path)} has {leading}, expected {axis_size}."
+                    f"dimension; {_path_name(path)} has {leading}, expected {arrays[0].shape[0]}."
                 )
             arrays.append(array)
             paths.append(_path_name(path))
             payload_shapes.append(tuple(array.shape[1:]))
             dtypes.append(str(array.dtype))
 
-        assert axis_size is not None
         self.values = tree_definition.unflatten(arrays)
-        self.size = axis_size
+        self.size = arrays[0].shape[0]
         self.tree_definition = tree_definition
         self.paths = tuple(paths)
         self.payload_shapes = tuple(payload_shapes)
@@ -815,6 +811,142 @@ def _search_finite_adaptive(
     )
 
 
+class _FiniteBatchState(NamedTuple):
+    scores: Array
+    valid: Array
+    indices: Array
+    landscape_scores: Array | None
+    landscape_valid: Array | None
+    landscape_evaluated: Array | None
+    attempted: Array
+    invalid: Array
+    overflow: Array
+
+
+@eqx.filter_jit
+def _advance_finite_batch(
+    evaluator: FiniteEvaluator,
+    space: FiniteProductSpace,
+    reducer: FiniteReducer,
+    current: _FiniteBatchState,
+    start: Array,
+    count: int,
+    /,
+) -> _FiniteBatchState:
+    capacity, objectives = current.scores.shape
+    indices = start + jnp.arange(count, dtype=jnp.int64)
+    points = jax.tree.map(jax.lax.stop_gradient, space._take_unchecked(indices))
+    batch_scores, declared_valid = jax.vmap(evaluator)(points)
+    batch_scores = batch_scores[:, None] if objectives == 1 else batch_scores
+    effective_valid = declared_valid & jnp.all(jnp.isfinite(batch_scores), axis=-1)
+    landscape_scores = current.landscape_scores
+    landscape_valid = current.landscape_valid
+    landscape_evaluated = current.landscape_evaluated
+    update = jax.lax.dynamic_update_slice_in_dim
+    if landscape_scores is not None:
+        landscape_scores = update(landscape_scores, batch_scores, start, axis=0)
+    if landscape_valid is not None:
+        landscape_valid = update(landscape_valid, effective_valid, start, axis=0)
+    if landscape_evaluated is not None:
+        landscape_evaluated = update(
+            landscape_evaluated, jnp.ones_like(effective_valid), start, axis=0
+        )
+    scores = jnp.concatenate((current.scores, batch_scores), axis=0)
+    valid = jnp.concatenate((current.valid, effective_valid), axis=0)
+    combined_indices = jnp.concatenate((current.indices, indices), axis=0)
+    overflow = current.overflow
+    if isinstance(reducer, (FiniteMinimum, FiniteTopK)):
+        scalar, valid, retained_indices = _stable_scalar_reduce(
+            scores[:, 0], valid, combined_indices, capacity
+        )
+        scores = scalar[:, None]
+    else:
+        scores, valid, retained_indices, batch_overflow = _pareto_reduce(
+            scores, valid, combined_indices, capacity
+        )
+        overflow = overflow | batch_overflow
+    return _FiniteBatchState(
+        scores,
+        valid,
+        retained_indices,
+        landscape_scores,
+        landscape_valid,
+        landscape_evaluated,
+        current.attempted + count,
+        current.invalid + jnp.sum(~effective_valid, dtype=jnp.int64),
+        overflow,
+    )
+
+
+def _run_finite_batches(
+    evaluator: FiniteEvaluator,
+    space: FiniteProductSpace,
+    reducer: FiniteReducer,
+    state: _FiniteBatchState,
+    batch_size: int,
+    session: IterationSession | None,
+    scope: IterationScope,
+    /,
+) -> tuple[_FiniteBatchState, int, bool]:
+    if session is None:
+        full_batches, tail = divmod(space.size, batch_size)
+
+        def step(ordinal: Array, current: _FiniteBatchState) -> _FiniteBatchState:
+            return _advance_finite_batch(
+                evaluator, space, reducer, current, ordinal * batch_size, batch_size
+            )
+
+        state = jax.lax.fori_loop(
+            jnp.asarray(0, dtype=jnp.int64),
+            jnp.asarray(full_batches, dtype=jnp.int64),
+            step,
+            state,
+        )
+        if tail:
+            start = jnp.asarray(full_batches * batch_size, dtype=jnp.int64)
+            state = _advance_finite_batch(evaluator, space, reducer, state, start, tail)
+        return state, full_batches + (tail != 0), False
+
+    stopped = session.emit(
+        scope,
+        _finite_search_record(
+            IterationPhase.START,
+            0,
+            FiniteSearchIterationMetrics(0, 0, 0, space.size, False),
+        ),
+    )
+    ordinal = 0
+    for start_index in range(0, space.size, batch_size):
+        if stopped:
+            break
+        stop = min(start_index + batch_size, space.size)
+        state = _advance_finite_batch(
+            evaluator,
+            space,
+            reducer,
+            state,
+            jnp.asarray(start_index, dtype=jnp.int64),
+            stop - start_index,
+        )
+        ordinal += 1
+        stopped = session.emit(
+            scope,
+            _finite_search_record(
+                IterationPhase.COMMIT,
+                ordinal,
+                FiniteSearchIterationMetrics(
+                    state.attempted,
+                    state.invalid,
+                    jnp.sum(state.valid, dtype=jnp.int32),
+                    space.size,
+                    stop == space.size,
+                ),
+                committed=True,
+            ),
+        )
+    return state, ordinal, stopped
+
+
 def search_finite(
     evaluator: FiniteEvaluator,
     space: FiniteProductSpace,
@@ -894,106 +1026,35 @@ def search_finite(
             "Finite landscape exceeds its explicit entry or byte storage budget."
         )
 
-    retained_scores = jnp.full((capacity, objectives), jnp.nan, dtype=score_spec.dtype)
-    retained_valid = jnp.zeros((capacity,), dtype=jnp.bool_)
-    retained_indices = jnp.full((capacity,), -1, dtype=jnp.int64)
-    landscape_scores = (
+    state = _FiniteBatchState(
+        jnp.full((capacity, objectives), jnp.nan, dtype=score_spec.dtype),
+        jnp.zeros((capacity,), dtype=jnp.bool_),
+        jnp.full((capacity,), -1, dtype=jnp.int64),
         jnp.full((space.size, objectives), jnp.nan, dtype=score_spec.dtype)
         if landscape_.retain
-        else None
+        else None,
+        jnp.zeros((space.size,), dtype=jnp.bool_) if landscape_.retain else None,
+        jnp.zeros((space.size,), dtype=jnp.bool_) if landscape_.retain else None,
+        jnp.asarray(0, dtype=jnp.int64),
+        jnp.asarray(0, dtype=jnp.int64),
+        jnp.asarray(False),
     )
-    landscape_valid = (
-        jnp.zeros((space.size,), dtype=jnp.bool_) if landscape_.retain else None
-    )
-    landscape_evaluated = (
-        jnp.zeros((space.size,), dtype=jnp.bool_) if landscape_.retain else None
-    )
-    attempted = jnp.asarray(0, dtype=jnp.int64)
-    invalid = jnp.asarray(0, dtype=jnp.int64)
-    overflow = jnp.asarray(False)
-    stopped = False
     batch_size = search_.effective_batch_size(space.size)
     scope, _ = _finite_search_scope("segment", host_stop=True)
-    batch_ordinal = 0
-    if session is not None:
-        stopped = session.emit(
-            scope,
-            _finite_search_record(
-                IterationPhase.START,
-                batch_ordinal,
-                FiniteSearchIterationMetrics(0, 0, 0, space.size, False),
-            ),
-        )
-
-    @eqx.filter_jit
-    def evaluate_batch(indices: Array) -> tuple[Array, Array]:
-        points = space._take_unchecked(indices)
-        points = jax.tree_util.tree_map(jax.lax.stop_gradient, points)
-        return jax.vmap(evaluator)(points)
-
-    for start in range(0, space.size, batch_size):
-        if stopped:
-            break
-        stop = min(start + batch_size, space.size)
-        indices = jnp.arange(start, stop, dtype=jnp.int64)
-        batch_scores, declared_valid = evaluate_batch(indices)
-        batch_scores = batch_scores[:, None] if objectives == 1 else batch_scores
-        effective_valid = declared_valid & jnp.all(jnp.isfinite(batch_scores), axis=-1)
-        attempted = attempted + jnp.asarray(stop - start, dtype=jnp.int64)
-        invalid = invalid + jnp.sum(~effective_valid, dtype=jnp.int64)
-        if landscape_.retain:
-            if (
-                landscape_scores is None
-                or landscape_valid is None
-                or landscape_evaluated is None
-            ):
-                raise RuntimeError("Retained finite landscape storage was not prepared.")
-            landscape_scores = landscape_scores.at[start:stop].set(batch_scores)
-            landscape_valid = landscape_valid.at[start:stop].set(effective_valid)
-            landscape_evaluated = landscape_evaluated.at[start:stop].set(True)
-        combined_scores = jnp.concatenate((retained_scores, batch_scores), axis=0)
-        combined_valid = jnp.concatenate((retained_valid, effective_valid), axis=0)
-        combined_indices = jnp.concatenate((retained_indices, indices), axis=0)
-        if isinstance(reducer_, (FiniteMinimum, FiniteTopK)):
-            scalar, retained_valid, retained_indices = _stable_scalar_reduce(
-                combined_scores[:, 0],
-                combined_valid,
-                combined_indices,
-                capacity,
-            )
-            retained_scores = scalar[:, None]
-        else:
-            (
-                retained_scores,
-                retained_valid,
-                retained_indices,
-                batch_overflow,
-            ) = _pareto_reduce(
-                combined_scores,
-                combined_valid,
-                combined_indices,
-                capacity,
-            )
-            overflow = overflow | batch_overflow
-        batch_ordinal += 1
-        if session is not None:
-            stopped = session.emit(
-                scope,
-                _finite_search_record(
-                    IterationPhase.COMMIT,
-                    batch_ordinal,
-                    FiniteSearchIterationMetrics(
-                        attempted,
-                        invalid,
-                        jnp.sum(retained_valid, dtype=jnp.int32),
-                        space.size,
-                        stop == space.size,
-                    ),
-                    committed=True,
-                ),
-            )
-            if stopped:
-                break
+    state, batch_ordinal, stopped = _run_finite_batches(
+        evaluator, space, reducer_, state, batch_size, session, scope
+    )
+    (
+        retained_scores,
+        retained_valid,
+        retained_indices,
+        landscape_scores,
+        landscape_valid,
+        landscape_evaluated,
+        attempted,
+        invalid,
+        overflow,
+    ) = state
 
     any_valid = jnp.any(retained_valid)
     status = jnp.where(

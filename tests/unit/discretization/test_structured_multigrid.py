@@ -29,7 +29,7 @@ def _field_space(grid: PreparedTensorGrid, name: str) -> ArraySpace:
     return space
 
 
-def test_structured_multigrid_scenario_1() -> None:
+def test_cell_restriction_is_conservative_and_both_transfers_preserve_constants() -> None:
     fine = _cell_grid(16, dimension=2)
     coarse = _cell_grid(8, dimension=2)
     transfer = phx.discretization.StructuredTransferPlan(fine, coarse)
@@ -51,6 +51,9 @@ def test_structured_multigrid_scenario_1() -> None:
         atol=2e-12,
     )
     np.testing.assert_allclose(prolonged_constant, 1.0, rtol=0.0, atol=1e-14)
+
+
+def test_nodal_transfer_injects_nested_nodes_and_linearly_interpolates() -> None:
     fine = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformAxisSpec(17),),
         axis_names=("x",),
@@ -81,6 +84,9 @@ def test_structured_multigrid_scenario_1() -> None:
         rtol=0.0,
         atol=2e-14,
     )
+
+
+def test_structured_v_cycle_has_resolution_independent_convergence_factor() -> None:
     factors = []
     for points in (32, 64, 128):
         multigrid = _prepared_multigrid(points)
@@ -118,7 +124,9 @@ def _prepared_multigrid(
     ).prepare()
 
 
-def test_structured_multigrid_scenario_2() -> None:
+def test_variable_coefficient_two_dimensional_hierarchy_is_jittable_and_contracts_residual() -> (
+    None
+):
     grid = _cell_grid(32, dimension=2)
     x = grid.axes[0].nodes[:, None]
     coefficient = jnp.where(x < 0.5, 1.0, 20.0)
@@ -144,6 +152,9 @@ def test_structured_multigrid_scenario_2() -> None:
 
     assert len(multigrid.grids) >= 3
     assert after < 0.35 * before
+
+
+def test_all_neumann_coarse_pseudoinverse_handles_compatible_nullspace_rhs() -> None:
     grid = _cell_grid(64)
     diffusion = phx.discretization.ConservativeDiffusionPlan(grid).prepare(1.0)
     multigrid = phx.discretization.StructuredMultigridPlan(

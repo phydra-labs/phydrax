@@ -99,7 +99,7 @@ def _matrix_free_generalized_problem(
     )
 
 
-def test_linalg_self_adjoint_spectrum_scenario_1() -> None:
+def test_self_adjoint_spectrum_reuses_dense_state_and_refreshes_numeric_values() -> None:
     matrix = jnp.asarray(
         [
             [2.0, 0.4, 0.0, 0.0],
@@ -148,6 +148,9 @@ def test_linalg_self_adjoint_spectrum_scenario_1() -> None:
                 )
             ),
         )
+
+
+def test_generalized_spectrum_honors_declared_pairing_and_metric() -> None:
     pairing_weights = jnp.asarray([2.0, 3.0, 5.0, 7.0])
     space = la.ArraySpace(
         (4,),
@@ -196,6 +199,9 @@ def test_linalg_self_adjoint_spectrum_scenario_1() -> None:
         jnp.eye(4),
         atol=1e-12,
     )
+
+
+def test_spectrum_planning_rejects_constraints_and_resource_overflow() -> None:
     diagonal = jnp.asarray([1.0, 2.0, 4.0, 8.0])
     operator = la.DiagonalLinearOperator(
         diagonal,
@@ -220,7 +226,7 @@ def test_linalg_self_adjoint_spectrum_scenario_1() -> None:
         )
 
 
-def test_linalg_self_adjoint_spectrum_scenario_2() -> None:
+def test_projector_is_basis_invariant_for_repeated_internal_eigenvalues() -> None:
     matrix = jnp.diag(jnp.asarray([1.0, 1.0, 4.0, 7.0]))
     spectrum = eigen.prepare_self_adjoint_spectrum(_standard_problem(matrix))
     selection = eigen.SpectralSelection.real_below(
@@ -252,6 +258,9 @@ def test_linalg_self_adjoint_spectrum_scenario_2() -> None:
     assert jnp.allclose(subspace.projector, jnp.diag(jnp.asarray([1.0, 1.0, 0.0, 0.0])))
     assert jnp.allclose(rotated.projector, subspace.projector, atol=1e-12)
     assert subspace.diagnostics.idempotence_error < 1e-12
+
+
+def test_subspace_reports_dimension_boundary_and_external_gap_failures() -> None:
     spectrum = eigen.prepare_self_adjoint_spectrum(
         _standard_problem(jnp.diag(jnp.asarray([1.0, 1.0, 4.0, 7.0])))
     )
@@ -279,6 +288,11 @@ def test_linalg_self_adjoint_spectrum_scenario_2() -> None:
         int(eigen.SelfAdjointSpectralSubspaceStatus.BOUNDARY_UNRESOLVED),
         int(eigen.SelfAdjointSpectralSubspaceStatus.CLUSTER_NOT_ISOLATED),
     )
+
+
+def test_batched_dense_eigen_lifecycle_handles_standard_generalized_and_complex_cases() -> (
+    None
+):
     standard_matrices = jnp.asarray(
         [
             [[1.0, 0.2, 0.0], [0.2, 3.0, 0.1], [0.0, 0.1, 6.0]],

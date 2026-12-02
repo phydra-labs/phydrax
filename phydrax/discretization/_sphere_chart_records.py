@@ -225,6 +225,195 @@ class PreparedSphereChartOccurrence(NamedTuple):
     coverage_status: str
 
 
+def _require_sphere_chart_endpoint_evidence(
+    self: PreparedSphereChartDeformation,
+    source_mesh: CellMesh,
+    target_mesh: CellMesh,
+    source_geometry: CellGeometrySpec,
+    target_geometry: CellGeometrySpec,
+    /,
+) -> None:
+    for atlas, mesh, geometry in (
+        (self.source_atlas, source_mesh, source_geometry),
+        (self.target_atlas, target_mesh, target_geometry),
+    ):
+        if atlas.domain_id != self.domain_id:
+            raise ValueError("Sphere material atlas changes its retained source domain.")
+        atlas.require_bound(mesh, geometry)
+    for mesh, geometry, validity, embedding, fidelity, atlas in (
+        (
+            source_mesh,
+            source_geometry,
+            self.source_validity,
+            self.source_embedding,
+            self.source_fidelity_certificate,
+            self.source_atlas,
+        ),
+        (
+            target_mesh,
+            target_geometry,
+            self.target_validity,
+            self.target_embedding,
+            self.target_fidelity_certificate,
+            self.target_atlas,
+        ),
+    ):
+        validity.require_bound(geometry, mesh=mesh)
+        embedding.binding.require(mesh, geometry)
+        fidelity.binding.require(mesh, geometry, atlas.source_profile)
+        if embedding.status != "certified" or fidelity.status != "certified":
+            raise ValueError(
+                "Sphere deformation requires certified embedding and source fidelity."
+            )
+    for values in (
+        self.source_fidelity_bounds,
+        self.target_fidelity_bounds,
+        self.source_cell_measures,
+        self.target_cell_measures,
+        self.source_measure_errors,
+        self.target_measure_errors,
+    ):
+        host = np.asarray(values, dtype=np.float64)
+        if not np.all(np.isfinite(host)) or np.any(host < 0.0):
+            raise ValueError(
+                "Sphere fidelity and measure evidence must be finite and nonnegative."
+            )
+    if (
+        not np.isfinite(self.maximum_displacement_bound)
+        or self.maximum_displacement_bound < 0.0
+    ):
+        raise ValueError("Sphere displacement bound must be finite and nonnegative.")
+    if (
+        max(piece.displacement_bound for piece in self.pieces)
+        > self.maximum_displacement_bound
+    ):
+        raise ValueError(
+            "Sphere deformation bound is smaller than a piecewise displacement."
+        )
+
+
+def _require_sphere_chart_piece_coverage(
+    self: PreparedSphereChartDeformation, source_mesh: CellMesh, target_mesh: CellMesh, /
+) -> None:
+    source_ids = tuple(
+        int(identifier)
+        for block in source_mesh.blocks
+        for identifier in np.asarray(block.global_ids, dtype=np.int64)
+    )
+    target_ids = tuple(
+        int(identifier)
+        for block in target_mesh.blocks
+        for identifier in np.asarray(block.global_ids, dtype=np.int64)
+    )
+    source_coverage = [Fraction(0) for _ in source_ids]
+    target_coverage = [Fraction(0) for _ in target_ids]
+    source_atlas_ids = np.asarray(self.source_atlas.cell_global_ids, dtype=np.int64)
+    target_atlas_ids = np.asarray(self.target_atlas.cell_global_ids, dtype=np.int64)
+    source_atlas_rows = np.asarray(self.source_atlas.physical_rows, dtype=np.int64)
+    target_atlas_rows = np.asarray(self.target_atlas.physical_rows, dtype=np.int64)
+    source_triangles: dict[int, list[_Triangle]] = {}
+    target_triangles: dict[int, list[_Triangle]] = {}
+    seen_piece_ids: set[str] = set()
+    for piece in self.pieces:
+        if (
+            not 0 <= piece.source_row < len(source_ids)
+            or not 0 <= piece.target_row < len(target_ids)
+            or not 0 <= piece.source_atlas_row < len(source_atlas_ids)
+            or not 0 <= piece.target_atlas_row < len(target_atlas_ids)
+            or int(source_ids[piece.source_row]) != piece.source_cell_global_id
+            or int(target_ids[piece.target_row]) != piece.target_cell_global_id
+            or int(source_atlas_ids[piece.source_atlas_row])
+            != piece.source_cell_global_id
+            or int(target_atlas_ids[piece.target_atlas_row])
+            != piece.target_cell_global_id
+            or int(source_atlas_rows[piece.source_atlas_row]) != piece.source_row
+            or int(target_atlas_rows[piece.target_atlas_row]) != piece.target_row
+            or piece.piece_id in seen_piece_ids
+        ):
+            raise ValueError(
+                "Sphere material piece changes or duplicates physical cell identity."
+            )
+        seen_piece_ids.add(piece.piece_id)
+        projective = piece.projective_map
+        if (
+            projective.source_atlas_id != self.source_atlas.atlas_id
+            or projective.target_atlas_id != self.target_atlas.atlas_id
+            or projective.source_cell_global_id != piece.source_cell_global_id
+            or projective.target_cell_global_id != piece.target_cell_global_id
+            or projective.geometry_entity_id != piece.geometry_entity_id
+            or projective.occurrence_path != piece.occurrence_path
+            or not projective.orientation_ratio
+        ):
+            raise ValueError(
+                "Sphere projective map changes atlas or source occurrence identity."
+            )
+        bounds = piece.projective_bounds
+        for lower, upper in (
+            (bounds.denominator_lower, bounds.denominator_upper),
+            (bounds.jacobian_lower, bounds.jacobian_upper),
+        ):
+            if lower <= 0 <= upper:
+                raise ValueError(
+                    "Sphere projective map is singular on a retained overlap piece."
+                )
+        mapped = _map_triangle(projective, piece.exact_source_reference_vertices)
+        if mapped != piece.exact_target_reference_vertices:
+            raise ValueError(
+                "Sphere projective map changes its exact target reference triangle."
+            )
+        source_triangle = piece.exact_source_reference_vertices
+        target_triangle = piece.exact_target_reference_vertices
+        if any(
+            not _inside_reference(point) for point in (*source_triangle, *target_triangle)
+        ):
+            raise ValueError("Sphere material piece leaves a reference simplex.")
+        source_area = abs(_signed_area(source_triangle))
+        target_area = abs(_signed_area(target_triangle))
+        if (
+            not source_area
+            or not target_area
+            or source_area != piece.source_reference_area
+            or target_area != piece.target_reference_area
+            or not np.isfinite(piece.displacement_bound)
+            or piece.displacement_bound < 0.0
+            or not piece.native_clip_id
+            or not piece.native_boundary_labels
+            or any(label < 0 for label in piece.native_boundary_labels)
+            or piece.native_polygon_vertex_indices[0] != 0
+            or piece.native_polygon_vertex_indices[2]
+            != piece.native_polygon_vertex_indices[1] + 1
+            or not 1
+            <= piece.native_polygon_vertex_indices[1]
+            < len(piece.native_boundary_labels)
+        ):
+            raise ValueError(
+                "Sphere material piece has invalid exact measures, clipping ancestry, or displacement."
+            )
+        source_triangles.setdefault(piece.source_row, []).append(source_triangle)
+        target_triangles.setdefault(piece.target_row, []).append(target_triangle)
+        source_coverage[piece.source_row] += source_area
+        target_coverage[piece.target_row] += target_area
+    for groups in (source_triangles, target_triangles):
+        for triangles in groups.values():
+            for first in range(len(triangles)):
+                for second in range(first + 1, len(triangles)):
+                    if _triangle_intersection_area(triangles[first], triangles[second]):
+                        raise ValueError(
+                            "Sphere material pieces overlap in a reference cell."
+                        )
+    if (
+        tuple(source_coverage) != self.source_reference_coverage
+        or tuple(target_coverage) != self.target_reference_coverage
+    ):
+        raise ValueError(
+            "Sphere reference coverage bank disagrees with its exact pieces."
+        )
+    if any(value != Fraction(1, 2) for value in (*source_coverage, *target_coverage)):
+        raise ValueError(
+            "Sphere material pieces do not completely cover every reference cell."
+        )
+
+
 class PreparedSphereChartDeformation(StrictModule, NonTrainableState):
     """Exact full-sphere material overlap and endpoint-bound map deformation."""
 
@@ -338,126 +527,7 @@ class PreparedSphereChartDeformation(StrictModule, NonTrainableState):
             raise ValueError(
                 "Sphere deformation requires exact material pieces and occurrences."
             )
-        source_ids = tuple(
-            int(identifier)
-            for block in source_mesh.blocks
-            for identifier in np.asarray(block.global_ids, dtype=np.int64)
-        )
-        target_ids = tuple(
-            int(identifier)
-            for block in target_mesh.blocks
-            for identifier in np.asarray(block.global_ids, dtype=np.int64)
-        )
-        source_coverage = [Fraction(0) for _ in source_ids]
-        target_coverage = [Fraction(0) for _ in target_ids]
-        source_atlas_ids = np.asarray(self.source_atlas.cell_global_ids, dtype=np.int64)
-        target_atlas_ids = np.asarray(self.target_atlas.cell_global_ids, dtype=np.int64)
-        source_atlas_rows = np.asarray(self.source_atlas.physical_rows, dtype=np.int64)
-        target_atlas_rows = np.asarray(self.target_atlas.physical_rows, dtype=np.int64)
-        source_triangles: dict[int, list[_Triangle]] = {}
-        target_triangles: dict[int, list[_Triangle]] = {}
-        seen_piece_ids: set[str] = set()
-        for piece in self.pieces:
-            if (
-                not 0 <= piece.source_row < len(source_ids)
-                or not 0 <= piece.target_row < len(target_ids)
-                or not 0 <= piece.source_atlas_row < len(source_atlas_ids)
-                or not 0 <= piece.target_atlas_row < len(target_atlas_ids)
-                or int(source_ids[piece.source_row]) != piece.source_cell_global_id
-                or int(target_ids[piece.target_row]) != piece.target_cell_global_id
-                or int(source_atlas_ids[piece.source_atlas_row])
-                != piece.source_cell_global_id
-                or int(target_atlas_ids[piece.target_atlas_row])
-                != piece.target_cell_global_id
-                or int(source_atlas_rows[piece.source_atlas_row]) != piece.source_row
-                or int(target_atlas_rows[piece.target_atlas_row]) != piece.target_row
-                or piece.piece_id in seen_piece_ids
-            ):
-                raise ValueError(
-                    "Sphere material piece changes or duplicates physical cell identity."
-                )
-            seen_piece_ids.add(piece.piece_id)
-            projective = piece.projective_map
-            if (
-                projective.source_atlas_id != self.source_atlas.atlas_id
-                or projective.target_atlas_id != self.target_atlas.atlas_id
-                or projective.source_cell_global_id != piece.source_cell_global_id
-                or projective.target_cell_global_id != piece.target_cell_global_id
-                or projective.geometry_entity_id != piece.geometry_entity_id
-                or projective.occurrence_path != piece.occurrence_path
-                or not projective.orientation_ratio
-            ):
-                raise ValueError(
-                    "Sphere projective map changes atlas or source occurrence identity."
-                )
-            bounds = piece.projective_bounds
-            for lower, upper in (
-                (bounds.denominator_lower, bounds.denominator_upper),
-                (bounds.jacobian_lower, bounds.jacobian_upper),
-            ):
-                if lower <= 0 <= upper:
-                    raise ValueError(
-                        "Sphere projective map is singular on a retained overlap piece."
-                    )
-            mapped = _map_triangle(projective, piece.exact_source_reference_vertices)
-            if mapped != piece.exact_target_reference_vertices:
-                raise ValueError(
-                    "Sphere projective map changes its exact target reference triangle."
-                )
-            source_triangle = piece.exact_source_reference_vertices
-            target_triangle = piece.exact_target_reference_vertices
-            if any(
-                not _inside_reference(point)
-                for point in (*source_triangle, *target_triangle)
-            ):
-                raise ValueError("Sphere material piece leaves a reference simplex.")
-            source_area = abs(_signed_area(source_triangle))
-            target_area = abs(_signed_area(target_triangle))
-            if (
-                not source_area
-                or not target_area
-                or source_area != piece.source_reference_area
-                or target_area != piece.target_reference_area
-                or not np.isfinite(piece.displacement_bound)
-                or piece.displacement_bound < 0.0
-                or not piece.native_clip_id
-                or not piece.native_boundary_labels
-                or any(label < 0 for label in piece.native_boundary_labels)
-                or piece.native_polygon_vertex_indices[0] != 0
-                or piece.native_polygon_vertex_indices[2]
-                != piece.native_polygon_vertex_indices[1] + 1
-                or not 1
-                <= piece.native_polygon_vertex_indices[1]
-                < len(piece.native_boundary_labels)
-            ):
-                raise ValueError(
-                    "Sphere material piece has invalid exact measures, clipping ancestry, or displacement."
-                )
-            source_triangles.setdefault(piece.source_row, []).append(source_triangle)
-            target_triangles.setdefault(piece.target_row, []).append(target_triangle)
-            source_coverage[piece.source_row] += source_area
-            target_coverage[piece.target_row] += target_area
-        for groups in (source_triangles, target_triangles):
-            for triangles in groups.values():
-                for first in range(len(triangles)):
-                    for second in range(first + 1, len(triangles)):
-                        if _triangle_intersection_area(
-                            triangles[first], triangles[second]
-                        ):
-                            raise ValueError(
-                                "Sphere material pieces overlap in a reference cell."
-                            )
-        if (
-            tuple(source_coverage) != self.source_reference_coverage
-            or tuple(target_coverage) != self.target_reference_coverage
-        ):
-            raise ValueError(
-                "Sphere reference coverage bank disagrees with its exact pieces."
-            )
-        if any(value != Fraction(1, 2) for value in (*source_coverage, *target_coverage)):
-            raise ValueError(
-                "Sphere material pieces do not completely cover every reference cell."
-            )
+        _require_sphere_chart_piece_coverage(self, source_mesh, target_mesh)
         occurrence_piece_indices: set[int] = set()
         for occurrence in self.occurrences:
             indices = occurrence.piece_indices
@@ -503,65 +573,9 @@ class PreparedSphereChartDeformation(StrictModule, NonTrainableState):
             raise ValueError(
                 "Sphere material atlases do not certify complete full-sphere coverage."
             )
-        for atlas, mesh, geometry in (
-            (self.source_atlas, source_mesh, source_geometry),
-            (self.target_atlas, target_mesh, target_geometry),
-        ):
-            if atlas.domain_id != self.domain_id:
-                raise ValueError(
-                    "Sphere material atlas changes its retained source domain."
-                )
-            atlas.require_bound(mesh, geometry)
-        for mesh, geometry, validity, embedding, fidelity, atlas in (
-            (
-                source_mesh,
-                source_geometry,
-                self.source_validity,
-                self.source_embedding,
-                self.source_fidelity_certificate,
-                self.source_atlas,
-            ),
-            (
-                target_mesh,
-                target_geometry,
-                self.target_validity,
-                self.target_embedding,
-                self.target_fidelity_certificate,
-                self.target_atlas,
-            ),
-        ):
-            validity.require_bound(geometry, mesh=mesh)
-            embedding.binding.require(mesh, geometry)
-            fidelity.binding.require(mesh, geometry, atlas.source_profile)
-            if embedding.status != "certified" or fidelity.status != "certified":
-                raise ValueError(
-                    "Sphere deformation requires certified embedding and source fidelity."
-                )
-        for values in (
-            self.source_fidelity_bounds,
-            self.target_fidelity_bounds,
-            self.source_cell_measures,
-            self.target_cell_measures,
-            self.source_measure_errors,
-            self.target_measure_errors,
-        ):
-            host = np.asarray(values, dtype=np.float64)
-            if not np.all(np.isfinite(host)) or np.any(host < 0.0):
-                raise ValueError(
-                    "Sphere fidelity and measure evidence must be finite and nonnegative."
-                )
-        if (
-            not np.isfinite(self.maximum_displacement_bound)
-            or self.maximum_displacement_bound < 0.0
-        ):
-            raise ValueError("Sphere displacement bound must be finite and nonnegative.")
-        if (
-            max(piece.displacement_bound for piece in self.pieces)
-            > self.maximum_displacement_bound
-        ):
-            raise ValueError(
-                "Sphere deformation bound is smaller than a piecewise displacement."
-            )
+        _require_sphere_chart_endpoint_evidence(
+            self, source_mesh, target_mesh, source_geometry, target_geometry
+        )
         self.source_geometry.resolve(source_mesh)
         self.target_geometry.resolve(target_mesh)
         expected = canonical_fingerprint(

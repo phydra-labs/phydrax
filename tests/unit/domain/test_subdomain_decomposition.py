@@ -24,7 +24,7 @@ def _batch(domain: Any, count: Any = 9) -> Any:
     )
 
 
-def test_subdomain_decomposition_scenario_1() -> None:
+def test_cartesian_cover_has_exact_local_domains_pairing_and_audit() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     cover = phx.domain.cartesian_subdomain_cover(
         domain,
@@ -58,6 +58,9 @@ def test_subdomain_decomposition_scenario_1() -> None:
         (middle.start, middle.end),
         (1.0 / 3.0 - 1.0 / 15.0, 2.0 / 3.0 + 1.0 / 15.0),
     )
+
+
+def test_cartesian_cover_splits_one_scalar_factor_in_a_product_domain() -> None:
     space = phx.domain.Interval1d(-1.0, 1.0)
     time = phx.domain.TimeInterval(0.0, 1.0)
     domain = space @ time
@@ -90,6 +93,9 @@ def test_subdomain_decomposition_scenario_1() -> None:
         pairing.trace(family.fields[1], side="right")(batch).data,
         0.5,
     )
+
+
+def test_normalized_coordinate_is_unclipped_and_broken_field_is_side_aware() -> None:
     domain = phx.domain.Interval1d(-2.0, 2.0)
     cover = phx.domain.cartesian_subdomain_cover(domain, "x", 2)
     left, right = cover.patches

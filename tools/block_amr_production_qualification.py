@@ -100,24 +100,13 @@ def _cut_plan(level_set: Any = _static_plane, field_id: Any = "production-plane"
     )
 
 
-def qualify() -> dict[str, object]:
-    topology = _topology()
-    hierarchy = phx.discretization.canonicalize_patch_hierarchy(topology)
-    resource = _resources().preflight(
-        hierarchy,
-        physical_component_count=5,
-        dtype=np.float64,
-    )
-    mapped = phx.discretization.CanonicalMappedGeometryPlan(
-        topology,
-        phx.discretization.PatchCoordinateMapSet(
-            lambda point, time, args: (1.0 + 0.02 * time) * point,
-            "production-dilation",
-        ),
-        quadrature_order=3,
-        tolerance=2.0e-6,
-    ).evaluate(0.25, revision=1)
-    cut = _cut_plan().prepare()
+def _qualify_slab_sampling(
+    topology: phx.discretization.VariablePatchHierarchyTopology, /
+) -> tuple[
+    phx.discretization.MultivaluedCutCellComplex,
+    phx.discretization.MultivaluedCutCell2DComplex,
+    phx.discretization.PreparedAdaptiveImplicitSampling,
+]:
     multivalued_body = phx.discretization.EmbeddedLevelSetBody(
         lambda points, time, args: (points[:, 0] - 0.3) * (points[:, 0] - 0.7),
         "production-slab",
@@ -168,20 +157,76 @@ def qualify() -> dict[str, object]:
         ),
         maximum_depth=3,
     ).prepare()
+    return multivalued, multivalued_2d, adaptive
 
-    mortar_maps = phx.discretization.PatchCoordinateMapSet(
-        lambda point, time, args: point,
-        "production-mortar-identity",
+
+def _qualify_moving_topology() -> tuple[
+    phx.solver.MovingCutCellStepResult, phx.solver.LocalizedMovingCutCellResult
+]:
+    moving_plan = _cut_plan(_moving_plane, "production-moving-plane")
+    moving = phx.solver.MovingMultivaluedCutCellPlan(
+        moving_plan,
+        tolerance=2.0e-7,
     )
-    mortar = phx.discretization.MappedMortarPlan(
-        "left",
-        "right",
-        lambda parameter, time, args: jnp.asarray((0.5, parameter[0])),
-        lambda parameter, time, args: jnp.asarray((0.5, parameter[0])),
-        lambda parameter, time, args: jnp.asarray((0.5, parameter[0])),
-        ((0.0, 1.0),),
-    ).prepare(mortar_maps)
+    moving_result = moving.advance(
+        moving.initialize(jnp.asarray(2.0), 0.0),
+        1.0,
+        jnp.asarray(2.0),
+    )
 
+    def oscillating_plane(points: Any, time: Any, args: Any) -> Any:
+        del args
+        return points[:, 0] - (0.5 - 2.8 * (time - 0.5) ** 2)
+
+    localized_plan = _cut_plan(oscillating_plane, "production-oscillating-plane")
+    localized_moving = phx.solver.MovingMultivaluedCutCellPlan(
+        localized_plan,
+        tolerance=3.0e-7,
+    )
+    localized_result = localized_moving.advance_localized(
+        localized_moving.initialize(jnp.asarray(2.0), 0.0),
+        1.0,
+        jnp.asarray(2.0),
+        phx.solver.MovingTopologyLocalizationPlan(
+            probe_count=16,
+            bisection_iterations=18,
+            minimum_event_separation=1.0e-3,
+        ),
+    )
+    return moving_result, localized_result
+
+
+def _qualify_cold_restart() -> bool:
+    checkpoint_state = phx.solver.MovingMultivaluedCutCellPlan(_cut_plan()).initialize(
+        jnp.asarray(((2.0, 3.0),)), 0.25
+    )
+    with TemporaryDirectory() as directory:
+        checkpoint_path = Path(directory) / "checkpoint"
+        checkpoint_plan = phx.solver.MultivaluedBlockAMRCheckpointPlan(
+            _cut_plan(),
+            ("first", "second"),
+        )
+        written = phx.solver.write_multivalued_block_amr_checkpoint(
+            checkpoint_path,
+            checkpoint_plan,
+            checkpoint_state,
+        )
+        restored = phx.solver.read_multivalued_block_amr_checkpoint(
+            checkpoint_path,
+            phx.solver.CutCellRestartRegistry(
+                {"production-identity-map": _identity},
+                {"production-plane": _static_plane},
+            ),
+        )
+        checkpoint_exact = restored.payload_id == written.payload_id and bool(
+            jnp.array_equal(restored.state.content, checkpoint_state.content)
+        )
+    return checkpoint_exact
+
+
+def _qualify_stationary_cut_cell(
+    cut: phx.discretization.MultivaluedCutCellComplex, /
+) -> phx.solver.FiniteVolumeAdvanceResult:
     system = phx.equations.EulerSystem(3)
     discretization = cut.finite_volume_plan(
         component_names=system.component_names
@@ -221,7 +266,17 @@ def qualify() -> dict[str, object]:
     )
     average = system.primitive_to_conserved(primitive)
     advanced = runtime.advance(runtime.initialize_state(average, 0.0, 1.0e-4))
+    return advanced
 
+
+def _qualify_cut_cell_operators(
+    cut: phx.discretization.MultivaluedCutCellComplex, /
+) -> tuple[
+    float,
+    phx.discretization.CochainDiscretization,
+    float,
+    phx.discretization.CutCellCochainTransferPlan,
+]:
     diffusion = phx.discretization.MultivaluedCutCellDiffusionPlan(cut, 1.0)
     diffusion_constant_defect = float(
         jnp.max(jnp.abs(diffusion.apply(jnp.ones((diffusion.cell_count,)))))
@@ -240,37 +295,49 @@ def qualify() -> dict[str, object]:
         cochain,
         cochain,
     )
+    return diffusion_constant_defect, cochain, chain_defect, cochain_transfer
 
-    moving_plan = _cut_plan(_moving_plane, "production-moving-plane")
-    moving = phx.solver.MovingMultivaluedCutCellPlan(
-        moving_plan,
-        tolerance=2.0e-7,
-    )
-    moving_result = moving.advance(
-        moving.initialize(jnp.asarray(2.0), 0.0),
-        1.0,
-        jnp.asarray(2.0),
-    )
 
-    def oscillating_plane(points: Any, time: Any, args: Any) -> Any:
-        del args
-        return points[:, 0] - (0.5 - 2.8 * (time - 0.5) ** 2)
-
-    localized_plan = _cut_plan(oscillating_plane, "production-oscillating-plane")
-    localized_moving = phx.solver.MovingMultivaluedCutCellPlan(
-        localized_plan,
-        tolerance=3.0e-7,
+def qualify() -> dict[str, object]:
+    topology = _topology()
+    hierarchy = phx.discretization.canonicalize_patch_hierarchy(topology)
+    resource = _resources().preflight(
+        hierarchy,
+        physical_component_count=5,
+        dtype=np.float64,
     )
-    localized_result = localized_moving.advance_localized(
-        localized_moving.initialize(jnp.asarray(2.0), 0.0),
-        1.0,
-        jnp.asarray(2.0),
-        phx.solver.MovingTopologyLocalizationPlan(
-            probe_count=16,
-            bisection_iterations=18,
-            minimum_event_separation=1.0e-3,
+    mapped = phx.discretization.CanonicalMappedGeometryPlan(
+        topology,
+        phx.discretization.PatchCoordinateMapSet(
+            lambda point, time, args: (1.0 + 0.02 * time) * point,
+            "production-dilation",
         ),
+        quadrature_order=3,
+        tolerance=2.0e-6,
+    ).evaluate(0.25, revision=1)
+    cut = _cut_plan().prepare()
+    multivalued, multivalued_2d, adaptive = _qualify_slab_sampling(topology)
+
+    mortar_maps = phx.discretization.PatchCoordinateMapSet(
+        lambda point, time, args: point,
+        "production-mortar-identity",
     )
+    mortar = phx.discretization.MappedMortarPlan(
+        "left",
+        "right",
+        lambda parameter, time, args: jnp.asarray((0.5, parameter[0])),
+        lambda parameter, time, args: jnp.asarray((0.5, parameter[0])),
+        lambda parameter, time, args: jnp.asarray((0.5, parameter[0])),
+        ((0.0, 1.0),),
+    ).prepare(mortar_maps)
+
+    advanced = _qualify_stationary_cut_cell(cut)
+
+    diffusion_constant_defect, cochain, chain_defect, cochain_transfer = (
+        _qualify_cut_cell_operators(cut)
+    )
+
+    moving_result, localized_result = _qualify_moving_topology()
 
     transition = phx.discretization.MultivaluedCutCellTransition(cut, cut)
     derivative = phx.discretization.FrozenCutCellTransitionDerivativePlan(
@@ -313,30 +380,7 @@ def qualify() -> dict[str, object]:
         ),
     )
 
-    checkpoint_state = phx.solver.MovingMultivaluedCutCellPlan(_cut_plan()).initialize(
-        jnp.asarray(((2.0, 3.0),)), 0.25
-    )
-    with TemporaryDirectory() as directory:
-        checkpoint_path = Path(directory) / "checkpoint"
-        checkpoint_plan = phx.solver.MultivaluedBlockAMRCheckpointPlan(
-            _cut_plan(),
-            ("first", "second"),
-        )
-        written = phx.solver.write_multivalued_block_amr_checkpoint(
-            checkpoint_path,
-            checkpoint_plan,
-            checkpoint_state,
-        )
-        restored = phx.solver.read_multivalued_block_amr_checkpoint(
-            checkpoint_path,
-            phx.solver.CutCellRestartRegistry(
-                {"production-identity-map": _identity},
-                {"production-plane": _static_plane},
-            ),
-        )
-        checkpoint_exact = restored.payload_id == written.payload_id and bool(
-            jnp.array_equal(restored.state.content, checkpoint_state.content)
-        )
+    checkpoint_exact = _qualify_cold_restart()
 
     mortar_state = phx.equations.EulerSystem(2).primitive_to_conserved(
         jnp.asarray((1.0, 0.0, 0.0, 1.0))

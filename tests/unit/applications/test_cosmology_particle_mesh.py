@@ -69,7 +69,7 @@ def _case(count: Any = 8) -> Any:
     return background, particles, gravity, kdk, rollout, state
 
 
-def test_cosmology_particle_mesh_scenario_1() -> None:
+def test_uniform_lattice_has_zero_force_and_completed_rollout() -> None:
     background, _, gravity, _, rollout, state = _case()
     force = gravity.acceleration(state.positions)
     assert isinstance(force, phx.solver.ParticleMeshGravityForceResult)
@@ -82,6 +82,9 @@ def test_cosmology_particle_mesh_scenario_1() -> None:
     np.testing.assert_allclose(result.state.canonical_momenta, 0.0, atol=1e-12)
     assert result.diagnostics.maximum_mass_balance_defect < 1e-12
     assert result.diagnostics.maximum_net_force_norm < 1e-12
+
+
+def test_kdk_wraps_periodically_and_uses_particle_mass_authority() -> None:
     background, particles, _, kdk, _, _ = _case(count=2)
     positions = jnp.asarray([[0.99], [0.25]])
     momentum = particles.safe_masses[:, None] * jnp.asarray([[1.0], [0.0]])
@@ -95,6 +98,9 @@ def test_cosmology_particle_mesh_scenario_1() -> None:
     )
     assert bool(diagnostics.successful)
     assert jnp.all((advanced.positions >= 0.0) & (advanced.positions < 1.0))
+
+
+def test_cosmological_pm_rejects_dual_particle_or_geometry_authority() -> None:
     _, particles, gravity, _, _, _ = _case()
     other = phx.discretization.ParticleSetPlan(
         jnp.arange(particles.capacity),

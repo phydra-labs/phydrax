@@ -166,7 +166,7 @@ def test_lobpcg_contracts() -> None:
     assert partial.iterations == 1
 
 
-def test_linalg_eigen_scenario_1() -> None:
+def test_generalized_eigenproblem_honors_metric_and_constraint_subspace() -> None:
     space = la.ArraySpace((3,), dtype=jnp.float64)
     operator = la.DiagonalLinearOperator(
         jnp.asarray([2.0, 6.0, 12.0]),
@@ -205,6 +205,9 @@ def test_linalg_eigen_scenario_1() -> None:
         vectors.T @ (metric.diagonal[:, None] * vectors),
         jnp.eye(2),
     )
+
+
+def test_restarted_lanczos_supports_magnitude_targets_and_refresh() -> None:
     diagonal = jnp.asarray([-5.0, 1.0, 2.0, 4.0])
     operator = la.DiagonalLinearOperator(
         diagonal,
@@ -243,6 +246,9 @@ def test_linalg_eigen_scenario_1() -> None:
         jnp.asarray([-6.0, 4.5]),
         atol=1e-8,
     )
+
+
+def test_dense_eigh_auto_full_spectrum_is_jittable_and_refreshable() -> None:
     matrix = jnp.asarray([[2.0, 1.0, 0.0], [1.0, 3.0, 0.5], [0.0, 0.5, 4.0]])
     operator = la.DenseLinearOperator(
         matrix,
@@ -288,6 +294,9 @@ def test_linalg_eigen_scenario_1() -> None:
                 ),
             ),
         )
+
+
+def test_dense_generalized_eigh_respects_non_euclidean_pairing() -> None:
     pairing_weights = jnp.asarray([2.0, 3.0, 4.0])
     space = la.ArraySpace(
         (3,),

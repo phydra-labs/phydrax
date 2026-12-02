@@ -9,7 +9,7 @@ import pytest
 import phydrax as phx
 
 
-def test_cubature_scenario_1() -> None:
+def test_fixed_gauss_hermite_uses_matched_standard_normal_measure() -> None:
     normal = phx.domain.ProbabilityDomain(phx.uq.Normal(0.0, 1.0), label="z")
     function = normal.Function("z")(lambda z: z**20)
     plan = phx.integration.FixedQuadraturePlan(phx.integration.GaussHermiteRule(11))
@@ -26,12 +26,18 @@ def test_cubature_scenario_1() -> None:
     assert estimate.value.data == pytest.approx(
         float(math.prod(range(1, 20, 2))), rel=2e-13, abs=2e-13
     )
+
+
+def test_gauss_hermite_requires_a_standard_normal_reference_transform() -> None:
     uniform = phx.domain.ProbabilityDomain(phx.uq.Uniform(0.0, 1.0), label="z")
     with pytest.raises(ValueError, match="standard-normal reference"):
         phx.integration.materialize(
             phx.integration.expectation(uniform),
             phx.integration.FixedQuadraturePlan(phx.integration.GaussHermiteRule(5)),
         )
+
+
+def test_mapped_xiao_gimbutas_rules_preserve_mass_and_node_counts() -> None:
     triangle = phx.integration.CubatureRule("triangle", 10)
     triangle_target = phx.integration.mapped(
         triangle,
@@ -65,7 +71,7 @@ def test_cubature_scenario_1() -> None:
     assert triangle_estimate.error_estimate is None
 
 
-def test_cubature_scenario_2() -> None:
+def test_symmetric_triangle_cubature_is_vertex_permutation_invariant() -> None:
     vertices = jnp.asarray(((0.0, 0.0), (1.0, 0.0), (0.2, 0.9)))
     rule = phx.integration.CubatureRule("triangle", 10)
     estimates = []
@@ -88,6 +94,9 @@ def test_cubature_scenario_2() -> None:
         estimates.append(estimate.value.data)
 
     assert jnp.max(jnp.asarray(estimates)) - jnp.min(jnp.asarray(estimates)) < 2e-12
+
+
+def test_simplex_fallback_is_explicit_and_positive() -> None:
     fallback = phx.integration.CubatureRule("triangle", 31)
     assert fallback.family == "duffy"
     assert fallback.exact_degree >= 31
@@ -95,6 +104,9 @@ def test_cubature_scenario_2() -> None:
 
     with pytest.raises(ValueError, match="maximum certified degree is 30"):
         phx.integration.CubatureRule("triangle", 31, allow_duffy_fallback=False)
+
+
+def test_mixed_hermite_and_interval_product_preserves_measure() -> None:
     normal = phx.domain.ProbabilityDomain(phx.uq.Normal(0.0, 1.0), label="z")
     interval = phx.domain.ScalarInterval(0.0, 2.0, label="t")
     domain = phx.domain.ProductDomain(normal, interval)

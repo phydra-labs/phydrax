@@ -999,7 +999,10 @@ def _aggregate(
         return jnp.sum(weights * safe_objectives)
     if plan.aggregation == "worst_case":
         return supported_maximum
-    assert plan.risk_measure is not None
+    if plan.risk_measure is None:
+        raise RuntimeError(
+            "Risk aggregation requires the plan's configured risk measure."
+        )
     return plan.risk_measure.evaluate(safe_objectives, weights)
 
 

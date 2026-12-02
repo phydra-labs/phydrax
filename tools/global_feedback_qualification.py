@@ -27,7 +27,9 @@ from phydrax.applications.atmosphere._equilibration import (
     precondition_global_fluxes,
 )
 from phydrax.applications.atmosphere._global import (
+    GlobalAtmosphereContinuation,
     GlobalPrimitiveEquationPlan,
+    PreparedGlobalAtmosphere,
     read_global_atmosphere_checkpoint,
     write_global_atmosphere_checkpoint,
 )
@@ -623,69 +625,22 @@ def _bitwise(left: Any, right: Any) -> Any:
     )
 
 
-def qualify(
+def _stream_feedback_segment(
+    model: PreparedGlobalAtmosphere,
+    current: GlobalAtmosphereContinuation,
+    /,
     *,
-    scenario: Any,
-    bandlimit: Any,
-    levels: Any,
-    dt: Any,
-    filter_days: Any,
-    days: Any,
-    spinup_days: Any,
-    sample_days: Any,
-    block_days: Any,
-    chunk_samples: Any,
-    maximum_drift_w_m2: Any,
-    deterministic_temperature_change_k: Any = 0.2,
-    deterministic_flux_change_w_m2: Any = 0.5,
-    deterministic_endpoint_flux_w_m2: Any = 0.1,
-    deterministic_eke_change_m2_s2: Any = 0.01,
-    deterministic_precipitation_change_kg_m2_s: Any = 1e-7,
-    checkpoint_dir: Any = None,
-    initialization: Any = "flux-preconditioned",
-    resume_checkpoint: Any = None,
-) -> Any:
-    steps_per_sample = round(sample_days * DAY / dt)
-    samples_total = round(days / sample_days)
-    samples_per_block = round(block_days / sample_days)
-    if samples_per_block < 2 or not np.isclose(
-        samples_per_block * sample_days, block_days
-    ):
-        raise ValueError(
-            "A statistical block must contain an integer number of at least two sampling intervals."
-        )
-    if (
-        steps_per_sample < 1
-        or samples_total < 1
-        or not np.isclose(steps_per_sample * dt, sample_days * DAY)
-        or not np.isclose(samples_total * sample_days, days)
-    ):
-        raise ValueError(
-            "sample_days must be an integer number of timesteps; days an integer number of samples."
-        )
-    model, current, initialization_evidence = make_model(
-        scenario=scenario,
-        bandlimit=bandlimit,
-        levels=levels,
-        dt=dt,
-        filter_days=filter_days,
-        initialization=initialization,
-    )
-    if resume_checkpoint is not None:
-        current = read_global_atmosphere_checkpoint(resume_checkpoint, model, current)
-        resumed_residual, resumed_valid = global_flux_residuals(model, current)
-        initialization_evidence = {
-            "method": "native-checkpoint-resume",
-            "successful": bool(resumed_valid),
-            "checkpoint": str(resume_checkpoint),
-            "segment_initial_flux_residual_w_m2": np.asarray(resumed_residual).tolist(),
-            "claim": (
-                "Exact continuation begins a new statistical segment; prior samples are not silently reused."
-            ),
-        }
-    initial = current
-    segment_start_days = float(initial.time) / DAY
-    spinup_end_days = segment_start_days + spinup_days
+    steps_per_sample: int,
+    samples_total: int,
+    chunk_samples: int,
+    spinup_end_days: float,
+    checkpoint: tuple[Path, str, int, float, float] | None,
+) -> tuple[
+    GlobalAtmosphereContinuation,
+    list[float],
+    dict[str, np.ndarray],
+    dict[str, np.ndarray],
+]:
     times, records, gates = [], [], []
     for start in range(0, samples_total, chunk_samples):
         count = min(chunk_samples, samples_total - start)
@@ -706,9 +661,9 @@ def qualify(
             {key: np.asarray(value[:accepted_count]) for key, value in record.items()}
         )
         gates.append(gate)
-        if checkpoint_dir is not None:
+        if checkpoint is not None:
             write_global_atmosphere_checkpoint(
-                _checkpoint_path(checkpoint_dir, scenario, bandlimit, dt, filter_days),
+                _checkpoint_path(*checkpoint),
                 model,
                 current,
             )
@@ -718,24 +673,33 @@ def qualify(
         key: np.concatenate([record[key] for record in records]) for key in records[0]
     }
     all_gates = {key: np.concatenate([gate[key] for gate in gates]) for key in gates[0]}
-    execution = (
-        bool(initialization_evidence["successful"])
-        and bool(np.all(all_gates["accepted"]))
-        and len(times) == samples_total
-    )
-    statistics = {
-        key: block_statistics(
-            times, value, spinup_days=spinup_end_days, block_days=block_days
-        )
-        for key, value in all_records.items()
-    }
+    return current, times, all_records, all_gates
+
+
+def _verify_restart(
+    model: PreparedGlobalAtmosphere,
+    initial: GlobalAtmosphereContinuation,
+    current: GlobalAtmosphereContinuation,
+    /,
+) -> bool:
     with tempfile.TemporaryDirectory() as temporary:
         path = Path(temporary) / "continuation.npz"
         write_global_atmosphere_checkpoint(path, model, current)
         restored = read_global_atmosphere_checkpoint(path, model, initial)
         uninterrupted, _ = native_chunk(model, current, steps_per_sample=1, samples=1)
         restarted, _ = native_chunk(model, restored, steps_per_sample=1, samples=1)
-        exact_restart = _bitwise(current, restored) and _bitwise(uninterrupted, restarted)
+        return _bitwise(current, restored) and _bitwise(uninterrupted, restarted)
+
+
+def _feedback_energy_accounting(
+    model: PreparedGlobalAtmosphere,
+    initial: GlobalAtmosphereContinuation,
+    current: GlobalAtmosphereContinuation,
+    all_gates: dict[str, np.ndarray],
+    /,
+) -> tuple[
+    float, float | None, float | None, float | None, float | None, float | None, float
+]:
     elapsed = float(current.time - initial.time)
     area = 4 * np.pi * model.plan.space.radius**2
     drift = (
@@ -769,9 +733,29 @@ def qualify(
         else None
     )
     peak_drift = float(np.max(all_gates["max_abs_step_drift_w_m2"]))
-    before, after = model.inventories(initial.state), model.inventories(current.state)
+    return (
+        elapsed,
+        drift,
+        filter_work,
+        production_filter_work,
+        production_absolute_filter_work,
+        filter_torque,
+        peak_drift,
+    )
+
+
+def _feedback_water_accounting(
+    model: PreparedGlobalAtmosphere,
+    initial: GlobalAtmosphereContinuation,
+    current: GlobalAtmosphereContinuation,
+    initial_total_water: jax.Array,
+    all_gates: dict[str, np.ndarray],
+    /,
+) -> tuple[dict[str, float | int], float]:
     atmospheric_water_scale = max(
-        float(before[1] - model.work_space.integral(initial.state.surface_water)),
+        float(
+            initial_total_water - model.work_space.integral(initial.state.surface_water)
+        ),
         1.0,
     )
     segment_total_redistribution_fraction = float(
@@ -823,6 +807,63 @@ def qualify(
     )
     maximum_water_projection_energy = float(
         np.max(all_gates["maximum_water_projection_energy_w_m2"])
+    )
+    return {
+        "water_projection_activated_samples": projection_activations,
+        "maximum_step_total_water_redistribution_fraction": (
+            maximum_total_redistribution_fraction
+        ),
+        "segment_total_water_redistribution_fraction": (
+            segment_total_redistribution_fraction
+        ),
+        "lifetime_total_water_redistribution_fraction": (
+            lifetime_total_redistribution_fraction
+        ),
+        "maximum_step_water_phase_repartition_fraction": (
+            maximum_phase_repartition_fraction
+        ),
+        "segment_water_phase_repartition_fraction": (segment_phase_repartition_fraction),
+        "lifetime_water_phase_repartition_fraction": (
+            lifetime_phase_repartition_fraction
+        ),
+        "segment_physical_phase_conversion_mass_kg": (segment_physical_phase_conversion),
+        "lifetime_physical_phase_conversion_mass_kg": (
+            lifetime_physical_phase_conversion
+        ),
+        "segment_phase_repartition_to_physical_conversion": (
+            segment_phase_repartition_ratio
+        ),
+        "lifetime_phase_repartition_to_physical_conversion": (
+            lifetime_phase_repartition_ratio
+        ),
+    }, maximum_water_projection_energy
+
+
+def _feedback_numerical_evidence(
+    model: PreparedGlobalAtmosphere,
+    initial: GlobalAtmosphereContinuation,
+    current: GlobalAtmosphereContinuation,
+    all_records: dict[str, np.ndarray],
+    all_gates: dict[str, np.ndarray],
+    times: list[float],
+    /,
+    *,
+    execution: bool,
+    exact_restart: bool,
+    maximum_drift_w_m2: float,
+) -> tuple[float, bool, dict[str, Any], float]:
+    (
+        elapsed,
+        drift,
+        filter_work,
+        production_filter_work,
+        production_absolute_filter_work,
+        filter_torque,
+        peak_drift,
+    ) = _feedback_energy_accounting(model, initial, current, all_gates)
+    before, after = model.inventories(initial.state), model.inventories(current.state)
+    water_accounting, maximum_water_projection_energy = _feedback_water_accounting(
+        model, initial, current, before[1], all_gates
     )
     finite = all(np.all(np.isfinite(value)) for value in all_records.values())
     relative_mass = float((after[0] - before[0]) / before[0])
@@ -894,14 +935,147 @@ def qualify(
         and projection_successful
         and radiation_closure is not None
         and radiation_closure <= 1e-9
-        and lifetime_total_redistribution_fraction <= 1e-8
-        and lifetime_phase_repartition_ratio <= 0.1
-        and maximum_total_redistribution_fraction
+        and water_accounting["lifetime_total_water_redistribution_fraction"] <= 1e-8
+        and water_accounting["lifetime_phase_repartition_to_physical_conversion"] <= 0.1
+        and water_accounting["maximum_step_total_water_redistribution_fraction"]
         <= 2 * model.plan.water_projection_tolerance
-        and maximum_phase_repartition_fraction
+        and water_accounting["maximum_step_water_phase_repartition_fraction"]
         <= 2 * model.plan.maximum_water_phase_repartition_fraction
         and maximum_water_projection_energy <= maximum_drift_w_m2
     )
+    return (
+        elapsed,
+        numerical,
+        {
+            "closed_energy_drift_w_m2": drift,
+            "filter_work_w_m2": filter_work,
+            "production_filter_work_w_m2": production_filter_work,
+            "production_absolute_filter_work_w_m2": production_absolute_filter_work,
+            "filter_torque_nm": filter_torque,
+            "relative_mass_change": relative_mass,
+            "relative_water_change": relative_water,
+            **water_accounting,
+            "maximum_corrected_relative_torque_residual": relative_torque,
+            "maximum_raw_relative_torque_residual": raw_relative_torque,
+            "maximum_projection_fraction": maximum_projection_fraction,
+            "segment_projection_impulse_fraction": segment_projection_fraction,
+            "lifetime_projection_impulse_fraction": lifetime_projection_fraction,
+            "maximum_projection_energy_w_m2": maximum_projection_energy,
+            "maximum_projection_acceleration_m_per_s2": (maximum_projection_acceleration),
+            "maximum_water_projection_energy_w_m2": (maximum_water_projection_energy),
+            "maximum_radiative_closure_w_m2": radiation_closure,
+        },
+        peak_drift,
+    )
+
+
+def _feedback_model_record(
+    model: PreparedGlobalAtmosphere,
+    scenario: str,
+    bandlimit: int,
+    levels: int,
+    dt: float,
+    filter_days: float,
+    /,
+) -> dict[str, Any]:
+    greenhouse, solar, capacity = SCENARIOS[scenario]
+    surface = model.plan.processes.surface_physics
+    if surface is None:
+        raise RuntimeError(
+            "Feedback qualification requires the prepared surface physics."
+        )
+    optics = surface.radiation.optics
+    return {
+        "scenario": scenario,
+        "model_id": model.prepared_id,
+        "parameters": {
+            "bandlimit": bandlimit,
+            "levels": levels,
+            "dt_seconds": dt,
+            "filter_days": filter_days,
+            "longwave_opacity_scale": greenhouse,
+            "solar_constant_w_m2": 1361 * solar,
+            "dry_slab_capacity_j_m2_k": 2e7 * capacity,
+            "water_initial_kg_m2": 1000,
+            "solar_p2": -0.48,
+            "water_projection": {
+                "method": "joint-phase-Dykstra-simplex-fixed-total-water",
+                "iterations": model.plan.water_projection_iterations,
+                "feasibility_tolerance": model.plan.water_projection_tolerance,
+                "maximum_step_phase_repartition_fraction": (
+                    model.plan.maximum_water_phase_repartition_fraction
+                ),
+            },
+            "angular_momentum_projection": {
+                "method": model.plan.angular_momentum_projection,
+                "maximum_step_fraction": (
+                    model.plan.maximum_angular_momentum_projection_fraction
+                ),
+            },
+        },
+        "optical_provenance": {
+            "reference_id": optics.reference_id,
+            "species_order": ["dry", "vapor", "liquid", "ice"],
+            "coefficient_units": "m2/kg",
+            "shortwave_absorption": np.asarray(optics.shortwave_absorption).tolist(),
+            "shortwave_scattering": np.asarray(optics.shortwave_scattering).tolist(),
+            "longwave_absorption": np.asarray(optics.longwave_absorption).tolist(),
+        },
+    }
+
+
+_FEEDBACK_LIMITATIONS = (
+    (
+        "Synthetic gray coefficients and P2 solar forcing are declared "
+        "experiment parameters, not Earth calibration."
+    ),
+    (
+        "Global cloud liquid/ice relax to isobaric equilibrium; "
+        "precipitation falls instantly, unlike InteractiveMoistColumnPlan "
+        "finite-rate species."
+    ),
+    (
+        "Joint phase projection preserves represented total water but "
+        "changes vapor/liquid/ice composition; its mass is compared with "
+        "actual physical phase conversion and never hidden."
+    ),
+    (
+        "No sea ice, boiling, deep convection, gustiness closure or "
+        "surface momentum stress; invalid slabs reject."
+    ),
+    (
+        "Filter and mixing momentum work are explicit measured losses to "
+        "filter/environment, not hidden slab heating."
+    ),
+    (
+        "Accounting removes explicitly measured filter work; a small "
+        "residual is not a bound on filter bias or physical response error."
+    ),
+    (
+        "Batch-mean Student intervals assume blocks sufficiently "
+        "independent; lag-one testing is necessary, not sufficient."
+    ),
+    (
+        "No observational skill, resolved turbulent inertial range, "
+        "orbital insolation or resolution-independent climatology claim."
+    ),
+)
+
+
+def _feedback_sampling_evidence(
+    statistics: dict[str, Any],
+    all_records: dict[str, np.ndarray],
+    /,
+    *,
+    numerical: bool,
+    days: float,
+    spinup_days: float,
+    deterministic_temperature_change_k: float,
+    deterministic_flux_change_w_m2: float,
+    deterministic_endpoint_flux_w_m2: float,
+    deterministic_eke_change_m2_s2: float,
+    deterministic_precipitation_change_kg_m2_s: float,
+) -> dict[str, Any]:
     climate_metrics = (
         "sst_k",
         "atmosphere_temperature_k",
@@ -942,49 +1116,129 @@ def qualify(
         eke_change_m2_s2=deterministic_eke_change_m2_s2,
         precipitation_change_kg_m2_s=(deterministic_precipitation_change_kg_m2_s),
     )
-    greenhouse, solar, capacity = SCENARIOS[scenario]
     return {
-        "scenario": scenario,
-        "model_id": model.prepared_id,
-        "parameters": {
-            "bandlimit": bandlimit,
-            "levels": levels,
-            "dt_seconds": dt,
-            "filter_days": filter_days,
-            "longwave_opacity_scale": greenhouse,
-            "solar_constant_w_m2": 1361 * solar,
-            "dry_slab_capacity_j_m2_k": 2e7 * capacity,
-            "water_initial_kg_m2": 1000,
-            "solar_p2": -0.48,
-            "water_projection": {
-                "method": "joint-phase-Dykstra-simplex-fixed-total-water",
-                "iterations": model.plan.water_projection_iterations,
-                "feasibility_tolerance": model.plan.water_projection_tolerance,
-                "maximum_step_phase_repartition_fraction": (
-                    model.plan.maximum_water_phase_repartition_fraction
-                ),
-            },
-            "angular_momentum_projection": {
-                "method": model.plan.angular_momentum_projection,
-                "maximum_step_fraction": (
-                    model.plan.maximum_angular_momentum_projection_fraction
-                ),
-            },
-        },
-        "optical_provenance": {
-            "reference_id": model.plan.processes.surface_physics.radiation.optics.reference_id,
-            "species_order": ["dry", "vapor", "liquid", "ice"],
-            "coefficient_units": "m2/kg",
-            "shortwave_absorption": np.asarray(
-                model.plan.processes.surface_physics.radiation.optics.shortwave_absorption
-            ).tolist(),
-            "shortwave_scattering": np.asarray(
-                model.plan.processes.surface_physics.radiation.optics.shortwave_scattering
-            ).tolist(),
-            "longwave_absorption": np.asarray(
-                model.plan.processes.surface_physics.radiation.optics.longwave_absorption
-            ).tolist(),
-        },
+        "sampling_adequacy": sampling,
+        "statistical_stationarity": stationary,
+        "stationary_sample_qualified": stationary_sample_qualified,
+        "deterministic_equilibrium_qualified": deterministic_equilibrium["qualified"],
+        "deterministic_equilibrium": deterministic_equilibrium,
+    }
+
+
+def qualify(
+    *,
+    scenario: Any,
+    bandlimit: Any,
+    levels: Any,
+    dt: Any,
+    filter_days: Any,
+    days: Any,
+    spinup_days: Any,
+    sample_days: Any,
+    block_days: Any,
+    chunk_samples: Any,
+    maximum_drift_w_m2: Any,
+    deterministic_temperature_change_k: Any = 0.2,
+    deterministic_flux_change_w_m2: Any = 0.5,
+    deterministic_endpoint_flux_w_m2: Any = 0.1,
+    deterministic_eke_change_m2_s2: Any = 0.01,
+    deterministic_precipitation_change_kg_m2_s: Any = 1e-7,
+    checkpoint_dir: Any = None,
+    initialization: Any = "flux-preconditioned",
+    resume_checkpoint: Any = None,
+) -> Any:
+    steps_per_sample = round(sample_days * DAY / dt)
+    samples_total = round(days / sample_days)
+    samples_per_block = round(block_days / sample_days)
+    if samples_per_block < 2 or not np.isclose(
+        samples_per_block * sample_days, block_days
+    ):
+        raise ValueError(
+            "A statistical block must contain an integer number of at least two sampling intervals."
+        )
+    if (
+        steps_per_sample < 1
+        or samples_total < 1
+        or not np.isclose(steps_per_sample * dt, sample_days * DAY)
+        or not np.isclose(samples_total * sample_days, days)
+    ):
+        raise ValueError(
+            "sample_days must be an integer number of timesteps; days an integer number of samples."
+        )
+    model, current, initialization_evidence = make_model(
+        scenario=scenario,
+        bandlimit=bandlimit,
+        levels=levels,
+        dt=dt,
+        filter_days=filter_days,
+        initialization=initialization,
+    )
+    if resume_checkpoint is not None:
+        current = read_global_atmosphere_checkpoint(resume_checkpoint, model, current)
+        resumed_residual, resumed_valid = global_flux_residuals(model, current)
+        initialization_evidence = {
+            "method": "native-checkpoint-resume",
+            "successful": bool(resumed_valid),
+            "checkpoint": str(resume_checkpoint),
+            "segment_initial_flux_residual_w_m2": np.asarray(resumed_residual).tolist(),
+            "claim": (
+                "Exact continuation begins a new statistical segment; prior samples are not silently reused."
+            ),
+        }
+    initial = current
+    segment_start_days = float(initial.time) / DAY
+    spinup_end_days = segment_start_days + spinup_days
+    checkpoint = (
+        None
+        if checkpoint_dir is None
+        else (checkpoint_dir, scenario, bandlimit, dt, filter_days)
+    )
+    current, times, all_records, all_gates = _stream_feedback_segment(
+        model,
+        current,
+        steps_per_sample=steps_per_sample,
+        samples_total=samples_total,
+        chunk_samples=chunk_samples,
+        spinup_end_days=spinup_end_days,
+        checkpoint=checkpoint,
+    )
+    execution = (
+        bool(initialization_evidence["successful"])
+        and bool(np.all(all_gates["accepted"]))
+        and len(times) == samples_total
+    )
+    statistics = {
+        key: block_statistics(
+            times, value, spinup_days=spinup_end_days, block_days=block_days
+        )
+        for key, value in all_records.items()
+    }
+    exact_restart = _verify_restart(model, initial, current)
+    elapsed, numerical, accounting, peak_drift = _feedback_numerical_evidence(
+        model,
+        initial,
+        current,
+        all_records,
+        all_gates,
+        times,
+        execution=execution,
+        exact_restart=exact_restart,
+        maximum_drift_w_m2=maximum_drift_w_m2,
+    )
+    sampling_evidence = _feedback_sampling_evidence(
+        statistics,
+        all_records,
+        numerical=numerical,
+        days=days,
+        spinup_days=spinup_days,
+        deterministic_temperature_change_k=deterministic_temperature_change_k,
+        deterministic_flux_change_w_m2=deterministic_flux_change_w_m2,
+        deterministic_endpoint_flux_w_m2=deterministic_endpoint_flux_w_m2,
+        deterministic_eke_change_m2_s2=deterministic_eke_change_m2_s2,
+        deterministic_precipitation_change_kg_m2_s=deterministic_precipitation_change_kg_m2_s,
+    )
+    return {
+        **_feedback_model_record(model, scenario, bandlimit, levels, dt, filter_days),
         "initialization": initialization_evidence,
         "sampling_policy": {
             "requested_days": days,
@@ -1022,11 +1276,7 @@ def qualify(
         },
         "execution_success": execution,
         "numerical_accounting_adequacy": numerical,
-        "sampling_adequacy": sampling,
-        "statistical_stationarity": stationary,
-        "stationary_sample_qualified": stationary_sample_qualified,
-        "deterministic_equilibrium_qualified": deterministic_equilibrium["qualified"],
-        "deterministic_equilibrium": deterministic_equilibrium,
+        **sampling_evidence,
         "bitwise_restart": exact_restart,
         "segment_accepted_steps": int(current.accepted_steps - initial.accepted_steps),
         "segment_rejected_attempts": int(current.rejected_steps - initial.rejected_steps),
@@ -1039,49 +1289,7 @@ def qualify(
                 _checkpoint_path(checkpoint_dir, scenario, bandlimit, dt, filter_days)
             )
         ),
-        "closed_energy_drift_w_m2": drift,
-        "filter_work_w_m2": filter_work,
-        "production_filter_work_w_m2": production_filter_work,
-        "production_absolute_filter_work_w_m2": production_absolute_filter_work,
-        "filter_torque_nm": filter_torque,
-        "relative_mass_change": relative_mass,
-        "relative_water_change": relative_water,
-        "water_projection_activated_samples": projection_activations,
-        "maximum_step_total_water_redistribution_fraction": (
-            maximum_total_redistribution_fraction
-        ),
-        "segment_total_water_redistribution_fraction": (
-            segment_total_redistribution_fraction
-        ),
-        "lifetime_total_water_redistribution_fraction": (
-            lifetime_total_redistribution_fraction
-        ),
-        "maximum_step_water_phase_repartition_fraction": (
-            maximum_phase_repartition_fraction
-        ),
-        "segment_water_phase_repartition_fraction": (segment_phase_repartition_fraction),
-        "lifetime_water_phase_repartition_fraction": (
-            lifetime_phase_repartition_fraction
-        ),
-        "segment_physical_phase_conversion_mass_kg": (segment_physical_phase_conversion),
-        "lifetime_physical_phase_conversion_mass_kg": (
-            lifetime_physical_phase_conversion
-        ),
-        "segment_phase_repartition_to_physical_conversion": (
-            segment_phase_repartition_ratio
-        ),
-        "lifetime_phase_repartition_to_physical_conversion": (
-            lifetime_phase_repartition_ratio
-        ),
-        "maximum_corrected_relative_torque_residual": relative_torque,
-        "maximum_raw_relative_torque_residual": raw_relative_torque,
-        "maximum_projection_fraction": maximum_projection_fraction,
-        "segment_projection_impulse_fraction": segment_projection_fraction,
-        "lifetime_projection_impulse_fraction": lifetime_projection_fraction,
-        "maximum_projection_energy_w_m2": maximum_projection_energy,
-        "maximum_projection_acceleration_m_per_s2": (maximum_projection_acceleration),
-        "maximum_water_projection_energy_w_m2": (maximum_water_projection_energy),
-        "maximum_radiative_closure_w_m2": radiation_closure,
+        **accounting,
         "last_admitted_sample": {
             key: value[-1].tolist() if len(value) else None
             for key, value in all_records.items()
@@ -1095,42 +1303,7 @@ def qualify(
         ).tolist(),
         "spectral_degree": list(range(bandlimit)),
         "statistics": statistics,
-        "limitations": [
-            (
-                "Synthetic gray coefficients and P2 solar forcing are declared "
-                "experiment parameters, not Earth calibration."
-            ),
-            (
-                "Global cloud liquid/ice relax to isobaric equilibrium; "
-                "precipitation falls instantly, unlike InteractiveMoistColumnPlan "
-                "finite-rate species."
-            ),
-            (
-                "Joint phase projection preserves represented total water but "
-                "changes vapor/liquid/ice composition; its mass is compared with "
-                "actual physical phase conversion and never hidden."
-            ),
-            (
-                "No sea ice, boiling, deep convection, gustiness closure or "
-                "surface momentum stress; invalid slabs reject."
-            ),
-            (
-                "Filter and mixing momentum work are explicit measured losses to "
-                "filter/environment, not hidden slab heating."
-            ),
-            (
-                "Accounting removes explicitly measured filter work; a small "
-                "residual is not a bound on filter bias or physical response error."
-            ),
-            (
-                "Batch-mean Student intervals assume blocks sufficiently "
-                "independent; lag-one testing is necessary, not sufficient."
-            ),
-            (
-                "No observational skill, resolved turbulent inertial range, "
-                "orbital insolation or resolution-independent climatology claim."
-            ),
-        ],
+        "limitations": list(_FEEDBACK_LIMITATIONS),
     }
 
 
@@ -1291,7 +1464,7 @@ def json_ready(value: Any) -> Any:
     return value
 
 
-def main() -> None:
+def _parse_feedback_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument(
@@ -1398,6 +1571,63 @@ def main() -> None:
         args.sample_days, args.chunk_samples = 20.0 / DAY, 2
     if args.checkpoint_dir is not None:
         args.checkpoint_dir.mkdir(parents=True, exist_ok=True)
+    return args
+
+
+def _run_feedback_segments(
+    args: argparse.Namespace, common: dict[str, Any], /
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    equilibration_segments = []
+    if args.maximum_segments == 1:
+        runs = {
+            scenario: qualify(scenario=scenario, **common) for scenario in args.scenarios
+        }
+    else:
+        scenario = args.scenarios[0]
+        segment_common = common
+        for _ in range(args.maximum_segments):
+            segment = qualify(scenario=scenario, **segment_common)
+            equilibration_segments.append(segment)
+            if not segment["execution_success"] or (
+                segment["stationary_sample_qualified"]
+                or segment["deterministic_equilibrium_qualified"]
+            ):
+                break
+            segment_common = {
+                **common,
+                "initialization": "raw",
+                "resume_checkpoint": Path(segment["continuation_checkpoint"]),
+                "spinup_days": 0.0,
+            }
+        runs = {scenario: equilibration_segments[-1]}
+    return runs, equilibration_segments
+
+
+def _run_feedback_sensitivity(
+    args: argparse.Namespace, common: dict[str, Any], runs: dict[str, Any], /
+) -> dict[str, Any]:
+    sensitivity = {}
+    if args.sensitivity:
+        if "baseline" not in runs:
+            runs["baseline"] = qualify(scenario="baseline", **common)
+        for name, changes in {
+            "half_dt": {"dt": args.dt / 2},
+            "higher_resolution": {
+                "bandlimit": args.bandlimit + 2,
+                "levels": args.levels + 2,
+            },
+            "half_filter_rate": {"filter_days": args.filter_days * 2},
+        }.items():
+            variants = {
+                scenario: qualify(scenario=scenario, **{**common, **changes})
+                for scenario in runs
+            }
+            sensitivity[name] = {"runs": variants}
+    return sensitivity
+
+
+def main() -> None:
+    args = _parse_feedback_args()
     common = dict(
         bandlimit=args.bandlimit,
         levels=args.levels,
@@ -1422,46 +1652,8 @@ def main() -> None:
         ),
         resume_checkpoint=args.resume_checkpoint,
     )
-    equilibration_segments = []
-    if args.maximum_segments == 1:
-        runs = {
-            scenario: qualify(scenario=scenario, **common) for scenario in args.scenarios
-        }
-    else:
-        scenario = args.scenarios[0]
-        segment_common = common
-        for _ in range(args.maximum_segments):
-            segment = qualify(scenario=scenario, **segment_common)
-            equilibration_segments.append(segment)
-            if not segment["execution_success"] or (
-                segment["stationary_sample_qualified"]
-                or segment["deterministic_equilibrium_qualified"]
-            ):
-                break
-            segment_common = {
-                **common,
-                "initialization": "raw",
-                "resume_checkpoint": Path(segment["continuation_checkpoint"]),
-                "spinup_days": 0.0,
-            }
-        runs = {scenario: equilibration_segments[-1]}
-    sensitivity = {}
-    if args.sensitivity:
-        if "baseline" not in runs:
-            runs["baseline"] = qualify(scenario="baseline", **common)
-        for name, changes in {
-            "half_dt": {"dt": args.dt / 2},
-            "higher_resolution": {
-                "bandlimit": args.bandlimit + 2,
-                "levels": args.levels + 2,
-            },
-            "half_filter_rate": {"filter_days": args.filter_days * 2},
-        }.items():
-            variants = {
-                scenario: qualify(scenario=scenario, **{**common, **changes})
-                for scenario in runs
-            }
-            sensitivity[name] = {"runs": variants}
+    runs, equilibration_segments = _run_feedback_segments(args, common)
+    sensitivity = _run_feedback_sensitivity(args, common, runs)
     response_policy = dict(
         tolerances={
             "sst_k": args.response_temperature_tolerance_k,

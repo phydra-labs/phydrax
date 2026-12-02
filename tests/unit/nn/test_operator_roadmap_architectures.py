@@ -39,7 +39,7 @@ def _assert_finite_gradient(gradient: Any) -> None:
     assert all(bool(jnp.all(jnp.isfinite(leaf))) for leaf in leaves)
 
 
-def test_operator_roadmap_architectures_scenario_1() -> None:
+def test_ifno_shared_iteration_diagnostics_jit_and_query_mask() -> None:
     axis = _axis("x", 6, periodic=True)
     values = jnp.stack((jnp.sin(2.0 * jnp.pi * axis.nodes), axis.nodes))
     query_mask = jnp.array(
@@ -88,6 +88,9 @@ def test_operator_roadmap_architectures_scenario_1() -> None:
         diagnostics.converged, diagnostics.relative_residual <= model.tolerance
     )
     assert diagnostics.iterations == eager_diagnostics.iterations == 3
+
+
+def test_axial_factorized_fno_has_finite_output_and_input_gradient() -> None:
     x = jnp.linspace(0.0, 1.0, 5, endpoint=False)
     y = jnp.linspace(0.0, 1.0, 4, endpoint=False)
     values = jnp.sin(2.0 * jnp.pi * x[:, None]) * jnp.cos(2.0 * jnp.pi * y[None, :])
@@ -108,6 +111,9 @@ def test_operator_roadmap_architectures_scenario_1() -> None:
     assert gradient.shape == values.shape
     assert jnp.all(jnp.isfinite(gradient))
     assert jnp.linalg.norm(gradient) > 0.0
+
+
+def test_transolver_hard_and_overlapping_slices_preserve_measure_and_masks() -> None:
     batch, source_mask, source_weights, query_mask = _transolver_batch()
     common = dict(
         coord_dim=1,
@@ -213,7 +219,9 @@ def _gnot_batch(
     )
 
 
-def test_operator_roadmap_architectures_scenario_2() -> None:
+def test_gnot_named_source_order_is_deterministic_and_heterogeneous_branches_fuse() -> (
+    None
+):
     settings = dict(
         out_channels=2,
         coord_dim=1,
@@ -246,6 +254,9 @@ def test_operator_roadmap_architectures_scenario_2() -> None:
     assert not jnp.allclose(output, first(_gnot_batch(velocity_scale=0.0)))
     query_mask = batch.require_single_query().mask_array(case_shape=batch.case_shape)
     assert jnp.array_equal(output[~query_mask], jnp.zeros((2, 2)))
+
+
+def test_koopman_stability_semigroup_and_irregular_time_queries() -> None:
     for evolution in ("continuous", "discrete"):
         model = phx.nn.operator.architectures.KoopmanTemporalOperator(
             spatial_ndim=1,
@@ -277,6 +288,9 @@ def test_operator_roadmap_architectures_scenario_2() -> None:
         assert output.shape == (2, 4, 3)
         assert jnp.all(jnp.isfinite(output))
         assert jnp.array_equal(output[~query_mask], jnp.zeros((2,)))
+
+
+def test_green_kernel_requires_physical_measures_and_uses_both_branches() -> None:
     model = phx.nn.operator.architectures.GreenKernelOperator(
         coord_dim=1,
         width=4,
@@ -371,7 +385,7 @@ def _poseidon_batch(values: Any, time: Any) -> Any:
     )
 
 
-def test_operator_roadmap_architectures_scenario_3() -> None:
+def test_poseidon_uses_time_and_masked_query_geometry() -> None:
     model = phx.nn.operator.architectures.Poseidon(
         image_shape=(4, 4),
         patch_size=(2, 2),
@@ -400,6 +414,12 @@ def test_operator_roadmap_architectures_scenario_3() -> None:
     assert not jnp.allclose(eager, zero_time)
     mask = batch.require_single_query().mask_array(case_shape=batch.case_shape)
     assert jnp.array_equal(eager[~mask], jnp.zeros((2,)))
+
+
+@pytest.mark.parametrize("normalize", [False, True], ids=["unscaled", "normalized"])
+def test_dpot_preserves_masked_history_through_forecast_and_corruption(
+    normalize: bool,
+) -> None:
     model = phx.nn.operator.architectures.DPOT(
         image_shape=(4, 4),
         history_steps=2,
@@ -411,6 +431,7 @@ def test_operator_roadmap_architectures_scenario_3() -> None:
         num_blocks=1,
         out_layer_dim=2,
         normalization_groups=1,
+        normalize=normalize,
         source_key="history",
         key=jr.key(9),
     )
@@ -423,6 +444,8 @@ def test_operator_roadmap_architectures_scenario_3() -> None:
     corrupted_batch = model.corrupt_batch(batch, noise_scale=0.1, key=corruption_key)
     corrupted = corrupted_batch.function_input("history").values
     source_mask = batch.input("history").mask_array(case_shape=batch.case_shape)
+    missing = jnp.where(source_mask, history, jnp.nan)
+    assert jnp.allclose(model(_dpot_batch(missing)), eager, rtol=1e-5, atol=1e-6)
     expected = phx.nn.operator.architectures.dpot_corrupt_history(
         history,
         noise_scale=0.1,
@@ -443,6 +466,9 @@ def test_operator_roadmap_architectures_scenario_3() -> None:
     assert not jnp.array_equal(corrupted[source_mask], history[source_mask])
     query_mask = batch.require_single_query().mask_array(case_shape=batch.case_shape)
     assert jnp.array_equal(eager[~query_mask], jnp.zeros((2,)))
+
+
+def test_blockwise_attention_preserves_masked_dense_attention() -> None:
     source = jr.normal(jr.key(13), (2, 5, 4))
     query = jr.normal(jr.key(14), (2, 3, 3))
     weights = jnp.array([[0.1, 0.4, 0.2, 0.25, 0.05], [0.3, 0.1, 0.4, 0.1, 0.1]])
@@ -470,24 +496,27 @@ def test_operator_roadmap_architectures_scenario_3() -> None:
 
     assert jnp.allclose(actual, expected, rtol=2e-5, atol=2e-6)
     assert jnp.array_equal(actual[~query_mask], jnp.zeros((2, 5)))
-    for kernel in ("softmax", "kernel_linear", "galerkin", "identity"):
-        source = jr.normal(jr.key(15), (2, 4, 4))
-        query = jr.normal(jr.key(16), (2, 4, 3))
-        weights = jnp.array([[0.1, 0.2, 0.3, 0.4], [0.4, 0.3, 0.2, 0.1]])
-        model = _attention(kernel=kernel)
-        output = model(source, query, weights)
-        masked = model(
-            source,
-            query,
-            weights,
-            source_mask=jnp.zeros((2, 4), dtype="bool"),
-            query_mask=jnp.array([[True, False, True, True], [False, True, True, False]]),
-        )
 
-        assert output.shape == masked.shape == (2, 4, 5)
-        assert jnp.all(jnp.isfinite(output))
-        assert jnp.all(jnp.isfinite(masked))
-        assert jnp.array_equal(masked, jnp.zeros_like(masked))
+
+@pytest.mark.parametrize("kernel", ["softmax", "kernel_linear", "galerkin", "identity"])
+def test_empty_attention_support_produces_zero_output(kernel: str) -> None:
+    source = jr.normal(jr.key(15), (2, 4, 4))
+    query = jr.normal(jr.key(16), (2, 4, 3))
+    weights = jnp.array([[0.1, 0.2, 0.3, 0.4], [0.4, 0.3, 0.2, 0.1]])
+    model = _attention(kernel=kernel)
+    output = model(source, query, weights)
+    masked = model(
+        source,
+        query,
+        weights,
+        source_mask=jnp.zeros((2, 4), dtype="bool"),
+        query_mask=jnp.array([[True, False, True, True], [False, True, True, False]]),
+    )
+
+    assert output.shape == masked.shape == (2, 4, 5)
+    assert jnp.all(jnp.isfinite(output))
+    assert jnp.all(jnp.isfinite(masked))
+    assert jnp.array_equal(masked, jnp.zeros_like(masked))
 
 
 def _dpot_batch(history: Any) -> Any:

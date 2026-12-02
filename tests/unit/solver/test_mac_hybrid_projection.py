@@ -73,7 +73,7 @@ def _assert_projection_evidence(result: Any, operators: Any, tolerance: Any) -> 
     assert jnp.sqrt(jnp.sum(volumes * result.pressure_residual**2)) < tolerance
 
 
-def test_mac_hybrid_projection_scenario_1() -> None:
+def test_pressure_hybrid_stretched_periodic_channel_and_global_mode_evidence() -> None:
     _, operators = _operators()
     plan = phx.solver.MACPressureProjectionPlan(
         operators,
@@ -101,6 +101,9 @@ def test_mac_hybrid_projection_scenario_1() -> None:
     assert global_mode.compatibility_defect < 1e-12
     assert global_mode.gauge_defect < 1e-12
     assert global_mode.resources.total_bytes <= 2_000_000
+
+
+def test_pressure_hybrid_rejects_every_uncertified_preparation_predicate() -> None:
     _, operators = _operators()
     with pytest.raises(ValueError, match="explicit hybrid_line_axis"):
         phx.solver.MACPressureProjectionPlan(operators, solve_method="hybrid")
@@ -145,6 +148,9 @@ def test_mac_hybrid_projection_scenario_1() -> None:
             hybrid_line_axis=1,
             maximum_resource_bytes=1,
         )
+
+
+def test_uniform_pressure_hybrid_matches_full_transform_and_auto_prefers_full() -> None:
     _, operators = _operators(uniform_line=True)
     pressure = _pressure_probe(operators)
     velocity = operators.gradient(pressure)
@@ -174,6 +180,9 @@ def test_mac_hybrid_projection_scenario_1() -> None:
         np.testing.assert_allclose(
             hybrid_component, transform_component, rtol=2e-8, atol=2e-8
         )
+
+
+def test_stretched_pressure_hybrid_matches_iterative_projection_and_rate() -> None:
     _, operators = _operators()
     pressure = _pressure_probe(operators)
     velocity = operators.gradient(pressure)
@@ -251,7 +260,7 @@ def test_pressure_hybrid_rhs_jvp_and_vjp_obey_the_adjoint_identity() -> None:
     )
 
 
-def test_mac_hybrid_projection_scenario_2() -> None:
+def test_execution_supplied_line_coefficient_retains_certified_hybrid_route() -> None:
     _, operators = _operators()
     plan = phx.solver.MACPressureProjectionPlan(
         operators,
@@ -283,6 +292,9 @@ def test_mac_hybrid_projection_scenario_2() -> None:
     assert result.hybrid is not None and result.transform is None
     assert result.hybrid_action_defect < 2e-8
     assert result.converged
+
+
+def test_transform_line_nullspace_preparation_rejects_ambiguous_or_false_data() -> None:
     line_lower = -jnp.ones(2)
     line_diagonal = jnp.asarray([1.0, 2.0, 1.0])
     line_upper = -jnp.ones(2)

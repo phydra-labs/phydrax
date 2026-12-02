@@ -57,6 +57,54 @@ class ImmersedBoundaryForcingResult(StrictModule):
     evidence: ImmersedBoundaryForcingEvidence
 
 
+def _immersed_body_reaction(
+    centers: Array,
+    positions: Array,
+    indices: Array,
+    marker_force: Array,
+    target: Array,
+    force_density: Array,
+    cell_measure: Array,
+    dimension: int,
+    dtype: np.dtype,
+    /,
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Reduce the equal-and-opposite marker reaction into body force, torque and work."""
+    body_count = centers.shape[0]
+    body_force = (
+        jnp.zeros((body_count, dimension), dtype=dtype).at[indices].add(-marker_force)
+    )
+    radius = positions - centers[indices]
+    if dimension == 2:
+        marker_torque = (
+            radius[:, 0] * (-marker_force[:, 1]) - radius[:, 1] * (-marker_force[:, 0])
+        )[:, None]
+    else:
+        negative_force = -marker_force
+        marker_torque = jnp.stack(
+            (
+                radius[:, 1] * negative_force[:, 2] - radius[:, 2] * negative_force[:, 1],
+                radius[:, 2] * negative_force[:, 0] - radius[:, 0] * negative_force[:, 2],
+                radius[:, 0] * negative_force[:, 1] - radius[:, 1] * negative_force[:, 0],
+            ),
+            axis=-1,
+        )
+    body_torque = (
+        jnp.zeros(
+            (body_count, marker_torque.shape[-1]),
+            dtype=dtype,
+        )
+        .at[indices]
+        .add(marker_torque)
+    )
+    marker_work = -ein.contract("md,md->m", marker_force, target)
+    body_work = jnp.zeros((body_count,), dtype=dtype).at[indices].add(marker_work)
+    grid_force = jnp.sum(force_density, axis=0) * cell_measure
+    force_balance = grid_force + jnp.sum(body_force, axis=0)
+    force_balance_residual = jnp.sqrt(jnp.sum(force_balance**2))
+    return grid_force, body_force, body_torque, body_work, force_balance_residual
+
+
 class ImmersedBoundaryForcingPlan(StrictModule, NonTrainableState):
     """Fixed-iteration regularized direct forcing for Lagrangian markers.
 
@@ -330,46 +378,19 @@ class ImmersedBoundaryForcingPlan(StrictModule, NonTrainableState):
         )
         velocity_residual = interpolated - target
         maximum_residual = jnp.max(jnp.abs(velocity_residual))
-        body_count = centers.shape[0]
-        body_force = (
-            jnp.zeros((body_count, dimension), dtype=velocity.dtype)
-            .at[indices]
-            .add(-marker_force)
-        )
-        radius = positions - centers[indices]
-        if dimension == 2:
-            marker_torque = (
-                radius[:, 0] * (-marker_force[:, 1])
-                - radius[:, 1] * (-marker_force[:, 0])
-            )[:, None]
-        else:
-            negative_force = -marker_force
-            marker_torque = jnp.stack(
-                (
-                    radius[:, 1] * negative_force[:, 2]
-                    - radius[:, 2] * negative_force[:, 1],
-                    radius[:, 2] * negative_force[:, 0]
-                    - radius[:, 0] * negative_force[:, 2],
-                    radius[:, 0] * negative_force[:, 1]
-                    - radius[:, 1] * negative_force[:, 0],
-                ),
-                axis=-1,
+        grid_force, body_force, body_torque, body_work, force_balance_residual = (
+            _immersed_body_reaction(
+                centers,
+                positions,
+                indices,
+                marker_force,
+                target,
+                force_density,
+                cell_measure,
+                dimension,
+                velocity.dtype,
             )
-        body_torque = (
-            jnp.zeros(
-                (body_count, marker_torque.shape[-1]),
-                dtype=velocity.dtype,
-            )
-            .at[indices]
-            .add(marker_torque)
         )
-        marker_work = -ein.contract("md,md->m", marker_force, target)
-        body_work = (
-            jnp.zeros((body_count,), dtype=velocity.dtype).at[indices].add(marker_work)
-        )
-        grid_force = jnp.sum(force_density, axis=0) * cell_measure
-        force_balance = grid_force + jnp.sum(body_force, axis=0)
-        force_balance_residual = jnp.sqrt(jnp.sum(force_balance**2))
         finite = (
             jnp.all(jnp.isfinite(force_density))
             & jnp.all(jnp.isfinite(marker_force))

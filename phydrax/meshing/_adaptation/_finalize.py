@@ -12,6 +12,7 @@ from functools import partial
 from typing import (
     Any,
     assert_never,
+    TYPE_CHECKING,
 )
 
 import numpy as np
@@ -146,6 +147,18 @@ from ._retarget import (
     _transition_geometry_record,
     _vertex_source_target_geometry,
 )
+
+
+if TYPE_CHECKING:
+    from ...geometry._domain_certification import DomainCoverageCertificate
+    from ...geometry._source_fidelity import ValidatedSourceFidelityWitness
+    from ...geometry._surface_source_support import SurfaceSourceCharts
+    from ...geometry.surface import SurfaceModel
+    from .._association import GeometryAssociation
+    from .._association_transfer import MaterialAssociationRows
+    from .._certification_inputs import MeshCertificationInputs
+    from .._layer_core_subdivision import RefinedColumnCertification
+    from .._layer_curving_records import LayerCurvingSourceEvidence
 
 
 def _p1_vertex_measures(mesh: CellMesh, /) -> np.ndarray:
@@ -474,6 +487,92 @@ def _compose_material_reference_maps(
     return result
 
 
+def _retarget_material_identity_rows(
+    source: CellMeshingResult,
+    target: CellMeshingResult,
+    lineage: MeshLineage,
+    reference: MaterialReferenceDeclaration,
+    /,
+    *,
+    source_entities: tuple[str, ...],
+    source_regions: tuple[str, ...],
+    source_occurrences: tuple[tuple[str, ...], ...],
+) -> tuple[MaterialAssociationRows, DomainCoverageCertificate, DomainCoverageCertificate]:
+    """Check accepted endpoint assignments before transferring exact material rows."""
+    if (
+        source.certification is None
+        or target.certification is None
+        or source.certification.coverage is None
+        or target.certification.coverage is None
+    ):
+        raise ValueError(
+            "Material-reference renewal requires certified source and target coverage."
+        )
+    source.certification.require_passed()
+    target.certification.require_passed()
+    source_coverage = source.certification.coverage
+    target_coverage = target.certification.coverage
+    source_inputs = source.certification.inputs
+    if (
+        reference.source_map.source_id,
+        reference.source_map.source_revision,
+    ) != (source_inputs.source_id, source_inputs.source_revision):
+        raise ValueError(
+            "Material reference source revision disagrees with source certification."
+        )
+    source_cell_ids = np.asarray(source_inputs.cell_global_ids, dtype=np.int64)
+    mesh_source_ids = np.concatenate(
+        tuple(
+            np.asarray(block.global_ids, dtype=np.int64) for block in source.mesh.blocks
+        )
+    )
+    if not np.array_equal(source_cell_ids, mesh_source_ids):
+        raise ValueError("Source material rows do not match canonical source cell order.")
+    if not (
+        len(source_entities) == source_cell_ids.size
+        and len(source_regions) == source_cell_ids.size
+        and len(source_occurrences) == source_cell_ids.size
+    ):
+        raise ValueError(
+            "Material-reference identity rows do not cover the source endpoint."
+        )
+    if tuple(
+        source_coverage.region_ids[int(value)]
+        for value in np.asarray(source_coverage.cell_regions, dtype=np.int64)
+    ) != tuple(source_regions):
+        raise ValueError(
+            "Material-reference regions differ from certified source assignments."
+        )
+    target_region_ids = tuple(
+        target_coverage.region_ids[int(value)]
+        for value in np.asarray(target_coverage.cell_regions, dtype=np.int64)
+    )
+    if target_region_ids != tuple(
+        target_coverage.region_ids[int(value)]
+        for value in np.asarray(target.certification.inputs.cell_regions, dtype=np.int64)
+    ):
+        raise ValueError(
+            "Target material regions disagree with certified target assignments."
+        )
+    material_rows = propagate_material_association_rows(
+        source.mesh,
+        target.mesh,
+        lineage,
+        source_entities,
+        source_regions,
+        source_occurrences,
+        target_region_ids,
+    )
+    target_cell_ids = np.concatenate(
+        tuple(
+            np.asarray(block.global_ids, dtype=np.int64) for block in target.mesh.blocks
+        )
+    )
+    if material_rows.target_cell_global_ids != tuple(target_cell_ids.tolist()):
+        raise ValueError("Target material rows differ from canonical target cell order.")
+    return material_rows, source_coverage, target_coverage
+
+
 def _extend_prior_volume_material_chain(
     prior_transition: CellMeshTransition | None,
     source: CellMeshingResult,
@@ -576,77 +675,15 @@ def _extend_prior_volume_material_chain(
         reference.root_coverage,
         chart_parent=_material_layer_chart_parent(source, reference.root_geometry),
     )
-    if (
-        source.certification is None
-        or target.certification is None
-        or source.certification.coverage is None
-        or target.certification.coverage is None
-    ):
-        raise ValueError(
-            "Material-reference renewal requires certified source and target coverage."
-        )
-    source.certification.require_passed()
-    target.certification.require_passed()
-    source_coverage = source.certification.coverage
-    target_coverage = target.certification.coverage
-    source_inputs = source.certification.inputs
-    if (
-        reference.source_map.source_id,
-        reference.source_map.source_revision,
-    ) != (source_inputs.source_id, source_inputs.source_revision):
-        raise ValueError(
-            "Material reference source revision disagrees with source certification."
-        )
-    source_cell_ids = np.asarray(source_inputs.cell_global_ids, dtype=np.int64)
-    mesh_source_ids = np.concatenate(
-        tuple(
-            np.asarray(block.global_ids, dtype=np.int64) for block in source.mesh.blocks
-        )
-    )
-    if not np.array_equal(source_cell_ids, mesh_source_ids):
-        raise ValueError("Source material rows do not match canonical source cell order.")
-    if not (
-        len(source_entities) == source_cell_ids.size
-        and len(source_regions) == source_cell_ids.size
-        and len(source_occurrences) == source_cell_ids.size
-    ):
-        raise ValueError(
-            "Material-reference identity rows do not cover the source endpoint."
-        )
-    if tuple(
-        source_coverage.region_ids[int(value)]
-        for value in np.asarray(source_coverage.cell_regions, dtype=np.int64)
-    ) != tuple(source_regions):
-        raise ValueError(
-            "Material-reference regions differ from certified source assignments."
-        )
-    target_region_ids = tuple(
-        target_coverage.region_ids[int(value)]
-        for value in np.asarray(target_coverage.cell_regions, dtype=np.int64)
-    )
-    if target_region_ids != tuple(
-        target_coverage.region_ids[int(value)]
-        for value in np.asarray(target.certification.inputs.cell_regions, dtype=np.int64)
-    ):
-        raise ValueError(
-            "Target material regions disagree with certified target assignments."
-        )
-    material_rows = propagate_material_association_rows(
-        source.mesh,
-        target.mesh,
+    material_rows, source_coverage, target_coverage = _retarget_material_identity_rows(
+        source,
+        target,
         lineage,
-        source_entities,
-        source_regions,
-        source_occurrences,
-        target_region_ids,
+        reference,
+        source_entities=source_entities,
+        source_regions=source_regions,
+        source_occurrences=source_occurrences,
     )
-    target_cell_ids = np.concatenate(
-        tuple(
-            np.asarray(block.global_ids, dtype=np.int64) for block in target.mesh.blocks
-        )
-    )
-    if material_rows.target_cell_global_ids != tuple(target_cell_ids.tolist()):
-        raise ValueError("Target material rows differ from canonical target cell order.")
     target_reference_maps = _compose_material_reference_maps(
         source, target, source_reference_maps, reference_maps, coarsening=coarsening
     )
@@ -811,37 +848,85 @@ def _validated_source_chart_parent(
     return None
 
 
-def _finalize_native(
-    prepared: PreparedMeshAdaptation,
+def _coordinate_maps_for_adapted_route(
+    source: CellMeshingResult,
+    mesh: CellMesh,
     edit: CellTopologyEdit,
-    kind: MeshTransitionKind,
+    lineage: MeshLineage,
+    coarsening: NestedReferenceWitnesses | None,
     /,
     *,
-    conservative: bool,
-    periodic_edge_lock: PeriodicRefinementEdgeLock | None = None,
-    refinement_parent_cell_ids: ArrayLike | None = None,
-    refinement_source_edge_ids: ArrayLike | None = None,
-    refinement_edge_vertex_ids: ArrayLike | None = None,
-    mixed_outcome: MixedAdaptationOutcome | None = None,
-    polyhedral_outcome: PolyhedralAdaptationOutcome | None = None,
-    surface_metric_outcome: SurfaceMetricOutcome | None = None,
-    coverage_renewal: PolyhedralCoverageRenewal | None = None,
-    exact_source_vertices: tuple[tuple[Fraction, ...], ...] | None = None,
-    validated_chart_parent: ValidatedImplicitChartParent | None = None,
-) -> _NativeTarget:
-    """Assemble, inherit organization and associations, certify, and bind transfer."""
+    periodic_source: bool,
+    mixed_outcome: MixedAdaptationOutcome | None,
+    polyhedral_outcome: PolyhedralAdaptationOutcome | None,
+    surface_metric_outcome: SurfaceMetricOutcome | None,
+    exact_source_vertices: tuple[tuple[Fraction, ...], ...] | None,
+) -> tuple[
+    CellMesh,
+    CellGeometrySpec,
+    tuple[ReferenceCellMapWitnesses, ...],
+    tuple[tuple[Any, ...], ...] | None,
+]:
+    """Select the route's target geometry, retaining exact periodic vertex rows."""
+    quotient_rows = None
+    if polyhedral_outcome is not None:
+        geometry = polyhedral_outcome.target_geometry
+        geometry.resolve(mesh)
+        reference_maps = ()
+    elif mixed_outcome is not None:
+        geometry, reference_maps = _mixed_geometry_for_target(
+            source, mesh, lineage, mixed_outcome
+        )
+        if periodic_source:
+            if not np.array_equal(
+                np.asarray(mesh.vertex_global_ids, dtype=np.int64),
+                np.asarray(edit.vertex_global_ids, dtype=np.int64),
+            ):
+                raise ValueError("Mixed exact vertex rows do not follow the target mesh.")
+            quotient_rows = mixed_outcome.exact_vertex_coordinates
+            if quotient_rows is None:
+                raise ValueError(
+                    "Periodic mixed geometry requires exact target vertices."
+                )
+    elif surface_metric_outcome is not None:
+        geometry = CellGeometrySpec.affine(mesh)
+        reference_maps = surface_metric_outcome.geometry.reference_maps
+    else:
+        mesh, geometry, reference_maps, quotient_rows = _restricted_target_geometry(
+            source,
+            mesh,
+            edit,
+            coarsening=coarsening,
+            exact_source_vertices=exact_source_vertices,
+        )
+    return mesh, geometry, reference_maps, quotient_rows
 
-    from .. import _adaptation as _adaptation_pkg
 
+def _stage_adapted_topology_and_maps(
+    prepared: PreparedMeshAdaptation,
+    edit: CellTopologyEdit,
+    /,
+    *,
+    periodic_edge_lock: PeriodicRefinementEdgeLock | None,
+    refinement_parent_cell_ids: ArrayLike | None,
+    refinement_source_edge_ids: ArrayLike | None,
+    refinement_edge_vertex_ids: ArrayLike | None,
+    mixed_outcome: MixedAdaptationOutcome | None,
+    polyhedral_outcome: PolyhedralAdaptationOutcome | None,
+    surface_metric_outcome: SurfaceMetricOutcome | None,
+    exact_source_vertices: tuple[tuple[Fraction, ...], ...] | None,
+) -> tuple[
+    CellMesh,
+    CellGeometrySpec,
+    MeshLineage,
+    VertexInterpolationStencil,
+    CellTopologyEdit,
+    tuple[ReferenceCellMapWitnesses, ...],
+    NestedReferenceWitnesses | None,
+    bool,
+]:
+    """Assemble the edit and bind exact maps and the periodic quotient before proof."""
     source = prepared.source
-    source_certification = source.certification
-    if validated_chart_parent is None:
-        validated_chart_parent = _adaptation_pkg._validated_source_chart_parent(source)
-    validated_validity_parent = (
-        None
-        if source_certification is None
-        else ValidatedCellValidityParent(source.audit.validity)
-    )
     periodic_source = source.mesh.periodic_topology is not None
     if polyhedral_outcome is None:
         mesh, lineage, stencil = assemble_topology_edit(
@@ -880,37 +965,18 @@ def _finalize_native(
             )
         if hierarchy is not None:
             coarsening = _bisection_coarsening_witness(source.mesh, mesh, edit, hierarchy)
-    quotient_rows = None
-    if polyhedral_outcome is not None:
-        geometry = polyhedral_outcome.target_geometry
-        geometry.resolve(mesh)
-        reference_maps = ()
-    elif mixed_outcome is not None:
-        geometry, reference_maps = _mixed_geometry_for_target(
-            source, mesh, lineage, mixed_outcome
-        )
-        if periodic_source:
-            if not np.array_equal(
-                np.asarray(mesh.vertex_global_ids, dtype=np.int64),
-                np.asarray(edit.vertex_global_ids, dtype=np.int64),
-            ):
-                raise ValueError("Mixed exact vertex rows do not follow the target mesh.")
-            quotient_rows = mixed_outcome.exact_vertex_coordinates
-            if quotient_rows is None:
-                raise ValueError(
-                    "Periodic mixed geometry requires exact target vertices."
-                )
-    elif surface_metric_outcome is not None:
-        geometry = CellGeometrySpec.affine(mesh)
-        reference_maps = surface_metric_outcome.geometry.reference_maps
-    else:
-        mesh, geometry, reference_maps, quotient_rows = _restricted_target_geometry(
-            source,
-            mesh,
-            edit,
-            coarsening=coarsening,
-            exact_source_vertices=exact_source_vertices,
-        )
+    mesh, geometry, reference_maps, quotient_rows = _coordinate_maps_for_adapted_route(
+        source,
+        mesh,
+        edit,
+        lineage,
+        coarsening,
+        periodic_source=periodic_source,
+        mixed_outcome=mixed_outcome,
+        polyhedral_outcome=polyhedral_outcome,
+        surface_metric_outcome=surface_metric_outcome,
+        exact_source_vertices=exact_source_vertices,
+    )
     if periodic_source:
         edit = edit._replace(coordinates=np.asarray(mesh.coordinates, dtype=np.float64))
         quotient_bank = _quotient_chart_bank(source, mesh, quotient_rows)
@@ -988,6 +1054,42 @@ def _finalize_native(
             require_periodic_geometry_face_maps(mesh, geometry)
         if quotient_rows is not None and mixed_outcome is None:
             geometry = _vertex_source_target_geometry(mesh, quotient_bank)
+    return (
+        mesh,
+        geometry,
+        lineage,
+        stencil,
+        edit,
+        reference_maps,
+        coarsening,
+        exact_bisection_route,
+    )
+
+
+def _bind_adapted_coordinate_transition(
+    prepared: PreparedMeshAdaptation,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    edit: CellTopologyEdit,
+    reference_maps: tuple[ReferenceCellMapWitnesses, ...],
+    /,
+    *,
+    coarsening: NestedReferenceWitnesses | None,
+    exact_bisection_route: bool,
+    mixed_outcome: MixedAdaptationOutcome | None,
+    surface_metric_outcome: SurfaceMetricOutcome | None,
+    coverage_renewal: PolyhedralCoverageRenewal | None,
+) -> tuple[
+    CellMesh,
+    CellGeometrySpec,
+    tuple[ReferenceCellMapWitnesses, ...],
+    CellGeometryTransition | None,
+    SurfaceMetricOutcome | None,
+    SurfaceChartWitness | SourceBoundaryChartWitness | None,
+    bool,
+]:
+    """Prove the requested coordinate relation or preserve its explicit refusal."""
+    source = prepared.source
     transition_geometry = None
     surface_chart_witness = None
     linear_transfer = True
@@ -1071,6 +1173,42 @@ def _finalize_native(
                 reference_maps = ()
             else:
                 raise
+    return (
+        mesh,
+        geometry,
+        reference_maps,
+        transition_geometry,
+        surface_metric_outcome,
+        surface_chart_witness,
+        linear_transfer,
+    )
+
+
+def _renew_adapted_source_claims(
+    prepared: PreparedMeshAdaptation,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    lineage: MeshLineage,
+    stencil: VertexInterpolationStencil,
+    reference_maps: tuple[ReferenceCellMapWitnesses, ...],
+    /,
+    *,
+    transition_geometry: CellGeometryTransition | None,
+    coarsening: NestedReferenceWitnesses | None,
+    mixed_outcome: MixedAdaptationOutcome | None,
+    surface_metric_outcome: SurfaceMetricOutcome | None,
+    coverage_renewal: PolyhedralCoverageRenewal | None,
+) -> tuple[
+    MeshCertificationInputs | None,
+    tuple[ValidatedSourceFidelityWitness, ...],
+    tuple[GeometryAssociation, ...],
+    ComputedLayerCoreRoot | None,
+]:
+    """Reprove a retained root and renew the exact target-bound source claims."""
+    source = prepared.source
+    retained_inputs = (
+        None if source.certification is None else source.certification.inputs
+    )
     association_transfer = prepared.policy.association_transfer
     root = source.layer_core_root_geometry
     computed_root = None
@@ -1132,7 +1270,36 @@ def _finalize_native(
     certification_inputs, validated_witnesses, cad_tables = (
         (None, (), ()) if renewed_inputs is None else renewed_inputs
     )
-    patches, zones, labels, boundaries = _inherited_organization(source, mesh, lineage)
+    return certification_inputs, validated_witnesses, cad_tables, computed_root
+
+
+def _inherit_adapted_geometric_organization(
+    prepared: PreparedMeshAdaptation,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    lineage: MeshLineage,
+    stencil: VertexInterpolationStencil,
+    reference_maps: tuple[ReferenceCellMapWitnesses, ...],
+    /,
+    *,
+    transition_geometry: CellGeometryTransition | None,
+    coarsening: NestedReferenceWitnesses | None,
+    mixed_outcome: MixedAdaptationOutcome | None,
+    surface_metric_outcome: SurfaceMetricOutcome | None,
+    certification_inputs: MeshCertificationInputs | None,
+    validated_witnesses: tuple[ValidatedSourceFidelityWitness, ...],
+    cad_tables: tuple[GeometryAssociation, ...],
+    computed_root: ComputedLayerCoreRoot | None,
+) -> tuple[
+    tuple[GeometryAssociation, ...],
+    SurfaceModel | None,
+    SurfaceSourceCharts | None,
+    LayerCurvingSourceEvidence | None,
+    RefinedColumnCertification | None,
+]:
+    """Carry boundary associations, layer evidence and source organization forward."""
+    source = prepared.source
+    association_transfer = prepared.policy.association_transfer
     column_certification = source.layer_core_column_certification
     if column_certification is not None:
         owner = _layer_core_transfer_owner(association_transfer)
@@ -1260,6 +1427,29 @@ def _finalize_native(
                 () if mixed_outcome is None else mixed_outcome.coarsening_maps
             ),
         )
+    return (
+        associations,
+        target_boundary,
+        surface_source,
+        layer_curving_evidence,
+        column_certification,
+    )
+
+
+def _adapted_acceptance_premises(
+    source: CellMeshingResult,
+    mesh: CellMesh,
+    certification_inputs: MeshCertificationInputs | None,
+    transition_geometry: CellGeometryTransition | None,
+    coarsening: NestedReferenceWitnesses | None,
+    validated_chart_parent: ValidatedImplicitChartParent | None,
+    /,
+) -> tuple[
+    NestedRestrictionPremise | None,
+    ImplicitChartPremise | None,
+    ValidatedImplicitChartParent | None,
+]:
+    """Offer only the nested and exact implicit premises the transition retained."""
     # The certified source embedding and the exact transition offer the target
     # its nested-restriction embedding theorem; acceptance proves it from
     # scratch when the theorem's premises do not hold.
@@ -1298,6 +1488,124 @@ def _finalize_native(
             validated_chart_parent.certificate,
             None,
         )
+    return embedding_premise, fidelity_premise, validated_chart_parent
+
+
+def _finalize_native(
+    prepared: PreparedMeshAdaptation,
+    edit: CellTopologyEdit,
+    kind: MeshTransitionKind,
+    /,
+    *,
+    conservative: bool,
+    periodic_edge_lock: PeriodicRefinementEdgeLock | None = None,
+    refinement_parent_cell_ids: ArrayLike | None = None,
+    refinement_source_edge_ids: ArrayLike | None = None,
+    refinement_edge_vertex_ids: ArrayLike | None = None,
+    mixed_outcome: MixedAdaptationOutcome | None = None,
+    polyhedral_outcome: PolyhedralAdaptationOutcome | None = None,
+    surface_metric_outcome: SurfaceMetricOutcome | None = None,
+    coverage_renewal: PolyhedralCoverageRenewal | None = None,
+    exact_source_vertices: tuple[tuple[Fraction, ...], ...] | None = None,
+    validated_chart_parent: ValidatedImplicitChartParent | None = None,
+) -> _NativeTarget:
+    """Assemble, inherit organization and associations, certify, and bind transfer."""
+
+    from .. import _adaptation as _adaptation_pkg
+
+    source = prepared.source
+    source_certification = source.certification
+    if validated_chart_parent is None:
+        validated_chart_parent = _adaptation_pkg._validated_source_chart_parent(source)
+    validated_validity_parent = (
+        None
+        if source_certification is None
+        else ValidatedCellValidityParent(source.audit.validity)
+    )
+    mesh, geometry, lineage, stencil, edit, reference_maps, coarsening, bisection = (
+        _stage_adapted_topology_and_maps(
+            prepared,
+            edit,
+            periodic_edge_lock=periodic_edge_lock,
+            refinement_parent_cell_ids=refinement_parent_cell_ids,
+            refinement_source_edge_ids=refinement_source_edge_ids,
+            refinement_edge_vertex_ids=refinement_edge_vertex_ids,
+            mixed_outcome=mixed_outcome,
+            polyhedral_outcome=polyhedral_outcome,
+            surface_metric_outcome=surface_metric_outcome,
+            exact_source_vertices=exact_source_vertices,
+        )
+    )
+
+    (
+        mesh,
+        geometry,
+        reference_maps,
+        transition_geometry,
+        surface_metric_outcome,
+        surface_chart_witness,
+        linear_transfer,
+    ) = _bind_adapted_coordinate_transition(
+        prepared,
+        mesh,
+        geometry,
+        edit,
+        reference_maps,
+        coarsening=coarsening,
+        exact_bisection_route=bisection,
+        mixed_outcome=mixed_outcome,
+        surface_metric_outcome=surface_metric_outcome,
+        coverage_renewal=coverage_renewal,
+    )
+
+    certification_inputs, validated_witnesses, cad_tables, computed_root = (
+        _renew_adapted_source_claims(
+            prepared,
+            mesh,
+            geometry,
+            lineage,
+            stencil,
+            reference_maps,
+            transition_geometry=transition_geometry,
+            coarsening=coarsening,
+            mixed_outcome=mixed_outcome,
+            surface_metric_outcome=surface_metric_outcome,
+            coverage_renewal=coverage_renewal,
+        )
+    )
+    patches, zones, labels, boundaries = _inherited_organization(source, mesh, lineage)
+    (
+        associations,
+        target_boundary,
+        surface_source,
+        layer_curving_evidence,
+        column_certification,
+    ) = _inherit_adapted_geometric_organization(
+        prepared,
+        mesh,
+        geometry,
+        lineage,
+        stencil,
+        reference_maps,
+        transition_geometry=transition_geometry,
+        coarsening=coarsening,
+        mixed_outcome=mixed_outcome,
+        surface_metric_outcome=surface_metric_outcome,
+        certification_inputs=certification_inputs,
+        validated_witnesses=validated_witnesses,
+        cad_tables=cad_tables,
+        computed_root=computed_root,
+    )
+    embedding_premise, fidelity_premise, validated_chart_parent = (
+        _adapted_acceptance_premises(
+            source,
+            mesh,
+            certification_inputs,
+            transition_geometry,
+            coarsening,
+            validated_chart_parent,
+        )
+    )
     target = certify_cell_mesh(
         mesh,
         source.coordinate_contract,

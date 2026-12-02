@@ -46,10 +46,16 @@ from ._trim_helpers import PeriodOffset
 
 
 if TYPE_CHECKING:
-    from .._meshing_domain import MeshingDomain, PatchCurveUse, SourcePreparation
+    from .._meshing_domain import (
+        MeshingDomain,
+        PatchBoundaryUse,
+        PatchCurveUse,
+        SourcePreparation,
+    )
     from .._surface_source_support import _CadCurveUseBinding, SurfaceSourceCharts
     from ._curve_approximation_topology import TrimReferenceSegment
     from ._intersection import RootEndpoint
+    from ._model import BRepModel
 
 
 type ExactChartBox = tuple[
@@ -773,6 +779,296 @@ def _torus_trim_sides(
     return tuple(ordered)
 
 
+type _TrimUseIndex = tuple[int, int]
+type _TrimLine = tuple[ChartScalar, ChartScalar, Fraction]
+type _TrimUses = tuple[tuple[PatchBoundaryUse, ...], ...]
+type _TrimCoedges = tuple[tuple[int, ...], ...]
+
+
+def _bound_trim_chart_uses(
+    authority: BRepModel,
+    preparation: SourcePreparation,
+    uses: _TrimUses,
+    coedges: _TrimCoedges,
+    poles: dict[_TrimUseIndex, ChartScalar],
+    /,
+) -> (
+    tuple[
+        dict[_TrimUseIndex, _TrimLine],
+        dict[_TrimUseIndex, tuple[float, float]],
+        dict[_TrimUseIndex, np.ndarray],
+    ]
+    | None
+):
+    """Bound authored coedge carriers, including their exact endpoint roots."""
+    lines: dict[_TrimUseIndex, _TrimLine] = {}
+    ranges: dict[_TrimUseIndex, tuple[float, float]] = {}
+    boxes: dict[_TrimUseIndex, np.ndarray] = {}
+    for li, loop in enumerate(uses):
+        for ui, use in enumerate(loop):
+            key = li, ui
+            if key in poles:
+                continue
+            coedge = coedges[li][ui]
+            line = _constant_chart_line(use.pcurve, 0)
+            if line is not None:
+                lines[key] = line
+            first, last = min(use.first, use.last), max(use.first, use.last)
+            for root in authority.geometry.coedge_endpoint_roots[coedge]:
+                if root is not None:
+                    low, high = root.parameter_enclosure()
+                    if not np.isfinite(low) or not np.isfinite(high) or low > high:
+                        return None
+                    first, last = min(first, low), max(last, high)
+            carrier_domain = use.pcurve.parameter_domain
+            if carrier_domain is not None:
+                first, last = max(first, carrier_domain[0]), min(last, carrier_domain[1])
+            if not first < last:
+                return None
+            box = np.asarray(preparation.curve_box(use.pcurve, first, last))
+            if (
+                box.shape != (2, 2)
+                or np.any(~np.isfinite(box))
+                or np.any(box[0] > box[1])
+            ):
+                return None
+            ranges[key] = first, last
+            boxes[key] = box
+    return lines, ranges, boxes
+
+
+def _has_unique_trim_seam(
+    authority: BRepModel,
+    uses: _TrimUses,
+    coedges: _TrimCoedges,
+    lines: dict[_TrimUseIndex, _TrimLine],
+    /,
+) -> bool | None:
+    """Recognize opposite authored uses of one edge at the exact deck limits."""
+    from .._meshing_domain import PatchCurveUse
+
+    seam_found = False
+    for first, line in lines.items():
+        if not _same(line[0], Fraction(0)):
+            continue
+        low_use = uses[first[0]][first[1]]
+        low_edge = coedges[first[0]][first[1]]
+        for second, other in lines.items():
+            if not _same(other[0], _TAU):
+                continue
+            high_use = uses[second[0]][second[1]]
+            high_edge = coedges[second[0]][second[1]]
+            if (
+                isinstance(low_use, PatchCurveUse)
+                and isinstance(high_use, PatchCurveUse)
+                and authority.geometry.coedge_edges[low_edge]
+                == authority.geometry.coedge_edges[high_edge]
+                and low_use.sense == -high_use.sense
+                and low_use.first == high_use.first
+                and low_use.last == high_use.last
+                and _same(line[1], other[1])
+                and line[2] == other[2]
+            ):
+                if seam_found:
+                    return None
+                seam_found = True
+    return seam_found
+
+
+def _prove_trim_seam_overhang(
+    domain: MeshingDomain,
+    patch: int,
+    preparation: SourcePreparation,
+    index: _TrimUseIndex,
+    use: PatchBoundaryUse,
+    parameter_range: tuple[float, float],
+    start: ChartScalar | None,
+    stop: ChartScalar | None,
+    /,
+) -> bool:
+    """Enclose the non-seam endpoint and prove monotone inward travel."""
+    from .._domain_boundary import _rooted_patch_chart_junctions
+
+    if start is None and stop is None:
+        return False
+    if start is not None and stop is not None and _same(start, stop):
+        return False
+    if start is None or stop is None:
+        li, ui = index
+        junctions = _rooted_patch_chart_junctions(domain, patch, preparation)[li]
+        opposite = junctions[ui - 1 if start is None else ui]
+        if opposite.lower[0] < 0 or _sheet_sign(
+            _difference(opposite.upper[0], _TAU)
+        ) not in (-1, 0):
+            return False
+    expected = (
+        (1 if _same(start, Fraction(0)) else -1)
+        if start is not None
+        else (1 if stop is not None and _same(stop, _TAU) else -1)
+    )
+    expected *= use.sense * (1 if use.last > use.first else -1)
+    lower, upper = preparation.curve_derivative_bounds(use.pcurve, *parameter_range)
+    lower, upper = np.asarray(lower), np.asarray(upper)
+    return not (
+        lower.shape != (2,)
+        or upper.shape != (2,)
+        or np.any(~np.isfinite(lower))
+        or np.any(~np.isfinite(upper))
+        or np.any(lower > upper)
+        or (expected > 0 and not float(lower[0]) > 0)
+        or (expected < 0 and not float(upper[0]) < 0)
+    )
+
+
+def _bound_trim_sheet_longitude(
+    domain: MeshingDomain,
+    patch: int,
+    authority: BRepModel,
+    face: int,
+    preparation: SourcePreparation,
+    uses: _TrimUses,
+    coedges: _TrimCoedges,
+    poles: dict[_TrimUseIndex, ChartScalar],
+    lines: dict[_TrimUseIndex, _TrimLine],
+    ranges: dict[_TrimUseIndex, tuple[float, float]],
+    boxes: dict[_TrimUseIndex, np.ndarray],
+    full_turn: bool,
+    /,
+) -> tuple[Fraction | None, Fraction | None] | None:
+    """Prove no authored non-seam use escapes the chosen periodic sheet."""
+    from .._domain_boundary import _exact_line_junction_box
+    from .._meshing_domain import _same_brep_trim_endpoint
+
+    def endpoint_seam(li: int, ui: int, start: bool) -> ChartScalar | None:
+        loop, edges = uses[li], coedges[li]
+        neighbor = (ui - 1) % len(loop) if start else (ui + 1) % len(loop)
+        line = lines.get((li, neighbor))
+        if line is None or not (_same(line[0], Fraction(0)) or _same(line[0], _TAU)):
+            return None
+        a, b = (neighbor, ui) if start else (ui, neighbor)
+        if (
+            not _same_brep_trim_endpoint(
+                authority, face, edges[a], edges[b], loop[a], loop[b]
+            )
+            and _exact_line_junction_box(
+                authority, face, edges[a], edges[b], loop[a], loop[b]
+            )
+            is None
+        ):
+            return None
+        return line[0]
+
+    u_low: Fraction | None = None
+    u_high: Fraction | None = None
+    for li, loop in enumerate(uses):
+        for ui, use in enumerate(loop):
+            line = lines.get((li, ui))
+            if (li, ui) in poles or (
+                full_turn
+                and line is not None
+                and (_same(line[0], Fraction(0)) or _same(line[0], _TAU))
+            ):
+                continue
+            box = boxes[(li, ui)]
+            low, high = (Fraction.from_float(float(box[row, 0])) for row in (0, 1))
+            if not full_turn or (low >= 0 and _sheet_sign(_difference(high, _TAU)) == -1):
+                u_low = low if u_low is None else min(u_low, low)
+                u_high = high if u_high is None else max(u_high, high)
+                continue
+            start, stop = endpoint_seam(li, ui, True), endpoint_seam(li, ui, False)
+            if not _prove_trim_seam_overhang(
+                domain, patch, preparation, (li, ui), use, ranges[(li, ui)], start, stop
+            ):
+                return None
+    return u_low, u_high
+
+
+def _trim_sphere_latitude_extent(
+    sphere_poles: dict[_TrimUseIndex, ChartScalar],
+    exact_v: dict[_TrimUseIndex, tuple[ChartScalar, ChartScalar]],
+    boxes: dict[_TrimUseIndex, np.ndarray],
+    /,
+) -> tuple[tuple[ChartScalar, ChartScalar], tuple[ChartScalar, ...]] | None:
+    """Prove distinct cardinal collapses and exclude regular uses crossing a pole."""
+    south = chart_scale(_QUARTER, Fraction(-1))
+    pole_roots = tuple(
+        root
+        for root in (south, _QUARTER)
+        if any(_same(latitude, root) for latitude in sphere_poles.values())
+    )
+    if len(pole_roots) != len(sphere_poles):
+        return None
+    intervals = [
+        exact_v.get(
+            key,
+            (
+                Fraction.from_float(float(box[0, 1])),
+                Fraction.from_float(float(box[1, 1])),
+            ),
+        )
+        for key, box in boxes.items()
+    ]
+    low_bound, high_bound = intervals[0]
+    for low, high in intervals[1:]:
+        low_sign = _sheet_sign(_difference(low, low_bound))
+        high_sign = _sheet_sign(_difference(high, high_bound))
+        if low_sign is None or high_sign is None:
+            return None
+        low_bound = low if low_sign < 0 else low_bound
+        high_bound = high if high_sign > 0 else high_bound
+    if any(_same(root, south) for root in pole_roots):
+        if _sheet_sign(_difference(low_bound, south)) not in (0, 1):
+            return None
+        low_bound = south
+    if any(_same(root, _QUARTER) for root in pole_roots):
+        if _sheet_sign(_difference(_QUARTER, high_bound)) not in (0, 1):
+            return None
+        high_bound = _QUARTER
+    return (low_bound, high_bound), pole_roots
+
+
+def _certify_polar_trim_sheet(
+    domain: MeshingDomain, patch: int, surface: AbstractSurfacePatch, /
+) -> BRepTrimSheetProof | None:
+    """Bind the exact full-turn polar plane and its possible collapsed fiber."""
+    from .._domain_boundary import _rooted_patch_chart_endpoints, exact_plane_chart
+    from .._meshing_domain import PatchPoleUse
+
+    plane = exact_plane_chart(domain, patch)
+    if plane is None or surface.native_period_symbols()[0] != "two_pi":
+        return None
+    endpoints = _rooted_patch_chart_endpoints(domain, patch)
+    values = tuple(point[1] for loop in endpoints for edge in loop for point in edge)
+    if not values or min(values) == max(values):
+        return None
+    low, high = min(values), max(values)
+    root = _revolution_plane_pole(surface)
+    if root is None:
+        return None
+    poles = [
+        edge
+        for loop, sides in zip(domain.patches[patch].loops, endpoints, strict=True)
+        for use, edge in zip(loop, sides, strict=True)
+        if isinstance(use, PatchPoleUse)
+    ]
+    expected_poles = (root,) if root in (low, high) else ()
+    if len(poles) != len(expected_poles) or any(
+        a[1] != root or b[1] != root for a, b in poles
+    ):
+        return None
+    embedding = certify_source_embedding(
+        surface,
+        ((Fraction(0), low), (_TAU, high)),
+        deck_axes=(0,),
+        pole_roots=expected_poles,
+    )
+    return (
+        None
+        if embedding is None
+        else BRepTrimSheetProof(domain, domain.domain_id, patch, embedding)
+    )
+
+
 def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof | None:
     """Prove a plane, cylinder, frustum, polar plane, sphere, or ring-torus sheet.
 
@@ -786,17 +1082,8 @@ def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof
     trimmed interior, prove a separate solver region has the same symbolic
     full-period domain, or establish trim homotopy/partition.
     """
-    from .._domain_boundary import (
-        _exact_line_junction_box,
-        _rooted_patch_chart_endpoints,
-        _rooted_patch_chart_junctions,
-        exact_plane_chart,
-    )
     from .._meshing_domain import (
-        _same_brep_trim_endpoint,
         MeshingDomain,
-        PatchCurveUse,
-        PatchPoleUse,
         SourcePreparation,
     )
 
@@ -809,43 +1096,10 @@ def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof
         authority = domain.brep_authority
         face = domain.source_indices[2][patch]
         surface = domain.patches[patch].surface
-        if _family(surface) == "revolution-plane":
-            plane = exact_plane_chart(domain, patch)
-            if plane is None or surface.native_period_symbols()[0] != "two_pi":
-                return None
-            endpoints = _rooted_patch_chart_endpoints(domain, patch)
-            values = tuple(
-                point[1] for loop in endpoints for edge in loop for point in edge
-            )
-            if not values or min(values) == max(values):
-                return None
-            low, high = min(values), max(values)
-            root = _revolution_plane_pole(surface)
-            if root is None:
-                return None
-            poles = [
-                edge
-                for loop, sides in zip(
-                    domain.patches[patch].loops, endpoints, strict=True
-                )
-                for use, edge in zip(loop, sides, strict=True)
-                if isinstance(use, PatchPoleUse)
-            ]
-            expected_poles = (root,) if root in (low, high) else ()
-            if len(poles) != len(expected_poles) or any(
-                a[1] != root or b[1] != root for a, b in poles
-            ):
-                return None
-            embedding = certify_source_embedding(
-                surface,
-                ((Fraction(0), low), (_TAU, high)),
-                deck_axes=(0,),
-                pole_roots=expected_poles,
-            )
-            if embedding is None:
-                return None
-            return BRepTrimSheetProof(domain, domain.domain_id, patch, embedding)
         family = _family(surface)
+        if family == "revolution-plane":
+            return _certify_polar_trim_sheet(domain, patch, surface)
+
         if family == "ring-torus" and _torus_trim_sides(domain, patch) is not None:
             embedding = certify_source_embedding(surface, _TORUS_BOX, deck_axes=(0, 1))
             if embedding is None:
@@ -871,7 +1125,6 @@ def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof
             )
         ):
             return None
-        geometry = authority.geometry
         sphere_poles: dict[tuple[int, int], ChartScalar] = {}
         exact_v: dict[tuple[int, int], tuple[ChartScalar, ChartScalar]] = {}
         if family == "sphere":
@@ -880,40 +1133,12 @@ def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof
                 return None
             sphere_poles, exact_v = latitudes
         preparation = SourcePreparation(domain)
-        lines = {}
-        ranges = {}
-        boxes = {}
-        for li, loop in enumerate(uses):
-            for ui, use in enumerate(loop):
-                if (li, ui) in sphere_poles:
-                    continue
-                coedge = coedges[li][ui]
-                line = _constant_chart_line(use.pcurve, 0)
-                if line is not None:
-                    lines[(li, ui)] = line
-                first, last = min(use.first, use.last), max(use.first, use.last)
-                for root in geometry.coedge_endpoint_roots[coedge]:
-                    if root is not None:
-                        low, high = root.parameter_enclosure()
-                        if not np.isfinite(low) or not np.isfinite(high) or low > high:
-                            return None
-                        first, last = min(first, low), max(last, high)
-                # A root on this carrier is necessarily in its authored domain.
-                carrier_domain = use.pcurve.parameter_domain
-                if carrier_domain is not None:
-                    first = max(first, carrier_domain[0])
-                    last = min(last, carrier_domain[1])
-                if not first < last:
-                    return None
-                box = np.asarray(preparation.curve_box(use.pcurve, first, last))
-                if (
-                    box.shape != (2, 2)
-                    or np.any(~np.isfinite(box))
-                    or np.any(box[0] > box[1])
-                ):
-                    return None
-                ranges[(li, ui)] = (first, last)
-                boxes[(li, ui)] = box
+        carrier_data = _bound_trim_chart_uses(
+            authority, preparation, uses, coedges, sphere_poles
+        )
+        if carrier_data is None:
+            return None
+        lines, ranges, boxes = carrier_data
         v_low = min(Fraction.from_float(float(box[0, 1])) for box in boxes.values())
         v_high = max(Fraction.from_float(float(box[1, 1])) for box in boxes.values())
         if v_low == v_high:
@@ -921,44 +1146,10 @@ def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof
         v_bounds: tuple[ChartScalar, ChartScalar] = (v_low, v_high)
         pole_roots: tuple[ChartScalar, ...] = ()
         if family == "sphere":
-            south = chart_scale(_QUARTER, Fraction(-1))
-            pole_roots = tuple(
-                root
-                for root in (south, _QUARTER)
-                if any(_same(latitude, root) for latitude in sphere_poles.values())
-            )
-            # Every pole use names a distinct exact cardinal latitude.
-            if len(pole_roots) != len(sphere_poles):
+            sphere_extent = _trim_sphere_latitude_extent(sphere_poles, exact_v, boxes)
+            if sphere_extent is None:
                 return None
-            intervals = [
-                exact_v.get(
-                    key,
-                    (
-                        Fraction.from_float(float(box[0, 1])),
-                        Fraction.from_float(float(box[1, 1])),
-                    ),
-                )
-                for key, box in boxes.items()
-            ]
-            low_bound, high_bound = intervals[0]
-            for low, high in intervals[1:]:
-                low_sign = _sheet_sign(_difference(low, low_bound))
-                high_sign = _sheet_sign(_difference(high, high_bound))
-                if low_sign is None or high_sign is None:
-                    return None
-                low_bound = low if low_sign < 0 else low_bound
-                high_bound = high if high_sign > 0 else high_bound
-            # A declared pole is the sheet's latitude side; no regular use may
-            # cross it.
-            if any(_same(root, south) for root in pole_roots):
-                if _sheet_sign(_difference(low_bound, south)) not in (0, 1):
-                    return None
-                low_bound = south
-            if any(_same(root, _QUARTER) for root in pole_roots):
-                if _sheet_sign(_difference(_QUARTER, high_bound)) not in (0, 1):
-                    return None
-                high_bound = _QUARTER
-            v_bounds = (low_bound, high_bound)
+            v_bounds, pole_roots = sphere_extent
         if family == "plane":
             u_low = min(Fraction.from_float(float(box[0, 0])) for box in boxes.values())
             u_high = max(Fraction.from_float(float(box[1, 0])) for box in boxes.values())
@@ -968,107 +1159,26 @@ def certify_brep_trim_sheet(domain: object, patch: int, /) -> BRepTrimSheetProof
             if embedding is None:
                 return None
             return BRepTrimSheetProof(domain, domain.domain_id, patch, embedding)
-        seam_pairs = []
-        for first, line in lines.items():
-            if not _same(line[0], Fraction(0)):
-                continue
-            low_use = uses[first[0]][first[1]]
-            low_edge = coedges[first[0]][first[1]]
-            for second, other in lines.items():
-                if not _same(other[0], _TAU):
-                    continue
-                high_use = uses[second[0]][second[1]]
-                high_edge = coedges[second[0]][second[1]]
-                if (
-                    isinstance(low_use, PatchCurveUse)
-                    and isinstance(high_use, PatchCurveUse)
-                    and authority.geometry.coedge_edges[low_edge]
-                    == authority.geometry.coedge_edges[high_edge]
-                    and low_use.sense == -high_use.sense
-                    and low_use.first == high_use.first
-                    and low_use.last == high_use.last
-                    and _same(line[1], other[1])
-                    and line[2] == other[2]
-                ):
-                    seam_pairs.append((first, second))
-        if len(seam_pairs) > 1:
+        full_turn = _has_unique_trim_seam(authority, uses, coedges, lines)
+        if full_turn is None:
             return None
-        full_turn = bool(seam_pairs)
-
-        def endpoint_seam(li: int, ui: int, start: bool) -> ChartScalar | None:
-            loop, edges = uses[li], coedges[li]
-            neighbor = (ui - 1) % len(loop) if start else (ui + 1) % len(loop)
-            line = lines.get((li, neighbor))
-            if line is None or not (_same(line[0], Fraction(0)) or _same(line[0], _TAU)):
-                return None
-            a, b = (neighbor, ui) if start else (ui, neighbor)
-            if (
-                not _same_brep_trim_endpoint(
-                    authority, face, edges[a], edges[b], loop[a], loop[b]
-                )
-                and _exact_line_junction_box(
-                    authority, face, edges[a], edges[b], loop[a], loop[b]
-                )
-                is None
-            ):
-                return None
-            return line[0]
-
-        u_low: Fraction | None = None
-        u_high: Fraction | None = None
-        for li, loop in enumerate(uses):
-            for ui, use in enumerate(loop):
-                line = lines.get((li, ui))
-                if (li, ui) in sphere_poles or (
-                    full_turn
-                    and line is not None
-                    and (_same(line[0], Fraction(0)) or _same(line[0], _TAU))
-                ):
-                    continue
-                box = boxes[(li, ui)]
-                low, high = (Fraction.from_float(float(box[row, 0])) for row in (0, 1))
-                if full_turn and (low < 0 or _sheet_sign(_difference(high, _TAU)) != -1):
-                    start, stop = (
-                        endpoint_seam(li, ui, True),
-                        endpoint_seam(li, ui, False),
-                    )
-                    if start is None and stop is None:
-                        return None
-                    if start is not None and stop is not None and _same(start, stop):
-                        return None
-                    if start is None or stop is None:
-                        junctions = _rooted_patch_chart_junctions(
-                            domain, patch, preparation
-                        )[li]
-                        opposite = junctions[ui - 1 if start is None else ui]
-                        if opposite.lower[0] < 0 or _sheet_sign(
-                            _difference(opposite.upper[0], _TAU)
-                        ) not in (-1, 0):
-                            return None
-                    expected = (
-                        (1 if _same(start, Fraction(0)) else -1)
-                        if start is not None
-                        else (1 if stop is not None and _same(stop, _TAU) else -1)
-                    )
-                    expected *= use.sense * (1 if use.last > use.first else -1)
-                    first, last = ranges[(li, ui)]
-                    lower, upper = preparation.curve_derivative_bounds(
-                        use.pcurve, first, last
-                    )
-                    lower, upper = np.asarray(lower), np.asarray(upper)
-                    if (
-                        lower.shape != (2,)
-                        or upper.shape != (2,)
-                        or np.any(~np.isfinite(lower))
-                        or np.any(~np.isfinite(upper))
-                        or np.any(lower > upper)
-                        or (expected > 0 and not float(lower[0]) > 0)
-                        or (expected < 0 and not float(upper[0]) < 0)
-                    ):
-                        return None
-                else:
-                    u_low = low if u_low is None else min(u_low, low)
-                    u_high = high if u_high is None else max(u_high, high)
+        u_bounds = _bound_trim_sheet_longitude(
+            domain,
+            patch,
+            authority,
+            face,
+            preparation,
+            uses,
+            coedges,
+            sphere_poles,
+            lines,
+            ranges,
+            boxes,
+            full_turn,
+        )
+        if u_bounds is None:
+            return None
+        u_low, u_high = u_bounds
         if full_turn:
             embedding = certify_source_embedding(
                 surface,

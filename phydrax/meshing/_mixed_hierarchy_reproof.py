@@ -37,8 +37,11 @@ from ._mixed_adaptation import (
     _exact_child_to_parent_affine_map,
     _source_root_charts,
     _templates,
+    MixedActiveCell,
     MixedAdaptationHierarchy,
     MixedCellContentTransfer,
+    MixedForestRoot,
+    MixedSibling,
 )
 from ._result import CellMeshingResult
 from ._topology_edit import entity_keys
@@ -110,30 +113,23 @@ def _root_point(
     )
 
 
-def require_rooted_mixed_hierarchy_geometry(
-    root: CellMesh,
-    target: CellMesh,
-    root_partition: ReferenceCellPartition,
+type _MixedRootChart = tuple[
+    int,
+    str,
+    str,
+    tuple[tuple[Fraction, ...], ...],
+    tuple[ExactReferenceChartExpression, ...],
+]
+
+
+def _prove_mixed_initial_forest(
     hierarchy: MixedAdaptationHierarchy,
-    /,
-    *,
+    root_cells: dict[int, tuple[str, str, tuple[int, ...]]],
     root_classes: dict[int, int],
     root_layers: dict[int, tuple[int, int]],
-) -> None:
-    """Prove the complete retained parent/leaf graph and exact root stencils.
-
-    The caller must independently bind ``root_partition`` to the actual root and
-    target coordinate maps and authenticate the root classes and layer controls.
-    Retired keys and IDs are checked against the issued vertex bank and active
-    topology; periodic quotient action is separately reproved against the root.
-    """
-    if not isinstance(hierarchy, MixedAdaptationHierarchy):
-        raise TypeError("A rooted mixed hierarchy is required.")
-    if root.topological_dimension != 3 or target.topological_dimension != 3:
-        raise ValueError("Rooted mixed hierarchy endpoints must be volume meshes.")
-    validate_reference_cell_partition(root_partition)
-    root_cells = _cell_rows(root)
-    target_cells = _cell_rows(target)
+    /,
+) -> dict[int, MixedForestRoot]:
+    """Prove the initial forest is a complete exact partition of the actual root cells."""
     forest = {int(record.cell_id): record for record in hierarchy.forest_roots}
     if len(forest) != len(hierarchy.forest_roots) or not forest:
         raise ValueError("Mixed hierarchy needs unique initial forest roots.")
@@ -173,6 +169,23 @@ def require_rooted_mixed_hierarchy_geometry(
     validate_reference_cell_partition(ReferenceCellPartition(tuple(forest_maps)))
     if {record.root_cell_id for record in forest.values()} != set(root_cells):
         raise ValueError("Mixed initial forest does not cover the original root.")
+    return forest
+
+
+def _admit_mixed_hierarchy_graph(
+    hierarchy: MixedAdaptationHierarchy,
+    root_partition: ReferenceCellPartition,
+    root_cells: dict[int, tuple[str, str, tuple[int, ...]]],
+    target_cells: dict[int, tuple[str, str, tuple[int, ...]]],
+    forest: dict[int, MixedForestRoot],
+    /,
+) -> tuple[
+    dict[int, MixedActiveCell],
+    dict[int, MixedSibling],
+    dict[int, _MixedRootChart],
+    set[int],
+]:
+    """Bind actual active leaves, admitted sibling templates and unique issued cell identities."""
     leaves = {int(cell.cell_id): cell for cell in hierarchy.active_cells}
     siblings = {int(record.parent_id): record for record in hierarchy.siblings}
     if len(leaves) != len(hierarchy.active_cells) or len(siblings) != len(
@@ -247,6 +260,59 @@ def require_rooted_mixed_hierarchy_geometry(
         raise ValueError("Mixed hierarchy has disconnected or undeclared cells.")
     if hierarchy.next_cell_id <= max(issued | set(root_cells), default=-1):
         raise ValueError("Mixed hierarchy cell allocator would reuse an issued ID.")
+    return leaves, siblings, maps, issued
+
+
+def _require_mixed_leaf_root_chart(
+    cell: MixedActiveCell,
+    retained: _MixedRootChart,
+    root_id: int,
+    root_kind: str,
+    name: str,
+    kind: str,
+    vertices: tuple[int, ...],
+    positions: tuple[tuple[Fraction, ...], ...],
+    root_chart: tuple[ExactReferenceChartExpression, ...],
+    cell_class: int,
+    layer: tuple[int, int] | None,
+    /,
+) -> None:
+    """Prove a target leaf retains the exact lifted chart and inherited class/column."""
+    expected_layer = (
+        (cell.column_id, cell.interval_index) if cell.column_id is not None else None
+    )
+    if (
+        cell.block_name,
+        cell.cell_kind,
+        cell.vertices,
+        cell.cell_class,
+        expected_layer,
+    ) != (name, kind, vertices, cell_class, layer):
+        raise ValueError("Mixed leaf changes its parent class or layer ancestry.")
+    if retained[:4] != (
+        root_id,
+        kind,
+        root_kind,
+        positions,
+    ) or not all(
+        expression_equal(first, second)
+        for first, second in zip(retained[4], root_chart, strict=True)
+    ):
+        raise ValueError("Mixed leaf chart differs from its exact root partition.")
+
+
+def _prove_mixed_reachable_root_charts(
+    root_cells: dict[int, tuple[str, str, tuple[int, ...]]],
+    forest: dict[int, MixedForestRoot],
+    leaves: dict[int, MixedActiveCell],
+    siblings: dict[int, MixedSibling],
+    maps: dict[int, _MixedRootChart],
+    issued: set[int],
+    root_classes: dict[int, int],
+    root_layers: dict[int, tuple[int, int]],
+    /,
+) -> dict[int, tuple[tuple[int, Fraction], ...]]:
+    """Follow exact ordered child compositions and prove all leaf charts and shared root stencils."""
     root_points: dict[int, tuple[tuple[int, Fraction], ...]] = {}
     reached: set[int] = set()
     active: set[int] = set()
@@ -274,33 +340,19 @@ def require_rooted_mixed_hierarchy_geometry(
                     "A mixed hierarchy vertex has conflicting exact root stencils."
                 )
         if identifier in leaves:
-            cell = leaves[identifier]
-            expected_layer = (
-                (cell.column_id, cell.interval_index)
-                if cell.column_id is not None
-                else None
-            )
-            if (
-                cell.block_name,
-                cell.cell_kind,
-                cell.vertices,
-                cell.cell_class,
-                expected_layer,
-            ) != (name, kind, vertices, cell_class, layer):
-                raise ValueError("Mixed leaf changes its parent class or layer ancestry.")
-            retained = maps[identifier]
-            if retained[:4] != (
+            _require_mixed_leaf_root_chart(
+                leaves[identifier],
+                maps[identifier],
                 root_id,
-                kind,
                 root_cells[root_id][1],
+                name,
+                kind,
+                vertices,
                 positions,
-            ) or not all(
-                expression_equal(first, second)
-                for first, second in zip(retained[4], root_chart, strict=True)
-            ):
-                raise ValueError(
-                    "Mixed leaf chart differs from its exact root partition."
-                )
+                root_chart,
+                cell_class,
+                layer,
+            )
         else:
             record = siblings.get(identifier)
             if record is None:
@@ -408,6 +460,18 @@ def require_rooted_mixed_hierarchy_geometry(
         )
     if reached != issued:
         raise ValueError("Mixed hierarchy has unreachable parent or leaf cells.")
+    return root_points
+
+
+def _prove_mixed_issued_vertex_keys(
+    root: CellMesh,
+    target: CellMesh,
+    hierarchy: MixedAdaptationHierarchy,
+    root_cells: dict[int, tuple[str, str, tuple[int, ...]]],
+    root_points: dict[int, tuple[tuple[int, Fraction], ...]],
+    /,
+) -> dict[int, tuple[tuple[int, Fraction], ...]]:
+    """Require every issued/retired vertex key to be an actual exact root shape stencil."""
     target_vertices = set(map(int, np.asarray(target.vertex_global_ids, dtype=np.int64)))
     actual_points = dict(hierarchy.vertex_points)
     if len(actual_points) != len(hierarchy.vertex_points):
@@ -461,6 +525,17 @@ def require_rooted_mixed_hierarchy_geometry(
         )
     if hierarchy.next_vertex_id <= max(set(actual_points) | root_vertex_ids, default=-1):
         raise ValueError("Mixed hierarchy vertex allocator would reuse an issued ID.")
+    return actual_points
+
+
+def _require_mixed_retired_entity_identity(
+    root: CellMesh,
+    target: CellMesh,
+    hierarchy: MixedAdaptationHierarchy,
+    actual_points: dict[int, tuple[tuple[int, Fraction], ...]],
+    /,
+) -> None:
+    """Reject retired edge/face conflicts and reuse of original root entity IDs."""
     for degree in (1, 2):
         keys = entity_keys(target, degree)
         ids = np.asarray(target.entity_set(degree).entity_ids, dtype=np.int64)
@@ -502,6 +577,43 @@ def require_rooted_mixed_hierarchy_geometry(
                 raise ValueError("Mixed hierarchy reuses an original root entity ID.")
     if any(degree not in (1, 2) for degree, _, _ in hierarchy.retired_entities):
         raise ValueError("Mixed hierarchy has an unsupported retired entity degree.")
+
+
+def require_rooted_mixed_hierarchy_geometry(
+    root: CellMesh,
+    target: CellMesh,
+    root_partition: ReferenceCellPartition,
+    hierarchy: MixedAdaptationHierarchy,
+    /,
+    *,
+    root_classes: dict[int, int],
+    root_layers: dict[int, tuple[int, int]],
+) -> None:
+    """Prove the complete retained parent/leaf graph and exact root stencils.
+
+    The caller must independently bind ``root_partition`` to the actual root and
+    target coordinate maps and authenticate the root classes and layer controls.
+    Retired keys and IDs are checked against the issued vertex bank and active
+    topology; periodic quotient action is separately reproved against the root.
+    """
+    if not isinstance(hierarchy, MixedAdaptationHierarchy):
+        raise TypeError("A rooted mixed hierarchy is required.")
+    if root.topological_dimension != 3 or target.topological_dimension != 3:
+        raise ValueError("Rooted mixed hierarchy endpoints must be volume meshes.")
+    validate_reference_cell_partition(root_partition)
+    root_cells = _cell_rows(root)
+    target_cells = _cell_rows(target)
+    forest = _prove_mixed_initial_forest(hierarchy, root_cells, root_classes, root_layers)
+    leaves, siblings, maps, issued = _admit_mixed_hierarchy_graph(
+        hierarchy, root_partition, root_cells, target_cells, forest
+    )
+    root_points = _prove_mixed_reachable_root_charts(
+        root_cells, forest, leaves, siblings, maps, issued, root_classes, root_layers
+    )
+    actual_points = _prove_mixed_issued_vertex_keys(
+        root, target, hierarchy, root_cells, root_points
+    )
+    _require_mixed_retired_entity_identity(root, target, hierarchy, actual_points)
     if hierarchy.active_lifted_topology_id != target.lifted_topology_id:
         raise ValueError("Mixed hierarchy is bound to another target topology.")
 

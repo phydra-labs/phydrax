@@ -471,12 +471,12 @@ class _SemidiscreteEvaluator(StrictModule):
         /,
     ) -> Array | None:
         if expression.op == "field":
-            assert expression.symbol is not None
-            return self._lift(expression.symbol, time, args)
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
+            return self._lift(symbol_name, time, args)
         if expression.op == "component":
-            assert expression.axis is not None
+            component_axis = expression._require_operand(expression.axis, "axis")
             source = self._expression_lift(expression.args[0], time, args)
-            return None if source is None else source[..., expression.axis]
+            return None if source is None else source[..., component_axis]
         if expression.op == "negate":
             source = self._expression_lift(expression.args[0], time, args)
             return None if source is None else -source
@@ -560,8 +560,8 @@ class _SemidiscreteEvaluator(StrictModule):
         source = self._expression_lift(expression.args[0], time, args)
         if source is None:
             return None
-        assert expression.coordinate is not None
-        axes = self._axes(expression.coordinate)
+        coordinate_name = expression._require_operand(expression.coordinate, "coordinate")
+        axes = self._axes(coordinate_name)
         if expression.op == "derivative":
             axis = axes[0] if expression.axis is None else axes[expression.axis]
             return self._lift_partial(source, axis=axis, order=expression.order)
@@ -601,8 +601,8 @@ class _SemidiscreteEvaluator(StrictModule):
         if expression.op == "constant":
             return True
         if expression.op == "parameter":
-            assert expression.symbol is not None
-            index = self.parameter_names.index(expression.symbol)
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
+            index = self.parameter_names.index(symbol_name)
             return not self.parameter_functional[index]
         if expression.op == "coordinate":
             return expression.symbol == self.time_coordinate
@@ -640,24 +640,24 @@ class _SemidiscreteEvaluator(StrictModule):
 
     def _components(self, expression: PDEExpression, /) -> int:
         if expression.op == "field":
-            assert expression.symbol is not None
-            index = self.layout.field_names.index(expression.symbol)
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
+            index = self.layout.field_names.index(symbol_name)
             return self.layout.component_counts[index]
         if expression.op == "parameter":
-            assert expression.symbol is not None
-            return self.parameter_components[
-                self.parameter_names.index(expression.symbol)
-            ]
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
+            return self.parameter_components[self.parameter_names.index(symbol_name)]
         if expression.op == "coordinate":
-            assert expression.symbol is not None
-            if expression.symbol == self.time_coordinate:
+            symbol_name = expression._require_operand(expression.symbol, "symbol")
+            if symbol_name == self.time_coordinate:
                 return 1
-            return len(self._axes(expression.symbol))
+            return len(self._axes(symbol_name))
         if expression.op in ("component", "dot", "divergence"):
             return 1
         if expression.op == "gradient":
-            assert expression.coordinate is not None
-            return len(self._axes(expression.coordinate))
+            coordinate_name = expression._require_operand(
+                expression.coordinate, "coordinate"
+            )
+            return len(self._axes(coordinate_name))
         if expression.op == "curl":
             return 3
         if not expression.args:
@@ -704,15 +704,17 @@ class _SemidiscreteEvaluator(StrictModule):
             self._parities(argument) for argument in expression.args
         )
         if expression.op == "component":
-            assert expression.axis is not None
+            component_axis = expression._require_operand(expression.axis, "axis")
             source = argument_parities[0]
-            return None if source is None else (source[expression.axis],)
+            return None if source is None else (source[component_axis],)
         if expression.op == "derivative":
             source = argument_parities[0]
             if source is None:
                 return None
-            assert expression.coordinate is not None
-            axes = self._axes(expression.coordinate)
+            coordinate_name = expression._require_operand(
+                expression.coordinate, "coordinate"
+            )
+            axes = self._axes(coordinate_name)
             axis = axes[0] if expression.axis is None else axes[expression.axis]
             return tuple(
                 self._toggle_parity(parity, axis, order=expression.order)
@@ -722,10 +724,12 @@ class _SemidiscreteEvaluator(StrictModule):
             source = argument_parities[0]
             if source is None:
                 return None
-            assert expression.coordinate is not None
+            coordinate_name = expression._require_operand(
+                expression.coordinate, "coordinate"
+            )
             return tuple(
                 self._toggle_parity(source[0], axis)
-                for axis in self._axes(expression.coordinate)
+                for axis in self._axes(coordinate_name)
             )
         if expression.op == "laplacian":
             return argument_parities[0]
@@ -733,12 +737,14 @@ class _SemidiscreteEvaluator(StrictModule):
             source = argument_parities[0]
             if source is None:
                 return None
-            assert expression.coordinate is not None
+            coordinate_name = expression._require_operand(
+                expression.coordinate, "coordinate"
+            )
             differentiated = tuple(
                 self._toggle_parity(parity, axis)
                 for parity, axis in zip(
                     source,
-                    self._axes(expression.coordinate),
+                    self._axes(coordinate_name),
                     strict=True,
                 )
             )
@@ -901,17 +907,19 @@ class _SemidiscreteEvaluator(StrictModule):
         /,
     ) -> Any:
         values = (value,)
-        assert node.coordinate is not None
-        if node.coordinate == self.time_coordinate:
+        coordinate_name = node._require_operand(node.coordinate, "coordinate")
+        if coordinate_name == self.time_coordinate:
             raise ValueError(
                 "Temporal derivatives may only appear as evolution derivatives."
             )
-        axes = self._axes(node.coordinate)
+        axes = self._axes(coordinate_name)
         lift = self._expression_lift(node.args[0], time, args)
         operand = values[0] if lift is None else values[0] - lift
         if node.args[0].op == "coordinate" and node.op != "derivative":
-            assert node.args[0].symbol is not None
-            source_axes = self._axes(node.args[0].symbol)
+            coordinate = node.args[0]
+            source_axes = self._axes(
+                coordinate._require_operand(coordinate.symbol, "symbol")
+            )
             source = jnp.asarray(values[0])
             if node.op == "gradient":
                 return jnp.stack(
@@ -944,8 +952,10 @@ class _SemidiscreteEvaluator(StrictModule):
             else:
                 axis = axes[node.axis]
             if node.args[0].op == "coordinate":
-                assert node.args[0].symbol is not None
-                source_axes = self._axes(node.args[0].symbol)
+                coordinate = node.args[0]
+                source_axes = self._axes(
+                    coordinate._require_operand(coordinate.symbol, "symbol")
+                )
                 source = jnp.asarray(values[0])
                 result = jnp.zeros_like(source)
                 if node.order == 1 and axis in source_axes:
@@ -1087,17 +1097,17 @@ class _SemidiscreteEvaluator(StrictModule):
                 rate_fields=rate_fields,
             )
         if node.op == "constant":
-            assert node.value is not None
-            return jnp.asarray(float(node.value))
+            literal_value = node._require_operand(node.value, "value")
+            return jnp.asarray(float(literal_value))
         if node.op == "field":
-            assert node.symbol is not None
-            return fields[node.symbol]
+            symbol_name = node._require_operand(node.symbol, "symbol")
+            return fields[symbol_name]
         if node.op == "parameter":
-            assert node.symbol is not None
-            return self._parameter(node.symbol, args)
+            symbol_name = node._require_operand(node.symbol, "symbol")
+            return self._parameter(symbol_name, args)
         if node.op == "coordinate":
-            assert node.symbol is not None
-            return self._coordinate(node.symbol, time)
+            symbol_name = node._require_operand(node.symbol, "symbol")
+            return self._coordinate(symbol_name, time)
         if node.op == "derivative" and node.coordinate == self.time_coordinate:
             field_name = _temporal_field(node, self.time_coordinate)
             if field_name is None:
@@ -1176,8 +1186,8 @@ class _SemidiscreteEvaluator(StrictModule):
         if node.op == "sqrt":
             return jnp.sqrt(values[0])
         if node.op == "component":
-            assert node.axis is not None
-            return values[0][..., node.axis]
+            component_axis = node._require_operand(node.axis, "axis")
+            return values[0][..., component_axis]
         if node.op == "dot":
             return jnp.sum(values[0] * values[1], axis=-1)
         if node.op in (
@@ -1189,8 +1199,8 @@ class _SemidiscreteEvaluator(StrictModule):
         ):
             return self._evaluate_spatial_operator(node, time, args, values[0])
         if node.op == "integral":
-            assert node.region is not None
-            integrated_axes = self._region(node.region)
+            region_name = node._require_operand(node.region, "region")
+            integrated_axes = self._region(region_name)
             result = self.discretization.integral(
                 values[0],
                 axes=integrated_axes,
@@ -2417,8 +2427,8 @@ def _validate_semidiscrete_expressions(
                 raise ValueError(
                     f"{node.op} requires a vector-like operand, not a scalar with the same component count."
                 )
-            assert node.coordinate is not None
-            axes = evaluator._axes(node.coordinate)
+            coordinate_name = node._require_operand(node.coordinate, "coordinate")
+            axes = evaluator._axes(coordinate_name)
             if node.op == "derivative" and node.axis is None and len(axes) != 1:
                 raise ValueError(
                     "Derivatives of grouped coordinates require an explicit axis."
@@ -2432,7 +2442,7 @@ def _validate_semidiscrete_expressions(
             if (
                 node.op == "divergence"
                 and node.args[0].op == "gradient"
-                and node.coordinate == node.args[0].coordinate
+                and coordinate_name == node.args[0].coordinate
             ):
                 continue
             parities = evaluator._parities(node.args[0])
@@ -2443,6 +2453,62 @@ def _validate_semidiscrete_expressions(
                     "Cannot infer sine/cosine extension parity for a differentiated "
                     "composite expression; rewrite it into boundary-compatible terms."
                 )
+
+
+def _bind_semidiscrete_linear_operator(
+    linear_operator: _FieldwiseLaplacianOperator | _LinearizedOperator,
+    layout: DiscreteStateLayout,
+    quadrature_weights: ArrayLike,
+    /,
+    *,
+    binding_id: str,
+    coefficients: tuple[float, ...] | None,
+    mass_self_adjoint: bool,
+) -> FunctionLinearOperator:
+    """Certify the isolated operator's signature, pairing, and identity."""
+    operator_id = _stable_id(
+        "semidiscrete-linear-operator",
+        binding_id,
+        type(linear_operator).__name__,
+        repr(coefficients),
+    )
+    weights = jnp.asarray(quadrature_weights)
+    operator_output = jax.eval_shape(
+        linear_operator,
+        jnp.zeros(layout.state_shape, dtype=weights.dtype),
+    )
+    if (
+        not isinstance(operator_output, jax.ShapeDtypeStruct)
+        or operator_output.shape != layout.state_shape
+    ):
+        raise TypeError(
+            "The isolated semidiscrete operator must preserve the state shape."
+        )
+    operator_dtype = jnp.result_type(weights.dtype, operator_output.dtype)
+    expanded_weights = jnp.broadcast_to(
+        weights.reshape(weights.shape + (1,) * (len(layout.state_shape) - weights.ndim)),
+        layout.state_shape,
+    )
+    pairing = (
+        DiagonalPairing(expanded_weights, pairing_id=f"{operator_id}:mass-pairing")
+        if mass_self_adjoint
+        else None
+    )
+    operator_space = ArraySpace(
+        layout.state_shape,
+        dtype=operator_dtype,
+        pairing=pairing,
+    )
+    return FunctionLinearOperator(
+        linear_operator,
+        source=operator_space,
+        target=operator_space,
+        properties=OperatorProperties(
+            self_adjoint=mass_self_adjoint,
+            evidence={"self_adjoint": "construction"} if mass_self_adjoint else None,
+        ),
+        operator_id=operator_id,
+    )
 
 
 def compile_semidiscrete_pde(
@@ -2559,7 +2625,7 @@ def compile_semidiscrete_pde(
         full_spatial_coordinates,
         defaults_by_name,
     )
-    linear_operator: Any | None = None
+    linear_operator: _FieldwiseLaplacianOperator | _LinearizedOperator | None = None
     mass_self_adjoint = False
     if coefficients is not None:
         linear_operator = _FieldwiseLaplacianOperator(
@@ -2593,56 +2659,15 @@ def compile_semidiscrete_pde(
         drift: Any = evaluator
         resolved: ResolvedSemidiscreteMethod = "direct"
     else:
-        operator_id = _stable_id(
-            "semidiscrete-linear-operator",
-            binding_id,
-            type(linear_operator).__name__,
-            repr(coefficients),
-        )
-        weights = jnp.asarray(discretization.quadrature_weights)
-        operator_output = jax.eval_shape(
+        canonical_operator = _bind_semidiscrete_linear_operator(
             linear_operator,
-            jnp.zeros(layout.state_shape, dtype=weights.dtype),
+            layout,
+            discretization.quadrature_weights,
+            binding_id=binding_id,
+            coefficients=coefficients,
+            mass_self_adjoint=mass_self_adjoint,
         )
-        if (
-            not isinstance(operator_output, jax.ShapeDtypeStruct)
-            or operator_output.shape != layout.state_shape
-        ):
-            raise TypeError(
-                "The isolated semidiscrete operator must preserve the state shape."
-            )
-        operator_dtype = jnp.result_type(weights.dtype, operator_output.dtype)
-        expanded_weights = jnp.broadcast_to(
-            weights.reshape(
-                weights.shape + (1,) * (len(layout.state_shape) - weights.ndim)
-            ),
-            layout.state_shape,
-        )
-        pairing = (
-            DiagonalPairing(
-                expanded_weights,
-                pairing_id=f"{operator_id}:mass-pairing",
-            )
-            if mass_self_adjoint
-            else None
-        )
-        operator_space = ArraySpace(
-            layout.state_shape,
-            dtype=operator_dtype,
-            pairing=pairing,
-        )
-        canonical_operator = FunctionLinearOperator(
-            linear_operator,
-            source=operator_space,
-            target=operator_space,
-            properties=OperatorProperties(
-                self_adjoint=mass_self_adjoint,
-                evidence=(
-                    {"self_adjoint": "construction"} if mass_self_adjoint else None
-                ),
-            ),
-            operator_id=operator_id,
-        )
+        operator_id = canonical_operator.operator_id
         spectral = _spectral_representation(
             canonical_operator,
             discretization,

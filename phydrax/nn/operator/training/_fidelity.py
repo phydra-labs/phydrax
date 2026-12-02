@@ -54,8 +54,6 @@ def prepare_fidelity_operator_dataset(
         raise ValueError("Source and target levels must lie on the fidelity path.")
     if path.level_ids.index(source) >= path.level_ids.index(target):
         raise ValueError("Source fidelity must precede target fidelity on the path.")
-    assert low_dataset.provenance is not None
-    assert target_dataset.provenance is not None
     low_by_identity = _identity_index(low_dataset.provenance, key, owner="low")
     target_by_identity = _identity_index(target_dataset.provenance, key, owner="target")
     shared = set(low_by_identity) & set(target_by_identity)
@@ -86,7 +84,6 @@ def prepare_fidelity_operator_dataset(
         if record.identities[key] not in shared
     )
     paired = target_dataset.take(paired_target_indices)
-    assert paired.provenance is not None
     provenance = tuple(
         OperatorCaseProvenance(
             record.case_id,

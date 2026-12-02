@@ -19,7 +19,12 @@ from examples.energy._artifacts import (
     execution_identity,
 )
 from phydrax import config as pxconfig
-from phydrax.applications import building_energy as be, energy_planning as ep, power
+from phydrax.applications import (
+    building_energy as be,
+    energy_planning as ep,
+    EnergySeries,
+    power,
+)
 from phydrax.applications.thermofluids import ConstantCOPHeatPumpLaw
 from phydrax.units import (
     conversion_factor,
@@ -217,21 +222,9 @@ def replay_dispatch_heat(
     return replay, delivered
 
 
-def run_building_dispatch(
-    output_dir: Any, *, epw_path: Any = None, intervals: Any = 4, execution: Any = None
-) -> Any:
-    """Execute 2--4 hourly intervals; return real native results and archived arrays.
-
-    EPW ending observations are held over their preceding intervals by an explicit
-    offline reconstruction policy. This is a forecast specimen, not a causal
-    estimator from future measurements. Grid dispatch is at the building meter;
-    AC upstream generation separately accounts for feeder losses, without repair.
-    """
-    if intervals not in (2, 3, 4):
-        raise ValueError("Choose 2, 3 or 4 intervals for this bounded workflow.")
-    if not pxconfig.x64_enabled():
-        raise ValueError("This qualification requires JAX_ENABLE_X64=1.")
-    execution = execution_identity() if execution is None else execution
+def _load_dispatch_weather(
+    epw_path: str | Path | None, intervals: int, /
+) -> tuple[be.EPWWeather, EnergySeries, np.ndarray, np.ndarray, np.ndarray]:
     text = (
         synthetic_epw_24h()
         if epw_path is None
@@ -248,6 +241,25 @@ def run_building_dispatch(
     boundary = np.asarray(dry.samples.values[:intervals])[:, None]
     duration = np.full(intervals, 3600.0 / weather.records_per_hour)
     times = np.r_[0.0, np.cumsum(duration)]
+    return weather, dry, boundary, duration, times
+
+
+def run_building_dispatch(
+    output_dir: Any, *, epw_path: Any = None, intervals: Any = 4, execution: Any = None
+) -> Any:
+    """Execute 2--4 hourly intervals; return real native results and archived arrays.
+
+    EPW ending observations are held over their preceding intervals by an explicit
+    offline reconstruction policy. This is a forecast specimen, not a causal
+    estimator from future measurements. Grid dispatch is at the building meter;
+    AC upstream generation separately accounts for feeder losses, without repair.
+    """
+    if intervals not in (2, 3, 4):
+        raise ValueError("Choose 2, 3 or 4 intervals for this bounded workflow.")
+    if not pxconfig.x64_enabled():
+        raise ValueError("This qualification requires JAX_ENABLE_X64=1.")
+    execution = execution_identity() if execution is None else execution
+    weather, dry, boundary, duration, times = _load_dispatch_weather(epw_path, intervals)
     model = be.compile_building(
         be.BuildingSource(
             (be.Zone("room", capacity=CAPACITY, volume=60),),
@@ -259,49 +271,15 @@ def run_building_dispatch(
             provenance=("explicit-effective-RC", "no-solar-no-moisture"),
         )
     )
-    state = jnp.array([292.15])
-    temperatures = [np.asarray(state)]
-    base_heat = np.full((intervals, 1), 150.0)
-    base_electric = np.full(
-        intervals, 300.0
-    )  # Separate load; NOT double-counted as internal heat.
-    target = np.full((intervals, 1), 293.15)
-    controls, applied_heat, control_results = [], [], []
-    for index in range(intervals):
-        stop = min(index + 2, intervals)
-        count = stop - index
-        result = be.optimize_hvac(
-            model,
-            state,
-            times[index : stop + 1],
-            boundary[index:stop],
-            base_heat[index:stop],
-            target[index:stop],
-            heat_distribution=jnp.ones((1, 1)),
-            conversion_law=ConstantCOPHeatPumpLaw(COP),
-            supply_temperature=313.15,
-            source_boundary_id="air",
-            power_upper=1500.0,
-            initial_power=jnp.full((count, 1), 500.0),
-            power_scale=1000.0,
-        )
-        if not bool(result.successful):
-            raise RuntimeError("Native receding-horizon HVAC solve failed.")
-        step = model.step(
-            state,
-            boundary[index],
-            base_heat[index] + result.delivered_heat[0],
-            duration[index],
-        )
-        if not bool(step.successful):
-            raise RuntimeError("Native applied RC step failed.")
-        state = step.temperature
-        temperatures.append(np.asarray(state))
-        controls.append(float(result.electrical_power[0, 0]))
-        applied_heat.append(float(result.delivered_heat[0, 0]))
-        control_results.append(result)
-    temperatures = np.asarray(temperatures)
-    applied_heat = np.asarray(applied_heat)
+    (
+        temperatures,
+        base_heat,
+        base_electric,
+        target,
+        controls,
+        applied_heat,
+        control_results,
+    ) = _control_building(model, times, boundary, duration, intervals)
     spec = make_dispatch_system(applied_heat, base_electric, duration)
     compiled = ep.compile_energy_system(spec)
     solution = ep.solve_energy_system(compiled, replay_atol=1e-7, replay_rtol=1e-7)
@@ -312,49 +290,15 @@ def run_building_dispatch(
         model, temperatures[0], times, boundary, base_heat + delivered[:, None]
     )
     replay_error = float(np.max(np.abs(np.asarray(physical.temperature) - temperatures)))
-    # Independent one-zone closed-form energy integral; not C*dT/dt evaluated by the model.
-    equilibrium = boundary[:, 0] + (base_heat[:, 0] + delivered) / CONDUCTANCE
-    decay = np.exp(-CONDUCTANCE * duration / CAPACITY)
-    expected_next = equilibrium + (temperatures[:-1, 0] - equilibrium) * decay
-    integrated_temperature = equilibrium * duration + (
-        temperatures[:-1, 0] - equilibrium
-    ) * CAPACITY / CONDUCTANCE * (1 - decay)
-    envelope_out_J = CONDUCTANCE * (integrated_temperature - boundary[:, 0] * duration)
-    stored_change_J = CAPACITY * np.diff(np.asarray(physical.temperature)[:, 0])
-    thermal_balance_J = (
-        (base_heat[:, 0] + delivered) * duration - envelope_out_J - stored_change_J
+    expected_next, envelope_out_J, stored_change_J, thermal_balance_J = _thermal_balance(
+        temperatures, physical, boundary, base_heat, delivered, duration
     )
     grid_W = rate_to_watts(
         solution.plan.values("source/grid"), spec.carriers[0], spec.chronology.time_unit
     )
-    flows = []
-    base_mva = 0.01  # Total three-phase 10 kVA base, not phase power.
-    for demand in grid_W:
-        pu = float(demand) / (base_mva * 1e6)
-        network = power.PowerNetwork(
-            (power.Bus("upstream", 0.4), power.Bus("meter", 0.4)),
-            (power.Branch("feeder", "upstream", "meter", 0.005, 0.03, rate=1.4),),
-            (power.Generator("grid", "upstream", p_min=0, p_max=2, q_min=-2, q_max=2),),
-            (power.Load("meter-demand", "meter", pu, 0.2 * pu),),
-            base_mva=base_mva,
-        )
-        study = power.PowerStudy(
-            (power.BusControl("upstream", "reference"), power.BusControl("meter"))
-        )
-        flow = power.solve_power_flow(network, study=study)
-        if not bool(flow.operationally_feasible):
-            raise RuntimeError(
-                f"Unmodified dispatch is AC-infeasible: {flow.status}; no repair is attempted."
-            )
-        flows.append(flow)
-    ac_balance_pu = max(float(np.max(np.abs(flow.bus_balance))) for flow in flows)
-    upstream_W = np.asarray(
-        [float(flow.generator_power[0].real) * base_mva * 1e6 for flow in flows]
+    flows, base_mva, ac_balance_pu, upstream_W, loss_W, electrical_balance_J = (
+        _audit_meter_feeder(grid_W, duration)
     )
-    loss_W = np.asarray(
-        [float(np.sum(flow.branch_loss.real)) * base_mva * 1e6 for flow in flows]
-    )
-    electrical_balance_J = (upstream_W - grid_W - loss_W) * duration
     store = np.asarray(solution.plan.values("inventory/thermal-store/state/day"))
     ambient_W = rate_to_watts(
         solution.plan.values("source/ambient"), spec.carriers[2], HOUR
@@ -469,6 +413,162 @@ def run_building_dispatch(
         "ac_voltage": np.stack([np.asarray(flow.voltage) for flow in flows]),
         "ambient_heat": ambient_W,
     }
+    archives = _publish_dispatch(output_dir, execution, metrics, arrays, solution)
+    if not metrics["passed"]:
+        raise RuntimeError(
+            f"Building workflow acceptance failed: {json.dumps(metrics, allow_nan=False)}"
+        )
+    return {
+        "metrics": metrics,
+        "archives": archives,
+        "execution": execution,
+        "weather": weather,
+        "model": model,
+        "controls": tuple(control_results),
+        "spec": spec,
+        "solution": solution,
+        "replay": replay,
+        "physical_replay": physical,
+        "power_flows": tuple(flows),
+    }
+
+
+def _thermal_balance(
+    temperatures: np.ndarray,
+    physical: be.BuildingReplay,
+    boundary: np.ndarray,
+    base_heat: np.ndarray,
+    delivered: np.ndarray,
+    duration: np.ndarray,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    # Independent one-zone closed-form energy integral; not C*dT/dt evaluated by the model.
+    equilibrium = boundary[:, 0] + (base_heat[:, 0] + delivered) / CONDUCTANCE
+    decay = np.exp(-CONDUCTANCE * duration / CAPACITY)
+    expected_next = equilibrium + (temperatures[:-1, 0] - equilibrium) * decay
+    integrated_temperature = equilibrium * duration + (
+        temperatures[:-1, 0] - equilibrium
+    ) * CAPACITY / CONDUCTANCE * (1 - decay)
+    envelope_out_J = CONDUCTANCE * (integrated_temperature - boundary[:, 0] * duration)
+    stored_change_J = CAPACITY * np.diff(np.asarray(physical.temperature)[:, 0])
+    thermal_balance_J = (
+        (base_heat[:, 0] + delivered) * duration - envelope_out_J - stored_change_J
+    )
+    return expected_next, envelope_out_J, stored_change_J, thermal_balance_J
+
+
+def _control_building(
+    model: be.BuildingCompilation,
+    times: np.ndarray,
+    boundary: np.ndarray,
+    duration: np.ndarray,
+    intervals: int,
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    list[float],
+    np.ndarray,
+    list[be.HVACControlResult],
+]:
+    state = jnp.array([292.15])
+    temperatures = [np.asarray(state)]
+    base_heat = np.full((intervals, 1), 150.0)
+    base_electric = np.full(
+        intervals, 300.0
+    )  # Separate load; NOT double-counted as internal heat.
+    target = np.full((intervals, 1), 293.15)
+    controls, applied_heat, control_results = [], [], []
+    for index in range(intervals):
+        stop = min(index + 2, intervals)
+        count = stop - index
+        result = be.optimize_hvac(
+            model,
+            state,
+            times[index : stop + 1],
+            boundary[index:stop],
+            base_heat[index:stop],
+            target[index:stop],
+            heat_distribution=jnp.ones((1, 1)),
+            conversion_law=ConstantCOPHeatPumpLaw(COP),
+            supply_temperature=313.15,
+            source_boundary_id="air",
+            power_upper=1500.0,
+            initial_power=jnp.full((count, 1), 500.0),
+            power_scale=1000.0,
+        )
+        if not bool(result.successful):
+            raise RuntimeError("Native receding-horizon HVAC solve failed.")
+        step = model.step(
+            state,
+            boundary[index],
+            base_heat[index] + result.delivered_heat[0],
+            duration[index],
+        )
+        if not bool(step.successful):
+            raise RuntimeError("Native applied RC step failed.")
+        state = step.temperature
+        temperatures.append(np.asarray(state))
+        controls.append(float(result.electrical_power[0, 0]))
+        applied_heat.append(float(result.delivered_heat[0, 0]))
+        control_results.append(result)
+    temperatures = np.asarray(temperatures)
+    applied_heat = np.asarray(applied_heat)
+    return (
+        temperatures,
+        base_heat,
+        base_electric,
+        target,
+        controls,
+        applied_heat,
+        control_results,
+    )
+
+
+def _audit_meter_feeder(
+    grid_W: np.ndarray, duration: np.ndarray, /
+) -> tuple[list[power.PowerFlowResult], float, float, np.ndarray, np.ndarray, np.ndarray]:
+    flows = []
+    base_mva = 0.01  # Total three-phase 10 kVA base, not phase power.
+    for demand in grid_W:
+        pu = float(demand) / (base_mva * 1e6)
+        network = power.PowerNetwork(
+            (power.Bus("upstream", 0.4), power.Bus("meter", 0.4)),
+            (power.Branch("feeder", "upstream", "meter", 0.005, 0.03, rate=1.4),),
+            (power.Generator("grid", "upstream", p_min=0, p_max=2, q_min=-2, q_max=2),),
+            (power.Load("meter-demand", "meter", pu, 0.2 * pu),),
+            base_mva=base_mva,
+        )
+        study = power.PowerStudy(
+            (power.BusControl("upstream", "reference"), power.BusControl("meter"))
+        )
+        flow = power.solve_power_flow(network, study=study)
+        if not bool(flow.operationally_feasible):
+            raise RuntimeError(
+                f"Unmodified dispatch is AC-infeasible: {flow.status}; no repair is attempted."
+            )
+        flows.append(flow)
+    ac_balance_pu = max(float(np.max(np.abs(flow.bus_balance))) for flow in flows)
+    upstream_W = np.asarray(
+        [float(flow.generator_power[0].real) * base_mva * 1e6 for flow in flows]
+    )
+    loss_W = np.asarray(
+        [float(np.sum(flow.branch_loss.real)) * base_mva * 1e6 for flow in flows]
+    )
+    electrical_balance_J = (upstream_W - grid_W - loss_W) * duration
+    return flows, base_mva, ac_balance_pu, upstream_W, loss_W, electrical_balance_J
+
+
+def _publish_dispatch(
+    output_dir: str | Path,
+    execution: Any,
+    metrics: dict[str, Any],
+    arrays: dict[str, Any],
+    solution: ep.EnergySolution,
+    /,
+) -> Any:
     units = {name: "W" for name in arrays}
     units.update(
         time="s",
@@ -487,37 +587,20 @@ def run_building_dispatch(
         name = "dispatch/" + item.name
         arrays[name] = item.values
         units[name] = "kWh" if "/state/" in item.name else "kWh/h"
-    archives = archive_workflow(
+    return archive_workflow(
         output_dir,
         "building-dispatch",
         metrics,
         arrays,
         units,
         {
-            "temperature": physical.temperature[-1],
-            "time": times[-1:],
-            "thermal_store": store[-1:],
+            "temperature": arrays["temperature"][-1],
+            "time": arrays["time"][-1:],
+            "thermal_store": arrays["thermal_store"][-1:],
             "planning_primal": solution.native_result.primal,
         },
         execution=execution,
     )
-    if not metrics["passed"]:
-        raise RuntimeError(
-            f"Building workflow acceptance failed: {json.dumps(metrics, allow_nan=False)}"
-        )
-    return {
-        "metrics": metrics,
-        "archives": archives,
-        "execution": execution,
-        "weather": weather,
-        "model": model,
-        "controls": tuple(control_results),
-        "spec": spec,
-        "solution": solution,
-        "replay": replay,
-        "physical_replay": physical,
-        "power_flows": tuple(flows),
-    }
 
 
 def main() -> None:

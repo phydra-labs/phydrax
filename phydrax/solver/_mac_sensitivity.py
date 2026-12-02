@@ -13,6 +13,7 @@ import equinox as eqx
 import jax
 import jax.numpy as jnp
 from jax import Array
+from jax.typing import DTypeLike
 
 from phydrax.ein import contract
 
@@ -551,6 +552,152 @@ class MACSegmentedShadowingPlan(StrictModule):
             }
         )
 
+    def _solve_shadowing_coefficients(
+        self,
+        projected_bases: Array,
+        projected_inhomogeneous: Array,
+        qr_factors: Array,
+        offsets: Array,
+        solve_route: MACShadowingSolveRoute,
+        dtype: DTypeLike,
+        /,
+    ) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array]:
+        """Execute the workspace-admitted coefficient solve and independently audit its residuals."""
+        segment_count = projected_bases.shape[0]
+        tangent_dimension = projected_bases.shape[-1]
+        sample_blocks = projected_bases.reshape((segment_count, -1, tangent_dimension))
+        sample_targets = -projected_inhomogeneous.reshape((segment_count, -1))
+        weight = jnp.asarray(self.continuity_weight, dtype=dtype)
+        match solve_route:
+            case "block-banded":
+                banded = solve_block_banded_least_squares(
+                    sample_blocks,
+                    sample_targets,
+                    -weight * qr_factors[:-1],
+                    jnp.broadcast_to(
+                        weight * jnp.eye(tangent_dimension, dtype=dtype),
+                        qr_factors[:-1].shape,
+                    ),
+                    weight * offsets[:-1],
+                    regularization=self.regularization,
+                )
+                coefficients = banded.value
+                full_rank = (
+                    banded.rank_evidence.lower_bound == segment_count * tangent_dimension
+                )
+                minimum_singular = banded.minimum_singular_value
+                condition_number = banded.condition_number
+            case "dense-svd":
+                coefficients, full_rank, minimum_singular, condition_number = (
+                    _dense_shadowing_least_squares(
+                        sample_blocks,
+                        sample_targets,
+                        qr_factors,
+                        offsets,
+                        self.continuity_weight,
+                        self.regularization,
+                        self.dense_workspace_bytes,
+                    )
+                )
+            case _:
+                raise ValueError("Invalid MAC shadowing solve route.")
+        if segment_count > 1:
+            continuity_residual = (
+                contract("sij,sj->si", qr_factors[:-1], coefficients[:-1])
+                + offsets[:-1]
+                - coefficients[1:]
+            )
+            continuity_scale = jnp.maximum(jnp.linalg.norm(offsets[:-1]), 1.0)
+            continuity_residual_norm = (
+                jnp.linalg.norm(continuity_residual) / continuity_scale
+            )
+        else:
+            continuity_residual = jnp.zeros((0, tangent_dimension), dtype=dtype)
+            continuity_residual_norm = jnp.zeros((), dtype=dtype)
+        least_squares_residual = (
+            contract("smk,sk->sm", sample_blocks, coefficients) - sample_targets
+        )
+        least_squares_residual_norm = jnp.linalg.norm(
+            least_squares_residual
+        ) / jnp.maximum(jnp.linalg.norm(sample_targets), 1.0)
+        qr_singular = jax.vmap(lambda value: jnp.linalg.svd(value, compute_uv=False))(
+            qr_factors
+        )
+        qr_condition = jnp.max(
+            qr_singular[:, 0] / jnp.maximum(qr_singular[:, -1], jnp.finfo(dtype).tiny)
+        )
+        return (
+            coefficients,
+            full_rank,
+            minimum_singular,
+            condition_number,
+            continuity_residual,
+            continuity_residual_norm,
+            least_squares_residual_norm,
+            qr_condition,
+        )
+
+    def _project_shadowing_segment_samples(
+        self,
+        flow_direction: Callable[[Array, Array], Array],
+        flat_times: Array,
+        flat_states: Array,
+        homogeneous_bases: Array,
+        inhomogeneous_tangents: Array,
+        segment_neutral_norms: Array,
+        neutral_tolerance: Array,
+        dtype: DTypeLike,
+        /,
+    ) -> tuple[Array, Array, Array, Array, Array, Array]:
+        """Project the previously traced tangent history onto its declared neutral complement."""
+        segment_count, _, state_size, _ = homogeneous_bases.shape
+        if self.neutral_mode == "flow":
+            flow_directions = jax.vmap(flow_direction)(flat_times, flat_states).reshape(
+                (segment_count, self.segment_length, state_size)
+            )
+            flow_norm_squared = jnp.sum(flow_directions**2, axis=-1)
+            safe_flow_norm = jnp.maximum(flow_norm_squared, neutral_tolerance**2)
+            basis_projection = contract(
+                "sln,slnk->slk", flow_directions, homogeneous_bases
+            )
+            tangent_projection = contract(
+                "slm,slm->sl", flow_directions, inhomogeneous_tangents
+            )
+            projected_bases = (
+                homogeneous_bases
+                - flow_directions[..., None]
+                * (basis_projection / safe_flow_norm[..., None])[..., None, :]
+            )
+            projected_inhomogeneous = (
+                inhomogeneous_tangents
+                - flow_directions * (tangent_projection / safe_flow_norm)[..., None]
+            )
+            neutral_valid = jnp.all(
+                jnp.isfinite(flow_norm_squared)
+                & (flow_norm_squared > neutral_tolerance**2)
+            )
+            neutral_minimum = jnp.minimum(
+                jnp.min(jnp.sqrt(jnp.maximum(flow_norm_squared, 0.0))),
+                jnp.min(segment_neutral_norms),
+            )
+        else:
+            flow_directions = jnp.zeros_like(homogeneous_bases[..., 0])
+            flow_norm_squared = jnp.ones(
+                (segment_count, self.segment_length), dtype=dtype
+            )
+            projected_bases = homogeneous_bases
+            projected_inhomogeneous = inhomogeneous_tangents
+            neutral_valid = jnp.asarray(True)
+            neutral_minimum = jnp.asarray(jnp.inf, dtype=dtype)
+        return (
+            flow_directions,
+            flow_norm_squared,
+            projected_bases,
+            projected_inhomogeneous,
+            neutral_valid,
+            neutral_minimum,
+        )
+
     def solve(
         self,
         initial_state: Array,
@@ -831,105 +978,39 @@ class MACSegmentedShadowingPlan(StrictModule):
         flat_states = states.reshape((capacity, state_size))
         flat_times = times.reshape((capacity,))
         flat_steps = step_sizes.reshape((capacity,))
-        if self.neutral_mode == "flow":
-            flow_directions = jax.vmap(flow_direction)(flat_times, flat_states).reshape(
-                (segment_count, self.segment_length, state_size)
-            )
-            flow_norm_squared = jnp.sum(flow_directions**2, axis=-1)
-            safe_flow_norm = jnp.maximum(flow_norm_squared, neutral_tolerance**2)
-            basis_projection = contract(
-                "sln,slnk->slk", flow_directions, homogeneous_bases
-            )
-            tangent_projection = contract(
-                "slm,slm->sl", flow_directions, inhomogeneous_tangents
-            )
-            projected_bases = (
-                homogeneous_bases
-                - flow_directions[..., None]
-                * (basis_projection / safe_flow_norm[..., None])[..., None, :]
-            )
-            projected_inhomogeneous = (
-                inhomogeneous_tangents
-                - flow_directions * (tangent_projection / safe_flow_norm)[..., None]
-            )
-            neutral_valid = jnp.all(
-                jnp.isfinite(flow_norm_squared)
-                & (flow_norm_squared > neutral_tolerance**2)
-            )
-            neutral_minimum = jnp.minimum(
-                jnp.min(jnp.sqrt(jnp.maximum(flow_norm_squared, 0.0))),
-                jnp.min(segment_neutral_norms),
-            )
-        else:
-            flow_directions = jnp.zeros_like(homogeneous_bases[..., 0])
-            flow_norm_squared = jnp.ones(
-                (segment_count, self.segment_length), dtype=dtype
-            )
-            projected_bases = homogeneous_bases
-            projected_inhomogeneous = inhomogeneous_tangents
-            neutral_valid = jnp.asarray(True)
-            neutral_minimum = jnp.asarray(jnp.inf, dtype=dtype)
-
-        sample_blocks = projected_bases.reshape((segment_count, -1, tangent_dimension))
-        sample_targets = -projected_inhomogeneous.reshape((segment_count, -1))
-        weight = jnp.asarray(self.continuity_weight, dtype=dtype)
-        match solve_route:
-            case "block-banded":
-                banded = solve_block_banded_least_squares(
-                    sample_blocks,
-                    sample_targets,
-                    -weight * qr_factors[:-1],
-                    jnp.broadcast_to(
-                        weight * jnp.eye(tangent_dimension, dtype=dtype),
-                        qr_factors[:-1].shape,
-                    ),
-                    weight * offsets[:-1],
-                    regularization=self.regularization,
-                )
-                coefficients = banded.value
-                full_rank = (
-                    banded.rank_evidence.lower_bound == segment_count * tangent_dimension
-                )
-                minimum_singular = banded.minimum_singular_value
-                condition_number = banded.condition_number
-            case "dense-svd":
-                coefficients, full_rank, minimum_singular, condition_number = (
-                    _dense_shadowing_least_squares(
-                        sample_blocks,
-                        sample_targets,
-                        qr_factors,
-                        offsets,
-                        self.continuity_weight,
-                        self.regularization,
-                        self.dense_workspace_bytes,
-                    )
-                )
-            case _:
-                raise ValueError("Invalid MAC shadowing solve route.")
-        if segment_count > 1:
-            continuity_residual = (
-                contract("sij,sj->si", qr_factors[:-1], coefficients[:-1])
-                + offsets[:-1]
-                - coefficients[1:]
-            )
-            continuity_scale = jnp.maximum(jnp.linalg.norm(offsets[:-1]), 1.0)
-            continuity_residual_norm = (
-                jnp.linalg.norm(continuity_residual) / continuity_scale
-            )
-        else:
-            continuity_residual = jnp.zeros((0, tangent_dimension), dtype=dtype)
-            continuity_residual_norm = jnp.zeros((), dtype=dtype)
-        least_squares_residual = (
-            contract("smk,sk->sm", sample_blocks, coefficients) - sample_targets
+        (
+            flow_directions,
+            flow_norm_squared,
+            projected_bases,
+            projected_inhomogeneous,
+            neutral_valid,
+            neutral_minimum,
+        ) = self._project_shadowing_segment_samples(
+            flow_direction,
+            flat_times,
+            flat_states,
+            homogeneous_bases,
+            inhomogeneous_tangents,
+            segment_neutral_norms,
+            neutral_tolerance,
+            dtype,
         )
-        least_squares_residual_norm = jnp.linalg.norm(
-            least_squares_residual
-        ) / jnp.maximum(jnp.linalg.norm(sample_targets), 1.0)
-        qr_singular = jax.vmap(lambda value: jnp.linalg.svd(value, compute_uv=False))(
-            qr_factors
-        )
-        qr_condition = jnp.max(
-            qr_singular[:, 0] / jnp.maximum(qr_singular[:, -1], jnp.finfo(dtype).tiny)
+        (
+            coefficients,
+            full_rank,
+            minimum_singular,
+            condition_number,
+            continuity_residual,
+            continuity_residual_norm,
+            least_squares_residual_norm,
+            qr_condition,
+        ) = self._solve_shadowing_coefficients(
+            projected_bases,
+            projected_inhomogeneous,
+            qr_factors,
+            offsets,
+            solve_route,
+            dtype,
         )
         raw_tangent = inhomogeneous_tangents + contract(
             "slnk,sk->sln", homogeneous_bases, coefficients

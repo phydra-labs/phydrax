@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from math import isfinite, prod
-from typing import Any
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -249,6 +249,279 @@ def _obstacle_data(
     return lower, upper, lower_finite & upper_finite & ordered
 
 
+def _prepare_reflected_path_obstacles(
+    problem: ReflectedPathDependentBSDEProblem,
+    basis: AbstractBSDERegressionBasis,
+    resolved_paths: BSDEPathBatch,
+    states: Array,
+    path_valid: Array,
+    num_paths: int,
+    num_steps: int,
+    output_size: int,
+    /,
+) -> tuple[list[Array], list[Array], list[Array], Array, Array, Array]:
+    """Evaluate ordered path-feature/obstacle data and refuse an incompatible terminal."""
+    designs: list[Array] = []
+    lower_obstacles: list[Array] = []
+    upper_obstacles: list[Array] = []
+    obstacle_validity: list[Array] = []
+    for node in range(num_steps + 1):
+        prefix_times = resolved_paths.times[: node + 1]
+        histories = states[:, : node + 1]
+        regression_state = _path_features(problem, prefix_times, histories)
+        designs.append(_basis_matrix(basis, regression_state))
+        lower, upper, obstacle_valid = _obstacle_data(
+            problem,
+            resolved_paths.times[node],
+            prefix_times,
+            histories,
+        )
+        lower_obstacles.append(lower.reshape((num_paths, output_size)))
+        upper_obstacles.append(upper.reshape((num_paths, output_size)))
+        obstacle_validity.append(obstacle_valid)
+
+    terminal_target = _terminal_values(problem, resolved_paths.times, states).reshape(
+        (num_paths, output_size)
+    )
+    terminal_finite = jnp.all(jnp.isfinite(terminal_target), axis=-1)
+    terminal_compatible = terminal_finite & obstacle_validity[-1]
+    if problem.has_lower_obstacle:
+        terminal_compatible = terminal_compatible & jnp.all(
+            terminal_target >= lower_obstacles[-1], axis=-1
+        )
+    if problem.has_upper_obstacle:
+        terminal_compatible = terminal_compatible & jnp.all(
+            terminal_target <= upper_obstacles[-1], axis=-1
+        )
+    all_obstacles_valid = jnp.all(jnp.stack(obstacle_validity, axis=-1), axis=-1)
+    eligible = path_valid & all_obstacles_valid & terminal_compatible
+    return (
+        designs,
+        lower_obstacles,
+        upper_obstacles,
+        terminal_target,
+        terminal_compatible,
+        eligible,
+    )
+
+
+class _ReflectedValueStep(NamedTuple):
+    y_coefficients: Array
+    continuation: Array
+    y_mask: Array
+    y_count: Array
+    y_normal_error: Array
+    y_valid: Array
+    value: Array
+    lower_push: Array
+    upper_push: Array
+    iterations: Array
+    iteration_error: Array
+    converged: Array
+    generator: Array
+
+
+def _solve_reflected_value_step(
+    problem: ReflectedPathDependentBSDEProblem,
+    scheme: BSDERegressionScheme,
+    time: Array,
+    dt: Array,
+    prefix_times: Array,
+    histories: Array,
+    next_value: Array,
+    z_value: Array,
+    normalized: Array,
+    base_mask: Array,
+    design_count: Array,
+    lower: Array,
+    upper: Array,
+    ridge_value: float,
+    rcond_value: float,
+    required_samples: int,
+    picard_steps: int,
+    tolerance: float,
+    damping: float,
+    /,
+) -> _ReflectedValueStep:
+    """Advance one explicit or implicit reflected value using the same admitted control."""
+    num_paths, output_size = next_value.shape
+    if scheme == "explicit":
+        generator = _generator_values(
+            problem,
+            time,
+            prefix_times,
+            histories,
+            next_value.reshape((num_paths,) + problem.output_shape),
+            z_value,
+        ).reshape((num_paths, output_size))
+        continuation_target = next_value + dt * generator
+        (
+            y_coefficients,
+            continuation,
+            _continuation_residual,
+            y_mask,
+            y_count,
+            y_normal_error,
+            y_valid,
+        ) = _regress(
+            normalized,
+            continuation_target,
+            base_mask,
+            ridge=ridge_value,
+            rcond=rcond_value,
+            min_samples=required_samples,
+        )
+        value, lower_push, upper_push = _project_obstacles(
+            continuation,
+            lower,
+            upper,
+            has_lower=problem.has_lower_obstacle,
+            has_upper=problem.has_upper_obstacle,
+        )
+        iterations = jnp.asarray(1, dtype=jnp.int32)
+        iteration_error = jnp.asarray(0.0, dtype=value.dtype)
+        converged = jnp.asarray(True)
+    else:
+        (
+            y_coefficients,
+            continuation,
+            _,
+            _,
+            _,
+            _,
+            initial_valid,
+        ) = _regress(
+            normalized,
+            next_value,
+            base_mask,
+            ridge=ridge_value,
+            rcond=rcond_value,
+            min_samples=required_samples,
+        )
+        value, lower_push, upper_push = _project_obstacles(
+            continuation,
+            lower,
+            upper,
+            has_lower=problem.has_lower_obstacle,
+            has_upper=problem.has_upper_obstacle,
+        )
+        converged = jnp.asarray(False)
+        iterations = jnp.asarray(picard_steps, dtype=jnp.int32)
+        iteration_error = jnp.asarray(jnp.inf, dtype=value.dtype)
+        continuation_target = next_value
+        y_mask = base_mask
+        y_count = design_count
+        y_normal_error = jnp.asarray(jnp.inf, dtype=value.dtype)
+        y_valid = initial_valid
+        generator = jnp.zeros_like(next_value)
+        for iteration in range(picard_steps):
+            candidate_generator = _generator_values(
+                problem,
+                time,
+                prefix_times,
+                histories,
+                value.reshape((num_paths,) + problem.output_shape),
+                z_value,
+            ).reshape((num_paths, output_size))
+            candidate_target = next_value + dt * candidate_generator
+            (
+                candidate_coefficients,
+                _candidate_continuation,
+                _,
+                candidate_mask,
+                candidate_count,
+                candidate_normal_error,
+                candidate_valid,
+            ) = _regress(
+                normalized,
+                candidate_target,
+                base_mask,
+                ridge=ridge_value,
+                rcond=rcond_value,
+                min_samples=required_samples,
+            )
+            damped_coefficients = (
+                1.0 - damping
+            ) * y_coefficients + damping * candidate_coefficients
+            damped_continuation = normalized @ damped_coefficients
+            candidate_value, candidate_lower_push, candidate_upper_push = (
+                _project_obstacles(
+                    damped_continuation,
+                    lower,
+                    upper,
+                    has_lower=problem.has_lower_obstacle,
+                    has_upper=problem.has_upper_obstacle,
+                )
+            )
+            difference = jnp.where(candidate_mask[:, None], candidate_value - value, 0.0)
+            denominator = jnp.maximum(
+                jnp.sqrt(
+                    jnp.sum(jnp.where(candidate_mask[:, None], candidate_value**2, 0.0))
+                    / jnp.maximum(jnp.sum(candidate_mask) * output_size, 1)
+                ),
+                1.0,
+            )
+            candidate_error = (
+                jnp.sqrt(
+                    jnp.sum(difference**2)
+                    / jnp.maximum(jnp.sum(candidate_mask) * output_size, 1)
+                )
+                / denominator
+            )
+            active = ~converged
+            newly_converged = active & (candidate_error <= tolerance)
+            iterations = jnp.where(
+                newly_converged,
+                jnp.asarray(iteration + 1, dtype=jnp.int32),
+                iterations,
+            )
+            y_coefficients = jnp.where(active, damped_coefficients, y_coefficients)
+            continuation = jnp.where(active, damped_continuation, continuation)
+            value = jnp.where(active, candidate_value, value)
+            lower_push = jnp.where(active, candidate_lower_push, lower_push)
+            upper_push = jnp.where(active, candidate_upper_push, upper_push)
+            continuation_target = jnp.where(active, candidate_target, continuation_target)
+            y_mask = jnp.where(active, candidate_mask, y_mask)
+            y_count = jnp.where(active, candidate_count, y_count)
+            y_normal_error = jnp.where(active, candidate_normal_error, y_normal_error)
+            y_valid = jnp.where(active, candidate_valid, y_valid)
+            generator = jnp.where(active, candidate_generator, generator)
+            iteration_error = jnp.where(active, candidate_error, iteration_error)
+            converged = converged | newly_converged
+        generator = _generator_values(
+            problem,
+            time,
+            prefix_times,
+            histories,
+            value.reshape((num_paths,) + problem.output_shape),
+            z_value,
+        ).reshape((num_paths, output_size))
+        continuation_target = next_value + dt * generator
+        y_normal_error = _normal_equation_error(
+            normalized,
+            continuation_target,
+            continuation,
+            y_mask,
+            y_coefficients,
+            ridge_value,
+        )
+    return _ReflectedValueStep(
+        y_coefficients,
+        continuation,
+        y_mask,
+        y_count,
+        y_normal_error,
+        y_valid,
+        value,
+        lower_push,
+        upper_push,
+        iterations,
+        iteration_error,
+        converged,
+        generator,
+    )
+
+
 def solve_reflected_path_dependent_bsde(
     problem: ReflectedPathDependentBSDEProblem,
     basis: AbstractBSDERegressionBasis,
@@ -325,42 +598,23 @@ def solve_reflected_path_dependent_bsde(
     )
     path_valid = resolved_paths.path_valid.reshape((num_paths,))
 
-    regression_states: list[Array] = []
-    designs: list[Array] = []
-    lower_obstacles: list[Array] = []
-    upper_obstacles: list[Array] = []
-    obstacle_validity: list[Array] = []
-    for node in range(num_steps + 1):
-        prefix_times = resolved_paths.times[: node + 1]
-        histories = states[:, : node + 1]
-        regression_state = _path_features(problem, prefix_times, histories)
-        regression_states.append(regression_state)
-        designs.append(_basis_matrix(basis, regression_state))
-        lower, upper, obstacle_valid = _obstacle_data(
-            problem,
-            resolved_paths.times[node],
-            prefix_times,
-            histories,
-        )
-        lower_obstacles.append(lower.reshape((num_paths, output_size)))
-        upper_obstacles.append(upper.reshape((num_paths, output_size)))
-        obstacle_validity.append(obstacle_valid)
-
-    terminal_target = _terminal_values(problem, resolved_paths.times, states).reshape(
-        (num_paths, output_size)
+    (
+        designs,
+        lower_obstacles,
+        upper_obstacles,
+        terminal_target,
+        terminal_compatible,
+        eligible,
+    ) = _prepare_reflected_path_obstacles(
+        problem,
+        basis,
+        resolved_paths,
+        states,
+        path_valid,
+        num_paths,
+        num_steps,
+        output_size,
     )
-    terminal_finite = jnp.all(jnp.isfinite(terminal_target), axis=-1)
-    terminal_compatible = terminal_finite & obstacle_validity[-1]
-    if problem.has_lower_obstacle:
-        terminal_compatible = terminal_compatible & jnp.all(
-            terminal_target >= lower_obstacles[-1], axis=-1
-        )
-    if problem.has_upper_obstacle:
-        terminal_compatible = terminal_compatible & jnp.all(
-            terminal_target <= upper_obstacles[-1], axis=-1
-        )
-    all_obstacles_valid = jnp.all(jnp.stack(obstacle_validity, axis=-1), axis=-1)
-    eligible = path_valid & all_obstacles_valid & terminal_compatible
 
     node_values: list[Array | None] = [None] * (num_steps + 1)
     continuations: list[Array | None] = [None] * (num_steps + 1)
@@ -476,172 +730,41 @@ def solve_reflected_path_dependent_bsde(
             (num_paths,) + problem.output_shape + problem.noise_shape
         )
 
-        if scheme == "explicit":
-            generator = _generator_values(
-                problem,
-                time,
-                prefix_times,
-                histories,
-                next_value.reshape((num_paths,) + problem.output_shape),
-                z_value,
-            ).reshape((num_paths, output_size))
-            continuation_target = next_value + dt * generator
-            (
-                y_coefficients,
-                continuation,
-                _continuation_residual,
-                y_mask,
-                y_count,
-                y_normal_error,
-                y_valid,
-            ) = _regress(
-                normalized,
-                continuation_target,
-                base_mask,
-                ridge=ridge_value,
-                rcond=rcond_value,
-                min_samples=required_samples,
-            )
-            value, lower_push, upper_push = _project_obstacles(
-                continuation,
-                lower,
-                upper,
-                has_lower=problem.has_lower_obstacle,
-                has_upper=problem.has_upper_obstacle,
-            )
-            iterations = jnp.asarray(1, dtype=jnp.int32)
-            iteration_error = jnp.asarray(0.0, dtype=value.dtype)
-            converged = jnp.asarray(True)
-        else:
-            (
-                y_coefficients,
-                continuation,
-                _,
-                _,
-                _,
-                _,
-                initial_valid,
-            ) = _regress(
-                normalized,
-                next_value,
-                base_mask,
-                ridge=ridge_value,
-                rcond=rcond_value,
-                min_samples=required_samples,
-            )
-            value, lower_push, upper_push = _project_obstacles(
-                continuation,
-                lower,
-                upper,
-                has_lower=problem.has_lower_obstacle,
-                has_upper=problem.has_upper_obstacle,
-            )
-            converged = jnp.asarray(False)
-            iterations = jnp.asarray(picard_steps, dtype=jnp.int32)
-            iteration_error = jnp.asarray(jnp.inf, dtype=value.dtype)
-            continuation_target = next_value
-            y_mask = base_mask
-            y_count = design_count
-            y_normal_error = jnp.asarray(jnp.inf, dtype=value.dtype)
-            y_valid = initial_valid
-            generator = jnp.zeros_like(next_value)
-            for iteration in range(picard_steps):
-                candidate_generator = _generator_values(
-                    problem,
-                    time,
-                    prefix_times,
-                    histories,
-                    value.reshape((num_paths,) + problem.output_shape),
-                    z_value,
-                ).reshape((num_paths, output_size))
-                candidate_target = next_value + dt * candidate_generator
-                (
-                    candidate_coefficients,
-                    _candidate_continuation,
-                    _,
-                    candidate_mask,
-                    candidate_count,
-                    candidate_normal_error,
-                    candidate_valid,
-                ) = _regress(
-                    normalized,
-                    candidate_target,
-                    base_mask,
-                    ridge=ridge_value,
-                    rcond=rcond_value,
-                    min_samples=required_samples,
-                )
-                damped_coefficients = (
-                    1.0 - damping
-                ) * y_coefficients + damping * candidate_coefficients
-                damped_continuation = normalized @ damped_coefficients
-                candidate_value, candidate_lower_push, candidate_upper_push = (
-                    _project_obstacles(
-                        damped_continuation,
-                        lower,
-                        upper,
-                        has_lower=problem.has_lower_obstacle,
-                        has_upper=problem.has_upper_obstacle,
-                    )
-                )
-                difference = jnp.where(
-                    candidate_mask[:, None], candidate_value - value, 0.0
-                )
-                denominator = jnp.maximum(
-                    jnp.sqrt(
-                        jnp.sum(
-                            jnp.where(candidate_mask[:, None], candidate_value**2, 0.0)
-                        )
-                        / jnp.maximum(jnp.sum(candidate_mask) * output_size, 1)
-                    ),
-                    1.0,
-                )
-                candidate_error = (
-                    jnp.sqrt(
-                        jnp.sum(difference**2)
-                        / jnp.maximum(jnp.sum(candidate_mask) * output_size, 1)
-                    )
-                    / denominator
-                )
-                active = ~converged
-                newly_converged = active & (candidate_error <= tolerance)
-                iterations = jnp.where(
-                    newly_converged,
-                    jnp.asarray(iteration + 1, dtype=jnp.int32),
-                    iterations,
-                )
-                y_coefficients = jnp.where(active, damped_coefficients, y_coefficients)
-                continuation = jnp.where(active, damped_continuation, continuation)
-                value = jnp.where(active, candidate_value, value)
-                lower_push = jnp.where(active, candidate_lower_push, lower_push)
-                upper_push = jnp.where(active, candidate_upper_push, upper_push)
-                continuation_target = jnp.where(
-                    active, candidate_target, continuation_target
-                )
-                y_mask = jnp.where(active, candidate_mask, y_mask)
-                y_count = jnp.where(active, candidate_count, y_count)
-                y_normal_error = jnp.where(active, candidate_normal_error, y_normal_error)
-                y_valid = jnp.where(active, candidate_valid, y_valid)
-                generator = jnp.where(active, candidate_generator, generator)
-                iteration_error = jnp.where(active, candidate_error, iteration_error)
-                converged = converged | newly_converged
-            generator = _generator_values(
-                problem,
-                time,
-                prefix_times,
-                histories,
-                value.reshape((num_paths,) + problem.output_shape),
-                z_value,
-            ).reshape((num_paths, output_size))
-            continuation_target = next_value + dt * generator
-            y_normal_error = _normal_equation_error(
-                normalized,
-                continuation_target,
-                continuation,
-                y_mask,
-                y_coefficients,
-                ridge_value,
-            )
+        (
+            y_coefficients,
+            continuation,
+            y_mask,
+            y_count,
+            y_normal_error,
+            y_valid,
+            value,
+            lower_push,
+            upper_push,
+            iterations,
+            iteration_error,
+            converged,
+            generator,
+        ) = _solve_reflected_value_step(
+            problem,
+            scheme,
+            time,
+            dt,
+            prefix_times,
+            histories,
+            next_value,
+            z_value,
+            normalized,
+            base_mask,
+            design_count,
+            lower,
+            upper,
+            ridge_value,
+            rcond_value,
+            required_samples,
+            picard_steps,
+            tolerance,
+            damping,
+        )
 
         martingale = ein.contract(
             "pon,pn->po",

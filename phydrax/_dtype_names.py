@@ -83,7 +83,7 @@ def complex_precision_dtype(value: DTypeLike, /) -> ComplexPrecisionDType:
 # and real formats do not embed in complex formats for structural lowering.
 _DIRECT_EMBEDDINGS: dict[ScalarPrecisionDType, tuple[ScalarPrecisionDType, ...]] = {
     "float8_e4m3fn": ("float16", "bfloat16"),
-    "float8_e5m2": ("float16", "bfloat16"),
+    "float8_e5m2": ("float8_e5m2fnuz",),
     "float8_e4m3fnuz": ("float16", "bfloat16"),
     "float8_e5m2fnuz": ("float16", "bfloat16"),
     "float16": ("float32",),
@@ -133,6 +133,7 @@ def format_embeds(child: DTypeLike, parent: DTypeLike, /) -> bool:
     This encodes the exact format-inclusion partial order (``F_child ⊆ F_parent``)
     within the real or complex scalar family: ``float16`` and ``bfloat16`` are
     incomparable, and real formats do not embed in complex formats.
+    Inclusion concerns numerical finite values, not signed-zero or NaN encodings.
     """
     child_name = precision_dtype_name(child)
     parent_name = precision_dtype_name(parent)

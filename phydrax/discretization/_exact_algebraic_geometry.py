@@ -541,12 +541,12 @@ def coefficient_endpoint(
 
 
 def coefficient_rounding_error(value: ExactScalar, representative: float, /) -> Fraction:
-    rounded = float(value) if isinstance(value, RadicalElement) else float(value)
-    return abs(Fraction(rounded) - Fraction(representative)) + (
-        value.rounded()[1]
-        if isinstance(value, RadicalElement)
-        else abs(value - Fraction(rounded))
-    )
+    if isinstance(value, RadicalElement):
+        rounded, error = value.rounded()
+    else:
+        rounded = float(value)
+        error = abs(value - Fraction(rounded))
+    return abs(Fraction(rounded) - Fraction(representative)) + error
 
 
 def coefficient_bits(value: ExactScalar | int | np.integer, /) -> int:

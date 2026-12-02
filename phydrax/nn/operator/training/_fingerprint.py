@@ -224,7 +224,6 @@ def operator_dataset_fingerprint(dataset: OperatorDataset, /) -> str:
     """Hash one immutable operator dataset's batches, case metadata, and provenance."""
     if not isinstance(dataset, OperatorDataset):
         raise TypeError("dataset must be an OperatorDataset.")
-    assert dataset.provenance is not None
     payload = {
         "format": _OPERATOR_DATASET_FINGERPRINT_FORMAT,
         "schema": operator_batch_schema(dataset.batch, target=dataset.targets),

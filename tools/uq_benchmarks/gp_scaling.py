@@ -25,6 +25,7 @@ from phydrax import config as pxconfig
 from .report import (
     BenchmarkReport,
     collect_environment,
+    Metric,
     metric,
     ScenarioResult,
     utc_now_iso,
@@ -86,51 +87,15 @@ def _matern32_state(
     )
 
 
-def _case(
-    *,
-    num_observations: int,
-    num_inducing: int,
-    repetitions: int,
-    seed: int,
-) -> ScenarioResult:
-    points = jnp.linspace(0.0, 1.0, num_observations)
-    query = jnp.linspace(0.0, 1.0, 65)
-    observations = (
-        0.8 * points
-        + 0.25 * jnp.sin(2.0 * jnp.pi * points)
-        + 0.01 * jax.random.normal(jax.random.key(seed), points.shape)
-    )
-    physical_mean = 0.75 * points
-    inducing_indices = jnp.round(
-        jnp.linspace(0, num_observations - 1, num_inducing)
-    ).astype(jnp.int32)
-    inducing_points = points[inducing_indices]
-    amplitude = jnp.asarray(0.25)
-    length_scale = jnp.asarray(0.18)
-    noise_scale = jnp.asarray(0.01)
-    state = _matern32_state(amplitude, length_scale, noise_scale)
-
-    exact_model = phx.uq.ExactGaussianProcessDiscrepancy(
-        points,
-        observations,
-    )
-    sparse_model = phx.uq.SparseGaussianProcessDiscrepancy(
-        points,
-        observations,
-        inducing_points,
-    )
-    computation_aware_model = phx.uq.ComputationAwareGaussianProcessDiscrepancy(
-        points,
-        observations,
-    )
-    action_values = jax.random.normal(
-        jax.random.key(seed + 10_000),
-        (num_observations,),
-    )
-    computation_aware_actions = phx.uq.BlockSparseGaussianProcessActionPolicy(
-        action_values,
-        num_inducing,
-    )
+def _prepare_scaling_routes(
+    exact_model: Any,
+    sparse_model: Any,
+    computation_aware_model: Any,
+    state: Any,
+    computation_aware_actions: Any,
+    query: jax.Array,
+    /,
+) -> tuple[Any, ...]:
     exact_factor, exact_factor_build_seconds = _timed_call(
         lambda: exact_model.factor(state=state)
     )
@@ -152,7 +117,35 @@ def _case(
     computation_aware_conditioner, cagp_conditioner_build_seconds = _timed_call(
         lambda: computation_aware_factor.conditioner(query)
     )
+    return (
+        exact_factor,
+        exact_factor_build_seconds,
+        sparse_factor,
+        fitc_factor_build_seconds,
+        computation_aware_factor,
+        cagp_factor_build_seconds,
+        exact_conditioner,
+        exact_conditioner_build_seconds,
+        sparse_conditioner,
+        fitc_conditioner_build_seconds,
+        computation_aware_conditioner,
+        cagp_conditioner_build_seconds,
+    )
 
+
+def _time_scaling_likelihoods(
+    exact_model: Any,
+    sparse_model: Any,
+    computation_aware_model: Any,
+    physical_mean: jax.Array,
+    state: Any,
+    exact_factor: Any,
+    sparse_factor: Any,
+    computation_aware_factor: Any,
+    computation_aware_actions: Any,
+    repetitions: int,
+    /,
+) -> tuple[tuple[float, float, float], ...]:
     exact_rebuild = lambda mean, factor_state: exact_model.log_marginal_likelihood(
         mean,
         state=factor_state,
@@ -194,7 +187,28 @@ def _case(
         computation_aware_factor,
         repetitions=repetitions,
     )
+    return (
+        exact_rebuild_timing,
+        exact_reuse_timing,
+        fitc_rebuild_timing,
+        fitc_reuse_timing,
+        cagp_rebuild_timing,
+        cagp_reuse_timing,
+    )
 
+
+def _time_fixed_scaling_gradients(
+    points: jax.Array,
+    exact_model: Any,
+    sparse_model: Any,
+    computation_aware_model: Any,
+    exact_factor: Any,
+    sparse_factor: Any,
+    computation_aware_factor: Any,
+    fixed_parameter: jax.Array,
+    repetitions: int,
+    /,
+) -> tuple[tuple[float, float, float], ...]:
     def fixed_exact_objective(parameter: Any) -> Any:
         return exact_factor.log_probability(exact_model.residual(parameter * points))
 
@@ -206,6 +220,42 @@ def _case(
             computation_aware_model.residual(parameter * points)
         )
 
+    exact_fixed_gradient_timing = _jit_timings(
+        jax.value_and_grad(fixed_exact_objective),
+        fixed_parameter,
+        repetitions=repetitions,
+    )
+    fitc_fixed_gradient_timing = _jit_timings(
+        jax.value_and_grad(fixed_fitc_objective),
+        fixed_parameter,
+        repetitions=repetitions,
+    )
+    cagp_fixed_gradient_timing = _jit_timings(
+        jax.value_and_grad(fixed_cagp_objective),
+        fixed_parameter,
+        repetitions=repetitions,
+    )
+    return (
+        exact_fixed_gradient_timing,
+        fitc_fixed_gradient_timing,
+        cagp_fixed_gradient_timing,
+    )
+
+
+def _time_inferred_scaling_gradients(
+    points: jax.Array,
+    exact_model: Any,
+    sparse_model: Any,
+    computation_aware_model: Any,
+    computation_aware_actions: Any,
+    physical_mean: jax.Array,
+    state: Any,
+    num_inducing: int,
+    inferred_parameters: jax.Array,
+    action_values: jax.Array,
+    repetitions: int,
+    /,
+) -> tuple[tuple[float, float, float], ...]:
     def inferred_exact_objective(unconstrained: Any) -> Any:
         parameter, log_amplitude, log_length_scale, log_noise_scale = unconstrained
         return exact_model.log_marginal_likelihood(
@@ -250,30 +300,6 @@ def _case(
             ),
         )
 
-    fixed_parameter = jnp.asarray(0.75)
-    inferred_parameters = jnp.asarray(
-        [
-            0.75,
-            jnp.log(amplitude),
-            jnp.log(length_scale),
-            jnp.log(noise_scale),
-        ]
-    )
-    exact_fixed_gradient_timing = _jit_timings(
-        jax.value_and_grad(fixed_exact_objective),
-        fixed_parameter,
-        repetitions=repetitions,
-    )
-    fitc_fixed_gradient_timing = _jit_timings(
-        jax.value_and_grad(fixed_fitc_objective),
-        fixed_parameter,
-        repetitions=repetitions,
-    )
-    cagp_fixed_gradient_timing = _jit_timings(
-        jax.value_and_grad(fixed_cagp_objective),
-        fixed_parameter,
-        repetitions=repetitions,
-    )
     exact_inferred_gradient_timing = _jit_timings(
         jax.value_and_grad(inferred_exact_objective),
         inferred_parameters,
@@ -294,7 +320,27 @@ def _case(
         action_values,
         repetitions=repetitions,
     )
+    return (
+        exact_inferred_gradient_timing,
+        fitc_inferred_gradient_timing,
+        cagp_inferred_gradient_timing,
+        cagp_action_gradient_timing,
+    )
 
+
+def _measure_scaling_conditioning(
+    exact_model: Any,
+    physical_mean: jax.Array,
+    exact_conditioner: Any,
+    sparse_conditioner: Any,
+    computation_aware_conditioner: Any,
+    exact_factor: Any,
+    sparse_factor: Any,
+    computation_aware_factor: Any,
+    observations: jax.Array,
+    repetitions: int,
+    /,
+) -> tuple[Any, ...]:
     residual = exact_model.residual(physical_mean)
     exact_condition_apply_timing = _jit_timings(
         lambda value: exact_conditioner.condition(value),
@@ -335,8 +381,36 @@ def _case(
     exact_factor_bytes = dtype_bytes * exact_factor.factor_storage_elements
     fitc_factor_bytes = dtype_bytes * sparse_factor.factor_storage_elements
     cagp_factor_bytes = dtype_bytes * computation_aware_factor.factor_storage_elements
+    return (
+        exact_condition_apply_timing,
+        fitc_condition_apply_timing,
+        cagp_condition_apply_timing,
+        mean_rmse,
+        variance_rmse,
+        cagp_mean_rmse,
+        cagp_variance_rmse,
+        conservative_violation,
+        cagp_elbo_gap,
+        exact_factor_bytes,
+        fitc_factor_bytes,
+        cagp_factor_bytes,
+    )
 
-    metrics = {
+
+def _scaling_storage_metrics(
+    num_observations: int,
+    exact_factor_build_seconds: Any,
+    fitc_factor_build_seconds: Any,
+    cagp_factor_build_seconds: Any,
+    exact_conditioner_build_seconds: Any,
+    fitc_conditioner_build_seconds: Any,
+    cagp_conditioner_build_seconds: Any,
+    exact_factor_bytes: int,
+    fitc_factor_bytes: int,
+    cagp_factor_bytes: int,
+    /,
+) -> dict[str, Metric]:
+    return {
         "exact_factor_build_seconds": metric(
             exact_factor_build_seconds, "performance", unit="s"
         ),
@@ -374,6 +448,20 @@ def _case(
             ),
             description="Reusable computation-aware factor storage relative to exact.",
         ),
+    }
+
+
+def _scaling_value_metrics(
+    num_observations: int,
+    exact_rebuild_timing: Any,
+    exact_reuse_timing: Any,
+    fitc_rebuild_timing: Any,
+    fitc_reuse_timing: Any,
+    cagp_rebuild_timing: Any,
+    cagp_reuse_timing: Any,
+    /,
+) -> dict[str, Metric]:
+    return {
         "exact_rebuild_compile_seconds": metric(
             exact_rebuild_timing[1], "performance", unit="s"
         ),
@@ -426,6 +514,20 @@ def _case(
             cagp_reuse_timing[1], "performance", unit="s"
         ),
         "cagp_reuse_warm_seconds": metric(cagp_reuse_timing[2], "performance", unit="s"),
+    }
+
+
+def _scaling_gradient_metrics(
+    exact_fixed_gradient_timing: Any,
+    fitc_fixed_gradient_timing: Any,
+    cagp_fixed_gradient_timing: Any,
+    exact_inferred_gradient_timing: Any,
+    fitc_inferred_gradient_timing: Any,
+    cagp_inferred_gradient_timing: Any,
+    cagp_action_gradient_timing: Any,
+    /,
+) -> dict[str, Metric]:
+    return {
         "exact_fixed_gradient_warm_seconds": metric(
             exact_fixed_gradient_timing[2], "performance", unit="s"
         ),
@@ -459,6 +561,22 @@ def _case(
         "cagp_action_gradient_warm_seconds": metric(
             cagp_action_gradient_timing[2], "performance", unit="s"
         ),
+    }
+
+
+def _scaling_condition_metrics(
+    exact_condition_apply_timing: Any,
+    fitc_condition_apply_timing: Any,
+    cagp_condition_apply_timing: Any,
+    mean_rmse: Any,
+    variance_rmse: Any,
+    cagp_mean_rmse: Any,
+    cagp_variance_rmse: Any,
+    conservative_violation: Any,
+    cagp_elbo_gap: Any,
+    /,
+) -> dict[str, Metric]:
+    return {
         "exact_condition_apply_warm_seconds": metric(
             exact_condition_apply_timing[2], "performance", unit="s"
         ),
@@ -489,6 +607,207 @@ def _case(
             cagp_elbo_gap,
             "accuracy",
             minimum=-_MAX_CAGP_CONSERVATIVE_VIOLATION,
+        ),
+    }
+
+
+def _case(
+    *,
+    num_observations: int,
+    num_inducing: int,
+    repetitions: int,
+    seed: int,
+) -> ScenarioResult:
+    points = jnp.linspace(0.0, 1.0, num_observations)
+    query = jnp.linspace(0.0, 1.0, 65)
+    observations = (
+        0.8 * points
+        + 0.25 * jnp.sin(2.0 * jnp.pi * points)
+        + 0.01 * jax.random.normal(jax.random.key(seed), points.shape)
+    )
+    physical_mean = 0.75 * points
+    inducing_indices = jnp.round(
+        jnp.linspace(0, num_observations - 1, num_inducing)
+    ).astype(jnp.int32)
+    inducing_points = points[inducing_indices]
+    amplitude = jnp.asarray(0.25)
+    length_scale = jnp.asarray(0.18)
+    noise_scale = jnp.asarray(0.01)
+    state = _matern32_state(amplitude, length_scale, noise_scale)
+
+    exact_model = phx.uq.ExactGaussianProcessDiscrepancy(
+        points,
+        observations,
+    )
+    sparse_model = phx.uq.SparseGaussianProcessDiscrepancy(
+        points,
+        observations,
+        inducing_points,
+    )
+    computation_aware_model = phx.uq.ComputationAwareGaussianProcessDiscrepancy(
+        points,
+        observations,
+    )
+    action_values = jax.random.normal(
+        jax.random.key(seed + 10_000),
+        (num_observations,),
+    )
+    computation_aware_actions = phx.uq.BlockSparseGaussianProcessActionPolicy(
+        action_values,
+        num_inducing,
+    )
+    (
+        exact_factor,
+        exact_factor_build_seconds,
+        sparse_factor,
+        fitc_factor_build_seconds,
+        computation_aware_factor,
+        cagp_factor_build_seconds,
+        exact_conditioner,
+        exact_conditioner_build_seconds,
+        sparse_conditioner,
+        fitc_conditioner_build_seconds,
+        computation_aware_conditioner,
+        cagp_conditioner_build_seconds,
+    ) = _prepare_scaling_routes(
+        exact_model,
+        sparse_model,
+        computation_aware_model,
+        state,
+        computation_aware_actions,
+        query,
+    )
+
+    (
+        exact_rebuild_timing,
+        exact_reuse_timing,
+        fitc_rebuild_timing,
+        fitc_reuse_timing,
+        cagp_rebuild_timing,
+        cagp_reuse_timing,
+    ) = _time_scaling_likelihoods(
+        exact_model,
+        sparse_model,
+        computation_aware_model,
+        physical_mean,
+        state,
+        exact_factor,
+        sparse_factor,
+        computation_aware_factor,
+        computation_aware_actions,
+        repetitions,
+    )
+
+    fixed_parameter = jnp.asarray(0.75)
+    inferred_parameters = jnp.asarray(
+        [
+            0.75,
+            jnp.log(amplitude),
+            jnp.log(length_scale),
+            jnp.log(noise_scale),
+        ]
+    )
+    (
+        exact_fixed_gradient_timing,
+        fitc_fixed_gradient_timing,
+        cagp_fixed_gradient_timing,
+    ) = _time_fixed_scaling_gradients(
+        points,
+        exact_model,
+        sparse_model,
+        computation_aware_model,
+        exact_factor,
+        sparse_factor,
+        computation_aware_factor,
+        fixed_parameter,
+        repetitions,
+    )
+    (
+        exact_inferred_gradient_timing,
+        fitc_inferred_gradient_timing,
+        cagp_inferred_gradient_timing,
+        cagp_action_gradient_timing,
+    ) = _time_inferred_scaling_gradients(
+        points,
+        exact_model,
+        sparse_model,
+        computation_aware_model,
+        computation_aware_actions,
+        physical_mean,
+        state,
+        num_inducing,
+        inferred_parameters,
+        action_values,
+        repetitions,
+    )
+
+    (
+        exact_condition_apply_timing,
+        fitc_condition_apply_timing,
+        cagp_condition_apply_timing,
+        mean_rmse,
+        variance_rmse,
+        cagp_mean_rmse,
+        cagp_variance_rmse,
+        conservative_violation,
+        cagp_elbo_gap,
+        exact_factor_bytes,
+        fitc_factor_bytes,
+        cagp_factor_bytes,
+    ) = _measure_scaling_conditioning(
+        exact_model,
+        physical_mean,
+        exact_conditioner,
+        sparse_conditioner,
+        computation_aware_conditioner,
+        exact_factor,
+        sparse_factor,
+        computation_aware_factor,
+        observations,
+        repetitions,
+    )
+
+    metrics = {
+        **_scaling_storage_metrics(
+            num_observations,
+            exact_factor_build_seconds,
+            fitc_factor_build_seconds,
+            cagp_factor_build_seconds,
+            exact_conditioner_build_seconds,
+            fitc_conditioner_build_seconds,
+            cagp_conditioner_build_seconds,
+            exact_factor_bytes,
+            fitc_factor_bytes,
+            cagp_factor_bytes,
+        ),
+        **_scaling_value_metrics(
+            num_observations,
+            exact_rebuild_timing,
+            exact_reuse_timing,
+            fitc_rebuild_timing,
+            fitc_reuse_timing,
+            cagp_rebuild_timing,
+            cagp_reuse_timing,
+        ),
+        **_scaling_gradient_metrics(
+            exact_fixed_gradient_timing,
+            fitc_fixed_gradient_timing,
+            cagp_fixed_gradient_timing,
+            exact_inferred_gradient_timing,
+            fitc_inferred_gradient_timing,
+            cagp_inferred_gradient_timing,
+            cagp_action_gradient_timing,
+        ),
+        **_scaling_condition_metrics(
+            exact_condition_apply_timing,
+            fitc_condition_apply_timing,
+            cagp_condition_apply_timing,
+            mean_rmse,
+            variance_rmse,
+            cagp_mean_rmse,
+            cagp_variance_rmse,
+            conservative_violation,
+            cagp_elbo_gap,
         ),
     }
     return ScenarioResult(

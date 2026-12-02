@@ -792,63 +792,19 @@ def _closed_wall_charts(
     )
 
 
-def closed_fixed_core_source(
+def _closed_layer_cap_plc(
     layers: boundary_layer_owner.BoundaryLayerMesh,
+    cap: CellMesh,
     outer: CellMesh | None,
-    coordinate_contract: SpatialCoordinateContract,
     source_id: str,
-    revision: str,
-    /,
-    *,
     region_id: str,
     region_entity_id: int,
-    region_occurrence_path: tuple[str, ...],
     wall_occurrence_path: tuple[str, ...],
     outer_occurrence_path: tuple[str, ...] | None,
-    layer_control: BoundaryLayerControl,
-    layer_policy: boundary_layer_owner.BoundaryLayerPolicy,
-) -> NativeLayerCoreSource:
-    """Assemble a closed cap, optionally with an independent outer shell."""
-    from .providers._native_sources import NativeLayerCoreSource
-
-    if outer is None:
-        if outer_occurrence_path is not None or not isinstance(
-            wall_occurrence_path, tuple
-        ):
-            raise ValueError(
-                "A cap-only core requires its original wall occurrence and no outer occurrence."
-            )
-    elif (
-        not wall_occurrence_path
-        or not outer_occurrence_path
-        or wall_occurrence_path == outer_occurrence_path
-    ):
-        raise ValueError(
-            "Wall and outer boundary require distinct explicit occurrence paths."
-        )
-    cap = layers.cap
-    wall = layers.source_wall
-    if cap is None or not layers.closed_cap or not isinstance(wall, CellMesh):
-        raise ValueError(
-            "A closed fixed core requires the actual closed accepted layer cap."
-        )
-    if outer is None and (
-        (source_id, revision) != (str(wall.mesh_id), str(wall.numeric_version))
-        or wall_occurrence_path != ()
-        or region_occurrence_path != ()
-    ):
-        raise ValueError(
-            "A cap-only core must retain its original wall and region identities."
-        )
-    for mesh in (wall, cap) if outer is None else (wall, cap, outer):
-        if (
-            mesh.topological_dimension != 2
-            or mesh.ambient_dimension != 3
-            or any(block.cell_kind != "triangle" for block in mesh.blocks)
-        ):
-            raise ValueError(
-                "Closed layer/core boundaries require triangular ambient-3 meshes."
-            )
+    region_occurrence_path: tuple[str, ...],
+    /,
+) -> tuple[plc_source_owner.PiecewiseLinearComplex, np.ndarray, int, int]:
+    """Build the fixed cap/outer solid with opposite incidence and authored occurrences."""
     cap_rows = np.concatenate(
         [np.asarray(block.vertices, dtype=np.int64) for block in cap.blocks]
     )
@@ -932,8 +888,79 @@ def closed_fixed_core_source(
     )
     if outer is None and region_entity_id != complex_.region_entity_ids[0]:
         raise ValueError("A cap-only core must retain its original PLC region identity.")
+    return complex_, cap_layer, outer_count, len(cap_rows)
+
+
+def closed_fixed_core_source(
+    layers: boundary_layer_owner.BoundaryLayerMesh,
+    outer: CellMesh | None,
+    coordinate_contract: SpatialCoordinateContract,
+    source_id: str,
+    revision: str,
+    /,
+    *,
+    region_id: str,
+    region_entity_id: int,
+    region_occurrence_path: tuple[str, ...],
+    wall_occurrence_path: tuple[str, ...],
+    outer_occurrence_path: tuple[str, ...] | None,
+    layer_control: BoundaryLayerControl,
+    layer_policy: boundary_layer_owner.BoundaryLayerPolicy,
+) -> NativeLayerCoreSource:
+    """Assemble a closed cap, optionally with an independent outer shell."""
+    from .providers._native_sources import NativeLayerCoreSource
+
+    if outer is None:
+        if outer_occurrence_path is not None or not isinstance(
+            wall_occurrence_path, tuple
+        ):
+            raise ValueError(
+                "A cap-only core requires its original wall occurrence and no outer occurrence."
+            )
+    elif (
+        not wall_occurrence_path
+        or not outer_occurrence_path
+        or wall_occurrence_path == outer_occurrence_path
+    ):
+        raise ValueError(
+            "Wall and outer boundary require distinct explicit occurrence paths."
+        )
+    cap = layers.cap
+    wall = layers.source_wall
+    if cap is None or not layers.closed_cap or not isinstance(wall, CellMesh):
+        raise ValueError(
+            "A closed fixed core requires the actual closed accepted layer cap."
+        )
+    if outer is None and (
+        (source_id, revision) != (str(wall.mesh_id), str(wall.numeric_version))
+        or wall_occurrence_path != ()
+        or region_occurrence_path != ()
+    ):
+        raise ValueError(
+            "A cap-only core must retain its original wall and region identities."
+        )
+    for mesh in (wall, cap) if outer is None else (wall, cap, outer):
+        if (
+            mesh.topological_dimension != 2
+            or mesh.ambient_dimension != 3
+            or any(block.cell_kind != "triangle" for block in mesh.blocks)
+        ):
+            raise ValueError(
+                "Closed layer/core boundaries require triangular ambient-3 meshes."
+            )
+    complex_, cap_layer, outer_count, cap_size = _closed_layer_cap_plc(
+        layers,
+        cap,
+        outer,
+        source_id,
+        region_id,
+        region_entity_id,
+        wall_occurrence_path,
+        outer_occurrence_path,
+        region_occurrence_path,
+    )
     vertex_map = np.concatenate((cap_layer, np.full(outer_count, -1, dtype=np.int64)))
-    cap_polygons = np.arange(len(cap_rows), dtype=np.int64)
+    cap_polygons = np.arange(cap_size, dtype=np.int64)
     layer_regions = np.zeros(
         sum(block.cell_count for block in layers.mesh.blocks), dtype=np.int64
     )
@@ -989,9 +1016,9 @@ def closed_fixed_core_source(
         ): row
         for row in range(domain_facets.shape[0])
     }
-    source_ids: list[str | None] = [None] * len(cap_rows)
-    source_paths: list[tuple[str, ...] | None] = [None] * len(cap_rows)
-    for polygon in polygons[len(cap_rows) :]:
+    source_ids: list[str | None] = [None] * cap_size
+    source_paths: list[tuple[str, ...] | None] = [None] * cap_size
+    for polygon in polygons[cap_size:]:
         key = tuple(sorted(int(value) for value in mapping[polygon]))
         row = rows_by_vertices.get(key)
         if row is None or cycle(tuple(int(value) for value in mapping[polygon])) != cycle(
@@ -1029,67 +1056,24 @@ def closed_fixed_core_source(
     return source
 
 
-def validate_staged_layer_domain(
-    source: object, /
-) -> domain_coverage_owner.PiecewiseLinearDomain:
-    """Prove a triangular declared source matches the complete layer/core boundary."""
-    from ..geometry._domain_boundary import MeshingDomainBoundarySource
+def _require_combined_layer_domain_patches(
+    domain: meshing_domain_owner.MeshingDomain,
+    query: domain_boundary_owner.MeshingDomainBoundarySource,
+    vertices: np.ndarray,
+    facets: np.ndarray,
+    sides: np.ndarray,
+    /,
+) -> None:
+    """Verify declared oriented triangle charts, curve uses and signed region boundary."""
     from ..geometry._mesh_certificates import _same_tree_content
     from ..geometry._meshing_domain import (
-        MeshingDomain,
         MeshingDomainCurve,
         MeshingSurfacePatch,
         PatchCurveUse,
     )
     from ..geometry.brep._patches import LineCurve
     from ..geometry.reconstruction._core import _ReconstructedTrianglePatch
-    from .providers._native_sources import NativeLayerCoreSource
 
-    if type(source) is not NativeLayerCoreSource:
-        raise TypeError("Expected a native layer/core source.")
-    domain = source.source_domain
-    query = source.fidelity_source
-    if (
-        type(domain) is not MeshingDomain
-        or type(query) is not MeshingDomainBoundarySource
-    ):
-        raise TypeError(
-            "Staged layer source requires its exact domain and boundary query."
-        )
-    if domain.domain_id != query.domain.domain_id:
-        raise ValueError("Staged boundary query belongs to a different source domain.")
-    domain.require_current(source.source_id, source.source_revision)
-    query.require_current()
-    layers, complex_ = source.layers, source.complex
-    mapping, cap, polygons, points = prepare_identity(
-        layers, complex_, source.vertex_layer_ids, source.cap_polygon_ids
-    )
-    combined, _ = combined_domain(
-        layers,
-        complex_,
-        source.layer_regions,
-        mapping,
-        cap,
-        polygons,
-        points,
-        source.source_id,
-        source.region_ids,
-        source.core_region_map,
-        source.region_occurrence_paths,
-    )
-    vertices = np.asarray(combined.vertices, dtype=np.float64)
-    facets = np.asarray(combined.facets, dtype=np.int64)
-    sides = np.asarray(combined.facet_regions, dtype=np.int64)
-    if (
-        not bitwise_equal_points(
-            vertices, np.asarray(domain.corner_points, dtype=np.float64)
-        )
-        or len(domain.patches) != len(facets)
-        or tuple(region.name for region in domain.regions) != source.region_ids
-        or tuple(tuple(path) for path in domain.region_source_occurrences)
-        != source.region_occurrence_paths
-    ):
-        raise ValueError("Declared source does not cover the combined layer/core domain.")
     edge_rows: dict[tuple[int, int], int] = {}
     curves = []
     uv = np.asarray(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0)))
@@ -1137,6 +1121,149 @@ def validate_staged_layer_domain(
     exterior = tuple(row for row, pair in enumerate(sides) if np.any(pair < 0))
     if query.patches != exterior:
         raise ValueError("Source boundary query does not cover the exact exterior.")
+
+
+def _require_closed_layer_domain_chart_authority(
+    source: NativeLayerCoreSource,
+    domain: meshing_domain_owner.MeshingDomain,
+    layers: boundary_layer_owner.BoundaryLayerMesh,
+    complex_: plc_source_owner.PiecewiseLinearComplex,
+    combined: domain_coverage_owner.PiecewiseLinearDomain,
+    cap_indices: frozenset[int],
+    hidden_cap: set[int],
+    cap: np.ndarray,
+    mapping: np.ndarray,
+    polygons: np.ndarray,
+    /,
+) -> None:
+    """Authenticate a fully hidden same-material cap and replay closed exterior charts."""
+    from ..geometry._mesh_certificates import _same_tree_content
+
+    if hidden_cap != cap_indices or len(source.region_ids) != 1:
+        raise ValueError("An unexposed cap must join one complete same-material core.")
+    facet_rows = np.asarray(complex_.polygon_facets, dtype=np.int64)
+    cap_paths = {
+        complex_.facet_occurrence_paths[int(facet_rows[index])] for index in cap_indices
+    }
+    outer_paths = {
+        complex_.facet_occurrence_paths[int(facet_rows[index])]
+        for index in range(len(polygons))
+        if index not in cap_indices
+    }
+    if len(cap_paths) != 1:
+        raise ValueError("A closed cap requires one wall occurrence.")
+    wall_path = next(iter(cap_paths))
+    if len(cap_indices) == len(polygons):
+        if wall_path != () or outer_paths:
+            raise ValueError("A cap-only core must retain its original wall occurrence.")
+        outer_path = ()
+    else:
+        if len(outer_paths) != 1:
+            raise ValueError("Closed cap and outer boundary require one occurrence each.")
+        outer_path = next(iter(outer_paths))
+        if not wall_path or not outer_path or wall_path == outer_path:
+            raise ValueError(
+                "Closed wall and outer boundary occurrences must be distinct."
+            )
+    vertex_map = np.asarray(source.vertex_layer_ids, dtype=np.int64)
+    if any(
+        path != (wall_path if int(owner) >= 0 else outer_path)
+        for path, owner in zip(complex_.vertex_occurrence_paths, vertex_map, strict=True)
+    ):
+        raise ValueError("Closed core vertex occurrences differ from actual owners.")
+    corner_keys, facet_keys = _closed_boundary_identity_keys(
+        layers,
+        complex_,
+        vertex_map,
+        cap,
+        mapping,
+        polygons,
+        combined,
+        wall_path,
+        outer_path,
+    )
+    expected_domain, expected_query = declared_charts(
+        combined,
+        source.source_revision,
+        corner_keys=corner_keys,
+        facet_keys=facet_keys,
+        region_keys=(
+            (int(source.region_entity_ids[0]), source.region_occurrence_paths[0]),
+        ),
+    )
+    if not _same_tree_content(domain, expected_domain):
+        raise ValueError(
+            "Closed source chart identities differ from their actual boundary owners."
+        )
+    charts = source.source_boundary_charts
+    if charts is None:
+        raise ValueError("Closed source requires its complete exterior chart owner.")
+    restored_contract = SpatialCoordinateContract.from_dict(
+        charts.coordinate_contract.to_dict()
+    )
+    if not _same_tree_content(restored_contract, charts.coordinate_contract):
+        raise ValueError("Closed source coordinate contract differs from its owner.")
+    expected_charts = _closed_boundary_charts(
+        combined, expected_domain, expected_query, restored_contract
+    )
+    if not _same_tree_content(charts, expected_charts):
+        raise ValueError("Closed source charts differ from their actual boundary owners.")
+
+
+def validate_staged_layer_domain(
+    source: object, /
+) -> domain_coverage_owner.PiecewiseLinearDomain:
+    """Prove a triangular declared source matches the complete layer/core boundary."""
+    from ..geometry._domain_boundary import MeshingDomainBoundarySource
+    from ..geometry._meshing_domain import MeshingDomain
+    from .providers._native_sources import NativeLayerCoreSource
+
+    if type(source) is not NativeLayerCoreSource:
+        raise TypeError("Expected a native layer/core source.")
+    domain = source.source_domain
+    query = source.fidelity_source
+    if (
+        type(domain) is not MeshingDomain
+        or type(query) is not MeshingDomainBoundarySource
+    ):
+        raise TypeError(
+            "Staged layer source requires its exact domain and boundary query."
+        )
+    if domain.domain_id != query.domain.domain_id:
+        raise ValueError("Staged boundary query belongs to a different source domain.")
+    domain.require_current(source.source_id, source.source_revision)
+    query.require_current()
+    layers, complex_ = source.layers, source.complex
+    mapping, cap, polygons, points = prepare_identity(
+        layers, complex_, source.vertex_layer_ids, source.cap_polygon_ids
+    )
+    combined, _ = combined_domain(
+        layers,
+        complex_,
+        source.layer_regions,
+        mapping,
+        cap,
+        polygons,
+        points,
+        source.source_id,
+        source.region_ids,
+        source.core_region_map,
+        source.region_occurrence_paths,
+    )
+    vertices = np.asarray(combined.vertices, dtype=np.float64)
+    facets = np.asarray(combined.facets, dtype=np.int64)
+    sides = np.asarray(combined.facet_regions, dtype=np.int64)
+    if (
+        not bitwise_equal_points(
+            vertices, np.asarray(domain.corner_points, dtype=np.float64)
+        )
+        or len(domain.patches) != len(facets)
+        or tuple(region.name for region in domain.regions) != source.region_ids
+        or tuple(tuple(path) for path in domain.region_source_occurrences)
+        != source.region_occurrence_paths
+    ):
+        raise ValueError("Declared source does not cover the combined layer/core domain.")
+    _require_combined_layer_domain_patches(domain, query, vertices, facets, sides)
     by_vertices = {
         tuple(sorted(int(vertex) for vertex in facet)): row
         for row, facet in enumerate(facets.tolist())
@@ -1151,86 +1278,18 @@ def validate_staged_layer_domain(
         not in by_vertices
     }
     if hidden_cap:
-        if hidden_cap != cap_indices or len(source.region_ids) != 1:
-            raise ValueError(
-                "An unexposed cap must join one complete same-material core."
-            )
-        facet_rows = np.asarray(complex_.polygon_facets, dtype=np.int64)
-        cap_paths = {
-            complex_.facet_occurrence_paths[int(facet_rows[index])]
-            for index in cap_indices
-        }
-        outer_paths = {
-            complex_.facet_occurrence_paths[int(facet_rows[index])]
-            for index in range(len(polygons))
-            if index not in cap_indices
-        }
-        if len(cap_paths) != 1:
-            raise ValueError("A closed cap requires one wall occurrence.")
-        wall_path = next(iter(cap_paths))
-        if len(cap_indices) == len(polygons):
-            if wall_path != () or outer_paths:
-                raise ValueError(
-                    "A cap-only core must retain its original wall occurrence."
-                )
-            outer_path = ()
-        else:
-            if len(outer_paths) != 1:
-                raise ValueError(
-                    "Closed cap and outer boundary require one occurrence each."
-                )
-            outer_path = next(iter(outer_paths))
-            if not wall_path or not outer_path or wall_path == outer_path:
-                raise ValueError(
-                    "Closed wall and outer boundary occurrences must be distinct."
-                )
-        vertex_map = np.asarray(source.vertex_layer_ids, dtype=np.int64)
-        if any(
-            path != (wall_path if int(owner) >= 0 else outer_path)
-            for path, owner in zip(
-                complex_.vertex_occurrence_paths, vertex_map, strict=True
-            )
-        ):
-            raise ValueError("Closed core vertex occurrences differ from actual owners.")
-        corner_keys, facet_keys = _closed_boundary_identity_keys(
+        _require_closed_layer_domain_chart_authority(
+            source,
+            domain,
             layers,
             complex_,
-            vertex_map,
+            combined,
+            cap_indices,
+            hidden_cap,
             cap,
             mapping,
             polygons,
-            combined,
-            wall_path,
-            outer_path,
         )
-        expected_domain, expected_query = declared_charts(
-            combined,
-            source.source_revision,
-            corner_keys=corner_keys,
-            facet_keys=facet_keys,
-            region_keys=(
-                (int(source.region_entity_ids[0]), source.region_occurrence_paths[0]),
-            ),
-        )
-        if not _same_tree_content(domain, expected_domain):
-            raise ValueError(
-                "Closed source chart identities differ from their actual boundary owners."
-            )
-        charts = source.source_boundary_charts
-        if charts is None:
-            raise ValueError("Closed source requires its complete exterior chart owner.")
-        restored_contract = SpatialCoordinateContract.from_dict(
-            charts.coordinate_contract.to_dict()
-        )
-        if not _same_tree_content(restored_contract, charts.coordinate_contract):
-            raise ValueError("Closed source coordinate contract differs from its owner.")
-        expected_charts = _closed_boundary_charts(
-            combined, expected_domain, expected_query, restored_contract
-        )
-        if not _same_tree_content(charts, expected_charts):
-            raise ValueError(
-                "Closed source charts differ from their actual boundary owners."
-            )
     for index, (polygon, facet) in enumerate(
         zip(polygons.tolist(), complex_.polygon_facets, strict=True)
     ):

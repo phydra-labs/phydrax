@@ -1994,7 +1994,7 @@ class AIMNet2Potential(AbstractAtomisticPotential):
         """Embedding-safe atomic numbers and active atoms outside the model."""
         in_table = (numbers >= 0) & (numbers < AIMNET2_SPECIES_CAPACITY)
         safe_numbers = jnp.where(mask & in_table, numbers, 0)
-        implemented_table = np.zeros((AIMNET2_SPECIES_CAPACITY,), dtype=bool)
+        implemented_table = np.zeros((AIMNET2_SPECIES_CAPACITY,), dtype=np.bool_)
         implemented_table[list(self.configuration.implemented_species)] = True
         unsupported = mask & ~(in_table & jnp.asarray(implemented_table)[safe_numbers])
         return safe_numbers, unsupported

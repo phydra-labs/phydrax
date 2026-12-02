@@ -995,99 +995,86 @@ def _prepare_route(
     coordinate_contract: SpatialCoordinateContract,
     /,
 ) -> _PreparedConstruction:
+    def admit[T](
+        value: NativeMeshingSource | _Specification,
+        required: type[T] | tuple[type[T], ...],
+        reason: str | None = None,
+        /,
+    ) -> T:
+        if isinstance(value, required):
+            return value
+        if reason is None:
+            name = (
+                required.__name__
+                if isinstance(required, type)
+                else " or ".join(t.__name__ for t in required)
+            )
+            reason = f"a {name} is required"
+        _unsupported(route, source, specification, reason)
+
     match route:
         case "curve_arc_length":
-            if not isinstance(source, NativeCurveSource):
-                _unsupported(
-                    route, source, specification, "a NativeCurveSource is required"
-                )
-            if not isinstance(specification, CurveMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a CurveMeshingSpec is required"
-                )
+            source = admit(source, NativeCurveSource)
+            specification = admit(specification, CurveMeshingSpec)
             from ._native_curve import prepare_native_curve
 
             return prepare_native_curve(
                 source, specification, options, coordinate_contract
             )
         case "planar_constrained_delaunay":
-            if not isinstance(source, NativePlanarSource):
-                _unsupported(
-                    route, source, specification, "a NativePlanarSource is required"
-                )
-            if not isinstance(specification, SurfaceMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a SurfaceMeshingSpec is required"
-                )
+            source = admit(source, NativePlanarSource)
+            specification = admit(specification, SurfaceMeshingSpec)
             from ._native_planar import prepare_native_planar
 
             return prepare_native_planar(
                 source, specification, options, coordinate_contract
             )
         case "planar_dual_quad":
-            if not isinstance(source, NativePlanarSource):
-                _unsupported(
-                    route, source, specification, "a NativePlanarSource is required"
-                )
-            if not isinstance(specification, SurfaceMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a SurfaceMeshingSpec is required"
-                )
+            source = admit(source, NativePlanarSource)
+            specification = admit(specification, SurfaceMeshingSpec)
             from ._native_dual import prepare_native_dual_quad
 
             return prepare_native_dual_quad(
                 source, specification, options, coordinate_contract
             )
         case "implicit_surface":
-            if not isinstance(source, (NativeImplicitSource, AnalyticImplicitProfile)):
-                _unsupported(
-                    route, source, specification, "an implicit source is required"
-                )
-            if not isinstance(specification, SurfaceMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a SurfaceMeshingSpec is required"
-                )
+            source = admit(
+                source,
+                (NativeImplicitSource, AnalyticImplicitProfile),
+                "an implicit source is required",
+            )
+            specification = admit(specification, SurfaceMeshingSpec)
             from ._native_implicit import prepare_native_implicit
 
             return prepare_native_implicit(
                 source, specification, options, coordinate_contract
             )
         case "implicit_restricted_delaunay":
-            if not isinstance(source, AnalyticImplicitProfile):
-                _unsupported(
-                    route,
-                    source,
-                    specification,
-                    "restricted Delaunay meshing requires an analytic implicit profile with established reach",
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(
+                source,
+                AnalyticImplicitProfile,
+                "restricted Delaunay meshing requires an analytic implicit profile with established reach",
+            )
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_implicit import prepare_native_implicit
 
             return prepare_native_implicit(
                 source, specification, options, coordinate_contract
             )
         case "implicit_adaptive_tetrahedral":
-            if not isinstance(source, (NativeImplicitSource, AnalyticImplicitProfile)):
-                _unsupported(
-                    route, source, specification, "an implicit source is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(
+                source,
+                (NativeImplicitSource, AnalyticImplicitProfile),
+                "an implicit source is required",
+            )
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_implicit import prepare_native_implicit
 
             return prepare_native_implicit(
                 source, specification, options, coordinate_contract
             )
         case "parametric_surface":
-            if not isinstance(specification, SurfaceMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a SurfaceMeshingSpec is required"
-                )
+            specification = admit(specification, SurfaceMeshingSpec)
             if isinstance(source, BRepModel):
                 domain = MeshingDomain.from_brep(source)
             elif isinstance(source, (MeshingDomain, ReconstructedGeometrySource)):
@@ -1105,27 +1092,15 @@ def _prepare_route(
                 domain, specification, options, coordinate_contract
             )
         case "reconstructed_surface":
-            if not isinstance(source, ReconstructedGeometrySource):
-                _unsupported(
-                    route,
-                    source,
-                    specification,
-                    "a ReconstructedGeometrySource is required",
-                )
-            if not isinstance(specification, SurfaceMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a SurfaceMeshingSpec is required"
-                )
+            source = admit(source, ReconstructedGeometrySource)
+            specification = admit(specification, SurfaceMeshingSpec)
             from ._native_reconstruction import prepare_native_reconstruction
 
             return prepare_native_reconstruction(
                 source, specification, options, coordinate_contract
             )
         case "plc_tetrahedral":
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            specification = admit(specification, VolumeMeshingSpec)
             if isinstance(source, NativePlcSource):
                 from ._native_volume import prepare_native_plc_volume
 
@@ -1147,17 +1122,12 @@ def _prepare_route(
                 "a NativePlcSource or categorical compartment source is required",
             )
         case "cad_tetrahedral":
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
-            if not isinstance(source, (BRepModel, MeshingDomain)):
-                _unsupported(
-                    route,
-                    source,
-                    specification,
-                    "a BRepModel or MeshingDomain is required",
-                )
+            specification = admit(specification, VolumeMeshingSpec)
+            source = admit(
+                source,
+                (BRepModel, MeshingDomain),
+                "a BRepModel or MeshingDomain is required",
+            )
             return _prepare_brep_volume(
                 source,
                 specification,
@@ -1166,221 +1136,136 @@ def _prepare_route(
                 coordinate_contract,
             )
         case "periodic_delaunay" | "periodic_power":
-            if not isinstance(source, NativePeriodicSource):
-                _unsupported(
-                    route, source, specification, "a NativePeriodicSource is required"
-                )
-            if not isinstance(specification, (SurfaceMeshingSpec, VolumeMeshingSpec)):
-                _unsupported(
-                    route,
-                    source,
-                    specification,
-                    "a surface or volume specification is required",
-                )
+            source = admit(source, NativePeriodicSource)
+            specification = admit(
+                specification,
+                (SurfaceMeshingSpec, VolumeMeshingSpec),
+                "a surface or volume specification is required",
+            )
             from ._native_periodic import prepare_native_periodic
 
             return prepare_native_periodic(
                 source, specification, options, coordinate_contract
             )
         case "plc_conforming_voronoi":
-            if not isinstance(source, NativePlcSource):
-                _unsupported(
-                    route, source, specification, "a NativePlcSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativePlcSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_voronoi import prepare_native_voronoi
 
             return prepare_native_voronoi(
                 source, specification, options, coordinate_contract
             )
         case "plc_restricted_power":
-            if not isinstance(source, (NativePlcSource, NativePolyhedralSource)):
-                _unsupported(
-                    route, source, specification, "a PLC or polyhedral source is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(
+                source,
+                (NativePlcSource, NativePolyhedralSource),
+                "a PLC or polyhedral source is required",
+            )
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_polyhedral import prepare_native_polyhedral
 
             return prepare_native_polyhedral(
                 source, specification, options, coordinate_contract
             )
         case "layer_core":
-            if not isinstance(source, NativeLayerCoreSource):
-                _unsupported(
-                    route, source, specification, "a NativeLayerCoreSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativeLayerCoreSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_layer import prepare_native_layer
 
             return prepare_native_layer(
                 source, specification, options, coordinate_contract
             )
         case "surface_envelope_tetrahedral":
-            if not isinstance(source, SurfaceEnvelopeSource):
-                _unsupported(
-                    route, source, specification, "a SurfaceEnvelopeSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, SurfaceEnvelopeSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from .._surface_envelope import prepare_native_surface_envelope
 
             return prepare_native_surface_envelope(
                 source, specification, options, coordinate_contract
             )
         case "structured_transfinite":
-            if not isinstance(source, NativeStructuredSource):
-                _unsupported(
-                    route, source, specification, "a NativeStructuredSource is required"
-                )
-            if not isinstance(specification, (SurfaceMeshingSpec, VolumeMeshingSpec)):
-                _unsupported(
-                    route,
-                    source,
-                    specification,
-                    "a surface or volume specification is required",
-                )
+            source = admit(source, NativeStructuredSource)
+            specification = admit(
+                specification,
+                (SurfaceMeshingSpec, VolumeMeshingSpec),
+                "a surface or volume specification is required",
+            )
             from ._native_structured import prepare_native_structured
 
             return prepare_native_structured(
                 source, specification, options, coordinate_contract
             )
         case "sweep":
-            if not isinstance(source, NativeSweepSource):
-                _unsupported(
-                    route, source, specification, "a NativeSweepSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativeSweepSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_structured import prepare_native_sweep
 
             return prepare_native_sweep(
                 source, specification, options, coordinate_contract
             )
         case "image_material_tetrahedral":
-            if not isinstance(
-                source, (CompartmentMeshingSource, LabelFieldSurfaceExtractionResult)
-            ):
-                _unsupported(
-                    route,
-                    source,
-                    specification,
-                    "a categorical compartment source is required",
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(
+                source,
+                (CompartmentMeshingSource, LabelFieldSurfaceExtractionResult),
+                "a categorical compartment source is required",
+            )
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_compartment import prepare_native_compartment
 
             return prepare_native_compartment(
                 source, specification, options, coordinate_contract
             )
         case "plc_dual_hex":
-            if not isinstance(source, NativePlcSource):
-                _unsupported(
-                    route, source, specification, "a NativePlcSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativePlcSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_dual import prepare_native_dual_hex
 
             return prepare_native_dual_hex(
                 source, specification, options, coordinate_contract
             )
         case "plc_hex_dominant":
-            if not isinstance(source, NativePlcSource):
-                _unsupported(
-                    route, source, specification, "a NativePlcSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativePlcSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_dual import prepare_native_hex_dominant
 
             return prepare_native_hex_dominant(
                 source, specification, options, coordinate_contract
             )
         case "plc_octree_hex_dominant":
-            if not isinstance(source, NativePlcSource):
-                _unsupported(
-                    route, source, specification, "a NativePlcSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativePlcSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_octree_hex import prepare_native_octree_hex_dominant
 
             return prepare_native_octree_hex_dominant(
                 source, specification, options, coordinate_contract
             )
         case "plc_balanced_grid_hex":
-            if not isinstance(source, NativePlcSource):
-                _unsupported(
-                    route, source, specification, "a NativePlcSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativePlcSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_dual import prepare_native_balanced_grid_hex
 
             return prepare_native_balanced_grid_hex(
                 source, specification, options, coordinate_contract
             )
         case "plc_frame_grid_hex":
-            if not isinstance(source, NativePlcSource):
-                _unsupported(
-                    route, source, specification, "a NativePlcSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativePlcSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_dual import prepare_native_frame_grid_hex
 
             return prepare_native_frame_grid_hex(
                 source, specification, options, coordinate_contract
             )
         case "mapped_balanced_grid_hex":
-            if not isinstance(source, NativeMappedHexSource):
-                _unsupported(
-                    route, source, specification, "a NativeMappedHexSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativeMappedHexSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_dual import prepare_native_mapped_balanced_grid_hex
 
             return prepare_native_mapped_balanced_grid_hex(
                 source, specification, options, coordinate_contract
             )
         case "mapped_frame_grid_hex":
-            if not isinstance(source, NativeMappedHexSource):
-                _unsupported(
-                    route, source, specification, "a NativeMappedHexSource is required"
-                )
-            if not isinstance(specification, VolumeMeshingSpec):
-                _unsupported(
-                    route, source, specification, "a VolumeMeshingSpec is required"
-                )
+            source = admit(source, NativeMappedHexSource)
+            specification = admit(specification, VolumeMeshingSpec)
             from ._native_dual import prepare_native_mapped_frame_grid_hex
 
             return prepare_native_mapped_frame_grid_hex(

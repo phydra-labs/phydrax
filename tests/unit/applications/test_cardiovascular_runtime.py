@@ -149,7 +149,7 @@ def _external_checkpoint(
     return create_lifecycle_archive(path, manifest=manifest, arrays={"state": array})
 
 
-def test_cardiovascular_runtime_scenario_1() -> None:
+def test_capacity_admission_is_atomic_and_single_device_evidence_is_observed() -> None:
     capacity = _capacity(maximum_events=2)
     admitted = admit_cardiovascular_capacity(
         capacity,
@@ -179,6 +179,9 @@ def test_cardiovascular_runtime_scenario_1() -> None:
     assert evidence.platform == jax.default_backend()
     assert evidence.device_id >= 0
     assert evidence.visible_backend_devices >= 1
+
+
+def test_sanitized_diagnostic_never_retains_injected_sensitive_detail() -> None:
     secret = "patient-name=not-for-storage"
     diagnostic = cardiovascular_runtime_diagnostic(
         CardiovascularRuntimeStatus.STEP_REJECTED,

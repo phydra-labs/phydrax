@@ -327,6 +327,113 @@ class LowMachReactingFlowPlan(StrictModule, NonTrainableState):
         )
         return thermal, residual, successful
 
+    def _conservation_defects(
+        self,
+        state: LowMachReactingFlowState,
+        species_candidate: Array,
+        enthalpy_candidate: Array,
+        density: Array,
+        pressure_candidate: Array,
+        thermal_candidate: HomogeneousThermodynamicEvaluation,
+        volumes: Array,
+        step: Array,
+        external_species: Array,
+        external_enthalpy: Array,
+    ) -> tuple[Array, Array, Array, Array, Array, Array]:
+        initial_amount = (
+            state.species_density
+            / self.formulation.thermodynamics.schema.molar_masses.astype(
+                state.species_density.dtype
+            )
+        )
+        final_amount = (
+            species_candidate
+            / self.formulation.thermodynamics.schema.molar_masses.astype(
+                state.species_density.dtype
+            )
+        )
+        element_initial = jnp.sum(
+            volumes[..., None]
+            * self.formulation.thermodynamics.schema.element_amount(initial_amount),
+            axis=tuple(range(volumes.ndim)),
+        )
+        element_final = jnp.sum(
+            volumes[..., None]
+            * self.formulation.thermodynamics.schema.element_amount(final_amount),
+            axis=tuple(range(volumes.ndim)),
+        )
+        charge_initial = jnp.sum(
+            volumes * self.formulation.thermodynamics.schema.charge_amount(initial_amount)
+        )
+        charge_final = jnp.sum(
+            volumes * self.formulation.thermodynamics.schema.charge_amount(final_amount)
+        )
+        mass_initial = jnp.sum(volumes * jnp.sum(state.species_density, axis=-1))
+        mass_final = jnp.sum(volumes * density)
+        enthalpy_initial = jnp.sum(volumes * state.enthalpy_density)
+        enthalpy_final = jnp.sum(volumes * enthalpy_candidate)
+        element_defect = (
+            element_final
+            - element_initial
+            - step
+            * jnp.sum(
+                volumes[..., None]
+                * self.formulation.thermodynamics.schema.element_amount(
+                    external_species
+                    / self.formulation.thermodynamics.schema.molar_masses.astype(
+                        external_species.dtype
+                    )
+                ),
+                axis=tuple(range(volumes.ndim)),
+            )
+        )
+        charge_defect = (
+            charge_final
+            - charge_initial
+            - step
+            * jnp.sum(
+                volumes
+                * self.formulation.thermodynamics.schema.charge_amount(
+                    external_species
+                    / self.formulation.thermodynamics.schema.molar_masses.astype(
+                        external_species.dtype
+                    )
+                )
+            )
+        )
+        mass_defect = (
+            mass_final
+            - mass_initial
+            - step * jnp.sum(volumes * jnp.sum(external_species, axis=-1))
+        )
+        enthalpy_defect = (
+            enthalpy_final
+            - enthalpy_initial
+            - step * jnp.sum(volumes * external_enthalpy)
+        )
+        eos_defect = thermal_candidate.pressure - pressure_candidate
+        element_scale = jnp.maximum(jnp.max(jnp.abs(element_initial), initial=0.0), 1.0)
+        charge_scale = jnp.maximum(jnp.abs(charge_initial), 1.0)
+        mass_scale = jnp.maximum(jnp.abs(mass_initial), 1.0)
+        enthalpy_scale = jnp.maximum(jnp.abs(enthalpy_initial), 1.0)
+        conservative = (
+            (
+                jnp.max(jnp.abs(element_defect), initial=0.0)
+                <= self.conservation_tolerance * element_scale
+            )
+            & (jnp.abs(charge_defect) <= self.conservation_tolerance * charge_scale)
+            & (jnp.abs(mass_defect) <= self.conservation_tolerance * mass_scale)
+            & (jnp.abs(enthalpy_defect) <= self.conservation_tolerance * enthalpy_scale)
+        )
+        return (
+            element_defect,
+            charge_defect,
+            mass_defect,
+            enthalpy_defect,
+            eos_defect,
+            conservative,
+        )
+
     def _cell_gradient(self, value: Array, /) -> Array:
         components = []
         for axis, face in enumerate(self.operators.gradient(value)):
@@ -494,50 +601,15 @@ class LowMachReactingFlowPlan(StrictModule, NonTrainableState):
             successful,
         )
 
-    def advance(
+    def _correct_conservative_fields(
         self,
         state: LowMachReactingFlowState,
-        step_size: ArrayLike,
-        /,
-        *,
-        thermodynamic_pressure_rate: ArrayLike = 0.0,
-        external_species_rate: ArrayLike | None = None,
-        external_enthalpy_rate: ArrayLike | None = None,
-        args: Any = None,
-    ) -> LowMachReactingStepResult:
-        if (
-            not isinstance(state, LowMachReactingFlowState)
-            or state.plan_id != self.plan_id
-        ):
-            raise TypeError("state must belong to this LowMachReactingFlowPlan.")
-        step = jnp.asarray(step_size, dtype=state.time.dtype)
-        pressure_rate = jnp.asarray(thermodynamic_pressure_rate, dtype=state.time.dtype)
-        if step.shape != () or pressure_rate.shape != ():
-            raise ValueError("Low-Mach step and pressure rate must be scalar.")
-        step_valid = jnp.isfinite(step) & (step > 0.0) & jnp.isfinite(pressure_rate)
-        zero_species = jnp.zeros_like(state.species_density)
-        zero_enthalpy = jnp.zeros_like(state.enthalpy_density)
-        external_species = (
-            zero_species
-            if external_species_rate is None
-            else jnp.asarray(external_species_rate, dtype=state.species_density.dtype)
-        )
-        external_enthalpy = (
-            zero_enthalpy
-            if external_enthalpy_rate is None
-            else jnp.asarray(external_enthalpy_rate, dtype=state.enthalpy_density.dtype)
-        )
-        if (
-            external_species.shape != zero_species.shape
-            or external_enthalpy.shape != zero_enthalpy.shape
-        ):
-            raise ValueError("External low-Mach sources must match conservative fields.")
-        if self.pressure_mode is LowMachPressureMode.CONSTANT:
-            pressure_rate = eqx.error_if(
-                pressure_rate,
-                pressure_rate != 0.0,
-                "Constant-pressure low-Mach mode requires zero pressure rate.",
-            )
+        step: Array,
+        pressure_rate: Array,
+        external_species: Array,
+        external_enthalpy: Array,
+        args: Any,
+    ) -> tuple[_LowMachRates, Array, Array, Array, Array, Array]:
         first = self._rates(
             state,
             state.species_density,
@@ -608,56 +680,82 @@ class LowMachReactingFlowPlan(StrictModule, NonTrainableState):
         evaluation_enthalpy = jnp.where(
             candidate_valid, enthalpy_candidate, state.enthalpy_density
         )
+        return (
+            first,
+            species_candidate,
+            enthalpy_candidate,
+            sdc_residual,
+            evaluation_species,
+            evaluation_enthalpy,
+        )
+
+    def advance(
+        self,
+        state: LowMachReactingFlowState,
+        step_size: ArrayLike,
+        /,
+        *,
+        thermodynamic_pressure_rate: ArrayLike = 0.0,
+        external_species_rate: ArrayLike | None = None,
+        external_enthalpy_rate: ArrayLike | None = None,
+        args: Any = None,
+    ) -> LowMachReactingStepResult:
+        if (
+            not isinstance(state, LowMachReactingFlowState)
+            or state.plan_id != self.plan_id
+        ):
+            raise TypeError("state must belong to this LowMachReactingFlowPlan.")
+        step = jnp.asarray(step_size, dtype=state.time.dtype)
+        pressure_rate = jnp.asarray(thermodynamic_pressure_rate, dtype=state.time.dtype)
+        if step.shape != () or pressure_rate.shape != ():
+            raise ValueError("Low-Mach step and pressure rate must be scalar.")
+        step_valid = jnp.isfinite(step) & (step > 0.0) & jnp.isfinite(pressure_rate)
+        zero_species = jnp.zeros_like(state.species_density)
+        zero_enthalpy = jnp.zeros_like(state.enthalpy_density)
+        external_species = (
+            zero_species
+            if external_species_rate is None
+            else jnp.asarray(external_species_rate, dtype=state.species_density.dtype)
+        )
+        external_enthalpy = (
+            zero_enthalpy
+            if external_enthalpy_rate is None
+            else jnp.asarray(external_enthalpy_rate, dtype=state.enthalpy_density.dtype)
+        )
+        if (
+            external_species.shape != zero_species.shape
+            or external_enthalpy.shape != zero_enthalpy.shape
+        ):
+            raise ValueError("External low-Mach sources must match conservative fields.")
+        if self.pressure_mode is LowMachPressureMode.CONSTANT:
+            pressure_rate = eqx.error_if(
+                pressure_rate,
+                pressure_rate != 0.0,
+                "Constant-pressure low-Mach mode requires zero pressure rate.",
+            )
+        (
+            first,
+            species_candidate,
+            enthalpy_candidate,
+            sdc_residual,
+            evaluation_species,
+            evaluation_enthalpy,
+        ) = self._correct_conservative_fields(
+            state, step, pressure_rate, external_species, external_enthalpy, args
+        )
         thermal_candidate, _, recovered = self._recover(
             evaluation_species, evaluation_enthalpy
         )
         volumes = self.operators.discretization.cell_volumes.astype(state.time.dtype)
-        if self.pressure_mode is LowMachPressureMode.CLOSED:
-            pressure_candidate = state.thermodynamic_pressure
-            final_pressure_rate = jnp.asarray(0.0, dtype=state.time.dtype)
-            final = self._rates(
-                state,
-                evaluation_species,
-                evaluation_enthalpy,
-                pressure_candidate,
-                final_pressure_rate,
-                args=args,
-            )
-            mass = evaluation_species / jnp.sum(evaluation_species, axis=-1)[..., None]
-            for _ in range(3):
-                pressure_state = self.formulation.pressure_state(
-                    final.temperature, pressure_candidate, mass
-                )
-                correction = jnp.sum(volumes * final.divergence_source) / jnp.sum(
-                    volumes * pressure_state.isothermal_compressibility
-                )
-                final_pressure_rate = final_pressure_rate + correction
-                pressure_candidate = (
-                    state.thermodynamic_pressure + step * final_pressure_rate
-                )
-                final = self._rates(
-                    state,
-                    evaluation_species,
-                    evaluation_enthalpy,
-                    pressure_candidate,
-                    final_pressure_rate,
-                    args=args,
-                )
-            target_divergence = self.operators.compatibility_project(
-                final.divergence_source
-            )
-        else:
-            pressure_candidate = state.thermodynamic_pressure + step * pressure_rate
-            final_pressure_rate = pressure_rate
-            final = self._rates(
-                state,
-                evaluation_species,
-                evaluation_enthalpy,
-                pressure_candidate,
-                final_pressure_rate,
-                args=args,
-            )
-            target_divergence = final.divergence_source
+        pressure_candidate, final, target_divergence = self._close_pressure_balance(
+            state,
+            evaluation_species,
+            evaluation_enthalpy,
+            volumes,
+            step,
+            pressure_rate,
+            args,
+        )
         density = jnp.sum(evaluation_species, axis=-1)
         cell_inverse_density = 1.0 / density
         face_inverse_density = self.operators.interpolate_inverse_momentum(
@@ -692,90 +790,24 @@ class LowMachReactingFlowPlan(StrictModule, NonTrainableState):
             state.accepted_step + 1,
             self.plan_id,
         )
-        initial_amount = (
-            state.species_density
-            / self.formulation.thermodynamics.schema.molar_masses.astype(
-                state.species_density.dtype
-            )
-        )
-        final_amount = (
-            species_candidate
-            / self.formulation.thermodynamics.schema.molar_masses.astype(
-                state.species_density.dtype
-            )
-        )
-        element_initial = jnp.sum(
-            volumes[..., None]
-            * self.formulation.thermodynamics.schema.element_amount(initial_amount),
-            axis=tuple(range(volumes.ndim)),
-        )
-        element_final = jnp.sum(
-            volumes[..., None]
-            * self.formulation.thermodynamics.schema.element_amount(final_amount),
-            axis=tuple(range(volumes.ndim)),
-        )
-        charge_initial = jnp.sum(
-            volumes * self.formulation.thermodynamics.schema.charge_amount(initial_amount)
-        )
-        charge_final = jnp.sum(
-            volumes * self.formulation.thermodynamics.schema.charge_amount(final_amount)
-        )
-        mass_initial = jnp.sum(volumes * jnp.sum(state.species_density, axis=-1))
-        mass_final = jnp.sum(volumes * density)
-        enthalpy_initial = jnp.sum(volumes * state.enthalpy_density)
-        enthalpy_final = jnp.sum(volumes * enthalpy_candidate)
-        element_defect = (
-            element_final
-            - element_initial
-            - step
-            * jnp.sum(
-                volumes[..., None]
-                * self.formulation.thermodynamics.schema.element_amount(
-                    external_species
-                    / self.formulation.thermodynamics.schema.molar_masses.astype(
-                        external_species.dtype
-                    )
-                ),
-                axis=tuple(range(volumes.ndim)),
-            )
-        )
-        charge_defect = (
-            charge_final
-            - charge_initial
-            - step
-            * jnp.sum(
-                volumes
-                * self.formulation.thermodynamics.schema.charge_amount(
-                    external_species
-                    / self.formulation.thermodynamics.schema.molar_masses.astype(
-                        external_species.dtype
-                    )
-                )
-            )
-        )
-        mass_defect = (
-            mass_final
-            - mass_initial
-            - step * jnp.sum(volumes * jnp.sum(external_species, axis=-1))
-        )
-        enthalpy_defect = (
-            enthalpy_final
-            - enthalpy_initial
-            - step * jnp.sum(volumes * external_enthalpy)
-        )
-        eos_defect = thermal_candidate.pressure - pressure_candidate
-        element_scale = jnp.maximum(jnp.max(jnp.abs(element_initial), initial=0.0), 1.0)
-        charge_scale = jnp.maximum(jnp.abs(charge_initial), 1.0)
-        mass_scale = jnp.maximum(jnp.abs(mass_initial), 1.0)
-        enthalpy_scale = jnp.maximum(jnp.abs(enthalpy_initial), 1.0)
-        conservative = (
-            (
-                jnp.max(jnp.abs(element_defect), initial=0.0)
-                <= self.conservation_tolerance * element_scale
-            )
-            & (jnp.abs(charge_defect) <= self.conservation_tolerance * charge_scale)
-            & (jnp.abs(mass_defect) <= self.conservation_tolerance * mass_scale)
-            & (jnp.abs(enthalpy_defect) <= self.conservation_tolerance * enthalpy_scale)
+        (
+            element_defect,
+            charge_defect,
+            mass_defect,
+            enthalpy_defect,
+            eos_defect,
+            conservative,
+        ) = self._conservation_defects(
+            state,
+            species_candidate,
+            enthalpy_candidate,
+            density,
+            pressure_candidate,
+            thermal_candidate,
+            volumes,
+            step,
+            external_species,
+            external_enthalpy,
         )
         minimum_species = jnp.min(species_candidate)
         finite = (
@@ -841,6 +873,64 @@ class LowMachReactingFlowPlan(StrictModule, NonTrainableState):
             successful,
             self.plan_id,
         )
+
+    def _close_pressure_balance(
+        self,
+        state: LowMachReactingFlowState,
+        evaluation_species: Array,
+        evaluation_enthalpy: Array,
+        volumes: Array,
+        step: Array,
+        pressure_rate: Array,
+        args: Any,
+    ) -> tuple[Array, _LowMachRates, Array]:
+        if self.pressure_mode is LowMachPressureMode.CLOSED:
+            pressure_candidate = state.thermodynamic_pressure
+            final_pressure_rate = jnp.asarray(0.0, dtype=state.time.dtype)
+            final = self._rates(
+                state,
+                evaluation_species,
+                evaluation_enthalpy,
+                pressure_candidate,
+                final_pressure_rate,
+                args=args,
+            )
+            mass = evaluation_species / jnp.sum(evaluation_species, axis=-1)[..., None]
+            for _ in range(3):
+                pressure_state = self.formulation.pressure_state(
+                    final.temperature, pressure_candidate, mass
+                )
+                correction = jnp.sum(volumes * final.divergence_source) / jnp.sum(
+                    volumes * pressure_state.isothermal_compressibility
+                )
+                final_pressure_rate = final_pressure_rate + correction
+                pressure_candidate = (
+                    state.thermodynamic_pressure + step * final_pressure_rate
+                )
+                final = self._rates(
+                    state,
+                    evaluation_species,
+                    evaluation_enthalpy,
+                    pressure_candidate,
+                    final_pressure_rate,
+                    args=args,
+                )
+            target_divergence = self.operators.compatibility_project(
+                final.divergence_source
+            )
+        else:
+            pressure_candidate = state.thermodynamic_pressure + step * pressure_rate
+            final_pressure_rate = pressure_rate
+            final = self._rates(
+                state,
+                evaluation_species,
+                evaluation_enthalpy,
+                pressure_candidate,
+                final_pressure_rate,
+                args=args,
+            )
+            target_divergence = final.divergence_source
+        return pressure_candidate, final, target_divergence
 
 
 __all__ = [

@@ -56,7 +56,7 @@ def _prepared_heart_only() -> Any:
     ).prepare()
 
 
-def qualification() -> Any:
+def _tissue_activation_cases() -> tuple[dict[str, Any], bool]:
     graph = GraphEikonalRoute(
         jnp.asarray((10, 20, 30)),
         jnp.asarray((100, 101)),
@@ -91,7 +91,22 @@ def qualification() -> Any:
     fem_analytic_error = float(
         jnp.max(jnp.abs(fem_eikonal.arrival_time_ms - jnp.asarray((0.0, 0.0, 1.0))))
     )
+    return {
+        "anisotropic_eikonal_analytic_travel": {
+            "maximum_arrival_error_ms": analytic_error,
+            "bellman_residual_ms": float(eikonal.evidence.maximum_bellman_residual_ms),
+            "passed": bool(eikonal.evidence.successful) and analytic_error < 1.0e-6,
+        },
+        "finite_element_eikonal_affine_simplex": {
+            "maximum_arrival_error_ms": fem_analytic_error,
+            "update_residual_ms": float(fem_eikonal.evidence.maximum_bellman_residual_ms),
+            "passed": bool(fem_eikonal.evidence.successful)
+            and fem_analytic_error < 1.0e-6,
+        },
+    }, bool(eikonal.evidence.fixed_topology_derivative_valid)
 
+
+def _purkinje_exchange_cases() -> dict[str, Any]:
     network = PurkinjeNetworkPlan(
         jnp.asarray((10, 20)),
         jnp.asarray((100,)),
@@ -146,7 +161,29 @@ def qualification() -> Any:
             )
         )
     )
+    return {
+        "purkinje_antiparallel_collision": {
+            "collision_count": int(collision.evidence.collision_count),
+            "collision_time_error_ms": collision_time_error,
+            "deterministic_order": bool(collision.evidence.deterministic_order),
+            "passed": bool(collision.evidence.successful)
+            and int(collision.evidence.collision_count) == 1
+            and collision_time_error < 1.0e-6,
+        },
+        "pmj_current_conservation": {
+            "net_exchange_current_uA": float(exchange.evidence.net_exchange_current_uA),
+            "scheduled_event_count": int(scheduled.evidence.event_count),
+            "activation_timing_error_ms": pmj_timing_error,
+            "passed": bool(exchange.evidence.successful)
+            and bool(scheduled.evidence.successful)
+            and int(scheduled.evidence.accepted_count) == 1
+            and pmj_timing_error < 1.0e-7
+            and abs(float(exchange.evidence.net_exchange_current_uA)) < 1.0e-7,
+        },
+    }
 
+
+def _bidomain_cases() -> dict[str, Any]:
     prepared = _prepared_heart_only()
     state = initialize_bidomain_state(prepared, jnp.asarray((0.0, 1.0, 0.0)))
     inputs = zero_bidomain_inputs(prepared)
@@ -190,37 +227,7 @@ def qualification() -> Any:
         initialize_bidomain_state(torso, jnp.asarray((0.0, 1.0))),
         zero_bidomain_inputs(torso),
     )
-
-    cases = {
-        "anisotropic_eikonal_analytic_travel": {
-            "maximum_arrival_error_ms": analytic_error,
-            "bellman_residual_ms": float(eikonal.evidence.maximum_bellman_residual_ms),
-            "passed": bool(eikonal.evidence.successful) and analytic_error < 1.0e-6,
-        },
-        "finite_element_eikonal_affine_simplex": {
-            "maximum_arrival_error_ms": fem_analytic_error,
-            "update_residual_ms": float(fem_eikonal.evidence.maximum_bellman_residual_ms),
-            "passed": bool(fem_eikonal.evidence.successful)
-            and fem_analytic_error < 1.0e-6,
-        },
-        "purkinje_antiparallel_collision": {
-            "collision_count": int(collision.evidence.collision_count),
-            "collision_time_error_ms": collision_time_error,
-            "deterministic_order": bool(collision.evidence.deterministic_order),
-            "passed": bool(collision.evidence.successful)
-            and int(collision.evidence.collision_count) == 1
-            and collision_time_error < 1.0e-6,
-        },
-        "pmj_current_conservation": {
-            "net_exchange_current_uA": float(exchange.evidence.net_exchange_current_uA),
-            "scheduled_event_count": int(scheduled.evidence.event_count),
-            "activation_timing_error_ms": pmj_timing_error,
-            "passed": bool(exchange.evidence.successful)
-            and bool(scheduled.evidence.successful)
-            and int(scheduled.evidence.accepted_count) == 1
-            and pmj_timing_error < 1.0e-7
-            and abs(float(exchange.evidence.net_exchange_current_uA)) < 1.0e-7,
-        },
+    return {
         "bidomain_monodomain_limit": {
             "maximum_vm_error_mV": limit_error,
             "gauge_residual": float(bidomain.evidence.gauge.constraint_residual),
@@ -244,6 +251,11 @@ def qualification() -> Any:
             and float(torso_step.evidence.interface.flux_balance_error_uA) < 1.0e-7,
         },
     }
+
+
+def qualification() -> Any:
+    tissue, derivative_valid = _tissue_activation_cases()
+    cases = {**tissue, **_purkinje_exchange_cases(), **_bidomain_cases()}
     passed = all(bool(case["passed"]) for case in cases.values())
     return {
         "environment": capture_environment().to_dict(),
@@ -257,9 +269,7 @@ def qualification() -> Any:
                 and cases["finite_element_eikonal_affine_simplex"]["passed"]
                 and cases["bidomain_monodomain_limit"]["passed"]
             ),
-            "differentiation_qualified": bool(
-                eikonal.evidence.fixed_topology_derivative_valid
-            ),
+            "differentiation_qualified": derivative_valid,
             "execution_qualified": passed,
             "deployment_qualified": False,
         },

@@ -71,7 +71,7 @@ def _attribute_owner(cls: type, name: str, /) -> type | None:
     return next((k for k in cls.__mro__ if name in k.__dict__), None)
 
 
-def test_module_fields_scenario_1() -> None:
+def test_no_module_field_is_shadowed_by_a_class_attribute() -> None:
     """A field shadowed by a property or method is never stored on instances.
 
     Equinox then flattens a missing value, and unflattening cannot restore it, so
@@ -92,6 +92,9 @@ def test_module_fields_scenario_1() -> None:
             if shadowed_below or defined_in_body:
                 phantom.append(f"{_name(cls)}.{field.name} ({_name(owner)})")
     assert not phantom, "\n".join(phantom)
+
+
+def test_abstract_var_annotations_are_never_dataclass_fields() -> None:
     """Stringified `eqx.AbstractVar[...]` is silently concrete under equinox."""
     stringified = []
     for cls in _modules():
@@ -99,6 +102,9 @@ def test_module_fields_scenario_1() -> None:
             if isinstance(annotation, str) and _STRINGIFIED_ABSTRACT.match(annotation):
                 stringified.append(f"{_name(cls)}.{name}")
     assert not stringified, "\n".join(stringified)
+
+
+def test_concrete_modules_implement_every_abstract_var() -> None:
     unresolved = []
     for cls in _modules():
         if cls.__name__.startswith(("Abstract", "_Abstract")):
@@ -127,7 +133,7 @@ class PropertyIdentified(AbstractIdentified):
         return "property"
 
 
-def test_module_fields_scenario_2() -> None:
+def test_abstract_identifier_field_is_nonmaterialized_metadata() -> None:
     assert dataclasses.fields(AbstractIdentified) == ()
     assert AbstractIdentified.__abstractvars__ == frozenset({"identifier"})
     with pytest.raises(TypeError):
@@ -146,6 +152,9 @@ def test_module_fields_scenario_2() -> None:
         assert eqx.tree_equal(rebuilt, module)
         # Non-field instance state is flattened by equinox as wrapper metadata.
         assert set(vars(rebuilt)) == set(vars(module))
+
+
+def test_scaled_call_batches_and_jits_via_declared_field_contract() -> None:
     module = ScaledCall(jnp.asarray(2.0))
     result = eqx.filter_jit(eqx.filter_vmap(module))(jnp.arange(3.0))
     assert jnp.array_equal(result, jnp.asarray([0.0, 2.0, 4.0]))

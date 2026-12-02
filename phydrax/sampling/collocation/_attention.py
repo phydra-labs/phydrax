@@ -370,7 +370,10 @@ class ResidualAttentionCollocation(AbstractCollocationPolicy):
         age = population.age + 1
         candidate_nonfinite = jnp.asarray(0, dtype=jnp.int32)
         if self.replacement_count:
-            assert self.candidate_sampler is not None
+            if self.candidate_sampler is None:
+                raise RuntimeError(
+                    "Collocation replacement requires a candidate sampler."
+                )
             candidate_batch = self.candidate_sampler(
                 key=candidate_key,
                 count=self.candidate_count,

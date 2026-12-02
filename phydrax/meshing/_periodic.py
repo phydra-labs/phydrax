@@ -183,6 +183,424 @@ class PeriodicMeshConstruction(StrictModule, NonTrainableState):
         )
 
 
+class _PeriodicCandidateBanks(NamedTuple):
+    points: np.ndarray
+    point_ids: np.ndarray
+    point_owners: np.ndarray
+    point_owned: np.ndarray
+    cell_ids_value: np.ndarray
+    cell_owners: np.ndarray
+    key_offsets: np.ndarray
+    key_sources: np.ndarray
+    key_windings: np.ndarray
+    cell_winding_values: np.ndarray
+    vertex_ids_value: np.ndarray
+    vertex_owners: np.ndarray
+    vertex_sources: np.ndarray
+    vertex_windings: np.ndarray
+    owned_cell_ids_value: np.ndarray
+    owned_cell_owner_ranks: np.ndarray
+    owned_weights: np.ndarray
+    neighbor_offsets: np.ndarray
+    neighbor_ids: np.ndarray
+    neighbor_owner_ranks: np.ndarray
+    neighbor_weights: np.ndarray
+
+
+def _normalize_periodic_candidate_banks(
+    *,
+    source_point_coordinates: ArrayLike,
+    source_point_ids: ArrayLike,
+    source_owner_ranks: ArrayLike,
+    source_owned: ArrayLike,
+    cell_ids: ArrayLike,
+    cell_owner_ranks: ArrayLike,
+    cell_key_offsets: ArrayLike,
+    cell_key_source_ids: ArrayLike,
+    cell_key_relative_windings: ArrayLike,
+    cell_windings: ArrayLike,
+    vertex_ids: ArrayLike,
+    vertex_owner_ranks: ArrayLike,
+    vertex_source_ids: ArrayLike,
+    vertex_absolute_windings: ArrayLike,
+    owned_cell_ids: ArrayLike,
+    owned_cell_owner_ranks: ArrayLike,
+    owned_cell_weights: ArrayLike,
+    cell_neighbor_offsets: ArrayLike,
+    cell_neighbor_ids: ArrayLike,
+    cell_neighbor_owner_ranks: ArrayLike,
+    cell_neighbor_weights: ArrayLike,
+) -> _PeriodicCandidateBanks:
+    """Normalize exact ownership, winding and CSR banks before validating their relations."""
+    raw_points = np.asarray(source_point_coordinates)
+    if raw_points.dtype.kind not in "iuf":
+        raise TypeError("Owner-local periodic coordinates must be real numeric values.")
+    points = raw_points.astype(np.float64, copy=False)
+    integer_banks = tuple(
+        np.asarray(value)
+        for value in (
+            source_point_ids,
+            source_owner_ranks,
+            cell_ids,
+            cell_owner_ranks,
+            cell_key_offsets,
+            cell_key_source_ids,
+            vertex_ids,
+            vertex_owner_ranks,
+            vertex_source_ids,
+            owned_cell_ids,
+            owned_cell_owner_ranks,
+            cell_neighbor_offsets,
+            cell_neighbor_ids,
+            cell_neighbor_owner_ranks,
+            cell_neighbor_weights,
+        )
+    )
+    if any(value.dtype.kind not in "iu" for value in integer_banks):
+        raise TypeError(
+            "Owner-local periodic identities and offsets must be integer arrays."
+        )
+    if any(
+        value.dtype.kind == "u"
+        and value.size
+        and int(np.max(value)) > np.iinfo(np.int64).max
+        for value in integer_banks
+    ):
+        raise ValueError("Owner-local periodic identities must fit int64.")
+    winding_banks = tuple(
+        np.asarray(value)
+        for value in (
+            cell_key_relative_windings,
+            cell_windings,
+            vertex_absolute_windings,
+        )
+    )
+    if any(value.dtype.kind != "i" for value in winding_banks):
+        raise TypeError("Owner-local periodic windings must be signed integer arrays.")
+    owned_raw = np.asarray(source_owned)
+    if owned_raw.dtype.kind != "b":
+        raise TypeError("source_owned must be a boolean owner mask.")
+    point_ids = integer_banks[0].astype(np.int64, copy=False)
+    point_owners_raw = integer_banks[1]
+    cell_ids_value = integer_banks[2].astype(np.int64, copy=False)
+    cell_owners_raw = integer_banks[3]
+    key_offsets = integer_banks[4].astype(np.int64, copy=False)
+    key_sources = integer_banks[5].astype(np.int64, copy=False)
+    vertex_ids_value = integer_banks[6].astype(np.int64, copy=False)
+    vertex_owners_raw = integer_banks[7]
+    vertex_sources = integer_banks[8].astype(np.int64, copy=False)
+    owned_cell_ids_value = integer_banks[9].astype(np.int64, copy=False)
+    owned_cell_owner_raw = integer_banks[10]
+    neighbor_offsets = integer_banks[11].astype(np.int64, copy=False)
+    neighbor_ids = integer_banks[12].astype(np.int64, copy=False)
+    neighbor_owner_raw = integer_banks[13]
+    neighbor_weights = integer_banks[14].astype(np.int64, copy=False)
+    raw_owned_weights = np.asarray(owned_cell_weights)
+    if raw_owned_weights.dtype.kind not in "iu":
+        raise TypeError("Owned periodic cell work must use integer weights.")
+    if (
+        raw_owned_weights.dtype.kind == "u"
+        and raw_owned_weights.size
+        and int(np.max(raw_owned_weights)) > np.iinfo(np.int64).max
+    ):
+        raise ValueError("Owned periodic cell work must fit int64.")
+    owned_weights = raw_owned_weights.astype(np.int64, copy=False)
+    owner_banks = (
+        point_owners_raw,
+        cell_owners_raw,
+        vertex_owners_raw,
+        owned_cell_owner_raw,
+        neighbor_owner_raw,
+    )
+    if any(
+        value.size and (np.any(value < 0) or int(np.max(value)) > np.iinfo(np.int32).max)
+        for value in owner_banks
+    ):
+        raise ValueError("Owner-local periodic ranks must fit nonnegative int32.")
+    point_owners = point_owners_raw.astype(np.int32, copy=False)
+    point_owned = owned_raw.astype(np.bool_, copy=False)
+    cell_owners = cell_owners_raw.astype(np.int32, copy=False)
+    key_windings = winding_banks[0].astype(np.int64, copy=False)
+    cell_winding_values = winding_banks[1].astype(np.int64, copy=False)
+    vertex_owners = vertex_owners_raw.astype(np.int32, copy=False)
+    vertex_windings = winding_banks[2].astype(np.int64, copy=False)
+    owned_cell_owner_ranks = owned_cell_owner_raw.astype(np.int32, copy=False)
+    neighbor_owner_ranks = neighbor_owner_raw.astype(np.int32, copy=False)
+    return _PeriodicCandidateBanks(
+        points,
+        point_ids,
+        point_owners,
+        point_owned,
+        cell_ids_value,
+        cell_owners,
+        key_offsets,
+        key_sources,
+        key_windings,
+        cell_winding_values,
+        vertex_ids_value,
+        vertex_owners,
+        vertex_sources,
+        vertex_windings,
+        owned_cell_ids_value,
+        owned_cell_owner_ranks,
+        owned_weights,
+        neighbor_offsets,
+        neighbor_ids,
+        neighbor_owner_ranks,
+        neighbor_weights,
+    )
+
+
+def _require_periodic_candidate_geometry_rows(
+    banks: _PeriodicCandidateBanks,
+    rank: int,
+    part_count: int,
+    dimension: int,
+    periodic_cell: PeriodicCell,
+    source_point_exact_coordinates: tuple[tuple[Fraction, ...], ...],
+    exact_vertex_coordinates: tuple[tuple[Fraction, ...], ...],
+    exact_cell_measures: tuple[Fraction, ...],
+    vertex_coordinate_stencil: VertexInterpolationStencil | None,
+    exact_vertex_coordinate_offsets: tuple[tuple[Fraction, ...], ...] | None,
+    /,
+) -> Any:
+    """Bind exact source/vertex rows, quotient keys and their coordinate ancestry."""
+    if (
+        banks.points.ndim != 2
+        or banks.points.shape[1] != dimension
+        or np.any(~np.isfinite(banks.points))
+        or banks.point_ids.shape != (banks.points.shape[0],)
+        or np.unique(banks.point_ids).size != banks.point_ids.size
+        or banks.point_owners.shape != banks.point_ids.shape
+        or banks.point_owned.shape != banks.point_ids.shape
+        or np.any((banks.point_owners < 0) | (banks.point_owners >= part_count))
+        or not np.array_equal(banks.point_owned, banks.point_owners == rank)
+        or len(source_point_exact_coordinates) != banks.point_ids.size
+        or any(
+            len(row) != dimension or any(not isinstance(value, Fraction) for value in row)
+            for row in source_point_exact_coordinates
+        )
+        or any(
+            Fraction.from_float(float(banks.points[row, axis]))
+            != source_point_exact_coordinates[row][axis]
+            for row in range(banks.point_ids.size)
+            for axis in range(dimension)
+        )
+    ):
+        raise ValueError("Owner-local periodic source-point banks are inconsistent.")
+    if (
+        banks.cell_owners.shape != banks.cell_ids_value.shape
+        or np.unique(banks.cell_ids_value).size != banks.cell_ids_value.size
+        or np.any(np.diff(banks.cell_ids_value) < 0)
+        or np.any((banks.cell_owners < 0) | (banks.cell_owners >= part_count))
+        or banks.key_offsets.shape != (banks.cell_ids_value.size + 1,)
+        or banks.key_offsets[0] != 0
+        or np.any(np.diff(banks.key_offsets) != dimension + 1)
+        or banks.key_offsets[-1] != banks.key_sources.size
+        or banks.key_windings.shape != (banks.key_sources.size, dimension)
+        or banks.cell_winding_values.shape != (banks.cell_ids_value.size, dimension)
+    ):
+        raise ValueError("Owner-local periodic cell-key banks are inconsistent.")
+    if (
+        banks.vertex_owners.shape != banks.vertex_ids_value.shape
+        or np.unique(banks.vertex_ids_value).size != banks.vertex_ids_value.size
+        or np.any((banks.vertex_owners < 0) | (banks.vertex_owners >= part_count))
+        or banks.vertex_sources.shape != banks.vertex_ids_value.shape
+        or banks.vertex_windings.shape != (banks.vertex_ids_value.size, dimension)
+        or len(exact_vertex_coordinates) != banks.vertex_ids_value.size
+        or any(
+            len(row) != dimension or any(not isinstance(value, Fraction) for value in row)
+            for row in exact_vertex_coordinates
+        )
+    ):
+        raise ValueError("Owner-local periodic vertex banks are inconsistent.")
+    if len(exact_cell_measures) != banks.cell_ids_value.size or any(
+        not isinstance(value, Fraction) or value <= 0 for value in exact_cell_measures
+    ):
+        raise ValueError(
+            "Owner-local periodic exact cell measures are absent or nonpositive."
+        )
+    return _candidate_vertex_ancestry(
+        banks.point_ids,
+        source_point_exact_coordinates,
+        banks.vertex_ids_value,
+        banks.vertex_sources,
+        banks.vertex_windings,
+        tuple(
+            tuple(Fraction.from_float(float(value)) for value in row)
+            for row in np.asarray(periodic_cell.vectors, dtype=np.float64)
+        ),
+        banks.key_sources,
+        exact_vertex_coordinates,
+        vertex_coordinate_stencil,
+        exact_vertex_coordinate_offsets,
+    )
+
+
+def _require_periodic_candidate_csr_and_carrier(
+    banks: _PeriodicCandidateBanks,
+    rank: int,
+    part_count: int,
+    dimension: int,
+    local_mesh: CellMesh | None,
+    exact_vertex_coordinates: tuple[tuple[Fraction, ...], ...],
+    /,
+) -> tuple[str | None, str | None, str | None]:
+    """Verify owned CSR and its exact lifted carrier, then bind local mesh IDs."""
+    expected_owned_ids = np.sort(
+        banks.cell_ids_value[banks.cell_owners == rank], kind="stable"
+    )
+    if (
+        not np.array_equal(banks.owned_cell_ids_value, expected_owned_ids)
+        or banks.owned_cell_owner_ranks.shape != banks.owned_cell_ids_value.shape
+        or not np.array_equal(
+            banks.owned_cell_owner_ranks,
+            np.full(banks.owned_cell_ids_value.shape, rank, dtype=np.int32),
+        )
+        or banks.owned_weights.shape != banks.owned_cell_ids_value.shape
+        or np.any(banks.owned_weights <= 0)
+        or banks.neighbor_offsets.shape != (banks.owned_cell_ids_value.size + 1,)
+        or banks.neighbor_offsets[0] != 0
+        or np.any(np.diff(banks.neighbor_offsets) < 0)
+        or banks.neighbor_offsets[-1] != banks.neighbor_ids.size
+        or banks.neighbor_owner_ranks.shape != banks.neighbor_ids.shape
+        or banks.neighbor_weights.shape != banks.neighbor_ids.shape
+        or np.any(banks.neighbor_weights <= 0)
+        or np.any(
+            (banks.neighbor_owner_ranks < 0) | (banks.neighbor_owner_ranks >= part_count)
+        )
+        or any(
+            np.unique(banks.neighbor_ids[left:right]).size != right - left
+            for left, right in zip(
+                banks.neighbor_offsets[:-1], banks.neighbor_offsets[1:], strict=True
+            )
+        )
+    ):
+        raise ValueError("Owner-local periodic graph CSR is inconsistent.")
+    owned_rows = np.searchsorted(banks.cell_ids_value, banks.owned_cell_ids_value)
+    if not np.array_equal(banks.cell_ids_value[owned_rows], banks.owned_cell_ids_value):
+        raise ValueError("Owned periodic graph IDs are absent from local cells.")
+    if local_mesh is None:
+        if banks.cell_ids_value.size or banks.vertex_ids_value.size:
+            raise ValueError("A nonempty periodic candidate requires its local CellMesh.")
+    elif (
+        not isinstance(local_mesh, CellMesh)
+        or local_mesh.topological_dimension != dimension
+        or not np.array_equal(
+            np.asarray(local_mesh.vertex_global_ids, dtype=np.int64),
+            banks.vertex_ids_value,
+        )
+        or not np.array_equal(
+            np.asarray(local_mesh.entity_set(dimension).entity_ids, dtype=np.int64),
+            banks.cell_ids_value,
+        )
+        or not np.array_equal(
+            np.asarray(local_mesh.coordinates, dtype=np.float64),
+            np.asarray(
+                [[float(value) for value in row] for row in exact_vertex_coordinates],
+                dtype=np.float64,
+            ),
+        )
+    ):
+        raise ValueError(
+            "Owner-local periodic candidate does not match its local CellMesh."
+        )
+    if local_mesh is None:
+        source_local_mesh_id = None
+        source_local_topology_id = None
+        source_local_geometry_id = None
+    else:
+        from ..discretization._cell_geometry import CellGeometrySpec
+        from ..discretization._cell_geometry_validity import cell_geometry_id
+
+        source_local_mesh_id = local_mesh.mesh_id
+        source_local_topology_id = local_mesh.topology_id
+        source_local_geometry_id = cell_geometry_id(CellGeometrySpec.affine(local_mesh))
+    return source_local_mesh_id, source_local_topology_id, source_local_geometry_id
+
+
+def _periodic_candidate_identity(
+    candidate: OwnerLocalPeriodicCandidate,
+    banks: _PeriodicCandidateBanks,
+    ancestry_payload: Any,
+    /,
+) -> str:
+    """Hash canonical host banks rather than the device representations."""
+    from ..discretization._exact_algebraic_geometry import coefficient_payload
+
+    return canonical_fingerprint(
+        {
+            "kind": "owner-local-periodic-candidate",
+            "rank": candidate.rank,
+            "part_count": candidate.part_count,
+            "source_id": candidate.source_id,
+            "source_revision": candidate.source_revision,
+            "dimension": candidate.dimension,
+            "source_manifest": candidate.source_manifest_id,
+            "source_topology": candidate.source_topology_id,
+            "source_distribution": candidate.source_distribution_id,
+            "source_part": candidate.source_part_id,
+            "source_geometry": candidate.source_geometry_id,
+            "source_mesh": candidate.source_mesh_id,
+            "source_local_mesh": candidate.source_local_mesh_id,
+            "source_local_topology": candidate.source_local_topology_id,
+            "source_local_geometry": candidate.source_local_geometry_id,
+            "coordinate_contract": candidate.coordinate_contract_id,
+            "periodic_topology": candidate.periodic_topology_id,
+            "face_coverage": candidate.face_coverage_id,
+            "candidate_revision": candidate.candidate_revision_id,
+            "periodic_cell": candidate.periodic_cell_id,
+            "source_context": candidate.source_context_id,
+            "geometry_layout": candidate.geometry_layout_id,
+            "local_mesh": None
+            if candidate.local_mesh is None
+            else candidate.local_mesh.mesh_id,
+            "source_points": array_tree_fingerprint(
+                (banks.points, banks.point_ids, banks.point_owners, banks.point_owned)
+            ),
+            "source_point_exact_coordinates": tuple(
+                tuple(coefficient_payload(value) for value in row)
+                for row in candidate.source_point_exact_coordinates
+            ),
+            "cell_keys": array_tree_fingerprint(
+                (
+                    banks.key_offsets,
+                    banks.key_sources,
+                    banks.key_windings,
+                    banks.cell_winding_values,
+                )
+            ),
+            "vertices": array_tree_fingerprint(
+                (
+                    banks.vertex_ids_value,
+                    banks.vertex_owners,
+                    banks.vertex_sources,
+                    banks.vertex_windings,
+                )
+            ),
+            "exact_vertex_coordinates": tuple(
+                tuple(coefficient_payload(value) for value in row)
+                for row in candidate.exact_vertex_coordinates
+            ),
+            "exact_cell_measures": tuple(
+                coefficient_payload(value) for value in candidate.exact_cell_measures
+            ),
+            "owned_cell_graph": array_tree_fingerprint(
+                (
+                    banks.owned_cell_ids_value,
+                    banks.owned_cell_owner_ranks,
+                    banks.owned_weights,
+                    banks.neighbor_offsets,
+                    banks.neighbor_ids,
+                    banks.neighbor_owner_ranks,
+                    banks.neighbor_weights,
+                )
+            ),
+            "vertex_ancestry": ancestry_payload,
+        }
+    )
+
+
 @final
 class OwnerLocalPeriodicCandidate(StrictModule, NonTrainableState):
     """One rank's exact local periodic candidate and collective closure receipts.
@@ -341,274 +759,76 @@ class OwnerLocalPeriodicCandidate(StrictModule, NonTrainableState):
             raise ValueError(
                 "Owner-local periodic candidate identities must be nonempty."
             )
-        raw_points = np.asarray(source_point_coordinates)
-        if raw_points.dtype.kind not in "iuf":
-            raise TypeError(
-                "Owner-local periodic coordinates must be real numeric values."
-            )
-        points = raw_points.astype(np.float64, copy=False)
-        integer_banks = tuple(
-            np.asarray(value)
-            for value in (
-                source_point_ids,
-                source_owner_ranks,
-                cell_ids,
-                cell_owner_ranks,
-                cell_key_offsets,
-                cell_key_source_ids,
-                vertex_ids,
-                vertex_owner_ranks,
-                vertex_source_ids,
-                owned_cell_ids,
-                owned_cell_owner_ranks,
-                cell_neighbor_offsets,
-                cell_neighbor_ids,
-                cell_neighbor_owner_ranks,
-                cell_neighbor_weights,
-            )
+        banks = _normalize_periodic_candidate_banks(
+            source_point_coordinates=source_point_coordinates,
+            source_point_ids=source_point_ids,
+            source_owner_ranks=source_owner_ranks,
+            source_owned=source_owned,
+            cell_ids=cell_ids,
+            cell_owner_ranks=cell_owner_ranks,
+            cell_key_offsets=cell_key_offsets,
+            cell_key_source_ids=cell_key_source_ids,
+            cell_key_relative_windings=cell_key_relative_windings,
+            cell_windings=cell_windings,
+            vertex_ids=vertex_ids,
+            vertex_owner_ranks=vertex_owner_ranks,
+            vertex_source_ids=vertex_source_ids,
+            vertex_absolute_windings=vertex_absolute_windings,
+            owned_cell_ids=owned_cell_ids,
+            owned_cell_owner_ranks=owned_cell_owner_ranks,
+            owned_cell_weights=owned_cell_weights,
+            cell_neighbor_offsets=cell_neighbor_offsets,
+            cell_neighbor_ids=cell_neighbor_ids,
+            cell_neighbor_owner_ranks=cell_neighbor_owner_ranks,
+            cell_neighbor_weights=cell_neighbor_weights,
         )
-        if any(value.dtype.kind not in "iu" for value in integer_banks):
-            raise TypeError(
-                "Owner-local periodic identities and offsets must be integer arrays."
-            )
-        if any(
-            value.dtype.kind == "u"
-            and value.size
-            and int(np.max(value)) > np.iinfo(np.int64).max
-            for value in integer_banks
-        ):
-            raise ValueError("Owner-local periodic identities must fit int64.")
-        winding_banks = tuple(
-            np.asarray(value)
-            for value in (
-                cell_key_relative_windings,
-                cell_windings,
-                vertex_absolute_windings,
-            )
-        )
-        if any(value.dtype.kind != "i" for value in winding_banks):
-            raise TypeError(
-                "Owner-local periodic windings must be signed integer arrays."
-            )
-        owned_raw = np.asarray(source_owned)
-        if owned_raw.dtype.kind != "b":
-            raise TypeError("source_owned must be a boolean owner mask.")
-        point_ids = integer_banks[0].astype(np.int64, copy=False)
-        point_owners_raw = integer_banks[1]
-        cell_ids_value = integer_banks[2].astype(np.int64, copy=False)
-        cell_owners_raw = integer_banks[3]
-        key_offsets = integer_banks[4].astype(np.int64, copy=False)
-        key_sources = integer_banks[5].astype(np.int64, copy=False)
-        vertex_ids_value = integer_banks[6].astype(np.int64, copy=False)
-        vertex_owners_raw = integer_banks[7]
-        vertex_sources = integer_banks[8].astype(np.int64, copy=False)
-        owned_cell_ids_value = integer_banks[9].astype(np.int64, copy=False)
-        owned_cell_owner_raw = integer_banks[10]
-        neighbor_offsets = integer_banks[11].astype(np.int64, copy=False)
-        neighbor_ids = integer_banks[12].astype(np.int64, copy=False)
-        neighbor_owner_raw = integer_banks[13]
-        neighbor_weights = integer_banks[14].astype(np.int64, copy=False)
-        raw_owned_weights = np.asarray(owned_cell_weights)
-        if raw_owned_weights.dtype.kind not in "iu":
-            raise TypeError("Owned periodic cell work must use integer weights.")
-        if (
-            raw_owned_weights.dtype.kind == "u"
-            and raw_owned_weights.size
-            and int(np.max(raw_owned_weights)) > np.iinfo(np.int64).max
-        ):
-            raise ValueError("Owned periodic cell work must fit int64.")
-        owned_weights = raw_owned_weights.astype(np.int64, copy=False)
-        owner_banks = (
-            point_owners_raw,
-            cell_owners_raw,
-            vertex_owners_raw,
-            owned_cell_owner_raw,
-            neighbor_owner_raw,
-        )
-        if any(
-            value.size
-            and (np.any(value < 0) or int(np.max(value)) > np.iinfo(np.int32).max)
-            for value in owner_banks
-        ):
-            raise ValueError("Owner-local periodic ranks must fit nonnegative int32.")
-        point_owners = point_owners_raw.astype(np.int32, copy=False)
-        point_owned = owned_raw.astype(np.bool_, copy=False)
-        cell_owners = cell_owners_raw.astype(np.int32, copy=False)
-        key_windings = winding_banks[0].astype(np.int64, copy=False)
-        cell_winding_values = winding_banks[1].astype(np.int64, copy=False)
-        vertex_owners = vertex_owners_raw.astype(np.int32, copy=False)
-        vertex_windings = winding_banks[2].astype(np.int64, copy=False)
-        owned_cell_owner_ranks = owned_cell_owner_raw.astype(np.int32, copy=False)
-        neighbor_owner_ranks = neighbor_owner_raw.astype(np.int32, copy=False)
-        if (
-            points.ndim != 2
-            or points.shape[1] != dimension
-            or np.any(~np.isfinite(points))
-            or point_ids.shape != (points.shape[0],)
-            or np.unique(point_ids).size != point_ids.size
-            or point_owners.shape != point_ids.shape
-            or point_owned.shape != point_ids.shape
-            or np.any((point_owners < 0) | (point_owners >= part_count))
-            or not np.array_equal(point_owned, point_owners == rank)
-            or len(source_point_exact_coordinates) != point_ids.size
-            or any(
-                len(row) != dimension
-                or any(not isinstance(value, Fraction) for value in row)
-                for row in source_point_exact_coordinates
-            )
-            or any(
-                Fraction.from_float(float(points[row, axis]))
-                != source_point_exact_coordinates[row][axis]
-                for row in range(point_ids.size)
-                for axis in range(dimension)
-            )
-        ):
-            raise ValueError("Owner-local periodic source-point banks are inconsistent.")
-        if (
-            cell_owners.shape != cell_ids_value.shape
-            or np.unique(cell_ids_value).size != cell_ids_value.size
-            or np.any(np.diff(cell_ids_value) < 0)
-            or np.any((cell_owners < 0) | (cell_owners >= part_count))
-            or key_offsets.shape != (cell_ids_value.size + 1,)
-            or key_offsets[0] != 0
-            or np.any(np.diff(key_offsets) != dimension + 1)
-            or key_offsets[-1] != key_sources.size
-            or key_windings.shape != (key_sources.size, dimension)
-            or cell_winding_values.shape != (cell_ids_value.size, dimension)
-        ):
-            raise ValueError("Owner-local periodic cell-key banks are inconsistent.")
-        if (
-            vertex_owners.shape != vertex_ids_value.shape
-            or np.unique(vertex_ids_value).size != vertex_ids_value.size
-            or np.any((vertex_owners < 0) | (vertex_owners >= part_count))
-            or vertex_sources.shape != vertex_ids_value.shape
-            or vertex_windings.shape != (vertex_ids_value.size, dimension)
-            or len(exact_vertex_coordinates) != vertex_ids_value.size
-            or any(
-                len(row) != dimension
-                or any(not isinstance(value, Fraction) for value in row)
-                for row in exact_vertex_coordinates
-            )
-        ):
-            raise ValueError("Owner-local periodic vertex banks are inconsistent.")
-        if len(exact_cell_measures) != cell_ids_value.size or any(
-            not isinstance(value, Fraction) or value <= 0 for value in exact_cell_measures
-        ):
-            raise ValueError(
-                "Owner-local periodic exact cell measures are absent or nonpositive."
-            )
-        ancestry_payload = _candidate_vertex_ancestry(
-            point_ids,
+        ancestry_payload = _require_periodic_candidate_geometry_rows(
+            banks,
+            rank,
+            part_count,
+            dimension,
+            periodic_cell,
             source_point_exact_coordinates,
-            vertex_ids_value,
-            vertex_sources,
-            vertex_windings,
-            tuple(
-                tuple(Fraction.from_float(float(value)) for value in row)
-                for row in np.asarray(periodic_cell.vectors, dtype=np.float64)
-            ),
-            key_sources,
             exact_vertex_coordinates,
+            exact_cell_measures,
             vertex_coordinate_stencil,
             exact_vertex_coordinate_offsets,
         )
-        expected_owned_ids = np.sort(cell_ids_value[cell_owners == rank], kind="stable")
-        if (
-            not np.array_equal(owned_cell_ids_value, expected_owned_ids)
-            or owned_cell_owner_ranks.shape != owned_cell_ids_value.shape
-            or not np.array_equal(
-                owned_cell_owner_ranks,
-                np.full(owned_cell_ids_value.shape, rank, dtype=np.int32),
+        source_local_mesh_id, source_local_topology_id, source_local_geometry_id = (
+            _require_periodic_candidate_csr_and_carrier(
+                banks, rank, part_count, dimension, local_mesh, exact_vertex_coordinates
             )
-            or owned_weights.shape != owned_cell_ids_value.shape
-            or np.any(owned_weights <= 0)
-            or neighbor_offsets.shape != (owned_cell_ids_value.size + 1,)
-            or neighbor_offsets[0] != 0
-            or np.any(np.diff(neighbor_offsets) < 0)
-            or neighbor_offsets[-1] != neighbor_ids.size
-            or neighbor_owner_ranks.shape != neighbor_ids.shape
-            or neighbor_weights.shape != neighbor_ids.shape
-            or np.any(neighbor_weights <= 0)
-            or np.any((neighbor_owner_ranks < 0) | (neighbor_owner_ranks >= part_count))
-            or any(
-                np.unique(neighbor_ids[left:right]).size != right - left
-                for left, right in zip(
-                    neighbor_offsets[:-1], neighbor_offsets[1:], strict=True
-                )
-            )
-        ):
-            raise ValueError("Owner-local periodic graph CSR is inconsistent.")
-        owned_rows = np.searchsorted(cell_ids_value, owned_cell_ids_value)
-        if not np.array_equal(cell_ids_value[owned_rows], owned_cell_ids_value):
-            raise ValueError("Owned periodic graph IDs are absent from local cells.")
-        if local_mesh is None:
-            if cell_ids_value.size or vertex_ids_value.size:
-                raise ValueError(
-                    "A nonempty periodic candidate requires its local CellMesh."
-                )
-        elif (
-            not isinstance(local_mesh, CellMesh)
-            or local_mesh.topological_dimension != dimension
-            or not np.array_equal(
-                np.asarray(local_mesh.vertex_global_ids, dtype=np.int64),
-                vertex_ids_value,
-            )
-            or not np.array_equal(
-                np.asarray(local_mesh.entity_set(dimension).entity_ids, dtype=np.int64),
-                cell_ids_value,
-            )
-            or not np.array_equal(
-                np.asarray(local_mesh.coordinates, dtype=np.float64),
-                np.asarray(
-                    [[float(value) for value in row] for row in exact_vertex_coordinates],
-                    dtype=np.float64,
-                ),
-            )
-        ):
-            raise ValueError(
-                "Owner-local periodic candidate does not match its local CellMesh."
-            )
-        if local_mesh is None:
-            source_local_mesh_id = None
-            source_local_topology_id = None
-            source_local_geometry_id = None
-        else:
-            from ..discretization._cell_geometry import CellGeometrySpec
-            from ..discretization._cell_geometry_validity import cell_geometry_id
-
-            source_local_mesh_id = local_mesh.mesh_id
-            source_local_topology_id = local_mesh.topology_id
-            source_local_geometry_id = cell_geometry_id(
-                CellGeometrySpec.affine(local_mesh)
-            )
+        )
         self.local_mesh = local_mesh
-        self.source_point_coordinates = jnp.asarray(points)
-        self.source_point_ids = jnp.asarray(point_ids)
-        self.source_owner_ranks = jnp.asarray(point_owners)
-        self.source_owned = jnp.asarray(point_owned)
+        self.source_point_coordinates = jnp.asarray(banks.points)
+        self.source_point_ids = jnp.asarray(banks.point_ids)
+        self.source_owner_ranks = jnp.asarray(banks.point_owners)
+        self.source_owned = jnp.asarray(banks.point_owned)
         self.source_point_exact_coordinates = source_point_exact_coordinates
-        self.cell_ids = jnp.asarray(cell_ids_value)
-        self.cell_owner_ranks = jnp.asarray(cell_owners)
-        self.cell_key_offsets = jnp.asarray(key_offsets)
-        self.cell_key_source_ids = jnp.asarray(key_sources)
-        self.cell_key_relative_windings = jnp.asarray(key_windings)
-        self.cell_windings = jnp.asarray(cell_winding_values)
-        self.vertex_ids = jnp.asarray(vertex_ids_value)
-        self.vertex_owner_ranks = jnp.asarray(vertex_owners)
-        self.vertex_source_ids = jnp.asarray(vertex_sources)
-        self.vertex_absolute_windings = jnp.asarray(vertex_windings)
+        self.cell_ids = jnp.asarray(banks.cell_ids_value)
+        self.cell_owner_ranks = jnp.asarray(banks.cell_owners)
+        self.cell_key_offsets = jnp.asarray(banks.key_offsets)
+        self.cell_key_source_ids = jnp.asarray(banks.key_sources)
+        self.cell_key_relative_windings = jnp.asarray(banks.key_windings)
+        self.cell_windings = jnp.asarray(banks.cell_winding_values)
+        self.vertex_ids = jnp.asarray(banks.vertex_ids_value)
+        self.vertex_owner_ranks = jnp.asarray(banks.vertex_owners)
+        self.vertex_source_ids = jnp.asarray(banks.vertex_sources)
+        self.vertex_absolute_windings = jnp.asarray(banks.vertex_windings)
         self.exact_vertex_coordinates = exact_vertex_coordinates
         self.exact_cell_measures = exact_cell_measures
         self.vertex_coordinate_stencil = vertex_coordinate_stencil
         self.exact_vertex_coordinate_offsets = exact_vertex_coordinate_offsets
-        self.owned_cell_ids = jnp.asarray(owned_cell_ids_value)
-        self.owned_cell_owner_ranks = jnp.asarray(owned_cell_owner_ranks, dtype=jnp.int32)
-        self.owned_cell_weights = jnp.asarray(owned_weights, dtype=jnp.int64)
-        self.cell_neighbor_offsets = jnp.asarray(neighbor_offsets)
-        self.cell_neighbor_ids = jnp.asarray(neighbor_ids)
-        self.cell_neighbor_weights = jnp.asarray(neighbor_weights)
+        self.owned_cell_ids = jnp.asarray(banks.owned_cell_ids_value)
+        self.owned_cell_owner_ranks = jnp.asarray(
+            banks.owned_cell_owner_ranks, dtype=jnp.int32
+        )
+        self.owned_cell_weights = jnp.asarray(banks.owned_weights, dtype=jnp.int64)
+        self.cell_neighbor_offsets = jnp.asarray(banks.neighbor_offsets)
+        self.cell_neighbor_ids = jnp.asarray(banks.neighbor_ids)
+        self.cell_neighbor_weights = jnp.asarray(banks.neighbor_weights)
         self.cell_neighbor_owner_ranks = jnp.asarray(
-            neighbor_owner_ranks, dtype=jnp.int32
+            banks.neighbor_owner_ranks, dtype=jnp.int32
         )
         self.rank = rank
         self.part_count = part_count
@@ -632,72 +852,7 @@ class OwnerLocalPeriodicCandidate(StrictModule, NonTrainableState):
         self.periodic_cell_id = periodic_cell_id
         self.source_context_id = source_context_id
         self.geometry_layout_id = geometry_layout_id
-        from ..discretization._exact_algebraic_geometry import coefficient_payload
-
-        self.candidate_id = canonical_fingerprint(
-            {
-                "kind": "owner-local-periodic-candidate",
-                "rank": rank,
-                "part_count": part_count,
-                "source_id": source_id,
-                "source_revision": source_revision,
-                "dimension": dimension,
-                "source_manifest": source_manifest_id,
-                "source_topology": source_topology_id,
-                "source_distribution": source_distribution_id,
-                "source_part": source_part_id,
-                "source_geometry": source_geometry_id,
-                "source_mesh": source_mesh_id,
-                "source_local_mesh": source_local_mesh_id,
-                "source_local_topology": source_local_topology_id,
-                "source_local_geometry": source_local_geometry_id,
-                "coordinate_contract": coordinate_contract_id,
-                "periodic_topology": periodic_topology_id,
-                "face_coverage": face_coverage_id,
-                "candidate_revision": candidate_revision_id,
-                "periodic_cell": periodic_cell_id,
-                "source_context": source_context_id,
-                "geometry_layout": geometry_layout_id,
-                "local_mesh": None if local_mesh is None else local_mesh.mesh_id,
-                "source_points": array_tree_fingerprint(
-                    (points, point_ids, point_owners, point_owned)
-                ),
-                "source_point_exact_coordinates": tuple(
-                    tuple(coefficient_payload(value) for value in row)
-                    for row in source_point_exact_coordinates
-                ),
-                "cell_keys": array_tree_fingerprint(
-                    (key_offsets, key_sources, key_windings, cell_winding_values)
-                ),
-                "vertices": array_tree_fingerprint(
-                    (
-                        vertex_ids_value,
-                        vertex_owners,
-                        vertex_sources,
-                        vertex_windings,
-                    )
-                ),
-                "exact_vertex_coordinates": tuple(
-                    tuple(coefficient_payload(value) for value in row)
-                    for row in exact_vertex_coordinates
-                ),
-                "exact_cell_measures": tuple(
-                    coefficient_payload(value) for value in exact_cell_measures
-                ),
-                "owned_cell_graph": array_tree_fingerprint(
-                    (
-                        owned_cell_ids_value,
-                        owned_cell_owner_ranks,
-                        owned_weights,
-                        neighbor_offsets,
-                        neighbor_ids,
-                        neighbor_owner_ranks,
-                        neighbor_weights,
-                    )
-                ),
-                "vertex_ancestry": ancestry_payload,
-            }
-        )
+        self.candidate_id = _periodic_candidate_identity(self, banks, ancestry_payload)
 
 
 def _candidate_vertex_ancestry(
@@ -2240,6 +2395,213 @@ def update_periodic_quotient_history(
     )
 
 
+def _exact_periodic_history_root_coordinate(
+    point: tuple[tuple[int, Fraction], ...],
+    coordinate_cache: dict[tuple[tuple[int, Fraction], ...], tuple[Fraction, ...]],
+    root_cells: dict[int, tuple[str, str, tuple[int, ...]]],
+    cells_by_vertex: dict[int, set[int]],
+    root: CellMesh,
+    root_geometry: CellGeometrySpec,
+    /,
+) -> tuple[Fraction, ...]:
+    """Resolve one exact rational root point in canonical supporting-cell order."""
+    from ..discretization._reference_cell import reference_cell_topology
+    from ._mixed_hierarchy_reproof import _root_point
+
+    cached = coordinate_cache.get(point)
+    if cached is not None:
+        return cached
+    support = [identifier for identifier, weight in point if weight]
+    candidates = set(cells_by_vertex.get(support[0], ())) if support else set()
+    for identifier in support[1:]:
+        candidates.intersection_update(cells_by_vertex.get(identifier, ()))
+    weights = dict(point)
+    value = None
+    for cell_id in sorted(candidates):
+        _, kind, vertices = root_cells[cell_id]
+        reference = reference_cell_topology(kind).vertices
+        position = tuple(
+            sum(
+                (
+                    weights.get(vertex, Fraction())
+                    * Fraction(float(reference[row][axis]))
+                    for row, vertex in enumerate(vertices)
+                ),
+                Fraction(),
+            )
+            for axis in range(root.topological_dimension)
+        )
+        if _root_point(kind, vertices, position) != point:
+            continue
+        evaluated = root_geometry.evaluate_exact(
+            root, np.asarray((cell_id,), dtype=np.int64), ((position,),)
+        )[0][0]
+        if not all(isinstance(item, Fraction) for item in evaluated):
+            raise ValueError(
+                "Periodic root geometry did not produce exact rational coordinates."
+            )
+        coordinate = tuple(item for item in evaluated if isinstance(item, Fraction))
+        if value is not None and value != coordinate:
+            raise ValueError("Periodic root geometry disagrees at a shared point.")
+        value = coordinate
+    if value is None:
+        raise ValueError("Periodic vertex has no supporting exact root cell.")
+    coordinate_cache[point] = value
+    return value
+
+
+def _prime_periodic_history_coordinates(
+    history: PeriodicQuotientHistory,
+    point_bank: dict[int, tuple[tuple[int, Fraction], ...]],
+    root_ids: set[int],
+    coordinate_cache: dict[tuple[tuple[int, Fraction], ...], tuple[Fraction, ...]],
+    root_cells: dict[int, tuple[str, str, tuple[int, ...]]],
+    cells_by_vertex: dict[int, set[int]],
+    root: CellMesh,
+    root_geometry: CellGeometrySpec,
+    /,
+) -> None:
+    """Batch admitted root-cell evaluation while retaining ordered exact refusal replay."""
+    from ..discretization._reference_cell import reference_cell_topology
+    from ._mixed_hierarchy_reproof import _root_point
+
+    # Prepare only actually requested point/cell pairs. If speculative batch
+    # preparation fails, the original ordered exact path below reports the first
+    # real failure; no candidate, equality or periodic action is waived.
+    try:
+        requests: list[tuple[int, tuple[tuple[Fraction, ...], ...]]] = []
+        request_points: list[tuple[tuple[int, Fraction], ...]] = []
+        seen_points: set[tuple[tuple[int, Fraction], ...]] = set()
+        for (vertex,), _ in history.entity_keys_by_degree[0]:
+            point = point_bank.get(vertex)
+            if (
+                not point
+                or tuple(sorted(point)) != point
+                or len({root_id for root_id, _ in point}) != len(point)
+                or any(
+                    root_id not in root_ids
+                    or not isinstance(weight, Fraction)
+                    or weight <= 0
+                    for root_id, weight in point
+                )
+                or sum((weight for _, weight in point), Fraction()) != 1
+            ):
+                raise ValueError("Periodic vertex has no exact root-point ancestry.")
+            if point in seen_points:
+                continue
+            seen_points.add(point)
+            support = [identifier for identifier, weight in point if weight]
+            candidates = set(cells_by_vertex.get(support[0], ())) if support else set()
+            for identifier in support[1:]:
+                candidates.intersection_update(cells_by_vertex.get(identifier, ()))
+            weights = dict(point)
+            first_request = len(requests)
+            for cell_id in sorted(candidates):
+                _, kind, vertices = root_cells[cell_id]
+                reference = reference_cell_topology(kind).vertices
+                position = tuple(
+                    sum(
+                        (
+                            weights.get(vertex, Fraction())
+                            * Fraction(float(reference[row][axis]))
+                            for row, vertex in enumerate(vertices)
+                        ),
+                        Fraction(),
+                    )
+                    for axis in range(root.topological_dimension)
+                )
+                if _root_point(kind, vertices, position) == point:
+                    requests.append((cell_id, (position,)))
+                    request_points.append(point)
+            if len(requests) == first_request:
+                raise ValueError("Periodic vertex has no supporting exact root cell.")
+        if requests:
+            evaluated_rows = root_geometry.evaluate_exact(
+                root,
+                np.asarray([cell_id for cell_id, _ in requests], dtype=np.int64),
+                tuple(points for _, points in requests),
+            )
+            prepared: dict[tuple[tuple[int, Fraction], ...], tuple[Fraction, ...]] = {}
+            for point, evaluated in zip(request_points, evaluated_rows, strict=True):
+                coordinate = evaluated[0]
+                if not all(isinstance(item, Fraction) for item in coordinate):
+                    raise ValueError(
+                        "Periodic root geometry did not produce exact rational coordinates."
+                    )
+                value = tuple(item for item in coordinate if isinstance(item, Fraction))
+                previous = prepared.get(point)
+                if previous is not None and previous != value:
+                    raise ValueError(
+                        "Periodic root geometry disagrees at a shared point."
+                    )
+                prepared[point] = value
+            coordinate_cache.update(prepared)
+    except (ArithmeticError, IndexError, KeyError, TypeError, ValueError):
+        # Repeat the existing exact path to preserve ordered refusal semantics.
+        coordinate_cache.clear()
+
+
+def _reprove_periodic_entity_occurrences(
+    root: CellMesh,
+    history: PeriodicQuotientHistory,
+    vertex_ids: dict[tuple[int, ...], int],
+    anchors: dict[int, np.ndarray],
+    fixed_bank: dict[int, tuple[bool, ...]],
+    orders: np.ndarray,
+    /,
+) -> None:
+    """Prove each positive-degree occurrence key and issued ID are in exact bijection."""
+    dimension = root.topological_dimension
+    for degree, (records, occurrences) in enumerate(
+        zip(history.entity_keys_by_degree, history.occurrences_by_degree, strict=True)
+    ):
+        if degree == 0:
+            continue
+        ids_by_key: dict[tuple[int, ...], int] = {}
+        keys_by_id: dict[int, tuple[int, ...]] = {}
+        for (key, identifier), (occurrence_key, vertices, kind) in zip(
+            records, occurrences, strict=True
+        ):
+            if key != occurrence_key:
+                raise ValueError(
+                    "Periodic quotient occurrence does not match its entity."
+                )
+            corner_ids = np.asarray(
+                [vertex_ids[(vertex,)] for vertex in vertices], dtype=np.int64
+            )
+            corner_shifts = np.asarray(
+                [anchors[vertex] for vertex in vertices], dtype=np.int64
+            )
+            corner_fixed = np.asarray(
+                [fixed_bank[vertex] for vertex in vertices], dtype=np.bool_
+            )
+            if degree == dimension and kind == "polyhedron":
+                canonical, _, _ = _canonical_unordered_form(
+                    corner_ids, corner_shifts, corner_fixed, orders
+                )
+            else:
+                simplex = (
+                    degree == dimension
+                    and len(vertices) == degree + 1
+                    and kind.startswith(("simplex:", "triangle", "tetrahedron"))
+                )
+                values, _, _ = _canonical_forms(
+                    corner_ids[None, :],
+                    corner_shifts[None, :, :],
+                    corner_fixed[None, :, :],
+                    orders,
+                    simplex=simplex,
+                )
+                canonical = tuple(int(value) for value in values[0])
+            if (
+                ids_by_key.setdefault(canonical, identifier) != identifier
+                or keys_by_id.setdefault(identifier, canonical) != canonical
+            ):
+                raise ValueError(
+                    "Periodic quotient occurrence conflicts with its orbit identity."
+                )
+
+
 def reprove_periodic_quotient_history(
     root: CellMesh,
     source: CellMesh,
@@ -2319,8 +2681,7 @@ def reprove_periodic_quotient_history(
     orbit_coordinates: dict[int, tuple[tuple[Fraction, ...], np.ndarray]] = {}
     if not isinstance(root_geometry, CellGeometrySpec):
         raise TypeError("Periodic root geometry must be a CellGeometrySpec.")
-    from ..discretization._reference_cell import reference_cell_topology
-    from ._mixed_hierarchy_reproof import _cell_rows, _root_point
+    from ._mixed_hierarchy_reproof import _cell_rows
 
     root_cells = _cell_rows(root)
     cells_by_vertex: dict[int, set[int]] = {}
@@ -2329,129 +2690,16 @@ def reprove_periodic_quotient_history(
             cells_by_vertex.setdefault(vertex, set()).add(cell_id)
     coordinate_cache: dict[tuple[tuple[int, Fraction], ...], tuple[Fraction, ...]] = {}
 
-    def exact_root_coordinate(
-        point: tuple[tuple[int, Fraction], ...], /
-    ) -> tuple[Fraction, ...]:
-        cached = coordinate_cache.get(point)
-        if cached is not None:
-            return cached
-        support = [identifier for identifier, weight in point if weight]
-        candidates = set(cells_by_vertex.get(support[0], ())) if support else set()
-        for identifier in support[1:]:
-            candidates.intersection_update(cells_by_vertex.get(identifier, ()))
-        weights = dict(point)
-        value = None
-        for cell_id in sorted(candidates):
-            _, kind, vertices = root_cells[cell_id]
-            reference = reference_cell_topology(kind).vertices
-            position = tuple(
-                sum(
-                    (
-                        weights.get(vertex, Fraction())
-                        * Fraction(float(reference[row][axis]))
-                        for row, vertex in enumerate(vertices)
-                    ),
-                    Fraction(),
-                )
-                for axis in range(root.topological_dimension)
-            )
-            if _root_point(kind, vertices, position) != point:
-                continue
-            evaluated = root_geometry.evaluate_exact(
-                root, np.asarray((cell_id,), dtype=np.int64), ((position,),)
-            )[0][0]
-            if not all(isinstance(item, Fraction) for item in evaluated):
-                raise ValueError(
-                    "Periodic root geometry did not produce exact rational coordinates."
-                )
-            coordinate = tuple(item for item in evaluated if isinstance(item, Fraction))
-            if value is not None and value != coordinate:
-                raise ValueError("Periodic root geometry disagrees at a shared point.")
-            value = coordinate
-        if value is None:
-            raise ValueError("Periodic vertex has no supporting exact root cell.")
-        coordinate_cache[point] = value
-        return value
-
-    # Prepare only actually requested point/cell pairs. If speculative batch
-    # preparation fails, the original ordered exact path below reports the first
-    # real failure; no candidate, equality or periodic action is waived.
-    try:
-        requests: list[tuple[int, tuple[tuple[Fraction, ...], ...]]] = []
-        request_points: list[tuple[tuple[int, Fraction], ...]] = []
-        seen_points: set[tuple[tuple[int, Fraction], ...]] = set()
-        for (vertex,), _ in history.entity_keys_by_degree[0]:
-            point = point_bank.get(vertex)
-            if (
-                not point
-                or tuple(sorted(point)) != point
-                or len({root_id for root_id, _ in point}) != len(point)
-                or any(
-                    root_id not in root_ids
-                    or not isinstance(weight, Fraction)
-                    or weight <= 0
-                    for root_id, weight in point
-                )
-                or sum((weight for _, weight in point), Fraction()) != 1
-            ):
-                raise ValueError("Periodic vertex has no exact root-point ancestry.")
-            if point in seen_points:
-                continue
-            seen_points.add(point)
-            support = [identifier for identifier, weight in point if weight]
-            candidates = set(cells_by_vertex.get(support[0], ())) if support else set()
-            for identifier in support[1:]:
-                candidates.intersection_update(cells_by_vertex.get(identifier, ()))
-            weights = dict(point)
-            first_request = len(requests)
-            for cell_id in sorted(candidates):
-                _, kind, vertices = root_cells[cell_id]
-                reference = reference_cell_topology(kind).vertices
-                position = tuple(
-                    sum(
-                        (
-                            weights.get(vertex, Fraction())
-                            * Fraction(float(reference[row][axis]))
-                            for row, vertex in enumerate(vertices)
-                        ),
-                        Fraction(),
-                    )
-                    for axis in range(root.topological_dimension)
-                )
-                if _root_point(kind, vertices, position) == point:
-                    requests.append((cell_id, (position,)))
-                    request_points.append(point)
-            if len(requests) == first_request:
-                raise ValueError("Periodic vertex has no supporting exact root cell.")
-        if requests:
-            evaluated_rows = root_geometry.evaluate_exact(
-                root,
-                np.asarray([cell_id for cell_id, _ in requests], dtype=np.int64),
-                tuple(points for _, points in requests),
-            )
-            prepared: dict[tuple[tuple[int, Fraction], ...], tuple[Fraction, ...]] = {}
-            for point, evaluated in zip(request_points, evaluated_rows, strict=True):
-                coordinate = evaluated[0]
-                if not all(isinstance(item, Fraction) for item in coordinate):
-                    raise ValueError(
-                        "Periodic root geometry did not produce exact rational coordinates."
-                    )
-                value = tuple(item for item in coordinate if isinstance(item, Fraction))
-                previous = prepared.get(point)
-                if previous is not None and previous != value:
-                    raise ValueError(
-                        "Periodic root geometry disagrees at a shared point."
-                    )
-                prepared[point] = value
-            coordinate_cache.update(prepared)
-    except (ArithmeticError, IndexError, KeyError, TypeError, ValueError):
-        # Repeat the existing exact path to preserve ordered refusal semantics.
-        coordinate_cache.clear()
-    requests.clear()
-    request_points.clear()
-    seen_points.clear()
-    evaluated_rows = ()
-    prepared = {}
+    _prime_periodic_history_coordinates(
+        history,
+        point_bank,
+        root_ids,
+        coordinate_cache,
+        root_cells,
+        cells_by_vertex,
+        root,
+        root_geometry,
+    )
 
     generators, _ = exact_periodic_generators(topology.cell)
     for (vertex,), quotient_id in history.entity_keys_by_degree[0]:
@@ -2477,7 +2725,9 @@ def reprove_periodic_quotient_history(
             or not np.array_equal(winding, reduce_periodic_exponents(winding, orders))
         ):
             raise ValueError("Periodic vertex action has the wrong rank or winding.")
-        coordinate = exact_root_coordinate(point)
+        coordinate = _exact_periodic_history_root_coordinate(
+            point, coordinate_cache, root_cells, cells_by_vertex, root, root_geometry
+        )
         rounded = tuple(Fraction(float(value)) for value in coordinate) + (Fraction(1),)
         for axis, matrix in enumerate(generators):
             actual_fixed = False
@@ -2505,56 +2755,177 @@ def reprove_periodic_quotient_history(
         if mapped != coordinate:
             raise ValueError("Periodic vertex orbit conflicts with exact root action.")
 
-    dimension = root.topological_dimension
-    for degree, (records, occurrences) in enumerate(
-        zip(history.entity_keys_by_degree, history.occurrences_by_degree, strict=True)
-    ):
-        if degree == 0:
-            continue
-        ids_by_key: dict[tuple[int, ...], int] = {}
-        keys_by_id: dict[int, tuple[int, ...]] = {}
-        for (key, identifier), (occurrence_key, vertices, kind) in zip(
-            records, occurrences, strict=True
-        ):
-            if key != occurrence_key:
-                raise ValueError(
-                    "Periodic quotient occurrence does not match its entity."
-                )
-            corner_ids = np.asarray(
-                [vertex_ids[(vertex,)] for vertex in vertices], dtype=np.int64
-            )
-            corner_shifts = np.asarray(
-                [anchors[vertex] for vertex in vertices], dtype=np.int64
-            )
-            corner_fixed = np.asarray(
-                [fixed_bank[vertex] for vertex in vertices], dtype=np.bool_
-            )
-            if degree == dimension and kind == "polyhedron":
-                canonical, _, _ = _canonical_unordered_form(
-                    corner_ids, corner_shifts, corner_fixed, orders
-                )
-            else:
-                simplex = (
-                    degree == dimension
-                    and len(vertices) == degree + 1
-                    and kind.startswith(("simplex:", "triangle", "tetrahedron"))
-                )
-                values, _, _ = _canonical_forms(
-                    corner_ids[None, :],
-                    corner_shifts[None, :, :],
-                    corner_fixed[None, :, :],
-                    orders,
-                    simplex=simplex,
-                )
-                canonical = tuple(int(value) for value in values[0])
-            if (
-                ids_by_key.setdefault(canonical, identifier) != identifier
-                or keys_by_id.setdefault(identifier, canonical) != canonical
-            ):
-                raise ValueError(
-                    "Periodic quotient occurrence conflicts with its orbit identity."
-                )
+    _reprove_periodic_entity_occurrences(
+        root, history, vertex_ids, anchors, fixed_bank, orders
+    )
     return history
+
+
+def _admit_periodic_edit_stencil(
+    source: CellMesh,
+    target: CellMesh,
+    stencil: VertexInterpolationStencil,
+    /,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Bind exact source/target rows and nonempty interpolation support before orbit construction."""
+    from ._lineage import VertexInterpolationStencil
+
+    if not isinstance(stencil, VertexInterpolationStencil):
+        raise TypeError("stencil must be a VertexInterpolationStencil.")
+    source_vertices = source.entity_set(0)
+    target_vertices = target.entity_set(0)
+    if (
+        stencil.source_entity_set_id != source_vertices.entity_set_id
+        or stencil.target_entity_set_id != target_vertices.entity_set_id
+    ):
+        raise ValueError(
+            "Vertex interpolation stencil endpoints do not match the edit meshes."
+        )
+    target_ids = np.asarray(target_vertices.entity_ids, dtype=np.int64)
+    if not np.array_equal(np.asarray(stencil.target_global_ids), target_ids):
+        raise ValueError(
+            "Periodic edit stencils must follow canonical target vertex order."
+        )
+    source_ids = np.asarray(source_vertices.entity_ids, dtype=np.int64)
+    source_order = np.argsort(source_ids, kind="stable")
+    source_sorted = source_ids[source_order]
+    stencil_source_ids = np.asarray(stencil.source_global_ids, dtype=np.int64)
+    stencil_valid = np.asarray(stencil.valid, dtype=np.bool_)
+    if (
+        stencil_valid.ndim != 2
+        or len(stencil.exact_weights) != stencil_valid.shape[0]
+        or any(
+            len(weights) != stencil_valid.shape[1] for weights in stencil.exact_weights
+        )
+    ):
+        raise ValueError(
+            "Periodic edit stencil validity and exact weights are not aligned."
+        )
+    if any(
+        not any(
+            stencil_valid[row, column] and weight != 0
+            for column, weight in enumerate(weights)
+        )
+        for row, weights in enumerate(stencil.exact_weights)
+    ):
+        raise ValueError(
+            "Every periodic target vertex requires source interpolation ancestry."
+        )
+    positions = np.minimum(
+        np.searchsorted(source_sorted, stencil_source_ids), source_ids.size - 1
+    )
+    source_rows = source_order[positions]
+    if np.any(stencil_valid & (source_sorted[positions] != stencil_source_ids)):
+        raise ValueError("Periodic edit stencil references an absent source vertex.")
+    return target_ids, source_ids, source_order, source_sorted, source_rows, stencil_valid
+
+
+def _explicit_periodic_edit_orbit_keys(
+    source: CellMesh,
+    target_ids: np.ndarray,
+    orders: np.ndarray,
+    vertex_orbit_keys: ArrayLike | None,
+    vertex_windings: ArrayLike | None,
+    source_entity_degree: int | None,
+    anchors: np.ndarray,
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    list[tuple[int, ...] | tuple[tuple[int, tuple[int, ...], int, int], ...]],
+]:
+    """Admit lossless explicit quotient keys and reduced deck windings."""
+    if (
+        vertex_orbit_keys is None
+        or vertex_windings is None
+        or (
+            source_entity_degree is not None
+            and (
+                isinstance(source_entity_degree, bool)
+                or not isinstance(source_entity_degree, (int, np.integer))
+                or not 0 <= int(source_entity_degree) <= source.topological_dimension
+            )
+        )
+    ):
+        raise ValueError(
+            "Explicit periodic vertex ancestry requires orbit keys, windings, and an optional valid source entity degree."
+        )
+    keys = np.asarray(vertex_orbit_keys)
+    windings = np.asarray(vertex_windings)
+    if (
+        keys.ndim != 2
+        or keys.shape[0] != target_ids.size
+        or keys.shape[1] < (2 if source_entity_degree is not None else 1)
+        or keys.dtype.kind not in "iu"
+        or windings.shape != (target_ids.size, orders.size)
+        or windings.dtype.kind not in "iu"
+    ):
+        raise ValueError(
+            "Explicit periodic vertex keys and windings must cover every target vertex."
+        )
+    if (
+        keys.dtype.kind == "u"
+        and keys.size
+        and int(np.max(keys)) > np.iinfo(np.int64).max
+    ):
+        raise OverflowError("Periodic ancestry keys must fit in int64.")
+    keys = keys.astype(np.int64, copy=False)
+    windings = reduce_periodic_exponents(windings.astype(np.int64, copy=False), orders)
+    if np.any(keys < 0):
+        raise ValueError(
+            "Periodic vertex ancestry keys must be nonnegative source identities."
+        )
+    signatures: list[
+        tuple[int, ...] | tuple[tuple[int, tuple[int, ...], int, int], ...]
+    ] = [tuple(int(value) for value in row) for row in keys]
+    anchors[:] = windings
+    return keys, windings, signatures
+
+
+def _require_periodic_source_orbit_windings(
+    source_topology: PeriodicMeshTopology,
+    source_entity_degree: int,
+    keys: np.ndarray,
+    windings: np.ndarray,
+    /,
+) -> None:
+    """Require each explicit target winding to occur on its stated source entity orbit."""
+    degree = int(source_entity_degree)
+    source_entity_ids = np.asarray(
+        source_topology.quotient.entity_sets[degree].entity_ids, dtype=np.int64
+    )
+    source_entity_order = np.argsort(source_entity_ids, kind="stable")
+    source_entity_sorted = source_entity_ids[source_entity_order]
+    key_positions = np.searchsorted(source_entity_sorted, keys[:, 0])
+    bounded = np.minimum(key_positions, source_entity_ids.size - 1)
+    quotient_rows = source_entity_order[bounded]
+    if np.any(source_entity_sorted[bounded] != keys[:, 0]):
+        raise ValueError(
+            "Periodic vertex ancestry references an absent quotient source entity."
+        )
+    lifted_offsets = np.asarray(source_topology.lifted_offsets, dtype=np.int64)
+    quotient_offsets = np.asarray(source_topology.quotient_offsets, dtype=np.int64)
+    lower, upper = map(int, lifted_offsets[degree : degree + 2])
+    quotient_lower = int(quotient_offsets[degree])
+    source_orbits = np.asarray(source_topology.orbit_indices, dtype=np.int64)[lower:upper]
+    source_orbits -= quotient_lower
+    source_windings = np.asarray(source_topology.orbit_shifts, dtype=np.int64)[
+        lower:upper
+    ]
+    available: list[set[tuple[int, ...]]] = [set() for _ in range(source_entity_ids.size)]
+    for row in range(source_orbits.size):
+        orbit = int(source_orbits[row])
+        winding = source_windings[row, :]
+        available[orbit].add(tuple(int(value) for value in winding))
+    winding_mismatch = False
+    for row in range(quotient_rows.size):
+        orbit = int(quotient_rows[row])
+        winding = windings[row, :]
+        if tuple(int(value) for value in winding) not in available[orbit]:
+            winding_mismatch = True
+            break
+    if winding_mismatch:
+        raise ValueError("Target vertex winding is absent from its source entity orbit.")
 
 
 def periodic_topology_after_edit(
@@ -2616,55 +2987,9 @@ def periodic_topology_after_edit(
         raise ValueError(
             "target must be an unbound lifted mesh before periodic rebinding."
         )
-    from ._lineage import VertexInterpolationStencil
-
-    if not isinstance(stencil, VertexInterpolationStencil):
-        raise TypeError("stencil must be a VertexInterpolationStencil.")
-    source_vertices = source.entity_set(0)
-    target_vertices = target.entity_set(0)
-    if (
-        stencil.source_entity_set_id != source_vertices.entity_set_id
-        or stencil.target_entity_set_id != target_vertices.entity_set_id
-    ):
-        raise ValueError(
-            "Vertex interpolation stencil endpoints do not match the edit meshes."
-        )
-    target_ids = np.asarray(target_vertices.entity_ids, dtype=np.int64)
-    if not np.array_equal(np.asarray(stencil.target_global_ids), target_ids):
-        raise ValueError(
-            "Periodic edit stencils must follow canonical target vertex order."
-        )
-    source_ids = np.asarray(source_vertices.entity_ids, dtype=np.int64)
-    source_order = np.argsort(source_ids, kind="stable")
-    source_sorted = source_ids[source_order]
-    stencil_source_ids = np.asarray(stencil.source_global_ids, dtype=np.int64)
-    stencil_valid = np.asarray(stencil.valid, dtype=np.bool_)
-    if (
-        stencil_valid.ndim != 2
-        or len(stencil.exact_weights) != stencil_valid.shape[0]
-        or any(
-            len(weights) != stencil_valid.shape[1] for weights in stencil.exact_weights
-        )
-    ):
-        raise ValueError(
-            "Periodic edit stencil validity and exact weights are not aligned."
-        )
-    if any(
-        not any(
-            stencil_valid[row, column] and weight != 0
-            for column, weight in enumerate(weights)
-        )
-        for row, weights in enumerate(stencil.exact_weights)
-    ):
-        raise ValueError(
-            "Every periodic target vertex requires source interpolation ancestry."
-        )
-    positions = np.minimum(
-        np.searchsorted(source_sorted, stencil_source_ids), source_ids.size - 1
+    target_ids, source_ids, source_order, source_sorted, source_rows, stencil_valid = (
+        _admit_periodic_edit_stencil(source, target, stencil)
     )
-    source_rows = source_order[positions]
-    if np.any(stencil_valid & (source_sorted[positions] != stencil_source_ids)):
-        raise ValueError("Periodic edit stencil references an absent source vertex.")
 
     representatives = np.asarray(source_topology.vertex_representatives, dtype=np.int64)
     shifts = np.asarray(source_topology.vertex_shifts, dtype=np.int64)
@@ -2688,92 +3013,18 @@ def periodic_topology_after_edit(
             "A source entity degree requires explicit periodic vertex orbit keys."
         )
     if explicit:
-        if (
-            vertex_orbit_keys is None
-            or vertex_windings is None
-            or (
-                source_entity_degree is not None
-                and (
-                    isinstance(source_entity_degree, bool)
-                    or not isinstance(source_entity_degree, (int, np.integer))
-                    or not 0 <= int(source_entity_degree) <= source.topological_dimension
-                )
-            )
-        ):
-            raise ValueError(
-                "Explicit periodic vertex ancestry requires orbit keys, windings, and an optional valid source entity degree."
-            )
-        keys = np.asarray(vertex_orbit_keys)
-        windings = np.asarray(vertex_windings)
-        if (
-            keys.ndim != 2
-            or keys.shape[0] != target_ids.size
-            or keys.shape[1] < (2 if source_entity_degree is not None else 1)
-            or keys.dtype.kind not in "iu"
-            or windings.shape != (target_ids.size, orders.size)
-            or windings.dtype.kind not in "iu"
-        ):
-            raise ValueError(
-                "Explicit periodic vertex keys and windings must cover every target vertex."
-            )
-        if (
-            keys.dtype.kind == "u"
-            and keys.size
-            and int(np.max(keys)) > np.iinfo(np.int64).max
-        ):
-            raise OverflowError("Periodic ancestry keys must fit in int64.")
-        keys = keys.astype(np.int64, copy=False)
-        windings = reduce_periodic_exponents(
-            windings.astype(np.int64, copy=False), orders
+        keys, windings, signatures = _explicit_periodic_edit_orbit_keys(
+            source,
+            target_ids,
+            orders,
+            vertex_orbit_keys,
+            vertex_windings,
+            source_entity_degree,
+            anchors,
         )
-        if np.any(keys < 0):
-            raise ValueError(
-                "Periodic vertex ancestry keys must be nonnegative source identities."
-            )
-        signatures = [tuple(int(value) for value in row) for row in keys]
-        anchors[:] = windings
-    if explicit and source_entity_degree is not None:
-        degree = int(source_entity_degree)
-        source_entity_ids = np.asarray(
-            source_topology.quotient.entity_sets[degree].entity_ids, dtype=np.int64
-        )
-        source_entity_order = np.argsort(source_entity_ids, kind="stable")
-        source_entity_sorted = source_entity_ids[source_entity_order]
-        key_positions = np.searchsorted(source_entity_sorted, keys[:, 0])
-        bounded = np.minimum(key_positions, source_entity_ids.size - 1)
-        quotient_rows = source_entity_order[bounded]
-        if np.any(source_entity_sorted[bounded] != keys[:, 0]):
-            raise ValueError(
-                "Periodic vertex ancestry references an absent quotient source entity."
-            )
-        lifted_offsets = np.asarray(source_topology.lifted_offsets, dtype=np.int64)
-        quotient_offsets = np.asarray(source_topology.quotient_offsets, dtype=np.int64)
-        lower, upper = map(int, lifted_offsets[degree : degree + 2])
-        quotient_lower = int(quotient_offsets[degree])
-        source_orbits = np.asarray(source_topology.orbit_indices, dtype=np.int64)[
-            lower:upper
-        ]
-        source_orbits -= quotient_lower
-        source_windings = np.asarray(source_topology.orbit_shifts, dtype=np.int64)[
-            lower:upper
-        ]
-        available: list[set[tuple[int, ...]]] = [
-            set() for _ in range(source_entity_ids.size)
-        ]
-        for row in range(source_orbits.size):
-            orbit = int(source_orbits[row])
-            winding = source_windings[row, :]
-            available[orbit].add(tuple(int(value) for value in winding))
-        winding_mismatch = False
-        for row in range(quotient_rows.size):
-            orbit = int(quotient_rows[row])
-            winding = windings[row, :]
-            if tuple(int(value) for value in winding) not in available[orbit]:
-                winding_mismatch = True
-                break
-        if winding_mismatch:
-            raise ValueError(
-                "Target vertex winding is absent from its source entity orbit."
+        if source_entity_degree is not None:
+            _require_periodic_source_orbit_windings(
+                source_topology, source_entity_degree, keys, windings
             )
     elif not explicit:
         root_ids = source_ids[representatives]

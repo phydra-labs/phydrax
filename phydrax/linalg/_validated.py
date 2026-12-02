@@ -20,6 +20,7 @@ from decimal import (
     ROUND_CEILING,
     ROUND_FLOOR,
 )
+from operator import index
 from typing import TypeAlias
 
 from .._fingerprint import canonical_fingerprint
@@ -223,7 +224,7 @@ class DecimalInterval:
         return self._coerce(other) * self.reciprocal()
 
     def __pow__(self, exponent: int) -> DecimalInterval:
-        power = int(exponent)
+        power = index(exponent)
         if power < 0:
             return (self.reciprocal()) ** (-power)
         result = DecimalInterval.point(1, precision=self.precision)
@@ -231,8 +232,9 @@ class DecimalInterval:
         while power:
             if power & 1:
                 result = result * base
-            base = base * base
             power >>= 1
+            if power:
+                base = base * base
         return result
 
 

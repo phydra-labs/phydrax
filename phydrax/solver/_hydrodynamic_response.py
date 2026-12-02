@@ -362,6 +362,152 @@ class HydrodynamicResponseResult3D(StrictModule):
         return self.dynamic_operator.adjoint_mv(covector)
 
 
+def _prepare_response_modal_blocks(
+    hydrodynamics: PotentialFlowHydrodynamicsResult3D,
+    rigid_names: tuple[str, ...],
+    frame: str,
+    units: str,
+    reference: str,
+    structural_modal_mass: ArrayLike | None,
+    structural_modal_stiffness: ArrayLike | None,
+    structural_modal_damping: ArrayLike | None,
+    modal_force_map: WetSurfaceModalGeneralizedForceMap3D | None,
+    physical_mass: Array,
+    external: Array,
+    hydrostatic: Array,
+    mooring: Array,
+    symmetry_limit: float,
+    passivity_limit: float,
+    matrix_names: list[str],
+    transpose_defects: list[float],
+    hermitian_defects: list[float],
+    /,
+) -> tuple[
+    WetSurfaceModalGeneralizedForceMap3D | None,
+    bool,
+    tuple[str, ...],
+    int,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+    Array,
+]:
+    """Admit modal authority and assemble the rigid/modal generalized operator blocks."""
+    rigid_size = len(rigid_names)
+    modal_values = (
+        structural_modal_mass,
+        structural_modal_stiffness,
+        structural_modal_damping,
+        modal_force_map,
+    )
+    modal_enabled = all(value is not None for value in modal_values)
+    if any(value is not None for value in modal_values) and not modal_enabled:
+        raise ValueError(
+            (
+                "Modal mass, stiffness, damping, and modal_force_map must be supplied together."
+            )
+        )
+
+    if (
+        structural_modal_mass is not None
+        and structural_modal_stiffness is not None
+        and structural_modal_damping is not None
+        and modal_force_map is not None
+    ):
+        if not isinstance(modal_force_map, WetSurfaceModalGeneralizedForceMap3D):
+            raise TypeError(
+                "modal_force_map must be WetSurfaceModalGeneralizedForceMap3D."
+            )
+        if modal_force_map.source_mode_names != rigid_names:
+            raise ValueError("Modal-map hydrodynamic mode IDs do not match the result.")
+        if modal_force_map.geometry_id != hydrodynamics.geometry_id:
+            raise ValueError("Modal-map and hydrodynamic geometry IDs do not match.")
+        if modal_force_map.frame_id != frame:
+            raise ValueError("Modal-map and response frame IDs do not match.")
+        if modal_force_map.unit_system_id != units:
+            raise ValueError("Modal-map and response unit-system IDs do not match.")
+        if modal_force_map.reference_point_id != reference:
+            raise ValueError("Modal-map and response reference-point IDs do not match.")
+        if modal_force_map.time_convention != _TIME_CONVENTION:
+            raise ValueError("Modal-map time convention is unsupported.")
+        modal_names = modal_force_map.modal_names
+        modal_size = len(modal_names)
+
+        def checked_modal(value: ArrayLike, name: str) -> tuple[Array, float]:
+            matrix, transpose_defect, hermitian_defect, minimum = _checked_matrix(
+                value, modal_size, name, symmetry_limit
+            )
+            matrix_names.append(name)
+            transpose_defects.append(transpose_defect)
+            hermitian_defects.append(hermitian_defect)
+            return matrix, minimum
+
+        modal_mass, minimum_modal_mass = checked_modal(
+            structural_modal_mass, "structural_modal_mass"
+        )
+        modal_stiffness, minimum_modal_stiffness = checked_modal(
+            structural_modal_stiffness, "structural_modal_stiffness"
+        )
+        modal_damping, minimum_modal_damping = checked_modal(
+            structural_modal_damping, "structural_modal_damping"
+        )
+        _require_positive_definite(
+            minimum_modal_mass,
+            modal_mass,
+            passivity_limit,
+            "structural_modal_mass",
+        )
+        _require_positive_semidefinite(
+            minimum_modal_stiffness,
+            modal_stiffness,
+            passivity_limit,
+            "structural_modal_stiffness",
+        )
+        _require_positive_semidefinite(
+            minimum_modal_damping,
+            modal_damping,
+            passivity_limit,
+            "structural_modal_damping",
+        )
+        transform = jnp.concatenate(
+            (
+                jnp.eye(rigid_size, dtype=jnp.complex128),
+                jnp.conj(modal_force_map.matrix.T),
+            ),
+            axis=1,
+        )
+        dry_mass = _block_diagonal(physical_mass, modal_mass)
+        dry_damping = _block_diagonal(external, modal_damping)
+        total_restoring = _block_diagonal(hydrostatic + mooring, modal_stiffness)
+    else:
+        modal_force_map = None
+        modal_names = ()
+        modal_size = 0
+        modal_mass = jnp.zeros((0, 0), dtype=jnp.complex128)
+        modal_stiffness = jnp.zeros((0, 0), dtype=jnp.complex128)
+        modal_damping = jnp.zeros((0, 0), dtype=jnp.complex128)
+        transform = jnp.eye(rigid_size, dtype=jnp.complex128)
+        dry_mass = physical_mass
+        dry_damping = external
+        total_restoring = hydrostatic + mooring
+    return (
+        modal_force_map,
+        modal_enabled,
+        modal_names,
+        modal_size,
+        modal_mass,
+        modal_stiffness,
+        modal_damping,
+        transform,
+        dry_mass,
+        dry_damping,
+        total_restoring,
+    )
+
+
 def solve_hydrodynamic_response_3d(
     hydrodynamics: PotentialFlowHydrodynamicsResult3D,
     /,
@@ -481,102 +627,38 @@ def solve_hydrodynamic_response_3d(
         "hydrodynamic_radiation_damping",
     )
 
-    modal_values = (
+    (
+        modal_force_map,
+        modal_enabled,
+        modal_names,
+        modal_size,
+        modal_mass,
+        modal_stiffness,
+        modal_damping,
+        transform,
+        dry_mass,
+        dry_damping,
+        total_restoring,
+    ) = _prepare_response_modal_blocks(
+        hydrodynamics,
+        rigid_names,
+        frame,
+        units,
+        reference,
         structural_modal_mass,
         structural_modal_stiffness,
         structural_modal_damping,
         modal_force_map,
+        physical_mass,
+        external,
+        hydrostatic,
+        mooring,
+        symmetry_limit,
+        passivity_limit,
+        matrix_names,
+        transpose_defects,
+        hermitian_defects,
     )
-    modal_enabled = all(value is not None for value in modal_values)
-    if any(value is not None for value in modal_values) and not modal_enabled:
-        raise ValueError(
-            (
-                "Modal mass, stiffness, damping, and modal_force_map must be supplied together."
-            )
-        )
-
-    if (
-        structural_modal_mass is not None
-        and structural_modal_stiffness is not None
-        and structural_modal_damping is not None
-        and modal_force_map is not None
-    ):
-        if not isinstance(modal_force_map, WetSurfaceModalGeneralizedForceMap3D):
-            raise TypeError(
-                "modal_force_map must be WetSurfaceModalGeneralizedForceMap3D."
-            )
-        if modal_force_map.source_mode_names != rigid_names:
-            raise ValueError("Modal-map hydrodynamic mode IDs do not match the result.")
-        if modal_force_map.geometry_id != hydrodynamics.geometry_id:
-            raise ValueError("Modal-map and hydrodynamic geometry IDs do not match.")
-        if modal_force_map.frame_id != frame:
-            raise ValueError("Modal-map and response frame IDs do not match.")
-        if modal_force_map.unit_system_id != units:
-            raise ValueError("Modal-map and response unit-system IDs do not match.")
-        if modal_force_map.reference_point_id != reference:
-            raise ValueError("Modal-map and response reference-point IDs do not match.")
-        if modal_force_map.time_convention != _TIME_CONVENTION:
-            raise ValueError("Modal-map time convention is unsupported.")
-        modal_names = modal_force_map.modal_names
-        modal_size = len(modal_names)
-
-        def checked_modal(value: ArrayLike, name: str) -> tuple[Array, float]:
-            matrix, transpose_defect, hermitian_defect, minimum = _checked_matrix(
-                value, modal_size, name, symmetry_limit
-            )
-            matrix_names.append(name)
-            transpose_defects.append(transpose_defect)
-            hermitian_defects.append(hermitian_defect)
-            return matrix, minimum
-
-        modal_mass, minimum_modal_mass = checked_modal(
-            structural_modal_mass, "structural_modal_mass"
-        )
-        modal_stiffness, minimum_modal_stiffness = checked_modal(
-            structural_modal_stiffness, "structural_modal_stiffness"
-        )
-        modal_damping, minimum_modal_damping = checked_modal(
-            structural_modal_damping, "structural_modal_damping"
-        )
-        _require_positive_definite(
-            minimum_modal_mass,
-            modal_mass,
-            passivity_limit,
-            "structural_modal_mass",
-        )
-        _require_positive_semidefinite(
-            minimum_modal_stiffness,
-            modal_stiffness,
-            passivity_limit,
-            "structural_modal_stiffness",
-        )
-        _require_positive_semidefinite(
-            minimum_modal_damping,
-            modal_damping,
-            passivity_limit,
-            "structural_modal_damping",
-        )
-        transform = jnp.concatenate(
-            (
-                jnp.eye(rigid_size, dtype=jnp.complex128),
-                jnp.conj(modal_force_map.matrix.T),
-            ),
-            axis=1,
-        )
-        dry_mass = _block_diagonal(physical_mass, modal_mass)
-        dry_damping = _block_diagonal(external, modal_damping)
-        total_restoring = _block_diagonal(hydrostatic + mooring, modal_stiffness)
-    else:
-        modal_force_map = None
-        modal_names = ()
-        modal_size = 0
-        modal_mass = jnp.zeros((0, 0), dtype=jnp.complex128)
-        modal_stiffness = jnp.zeros((0, 0), dtype=jnp.complex128)
-        modal_damping = jnp.zeros((0, 0), dtype=jnp.complex128)
-        transform = jnp.eye(rigid_size, dtype=jnp.complex128)
-        dry_mass = physical_mass
-        dry_damping = external
-        total_restoring = hydrostatic + mooring
 
     transform_adjoint = jnp.conj(transform.T)
     generalized_added_mass = transform_adjoint @ added_mass @ transform

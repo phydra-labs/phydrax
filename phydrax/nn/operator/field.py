@@ -247,6 +247,18 @@ class OperatorFieldSpec(StrictModule):
     def is_target(self) -> bool:
         return self.role in ("target", "both")
 
+    def _source_binding(self) -> str:
+        if self.source_name is None:
+            raise ValueError(f"Operator field {self.name!r} has no source binding.")
+        return self.source_name
+
+    def _target_binding(self) -> tuple[str, OperatorOutputSpec]:
+        if self.query_name is None or self.output_spec is None:
+            raise ValueError(
+                f"Operator field {self.name!r} has no complete query/output target binding."
+            )
+        return self.query_name, self.output_spec
+
     @property
     def is_classification(self) -> bool:
         return (

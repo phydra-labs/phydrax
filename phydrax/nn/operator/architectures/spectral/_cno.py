@@ -611,7 +611,10 @@ class _CNOBlock(StrictModule):
         branch = self.first.dependency_support().sequential(
             self.second.dependency_support()
         )
-        assert branch.dimension is not None
+        if branch.dimension is None:
+            raise RuntimeError(
+                "An anti-aliased CNO branch must have a dependency dimension."
+            )
         return branch.parallel(OperatorDependencySupport.pointwise(branch.dimension))
 
 

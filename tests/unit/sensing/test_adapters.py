@@ -170,7 +170,7 @@ def test_normalized_ros_contracts() -> None:
     assert angular.metadata["ros_frame_id"] == "sensor"
 
 
-def test_adapters_scenario_1() -> None:
+def test_e57_collection_preserves_scan_pose_invalidity_and_image_links() -> None:
     reference = _manifest()
     contract = phx.SpatialCoordinateContract(
         phx.units.METER,
@@ -245,6 +245,9 @@ def test_adapters_scenario_1() -> None:
     assert result.scans[0].image_asset_ids == (anchor.asset_id,)
     # ty: ignore[not-subscriptable]
     assert not result.scans[0].points.support.active_mask[1]
+
+
+def test_fmcw_and_sonar_signal_profiles_preserve_acquisition_axes() -> None:
     radar_contract = phx.SpatialCoordinateContract(
         phx.units.METER,
         coordinate_system="cartesian",
@@ -313,6 +316,9 @@ def test_adapters_scenario_1() -> None:
     image = plan.evaluate(waveforms)
     assert image.image.shape == (1,)
     assert bool(image.successful)
+
+
+def test_sensing_plans_refuse_invalid_physical_and_capacity_contracts() -> None:
     contract = phx.SpatialCoordinateContract(
         phx.units.METER,
         coordinate_system="cartesian",

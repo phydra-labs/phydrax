@@ -22,7 +22,7 @@ from phydrax.control.stochastic._multiplicative_lq import (
 from phydrax.dynamics import TimeGrid
 
 
-def test_games_multiplicative_lq_scenario_1() -> None:
+def test_correlated_noise_rows_match_direct_two_player_stationarity_system() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     a = 1.1
     b = np.asarray([0.8, -0.4])
@@ -90,6 +90,9 @@ def test_games_multiplicative_lq_scenario_1() -> None:
         )
     assert result.diagnostics.maximum_stationarity_residual < 1e-12
     assert result.diagnostics.maximum_bellman_residual < 1e-12
+
+
+def test_control_noise_dtpd_term_changes_coupled_nash_answer() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     a = jnp.ones((1, 1, 1))
     b = jnp.asarray([[[1.0, 0.5]]])
@@ -132,6 +135,9 @@ def test_games_multiplicative_lq_scenario_1() -> None:
         with_control_noise.diagnostics.own_control_minimum_eigenvalues,
         no_control_noise.diagnostics.own_control_minimum_eigenvalues,
     )
+
+
+def test_zero_noise_reduces_to_exact_deterministic_feedback_nash() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     horizon = 2
     a = jnp.asarray([[[1.0]], [[0.9]]])
@@ -200,7 +206,7 @@ def test_games_multiplicative_lq_scenario_1() -> None:
     np.testing.assert_array_equal(stochastic.trace_increments, jnp.zeros((2, horizon)))
 
 
-def test_games_multiplicative_lq_scenario_2() -> None:
+def test_one_player_game_matches_multiplicative_lq_control() -> None:
     partition = PlayerControlPartition(("controller",), (1,))
     horizon = 2
     a = jnp.asarray([[[1.0]], [[0.9]]])
@@ -263,6 +269,9 @@ def test_games_multiplicative_lq_scenario_2() -> None:
     np.testing.assert_allclose(game.values[0].linear, control.value.linear)
     np.testing.assert_allclose(game.values[0].constants, control.value.constants)
     np.testing.assert_allclose(game.trace_increments[0], control.trace_increments)
+
+
+def test_additive_noise_trace_evidence_keeps_player_and_time_axes() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     noise_bias = jnp.asarray([[[0.2], [-0.1]]])
     gamma = jnp.asarray([[[1.0, 0.4], [0.4, 0.5]]])
@@ -286,6 +295,11 @@ def test_games_multiplicative_lq_scenario_2() -> None:
     np.testing.assert_allclose(result.trace_increments[:, 0], expected)
     np.testing.assert_allclose(result.values[0].constants, [expected[0], 0.0])
     np.testing.assert_allclose(result.values[1].constants, [expected[1], 0.0])
+
+
+def test_jitted_cases_report_covariance_curvature_rank_condition_and_nonfinite_failures() -> (
+    None
+):
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     cases = 7
     a = jnp.ones((cases, 1, 1, 1)).at[3, 0, 0, 0].set(jnp.nan)

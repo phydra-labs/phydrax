@@ -86,7 +86,7 @@ def _map(
     )
 
 
-def test_beamlets_scenario_1() -> None:
+def test_moving_beamlet_frames_are_deterministic_and_right_handed() -> None:
     # ty: ignore[invalid-argument-type]
     first = deterministic_beamlet_frame((0.0, 0.0, 0.0), (0.0, 0.0, 1.0))
     # ty: ignore[invalid-argument-type]
@@ -111,6 +111,9 @@ def test_beamlets_scenario_1() -> None:
         1.0,
         atol=2e-6,
     )
+
+
+def test_fundamental_beamlet_reconstructs_analytic_gaussian() -> None:
     state = gaussian_beamlets_at_waist(
         _ray(),
         # ty: ignore[invalid-argument-type]
@@ -132,6 +135,9 @@ def test_beamlets_scenario_1() -> None:
     np.testing.assert_allclose(result.field.values, expected, rtol=2e-5, atol=2e-6)
     assert int(result.evidence.tile_count) > 1
     assert bool(result.successful)
+
+
+def test_astigmatic_waist_rotation_rotates_complex_curvature() -> None:
     angle = jnp.pi / 4.0
     wavenumber = 5.0
     state = gaussian_beamlets_at_waist(
@@ -157,7 +163,7 @@ def test_beamlets_scenario_1() -> None:
     assert bool(curvature.successful)
 
 
-def test_beamlets_scenario_2() -> None:
+def test_symplectic_transport_preserves_lagrange_invariant() -> None:
     input_frame = _frame()
     distance = 0.75
     output_frame = _frame(z=distance)
@@ -194,6 +200,9 @@ def test_beamlets_scenario_2() -> None:
     )
     assert float(transported.evidence.symplectic_error) < 1e-6
     assert bool(transported.successful)
+
+
+def test_certified_coupled_resonator_mode_survives_beamlet_round_trip() -> None:
     frame = _frame()
     phases = jnp.asarray((0.31, 0.67))
     curvature_axes = jnp.asarray((1.35, 0.72))
@@ -258,6 +267,9 @@ def test_beamlets_scenario_2() -> None:
         rtol=2e-7,
         atol=2e-8,
     )
+
+
+def test_uncertified_resonator_mode_cannot_seed_a_beamlet() -> None:
     frame = _frame()
     unstable_map = _map(
         jnp.diag(jnp.asarray((1.4, 1.2, 1.0 / 1.4, 1.0 / 1.2))),
@@ -283,7 +295,7 @@ def test_beamlets_scenario_2() -> None:
         jax.block_until_ready(state.lagrangian_state)
 
 
-def test_beamlets_scenario_3() -> None:
+def test_free_space_transport_reconstructs_complex_gaussian_field() -> None:
     distance = 0.8
     waist_radius = 0.65
     medium_wavenumber = 6.0
@@ -336,6 +348,9 @@ def test_beamlets_scenario_3() -> None:
     np.testing.assert_allclose(result.field.values, expected, rtol=2e-5, atol=2e-6)
     assert bool(transported.successful)
     assert bool(result.successful)
+
+
+def test_transport_exposes_topology_and_caustic_failures() -> None:
     frame = _frame()
     state = gaussian_beamlets_at_waist(
         _ray(),
@@ -379,6 +394,9 @@ def test_beamlets_scenario_3() -> None:
     assert int(caustic.evidence.status) == int(BeamletStatus.CAUSTIC)
     assert not bool(mismatch.successful)
     assert not bool(caustic.successful)
+
+
+def test_nine_ray_qualification_reports_centered_second_order_convergence() -> None:
     qualification = qualify_nine_ray_differential_map(
         _map(jnp.eye(4), _frame(), _frame()),
         _nine_ray_samples(0.1),

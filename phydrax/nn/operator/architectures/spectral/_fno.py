@@ -284,11 +284,15 @@ class SpectralConvND(StrictModule):
     def _dense_weight(self, corner: int, modes: tuple[int, ...], /) -> Array:
         mode_slices = tuple(slice(0, mode) for mode in modes)
         if self.factorization == "dense":
-            assert self.weight is not None
+            if self.weight is None:
+                raise RuntimeError("Dense spectral convolution requires its weight.")
             return self.weight[(corner, slice(None), slice(None), *mode_slices)]
 
         if self.factorization == "cp":
-            assert self.factor_in is not None and self.factor_out is not None
+            if self.factor_in is None or self.factor_out is None:
+                raise RuntimeError(
+                    "CP spectral convolution requires both channel factors."
+                )
             in_factor = self.factor_in[corner]
             out_factor = self.factor_out[corner]
             weight = in_factor.reshape(
@@ -311,9 +315,10 @@ class SpectralConvND(StrictModule):
                 weight = weight * factor[corner, :mode].reshape(factor_shape)
             return jnp.sum(weight, axis=-1)
 
-        assert self.factor_in is not None
-        assert self.factor_out is not None
-        assert self.core is not None
+        if self.factor_in is None or self.factor_out is None or self.core is None:
+            raise RuntimeError(
+                "Tucker spectral convolution requires channel factors and its core."
+            )
         core = self.core[(corner, slice(None), slice(None), *mode_slices)]
         letters = ascii_lowercase[: len(modes)]
         return ein.contract(

@@ -39,7 +39,9 @@ def _embedding_loss(model: Any) -> Any:
     return jnp.sum(coefficients[:, None] * jnp.square(model.embedding))
 
 
-def test_stochastic_embeddings_scenario_1() -> None:
+def test_tsne_requires_explicit_key_is_deterministic_and_is_exactly_transductive() -> (
+    None
+):
     features = _features()
     recipe = TSNERecipe(
         2,
@@ -102,6 +104,9 @@ def test_stochastic_embeddings_scenario_1() -> None:
             learning_rate=0.1,
             max_samples=6,
         ).fit_batch(MLBatch(features), key=key)
+
+
+def test_tsne_jitted_fit_and_case_key_splitting_preserve_case_sample_axes() -> None:
     base = _features()
     features = jnp.stack((base, 1.1 * base), axis=0)
     targets = jnp.stack(
@@ -137,6 +142,9 @@ def test_stochastic_embeddings_scenario_1() -> None:
     assert result.diagnostics.objective.shape == (2,)
     assert result.diagnostics.residual.shape == (2,)
     assert compiled_embedding.shape == (2, 7, 1)
+
+
+def test_fuzzy_graph_embedding_key_transform_jit_vmap_and_gradient_surfaces() -> None:
     features = _features()
     weights = jnp.array([1.0, 1.3, 0.9, 1.5, 1.1, 0.8, 1.2])
     recipe = FuzzyGraphEmbeddingRecipe(
@@ -207,6 +215,9 @@ def test_stochastic_embeddings_scenario_1() -> None:
             iterations=2,
             max_samples=6,
         ).fit_batch(MLBatch(features), key=key)
+
+
+def test_stochastic_embeddings_return_insufficient_data_status_for_masked_cases() -> None:
     features = _features()
     mask = jnp.array([True, True, False, False, False, False, False])
     key = jax.random.key(51)

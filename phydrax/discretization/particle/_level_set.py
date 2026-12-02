@@ -191,16 +191,22 @@ def _prepare_subgrid_sdf_quadrature(
         lower[a] + (np.arange(quad_dims[a], dtype=np.float64) + 0.5) * spacing[a]
         for a in range(3)
     ]
-    gx, gy, gz = np.meshgrid(axes[0], axes[1], axes[2], indexing="ij")
-    centers = np.stack((gx, gy, gz), axis=-1).reshape((-1, 3))
+    # Retain the published coordinate bank once; broadcasting the axes avoids
+    # three additional dense coordinate grids and a list of per-tile results.
+    center_grid = np.empty((*quad_dims, 3), dtype=np.float64)
+    for axis, coordinates in enumerate(axes):
+        shape = [1, 1, 1]
+        shape[axis] = coordinates.size
+        center_grid[..., axis] = coordinates.reshape(shape)
+    centers = center_grid.reshape(-1, 3)
     chunk = samples.plan.batch_size
-    chunks: list[np.ndarray] = []
+    values = np.empty(centers.shape[0], dtype=np.float64)
     for start in range(0, centers.shape[0], chunk):
+        stop = min(start + chunk, centers.shape[0])
         res = sample_quantized_subgrid_sdf(
-            samples, jnp.asarray(centers[start : start + chunk], dtype=jnp.float64)
+            samples, jnp.asarray(centers[start:stop], dtype=jnp.float64)
         )
-        chunks.append(np.asarray(res.distance, dtype=np.float64))
-    values = np.concatenate(chunks, axis=0)
+        values[start:stop] = np.asarray(res.distance, dtype=np.float64)
     if np.any(~np.isfinite(values)):
         raise ValueError("Quantized subgrid SDF samples must be finite.")
     voxel_volume = float(np.prod(spacing))
@@ -209,8 +215,9 @@ def _prepare_subgrid_sdf_quadrature(
     if count == 0:
         raise ValueError("Level-set template has no resolved interior volume.")
     volume = count * voxel_volume
-    center = np.mean(centers[inside], axis=0)
-    offsets = centers[inside] - center
+    offsets = centers[inside]
+    center = np.mean(offsets, axis=0)
+    offsets -= center
     inertia = (
         np.eye(3) * np.mean(np.sum(offsets**2, axis=1)) - offsets.T @ offsets / count
     )

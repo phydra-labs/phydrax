@@ -221,7 +221,7 @@ def _binding(*, two: Any = False, prior_sigma: Any = 0.02) -> Any:
     )
 
 
-def test_semiconductor_calibration_scenario_1() -> None:
+def test_semiconductor_calibration_rejects_holdout_leakage() -> None:
     for axis in ["lot", "wafer", "die", "structure", "condition"]:
         train = _case("train")
         heldout = _case("renamed-heldout", (0.2, 0.4, 0.6), die="train")
@@ -252,6 +252,9 @@ def test_semiconductor_calibration_scenario_1() -> None:
             heldout = SemiconductorMeasurementCase(**values)
         with pytest.raises(ValueError, match="leakage"):
             _campaign(train, heldout, axes=(axis,))
+
+
+def test_semiconductor_calibration_uses_bound_sensitivity_problem() -> None:
     train = _case("training", (0.2, 0.2), rho=0.5, deembed=1e-7, control_error=1e-3)
     campaign = _campaign(train)
     prepared = prepare_semiconductor_calibration(campaign, _binding(), _current)
@@ -361,7 +364,7 @@ def test_unresolved_native_forward_preserves_rejected_evidence_and_stops_inferen
     )
 
 
-def test_semiconductor_calibration_scenario_2() -> None:
+def test_an_unresolved_likelihood_point_is_not_given_zero_probability() -> None:
     initial = jnp.asarray([1e-25])
     binding = SemiconductorParameterBinding(
         ParameterSpace(initial, log_prior=lambda p: -0.5 * jnp.sum((p / 0.1) ** 2)),
@@ -379,11 +382,17 @@ def test_semiconductor_calibration_scenario_2() -> None:
         RuntimeError, match="Numerically unresolved semiconductor forward"
     ):
         prepared.posterior.log_likelihood(jnp.asarray([0.1])).block_until_ready()
+
+
+def test_physical_prior_exclusion_is_not_numerical_failure() -> None:
     prepared = prepare_semiconductor_calibration(_campaign(), _binding(), _current)
     inadmissible = evaluate_semiconductor_forward(prepared, jnp.asarray([-0.1]))
     assert inadmissible.status == "physical-inadmissible"
     assert not inadmissible.cases
     assert float(prepared.posterior.log_likelihood(jnp.asarray([-0.1]))) == -math.inf
+
+
+def test_prior_curvature_cannot_identify_two_indistinguishable_mobilities() -> None:
     campaign = _campaign()
     weak = prepare_semiconductor_calibration(
         campaign, _binding(two=True, prior_sigma=0.2), _current

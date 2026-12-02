@@ -181,7 +181,7 @@ def test_function_participant_uses_explicit_equal_spaces_and_true_efforts() -> N
         )
 
 
-def test_articulated_contact_scenario_1() -> None:
+def test_distinct_configuration_and_tangent_spaces_validate_velocity_and_effort() -> None:
     participant, configuration, velocity, _, _, _ = _articulated_case()
     world_velocity = participant.velocities(configuration, velocity)
     surface_effort = jnp.asarray(((0.0, 2.0),), dtype=jnp.float64)
@@ -194,6 +194,9 @@ def test_articulated_contact_scenario_1() -> None:
     assert bool(evidence.valid)
     with pytest.raises(ValueError, match="Vector must have shape"):
         participant.velocities(configuration, jnp.zeros((1,), dtype=jnp.float64))
+
+
+def test_delassus_composition_matches_dense_g_minv_g_dual_transpose() -> None:
     participant, configuration, _, kinematics, _, inverse_mass = _articulated_case()
     velocity_operator = build_contact_velocity_operator(
         participant, configuration, kinematics
@@ -216,6 +219,11 @@ def test_articulated_contact_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="contact tangent dual to its tangent"):
         build_delassus_operator(velocity_operator, wrong_inverse_mass)
+
+
+def test_frictionless_articulated_impact_applies_constrained_generalized_impulse() -> (
+    None
+):
     participant, configuration, free, kinematics, materials, inverse_mass = (
         _articulated_case()
     )
@@ -268,17 +276,13 @@ def test_matrix_free_inverse_mass_requires_explicit_bounded_certification() -> N
     arguments = (participant, configuration, free, kinematics, materials)
 
     with pytest.raises(ValueError, match="explicit bounded"):
-        prepare_articulated_contact(
-            *arguments, matrix_free, certificate=_CERTIFICATE
-        )
+        prepare_articulated_contact(*arguments, matrix_free, certificate=_CERTIFICATE)
     with pytest.raises(phx.linalg.LinearCapabilityError):
         prepare_articulated_contact(
             *arguments,
             matrix_free,
             certificate=_CERTIFICATE,
-            inverse_mass_materialization=phx.linalg.MaterializationPolicy(
-                max_entries=1
-            ),
+            inverse_mass_materialization=phx.linalg.MaterializationPolicy(max_entries=1),
         )
     bounded = prepare_articulated_contact(
         *arguments,
@@ -307,7 +311,9 @@ def test_matrix_free_inverse_mass_requires_explicit_bounded_certification() -> N
         )
 
 
-def test_articulated_contact_scenario_2() -> None:
+def test_articulated_contact_preparation_marks_incomplete_material_and_keeps_free_velocity() -> (
+    None
+):
     for material_id in (-1, 1):
         participant, configuration, free, kinematics, materials, inverse_mass = (
             _articulated_case()
@@ -333,6 +339,11 @@ def test_articulated_contact_scenario_2() -> None:
         assert bool(result.evidence.fail_closed)
         np.testing.assert_array_equal(result.impulse, jnp.zeros_like(result.impulse))
         np.testing.assert_array_equal(result.post_velocity, free)
+
+
+def test_articulated_contact_cone_refuses_incomplete_material_certificate_without_impulse() -> (
+    None
+):
     participant, configuration, free, kinematics, materials, inverse_mass = (
         _articulated_case()
     )
@@ -357,6 +368,9 @@ def test_articulated_contact_scenario_2() -> None:
     assert not bool(result.evidence.successful)
     np.testing.assert_array_equal(result.impulse, jnp.zeros_like(result.impulse))
     np.testing.assert_array_equal(result.post_velocity, free)
+
+
+def test_articulated_contact_complete_material_certifies_zero_impulse() -> None:
     participant, configuration, free, kinematics, materials, inverse_mass = (
         _articulated_case()
     )
@@ -388,7 +402,7 @@ def test_articulated_contact_scenario_2() -> None:
     np.testing.assert_array_equal(result.post_velocity, free)
 
 
-def test_articulated_contact_scenario_3() -> None:
+def test_articulated_contact_rejects_indefinite_delassus_and_rolls_back() -> None:
     participant, configuration, free, kinematics, materials, _ = _articulated_case()
     inverse_mass = phx.linalg.DenseLinearOperator(
         jnp.asarray(((-0.5, 0.0), (0.0, 0.0)), dtype=jnp.float64),
@@ -421,6 +435,9 @@ def test_articulated_contact_scenario_3() -> None:
     assert bool(result.evidence.fail_closed)
     np.testing.assert_array_equal(result.impulse, jnp.zeros_like(result.impulse))
     np.testing.assert_array_equal(result.post_velocity, free)
+
+
+def test_articulated_contact_rejects_stale_cone_numeric_revision() -> None:
     participant, configuration, free, kinematics, materials, inverse_mass = (
         _articulated_case()
     )
@@ -447,6 +464,9 @@ def test_articulated_contact_scenario_3() -> None:
     assert bool(result.evidence.fail_closed)
     np.testing.assert_array_equal(result.impulse, jnp.zeros_like(result.impulse))
     np.testing.assert_array_equal(result.post_velocity, free)
+
+
+def test_signorini_and_coulomb_share_static_and_sliding_contact_law() -> None:
     sticking = phx.applications.contact.solve_contact_cone(
         _single_contact_program(0.2, static_friction=0.5, dynamic_friction=0.3)
     )

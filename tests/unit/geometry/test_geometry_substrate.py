@@ -40,7 +40,7 @@ def test_design_state_updates_preserve_schema_and_tree_structure() -> None:
     assert evaluate(jnp.array([2.0, 0.0, 0.0])) == pytest.approx(0.0)
 
 
-def test_geometry_substrate_scenario_1() -> None:
+def test_field_certificates_propagate_through_translation_and_sharp_union() -> None:
     left = phx.geometry.Sphere(
         (0.0, 0.0, 0.0),
         1.0,
@@ -68,6 +68,9 @@ def test_geometry_substrate_scenario_1() -> None:
     assert union.contains(jnp.array([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]])).all()
     with pytest.raises(NotImplementedError, match="signed_distance"):
         union.signed_distance(jnp.array([0.0, 0.0, 0.0]))
+
+
+def test_analytic_domains_have_exact_measures_queries_and_fixed_shape_samples() -> None:
     circle = phx.domain.GeometryDomain(phx.geometry.Circle((1.0, -1.0), 2.0).compile())
     sphere = phx.domain.GeometryDomain(
         phx.geometry.Sphere((0.0, 0.0, 0.0), 2.0).compile()
@@ -89,6 +92,9 @@ def test_geometry_substrate_scenario_1() -> None:
     box_boundary = box.sample_boundary(128, key=key)
     assert box_boundary.shape == (128, 3)
     assert jnp.all(box._on_boundary(box_boundary))
+
+
+def test_triangle_mesh_query_index_returns_closest_features_and_surface_atlas() -> None:
     mesh = phx.geometry.TriangleMesh(
         vertices=jnp.array(
             [

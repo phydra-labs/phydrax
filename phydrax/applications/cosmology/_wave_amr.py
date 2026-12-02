@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from math import isfinite, pi, prod
-from typing import Any
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax
@@ -56,6 +56,7 @@ from ...linalg import (
     TolerancePolicy,
 )
 from ...solver._distributed_wave_amr import (
+    DistributedWaveAMRObservables,
     DistributedWaveAMRResult,
     DistributedWaveAMRState,
     DistributedWaveAMRTopologyTransferResult,
@@ -75,6 +76,20 @@ from ._wave_boundaries import (
     PeriodicWaveBoundaryDescriptor,
     WaveBoundaryDescriptor,
 )
+
+
+class _WavePhaseGeometry(NamedTuple):
+    source_centers: np.ndarray
+    target_centers: np.ndarray
+    lengths: np.ndarray
+    neighbor_plus: np.ndarray
+    neighbor_minus: np.ndarray
+    source_rows: tuple[np.ndarray, np.ndarray, np.ndarray]
+    target_rows: tuple[np.ndarray, np.ndarray, np.ndarray]
+    target_row_leaf: tuple[bool, ...]
+    leaf_storage_rows: np.ndarray
+    nearest: np.ndarray
+    target_displacement: np.ndarray
 
 
 class WaveAMRPhysicsPlan(StrictModule, NonTrainableState):
@@ -1247,95 +1262,11 @@ class PreparedWaveAMR(StrictModule, NonTrainableState):
             result.append(bounds[:, 0] + (global_index + 0.5) * spacing)
         return np.asarray(result)
 
-    @checked
-    def transition(
+    def _phase_remap_geometry(
         self,
-        state: WaveAMRState,
-        proposal: WaveAMRTopologyProposal,
-        /,
-    ) -> WaveAMRTransitionResult:
-        """Phase-aware probability transfer with current/winding rejection."""
-        checked = self._validate_state(state)
-        if not bool(np.asarray(checked.accepted_boundary)):
-            raise ValueError("Wave AMR regrid requires an accepted-boundary state.")
-        if (
-            not proposal.accepted_boundary
-            or proposal.source_prepared_id != self.prepared_id
-            or proposal.source_epoch_id != self.topology.epoch.epoch_id
-            or proposal.source_topology_id != self.topology.topology_id
-        ):
-            raise ValueError(
-                "Wave AMR proposal does not bind this accepted source prepared epoch."
-            )
-        if not proposal.successful or not proposal.compilation.status.successful:
-            raise ValueError("Cannot transition an unsuccessful Wave AMR proposal.")
-        adaptivity = self.plan.adaptivity
-        # Bound proposals come only from propose_topology, which requires adaptivity.
-        if not (adaptivity is not None):
-            raise RuntimeError("Internal invariant failed: adaptivity is not None.")
-        if not proposal.compilation.status.changed:
-            values = self.layout.bind_state(checked.psi)
-            probability = self.layout.probability(values)
-            current = self._integrated_current(values)
-            winding = self._phase_winding(values)
-            nodes = self._leaf_node_count(values, adaptivity)
-            vortices = self._leaf_vortex_count(values)
-            evidence = WaveAMRTransferEvidence(
-                probability,
-                probability,
-                jnp.asarray(0.0),
-                current,
-                current,
-                jnp.asarray(0.0),
-                jnp.asarray(0.0),
-                winding,
-                winding,
-                jnp.asarray(0.0),
-                jnp.asarray(0.0),
-                nodes,
-                nodes,
-                vortices,
-                vortices,
-                jnp.asarray(True),
-                jnp.asarray(True),
-                jnp.asarray(True),
-                jnp.asarray(True),
-                jnp.asarray(True),
-                canonical_fingerprint(
-                    {
-                        "kind": "wave-amr-unchanged-transition",
-                        "proposal": proposal.proposal_id,
-                    }
-                ),
-            )
-            return WaveAMRTransitionResult(
-                checked,
-                checked,
-                self,
-                self,
-                evidence,
-                jnp.asarray(True),
-                jnp.asarray(False),
-                proposal.proposal_id,
-            )
-        target = proposal.compilation.topology
-        target_prepared = self.plan.prepare(self.physics, target, self.background)
-        source_values = self.layout.bind_state(checked.psi)
-        density_state = BlockHierarchyState(
-            self.topology,
-            tuple(
-                BlockLevelState(level.plan, level.metadata, jnp.abs(level.values) ** 2)
-                for level in checked.psi.levels
-            ),
-        )
-        density_transfer = self.fd_hierarchy.field_transition(
-            self.topology,
-            target,
-            "wave-probability-density",
-            dtype=self.real_dtype,
-        )
-        phase_routes = density_transfer
-        density_result = density_transfer.apply(density_state)
+        phase_routes: BlockFieldTopologyTransition,
+        target_prepared: PreparedWaveAMR,
+    ) -> _WavePhaseGeometry:
         source_centers = self._cell_centers(phase_routes, source=True)
         target_centers = self._cell_centers(phase_routes, source=False)
         bounds = np.asarray(
@@ -1428,6 +1359,243 @@ class PreparedWaveAMR(StrictModule, NonTrainableState):
             )
         target_displacement = target_centers - source_centers[nearest]
         target_displacement -= np.round(target_displacement / lengths) * lengths
+        return _WavePhaseGeometry(
+            source_centers,
+            target_centers,
+            lengths,
+            neighbor_plus,
+            neighbor_minus,
+            (source_levels_host, source_slots_host, source_local_host),
+            (target_levels_host, target_slots_host, target_local_host),
+            target_row_leaf,
+            leaf_storage_rows,
+            nearest,
+            target_displacement,
+        )
+
+    @checked
+    def transition(
+        self,
+        state: WaveAMRState,
+        proposal: WaveAMRTopologyProposal,
+        /,
+    ) -> WaveAMRTransitionResult:
+        """Phase-aware probability transfer with current/winding rejection."""
+        checked = self._validate_state(state)
+        if not bool(np.asarray(checked.accepted_boundary)):
+            raise ValueError("Wave AMR regrid requires an accepted-boundary state.")
+        if (
+            not proposal.accepted_boundary
+            or proposal.source_prepared_id != self.prepared_id
+            or proposal.source_epoch_id != self.topology.epoch.epoch_id
+            or proposal.source_topology_id != self.topology.topology_id
+        ):
+            raise ValueError(
+                "Wave AMR proposal does not bind this accepted source prepared epoch."
+            )
+        if not proposal.successful or not proposal.compilation.status.successful:
+            raise ValueError("Cannot transition an unsuccessful Wave AMR proposal.")
+        adaptivity = self.plan.adaptivity
+        # Bound proposals come only from propose_topology, which requires adaptivity.
+        if not (adaptivity is not None):
+            raise RuntimeError("Internal invariant failed: adaptivity is not None.")
+        if not proposal.compilation.status.changed:
+            values = self.layout.bind_state(checked.psi)
+            probability = self.layout.probability(values)
+            current = self._integrated_current(values)
+            winding = self._phase_winding(values)
+            nodes = self._leaf_node_count(values, adaptivity)
+            vortices = self._leaf_vortex_count(values)
+            evidence = WaveAMRTransferEvidence(
+                probability,
+                probability,
+                jnp.asarray(0.0),
+                current,
+                current,
+                jnp.asarray(0.0),
+                jnp.asarray(0.0),
+                winding,
+                winding,
+                jnp.asarray(0.0),
+                jnp.asarray(0.0),
+                nodes,
+                nodes,
+                vortices,
+                vortices,
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                jnp.asarray(True),
+                canonical_fingerprint(
+                    {
+                        "kind": "wave-amr-unchanged-transition",
+                        "proposal": proposal.proposal_id,
+                    }
+                ),
+            )
+            return WaveAMRTransitionResult(
+                checked,
+                checked,
+                self,
+                self,
+                evidence,
+                jnp.asarray(True),
+                jnp.asarray(False),
+                proposal.proposal_id,
+            )
+        target = proposal.compilation.topology
+        target_prepared = self.plan.prepare(self.physics, target, self.background)
+        source_values = self.layout.bind_state(checked.psi)
+        (
+            target_arrays_tuple,
+            target_leaf,
+            occupied,
+            target_flat,
+            negative_density,
+            phase_defect,
+            density_successful,
+            transition_id,
+        ) = self._remap_local_phase(checked, target_prepared, source_values, adaptivity)
+        candidate = WaveAMRState(
+            target_prepared._hierarchy(target_arrays_tuple),
+            checked.scale_factor,
+            jnp.asarray(True),
+        )
+        source_probability = self.layout.probability(source_values)
+        target_probability = target_prepared.layout.probability(target_arrays_tuple)
+        probability_defect = (
+            jnp.abs(target_probability - source_probability) / source_probability
+        )
+        source_current = self._integrated_current(source_values)
+        target_current = target_prepared._integrated_current(target_arrays_tuple)
+        source_current_norm = jnp.sqrt(
+            ein.contract("i,i->", source_current, source_current)
+        )
+        current_delta = target_current - source_current
+        current_absolute_defect = jnp.sqrt(
+            ein.contract("i,i->", current_delta, current_delta)
+        )
+        current_defect = jnp.where(
+            source_current_norm > adaptivity.current_absolute_tolerance,
+            current_absolute_defect / source_current_norm,
+            0.0,
+        )
+        source_winding = self._phase_winding(source_values)
+        target_winding = target_prepared._phase_winding(target_arrays_tuple)
+        winding_defect = jnp.max(jnp.abs(target_winding - source_winding))
+        source_nodes = self._leaf_node_count(source_values, adaptivity)
+        target_nodes = jnp.sum(target_leaf & ~occupied).astype(jnp.int32)
+        source_vortices = self._leaf_vortex_count(source_values)
+        target_vortices = target_prepared._leaf_vortex_count(target_arrays_tuple)
+        finite = (
+            ~negative_density
+            & density_successful
+            & jnp.isfinite(probability_defect)
+            & jnp.isfinite(current_defect)
+            & jnp.isfinite(current_absolute_defect)
+            & jnp.all(jnp.isfinite(source_winding))
+            & jnp.all(jnp.isfinite(target_winding))
+            & jnp.isfinite(winding_defect)
+            & jnp.isfinite(phase_defect)
+            & jnp.all(jnp.isfinite(target_flat))
+        )
+        probability_preserved = (
+            probability_defect <= adaptivity.probability_relative_tolerance
+        )
+        current_preserved = jnp.where(
+            source_current_norm > adaptivity.current_absolute_tolerance,
+            current_defect <= adaptivity.current_relative_tolerance,
+            current_absolute_defect <= adaptivity.current_absolute_tolerance,
+        )
+        winding_preserved = (winding_defect <= adaptivity.winding_absolute_tolerance) & (
+            source_vortices == target_vortices
+        )
+        successful = (
+            finite
+            & probability_preserved
+            & current_preserved
+            & winding_preserved
+            & (phase_defect <= adaptivity.phase_defect_tolerance)
+        )
+        evidence = WaveAMRTransferEvidence(
+            source_probability,
+            target_probability,
+            probability_defect,
+            source_current,
+            target_current,
+            current_defect,
+            current_absolute_defect,
+            source_winding,
+            target_winding,
+            winding_defect,
+            phase_defect,
+            source_nodes,
+            target_nodes,
+            source_vortices,
+            target_vortices,
+            finite,
+            probability_preserved,
+            current_preserved,
+            winding_preserved,
+            successful,
+            canonical_fingerprint(
+                {
+                    "kind": "wave-amr-phase-aware-transition",
+                    "proposal": proposal.proposal_id,
+                    "density_transition": transition_id,
+                    "phase_transition": transition_id,
+                    "derivative": "nondifferentiable-topology-event",
+                }
+            ),
+        )
+        committed = candidate if bool(np.asarray(successful)) else checked
+        committed_prepared = target_prepared if bool(np.asarray(successful)) else self
+        return WaveAMRTransitionResult(
+            state=committed,
+            candidate_state=candidate,
+            prepared=committed_prepared,
+            candidate_prepared=target_prepared,
+            evidence=evidence,
+            successful=successful,
+            rolled_back=~successful,
+            proposal_id=proposal.proposal_id,
+        )
+
+    def _remap_local_phase(
+        self,
+        checked: WaveAMRState,
+        target_prepared: PreparedWaveAMR,
+        source_values: tuple[Array, ...],
+        adaptivity: WaveAMRAdaptivityPlan,
+    ) -> tuple[tuple[Array, ...], Array, Array, Array, Array, Array, Array, str]:
+        target = target_prepared.topology
+        density_state = BlockHierarchyState(
+            self.topology,
+            tuple(
+                BlockLevelState(level.plan, level.metadata, jnp.abs(level.values) ** 2)
+                for level in checked.psi.levels
+            ),
+        )
+        phase_routes = self.fd_hierarchy.field_transition(
+            self.topology, target, "wave-probability-density", dtype=self.real_dtype
+        )
+        density_result = phase_routes.apply(density_state)
+        (
+            source_centers,
+            target_centers,
+            lengths,
+            neighbor_plus,
+            neighbor_minus,
+            (source_levels_host, source_slots_host, source_local_host),
+            (target_levels_host, target_slots_host, target_local_host),
+            target_row_leaf,
+            leaf_storage_rows,
+            nearest,
+            target_displacement,
+        ) = self._phase_remap_geometry(phase_routes, target_prepared)
+        dimension = source_centers.shape[1]
+        leaf_relation = phase_routes.leaf_routes.relation
         source_flat = []
         for level, slot, local in zip(
             source_levels_host,
@@ -1584,365 +1752,31 @@ class PreparedWaveAMR(StrictModule, NonTrainableState):
                 .set(target_flat[row])
             )
         target_arrays_tuple = target_prepared.layout.zero_masked(tuple(target_arrays))
-        candidate = WaveAMRState(
-            target_prepared._hierarchy(target_arrays_tuple),
-            checked.scale_factor,
-            jnp.asarray(True),
-        )
-        source_probability = self.layout.probability(source_values)
-        target_probability = target_prepared.layout.probability(target_arrays_tuple)
-        probability_defect = (
-            jnp.abs(target_probability - source_probability) / source_probability
-        )
-        source_current = self._integrated_current(source_values)
-        target_current = target_prepared._integrated_current(target_arrays_tuple)
-        source_current_norm = jnp.sqrt(
-            ein.contract("i,i->", source_current, source_current)
-        )
-        current_delta = target_current - source_current
-        current_absolute_defect = jnp.sqrt(
-            ein.contract("i,i->", current_delta, current_delta)
-        )
-        current_defect = jnp.where(
-            source_current_norm > adaptivity.current_absolute_tolerance,
-            current_absolute_defect / source_current_norm,
-            0.0,
-        )
-        source_winding = self._phase_winding(source_values)
-        target_winding = target_prepared._phase_winding(target_arrays_tuple)
-        winding_defect = jnp.max(jnp.abs(target_winding - source_winding))
-        source_nodes = self._leaf_node_count(source_values, adaptivity)
-        target_nodes = jnp.sum(target_leaf & ~occupied).astype(jnp.int32)
-        source_vortices = self._leaf_vortex_count(source_values)
-        target_vortices = target_prepared._leaf_vortex_count(target_arrays_tuple)
-        finite = (
-            ~negative_density
-            & density_result.successful
-            & jnp.isfinite(probability_defect)
-            & jnp.isfinite(current_defect)
-            & jnp.isfinite(current_absolute_defect)
-            & jnp.all(jnp.isfinite(source_winding))
-            & jnp.all(jnp.isfinite(target_winding))
-            & jnp.isfinite(winding_defect)
-            & jnp.isfinite(phase_defect)
-            & jnp.all(jnp.isfinite(target_flat))
-        )
-        probability_preserved = (
-            probability_defect <= adaptivity.probability_relative_tolerance
-        )
-        current_preserved = jnp.where(
-            source_current_norm > adaptivity.current_absolute_tolerance,
-            current_defect <= adaptivity.current_relative_tolerance,
-            current_absolute_defect <= adaptivity.current_absolute_tolerance,
-        )
-        winding_preserved = (winding_defect <= adaptivity.winding_absolute_tolerance) & (
-            source_vortices == target_vortices
-        )
-        successful = (
-            finite
-            & probability_preserved
-            & current_preserved
-            & winding_preserved
-            & (phase_defect <= adaptivity.phase_defect_tolerance)
-        )
-        evidence = WaveAMRTransferEvidence(
-            source_probability,
-            target_probability,
-            probability_defect,
-            source_current,
-            target_current,
-            current_defect,
-            current_absolute_defect,
-            source_winding,
-            target_winding,
-            winding_defect,
+        return (
+            target_arrays_tuple,
+            target_leaf,
+            occupied,
+            target_flat,
+            negative_density,
             phase_defect,
-            source_nodes,
-            target_nodes,
-            source_vortices,
-            target_vortices,
-            finite,
-            probability_preserved,
-            current_preserved,
-            winding_preserved,
-            successful,
-            canonical_fingerprint(
-                {
-                    "kind": "wave-amr-phase-aware-transition",
-                    "proposal": proposal.proposal_id,
-                    "density_transition": density_transfer.transition_id,
-                    "phase_transition": phase_routes.transition_id,
-                    "derivative": "nondifferentiable-topology-event",
-                }
-            ),
-        )
-        committed = candidate if bool(np.asarray(successful)) else checked
-        committed_prepared = target_prepared if bool(np.asarray(successful)) else self
-        return WaveAMRTransitionResult(
-            state=committed,
-            candidate_state=candidate,
-            prepared=committed_prepared,
-            candidate_prepared=target_prepared,
-            evidence=evidence,
-            successful=successful,
-            rolled_back=~successful,
-            proposal_id=proposal.proposal_id,
+            density_result.successful,
+            phase_routes.transition_id,
         )
 
-    def transition_distributed(
+    def _certify_distributed_phase_transfer(
         self,
-        source: WaveAMRDistributedPreparation,
-        state: DistributedWaveAMRState,
+        source_observables: DistributedWaveAMRObservables,
+        target_observables: DistributedWaveAMRObservables,
+        transfer: DistributedWaveAMRTopologyTransferResult,
+        adaptivity: WaveAMRAdaptivityPlan,
+        capacity: bool,
+        required: int,
+        owner_id: str,
+        density_transition: BlockFieldTopologyTransition,
         proposal: WaveAMRTopologyProposal,
+        source: WaveAMRDistributedPreparation,
         target: WaveAMRDistributedPreparation,
-        /,
-        *,
-        maximum_bytes: int | None = None,
-    ) -> WaveAMRDistributedTransitionResult:
-        """Commit one phase-aware topology successor collectively or roll back."""
-        adaptivity = self.plan.adaptivity
-        if adaptivity is None:
-            raise ValueError("This Wave AMR plan has no adaptive topology policy.")
-        if (
-            not isinstance(source, WaveAMRDistributedPreparation)
-            or not isinstance(target, WaveAMRDistributedPreparation)
-            or source.execution is None
-            or target.execution is None
-            or source.hierarchy is None
-            or target.hierarchy is None
-        ):
-            raise TypeError(
-                "Distributed topology transition requires source and target executions."
-            )
-        checked = source.execution.validate_state(state)
-        if not bool(np.asarray(checked.accepted_boundary)):
-            raise ValueError(
-                "Distributed Wave AMR topology transition requires an accepted boundary."
-            )
-        if (
-            not isinstance(proposal, WaveAMRTopologyProposal)
-            or not proposal.successful
-            or not proposal.compilation.status.successful
-            or not proposal.compilation.status.changed
-            or proposal.source_prepared_id != self.prepared_id
-            or proposal.source_epoch_id != self.topology.epoch.epoch_id
-            or proposal.source_topology_id != self.topology.topology_id
-            or source.source_prepared_id != self.prepared_id
-        ):
-            raise ValueError(
-                "Distributed topology proposal does not bind the accepted source epoch."
-            )
-        target_prepared = self.plan.prepare(
-            self.physics,
-            proposal.compilation.topology,
-            self.background,
-        )
-        if (
-            target.source_prepared_id != target_prepared.prepared_id
-            or target.topology_id != target_prepared.topology.topology_id
-            or not source.executable
-            or not target.executable
-            or not source.admitted
-            or not target.admitted
-        ):
-            raise ValueError(
-                "Distributed topology successor preparation is unavailable or inconsistent."
-            )
-        budget = (
-            min(source.maximum_bytes, target.maximum_bytes)
-            if maximum_bytes is None
-            else int(maximum_bytes)
-        )
-        if budget < 0:
-            raise ValueError("maximum_bytes must be non-negative.")
-        if source.hierarchy.partition.part_count == 1:
-            authority_hierarchy = source.hierarchy.unpack(checked.psi)
-            authority_state = WaveAMRState(
-                authority_hierarchy,
-                checked.scale_factor,
-                checked.accepted_boundary,
-            )
-            required = source.required_bytes + target.required_bytes
-            if required > budget:
-                authority_values = self.layout.bind_state(authority_hierarchy)
-                probability = self.layout.probability(authority_values)
-                current = self._integrated_current(authority_values)
-                winding = self._phase_winding(authority_values)
-                node_count = self._leaf_node_count(authority_values, adaptivity)
-                vortex_count = self._leaf_vortex_count(authority_values)
-                finite = (
-                    jnp.isfinite(probability)
-                    & jnp.all(jnp.isfinite(current))
-                    & jnp.all(jnp.isfinite(winding))
-                )
-                transition_id = canonical_fingerprint(
-                    {
-                        "kind": "single-part-wave-amr-topology-capacity-rejection",
-                        "source": source.preparation_id,
-                        "target": target.preparation_id,
-                        "required_bytes": required,
-                        "maximum_bytes": budget,
-                    }
-                )
-                evidence = WaveAMRTransferEvidence(
-                    probability,
-                    probability,
-                    jnp.asarray(0.0, dtype=self.real_dtype),
-                    current,
-                    current,
-                    jnp.asarray(0.0, dtype=self.real_dtype),
-                    jnp.asarray(0.0, dtype=self.real_dtype),
-                    winding,
-                    winding,
-                    jnp.asarray(0.0, dtype=self.real_dtype),
-                    jnp.asarray(jnp.inf, dtype=self.real_dtype),
-                    node_count,
-                    node_count,
-                    vortex_count,
-                    vortex_count,
-                    finite,
-                    jnp.asarray(True),
-                    jnp.asarray(True),
-                    jnp.asarray(True),
-                    jnp.asarray(False),
-                    transition_id,
-                )
-                transfer = DistributedWaveAMRTopologyTransferResult(
-                    checked,
-                    jnp.asarray(jnp.inf, dtype=self.real_dtype),
-                    jnp.asarray(jnp.inf, dtype=self.real_dtype),
-                    jnp.asarray(False),
-                    jnp.asarray(False),
-                    finite,
-                    jnp.asarray(False),
-                    transition_id,
-                )
-                return WaveAMRDistributedTransitionResult(
-                    checked,
-                    checked,
-                    self,
-                    source,
-                    self,
-                    source,
-                    evidence,
-                    transfer,
-                    jnp.asarray(False),
-                    jnp.asarray(True),
-                    proposal.proposal_id,
-                )
-            authority = self.transition(authority_state, proposal)
-            candidate_values = target.execution.pack_canonical_values(
-                target_prepared.layout.bind_state(authority.candidate_state.psi)
-            )
-            candidate_state = target.execution._bind_unchecked(
-                candidate_values,
-                target.execution._replicate_scalar(
-                    authority.candidate_state.scale_factor,
-                    target_prepared.real_dtype,
-                ),
-                target.execution._replicate_scalar(
-                    authority.candidate_state.accepted_boundary,
-                    bool,
-                ),
-            )
-            successful = authority.successful
-            accepted = bool(np.asarray(successful))
-            transfer = DistributedWaveAMRTopologyTransferResult(
-                candidate_state,
-                authority.evidence.probability_relative_defect,
-                authority.evidence.phase_defect,
-                jnp.asarray(False),
-                jnp.asarray(True),
-                authority.evidence.finite,
-                successful,
-                authority.evidence.transition_id,
-            )
-            return WaveAMRDistributedTransitionResult(
-                candidate_state if accepted else checked,
-                candidate_state,
-                authority.prepared,
-                target if accepted else source,
-                target_prepared,
-                target,
-                authority.evidence,
-                transfer,
-                successful,
-                ~successful,
-                proposal.proposal_id,
-            )
-        density_transition = self.fd_hierarchy.field_transition(
-            self.topology,
-            target_prepared.topology,
-            "wave-probability-density",
-            dtype=self.real_dtype,
-        )
-        owner_estimate = (
-            PreparedDistributedWaveAMRTopologyTransition.estimate_required_bytes(
-                source.execution,
-                target.execution,
-                density_transition,
-            )
-        )
-        required = source.required_bytes + target.required_bytes + owner_estimate
-        capacity = required <= budget
-        owner_id = canonical_fingerprint(
-            {
-                "kind": "distributed-wave-amr-topology-preflight",
-                "source": source.preparation_id,
-                "target": target.preparation_id,
-                "density_transition": density_transition.transition_id,
-                "required_bytes": required,
-                "maximum_bytes": budget,
-                "admitted": capacity,
-            }
-        )
-        source_observables = source.execution.observables(
-            checked,
-            relative_node_floor=adaptivity.relative_node_floor,
-        )
-        if capacity:
-            owner = PreparedDistributedWaveAMRTopologyTransition(
-                source.execution,
-                target.execution,
-                density_transition,
-            )
-            required = (
-                source.required_bytes + target.required_bytes + owner.required_bytes
-            )
-            capacity = required <= budget
-            owner_id = owner.transition_id
-        if capacity:
-            transfer = owner.execute(
-                checked,
-                relative_node_floor=adaptivity.relative_node_floor,
-            )
-        else:
-            transfer = DistributedWaveAMRTopologyTransferResult(
-                checked,
-                jnp.asarray(jnp.inf, dtype=self.real_dtype),
-                jnp.asarray(jnp.inf, dtype=self.real_dtype),
-                jnp.asarray(False),
-                jnp.asarray(False),
-                jnp.asarray(False),
-                jnp.asarray(False),
-                canonical_fingerprint(
-                    {
-                        "kind": "distributed-wave-amr-topology-capacity-rejection",
-                        "source": source.preparation_id,
-                        "target": target.preparation_id,
-                        "preflight": owner_id,
-                        "required_bytes": required,
-                        "maximum_bytes": budget,
-                    }
-                ),
-            )
-        if bool(np.asarray(transfer.successful)):
-            target_observables = target.execution.observables(
-                transfer.candidate,
-                relative_node_floor=adaptivity.relative_node_floor,
-            )
-        else:
-            target_observables = source_observables
+    ) -> WaveAMRTransferEvidence:
         source_probability = source_observables.probability
         target_probability = target_observables.probability
         probability_defect = jnp.abs(target_probability - source_probability) / jnp.where(
@@ -2034,6 +1868,174 @@ class PreparedWaveAMR(StrictModule, NonTrainableState):
             successful,
             transition_id,
         )
+        return evidence
+
+    def transition_distributed(
+        self,
+        source: WaveAMRDistributedPreparation,
+        state: DistributedWaveAMRState,
+        proposal: WaveAMRTopologyProposal,
+        target: WaveAMRDistributedPreparation,
+        /,
+        *,
+        maximum_bytes: int | None = None,
+    ) -> WaveAMRDistributedTransitionResult:
+        """Commit one phase-aware topology successor collectively or roll back."""
+        adaptivity = self.plan.adaptivity
+        if adaptivity is None:
+            raise ValueError("This Wave AMR plan has no adaptive topology policy.")
+        if (
+            not isinstance(source, WaveAMRDistributedPreparation)
+            or not isinstance(target, WaveAMRDistributedPreparation)
+            or source.execution is None
+            or target.execution is None
+            or source.hierarchy is None
+            or target.hierarchy is None
+        ):
+            raise TypeError(
+                "Distributed topology transition requires source and target executions."
+            )
+        checked = source.execution.validate_state(state)
+        if not bool(np.asarray(checked.accepted_boundary)):
+            raise ValueError(
+                "Distributed Wave AMR topology transition requires an accepted boundary."
+            )
+        if (
+            not isinstance(proposal, WaveAMRTopologyProposal)
+            or not proposal.successful
+            or not proposal.compilation.status.successful
+            or not proposal.compilation.status.changed
+            or proposal.source_prepared_id != self.prepared_id
+            or proposal.source_epoch_id != self.topology.epoch.epoch_id
+            or proposal.source_topology_id != self.topology.topology_id
+            or source.source_prepared_id != self.prepared_id
+        ):
+            raise ValueError(
+                "Distributed topology proposal does not bind the accepted source epoch."
+            )
+        target_prepared = self.plan.prepare(
+            self.physics,
+            proposal.compilation.topology,
+            self.background,
+        )
+        if (
+            target.source_prepared_id != target_prepared.prepared_id
+            or target.topology_id != target_prepared.topology.topology_id
+            or not source.executable
+            or not target.executable
+            or not source.admitted
+            or not target.admitted
+        ):
+            raise ValueError(
+                "Distributed topology successor preparation is unavailable or inconsistent."
+            )
+        budget = (
+            min(source.maximum_bytes, target.maximum_bytes)
+            if maximum_bytes is None
+            else int(maximum_bytes)
+        )
+        if budget < 0:
+            raise ValueError("maximum_bytes must be non-negative.")
+        single_part = self._try_single_part_transition(
+            source,
+            source.hierarchy,
+            checked,
+            proposal,
+            target,
+            target.execution,
+            target_prepared,
+            adaptivity,
+            budget,
+        )
+        if single_part is not None:
+            return single_part
+        density_transition = self.fd_hierarchy.field_transition(
+            self.topology,
+            target_prepared.topology,
+            "wave-probability-density",
+            dtype=self.real_dtype,
+        )
+        owner_estimate = (
+            PreparedDistributedWaveAMRTopologyTransition.estimate_required_bytes(
+                source.execution,
+                target.execution,
+                density_transition,
+            )
+        )
+        required = source.required_bytes + target.required_bytes + owner_estimate
+        capacity = required <= budget
+        owner_id = canonical_fingerprint(
+            {
+                "kind": "distributed-wave-amr-topology-preflight",
+                "source": source.preparation_id,
+                "target": target.preparation_id,
+                "density_transition": density_transition.transition_id,
+                "required_bytes": required,
+                "maximum_bytes": budget,
+                "admitted": capacity,
+            }
+        )
+        source_observables = source.execution.observables(
+            checked,
+            relative_node_floor=adaptivity.relative_node_floor,
+        )
+        if capacity:
+            owner = PreparedDistributedWaveAMRTopologyTransition(
+                source.execution,
+                target.execution,
+                density_transition,
+            )
+            required = (
+                source.required_bytes + target.required_bytes + owner.required_bytes
+            )
+            capacity = required <= budget
+            owner_id = owner.transition_id
+        if capacity:
+            transfer = owner.execute(
+                checked,
+                relative_node_floor=adaptivity.relative_node_floor,
+            )
+        else:
+            transfer = DistributedWaveAMRTopologyTransferResult(
+                checked,
+                jnp.asarray(jnp.inf, dtype=self.real_dtype),
+                jnp.asarray(jnp.inf, dtype=self.real_dtype),
+                jnp.asarray(False),
+                jnp.asarray(False),
+                jnp.asarray(False),
+                jnp.asarray(False),
+                canonical_fingerprint(
+                    {
+                        "kind": "distributed-wave-amr-topology-capacity-rejection",
+                        "source": source.preparation_id,
+                        "target": target.preparation_id,
+                        "preflight": owner_id,
+                        "required_bytes": required,
+                        "maximum_bytes": budget,
+                    }
+                ),
+            )
+        if bool(np.asarray(transfer.successful)):
+            target_observables = target.execution.observables(
+                transfer.candidate,
+                relative_node_floor=adaptivity.relative_node_floor,
+            )
+        else:
+            target_observables = source_observables
+        evidence = self._certify_distributed_phase_transfer(
+            source_observables,
+            target_observables,
+            transfer,
+            adaptivity,
+            capacity,
+            required,
+            owner_id,
+            density_transition,
+            proposal,
+            source,
+            target,
+        )
+        successful = evidence.successful
         accepted = bool(np.asarray(successful))
         candidate_state = transfer.candidate if capacity else checked
         candidate_prepared = target_prepared if capacity else self
@@ -2051,6 +2053,135 @@ class PreparedWaveAMR(StrictModule, NonTrainableState):
             ~successful,
             proposal.proposal_id,
         )
+
+    def _try_single_part_transition(
+        self,
+        source: WaveAMRDistributedPreparation,
+        source_hierarchy: PreparedDistributedBlockAMRHierarchy,
+        checked: DistributedWaveAMRState,
+        proposal: WaveAMRTopologyProposal,
+        target: WaveAMRDistributedPreparation,
+        target_execution: PreparedDistributedWaveAMR,
+        target_prepared: PreparedWaveAMR,
+        adaptivity: WaveAMRAdaptivityPlan,
+        budget: int,
+    ) -> WaveAMRDistributedTransitionResult | None:
+        if source_hierarchy.partition.part_count == 1:
+            authority_hierarchy = source_hierarchy.unpack(checked.psi)
+            authority_state = WaveAMRState(
+                authority_hierarchy,
+                checked.scale_factor,
+                checked.accepted_boundary,
+            )
+            required = source.required_bytes + target.required_bytes
+            if required > budget:
+                authority_values = self.layout.bind_state(authority_hierarchy)
+                probability = self.layout.probability(authority_values)
+                current = self._integrated_current(authority_values)
+                winding = self._phase_winding(authority_values)
+                node_count = self._leaf_node_count(authority_values, adaptivity)
+                vortex_count = self._leaf_vortex_count(authority_values)
+                finite = (
+                    jnp.isfinite(probability)
+                    & jnp.all(jnp.isfinite(current))
+                    & jnp.all(jnp.isfinite(winding))
+                )
+                transition_id = canonical_fingerprint(
+                    {
+                        "kind": "single-part-wave-amr-topology-capacity-rejection",
+                        "source": source.preparation_id,
+                        "target": target.preparation_id,
+                        "required_bytes": required,
+                        "maximum_bytes": budget,
+                    }
+                )
+                evidence = WaveAMRTransferEvidence(
+                    probability,
+                    probability,
+                    jnp.asarray(0.0, dtype=self.real_dtype),
+                    current,
+                    current,
+                    jnp.asarray(0.0, dtype=self.real_dtype),
+                    jnp.asarray(0.0, dtype=self.real_dtype),
+                    winding,
+                    winding,
+                    jnp.asarray(0.0, dtype=self.real_dtype),
+                    jnp.asarray(jnp.inf, dtype=self.real_dtype),
+                    node_count,
+                    node_count,
+                    vortex_count,
+                    vortex_count,
+                    finite,
+                    jnp.asarray(True),
+                    jnp.asarray(True),
+                    jnp.asarray(True),
+                    jnp.asarray(False),
+                    transition_id,
+                )
+                transfer = DistributedWaveAMRTopologyTransferResult(
+                    checked,
+                    jnp.asarray(jnp.inf, dtype=self.real_dtype),
+                    jnp.asarray(jnp.inf, dtype=self.real_dtype),
+                    jnp.asarray(False),
+                    jnp.asarray(False),
+                    finite,
+                    jnp.asarray(False),
+                    transition_id,
+                )
+                return WaveAMRDistributedTransitionResult(
+                    checked,
+                    checked,
+                    self,
+                    source,
+                    self,
+                    source,
+                    evidence,
+                    transfer,
+                    jnp.asarray(False),
+                    jnp.asarray(True),
+                    proposal.proposal_id,
+                )
+            authority = self.transition(authority_state, proposal)
+            candidate_values = target_execution.pack_canonical_values(
+                target_prepared.layout.bind_state(authority.candidate_state.psi)
+            )
+            candidate_state = target_execution._bind_unchecked(
+                candidate_values,
+                target_execution._replicate_scalar(
+                    authority.candidate_state.scale_factor,
+                    target_prepared.real_dtype,
+                ),
+                target_execution._replicate_scalar(
+                    authority.candidate_state.accepted_boundary,
+                    bool,
+                ),
+            )
+            successful = authority.successful
+            accepted = bool(np.asarray(successful))
+            transfer = DistributedWaveAMRTopologyTransferResult(
+                candidate_state,
+                authority.evidence.probability_relative_defect,
+                authority.evidence.phase_defect,
+                jnp.asarray(False),
+                jnp.asarray(True),
+                authority.evidence.finite,
+                successful,
+                authority.evidence.transition_id,
+            )
+            return WaveAMRDistributedTransitionResult(
+                candidate_state if accepted else checked,
+                candidate_state,
+                authority.prepared,
+                target if accepted else source,
+                target_prepared,
+                target,
+                authority.evidence,
+                transfer,
+                successful,
+                ~successful,
+                proposal.proposal_id,
+            )
+        return None
 
     @checked
     def prepare_distributed(

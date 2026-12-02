@@ -106,7 +106,7 @@ def _mutation_profile_arguments() -> Any:
     }
 
 
-def test_structure_observations_scenario_1() -> None:
+def test_mutation_profile_rejects_wrapping_binary_and_row_indices() -> None:
     arguments = _mutation_profile_arguments()
     with pytest.raises(ValueError, match="must be binary"):
         MutationProfileBatch(
@@ -133,6 +133,9 @@ def test_structure_observations_scenario_1() -> None:
             (arguments["sources"][0].manifest_id,),
             **arguments,
         )
+
+
+def test_construct_connectivity_chemistry_and_full_graph_refusal() -> None:
     construct = NucleicAcidConstruct(
         ("dna", "rna"), ("ACGT", "ACGU"), ("DNA", "RNA"), (True, False)
     )
@@ -167,6 +170,9 @@ def test_structure_observations_scenario_1() -> None:
     with pytest.raises(ValueError):
         multi.to_dot_bracket()
     assert len(multi.interactions) == 2
+
+
+def test_published_frame_order_and_proper_rigid_invariance() -> None:
     mapping, positions = fixture()
     binding = prepare_nucleotide_binding(mapping, mapping.atom_ids)
     descriptor = NucleotideGDescriptor(
@@ -200,7 +206,7 @@ def test_structure_observations_scenario_1() -> None:
     assert bool(jnp.any(reference.values[0, :3] != reference.values[2, :3]))
 
 
-def test_structure_observations_scenario_2() -> None:
+def test_structural_observation_dense_sparse_parity_and_native_bias() -> None:
     mapping, positions = fixture()
     binding = prepare_nucleotide_binding(mapping, mapping.atom_ids)
     k = mapping.construct.nucleotide_keys
@@ -357,6 +363,9 @@ def test_structure_observations_scenario_2() -> None:
             CollectiveVariableGeometry(positions, cell=PeriodicCell(100.0 * jnp.eye(3)))
         ).successful
     )
+
+
+def test_structural_observation_retains_missing_degenerate_ring_slots() -> None:
     mapping, positions = fixture()
     mask = np.ones(9, bool)
     mask[1] = False
@@ -415,7 +424,7 @@ def test_cutoff_sides_and_distinct_c2_descriptor() -> None:
     assert smooth.descriptor_id != hard.descriptor_id
 
 
-def test_structure_observations_scenario_3() -> None:
+def test_source_normalization_keeps_raw_and_restrictions() -> None:
     mapping, positions = fixture()
     manifest = rights()
     source = ScientificArtifactEnvelope(
@@ -450,6 +459,9 @@ def test_structure_observations_scenario_3() -> None:
         normalize_nucleic_hypothesis(
             raw, length_unit=ANGSTROM, requested_use={"training_use": True}
         )
+
+
+def test_named_contacts_are_geometry_not_inferred_canonical_pairs() -> None:
     mapping, positions = fixture()
     binding = prepare_nucleotide_binding(mapping, mapping.atom_ids)
     descriptor = NucleotideGDescriptor(
@@ -463,6 +475,9 @@ def test_structure_observations_scenario_3() -> None:
     stacked_positions = positions.at[3:6].set(positions[:3] + jnp.array([0.0, 0.0, 3.0]))
     stacked = geometric_contacts(stacked_positions, descriptor, criteria)
     assert bool(stacked.stacked[0]) and not bool(stacked.coplanar[0])
+
+
+def test_complete_frame_is_not_complete_chemical_geometry() -> None:
     from phydrax.applications.nucleic_acid_biophysics.structure import (
         NucleotideStructureQualifier,
     )

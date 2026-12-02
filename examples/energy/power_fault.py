@@ -6,12 +6,13 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
 import numpy as np
+from jax.typing import ArrayLike
 
 from examples.energy._artifacts import (
     archive_metrics,
@@ -21,7 +22,7 @@ from examples.energy._artifacts import (
 from phydrax import config as pxconfig
 from phydrax.applications import power
 from phydrax.dynamics import TimeGrid
-from phydrax.solver import solve_dae
+from phydrax.solver import DifferentialAlgebraicSolution, solve_dae
 
 
 def run_power_fault(output_dir: Any, *, execution: Any = None) -> Any:
@@ -96,6 +97,143 @@ def run_power_fault(output_dir: Any, *, execution: Any = None) -> Any:
     )
     if not bool(trajectory.valid):
         raise RuntimeError(f"Native fault trajectory failed: {trajectory.status}")
+    arrays, units, initial_residual, sample_residual, states, event_metrics = (
+        _audit_fault_trajectory(initial, trajectory)
+    )
+    metrics = {
+        "scope": (
+            "lossless DC economic dispatch; original AC operating point; one classical "
+            "machine with explicit infinite bus; native segmented index-one BDF DAE"
+        ),
+        "power_base_total_three_phase_MVA": network.base_mva,
+        "frequency_Hz": network.frequency,
+        "machine": {
+            "inertia_s": 4.0,
+            "damping": 1.0,
+            "xd_prime_pu": 0.3,
+            "base": "network",
+        },
+        "load_model": trajectory.load_model,
+        "differential_state_names": list(initial.model.differential_names),
+        "dispatch_P_pu": np.asarray(dispatch.generator_power).tolist(),
+        "operating_P_pu": np.asarray(operating_point.generator_power.real).tolist(),
+        "operating_Q_pu": np.asarray(operating_point.generator_power.imag).tolist(),
+        "native_dispatch_status": str(dispatch.native_result.status),
+        "DC_original_feasibility": float(dispatch.original_feasibility),
+        "AC_balance_pu": float(jnp.max(jnp.abs(operating_point.bus_balance))),
+        "initial_equilibrium_norm": float(initial.equilibrium_norm),
+        "initial_residual_norm": float(jnp.max(jnp.abs(initial_residual))),
+        "maximum_sample_residual": sample_residual,
+        "rotor_angle_excursion_rad": float(np.ptp(states[:, 0])),
+        "speed_excursion_pu": float(np.ptp(states[:, 1])),
+        "events": event_metrics,
+        "final_time_s": float(trajectory.final_time),
+        "criteria": {
+            "initial_residual": 1e-7,
+            "sample_event_residual": 1e-5,
+            "differential_jump": 1e-10,
+            "minimum_rotor_excursion_rad": 1e-4,
+            "minimum_speed_excursion_pu": 1e-6,
+            "minimum_fault_voltage_jump_pu": 0.01,
+        },
+    }
+    metrics["passed"] = (
+        metrics["initial_residual_norm"] <= 1e-7
+        and metrics["initial_equilibrium_norm"] <= 1e-7
+        and sample_residual <= 1e-5
+        and metrics["AC_balance_pu"] <= 1e-6
+        and metrics["rotor_angle_excursion_rad"] >= 1e-4
+        and metrics["speed_excursion_pu"] >= 1e-6
+        and len(event_metrics) == 2
+        and all(
+            event["applied"]
+            and event["maximum_residual_before"] <= 1e-5
+            and event["maximum_residual_after"] <= 1e-5
+            and event["maximum_differential_jump"] <= 1e-10
+            and event["restart_order"] == 1
+            for event in event_metrics
+        )
+        and event_metrics[0]["maximum_voltage_jump_pu"] >= 0.01
+        and not trajectory.events[-1].topology_after.faults
+        and abs(float(trajectory.final_time) - 0.2) <= 1e-12
+    )
+    arrays.update(
+        initial_state=initial.problem.initial_state,
+        initial_rate=initial.problem.initial_state_rate,
+        initial_residual=initial_residual,
+        final_state=trajectory.final_state,
+        final_rate=trajectory.final_state_rate,
+    )
+    units.update(
+        initial_state="mixed-state",
+        initial_rate="mixed-state/s",
+        initial_residual="mixed-residual",
+        final_state="mixed-state",
+        final_rate="mixed-state/s",
+    )
+    archives = archive_workflow(
+        output_dir,
+        "power-fault",
+        metrics,
+        arrays,
+        units,
+        {
+            "state": trajectory.final_state,
+            "rate": trajectory.final_state_rate,
+            "time": np.asarray([trajectory.final_time]),
+            "branch_closed": trajectory.segments[-1].topology.branch_closed,
+            "topology_admittance": trajectory.segments[-1].topology.admittance,
+            "internal_emf": initial.model.internal_emf,
+            "mechanical_reference": initial.model.mechanical_reference,
+        },
+        execution=execution,
+    )
+    if not metrics["passed"]:
+        raise RuntimeError(
+            f"Power fault acceptance failed: {json.dumps(metrics, allow_nan=False)}"
+        )
+    resumed, continuation_metrics, continuation = _continue_fault_checkpoint(
+        output_dir, execution, archives, initial, trajectory
+    )
+    return {
+        "metrics": metrics,
+        "archives": archives,
+        "execution": execution,
+        "dispatch": dispatch,
+        "operating_point": operating_point,
+        "initialization": initial,
+        "trajectory": trajectory,
+        "resumed": resumed,
+        "continuation_metrics": continuation_metrics,
+        "continuation_archives": continuation,
+    }
+
+
+class _FaultEventMetrics(TypedDict):
+    kind: str
+    time_s: float
+    status: str
+    applied: bool
+    restart_order: int
+    maximum_residual_before: float
+    maximum_residual_after: float
+    maximum_differential_jump: float
+    maximum_voltage_jump_pu: float
+    faults_after_pu: list[list[str | float]]
+
+
+def _audit_fault_trajectory(
+    initial: power.PowerDynamicsInitialization,
+    trajectory: power.PowerDynamicsResult,
+    /,
+) -> tuple[
+    dict[str, Any],
+    dict[str, str],
+    ArrayLike,
+    float,
+    np.ndarray,
+    list[_FaultEventMetrics],
+]:
     arrays, units = {}, {}
     # ty: ignore[missing-argument]
     initial_residual = initial.problem.system.residual(
@@ -129,7 +267,7 @@ def run_power_fault(output_dir: Any, *, execution: Any = None) -> Any:
         ):
             arrays[f"segment-{index}/{name}"] = value
             units[f"segment-{index}/{name}"] = unit
-    event_metrics = []
+    event_metrics: list[_FaultEventMetrics] = []
     for index, event in enumerate(trajectory.events):
         before_problem = initial.model.problem(
             event.before, topology=event.topology_before
@@ -192,102 +330,17 @@ def run_power_fault(output_dir: Any, *, execution: Any = None) -> Any:
             arrays[f"event-{index}/{name}"] = value
             units[f"event-{index}/{name}"] = unit
     states = np.concatenate(differential)
-    metrics = {
-        "scope": (
-            "lossless DC economic dispatch; original AC operating point; one classical "
-            "machine with explicit infinite bus; native segmented index-one BDF DAE"
-        ),
-        "power_base_total_three_phase_MVA": network.base_mva,
-        "frequency_Hz": network.frequency,
-        "machine": {
-            "inertia_s": 4.0,
-            "damping": 1.0,
-            "xd_prime_pu": 0.3,
-            "base": "network",
-        },
-        "load_model": trajectory.load_model,
-        "differential_state_names": list(initial.model.differential_names),
-        "dispatch_P_pu": np.asarray(dispatch.generator_power).tolist(),
-        "operating_P_pu": np.asarray(operating_point.generator_power.real).tolist(),
-        "operating_Q_pu": np.asarray(operating_point.generator_power.imag).tolist(),
-        "native_dispatch_status": str(dispatch.native_result.status),
-        "DC_original_feasibility": float(dispatch.original_feasibility),
-        "AC_balance_pu": float(jnp.max(jnp.abs(operating_point.bus_balance))),
-        "initial_equilibrium_norm": float(initial.equilibrium_norm),
-        "initial_residual_norm": float(jnp.max(jnp.abs(initial_residual))),
-        "maximum_sample_residual": sample_residual,
-        "rotor_angle_excursion_rad": float(np.ptp(states[:, 0])),
-        "speed_excursion_pu": float(np.ptp(states[:, 1])),
-        "events": event_metrics,
-        "final_time_s": float(trajectory.final_time),
-        "criteria": {
-            "initial_residual": 1e-7,
-            "sample_event_residual": 1e-5,
-            "differential_jump": 1e-10,
-            "minimum_rotor_excursion_rad": 1e-4,
-            "minimum_speed_excursion_pu": 1e-6,
-            "minimum_fault_voltage_jump_pu": 0.01,
-        },
-    }
-    metrics["passed"] = (
-        metrics["initial_residual_norm"] <= 1e-7
-        and metrics["initial_equilibrium_norm"] <= 1e-7
-        and sample_residual <= 1e-5
-        and metrics["AC_balance_pu"] <= 1e-6
-        and metrics["rotor_angle_excursion_rad"] >= 1e-4
-        and metrics["speed_excursion_pu"] >= 1e-6
-        and len(event_metrics) == 2
-        and all(
-            event["applied"]
-            # ty: ignore[unsupported-operator]
-            and event["maximum_residual_before"] <= 1e-5
-            # ty: ignore[unsupported-operator]
-            and event["maximum_residual_after"] <= 1e-5
-            # ty: ignore[unsupported-operator]
-            and event["maximum_differential_jump"] <= 1e-10
-            and event["restart_order"] == 1
-            for event in event_metrics
-        )
-        # ty: ignore[unsupported-operator]
-        and event_metrics[0]["maximum_voltage_jump_pu"] >= 0.01
-        and not trajectory.events[-1].topology_after.faults
-        and abs(float(trajectory.final_time) - 0.2) <= 1e-12
-    )
-    arrays.update(
-        initial_state=initial.problem.initial_state,
-        initial_rate=initial.problem.initial_state_rate,
-        initial_residual=initial_residual,
-        final_state=trajectory.final_state,
-        final_rate=trajectory.final_state_rate,
-    )
-    units.update(
-        initial_state="mixed-state",
-        initial_rate="mixed-state/s",
-        initial_residual="mixed-residual",
-        final_state="mixed-state",
-        final_rate="mixed-state/s",
-    )
-    archives = archive_workflow(
-        output_dir,
-        "power-fault",
-        metrics,
-        arrays,
-        units,
-        {
-            "state": trajectory.final_state,
-            "rate": trajectory.final_state_rate,
-            "time": np.asarray([trajectory.final_time]),
-            "branch_closed": trajectory.segments[-1].topology.branch_closed,
-            "topology_admittance": trajectory.segments[-1].topology.admittance,
-            "internal_emf": initial.model.internal_emf,
-            "mechanical_reference": initial.model.mechanical_reference,
-        },
-        execution=execution,
-    )
-    if not metrics["passed"]:
-        raise RuntimeError(
-            f"Power fault acceptance failed: {json.dumps(metrics, allow_nan=False)}"
-        )
+    return arrays, units, initial_residual, sample_residual, states, event_metrics
+
+
+def _continue_fault_checkpoint(
+    output_dir: str | Path,
+    execution: Any,
+    archives: Any,
+    initial: power.PowerDynamicsInitialization,
+    trajectory: power.PowerDynamicsResult,
+    /,
+) -> tuple[DifferentialAlgebraicSolution, dict[str, Any], Any]:
     # Real continuation from reopened physical coordinates; fresh native BDF history.
     checkpoint = archives["checkpoint"].arrays
     if tuple(checkpoint["branch_closed"]) != initial.model.initial_topology.branch_closed:
@@ -357,18 +410,7 @@ def run_power_fault(output_dir: Any, *, execution: Any = None) -> Any:
         },
         execution=execution,
     )
-    return {
-        "metrics": metrics,
-        "archives": archives,
-        "execution": execution,
-        "dispatch": dispatch,
-        "operating_point": operating_point,
-        "initialization": initial,
-        "trajectory": trajectory,
-        "resumed": resumed,
-        "continuation_metrics": continuation_metrics,
-        "continuation_archives": continuation,
-    }
+    return resumed, continuation_metrics, continuation
 
 
 def main() -> None:

@@ -11,9 +11,11 @@ from math import prod
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
+from ..._fingerprint import iter_array_bytes
 from ..._strict import StrictModule
 from ..._trainable import ParameterOwner
 from ...stochastic._process import (
@@ -68,7 +70,8 @@ def _flow_process_fingerprint(
             value = jax.device_get(leaf)
             digest.update(str(value.dtype).encode("ascii"))
             digest.update(str(value.shape).encode("ascii"))
-            digest.update(value.tobytes())
+            for chunk in iter_array_bytes(np.asarray(value)):
+                digest.update(chunk)
         else:
             digest.update(repr(leaf).encode("utf-8"))
         digest.update(b"\0")

@@ -12,7 +12,7 @@ def _quantity(
     return phx.measurement.QuantitySpec("test", name, name, unit, key)
 
 
-def test_measurement_core_scenario_1() -> None:
+def test_measurement_preparation_preserves_sample_axis_mask_and_frame() -> None:
     support = phx.measurement.IndexSampleSupport((2,), ("sample",))
     layout = phx.measurement.ValueLayout(
         phx.measurement.ValueKind.VECTOR,
@@ -38,6 +38,9 @@ def test_measurement_core_scenario_1() -> None:
     assert bool(prepared.successful)
     with pytest.raises(ValueError, match="component_frame_id"):
         phx.measurement.ValueLayout(phx.measurement.ValueKind.VECTOR, (2,))
+
+
+def test_measurement_comparison_whitens_and_requires_matching_quantity() -> None:
     support = phx.measurement.IndexSampleSupport((2,), ("sample",))
     sampling = phx.measurement.SamplingSemantics(
         phx.measurement.SpatialSamplingKind.POINT
@@ -91,6 +94,9 @@ def test_measurement_core_scenario_1() -> None:
     ).prepare()
     with pytest.raises(ValueError, match="quantity identities differ"):
         phx.observation.MeasurementComparisonPlan(observed).evaluate(incompatible)
+
+
+def test_measurement_unquantified_noise_does_not_report_likelihood() -> None:
     support = phx.measurement.IndexSampleSupport((1,), ("sample",))
     quantity = _quantity("complex-signal", "test.complex-signal")
     layout = phx.measurement.ValueLayout(phx.measurement.ValueKind.COMPLEX_SCALAR)
@@ -127,7 +133,7 @@ def test_measurement_core_scenario_1() -> None:
     assert bool(weighted.successful)
 
 
-def test_measurement_core_scenario_2() -> None:
+def test_time_and_lineage_do_not_collapse_acquisition_semantics() -> None:
     axis = phx.measurement.SampleTimeAxis.uniform(
         "camera-clock", 3, 0.5, phx.units.SECOND
     )
@@ -142,6 +148,9 @@ def test_measurement_core_scenario_2() -> None:
             phx.measurement.DataOrigin.SYNTHETIC,
             phx.measurement.DataStage.RAW,
         )
+
+
+def test_physical_supports_require_three_dimensions_and_typed_monotone_time() -> None:
     contract = phx.SpatialCoordinateContract(
         phx.units.METER,
         coordinate_system="cartesian",

@@ -159,3 +159,31 @@ def test_cell_interior_identity_and_expression_only_higher_order_sources() -> No
             for item in data
         )
         assert all(item.reference_point for item in data)
+
+
+@pytest.mark.parametrize(
+    "operation,operands,error",
+    [
+        ("constant", (), ValueError),
+        ("root", (1,), TypeError),
+        ("lobatto-unit", (2, 3), ValueError),
+        ("lobatto-unit", (True, 0), TypeError),
+        ("power", (Fraction(1), 2), TypeError),
+        ("divide", (Fraction(1), Fraction(0)), TypeError),
+    ],
+    ids=[
+        "missing-constant",
+        "wrong-root",
+        "outside-node",
+        "boolean-order",
+        "scalar-power-base",
+        "non-expression-division",
+    ],
+)
+def test_invalid_exact_nodal_form_cannot_issue_an_identity(
+    operation: str, operands: tuple[object, ...], error: type[Exception]
+) -> None:
+    from phydrax.discretization.fem._nodal_reference import ExactNodalExpression
+
+    with pytest.raises(error):
+        ExactNodalExpression(operation, operands)

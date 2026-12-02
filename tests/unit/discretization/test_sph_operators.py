@@ -51,7 +51,7 @@ def _context(count: Any = 6) -> Any:
     )
 
 
-def test_sph_operators_scenario_1() -> None:
+def test_shared_summation_density_matches_direct_all_particle_sum() -> None:
     (
         particles,
         position,
@@ -83,6 +83,9 @@ def test_sph_operators_scenario_1() -> None:
     )
 
     assert jnp.allclose(density, direct, atol=2e-14)
+
+
+def test_shared_pressure_gradient_matches_conservative_barotropic_dynamics() -> None:
     (
         particles,
         position,
@@ -138,6 +141,9 @@ def test_sph_operators_scenario_1() -> None:
         rtol=2e-12,
         atol=2e-14,
     )
+
+
+def test_pair_once_continuity_rate_matches_direct_directed_sum() -> None:
     (
         particles,
         position,

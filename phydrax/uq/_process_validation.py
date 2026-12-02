@@ -175,18 +175,18 @@ def trajectory_score_diagnostics(
     pair_left = jnp.asarray(pair_left_np, dtype=jnp.int32)
     pair_right = jnp.asarray(pair_right_np, dtype=jnp.int32)
 
-    energy_values: list[Array] = []
-    variogram_values: list[Array] = []
-    variogram_valid_values: list[Array] = []
-    for case_index in range(target_flat.shape[0]):
+    def score_case(case_index: Array) -> tuple[Array, Array, Array]:
+        samples = jnp.where(
+            mask_flat[case_index, None, :], sample_flat[:, case_index], 0.0
+        )
+        target = jnp.where(mask_flat[case_index], target_flat[case_index], 0.0)
         active_weight = jnp.where(mask_flat[case_index], weight_flat[case_index], 0.0)
         normalized_weight = active_weight / jnp.maximum(jnp.sum(active_weight), 1e-12)
         energy = energy_score(
-            sample_flat[:, case_index] * jnp.sqrt(normalized_weight),
-            target_flat[case_index] * jnp.sqrt(normalized_weight),
+            samples * jnp.sqrt(normalized_weight)[None, :],
+            target * jnp.sqrt(normalized_weight),
             sample_axis=0,
         )
-        energy_values.append(jnp.where(energy_valid[case_index], energy, jnp.nan))
 
         pair_active = mask_flat[case_index, pair_left] & mask_flat[case_index, pair_right]
         pair_weight = jnp.where(
@@ -196,27 +196,21 @@ def trajectory_score_diagnostics(
         )
         pair_weight = pair_weight / jnp.maximum(jnp.sum(pair_weight), 1e-12)
         forecast_difference = (
-            jnp.abs(
-                sample_flat[:, case_index, pair_left]
-                - sample_flat[:, case_index, pair_right]
-            )
-            ** power
+            jnp.abs(samples[:, pair_left] - samples[:, pair_right]) ** power
         )
-        target_difference = (
-            jnp.abs(
-                target_flat[case_index, pair_left] - target_flat[case_index, pair_right]
-            )
-            ** power
-        )
+        target_difference = jnp.abs(target[pair_left] - target[pair_right]) ** power
         pair_residual = jnp.mean(forecast_difference, axis=0) - target_difference
-        variogram = jnp.sum(pair_weight * pair_residual**2)
+        variogram = jnp.sum(jnp.where(pair_active, pair_weight * pair_residual**2, 0.0))
         variogram_valid = energy_valid[case_index] & (jnp.sum(pair_active) > 0)
-        variogram_values.append(jnp.where(variogram_valid, variogram, jnp.nan))
-        variogram_valid_values.append(variogram_valid)
+        return (
+            jnp.where(energy_valid[case_index], energy, jnp.nan),
+            jnp.where(variogram_valid, variogram, jnp.nan),
+            variogram_valid,
+        )
 
-    energy_by_case = jnp.stack(energy_values)
-    variogram_by_case = jnp.stack(variogram_values)
-    variogram_valid = jnp.stack(variogram_valid_values)
+    energy_by_case, variogram_by_case, variogram_valid = jax.lax.map(
+        score_case, jnp.arange(target_flat.shape[0], dtype=jnp.int32)
+    )
     return TrajectoryScoreDiagnostics(
         trajectory_energy_score=jnp.nanmean(energy_by_case),
         variogram_score=jnp.nanmean(variogram_by_case),

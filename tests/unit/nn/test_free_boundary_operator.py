@@ -28,7 +28,7 @@ def _simple_batch(values: Any) -> Any:
     return phx.nn.operator.OperatorBatch(inputs={"state": samples}, queries={"q": query})
 
 
-def test_free_boundary_operator_scenario_1() -> None:
+def test_reference_map_jacobian_gcl_and_gradient_pullback() -> None:
     reference = _reference_samples()
     nodes = reference.coordinates_array()
     current = nodes
@@ -52,6 +52,9 @@ def test_free_boundary_operator_scenario_1() -> None:
     np.testing.assert_allclose(constraint.total, 0.0, atol=1.0e-12)
     assert bool(constraint.successful)
     np.testing.assert_allclose(pulled, 1.0, atol=1.0e-14)
+
+
+def test_free_boundary_operator_spec_rejects_topology_changing_reference_map() -> None:
     with np.testing.assert_raises(ValueError):
         phx.nn.operator.FreeBoundaryOperatorSpec(
             "reference_map",
@@ -60,6 +63,9 @@ def test_free_boundary_operator_scenario_1() -> None:
             "q",
             topology_changes=True,
         )
+
+
+def test_sph_free_surface_adapter_preserves_surface_measure_and_mask() -> None:
     geometry = phx.discretization.FreeSurfaceGeometryState(
         surface_point=jnp.asarray(((0.0, 0.0), (1.0, 0.0))),
         normal=jnp.asarray(((0.0, 1.0), (0.0, 1.0))),

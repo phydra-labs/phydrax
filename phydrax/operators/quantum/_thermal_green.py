@@ -12,6 +12,7 @@ from numbers import Integral
 from typing import Any
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -341,7 +342,8 @@ class MatsubaraSelfEnergy(StrictModule):
         dimension = 1 if scalar else values_.shape[-1]
         if (
             not frequency_unit_
-            or len(modes) != dimension
+            or len(set(modes)) != dimension
+            or any(not label for label in modes)
             or any(not label for label in modes)
         ):
             raise ValueError(
@@ -355,24 +357,28 @@ class MatsubaraSelfEnergy(StrictModule):
                 initial=0.0,
             )
         else:
-            violations = []
-            for sample in range(indices_.shape[0]):
-                spectral_matrix = (
-                    -jnp.sign(frequency[sample])
-                    * (values_[sample] - jnp.conj(values_[sample].T))
-                    / (2.0j)
-                )
-                spectrum = HermitianSpectrum(
-                    spectral_matrix, tolerance=max(causal_tolerance, 1e-12)
-                )
-                violations.append(
-                    jnp.where(
-                        active[sample],
-                        jnp.maximum(-jnp.min(spectrum.eigenvalues), 0.0),
-                        0.0,
+
+            def violation(inputs: tuple[Array, Array, Array]) -> Array:
+                freq, value, used = inputs
+
+                def check() -> Array:
+                    matrix = -jnp.sign(freq) * (value - jnp.conj(value.T)) / (2.0j)
+                    spectrum = HermitianSpectrum(
+                        matrix, tolerance=max(causal_tolerance, 1e-12)
                     )
+                    return jnp.where(
+                        spectrum.valid,
+                        jnp.maximum(-spectrum.minimum_eigenvalue, 0.0),
+                        jnp.inf,
+                    )
+
+                return jax.lax.cond(
+                    used, check, lambda: jnp.zeros((), dtype=value.real.dtype)
                 )
-            causality = jnp.max(jnp.stack(violations), initial=0.0)
+
+            causality = jnp.max(
+                jax.lax.map(violation, (frequency, values_, active)), initial=0.0
+            )
         moment_residual_ = jnp.asarray(moment_residual)
         if moment_residual_.shape != ():
             raise ValueError("moment_residual must be scalar.")

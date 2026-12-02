@@ -153,7 +153,9 @@ _LANES = jnp.asarray(((0.9, 0.1), (0.9, 0.1)))
 _TEMPERATURES = jnp.asarray((1000.0, 3000.0))
 
 
-def test_learned_chemistry_scenario_1() -> None:
+def test_header_marks_learned_lanes_eligible_and_records_out_of_support_fallback() -> (
+    None
+):
     plan = _small_extent_plan()
     result = plan.advance(_LANES, _TEMPERATURES, 101325.0, 0.01)
 
@@ -168,6 +170,9 @@ def test_learned_chemistry_scenario_1() -> None:
     assert result.header.evidence_id == plan.plan_id
     assert _small_extent_plan("other-model").component_id != plan.component_id
     assert result.derivative_contract.conditions == ("decisions-frozen",)
+
+
+def test_invalid_derivative_lanes_are_poisoned_without_changing_primals() -> None:
     plan = _small_extent_plan()
     result = plan.advance(_LANES, _TEMPERATURES, 101325.0, 0.01)
 
@@ -182,6 +187,9 @@ def test_learned_chemistry_scenario_1() -> None:
     )(_LANES)
     assert bool(jnp.all(jnp.isfinite(jacobian[0])))
     assert bool(jnp.all(jnp.isnan(jacobian[1])))
+
+
+def test_frozen_chemistry_artifact_exposes_no_parameters() -> None:
     artifact = _artifact()
     resolution = phx.require_parameter_roles(artifact, context="chemistry artifact")
 

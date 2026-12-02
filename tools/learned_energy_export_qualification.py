@@ -1084,25 +1084,20 @@ def _deployment_gates(
     }
 
 
-def qualification_report(
-    *,
-    model_artifact_path: Path = DEFAULT_MODEL_ARTIFACT,
-    parent_spatial_path: Path = DEFAULT_PARENT_SPATIAL,
-) -> dict[str, Any]:
-    """Build deterministic forward-export qualification evidence."""
-
-    if model_artifact_path.suffix != ".phxml":
-        raise ValueError("Learned-energy export qualification requires a .phxml model.")
-    input_hashes_before = {
-        "model_artifact": _sha256(model_artifact_path),
-        "parent_spatial": _sha256(parent_spatial_path),
-    }
-    parent = _read_parent_spatial(parent_spatial_path)
-    artifact = read_learned_energy_equilibrium_artifact(model_artifact_path)
-    runtime = _build_runtime(artifact, parent)
-    environment = capture_environment()
-    policy = IREEExportPolicy(target_backend="vmvx", runtime_driver="local-task")
-
+def _qualify_native_cases(
+    runtime: PreparedSmoothCompressibleD2V17SpatialDynamics,
+    artifact: LearnedEnergyEquilibriumArtifact,
+    host_id: str,
+    policy: IREEExportPolicy,
+    /,
+) -> tuple[
+    dict[str, DiscreteVelocityIREEContract],
+    dict[str, dict[str, tuple[jax.Array, ...]]],
+    dict[str, dict[str, dict[str, Any]]],
+    SmoothCompressibleKineticState,
+    SmoothCompressibleKineticState,
+]:
+    """Prepare contract IDs and qualify accepted and rejected native inputs."""
     accepted_conserved = _accepted_conserved(runtime, artifact)
     frozen_accepted = _native_outputs(
         "frozen-equilibrium", runtime, artifact, (accepted_conserved,)
@@ -1119,10 +1114,10 @@ def qualification_report(
         artifact,
         accepted_conserved,
         accepted_state,
-        environment.fingerprint,
+        host_id,
         policy,
     )
-    cases = {
+    cases: dict[str, dict[str, tuple[jax.Array, ...]]] = {
         "frozen-equilibrium": {
             "accepted": (accepted_conserved,),
             "rejected": (rejected_conserved,),
@@ -1167,26 +1162,21 @@ def qualification_report(
         }
         for mode, mode_cases in cases.items()
     }
+    return contracts, cases, native_cases, accepted_state, rejected_state
 
-    availability = discrete_velocity_iree_availability()
-    deployment = (
-        _execute_exports(
-            runtime,
-            artifact,
-            contracts,
-            cases,
-            accepted_state,
-            rejected_state,
-            policy,
-        )
-        if _matched_iree_available(availability)
-        else _unavailable_exports(availability, contracts)
-    )
-    input_hashes_after = {
-        "model_artifact": _sha256(model_artifact_path),
-        "parent_spatial": _sha256(parent_spatial_path),
-    }
 
+def _qualification_gates(
+    parent: Mapping[str, Any],
+    runtime: PreparedSmoothCompressibleD2V17SpatialDynamics,
+    artifact: LearnedEnergyEquilibriumArtifact,
+    contracts: Mapping[str, DiscreteVelocityIREEContract],
+    native_cases: Mapping[str, Mapping[str, Mapping[str, Any]]],
+    availability: BackendAvailability,
+    deployment: Mapping[str, Any],
+    /,
+    *,
+    inputs_unchanged: bool,
+) -> dict[str, bool]:
     parent_identities = parent["identities"]
     binding = artifact.binding
     exact_periodic = bool(
@@ -1226,7 +1216,7 @@ def qualification_report(
     ]
     contract_gates = _contract_gates(contracts, runtime, artifact)
     deployment_gates = _deployment_gates(availability, deployment, runtime)
-    gates = {
+    return {
         "parent_spatial_report_passed_and_bound": bool(
             parent["passed"]
             and parent["qualification_id"]
@@ -1236,7 +1226,7 @@ def qualification_report(
         ),
         "model_support_runtime_identity_chain": identity_chain,
         "exact_fixed_periodic_d2v17_runtime": exact_periodic,
-        "input_artifacts_unchanged": input_hashes_before == input_hashes_after,
+        "input_artifacts_unchanged": inputs_unchanged,
         **contract_gates,
         "native_deliberate_rejections": all(
             not case["successful"]
@@ -1296,6 +1286,60 @@ def qualification_report(
         ),
         **deployment_gates,
     }
+
+
+def qualification_report(
+    *,
+    model_artifact_path: Path = DEFAULT_MODEL_ARTIFACT,
+    parent_spatial_path: Path = DEFAULT_PARENT_SPATIAL,
+) -> dict[str, Any]:
+    """Build deterministic forward-export qualification evidence."""
+
+    if model_artifact_path.suffix != ".phxml":
+        raise ValueError("Learned-energy export qualification requires a .phxml model.")
+    input_hashes_before = {
+        "model_artifact": _sha256(model_artifact_path),
+        "parent_spatial": _sha256(parent_spatial_path),
+    }
+    parent = _read_parent_spatial(parent_spatial_path)
+    artifact = read_learned_energy_equilibrium_artifact(model_artifact_path)
+    runtime = _build_runtime(artifact, parent)
+    environment = capture_environment()
+    policy = IREEExportPolicy(target_backend="vmvx", runtime_driver="local-task")
+
+    contracts, cases, native_cases, accepted_state, rejected_state = (
+        _qualify_native_cases(runtime, artifact, environment.fingerprint, policy)
+    )
+    availability = discrete_velocity_iree_availability()
+    deployment = (
+        _execute_exports(
+            runtime,
+            artifact,
+            contracts,
+            cases,
+            accepted_state,
+            rejected_state,
+            policy,
+        )
+        if _matched_iree_available(availability)
+        else _unavailable_exports(availability, contracts)
+    )
+    input_hashes_after = {
+        "model_artifact": _sha256(model_artifact_path),
+        "parent_spatial": _sha256(parent_spatial_path),
+    }
+
+    gates = _qualification_gates(
+        parent,
+        runtime,
+        artifact,
+        contracts,
+        native_cases,
+        availability,
+        deployment,
+        inputs_unchanged=input_hashes_before == input_hashes_after,
+    )
+    binding = artifact.binding
 
     report = {
         "tool": "learned_energy_export_qualification",

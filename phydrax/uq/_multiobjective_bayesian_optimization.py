@@ -462,8 +462,8 @@ class _PreparedGP:
             else points
         )
 
-    def query(self, points: Array) -> _GPQuery:
-        design = self.design(points)
+    def query(self, points: Array | MultiOutputDesign) -> _GPQuery:
+        design = points if isinstance(points, MultiOutputDesign) else self.design(points)
         cross = self.state.kernel.matrix(design, self.train)
         solved, successful = _solve_columns(self.factor, cross.T)
         solved = eqx.error_if(
@@ -532,7 +532,7 @@ def _sample_baseline(
 def _sample_conditional(
     gp: _PreparedGP,
     baseline: _SampledBaseline,
-    points: Array,
+    points: Array | MultiOutputDesign,
     noise: Array,
     plan: GaussianProcessMultiObjectiveBayesianOptimization,
 ) -> Array:
@@ -580,7 +580,7 @@ def _acquisition_scores(
     encoded: Array,
     objectives: Array,
     constraints: Array,
-    valid: Array,
+    valid: Array | np.ndarray,
     candidates: Array,
     key: Array,
 ) -> tuple[Array, Array]:
@@ -628,9 +628,22 @@ def _acquisition_scores(
         )
         for index in range(len(constraint_models))
     )
-    estimates, errors = [], []
-    for points in candidates:
-        draws = _sample_conditional(gp, baseline, points, objective_noise, plan)
+
+    if not bool(jax.device_get(jnp.all(jnp.isfinite(candidates)))):
+        raise ValueError("Multi-output design points must be finite.")
+    # Every tuple has the same dense point/channel layout. Validate that
+    # layout once; changing a tuple's finite points cannot change its indices.
+    candidate_template = MultiOutputDesign.from_dense(
+        candidates[0], output_names=problem.objective_names
+    )
+
+    def score_tuple(points: Array) -> tuple[Array, Array]:
+        design = eqx.tree_at(
+            lambda value: value.points,
+            candidate_template,
+            jnp.repeat(points.astype(candidate_template.points.dtype), m, axis=0),
+        )
+        draws = _sample_conditional(gp, baseline, design, objective_noise, plan)
         candidate_objectives = problem.canonical(
             draws.reshape((plan.fantasy_count, q, m))
         )
@@ -650,8 +663,14 @@ def _acquisition_scores(
             reference,
             baseline_hv,
         )
-        estimates.append(jnp.mean(improvement))
-        errors.append(jnp.std(improvement, ddof=1) / jnp.sqrt(plan.fantasy_count))
+        return (
+            jnp.mean(improvement),
+            jnp.std(improvement, ddof=1) / jnp.sqrt(plan.fantasy_count),
+        )
+
+    # Stream one tuple's posterior at a time. The admitted kernel API consumes
+    # concrete MultiOutputDesigns and does not promise traceable host metadata.
+    estimates, errors = zip(*(score_tuple(points) for points in candidates), strict=True)
     return jnp.stack(estimates), jnp.stack(errors)
 
 
@@ -663,13 +682,20 @@ def _evaluate(
     proposal: int,
 ) -> MultiObjectiveBayesianOptimizationObservation:
     point = problem.domain.decode(unit, category)
-    physical_valid = jnp.asarray(
-        True if problem.validity is None else problem.validity(point)
-    )
-    if physical_valid.shape != () or physical_valid.dtype != jnp.bool_:
-        raise ValueError("validity must return a boolean scalar.")
+    admitted = True
+    if problem.validity is not None:
+        decision = problem.validity(point)
+        if isinstance(decision, (bool, np.bool_)):
+            admitted = bool(decision)
+        else:
+            physical_valid = jnp.asarray(decision)
+            if physical_valid.shape != () or physical_valid.dtype != jnp.bool_:
+                raise ValueError("validity must return a boolean scalar.")
+            # An external evaluation may have side effects; never trace or call it
+            # for a rejected point, even if the admission predicate lives on device.
+            admitted = bool(jax.device_get(physical_valid))
     dtype = problem.scales.dtype
-    if bool(physical_valid):
+    if admitted:
         values = jnp.asarray(problem.objective(point, jr.fold_in(key, 0)))
         if values.shape != (len(problem.objective_names),) or jnp.issubdtype(
             values.dtype, jnp.complexfloating
@@ -692,11 +718,7 @@ def _evaluate(
     else:
         values = jnp.full((len(problem.objective_names),), jnp.nan, dtype=dtype)
         constraints = jnp.full((len(problem.constraints),), jnp.nan, dtype=dtype)
-    valid = (
-        physical_valid
-        & jnp.all(jnp.isfinite(values))
-        & jnp.all(jnp.isfinite(constraints))
-    )
+    valid = admitted & jnp.all(jnp.isfinite(values)) & jnp.all(jnp.isfinite(constraints))
     return MultiObjectiveBayesianOptimizationObservation(
         point=point,
         objectives=values,
@@ -728,7 +750,7 @@ def multiobjective_bayesian_optimize(
         problem.domain,
         initial_key,
         problem.pending,
-        cast(Any, plan),
+        plan,
     )
     records = []
     for unit, category in zip(units, categories, strict=True):
@@ -743,7 +765,10 @@ def multiobjective_bayesian_optimize(
     termination, scored_count = "evaluation_budget_exhausted", 0
     while len(records) < plan.max_evaluations:
         valid = jnp.stack(tuple(record.valid for record in records))
-        if not bool(jnp.any(valid)):
+        # Compact exact training rows once. Stop before consuming proposal keys
+        # when no actual observation can condition the GP.
+        training_mask = np.asarray(jax.device_get(valid), dtype=np.bool_)
+        if not np.any(training_mask):
             termination = "no_valid_training_observations"
             break
         encoded = jnp.stack(tuple(record.point.encoded for record in records))
@@ -755,7 +780,7 @@ def multiobjective_bayesian_optimize(
         tuple_units, tuple_categories = _candidate_tuples(
             problem.domain,
             candidate_key,
-            cast(Any, plan),
+            plan,
         )
         q = min(plan.batch_size, plan.max_evaluations - len(records))
         tuple_units, tuple_categories = tuple_units[:, :q], tuple_categories[:, :q]
@@ -774,19 +799,18 @@ def multiobjective_bayesian_optimize(
             encoded,
             objectives,
             constraints,
-            valid,
+            training_mask,
             candidates[eligible],
             fantasy_key,
         )
         scored_count += eligible.size
-        if not bool(
-            jnp.all(jnp.isfinite(scores)) & jnp.all(jnp.isfinite(standard_errors))
-        ):
+        finite = jnp.all(jnp.isfinite(scores)) & jnp.all(jnp.isfinite(standard_errors))
+        if not bool(jax.device_get(finite)):
             raise ValueError(
                 "Nonfinite multiobjective acquisition; no physical proposal was evaluated."
             )
-        selected_local = int(jnp.argmax(scores))
-        selected = int(eligible[selected_local])
+        selected_local = jnp.argmax(scores)
+        selected = jnp.asarray(eligible)[selected_local]
         estimates.append(scores[selected_local])
         errors.append(standard_errors[selected_local])
         batch_sizes.append(q)

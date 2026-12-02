@@ -24,7 +24,7 @@ FAMILY_COORDINATES = (
 )
 
 
-def test_exponential_families_scenario_1() -> None:
+def test_family_duality_round_trip_kl_and_fisher_identities() -> None:
     for family, natural_values in FAMILY_COORDINATES:
         natural = family.natural(natural_values)
         mean = family.mean_from_natural(natural)
@@ -58,6 +58,9 @@ def test_exponential_families_scenario_1() -> None:
         )
         assert bool(conversion.valid)
         assert int(conversion.status) == phx.uq.EXPONENTIAL_FAMILY_SUCCESS
+
+
+def test_family_signatures_prevent_cross_family_coordinate_use() -> None:
     bernoulli = phx.uq.BernoulliFamily()
     poisson = phx.uq.PoissonFamily()
     with pytest.raises(ValueError, match="signature"):
@@ -69,6 +72,9 @@ def test_exponential_families_scenario_1() -> None:
         )
     with pytest.raises(ValueError, match="Unknown exponential-family status"):
         phx.uq.exponential_family_status_name(99)
+
+
+def test_family_sampling_matches_declared_moments() -> None:
     for law, expected_mean, expected_variance in (
         (
             phx.uq.BernoulliFamily().law(jnp.asarray([jnp.log(0.35 / 0.65)])),
@@ -93,6 +99,9 @@ def test_exponential_families_scenario_1() -> None:
             jnp.var(samples), expected_variance, atol=0.06, rtol=0.08
         )
         assert isinstance(law, phx.uq.AbstractProbabilityLaw)
+
+
+def test_normalized_log_probabilities_match_independent_formulas() -> None:
     probability = 0.3
     bernoulli = phx.uq.BernoulliFamily().law(
         jnp.asarray([jnp.log(probability) - jnp.log1p(-probability)])
@@ -138,6 +147,9 @@ def test_exponential_families_scenario_1() -> None:
         1.0,
         atol=2e-12,
     )
+
+
+def test_mean_and_natural_domains_distinguish_boundaries_and_exteriors() -> None:
     bernoulli = phx.uq.BernoulliFamily()
     bernoulli_boundary = bernoulli.mean_domain(
         bernoulli.mean(jnp.asarray([[0.0], [1.0]]))
@@ -186,7 +198,7 @@ def test_exponential_families_scenario_1() -> None:
     assert jnp.isneginf(bernoulli.log_prob(bernoulli.natural(jnp.asarray([0.0])), 2.0))
 
 
-def test_exponential_families_scenario_2() -> None:
+def test_batched_laws_preserve_sample_batch_and_intrinsic_axes_under_transforms() -> None:
     family = phx.uq.BernoulliFamily()
     natural_values = jnp.asarray([[-1.0], [0.0], [1.0]], dtype=jnp.float32)
     observations = jnp.asarray([[0.0, 1.0, 0.0], [1.0, 0.0, 1.0]], dtype=jnp.float32)
@@ -210,6 +222,9 @@ def test_exponential_families_scenario_2() -> None:
     assert compiled.dtype == jnp.float32
     assert jnp.all(jnp.isfinite(compiled))
     assert jnp.all(jnp.isfinite(gradient))
+
+
+def test_log_weighted_projection_is_mergeable_and_retains_batch_axes() -> None:
     family = phx.uq.BernoulliFamily()
     observations = jnp.asarray([0.0, 1.0, 1.0, 0.0, 1.0, 1.0])
     log_weights = jnp.asarray([-0.7, 0.2, 1.1, -1.3, 0.6, -0.2])
@@ -250,6 +265,9 @@ def test_exponential_families_scenario_2() -> None:
     np.testing.assert_allclose(batched.mean_coordinates.values[:, 0], [0.5, 0.75])
     assert batched.valid.shape == (2,)
     assert jnp.all(batched.valid)
+
+
+def test_projection_reports_invalid_inputs_zero_weight_and_boundary_mles() -> None:
     family = phx.uq.BernoulliFamily()
     masked = phx.uq.project_exponential_family(
         family,
@@ -296,7 +314,7 @@ def test_exponential_families_scenario_2() -> None:
     assert not bool(no_weight.valid)
 
 
-def test_exponential_families_scenario_3() -> None:
+def test_scalar_family_likelihood_delegates_normalized_density_and_sampling() -> None:
     family = phx.uq.PoissonFamily()
     likelihood = phx.uq.ScalarNaturalExponentialFamilyLikelihood(family)
     location = jnp.asarray([jnp.log(1.2), jnp.log(2.5)])
@@ -309,6 +327,11 @@ def test_exponential_families_scenario_3() -> None:
         likelihood.log_prob(location, targets, scale=1.0)
     with pytest.raises(ValueError, match="one natural coordinate"):
         phx.uq.ScalarNaturalExponentialFamilyLikelihood(phx.uq.NormalFamily())
+
+
+def test_exponential_family_laws_are_posterior_prior_leaves_with_shape_semantics() -> (
+    None
+):
     scalar_prior = phx.uq.BernoulliFamily().law(jnp.asarray([0.3]))
     scalar_space = phx.uq.ParameterSpace(
         jnp.zeros((3,)),
@@ -339,6 +362,9 @@ def test_exponential_families_scenario_3() -> None:
         phx.uq.ParameterSpace(jnp.ones((2,)), priors=shaped_prior)
     with pytest.raises(ValueError, match="supports only Normal/Identity"):
         phx.uq.GaussianPriorWhitening.from_parameter_space(scalar_space)
+
+
+def test_existing_scalar_distributions_implement_common_probability_law() -> None:
     laws = (
         phx.uq.Uniform(-1.0, 2.0),
         phx.uq.Normal(0.0, 1.0),

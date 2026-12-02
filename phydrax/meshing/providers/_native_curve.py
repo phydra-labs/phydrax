@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from fractions import Fraction
 from functools import lru_cache
 from itertools import accumulate
@@ -886,43 +887,24 @@ def _selected_curve_rows(
     )
 
 
-def _endpoint_junctions(
+type _EndpointKey = tuple[str, str | int]
+
+
+def _authored_curve_endpoint_groups(
     source: sources_owner.NativeCurveSource,
-    specification: CurveMeshingSpec,
     scope_entity_ids: np.ndarray,
     chart_rows: np.ndarray,
     source_ranges: np.ndarray,
     chart_reversed: np.ndarray,
-    charts: CurveCharts,
     /,
 ) -> tuple[
-    np.ndarray,
-    tuple[str | None, ...],
-    np.ndarray,
-    np.ndarray,
+    list[_EndpointKey | None],
+    dict[_EndpointKey, list[int]],
+    dict[tuple[int, Fraction], list[int]],
 ]:
-    """Group endpoints by authored vertex, exact source parameter, or junction."""
-    count = scope_entity_ids.size
-    parent = np.arange(2 * count, dtype=np.int64)
-    endpoint_sources: list[tuple[str, str | int] | None] = [None] * (2 * count)
+    endpoint_sources: list[_EndpointKey | None] = [None] * (2 * scope_entity_ids.size)
     parameter_groups: dict[tuple[int, Fraction], list[int]] = {}
-    source_groups: dict[tuple[str, str | int], list[int]] = {}
-
-    def find(node: int, /) -> int:
-        root = node
-        while parent[root] != root:
-            root = int(parent[root])
-        while parent[node] != node:
-            following = int(parent[node])
-            parent[node] = root
-            node = following
-        return root
-
-    def union(first: int, second: int, /) -> None:
-        left, right = find(first), find(second)
-        if left != right:
-            parent[max(left, right)] = min(left, right)
-
+    source_groups: dict[_EndpointKey, list[int]] = {}
     for row, (scope_id, chart) in enumerate(
         zip(scope_entity_ids, chart_rows, strict=True)
     ):
@@ -972,74 +954,19 @@ def _endpoint_junctions(
         parameter_groups.setdefault((int(scope_id), Fraction(high)), []).append(
             2 * row + 1
         )
+    return endpoint_sources, source_groups, parameter_groups
 
-    for nodes in source_groups.values():
-        for node in nodes[1:]:
-            union(nodes[0], node)
-    for nodes in parameter_groups.values():
-        source_entities = {
-            endpoint_sources[node] for node in nodes if endpoint_sources[node] is not None
-        }
-        if len(source_entities) > 1:
-            raise MeshingFailure(
-                MeshingFailureCategory.INVALID_SOURCE,
-                "charts of one source curve disagree on a shared parameter endpoint identity",
-                provider_code="native_curve_junction",
-                stage="source_inspection",
-            )
-        for node in nodes[1:]:
-            union(nodes[0], node)
 
-    explicit_names: dict[int, str] = {}
-    scope_rows: dict[int, list[int]] = {}
-    for row, scope_id in enumerate(scope_entity_ids.tolist()):
-        scope_rows.setdefault(int(scope_id), []).append(row)
-    for junction in specification.junctions:
-        members: list[int] = []
-        for scope_id, end in junction.endpoints:
-            rows = scope_rows.get(int(scope_id), [])
-            if not rows:
-                raise MeshingFailure(
-                    MeshingFailureCategory.INVALID_SPECIFICATION,
-                    f"curve junction {junction.name!r} names a curve scope entity outside the source scope",
-                    provider_code="native_curve_preflight",
-                    stage="source_inspection",
-                    entity_ids=(int(scope_id),),
-                )
-            row = rows[0] if end == "start" else rows[-1]
-            members.append(2 * row + (0 if end == "start" else 1))
-        for node in members[1:]:
-            union(members[0], node)
-        explicit_names[members[0]] = junction.name
-
-    components: dict[int, list[int]] = {}
-    for node in range(2 * count):
-        components.setdefault(find(node), []).append(node)
-    named_roots: dict[int, set[str]] = {}
-    for node, name in explicit_names.items():
-        named_roots.setdefault(find(node), set()).add(name)
-    if any(len(names) > 1 for names in named_roots.values()):
-        raise MeshingFailure(
-            MeshingFailureCategory.INVALID_SPECIFICATION,
-            "distinct curve junction names cannot identify one shared source vertex",
-            provider_code="native_curve_preflight",
-            stage="source_inspection",
-        )
-    roots = sorted(
-        (
-            root
-            for root, nodes in components.items()
-            if len(nodes) > 1 or root in named_roots
-        ),
-        key=lambda root: min(components[root]),
-    )
-    group_rows = {root: row for row, root in enumerate(roots)}
-    endpoints = np.full((count, 2), -1, dtype=np.int64)
-    for row in range(count):
-        for side in range(2):
-            root = find(2 * row + side)
-            if root in group_rows:
-                endpoints[row, side] = group_rows[root]
+def _prove_curve_junction_geometry(
+    charts: CurveCharts,
+    specification: CurveMeshingSpec,
+    count: int,
+    roots: list[int],
+    components: dict[int, list[int]],
+    endpoint_sources: list[_EndpointKey | None],
+    named_roots: dict[int, set[str]],
+    /,
+) -> tuple[tuple[str | None, ...], np.ndarray, np.ndarray]:
     endpoint_points = np.stack(
         [
             np.asarray(
@@ -1088,12 +1015,129 @@ def _endpoint_junctions(
                 stage="source_inspection",
             )
         junction_names.append(explicit)
-    return (
-        endpoints,
-        tuple(junction_names),
-        junction_points,
-        junction_spread,
+    return tuple(junction_names), junction_points, junction_spread
+
+
+def _bind_explicit_curve_junctions(
+    specification: CurveMeshingSpec,
+    scope_entity_ids: np.ndarray,
+    union: Callable[[int, int], None],
+    /,
+) -> dict[int, str]:
+    explicit_names: dict[int, str] = {}
+    scope_rows: dict[int, list[int]] = {}
+    for row, scope_id in enumerate(scope_entity_ids.tolist()):
+        scope_rows.setdefault(int(scope_id), []).append(row)
+    for junction in specification.junctions:
+        members: list[int] = []
+        for scope_id, end in junction.endpoints:
+            rows = scope_rows.get(int(scope_id), [])
+            if not rows:
+                raise MeshingFailure(
+                    MeshingFailureCategory.INVALID_SPECIFICATION,
+                    f"curve junction {junction.name!r} names a curve scope entity outside the source scope",
+                    provider_code="native_curve_preflight",
+                    stage="source_inspection",
+                    entity_ids=(int(scope_id),),
+                )
+            row = rows[0] if end == "start" else rows[-1]
+            members.append(2 * row + (0 if end == "start" else 1))
+        for node in members[1:]:
+            union(members[0], node)
+        explicit_names[members[0]] = junction.name
+    return explicit_names
+
+
+def _endpoint_junctions(
+    source: sources_owner.NativeCurveSource,
+    specification: CurveMeshingSpec,
+    scope_entity_ids: np.ndarray,
+    chart_rows: np.ndarray,
+    source_ranges: np.ndarray,
+    chart_reversed: np.ndarray,
+    charts: CurveCharts,
+    /,
+) -> tuple[
+    np.ndarray,
+    tuple[str | None, ...],
+    np.ndarray,
+    np.ndarray,
+]:
+    """Group endpoints by authored vertex, exact source parameter, or junction."""
+    count = scope_entity_ids.size
+    parent = np.arange(2 * count, dtype=np.int64)
+    endpoint_sources, source_groups, parameter_groups = _authored_curve_endpoint_groups(
+        source, scope_entity_ids, chart_rows, source_ranges, chart_reversed
     )
+
+    def find(node: int, /) -> int:
+        root = node
+        while parent[root] != root:
+            root = int(parent[root])
+        while parent[node] != node:
+            following = int(parent[node])
+            parent[node] = root
+            node = following
+        return root
+
+    def union(first: int, second: int, /) -> None:
+        left, right = find(first), find(second)
+        if left != right:
+            parent[max(left, right)] = min(left, right)
+
+    for nodes in source_groups.values():
+        for node in nodes[1:]:
+            union(nodes[0], node)
+    for nodes in parameter_groups.values():
+        source_entities = {
+            endpoint_sources[node] for node in nodes if endpoint_sources[node] is not None
+        }
+        if len(source_entities) > 1:
+            raise MeshingFailure(
+                MeshingFailureCategory.INVALID_SOURCE,
+                "charts of one source curve disagree on a shared parameter endpoint identity",
+                provider_code="native_curve_junction",
+                stage="source_inspection",
+            )
+        for node in nodes[1:]:
+            union(nodes[0], node)
+
+    explicit_names = _bind_explicit_curve_junctions(
+        specification, scope_entity_ids, union
+    )
+
+    components: dict[int, list[int]] = {}
+    for node in range(2 * count):
+        components.setdefault(find(node), []).append(node)
+    named_roots: dict[int, set[str]] = {}
+    for node, name in explicit_names.items():
+        named_roots.setdefault(find(node), set()).add(name)
+    if any(len(names) > 1 for names in named_roots.values()):
+        raise MeshingFailure(
+            MeshingFailureCategory.INVALID_SPECIFICATION,
+            "distinct curve junction names cannot identify one shared source vertex",
+            provider_code="native_curve_preflight",
+            stage="source_inspection",
+        )
+    roots = sorted(
+        (
+            root
+            for root, nodes in components.items()
+            if len(nodes) > 1 or root in named_roots
+        ),
+        key=lambda root: min(components[root]),
+    )
+    group_rows = {root: row for row, root in enumerate(roots)}
+    endpoints = np.full((count, 2), -1, dtype=np.int64)
+    for row in range(count):
+        for side in range(2):
+            root = find(2 * row + side)
+            if root in group_rows:
+                endpoints[row, side] = group_rows[root]
+    names, junction_points, junction_spread = _prove_curve_junction_geometry(
+        charts, specification, count, roots, components, endpoint_sources, named_roots
+    )
+    return endpoints, names, junction_points, junction_spread
 
 
 def _selected_source_vertex_ids(
@@ -2011,35 +2055,16 @@ def _source_vertex_index(
     return -1
 
 
-def _organization(
+def _curve_network_labels(
     mesh: cell_mesh_owner.CellMesh,
     prepared: PreparedCurveNetwork,
+    cell_ids: np.ndarray,
+    vertex_ids: np.ndarray,
     cell_rows: np.ndarray,
-    cell_parameters: np.ndarray,
-    deviation_bounds: np.ndarray,
     vertex_junctions: np.ndarray,
     vertex_source_vertices: tuple[tuple[int, ...], ...],
     /,
-) -> NativeMeshOrganization:
-    cell_set = mesh.entity_set(1)
-    cell_ids = np.asarray(mesh.blocks[0].global_ids, dtype=np.int64)
-    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
-    curve_scope_ids = tuple(dict.fromkeys(prepared.scope_entity_ids.tolist()))
-    patches = tuple(
-        MeshPatch(
-            f"curve:{scope_id}",
-            _mesh_scope(
-                mesh,
-                1,
-                cell_ids[np.isin(prepared.scope_entity_ids[cell_rows], (scope_id,))],
-            ),
-        )
-        for scope_id in curve_scope_ids
-    )
-    curve_source_keys = {
-        int(scope_id): prepared.source.source_entity_key_for_scope(1, int(scope_id))
-        for scope_id in np.unique(prepared.scope_entity_ids).tolist()
-    }
+) -> list[MeshLabel]:
     labels: list[MeshLabel] = [
         MeshLabel(
             name,
@@ -2095,64 +2120,23 @@ def _organization(
                 _mesh_scope(mesh, 0, vertex_ids[rows]),
             )
         )
+    return labels
 
-    def source_parameter(row: int, value: float, /) -> Fraction:
-        lower, upper = sorted(
-            Fraction(float(item)) for item in prepared.source_ranges[row]
-        )
-        return lower + Fraction(float(value)) * (upper - lower)
 
-    represented_intervals = tuple(
-        (
-            source_parameter(row, lower),
-            source_parameter(row, upper),
-        )
-        for row, (lower, upper) in zip(
-            cell_rows.tolist(), cell_parameters.tolist(), strict=True
-        )
-    )
-    source_parameter_values = np.asarray(
-        [
-            (
-                float(first),
-                float(last),
-            )
-            for first, last in represented_intervals
-        ],
-        dtype=np.float64,
-    )
-    exact_intervals = tuple(
-        interval if np.isfinite(deviation_bounds[row]) else None
-        for row, interval in enumerate(represented_intervals)
-    )
-    association = association_owner.GeometryAssociation(
-        association_owner.GeometryAssociationKind.CURVE,
-        prepared.source.source_id,
-        prepared.source.source_revision,
-        cell_set.entity_set_id,
-        cell_ids,
-        tuple(
-            curve_source_keys[int(prepared.scope_entity_ids[row])][0]
-            for row in cell_rows.tolist()
-        ),
-        np.where(np.isfinite(deviation_bounds), deviation_bounds, np.inf),
-        resolved=np.isfinite(deviation_bounds),
-        exact=bool(np.all(deviation_bounds == 0.0)),
-        source_roles=(association_owner.GeometrySourceEntityRole.EDGE,) * cell_ids.size,
-        source_occurrence_paths=tuple(
-            curve_source_keys[int(prepared.scope_entity_ids[row])][1]
-            for row in cell_rows.tolist()
-        ),
-        parameters=np.stack(
-            (
-                np.mean(source_parameter_values, axis=1),
-                np.full((cell_ids.size,), np.nan, dtype=np.float64),
-            ),
-            axis=1,
-        ),
-        orientations=np.ones((cell_ids.size,), dtype=np.int8),
-        source_parameter_intervals=exact_intervals,
-    )
+def _curve_network_vertex_associations(
+    mesh: cell_mesh_owner.CellMesh,
+    prepared: PreparedCurveNetwork,
+    curve_source_keys: dict[int, tuple[str, tuple[str, ...]]],
+    vertex_ids: np.ndarray,
+    cell_rows: np.ndarray,
+    cell_parameters: np.ndarray,
+    vertex_source_vertices: tuple[tuple[int, ...], ...],
+    source_parameter: Callable[[int, float], Fraction],
+    /,
+) -> tuple[
+    list[association_owner.GeometryAssociation],
+    list[association_owner.GeometryAssociation],
+]:
     vertex_set = mesh.entity_set(0)
     cell_vertices = np.asarray(mesh.blocks[0].vertices, dtype=np.int64)
     vertex_parameters: list[dict[int, set[Fraction]]] = [
@@ -2258,6 +2242,115 @@ def _organization(
                 source_occurrence_paths=(source_entity_key[1],),
             )
         )
+    return vertex_associations, source_vertex_associations
+
+
+def _organization(
+    mesh: cell_mesh_owner.CellMesh,
+    prepared: PreparedCurveNetwork,
+    cell_rows: np.ndarray,
+    cell_parameters: np.ndarray,
+    deviation_bounds: np.ndarray,
+    vertex_junctions: np.ndarray,
+    vertex_source_vertices: tuple[tuple[int, ...], ...],
+    /,
+) -> NativeMeshOrganization:
+    cell_set = mesh.entity_set(1)
+    cell_ids = np.asarray(mesh.blocks[0].global_ids, dtype=np.int64)
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    curve_scope_ids = tuple(dict.fromkeys(prepared.scope_entity_ids.tolist()))
+    patches = tuple(
+        MeshPatch(
+            f"curve:{scope_id}",
+            _mesh_scope(
+                mesh,
+                1,
+                cell_ids[np.isin(prepared.scope_entity_ids[cell_rows], (scope_id,))],
+            ),
+        )
+        for scope_id in curve_scope_ids
+    )
+    curve_source_keys = {
+        int(scope_id): prepared.source.source_entity_key_for_scope(1, int(scope_id))
+        for scope_id in np.unique(prepared.scope_entity_ids).tolist()
+    }
+    labels = _curve_network_labels(
+        mesh,
+        prepared,
+        cell_ids,
+        vertex_ids,
+        cell_rows,
+        vertex_junctions,
+        vertex_source_vertices,
+    )
+
+    def source_parameter(row: int, value: float, /) -> Fraction:
+        lower, upper = sorted(
+            Fraction(float(item)) for item in prepared.source_ranges[row]
+        )
+        return lower + Fraction(float(value)) * (upper - lower)
+
+    represented_intervals = tuple(
+        (
+            source_parameter(row, lower),
+            source_parameter(row, upper),
+        )
+        for row, (lower, upper) in zip(
+            cell_rows.tolist(), cell_parameters.tolist(), strict=True
+        )
+    )
+    source_parameter_values = np.asarray(
+        [
+            (
+                float(first),
+                float(last),
+            )
+            for first, last in represented_intervals
+        ],
+        dtype=np.float64,
+    )
+    exact_intervals = tuple(
+        interval if np.isfinite(deviation_bounds[row]) else None
+        for row, interval in enumerate(represented_intervals)
+    )
+    association = association_owner.GeometryAssociation(
+        association_owner.GeometryAssociationKind.CURVE,
+        prepared.source.source_id,
+        prepared.source.source_revision,
+        cell_set.entity_set_id,
+        cell_ids,
+        tuple(
+            curve_source_keys[int(prepared.scope_entity_ids[row])][0]
+            for row in cell_rows.tolist()
+        ),
+        np.where(np.isfinite(deviation_bounds), deviation_bounds, np.inf),
+        resolved=np.isfinite(deviation_bounds),
+        exact=bool(np.all(deviation_bounds == 0.0)),
+        source_roles=(association_owner.GeometrySourceEntityRole.EDGE,) * cell_ids.size,
+        source_occurrence_paths=tuple(
+            curve_source_keys[int(prepared.scope_entity_ids[row])][1]
+            for row in cell_rows.tolist()
+        ),
+        parameters=np.stack(
+            (
+                np.mean(source_parameter_values, axis=1),
+                np.full((cell_ids.size,), np.nan, dtype=np.float64),
+            ),
+            axis=1,
+        ),
+        orientations=np.ones((cell_ids.size,), dtype=np.int8),
+        source_parameter_intervals=exact_intervals,
+    )
+    vertex_associations, source_vertex_associations = _curve_network_vertex_associations(
+        mesh,
+        prepared,
+        curve_source_keys,
+        vertex_ids,
+        cell_rows,
+        cell_parameters,
+        vertex_source_vertices,
+        source_parameter,
+    )
 
     return NativeMeshOrganization(
         patches=patches,

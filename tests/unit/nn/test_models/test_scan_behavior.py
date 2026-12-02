@@ -36,7 +36,7 @@ def _assert_finite_nonzero_gradients(model: _ArrayModel, value: jax.Array) -> No
     assert any(bool(jnp.any(leaf != 0.0)) for leaf in leaves)
 
 
-def test_scan_behavior_scenario_1() -> None:
+def test_mlp_scan_matches_loop_outputs_and_parameter_counts_across_depths() -> None:
     for depth, input_size, key_value in ((0, 2, 2), (1, 2, 4), (4, 3, 0)):
         key = jr.key(key_value)
         loop = MLP(
@@ -59,6 +59,8 @@ def test_scan_behavior_scenario_1() -> None:
         assert _num_params(scanned) == _num_params(loop), depth
         assert jnp.allclose(loop(value), scanned(value)), depth
 
+
+def test_mlp_scan_has_finite_nonzero_parameter_gradients() -> None:
     differentiable = MLP(
         in_size=2,
         out_size=2,
@@ -69,6 +71,8 @@ def test_scan_behavior_scenario_1() -> None:
     )
     _assert_finite_nonzero_gradients(differentiable, jr.normal(jr.key(7), (2,)))
 
+
+def test_mlp_scan_fallback_heterogeneous_hidden_sizes() -> None:
     heterogeneous = MLP(
         in_size=3,
         out_size=2,
@@ -78,6 +82,9 @@ def test_scan_behavior_scenario_1() -> None:
     )
     assert heterogeneous(jr.normal(jr.key(9), (3,))).shape == (2,)
     assert heterogeneous.scan
+
+
+def test_feynmann_scan_matches_loop_outputs_and_parameter_count() -> None:
     key = jr.key(10)
     loop = FeynmaNN(
         in_size=3,
@@ -101,6 +108,8 @@ def test_scan_behavior_scenario_1() -> None:
     assert _num_params(scanned) == _num_params(loop)
     assert jnp.allclose(loop(value), scanned(value))
 
+
+def test_feynmann_scan_has_finite_nonzero_parameter_gradients() -> None:
     differentiable = FeynmaNN(
         in_size=2,
         out_size=2,
@@ -111,6 +120,9 @@ def test_scan_behavior_scenario_1() -> None:
         key=jr.key(12),
     )
     _assert_finite_nonzero_gradients(differentiable, jr.normal(jr.key(13), (2,)))
+
+
+def test_fno_scan_matches_loop_outputs_and_parameter_counts_across_ranks() -> None:
     cases = (
         (
             (6,),

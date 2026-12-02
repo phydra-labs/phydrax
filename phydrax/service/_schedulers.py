@@ -105,7 +105,20 @@ class SubprocessCommandExecutor:
             shell=False,
             start_new_session=True,
         )
-        assert process.stdout is not None and process.stderr is not None
+        process_stdout, process_stderr = process.stdout, process.stderr
+        process_stdin = process.stdin
+        if (
+            process_stdout is None
+            or process_stderr is None
+            or (stdin is not None and process_stdin is None)
+        ):
+            _terminate_process_group(process)
+            for stream in (process_stdin, process_stdout, process_stderr):
+                if stream is not None:
+                    stream.close()
+            raise IntegrityError(
+                "Scheduler command did not provide its configured pipes."
+            )
         stdout: list[bytes] = []
         stderr: list[bytes] = []
         overflow = threading.Event()
@@ -124,15 +137,13 @@ class SubprocessCommandExecutor:
                     overflow.set()
 
         readers = (
-            threading.Thread(target=drain, args=(process.stdout, stdout), daemon=True),
-            threading.Thread(target=drain, args=(process.stderr, stderr), daemon=True),
+            threading.Thread(target=drain, args=(process_stdout, stdout), daemon=True),
+            threading.Thread(target=drain, args=(process_stderr, stderr), daemon=True),
         )
         for reader in readers:
             reader.start()
         writer = None
-        if stdin is not None:
-            assert process.stdin is not None
-            process_stdin = process.stdin
+        if stdin is not None and process_stdin is not None:
 
             def write_input() -> None:
                 try:

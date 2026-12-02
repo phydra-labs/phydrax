@@ -268,74 +268,52 @@ def horizon_score_diagnostics(
     covered = (target_values >= lower_values) & (target_values <= upper_values)
     widths = upper_values - lower_values
 
-    crps_by_horizon: list[Array] = []
-    energy_by_horizon: list[Array] = []
-    pointwise_by_horizon: list[Array] = []
-    simultaneous_by_horizon: list[Array] = []
-    width_by_horizon: list[Array] = []
-    for index in range(horizon_values.shape[0]):
-        horizon_mask = active_mask[:, index]
-        horizon_weights = declared_weights[:, index]
-        crps_by_horizon.append(
-            _weighted_mean(
-                crps_values[:, index],
-                horizon_mask,
-                horizon_weights,
-            )
-        )
-        pointwise_by_horizon.append(
-            _weighted_mean(
-                covered[:, index].astype("float64"),
-                horizon_mask,
-                horizon_weights,
-            )
-        )
-        width_by_horizon.append(
-            _weighted_mean(
-                widths[:, index],
-                horizon_mask,
-                horizon_weights,
-            )
-        )
-        per_case_simultaneous = jnp.all(
-            covered[:, index] | ~horizon_mask,
-            axis=-1,
-        ).astype("float64")
-        simultaneous_by_horizon.append(
-            _weighted_mean(
-                per_case_simultaneous,
-                case_valid[:, index],
-                jnp.ones_like(per_case_simultaneous),
-            )
+    def score_horizon(index: Array) -> tuple[Array, Array, Array, Array, Array]:
+        mask = active_mask[:, index]
+        weights = declared_weights[:, index]
+        per_case = jnp.all(covered[:, index] | ~mask, axis=-1).astype(jnp.float64)
+        simultaneous = _weighted_mean(
+            per_case, case_valid[:, index], jnp.ones_like(per_case)
         )
 
-        per_case_energy: list[Array] = []
-        for case_index in range(target_values.shape[0]):
-            event_mask = horizon_mask[case_index]
-            event_weights = jnp.where(
-                event_mask,
-                horizon_weights[case_index],
-                0.0,
+        def score_case(case: Array) -> Array:
+            event_mask = mask[case]
+            weight = jnp.where(event_mask, weights[case], 0.0)
+            scale = jnp.sqrt(weight / jnp.maximum(jnp.sum(weight), 1e-12))
+            samples = (
+                jnp.where(event_mask[None, :], sample_values[:, case, index], 0.0)
+                * scale[None, :]
             )
-            normalized = event_weights / jnp.maximum(jnp.sum(event_weights), 1e-12)
-            scale = jnp.sqrt(normalized)
-            score = energy_score(
-                sample_values[:, case_index, index] * scale,
-                target_values[case_index, index] * scale,
-                sample_axis=0,
-            )
-            per_case_energy.append(
-                jnp.where(case_valid[case_index, index], score, jnp.nan)
-            )
-        energy_by_horizon.append(jnp.nanmean(jnp.stack(per_case_energy)))
+            target = jnp.where(event_mask, target_values[case, index], 0.0) * scale
+            score = energy_score(samples, target)
+            return jnp.where(case_valid[case, index], score, jnp.nan)
+
+        energy = jnp.nanmean(
+            jax.lax.map(score_case, jnp.arange(target_values.shape[0], dtype=jnp.int32))
+        )
+        return (
+            _weighted_mean(crps_values[:, index], mask, weights),
+            energy,
+            _weighted_mean(covered[:, index].astype(jnp.float64), mask, weights),
+            simultaneous,
+            _weighted_mean(widths[:, index], mask, weights),
+        )
+
+    (
+        crps_by_horizon,
+        energy_by_horizon,
+        pointwise_by_horizon,
+        simultaneous_by_horizon,
+        width_by_horizon,
+    ) = jax.lax.map(score_horizon, jnp.arange(horizon_values.size, dtype=jnp.int32))
 
     return HorizonScoreDiagnostics(
         horizons=horizon_values,
-        marginal_crps=jnp.stack(crps_by_horizon),
-        energy_score=jnp.stack(energy_by_horizon),
-        pointwise_coverage=jnp.stack(pointwise_by_horizon),
-        simultaneous_coverage=jnp.stack(simultaneous_by_horizon),
-        interval_width=jnp.stack(width_by_horizon),
+        marginal_crps=crps_by_horizon,
+        energy_score=energy_by_horizon,
+        pointwise_coverage=pointwise_by_horizon,
+        simultaneous_coverage=simultaneous_by_horizon,
+        interval_width=width_by_horizon,
         valid_cases=jnp.sum(case_valid, axis=0),
         lower_quantile=lower,
         upper_quantile=upper,

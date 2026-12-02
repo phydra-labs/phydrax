@@ -371,439 +371,109 @@ def _reduced_model(
     )
 
 
-def _solve_reduced_newton_krylov(
+def _solve_reduced_direction(
+    problem: StateDesignProblem,
+    current_design: PyTree[Any],
+    reduced_hessian_action: _TreeAction,
+    reduced_gradient: PyTree[Array],
+    reduced_template: LinearSolveTemplate,
+    numeric_refreshes: Array,
+    /,
+) -> tuple[PyTree[Array], Array, Array, Array, LinearSolveResult, Array]:
+    design_space = PyTreeSpace(current_design)
+    reduced_operator = FunctionLinearOperator(
+        reduced_hessian_action,
+        source=design_space,
+        target=design_space,
+        transpose_action=reduced_hessian_action,
+        properties=OperatorProperties(
+            self_adjoint=True,
+            evidence={"self_adjoint": "construction"},
+        ),
+        operator_id="reduced-newton-hessian",
+        closure_convert=False,
+    )
+    reduced_system = LinearSystem(
+        reduced_operator,
+        problem_id=f"{problem.problem_id}/reduced-hessian",
+    )
+    prepared_reduced = bind_numeric(
+        reduced_template,
+        reduced_system,
+        numeric_version=numeric_refreshes + 2,
+    )
+    direction_result = solve_linear(
+        prepared_reduced,
+        _tree_negative(reduced_gradient),
+    )
+    action_count = jnp.asarray(
+        direction_result.diagnostics.matvec_count,
+        dtype=jnp.int32,
+    ) + jnp.asarray(
+        direction_result.diagnostics.adjoint_matvec_count,
+        dtype=jnp.int32,
+    )
+    newton_direction = direction_result.value
+    if problem.design_bounds is not None:
+        newton_direction = _projected_displacement(
+            problem.design_bounds,
+            current_design,
+            newton_direction,
+        )
+    newton_directional = _tree_inner(
+        reduced_gradient,
+        newton_direction,
+    )
+    usable_direction = (
+        (direction_result.status == int(LinearSolveStatus.SUCCESS))
+        & _tree_allfinite(newton_direction)
+        & jnp.isfinite(newton_directional)
+        & (newton_directional < 0.0)
+    )
+
+    def use_newton(_: None) -> tuple[PyTree[Array], Array]:
+        return newton_direction, newton_directional
+
+    def use_gradient(_: None) -> tuple[PyTree[Array], Array]:
+        fallback = _tree_negative(reduced_gradient)
+        if problem.design_bounds is not None:
+            fallback = _projected_displacement(
+                problem.design_bounds,
+                current_design,
+                fallback,
+            )
+        return fallback, _tree_inner(reduced_gradient, fallback)
+
+    direction, directional = jax.lax.cond(
+        usable_direction,
+        use_newton,
+        use_gradient,
+        None,
+    )
+    used_fallback = (~usable_direction).astype(jnp.int32)
+    valid_direction = (
+        _tree_allfinite(direction) & jnp.isfinite(directional) & (directional < 0.0)
+    )
+    return (
+        direction,
+        directional,
+        used_fallback,
+        valid_direction,
+        direction_result,
+        action_count,
+    )
+
+
+def _reduced_newton_result(
     method: ReducedNewtonKrylov,
     problem: StateDesignProblem,
-    initial_state: PyTree[Any],
-    initial_design: PyTree[Any],
-    /,
-    *,
+    carry: _ReducedNewtonCarry,
+    state_template: LinearSolveTemplate,
+    adjoint_template: LinearSolveTemplate,
     termination: OptimizationTermination,
     args: Any,
+    /,
 ) -> StateDesignResult:
-    if not isinstance(problem, StateDesignProblem):
-        raise TypeError("problem must be a StateDesignProblem.")
-    if not isinstance(termination, OptimizationTermination):
-        raise TypeError("termination must be an OptimizationTermination.")
-    state = _validate_real_inexact_tree(initial_state, name="initial_state")
-    design = _validate_real_inexact_tree(initial_design, name="initial_design")
-    if problem.design_bounds is not None:
-        design = problem.design_bounds.project(design)
-    state_result = problem.solve_state(design, state, args=args)
-    state = state_result.state
-    state_template, adjoint_template, reduced_template = _prepare_linear_templates(
-        method,
-        problem,
-        state,
-        design,
-        state_result.residual,
-    )
-    initial_status = jnp.where(
-        state_result.acceptance.accepted,
-        int(OptimizationStatus.ITERATING),
-        int(OptimizationStatus.BACKEND_FAILED),
-    ).astype(jnp.int32)
-    initial_adjoint = jax.tree.map(jnp.zeros_like, state_result.residual)
-    design_scalar = _tree_norm(design)
-    initial_carry = (
-        state_result,
-        design,
-        initial_status,
-        jnp.asarray(0, dtype=jnp.int32),
-        jnp.asarray(1, dtype=jnp.int32),
-        state_result.diagnostics.objective_evaluations,
-        jnp.asarray(0, dtype=jnp.int32),
-        state_result.diagnostics.residual_evaluations,
-        state_result.diagnostics.jvp_evaluations,
-        state_result.diagnostics.vjp_evaluations,
-        state_result.diagnostics.hvp_evaluations,
-        state_result.diagnostics.linear_solves,
-        state_result.diagnostics.linear_iterations,
-        state_result.diagnostics.setup_refreshes + 3,
-        state_result.diagnostics.numeric_refreshes,
-        state_result.diagnostics.globalization_evaluations,
-        jnp.asarray(0, dtype=jnp.int32),
-        jnp.asarray(0, dtype=jnp.int32),
-        jnp.asarray(0, dtype=jnp.int32),
-        jnp.zeros_like(design_scalar),
-        jnp.zeros_like(design_scalar),
-        jnp.full_like(design_scalar, jnp.nan),
-        initial_adjoint,
-    )
-
-    def condition(carry: _ReducedNewtonCarry) -> Array:
-        (
-            _,
-            _,
-            status,
-            iterations,
-            _,
-            objective_evaluations,
-            *_,
-        ) = carry
-        within_evaluations = (
-            jnp.asarray(True)
-            if termination.maximum_evaluations is None
-            else objective_evaluations < termination.maximum_evaluations
-        )
-        return (
-            (status == int(OptimizationStatus.ITERATING))
-            & (iterations < termination.maximum_steps)
-            & within_evaluations
-        )
-
-    def body(carry: _ReducedNewtonCarry) -> _ReducedNewtonCarry:
-        (
-            current_state_result,
-            current_design,
-            status,
-            iterations,
-            state_solves,
-            objective_evaluations,
-            gradient_evaluations,
-            residual_evaluations,
-            jvp_evaluations,
-            vjp_evaluations,
-            hvp_evaluations,
-            linear_solves,
-            linear_iterations,
-            setup_refreshes,
-            numeric_refreshes,
-            globalization_evaluations,
-            accepted_steps,
-            rejected_steps,
-            direction_fallbacks,
-            final_step_norm,
-            accepted_rate,
-            initial_optimality,
-            _,
-        ) = carry
-        current_state = current_state_result.state
-        value, _ = problem.value(current_state, current_design, args)
-        (
-            _,
-            reduced_gradient,
-            adjoint,
-            adjoint_result,
-            adjoint_acceptance,
-            reduced_hessian_action,
-        ) = _reduced_model(
-            method,
-            problem,
-            current_state,
-            current_design,
-            args,
-            state_template,
-            adjoint_template,
-            numeric_refreshes,
-            current_state_result.acceptance,
-        )
-        projected_gradient = (
-            reduced_gradient
-            if problem.design_bounds is None
-            else problem.design_bounds.projected_gradient(
-                current_design,
-                reduced_gradient,
-            )
-        )
-        optimality = _tree_norm(projected_gradient)
-        next_initial_optimality = jnp.where(
-            gradient_evaluations == 0,
-            optimality,
-            initial_optimality,
-        )
-
-        def fail_model(status_code: OptimizationStatus) -> _ReducedNewtonCarry:
-            return (
-                current_state_result,
-                current_design,
-                jnp.asarray(status_code, dtype=jnp.int32),
-                iterations,
-                state_solves,
-                objective_evaluations + 3,
-                gradient_evaluations + 1,
-                residual_evaluations + 3,
-                jvp_evaluations + adjoint_result.diagnostics.adjoint_matvec_count,
-                vjp_evaluations + adjoint_result.diagnostics.matvec_count + 1,
-                hvp_evaluations,
-                linear_solves + 1,
-                linear_iterations + adjoint_result.diagnostics.iterations,
-                setup_refreshes,
-                numeric_refreshes + 2,
-                globalization_evaluations,
-                accepted_steps,
-                rejected_steps + 1,
-                direction_fallbacks,
-                final_step_norm,
-                accepted_rate,
-                next_initial_optimality,
-                adjoint,
-            )
-
-        def evaluate_direction(_: None) -> _ReducedNewtonCarry:
-            design_space = PyTreeSpace(current_design)
-            reduced_operator = FunctionLinearOperator(
-                reduced_hessian_action,
-                source=design_space,
-                target=design_space,
-                transpose_action=reduced_hessian_action,
-                properties=OperatorProperties(
-                    self_adjoint=True,
-                    evidence={"self_adjoint": "construction"},
-                ),
-                operator_id="reduced-newton-hessian",
-                closure_convert=False,
-            )
-            reduced_system = LinearSystem(
-                reduced_operator,
-                problem_id=f"{problem.problem_id}/reduced-hessian",
-            )
-            prepared_reduced = bind_numeric(
-                reduced_template,
-                reduced_system,
-                numeric_version=numeric_refreshes + 2,
-            )
-            direction_result = solve_linear(
-                prepared_reduced,
-                _tree_negative(reduced_gradient),
-            )
-            action_count = jnp.asarray(
-                direction_result.diagnostics.matvec_count,
-                dtype=jnp.int32,
-            ) + jnp.asarray(
-                direction_result.diagnostics.adjoint_matvec_count,
-                dtype=jnp.int32,
-            )
-            newton_direction = direction_result.value
-            if problem.design_bounds is not None:
-                newton_direction = _projected_displacement(
-                    problem.design_bounds,
-                    current_design,
-                    newton_direction,
-                )
-            newton_directional = _tree_inner(
-                reduced_gradient,
-                newton_direction,
-            )
-            usable_direction = (
-                (direction_result.status == int(LinearSolveStatus.SUCCESS))
-                & _tree_allfinite(newton_direction)
-                & jnp.isfinite(newton_directional)
-                & (newton_directional < 0.0)
-            )
-
-            def use_newton(_: None) -> tuple[PyTree[Array], Array]:
-                return newton_direction, newton_directional
-
-            def use_gradient(_: None) -> tuple[PyTree[Array], Array]:
-                fallback = _tree_negative(reduced_gradient)
-                if problem.design_bounds is not None:
-                    fallback = _projected_displacement(
-                        problem.design_bounds,
-                        current_design,
-                        fallback,
-                    )
-                return fallback, _tree_inner(reduced_gradient, fallback)
-
-            direction, directional = jax.lax.cond(
-                usable_direction,
-                use_newton,
-                use_gradient,
-                None,
-            )
-            used_fallback = (~usable_direction).astype(jnp.int32)
-            valid_direction = (
-                _tree_allfinite(direction)
-                & jnp.isfinite(directional)
-                & (directional < 0.0)
-            )
-            # Incremental solves occur inside opaque Hessian actions. Their
-            # diagnostics cannot escape the operator interface, so the partial
-            # counters report only solves with directly observed diagnostics.
-            next_linear_solves = linear_solves + 2
-            next_linear_iterations = (
-                linear_iterations
-                + adjoint_result.diagnostics.iterations
-                + direction_result.diagnostics.iterations
-            )
-            next_objective_evaluations = objective_evaluations + 3 + 2 * action_count
-            next_residual_evaluations = residual_evaluations + 3 + 3 * action_count
-            next_jvp_evaluations = (
-                jvp_evaluations
-                + adjoint_result.diagnostics.adjoint_matvec_count
-                + 3 * action_count
-            )
-            next_vjp_evaluations = (
-                vjp_evaluations
-                + adjoint_result.diagnostics.matvec_count
-                + 1
-                + 2 * action_count
-            )
-            next_hvp_evaluations = hvp_evaluations + action_count
-
-            def search(_operand: None) -> _ReducedNewtonCarry:
-                (
-                    candidate_state_result,
-                    candidate_design,
-                    _,
-                    accepted,
-                    rate,
-                    trials,
-                    trial_objective_evaluations,
-                    trial_residual_evaluations,
-                    trial_jvp_evaluations,
-                    trial_vjp_evaluations,
-                    trial_hvp_evaluations,
-                    trial_setup_refreshes,
-                    trial_numeric_refreshes,
-                    trial_linear_solves,
-                    trial_linear_iterations,
-                    trial_globalization_evaluations,
-                ) = _state_design_line_search(
-                    problem,
-                    method.line_search,
-                    current_state_result,
-                    current_design,
-                    value,
-                    direction,
-                    directional,
-                    args,
-                )
-                step_norm = rate * _tree_norm(direction)
-                stagnated = accepted & (
-                    step_norm <= termination.step_threshold(_tree_norm(candidate_design))
-                )
-                next_status = jnp.where(
-                    accepted,
-                    jnp.where(
-                        stagnated,
-                        int(OptimizationStatus.STAGNATION),
-                        int(OptimizationStatus.ITERATING),
-                    ),
-                    int(OptimizationStatus.LINE_SEARCH_FAILED),
-                ).astype(jnp.int32)
-                return (
-                    candidate_state_result,
-                    candidate_design,
-                    next_status,
-                    iterations + 1,
-                    state_solves + trials,
-                    next_objective_evaluations + trial_objective_evaluations,
-                    gradient_evaluations + 1,
-                    next_residual_evaluations + trial_residual_evaluations,
-                    next_jvp_evaluations + trial_jvp_evaluations,
-                    next_vjp_evaluations + trial_vjp_evaluations,
-                    next_hvp_evaluations + trial_hvp_evaluations,
-                    next_linear_solves + trial_linear_solves,
-                    next_linear_iterations + trial_linear_iterations,
-                    setup_refreshes + trial_setup_refreshes,
-                    numeric_refreshes + 3 + trial_numeric_refreshes,
-                    globalization_evaluations + trial_globalization_evaluations,
-                    accepted_steps + accepted.astype(jnp.int32),
-                    rejected_steps + (~accepted).astype(jnp.int32),
-                    direction_fallbacks + used_fallback,
-                    step_norm,
-                    rate,
-                    next_initial_optimality,
-                    adjoint,
-                )
-
-            def fail_direction(_: None) -> _ReducedNewtonCarry:
-                return (
-                    current_state_result,
-                    current_design,
-                    jnp.asarray(
-                        int(OptimizationStatus.INVALID_DIRECTION),
-                        dtype=jnp.int32,
-                    ),
-                    iterations,
-                    state_solves,
-                    next_objective_evaluations,
-                    gradient_evaluations + 1,
-                    next_residual_evaluations,
-                    next_jvp_evaluations,
-                    next_vjp_evaluations,
-                    next_hvp_evaluations,
-                    next_linear_solves,
-                    next_linear_iterations,
-                    setup_refreshes,
-                    numeric_refreshes + 3,
-                    globalization_evaluations,
-                    accepted_steps,
-                    rejected_steps + 1,
-                    direction_fallbacks + used_fallback,
-                    final_step_norm,
-                    accepted_rate,
-                    next_initial_optimality,
-                    adjoint,
-                )
-
-            return jax.lax.cond(
-                valid_direction,
-                search,
-                fail_direction,
-                None,
-            )
-
-        def evaluate_finite_model(_: None) -> _ReducedNewtonCarry:
-            converged = optimality <= termination.optimality_threshold(
-                next_initial_optimality
-            )
-
-            def finish_success(_: None) -> _ReducedNewtonCarry:
-                return (
-                    current_state_result,
-                    current_design,
-                    jnp.asarray(
-                        int(OptimizationStatus.SUCCESS),
-                        dtype=jnp.int32,
-                    ),
-                    iterations,
-                    state_solves,
-                    objective_evaluations + 3,
-                    gradient_evaluations + 1,
-                    residual_evaluations + 3,
-                    jvp_evaluations + adjoint_result.diagnostics.adjoint_matvec_count,
-                    vjp_evaluations + adjoint_result.diagnostics.matvec_count + 1,
-                    hvp_evaluations,
-                    linear_solves + 1,
-                    linear_iterations + adjoint_result.diagnostics.iterations,
-                    setup_refreshes,
-                    numeric_refreshes + 2,
-                    globalization_evaluations,
-                    accepted_steps,
-                    rejected_steps,
-                    direction_fallbacks,
-                    final_step_norm,
-                    accepted_rate,
-                    next_initial_optimality,
-                    adjoint,
-                )
-
-            return jax.lax.cond(
-                converged,
-                finish_success,
-                evaluate_direction,
-                None,
-            )
-
-        finite_model = (
-            jnp.isfinite(value)
-            & jnp.isfinite(optimality)
-            & _tree_allfinite(reduced_gradient)
-        )
-        return jax.lax.cond(
-            finite_model,
-            lambda _: jax.lax.cond(
-                adjoint_acceptance.accepted,
-                evaluate_finite_model,
-                lambda _: fail_model(OptimizationStatus.LINEAR_SOLVE_FAILED),
-                None,
-            ),
-            lambda _: fail_model(OptimizationStatus.NONFINITE_EVALUATION),
-            None,
-        )
-
     (
         state_result,
         design,
@@ -828,7 +498,7 @@ def _solve_reduced_newton_krylov(
         accepted_rate,
         initial_optimality,
         adjoint,
-    ) = jax.lax.while_loop(condition, body, initial_carry)
+    ) = carry
     if termination.maximum_evaluations is not None:
         status = jnp.where(
             (status == int(OptimizationStatus.ITERATING))
@@ -942,6 +612,381 @@ def _solve_reduced_newton_krylov(
         provenance,
         state_acceptance=state_result.acceptance,
         adjoint_acceptance=adjoint_acceptance,
+    )
+
+
+def _advance_reduced_newton_iteration(
+    method: ReducedNewtonKrylov,
+    problem: StateDesignProblem,
+    args: Any,
+    state_template: LinearSolveTemplate,
+    adjoint_template: LinearSolveTemplate,
+    reduced_template: LinearSolveTemplate,
+    termination: OptimizationTermination,
+    carry: _ReducedNewtonCarry,
+    /,
+) -> _ReducedNewtonCarry:
+    (
+        current_state_result,
+        current_design,
+        status,
+        iterations,
+        state_solves,
+        objective_evaluations,
+        gradient_evaluations,
+        residual_evaluations,
+        jvp_evaluations,
+        vjp_evaluations,
+        hvp_evaluations,
+        linear_solves,
+        linear_iterations,
+        setup_refreshes,
+        numeric_refreshes,
+        globalization_evaluations,
+        accepted_steps,
+        rejected_steps,
+        direction_fallbacks,
+        final_step_norm,
+        accepted_rate,
+        initial_optimality,
+        _,
+    ) = carry
+    current_state = current_state_result.state
+    value, _ = problem.value(current_state, current_design, args)
+    (
+        _,
+        reduced_gradient,
+        adjoint,
+        adjoint_result,
+        adjoint_acceptance,
+        reduced_hessian_action,
+    ) = _reduced_model(
+        method,
+        problem,
+        current_state,
+        current_design,
+        args,
+        state_template,
+        adjoint_template,
+        numeric_refreshes,
+        current_state_result.acceptance,
+    )
+    projected_gradient = (
+        reduced_gradient
+        if problem.design_bounds is None
+        else problem.design_bounds.projected_gradient(
+            current_design,
+            reduced_gradient,
+        )
+    )
+    optimality = _tree_norm(projected_gradient)
+    next_initial_optimality = jnp.where(
+        gradient_evaluations == 0,
+        optimality,
+        initial_optimality,
+    )
+
+    def finish_model(
+        status_code: OptimizationStatus, *, rejected: bool
+    ) -> _ReducedNewtonCarry:
+        return (
+            current_state_result,
+            current_design,
+            jnp.asarray(status_code, dtype=jnp.int32),
+            iterations,
+            state_solves,
+            objective_evaluations + 3,
+            gradient_evaluations + 1,
+            residual_evaluations + 3,
+            jvp_evaluations + adjoint_result.diagnostics.adjoint_matvec_count,
+            vjp_evaluations + adjoint_result.diagnostics.matvec_count + 1,
+            hvp_evaluations,
+            linear_solves + 1,
+            linear_iterations + adjoint_result.diagnostics.iterations,
+            setup_refreshes,
+            numeric_refreshes + 2,
+            globalization_evaluations,
+            accepted_steps,
+            rejected_steps + int(rejected),
+            direction_fallbacks,
+            final_step_norm,
+            accepted_rate,
+            next_initial_optimality,
+            adjoint,
+        )
+
+    def evaluate_direction(_: None) -> _ReducedNewtonCarry:
+        (
+            direction,
+            directional,
+            used_fallback,
+            valid_direction,
+            direction_result,
+            action_count,
+        ) = _solve_reduced_direction(
+            problem,
+            current_design,
+            reduced_hessian_action,
+            reduced_gradient,
+            reduced_template,
+            numeric_refreshes,
+        )
+        # Incremental solves occur inside opaque Hessian actions. Their
+        # diagnostics cannot escape the operator interface, so the partial
+        # counters report only solves with directly observed diagnostics.
+        next_linear_solves = linear_solves + 2
+        next_linear_iterations = (
+            linear_iterations
+            + adjoint_result.diagnostics.iterations
+            + direction_result.diagnostics.iterations
+        )
+        next_objective_evaluations = objective_evaluations + 3 + 2 * action_count
+        next_residual_evaluations = residual_evaluations + 3 + 3 * action_count
+        next_jvp_evaluations = (
+            jvp_evaluations
+            + adjoint_result.diagnostics.adjoint_matvec_count
+            + 3 * action_count
+        )
+        next_vjp_evaluations = (
+            vjp_evaluations
+            + adjoint_result.diagnostics.matvec_count
+            + 1
+            + 2 * action_count
+        )
+        next_hvp_evaluations = hvp_evaluations + action_count
+
+        def search(_operand: None) -> _ReducedNewtonCarry:
+            (
+                candidate_state_result,
+                candidate_design,
+                _,
+                accepted,
+                rate,
+                trials,
+                trial_objective_evaluations,
+                trial_residual_evaluations,
+                trial_jvp_evaluations,
+                trial_vjp_evaluations,
+                trial_hvp_evaluations,
+                trial_setup_refreshes,
+                trial_numeric_refreshes,
+                trial_linear_solves,
+                trial_linear_iterations,
+                trial_globalization_evaluations,
+            ) = _state_design_line_search(
+                problem,
+                method.line_search,
+                current_state_result,
+                current_design,
+                value,
+                direction,
+                directional,
+                args,
+            )
+            step_norm = rate * _tree_norm(direction)
+            stagnated = accepted & (
+                step_norm <= termination.step_threshold(_tree_norm(candidate_design))
+            )
+            next_status = jnp.where(
+                accepted,
+                jnp.where(
+                    stagnated,
+                    int(OptimizationStatus.STAGNATION),
+                    int(OptimizationStatus.ITERATING),
+                ),
+                int(OptimizationStatus.LINE_SEARCH_FAILED),
+            ).astype(jnp.int32)
+            return (
+                candidate_state_result,
+                candidate_design,
+                next_status,
+                iterations + 1,
+                state_solves + trials,
+                next_objective_evaluations + trial_objective_evaluations,
+                gradient_evaluations + 1,
+                next_residual_evaluations + trial_residual_evaluations,
+                next_jvp_evaluations + trial_jvp_evaluations,
+                next_vjp_evaluations + trial_vjp_evaluations,
+                next_hvp_evaluations + trial_hvp_evaluations,
+                next_linear_solves + trial_linear_solves,
+                next_linear_iterations + trial_linear_iterations,
+                setup_refreshes + trial_setup_refreshes,
+                numeric_refreshes + 3 + trial_numeric_refreshes,
+                globalization_evaluations + trial_globalization_evaluations,
+                accepted_steps + accepted.astype(jnp.int32),
+                rejected_steps + (~accepted).astype(jnp.int32),
+                direction_fallbacks + used_fallback,
+                step_norm,
+                rate,
+                next_initial_optimality,
+                adjoint,
+            )
+
+        def fail_direction(_: None) -> _ReducedNewtonCarry:
+            return (
+                current_state_result,
+                current_design,
+                jnp.asarray(
+                    int(OptimizationStatus.INVALID_DIRECTION),
+                    dtype=jnp.int32,
+                ),
+                iterations,
+                state_solves,
+                next_objective_evaluations,
+                gradient_evaluations + 1,
+                next_residual_evaluations,
+                next_jvp_evaluations,
+                next_vjp_evaluations,
+                next_hvp_evaluations,
+                next_linear_solves,
+                next_linear_iterations,
+                setup_refreshes,
+                numeric_refreshes + 3,
+                globalization_evaluations,
+                accepted_steps,
+                rejected_steps + 1,
+                direction_fallbacks + used_fallback,
+                final_step_norm,
+                accepted_rate,
+                next_initial_optimality,
+                adjoint,
+            )
+
+        return jax.lax.cond(
+            valid_direction,
+            search,
+            fail_direction,
+            None,
+        )
+
+    def evaluate_finite_model(_: None) -> _ReducedNewtonCarry:
+        converged = optimality <= termination.optimality_threshold(
+            next_initial_optimality
+        )
+
+        def finish_success(_: None) -> _ReducedNewtonCarry:
+            return finish_model(OptimizationStatus.SUCCESS, rejected=False)
+
+        return jax.lax.cond(
+            converged,
+            finish_success,
+            evaluate_direction,
+            None,
+        )
+
+    finite_model = (
+        jnp.isfinite(value) & jnp.isfinite(optimality) & _tree_allfinite(reduced_gradient)
+    )
+    return jax.lax.cond(
+        finite_model,
+        lambda _: jax.lax.cond(
+            adjoint_acceptance.accepted,
+            evaluate_finite_model,
+            lambda _: finish_model(OptimizationStatus.LINEAR_SOLVE_FAILED, rejected=True),
+            None,
+        ),
+        lambda _: finish_model(OptimizationStatus.NONFINITE_EVALUATION, rejected=True),
+        None,
+    )
+
+
+def _solve_reduced_newton_krylov(
+    method: ReducedNewtonKrylov,
+    problem: StateDesignProblem,
+    initial_state: PyTree[Any],
+    initial_design: PyTree[Any],
+    /,
+    *,
+    termination: OptimizationTermination,
+    args: Any,
+) -> StateDesignResult:
+    if not isinstance(problem, StateDesignProblem):
+        raise TypeError("problem must be a StateDesignProblem.")
+    if not isinstance(termination, OptimizationTermination):
+        raise TypeError("termination must be an OptimizationTermination.")
+    state = _validate_real_inexact_tree(initial_state, name="initial_state")
+    design = _validate_real_inexact_tree(initial_design, name="initial_design")
+    if problem.design_bounds is not None:
+        design = problem.design_bounds.project(design)
+    state_result = problem.solve_state(design, state, args=args)
+    state = state_result.state
+    state_template, adjoint_template, reduced_template = _prepare_linear_templates(
+        method,
+        problem,
+        state,
+        design,
+        state_result.residual,
+    )
+    initial_status = jnp.where(
+        state_result.acceptance.accepted,
+        int(OptimizationStatus.ITERATING),
+        int(OptimizationStatus.BACKEND_FAILED),
+    ).astype(jnp.int32)
+    initial_adjoint = jax.tree.map(jnp.zeros_like, state_result.residual)
+    design_scalar = _tree_norm(design)
+    initial_carry = (
+        state_result,
+        design,
+        initial_status,
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(1, dtype=jnp.int32),
+        state_result.diagnostics.objective_evaluations,
+        jnp.asarray(0, dtype=jnp.int32),
+        state_result.diagnostics.residual_evaluations,
+        state_result.diagnostics.jvp_evaluations,
+        state_result.diagnostics.vjp_evaluations,
+        state_result.diagnostics.hvp_evaluations,
+        state_result.diagnostics.linear_solves,
+        state_result.diagnostics.linear_iterations,
+        state_result.diagnostics.setup_refreshes + 3,
+        state_result.diagnostics.numeric_refreshes,
+        state_result.diagnostics.globalization_evaluations,
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.asarray(0, dtype=jnp.int32),
+        jnp.zeros_like(design_scalar),
+        jnp.zeros_like(design_scalar),
+        jnp.full_like(design_scalar, jnp.nan),
+        initial_adjoint,
+    )
+
+    def condition(carry: _ReducedNewtonCarry) -> Array:
+        (
+            _,
+            _,
+            status,
+            iterations,
+            _,
+            objective_evaluations,
+            *_,
+        ) = carry
+        within_evaluations = (
+            jnp.asarray(True)
+            if termination.maximum_evaluations is None
+            else objective_evaluations < termination.maximum_evaluations
+        )
+        return (
+            (status == int(OptimizationStatus.ITERATING))
+            & (iterations < termination.maximum_steps)
+            & within_evaluations
+        )
+
+    carry = jax.lax.while_loop(
+        condition,
+        lambda carry: _advance_reduced_newton_iteration(
+            method,
+            problem,
+            args,
+            state_template,
+            adjoint_template,
+            reduced_template,
+            termination,
+            carry,
+        ),
+        initial_carry,
+    )
+    return _reduced_newton_result(
+        method, problem, carry, state_template, adjoint_template, termination, args
     )
 
 

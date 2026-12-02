@@ -2726,6 +2726,134 @@ def _subtract_bernstein_nets(
     )
 
 
+type _JacobianIntervals = dict[tuple[int, int], list[tuple[Fraction, Fraction]]]
+type _DenominatorBounds = list[tuple[int, int, Fraction]]
+type _ProjectionMonotonicity = tuple[
+    Fraction, tuple[int, int], int, tuple[tuple[Fraction, Fraction], ...]
+]
+
+
+def _bound_tspline_piece_jacobians(
+    realization: LocalExtractedBernsteinRealization,
+    exact_geometry: tuple[tuple[Fraction, ...], ...],
+    ambient_dimension: int,
+    /,
+) -> tuple[_JacobianIntervals, _DenominatorBounds, bool]:
+    """Bound the represented rational derivatives on their exact Bernstein pieces."""
+    derivative_bounds: _JacobianIntervals = {}
+    piece_denominator_lower_bounds: _DenominatorBounds = []
+    denominator_positive = True
+    for extraction in realization.extractions:
+        homogeneous_piece = realization.exact_homogeneous_piece(
+            extraction.piece_id, exact_geometry
+        )
+        nets = tuple(
+            tuple(
+                tuple(
+                    homogeneous_piece[4 * u_index + v_index][component]
+                    for v_index in range(4)
+                )
+                for u_index in range(4)
+            )
+            for component in range(ambient_dimension + 1)
+        )
+        denominator = nets[-1]
+        denominator_squared = _bernstein_product(denominator, denominator)
+        denominator_lower = min(value for row in denominator for value in row)
+        piece_denominator_lower_bounds.append(
+            (extraction.cell_id, extraction.piece_id, denominator_lower)
+        )
+        denominator_positive = denominator_positive and denominator_lower > 0
+        if denominator_lower <= 0:
+            continue
+        squared_lower = min(value for row in denominator_squared for value in row)
+        squared_upper = max(value for row in denominator_squared for value in row)
+        if squared_lower <= 0:
+            denominator_positive = False
+            continue
+        u0, u1, v0, v1 = extraction.parameter_bounds
+        widths = (u1 - u0, v1 - v0)
+        for physical_axis, numerator_net in enumerate(nets[:-1]):
+            for parameter_axis in (0, 1):
+                derivative_numerator = _differentiate_bernstein_net(
+                    numerator_net, parameter_axis
+                )
+                derivative_denominator = _differentiate_bernstein_net(
+                    denominator, parameter_axis
+                )
+                width = widths[parameter_axis]
+                derivative_numerator = tuple(
+                    tuple(value / width for value in row) for row in derivative_numerator
+                )
+                derivative_denominator = tuple(
+                    tuple(value / width for value in row)
+                    for row in derivative_denominator
+                )
+                rational_numerator = _subtract_bernstein_nets(
+                    _bernstein_product(derivative_numerator, denominator),
+                    _bernstein_product(numerator_net, derivative_denominator),
+                )
+                numerator_lower = min(
+                    value for row in rational_numerator for value in row
+                )
+                numerator_upper = max(
+                    value for row in rational_numerator for value in row
+                )
+                quotients = (
+                    numerator_lower / squared_lower,
+                    numerator_lower / squared_upper,
+                    numerator_upper / squared_lower,
+                    numerator_upper / squared_upper,
+                )
+                derivative_bounds.setdefault((physical_axis, parameter_axis), []).append(
+                    (min(quotients), max(quotients))
+                )
+    return derivative_bounds, piece_denominator_lower_bounds, denominator_positive
+
+
+def _prove_tspline_projection_monotonicity(
+    derivative_bounds: _JacobianIntervals, ambient_dimension: int, /
+) -> _ProjectionMonotonicity | None:
+    """Choose the first best strictly monotone projection by exact margin."""
+    all_bounds = {
+        key: (
+            min(lower for lower, _ in ranges),
+            max(upper for _, upper in ranges),
+        )
+        for key, ranges in derivative_bounds.items()
+    }
+    best: _ProjectionMonotonicity | None = None
+    for first_axis in range(ambient_dimension):
+        for second_axis in range(first_axis + 1, ambient_dimension):
+            jacobian_bounds = (
+                all_bounds.get((first_axis, 0), (Fraction(0), Fraction(0))),
+                all_bounds.get((first_axis, 1), (Fraction(0), Fraction(0))),
+                all_bounds.get((second_axis, 0), (Fraction(0), Fraction(0))),
+                all_bounds.get((second_axis, 1), (Fraction(0), Fraction(0))),
+            )
+            off_diagonal = (
+                (jacobian_bounds[1][0] + jacobian_bounds[2][0]) / 2,
+                (jacobian_bounds[1][1] + jacobian_bounds[2][1]) / 2,
+            )
+            off_bound = max(abs(off_diagonal[0]), abs(off_diagonal[1]))
+            for sign in (1, -1):
+                first_lower = (
+                    jacobian_bounds[0][0] if sign > 0 else -jacobian_bounds[0][1]
+                )
+                second_lower = (
+                    jacobian_bounds[3][0] if sign > 0 else -jacobian_bounds[3][1]
+                )
+                margin = min(first_lower - off_bound, second_lower - off_bound)
+                if margin > 0 and (best is None or margin > best[0]):
+                    best = (
+                        margin,
+                        (first_axis, second_axis),
+                        sign,
+                        jacobian_bounds,
+                    )
+    return best
+
+
 def certify_tspline_geometry(
     realization: LocalExtractedBernsteinRealization,
     control_points: ArrayLike,
@@ -2781,126 +2909,20 @@ def certify_tspline_geometry(
         }
     )
     reasons: list[str] = []
-    if not basis_certificate.passed:
-        reasons.append("ASTS basis certificate does not pass.")
 
-    derivative_bounds: dict[tuple[int, int], list[tuple[Fraction, Fraction]]] = {}
-    piece_denominator_lower_bounds: list[tuple[int, int, Fraction]] = []
-    denominator_positive = basis_certificate.passed
-    if basis_certificate.passed:
-        for extraction in realization.extractions:
-            homogeneous_piece = realization.exact_homogeneous_piece(
-                extraction.piece_id, exact_geometry
-            )
-            ambient_dimension = len(controls[0])
-            nets = tuple(
-                tuple(
-                    tuple(
-                        homogeneous_piece[4 * u_index + v_index][component]
-                        for v_index in range(4)
-                    )
-                    for u_index in range(4)
-                )
-                for component in range(ambient_dimension + 1)
-            )
-            denominator = nets[-1]
-            denominator_squared = _bernstein_product(denominator, denominator)
-            denominator_lower = min(value for row in denominator for value in row)
-            piece_denominator_lower_bounds.append(
-                (extraction.cell_id, extraction.piece_id, denominator_lower)
-            )
-            denominator_positive = denominator_positive and denominator_lower > 0
-            if denominator_lower <= 0:
-                continue
-            squared_lower = min(value for row in denominator_squared for value in row)
-            squared_upper = max(value for row in denominator_squared for value in row)
-            if squared_lower <= 0:
-                denominator_positive = False
-                continue
-            u0, u1, v0, v1 = extraction.parameter_bounds
-            widths = (u1 - u0, v1 - v0)
-            for physical_axis, numerator_net in enumerate(nets[:-1]):
-                for parameter_axis in (0, 1):
-                    derivative_numerator = _differentiate_bernstein_net(
-                        numerator_net, parameter_axis
-                    )
-                    derivative_denominator = _differentiate_bernstein_net(
-                        denominator, parameter_axis
-                    )
-                    width = widths[parameter_axis]
-                    derivative_numerator = tuple(
-                        tuple(value / width for value in row)
-                        for row in derivative_numerator
-                    )
-                    derivative_denominator = tuple(
-                        tuple(value / width for value in row)
-                        for row in derivative_denominator
-                    )
-                    rational_numerator = _subtract_bernstein_nets(
-                        _bernstein_product(derivative_numerator, denominator),
-                        _bernstein_product(numerator_net, derivative_denominator),
-                    )
-                    numerator_lower = min(
-                        value for row in rational_numerator for value in row
-                    )
-                    numerator_upper = max(
-                        value for row in rational_numerator for value in row
-                    )
-                    quotients = (
-                        numerator_lower / squared_lower,
-                        numerator_lower / squared_upper,
-                        numerator_upper / squared_lower,
-                        numerator_upper / squared_upper,
-                    )
-                    derivative_bounds.setdefault(
-                        (physical_axis, parameter_axis), []
-                    ).append((min(quotients), max(quotients)))
+    ambient_dimension = len(controls[0])
+    derivative_bounds, piece_denominator_lower_bounds, denominator_positive = (
+        _bound_tspline_piece_jacobians(realization, exact_geometry, ambient_dimension)
+    )
 
     projection_axes: tuple[int, int] | None = None
     monotonicity_sign = 0
     projection_jacobian_bounds: tuple[tuple[Fraction, Fraction], ...] = ()
     minimum_margin = Fraction(0)
-    ambient_dimension = len(controls[0])
-    if basis_certificate.passed and denominator_positive:
-        all_bounds = {
-            key: (
-                min(lower for lower, _ in ranges),
-                max(upper for _, upper in ranges),
-            )
-            for key, ranges in derivative_bounds.items()
-        }
-        best: (
-            tuple[Fraction, tuple[int, int], int, tuple[tuple[Fraction, Fraction], ...]]
-            | None
-        ) = None
-        for first_axis in range(ambient_dimension):
-            for second_axis in range(first_axis + 1, ambient_dimension):
-                jacobian_bounds = (
-                    all_bounds.get((first_axis, 0), (Fraction(0), Fraction(0))),
-                    all_bounds.get((first_axis, 1), (Fraction(0), Fraction(0))),
-                    all_bounds.get((second_axis, 0), (Fraction(0), Fraction(0))),
-                    all_bounds.get((second_axis, 1), (Fraction(0), Fraction(0))),
-                )
-                off_diagonal = (
-                    (jacobian_bounds[1][0] + jacobian_bounds[2][0]) / 2,
-                    (jacobian_bounds[1][1] + jacobian_bounds[2][1]) / 2,
-                )
-                off_bound = max(abs(off_diagonal[0]), abs(off_diagonal[1]))
-                for sign in (1, -1):
-                    first_lower = (
-                        jacobian_bounds[0][0] if sign > 0 else -jacobian_bounds[0][1]
-                    )
-                    second_lower = (
-                        jacobian_bounds[3][0] if sign > 0 else -jacobian_bounds[3][1]
-                    )
-                    margin = min(first_lower - off_bound, second_lower - off_bound)
-                    if margin > 0 and (best is None or margin > best[0]):
-                        best = (
-                            margin,
-                            (first_axis, second_axis),
-                            sign,
-                            jacobian_bounds,
-                        )
+    if denominator_positive:
+        best = _prove_tspline_projection_monotonicity(
+            derivative_bounds, ambient_dimension
+        )
         if best is not None:
             (
                 minimum_margin,
@@ -2914,9 +2936,7 @@ def certify_tspline_geometry(
         reasons.append(
             "No physical coordinate projection has a strict global monotonicity proof."
         )
-    regular = (
-        basis_certificate.passed and denominator_positive and projection_axes is not None
-    )
+    regular = denominator_positive and projection_axes is not None
     embedded = regular
     payload = {
         "kind": "asts2d-physical-map-certificate",
@@ -4101,6 +4121,50 @@ def analysis_suitable_refinement_closure(
     unknown = sorted(set(marked) - set(source_by_id))
     if unknown:
         raise KeyError(f"Unknown marked T-mesh cells: {unknown}.")
+    active, records, closure_roots = _resolve_prospective_refinement(
+        mesh, marked, source_by_id
+    )
+    refined, lineage_events = _commit_refined_cell_and_anchor_ids(mesh, active, records)
+    target_certificate = certify_asts(refined, tolerance=tolerance_)
+    if not target_certificate.passed:
+        reasons = ", ".join(target_certificate.failure_reasons)
+        raise RuntimeError(
+            f"Local analysis-suitable refinement failed certification: {reasons}."
+        )
+    routes = _exact_basis_transfer_routes(mesh, refined)
+    _verify_local_basis_inclusion(mesh, refined, routes, target_certificate)
+    transfer = ASTSTransferPlan(
+        mesh.mesh_id,
+        refined.mesh_id,
+        mesh.coefficient_count,
+        refined.coefficient_count,
+        tuple(target for target, _, _ in routes),
+        tuple(source for _, source, _ in routes),
+        tuple(coefficient for _, _, coefficient in routes),
+    )
+    return ASTSRefinement(
+        mesh,
+        refined,
+        marked,
+        tuple(sorted(closure_roots)),
+        lineage_events,
+        transfer,
+        target_certificate,
+        _proved_inclusion=_ProvedRefinementInclusion(
+            source_certificate,
+            target_certificate.certificate_id,
+            transfer.plan_id,
+        ),
+    )
+
+
+def _resolve_prospective_refinement(
+    mesh: TMesh2D,
+    marked: tuple[int, ...],
+    source_by_id: dict[int, TCell2D],
+) -> tuple[
+    list[_RefinementCell], dict[tuple[int, tuple[int, ...]], _RefinementCell], set[int]
+]:
     source_records = {
         cell_id: _RefinementCell(
             cell_id,
@@ -4195,7 +4259,14 @@ def analysis_suitable_refinement_closure(
         all_records.update((child.key, child) for child in children)
         closure_roots.add(parent.root_id)
         graph_edges = _coupled_extension_graph(mesh, candidate_mesh)
+    return active_records, all_records, closure_roots
 
+
+def _commit_refined_cell_and_anchor_ids(
+    mesh: TMesh2D,
+    active_records: list[_RefinementCell],
+    all_records: dict[tuple[int, tuple[int, ...]], _RefinementCell],
+) -> tuple[TMesh2D, tuple[tuple[int, tuple[int, ...]], ...]]:
     created_records = tuple(
         sorted(
             (record for record in all_records.values() if record.original_cell is None),
@@ -4306,37 +4377,7 @@ def analysis_suitable_refinement_closure(
         reserved_cell_ids=reserved_cell_ids,
         reserved_anchor_ids=reserved_anchor_ids,
     )
-    target_certificate = certify_asts(refined, tolerance=tolerance_)
-    if not target_certificate.passed:
-        reasons = ", ".join(target_certificate.failure_reasons)
-        raise RuntimeError(
-            f"Local analysis-suitable refinement failed certification: {reasons}."
-        )
-    routes = _exact_basis_transfer_routes(mesh, refined)
-    _verify_local_basis_inclusion(mesh, refined, routes, target_certificate)
-    transfer = ASTSTransferPlan(
-        mesh.mesh_id,
-        refined.mesh_id,
-        mesh.coefficient_count,
-        refined.coefficient_count,
-        tuple(target for target, _, _ in routes),
-        tuple(source for _, source, _ in routes),
-        tuple(coefficient for _, _, coefficient in routes),
-    )
-    return ASTSRefinement(
-        mesh,
-        refined,
-        marked,
-        tuple(sorted(closure_roots)),
-        lineage_events,
-        transfer,
-        target_certificate,
-        _proved_inclusion=_ProvedRefinementInclusion(
-            source_certificate,
-            target_certificate.certificate_id,
-            transfer.plan_id,
-        ),
-    )
+    return refined, lineage_events
 
 
 @final

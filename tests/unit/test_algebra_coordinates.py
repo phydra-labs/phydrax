@@ -3,7 +3,7 @@ import jax.numpy as jnp
 import phydrax as phx
 
 
-def test_algebra_coordinates_scenario_1() -> None:
+def test_complex_and_quaternion_coordinate_maps_preserve_public_values() -> None:
     complex_algebra = phx.metrix.algebra.ComplexAlgebraSpec()
     complex_coordinates = phx.linalg.AlgebraCoordinatePlan(
         complex_algebra,
@@ -35,6 +35,9 @@ def test_algebra_coordinates_scenario_1() -> None:
     )
     assert complex_coordinates.defect(complex_value) == 0.0
     assert quaternion_coordinates.defect(quaternion_value) == 0.0
+
+
+def test_hermitian_spectral_coordinates_implement_shared_map_without_id_change() -> None:
     space = phx.discretization.TensorSpectralPlan(
         (phx.discretization.FourierBasisPlan(8),),
         axis_names=("x",),
@@ -54,6 +57,11 @@ def test_algebra_coordinates_scenario_1() -> None:
         == "aabdf88078395f239a73188097a0e2e81426a12e6f7ee3084398b013298497aa"
     )
     assert jnp.allclose(coordinates.from_real_coordinates(real), state, atol=1e-12)
+
+
+def test_real_operator_lifts_componentwise_and_complexifies_without_materialization() -> (
+    None
+):
     source = phx.linalg.ArraySpace((2,), dtype=jnp.float64)
     matrix = jnp.asarray([[2.0, -1.0], [0.5, 3.0]])
     operator = phx.linalg.DenseLinearOperator(matrix, source=source, target=source)

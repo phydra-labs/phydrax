@@ -441,6 +441,55 @@ class UnstructuredFiniteVolumeCouplingPlan(StrictModule, NonTrainableState):
         return prepared
 
 
+def _certified_sliding_coupling(
+    sliding_plan: PeriodicSlidingInterfacePlan | None,
+    sliding_coupling: PeriodicSlidingCoupling | None,
+    overset: UnstructuredOversetPlan | None,
+    /,
+) -> PeriodicSlidingCoupling | None:
+    """Bind an epoch's sliding overlap to the certified overset receptor faces."""
+    if sliding_plan is None:
+        if sliding_coupling is not None:
+            raise ValueError(
+                "An explicit sliding coupling requires a sliding interface plan."
+            )
+        current_sliding_coupling = None
+    else:
+        current_sliding_coupling = (
+            sliding_plan.coupling(0.0) if sliding_coupling is None else sliding_coupling
+        )
+        if not isinstance(current_sliding_coupling, PeriodicSlidingCoupling):
+            raise TypeError("sliding_coupling must be PeriodicSlidingCoupling or None.")
+        certified_coupling = sliding_plan.coupling(
+            current_sliding_coupling.normalized_shift
+        )
+        if (
+            current_sliding_coupling.coupling_id != certified_coupling.coupling_id
+            or current_sliding_coupling.evidence_id != certified_coupling.evidence_id
+            or current_sliding_coupling.shift_precision != sliding_plan.shift_precision
+            or not bool(np.asarray(current_sliding_coupling.coverage_passed))
+            or int(np.asarray(current_sliding_coupling.status)) != 0
+        ):
+            raise ValueError(
+                "Explicit sliding coupling is stale or does not belong to the prepared sliding interface plan."
+            )
+        if overset is None or not _has_certified_receptor_face_routes(overset):
+            raise ValueError(
+                "Sliding coupling requires a fully certified overset "
+                "receptor-face artifact with explicit physical face IDs."
+            )
+        if (
+            np.asarray(current_sliding_coupling.left_measures).size
+            != np.asarray(overset.donor_indices).size
+            or np.asarray(current_sliding_coupling.right_measures).size
+            != np.asarray(overset.receptor_face_ids).size
+        ):
+            raise ValueError(
+                "Sliding left/right interval routes must match overset donor routes and certified receptor faces."
+            )
+    return current_sliding_coupling
+
+
 class PreparedUnstructuredFiniteVolumeCoupling(StrictModule, NonTrainableState):
     """A coupling plan certified against one prepared unstructured geometry."""
 
@@ -654,50 +703,9 @@ class PreparedUnstructuredFiniteVolumeCoupling(StrictModule, NonTrainableState):
             overset_mapping_id = _overset_identity(overset, "mapping_id")
             overset_epoch_id = overset.epoch_id
         sliding_plan = plan.sliding
-        if sliding_plan is None:
-            if sliding_coupling is not None:
-                raise ValueError(
-                    "An explicit sliding coupling requires a sliding interface plan."
-                )
-            current_sliding_coupling = None
-        else:
-            current_sliding_coupling = (
-                sliding_plan.coupling(0.0)
-                if sliding_coupling is None
-                else sliding_coupling
-            )
-            if not isinstance(current_sliding_coupling, PeriodicSlidingCoupling):
-                raise TypeError(
-                    "sliding_coupling must be PeriodicSlidingCoupling or None."
-                )
-            certified_coupling = sliding_plan.coupling(
-                current_sliding_coupling.normalized_shift
-            )
-            if (
-                current_sliding_coupling.coupling_id != certified_coupling.coupling_id
-                or current_sliding_coupling.evidence_id != certified_coupling.evidence_id
-                or current_sliding_coupling.shift_precision
-                != sliding_plan.shift_precision
-                or not bool(np.asarray(current_sliding_coupling.coverage_passed))
-                or int(np.asarray(current_sliding_coupling.status)) != 0
-            ):
-                raise ValueError(
-                    "Explicit sliding coupling is stale or does not belong to the prepared sliding interface plan."
-                )
-            if overset is None or not _has_certified_receptor_face_routes(overset):
-                raise ValueError(
-                    "Sliding coupling requires a fully certified overset "
-                    "receptor-face artifact with explicit physical face IDs."
-                )
-            if (
-                np.asarray(current_sliding_coupling.left_measures).size
-                != np.asarray(overset.donor_indices).size
-                or np.asarray(current_sliding_coupling.right_measures).size
-                != np.asarray(overset.receptor_face_ids).size
-            ):
-                raise ValueError(
-                    "Sliding left/right interval routes must match overset donor routes and certified receptor faces."
-                )
+        current_sliding_coupling = _certified_sliding_coupling(
+            sliding_plan, sliding_coupling, overset
+        )
 
         self.motion = motion
         self.embedded_boundary = embedded_boundary

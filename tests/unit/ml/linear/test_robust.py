@@ -67,7 +67,7 @@ def _assert_model_gradients(model: Any, point: Any) -> None:
     assert jnp.all(jnp.isfinite(intercept_gradient))
 
 
-def test_robust_scenario_1() -> None:
+def test_one_step_relaxed_robust_updates_match_weighted_subgradients() -> None:
     batch = MLBatch(
         jnp.array([[2.0]]),
         jnp.array([3.0]),
@@ -101,6 +101,9 @@ def test_robust_scenario_1() -> None:
     )
     # ty: ignore[unresolved-attribute]
     assert jnp.allclose(quantile.coefficients, jnp.array([0.1]))
+
+
+def test_relaxed_robust_losses_ignore_zero_weight_target_changes() -> None:
     features, targets = _outlier_data()
     weights = jnp.ones((features.shape[0],)).at[1].set(0.0)
     changed = targets.at[1].set(jnp.array([1e4, -1e4]))
@@ -127,6 +130,9 @@ def test_robust_scenario_1() -> None:
     )
     # ty: ignore[unresolved-attribute]
     assert jnp.all(no_intercept.intercept == 0.0)
+
+
+def test_relaxed_robust_nonconvergence_is_not_reported_as_valid() -> None:
     features, targets = _outlier_data()
     result = HuberRegressorRecipe(max_iterations=1, tolerance=0.0).fit_batch(
         MLBatch(features, targets)

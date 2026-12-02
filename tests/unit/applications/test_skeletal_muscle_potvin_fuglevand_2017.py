@@ -17,7 +17,7 @@ from phydrax.applications.skeletal_muscle.motor_units import (
 from phydrax.dynamics import DiscreteStepContext
 
 
-def test_skeletal_muscle_potvin_fuglevand_2017_scenario_1() -> None:
+def test_default_population_reproduces_published_endpoints() -> None:
     parameters = potvin_fuglevand_2017_default_parameters()
     runtime = PotvinFuglevand2017Plan().prepare(parameters)
 
@@ -43,6 +43,9 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_1() -> None:
     )
     np.testing.assert_allclose(runtime.maximum_excitation(), 67.0)
     np.testing.assert_allclose(runtime.rested_maximum_force(), 2215.9811474699964)
+
+
+def test_float32_population_preserves_requested_runtime_dtype() -> None:
     runtime = PotvinFuglevand2017Plan(dtype=np.float32).prepare()
     candidate = runtime.candidate(runtime.initialize(), 20.125, 0.1)
 
@@ -50,6 +53,9 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_1() -> None:
     assert candidate.candidate_state.current_twitch_force.dtype == jnp.float32
     assert candidate.output.motor_unit_force.dtype == jnp.float32
     assert candidate.output.total_force.dtype == jnp.float32
+
+
+def test_recruitment_threshold_and_saturation_boundaries_are_exact() -> None:
     runtime = PotvinFuglevand2017Plan(
         central_adaptation=False, peripheral_fatigue=False
     ).prepare()
@@ -69,7 +75,7 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_1() -> None:
     np.testing.assert_allclose(np.asarray(maximum.firing_rate_hz)[[0, -1]], [35.0, 25.0])
 
 
-def test_skeletal_muscle_potvin_fuglevand_2017_scenario_2() -> None:
+def test_force_frequency_branches_are_continuous_at_point_four() -> None:
     parameters = PotvinFuglevand2017Parameters(
         jnp.asarray([1.0, 100.0]),
         jnp.asarray([1.0, 2.0]),
@@ -94,6 +100,9 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_2() -> None:
     np.testing.assert_allclose(exact.normalized_firing_rate[0], 0.4)
     np.testing.assert_allclose(exact.normalized_force[0], expected)
     np.testing.assert_allclose(above.normalized_force[0], expected, atol=1.0e-8)
+
+
+def test_force_is_evaluated_before_peripheral_capacity_update() -> None:
     no_fatigue = PotvinFuglevand2017Plan(
         central_adaptation=False, peripheral_fatigue=False
     ).prepare()
@@ -115,6 +124,11 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_2() -> None:
     np.testing.assert_allclose(
         next_output.total_force_capacity_fraction, expected_capacity
     )
+
+
+def test_adaptation_uses_source_duration_and_tracks_time_since_first_recruitment() -> (
+    None
+):
     runtime = PotvinFuglevand2017Plan(peripheral_fatigue=False).prepare()
     source = runtime.initialize()
     first = runtime.candidate(source, 20.0, 0.1)
@@ -131,6 +145,9 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_2() -> None:
     inactive = runtime.candidate(second.commit(), 0.0, 0.1).commit()
     np.testing.assert_allclose(inactive.recruitment_duration_s[recruited], 0.3)
     np.testing.assert_allclose(inactive.recruitment_duration_s[~recruited], 0.0)
+
+
+def test_fatigue_mechanism_selections_are_static_and_independent() -> None:
     source = PotvinFuglevand2017Plan().prepare().initialize()
     neither = PotvinFuglevand2017Plan(
         central_adaptation=False, peripheral_fatigue=False
@@ -156,7 +173,9 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_2() -> None:
     )
 
 
-def test_skeletal_muscle_potvin_fuglevand_2017_scenario_3() -> None:
+def test_potvin_fuglevand_rejected_updates_preserve_recruitment_and_twitch_state() -> (
+    None
+):
     for excitation, step_s, status in [
         (-1.0, 0.1, PotvinFuglevand2017Status.INVALID_EXCITATION),
         (68.0, 0.1, PotvinFuglevand2017Status.INVALID_EXCITATION),
@@ -176,6 +195,9 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_3() -> None:
         np.testing.assert_array_equal(
             committed.current_twitch_force, source.current_twitch_force
         )
+
+
+def test_potvin_fuglevand_rejects_invalid_runtime_state() -> None:
     runtime = PotvinFuglevand2017Plan().prepare()
     source = runtime.initialize()
     invalid_state = PotvinFuglevand2017State(
@@ -201,6 +223,9 @@ def test_skeletal_muscle_potvin_fuglevand_2017_scenario_3() -> None:
         parameter_candidate.commit().current_twitch_force,
         source.current_twitch_force,
     )
+
+
+def test_potvin_fuglevand_prepared_runtime_enforces_state_contract() -> None:
     runtime = PotvinFuglevand2017Plan().prepare()
     with pytest.raises(
         (ValueError, eqx.EquinoxRuntimeError),

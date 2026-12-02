@@ -80,7 +80,7 @@ def test_matrix_function_actions_match_dense_values_and_derivatives() -> None:
     )
 
 
-def test_semilinear_spde_scenario_1() -> None:
+def test_semilinear_solver_propagates_linear_heat_mode_exactly() -> None:
     discretization = _periodic_discretization(8)
     duration = 0.3
     diffusivity = 0.04
@@ -108,6 +108,9 @@ def test_semilinear_spde_scenario_1() -> None:
     assert solution.stats["exact_stochastic_convolution"] is False
     assert jnp.array_equal(solution.states[0], initial)
     assert jnp.allclose(solution.states[-1], expected, rtol=1e-10, atol=1e-10)
+
+
+def test_semilinear_solver_accepts_taylor_augmented_action_policy() -> None:
     discretization = _periodic_discretization(4)
     duration = 0.05
     diffusivity = 0.02
@@ -142,6 +145,9 @@ def test_semilinear_spde_scenario_1() -> None:
     assert solution.stats["matrix_function_method"] == "taylor"
     assert jnp.all(solution.valid)
     assert jnp.allclose(solution.states[-1], expected, rtol=2e-6, atol=2e-7)
+
+
+def test_semilinear_terminal_state_advances_beyond_last_save_time() -> None:
     discretization = _periodic_discretization(4)
     initial = jnp.asarray([1.0, -0.5, 0.25, 0.0])
     spde = phx.solver.semidiscretize_reaction_diffusion(
@@ -159,6 +165,9 @@ def test_semilinear_spde_scenario_1() -> None:
     assert solution.times[-1] == 0.1
     assert solution.terminal_time == 0.2
     assert not jnp.array_equal(solution.terminal_state, solution.states[-1])
+
+
+def test_callable_semilinear_operator_rejects_foreign_spectral_representation() -> None:
     operator = phx.linalg.DenseLinearOperator(
         jnp.eye(2),
         operator_id="foreign-operator",
@@ -179,6 +188,9 @@ def test_semilinear_spde_scenario_1() -> None:
             nonlinear_id="zero",
             spectral_representation=spectral,
         )
+
+
+def test_auto_semilinear_route_uses_euler_for_declared_noise_amplitudes() -> None:
     discretization = _periodic_discretization(4)
     basis = phx.stochastic.SpatialNoiseBasis.from_spectrum(
         discretization,
@@ -400,7 +412,7 @@ def test_exact_modal_stochastic_convolution_replays_and_matches_covariance() -> 
     assert trajectory.basis_id == basis.basis_id
 
 
-def test_semilinear_spde_scenario_2() -> None:
+def test_spectral_reaction_diffusion_requires_real_diffusivity() -> None:
     # ty: ignore[invalid-argument-type]
     axis = phx.discretization.FourierAxisSpec(8).materialize(0.0, 1.0)
     discretization = phx.discretization.TensorSpectralDiscretization.from_axes((axis,))
@@ -424,6 +436,9 @@ def test_semilinear_spde_scenario_2() -> None:
             t1=0.1,
             kappa=jnp.asarray(0.1j),
         )
+
+
+def test_multiplicative_exponential_euler_uses_global_wiener_increments() -> None:
     duration, rate, noise = 0.2, -0.2, 0.7
     spde, initial = _geometric_spde(
         duration=duration,
@@ -453,6 +468,9 @@ def test_semilinear_spde_scenario_2() -> None:
     assert solution.stats["scheme"] == "exponential_euler"
     assert solution.stats["uses_realization_increments"]
     assert jnp.allclose(solution.states[:, 0], expected, rtol=1e-11, atol=1e-11)
+
+
+def test_exponential_milstein_rejects_undeclared_commutativity() -> None:
     spde, _ = _geometric_spde(duration=0.1, structure="general")
     realization = spde.wiener_realization(jr.key(33), tolerance=1e-5)
 

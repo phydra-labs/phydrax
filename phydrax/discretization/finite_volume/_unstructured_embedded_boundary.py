@@ -161,6 +161,108 @@ class EmbeddedBoundaryMetrics(StrictModule, NonTrainableState):
         contact_angles.validate_bindings(self.geometry_id, str(plic_id))
 
 
+def _prepare_cut_cell_polygons(
+    cell_vertices: np.ndarray,
+    cell_kinds: np.ndarray,
+    cell_volumes: np.ndarray,
+    vertices: np.ndarray,
+    level_values: np.ndarray,
+    cell_count: int,
+    /,
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Build the compact fluid polygons and oriented interfaces from cell corners."""
+    fluid_volumes = np.zeros((cell_count,))
+    solid_volumes = np.zeros((cell_count,))
+    fluid_centers = np.zeros((cell_count, 2))
+    cut_centers = np.zeros((cell_count, 2))
+    cut_normals = np.zeros((cell_count, 2))
+    cut_measures = np.zeros((cell_count,))
+    cut_active = np.zeros((cell_count,), dtype=np.bool_)
+    fluid_polygon_vertices = np.zeros((cell_count, _EMBEDDED_FLUID_VERTEX_CAPACITY, 2))
+    fluid_polygon_valid = np.zeros(
+        (cell_count, _EMBEDDED_FLUID_VERTEX_CAPACITY), dtype=np.bool_
+    )
+    for cell in range(cell_count):
+        arity = int(cell_kinds[cell])
+        indices = cell_vertices[cell, :arity]
+        polygon = vertices[indices]
+        values = level_values[indices]
+        if np.all(values == 0.0):
+            raise ValueError(
+                f"Embedded boundary in cell {cell} is identically zero and has ambiguous crossings."
+            )
+        clipped, intersections = _clip_positive_polygon(polygon, values)
+        if len(intersections) not in (0, 2):
+            raise ValueError(
+                f"Embedded boundary in cell {cell} has ambiguous edge crossings."
+            )
+        clipped_count = clipped.shape[0]
+        if clipped_count > _EMBEDDED_FLUID_VERTEX_CAPACITY:
+            raise ValueError(
+                f"Embedded fluid polygon in cell {cell} exceeds fixed capacity."
+            )
+        if clipped_count:
+            fluid_polygon_vertices[cell, :clipped_count] = clipped
+            fluid_polygon_valid[cell, :clipped_count] = True
+        fluid_volume, fluid_center = _polygon_measure_centroid(clipped)
+        solid_polygon, _ = _clip_positive_polygon(polygon, -values)
+        solid_volume, _ = _polygon_measure_centroid(solid_polygon)
+        if np.all(values >= 0.0):
+            fluid_volume = cell_volumes[cell]
+            solid_volume = 0.0
+        elif np.all(values < 0.0):
+            fluid_volume = 0.0
+            solid_volume = cell_volumes[cell]
+        fluid_volumes[cell] = fluid_volume
+        solid_volumes[cell] = solid_volume
+        fluid_centers[cell] = fluid_center
+        if len(intersections) == 2 and 0.0 < fluid_volume < cell_volumes[cell]:
+            first, second = intersections
+            midpoint = 0.5 * (first + second)
+            tangent = second - first
+            measure = np.linalg.norm(tangent)
+            if not np.isfinite(measure) or measure <= 0.0:
+                raise ValueError(f"Embedded cut face in cell {cell} has invalid measure.")
+            normal = np.asarray((tangent[1], -tangent[0])) / measure
+            if np.dot(normal, midpoint - fluid_center) < 0.0:
+                normal = -normal
+            normal_norm = np.linalg.norm(normal)
+            outward_projection = np.dot(normal, midpoint - fluid_center)
+            if (
+                not np.isfinite(normal_norm)
+                or abs(normal_norm - 1.0) > 256.0 * np.finfo(np.float64).eps
+                or outward_projection <= 0.0
+            ):
+                raise ValueError(
+                    f"Embedded cut face in cell {cell} must have a unit outward normal."
+                )
+            cut_centers[cell] = midpoint
+            cut_normals[cell] = normal
+            cut_measures[cell] = measure
+            cut_active[cell] = True
+    return (
+        fluid_volumes,
+        solid_volumes,
+        fluid_centers,
+        cut_centers,
+        cut_normals,
+        cut_measures,
+        cut_active,
+        fluid_polygon_vertices,
+        fluid_polygon_valid,
+    )
+
+
 class EmbeddedBoundaryPlan(StrictModule, NonTrainableState):
     """Exact linear-edge clipping of a certified 2-D polygonal level set."""
 
@@ -241,79 +343,19 @@ class EmbeddedBoundaryPlan(StrictModule, NonTrainableState):
         cell_kinds = np.asarray(connectivity.cell_kinds, dtype=np.int32)
         cell_count = geometry.cell_count
         cell_volumes = np.asarray(geometry.cell_volumes, dtype=np.float64)
-        fluid_volumes = np.zeros((cell_count,))
-        solid_volumes = np.zeros((cell_count,))
-        fluid_centers = np.zeros((cell_count, 2))
-        cut_centers = np.zeros((cell_count, 2))
-        cut_normals = np.zeros((cell_count, 2))
-        cut_measures = np.zeros((cell_count,))
-        cut_active = np.zeros((cell_count,), dtype=np.bool_)
-        fluid_polygon_vertices = np.zeros(
-            (cell_count, _EMBEDDED_FLUID_VERTEX_CAPACITY, 2)
+        (
+            fluid_volumes,
+            solid_volumes,
+            fluid_centers,
+            cut_centers,
+            cut_normals,
+            cut_measures,
+            cut_active,
+            fluid_polygon_vertices,
+            fluid_polygon_valid,
+        ) = _prepare_cut_cell_polygons(
+            cell_vertices, cell_kinds, cell_volumes, vertices, level_values, cell_count
         )
-        fluid_polygon_valid = np.zeros(
-            (cell_count, _EMBEDDED_FLUID_VERTEX_CAPACITY), dtype=np.bool_
-        )
-        for cell in range(cell_count):
-            arity = int(cell_kinds[cell])
-            indices = cell_vertices[cell, :arity]
-            polygon = vertices[indices]
-            values = level_values[indices]
-            if np.all(values == 0.0):
-                raise ValueError(
-                    f"Embedded boundary in cell {cell} is identically zero and has ambiguous crossings."
-                )
-            clipped, intersections = _clip_positive_polygon(polygon, values)
-            if len(intersections) not in (0, 2):
-                raise ValueError(
-                    f"Embedded boundary in cell {cell} has ambiguous edge crossings."
-                )
-            clipped_count = clipped.shape[0]
-            if clipped_count > _EMBEDDED_FLUID_VERTEX_CAPACITY:
-                raise ValueError(
-                    f"Embedded fluid polygon in cell {cell} exceeds fixed capacity."
-                )
-            if clipped_count:
-                fluid_polygon_vertices[cell, :clipped_count] = clipped
-                fluid_polygon_valid[cell, :clipped_count] = True
-            fluid_volume, fluid_center = _polygon_measure_centroid(clipped)
-            solid_polygon, _ = _clip_positive_polygon(polygon, -values)
-            solid_volume, _ = _polygon_measure_centroid(solid_polygon)
-            if np.all(values >= 0.0):
-                fluid_volume = cell_volumes[cell]
-                solid_volume = 0.0
-            elif np.all(values < 0.0):
-                fluid_volume = 0.0
-                solid_volume = cell_volumes[cell]
-            fluid_volumes[cell] = fluid_volume
-            solid_volumes[cell] = solid_volume
-            fluid_centers[cell] = fluid_center
-            if len(intersections) == 2 and 0.0 < fluid_volume < cell_volumes[cell]:
-                first, second = intersections
-                midpoint = 0.5 * (first + second)
-                tangent = second - first
-                measure = np.linalg.norm(tangent)
-                if not np.isfinite(measure) or measure <= 0.0:
-                    raise ValueError(
-                        f"Embedded cut face in cell {cell} has invalid measure."
-                    )
-                normal = np.asarray((tangent[1], -tangent[0])) / measure
-                if np.dot(normal, midpoint - fluid_center) < 0.0:
-                    normal = -normal
-                normal_norm = np.linalg.norm(normal)
-                outward_projection = np.dot(normal, midpoint - fluid_center)
-                if (
-                    not np.isfinite(normal_norm)
-                    or abs(normal_norm - 1.0) > 256.0 * np.finfo(np.float64).eps
-                    or outward_projection <= 0.0
-                ):
-                    raise ValueError(
-                        f"Embedded cut face in cell {cell} must have a unit outward normal."
-                    )
-                cut_centers[cell] = midpoint
-                cut_normals[cell] = normal
-                cut_measures[cell] = measure
-                cut_active[cell] = True
 
         fraction = fluid_volumes / cell_volumes
         if (

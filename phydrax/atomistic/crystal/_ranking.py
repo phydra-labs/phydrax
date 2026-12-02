@@ -63,7 +63,7 @@ stability.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from functools import partial
 from typing import final, Literal, NamedTuple, TypeAlias
 
@@ -87,8 +87,10 @@ from .._relaxation import (
     AtomisticDeformationChart,
     AtomisticRelaxationConvergence,
     AtomisticRelaxationPlan,
+    AtomisticRelaxationState,
     AtomisticRelaxationStatus,
     AtomisticSymmetryChart,
+    PreparedAtomisticRelaxation,
     RelaxationMethod,
 )
 from ._asu import AsymmetricUnitPlan, AsymmetricUnitState, ExpandedCrystal
@@ -391,8 +393,6 @@ def radial_fingerprints(
     types = np.full((lanes, atoms), _TYPE_PAD, dtype=np.int32)
     source = np.full((count, atoms), -1, dtype=np.int64)
     vectors = np.broadcast_to(np.eye(3), (lanes, 3, 3)).copy()
-    shifts = np.zeros((lanes, images, 3), dtype=np.float64)
-    image_mask = np.zeros((lanes, images), dtype=np.bool_)
     bounds = np.zeros((count, 3), dtype=np.int64)
     for s, structure in enumerate(structures_):
         keep = (
@@ -410,13 +410,22 @@ def radial_fingerprints(
         heights = _interplanar_spacings(structure.vectors)
         if not np.all(np.isfinite(heights)) or np.any(heights <= 0.0):
             raise ValueError(f"Structure {structure.structure_id} has a degenerate cell.")
-        bound = np.floor(policy.cutoff / heights).astype(np.int64) + 1
-        box = _image_box(bound)
-        if box.shape[0] > images:
+        with np.errstate(over="ignore"):
+            radii = np.floor(policy.cutoff / heights)
+        if not np.all(np.isfinite(radii)):
             raise RadialScreenCapacityError(
                 "images",
                 structure.structure_id,
-                f"Structure {structure.structure_id} needs {box.shape[0]} images for a "
+                f"Structure {structure.structure_id} needs more than "
+                f"max_images={images} for a complete search.",
+            )
+        bound = tuple(int(radius) + 1 for radius in radii)
+        required_images = math.prod(2 * radius + 1 for radius in bound)
+        if required_images > images:
+            raise RadialScreenCapacityError(
+                "images",
+                structure.structure_id,
+                f"Structure {structure.structure_id} needs {required_images} images for a "
                 f"complete search, above max_images={images}.",
             )
         wrapped = structure.fractional[keep]
@@ -425,25 +434,34 @@ def radial_fingerprints(
         types[s, : keep.shape[0]] = structure.species[keep].astype(np.int32)
         source[s, : keep.shape[0]] = keep
         vectors[s] = structure.vectors
-        shifts[s, : box.shape[0]] = box
-        image_mask[s, : box.shape[0]] = True
         bounds[s] = bound
     rows = np.zeros((count, atoms, capacity), dtype=np.float64)
     neighbor_types = np.zeros((count, atoms, capacity), dtype=np.int32)
     centers = np.zeros((count, atoms), dtype=np.int32)
     counts = np.zeros((count, atoms), dtype=np.int32)
     typed = policy.mode == "neighbor-typed"
+    # Image admission for every structure precedes any box allocation. Only
+    # one fixed-width chunk of image staging is retained for the device kernel.
+    stage_size = chunk if count else 0
+    shifts = np.zeros((stage_size, images, 3), dtype=np.float64)
+    image_mask = np.zeros((stage_size, images), dtype=np.bool_)
     for start in range(0, count, chunk):
         stop = min(start + chunk, count)
         width = stop - start
         lane = slice(start, start + chunk)
+        shifts.fill(0.0)
+        image_mask.fill(False)
+        for offset in range(width):
+            box = _image_box(bounds[start + offset])
+            shifts[offset, : box.shape[0]] = box
+            image_mask[offset, : box.shape[0]] = True
         result = _fingerprint_chunk(
             jnp.asarray(fractional[lane]),
             jnp.asarray(mask[lane]),
             jnp.asarray(types[lane]),
             jnp.asarray(vectors[lane]),
-            jnp.asarray(shifts[lane]),
-            jnp.asarray(image_mask[lane]),
+            jnp.asarray(shifts),
+            jnp.asarray(image_mask),
             cutoff=policy.cutoff,
             capacity=capacity,
             typed=typed,
@@ -587,6 +605,8 @@ def _scores(
 ) -> np.ndarray:
     total = left_index.shape[0]
     result = np.zeros((total,), dtype=np.float64)
+    # The host consumes the scores in order; a full device pair pool would
+    # discard the caller's bound on the number of evaluated pairs in flight.
     for start in range(0, total, chunk):
         stop = min(start + chunk, total)
         lanes = np.zeros((2, chunk), dtype=np.int32)
@@ -1297,9 +1317,81 @@ def _angstrom_to_system(
     return float(factor)
 
 
-# Retain the single batched handoff: unit conversion, accepted-state selection and
-# ranking evidence must describe the same relaxation. Numerical iteration is owned
-# by the native relaxation plan, not duplicated in this orchestration boundary.
+def _crystal_relaxation_start(
+    relaxation: PreparedAtomisticRelaxation,
+    chart: AtomisticDeformationChart | AtomisticSymmetryChart,
+    inputs: tuple[CrystalRelaxationInput, ...],
+    atoms: np.ndarray,
+    to_system: float,
+    /,
+) -> AtomisticRelaxationState:
+    if isinstance(chart, AtomisticSymmetryChart):
+        layout = chart.layout
+        if isinstance(layout, AtomicSymmetryPlan):
+            states = [
+                atomic_state_from_expansion(layout, item.state, item.expansion)
+                for item in inputs
+            ]
+        else:
+            states = [item.state for item in inputs]
+        return relaxation.init(
+            chart_states=jax.tree.map(lambda *leaves: jnp.stack(leaves), *states)
+        )
+    system = relaxation.system
+    expanded, cells = jax.device_get(
+        (
+            tuple(item.expansion.positions for item in inputs),
+            tuple(item.expansion.cell.vectors for item in inputs),
+        )
+    )
+    dtype = np.dtype(system.plan.coordinate_dtype)
+    positions = np.zeros((len(inputs), system.capacity, 3), dtype=dtype)
+    positions[:, atoms] = to_system * np.asarray(expanded, dtype=np.float64)
+    vectors = (to_system * np.asarray(cells, dtype=np.float64)).astype(dtype, copy=False)
+    return relaxation.init(positions=positions, cell_vectors=vectors)
+
+
+def _accepted_crystal_geometry(
+    final: AtomisticRelaxationState,
+    accepted: np.ndarray,
+    atoms: np.ndarray,
+    to_system: float,
+    /,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    groups = np.flatnonzero(accepted)
+    if not groups.size:
+        return
+    if final.cell_vectors is None:
+        raise RuntimeError("Crystal relaxation lost its accepted periodic cell.")
+    positions, cells = jax.device_get(
+        (final.positions[groups[:, None], atoms], final.cell_vectors[groups])
+    )
+    expanded = np.asarray(positions, dtype=np.float64) / to_system
+    vectors = np.asarray(cells, dtype=np.float64) / to_system
+    yield from zip(expanded, vectors, strict=True)
+
+
+def _require_crystal_chart_binding(
+    plan: AsymmetricUnitPlan,
+    chart: AtomisticDeformationChart | AtomisticSymmetryChart,
+    atoms: np.ndarray,
+    /,
+) -> CrystalRelaxationChartKind:
+    if isinstance(chart, AtomisticSymmetryChart):
+        if chart.layout.unit.plan_id != plan.plan_id:
+            raise ValueError("The symmetry chart belongs to another plan.")
+        if not np.array_equal(chart.system_atoms, atoms):
+            raise ValueError(
+                "The symmetry chart maps expanded atoms to other system slots."
+            )
+        return "symmetry-atomic" if chart.atomic else "symmetry-rigid"
+    if isinstance(chart, AtomisticDeformationChart):
+        return "variable-cell"
+    raise TypeError(
+        "chart must be an AtomisticDeformationChart or AtomisticSymmetryChart."
+    )
+
+
 def relax_crystal_candidates(
     plan: AsymmetricUnitPlan,
     inputs: Sequence[CrystalRelaxationInput],
@@ -1361,22 +1453,7 @@ def relax_crystal_candidates(
         np.asarray(system.plan.atomic_numbers)[atoms], _plan_species(plan)
     ):
         raise ValueError("Expanded atoms and system atoms differ in element.")
-    if isinstance(chart, AtomisticSymmetryChart):
-        if chart.layout.unit.plan_id != plan.plan_id:
-            raise ValueError("The symmetry chart belongs to another plan.")
-        if not np.array_equal(chart.system_atoms, atoms):
-            raise ValueError(
-                "The symmetry chart maps expanded atoms to other system slots."
-            )
-        kind: CrystalRelaxationChartKind = (
-            "symmetry-atomic" if chart.atomic else "symmetry-rigid"
-        )
-    elif isinstance(chart, AtomisticDeformationChart):
-        kind = "variable-cell"
-    else:
-        raise TypeError(
-            "chart must be an AtomisticDeformationChart or AtomisticSymmetryChart."
-        )
+    kind = _require_crystal_chart_binding(plan, chart, atoms)
     length_unit = system.plan.units.scale.length_unit
     to_system = _angstrom_to_system(length_unit, chart)
     groups = len(inputs_)
@@ -1388,30 +1465,7 @@ def relax_crystal_candidates(
         target_pressure=target_pressure,
         group_count=groups,
     ).prepare()
-    if isinstance(chart, AtomisticSymmetryChart):
-        layout = chart.layout
-        if isinstance(layout, AtomicSymmetryPlan):
-            states = [
-                atomic_state_from_expansion(layout, item.state, item.expansion)
-                for item in inputs_
-            ]
-        else:
-            states = [item.state for item in inputs_]
-        start = relaxation.init(
-            chart_states=jax.tree.map(lambda *leaves: jnp.stack(leaves), *states)
-        )
-    else:
-        dtype = np.dtype(system.plan.coordinate_dtype)
-        positions = np.zeros((groups, system.capacity, 3), dtype=dtype)
-        vectors = np.zeros((groups, 3, 3), dtype=dtype)
-        for group, item in enumerate(inputs_):
-            positions[group, atoms] = to_system * np.asarray(
-                jax.device_get(item.expansion.positions), dtype=np.float64
-            )
-            vectors[group] = to_system * np.asarray(
-                jax.device_get(item.expansion.cell.vectors), dtype=np.float64
-            )
-        start = relaxation.init(positions=positions, cell_vectors=vectors)
+    start = _crystal_relaxation_start(relaxation, chart, inputs_, atoms, to_system)
     runtime, final = relaxation.solve(
         start, maximum_rounds=maximum_rounds, maximum_growths=maximum_growths
     )
@@ -1437,13 +1491,20 @@ def relax_crystal_candidates(
             "length_unit": length_unit.unit_id,
         }
     )
-    status = np.asarray(final.status)
-    accepted = np.asarray(final.optimizer.has_accepted)
-    projected = np.asarray(final.projected_residual)
-    full_force = np.asarray(final.full_force_residual)
-    full_stress = np.asarray(final.full_stress_residual)
-    full_converged = np.asarray(final.full_converged)
-    evaluations = np.asarray(final.evaluations)
+    status, accepted, projected, full_force, full_stress, full_converged, evaluations = (
+        jax.device_get(
+            (
+                final.status,
+                final.optimizer.has_accepted,
+                final.projected_residual,
+                final.full_force_residual,
+                final.full_stress_residual,
+                final.full_converged,
+                final.evaluations,
+            )
+        )
+    )
+    geometry = _accepted_crystal_geometry(final, accepted, atoms, to_system)
     candidates = []
     for group, item in enumerate(inputs_):
         relaxed_id = canonical_fingerprint(
@@ -1458,30 +1519,25 @@ def relax_crystal_candidates(
         successful = False
         projected_norm: float | None = None
         if bool(accepted[group]):
+            # The runtime owns acceptance and evaluates the actual provider
+            # against this group's accepted resources, not a fresh chart state.
             evaluation = runtime.accepted_evaluation(final, group)
-            energy = float(
-                np.asarray(jax.device_get(evaluation.energy), dtype=np.float64).reshape(
-                    ()
-                )
+            energy_value, evaluated = jax.device_get(
+                (evaluation.energy, evaluation.successful)
             )
-            successful = bool(
-                np.all(np.asarray(evaluation.successful))
-            ) and math.isfinite(energy)
-            if final.cell_vectors is None:
-                raise RuntimeError("Crystal relaxation lost its accepted periodic cell.")
-            realized = final.positions[group]
-            cell = final.cell_vectors[group]
-            expanded = (
-                np.asarray(jax.device_get(realized), dtype=np.float64)[atoms] / to_system
-            )
-            vectors_ = np.asarray(jax.device_get(cell), dtype=np.float64) / to_system
+            energy = float(np.asarray(energy_value, dtype=np.float64).reshape(()))
+            successful = bool(np.all(evaluated)) and math.isfinite(energy)
+            expanded, vectors_ = next(geometry)
             structure = _relaxed_structure(
                 plan, molecules, expanded, vectors_, relaxed_id
             )
             if isinstance(chart, AtomisticSymmetryChart):
                 evidence = runtime.symmetry_evidence(final, group)
-                deviation = float(jnp.max(evidence.deviation))
-                projected_norm = float(evidence.residual.projected_norm)
+                deviation_value, projected_value = jax.device_get(
+                    (jnp.max(evidence.deviation), evidence.residual.projected_norm)
+                )
+                deviation = float(deviation_value)
+                projected_norm = float(projected_value)
             else:
                 deviation = float(
                     jnp.max(

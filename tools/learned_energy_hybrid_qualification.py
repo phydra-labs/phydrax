@@ -45,6 +45,7 @@ from phydrax.discretization.discrete_velocity._hybrid_runtime import (
     DynamicHybridOwnershipPlan,
     DynamicHybridOwnershipState,
     FixedHybridStageEvidence,
+    FixedPartitionHybridAdvanceResult,
     FixedPartitionHybridState,
     FixedPartitionHybridStatus,
     PreparedFixedPartitionHybridRuntime,
@@ -1509,76 +1510,25 @@ def _all_exchange_residuals_valid(records: Sequence[Mapping[str, Any]], /) -> bo
     return all(max(record["exchange"].values()) <= tolerance for record in records)
 
 
-def qualification_report(
-    *,
-    parent_spatial_path: Path = DEFAULT_PARENT_SPATIAL,
-    parent_stage_two_path: Path = DEFAULT_PARENT_STAGE_TWO,
-    model_artifact_path: Path = DEFAULT_MODEL_ARTIFACT,
-) -> dict[str, Any]:
-    """Execute deterministic FV/D2V17 static and dynamic hybrid qualification."""
-
-    artifact = read_learned_energy_equilibrium_artifact(model_artifact_path)
-    parents = _parent_records(parent_spatial_path, parent_stage_two_path, artifact)
-    runtime = _fixed_runtime(artifact.binding, maximum_retries=0)
-    left, right, riemann_initial_record = _riemann_states(runtime)
-    finite_volume_average = _riemann_field(runtime, left, right)
-    right_field = jnp.broadcast_to(right, SPATIAL_SHAPE + (4,))
-    initial, initial_support, initial_lift = _fixed_initial_state(
-        runtime, finite_volume_average, right_field
-    )
-    final, fixed_steps, last_result = _run_fixed_hybrid(
-        runtime, initial, RIEMANN_STEP_COUNT
-    )
-    replay_final, replay_steps, replay_last_result = _run_fixed_hybrid(
-        runtime, initial, RIEMANN_STEP_COUNT
-    )
-    pure_fv_final, pure_fv_steps = _run_pure_finite_volume(
-        runtime.finite_volume, finite_volume_average, RIEMANN_STEP_COUNT
-    )
-    riemann = _riemann_comparison(
-        runtime,
-        final,
-        pure_fv_final,
-        fixed_steps,
-        pure_fv_steps,
-        riemann_initial_record,
-    )
-    fixed_checkpoint = _accepted_fixed_checkpoint(runtime, final)
-    fixed_refusals = _wrong_step_and_retry_refusals(runtime, initial)
-    fixed_rollback = _fixed_rollback(runtime, finite_volume_average, right_field)
-
-    decision = _dynamic_decision_record(runtime.spatial.method, artifact.binding)
-    migration, migration_plan = _dynamic_migration_record(
-        runtime.spatial.method, artifact.binding
-    )
-    failed_dynamic_lift = _dynamic_failed_lift(migration_plan)
-
+def _fixed_hybrid_gates(
+    initial_support: EnergyEquilibriumSupportEvidence,
+    initial_lift: SmoothCompressibleLearnedEquilibriumEvidence,
+    final: FixedPartitionHybridState,
+    replay_final: FixedPartitionHybridState,
+    fixed_steps: list[dict[str, Any]],
+    replay_steps: list[dict[str, Any]],
+    last_result: FixedPartitionHybridAdvanceResult | None,
+    replay_last_result: FixedPartitionHybridAdvanceResult | None,
+    fixed_refusals: dict[str, Any],
+    fixed_rollback: dict[str, Any],
+    fixed_checkpoint: dict[str, Any],
+    runtime: PreparedFixedPartitionHybridRuntime,
+    binding: PreparedLearnedEnergyEquilibriumBinding,
+    /,
+) -> dict[str, bool]:
     interface_tolerance = THRESHOLDS["maximum_interface_residual"]
     conservation_tolerance = THRESHOLDS["maximum_global_conservation_residual"]
-    migration_tolerance = THRESHOLDS["maximum_migration_conservation_residual"]
-    feature_values = tuple(riemann["features"].values())
-    identities = {
-        "quadrature": runtime.spatial.method.quadrature.quadrature_id,
-        "material": runtime.spatial.method.material.material_id,
-        "transport_closure": runtime.spatial.method.transport.closure_id,
-        "kinetic_method": runtime.spatial.method.method_id,
-        "energy_plan": runtime.spatial.energy_plan.plan_id,
-        "model_artifact": artifact.artifact_id,
-        "model_numeric_revision": artifact.binding.numeric_revision.revision_id,
-        "prepared_binding": artifact.binding.prepared_id,
-        "finite_volume_runtime": runtime.finite_volume.runtime_id,
-        "kinetic_spatial_runtime": runtime.spatial.prepared_id,
-        "fixed_hybrid_runtime": runtime.runtime_id,
-        "dynamic_ownership_plan": migration_plan.plan_id,
-    }
-    gates = {
-        "parent_chain_and_frozen_model_bound": parents["all_compatible"],
-        "runtime_ids_bound_to_loaded_model": bool(
-            runtime.learned_energy.prepared_id == artifact.binding.prepared_id
-            and runtime.spatial.energy_plan.plan_id
-            == artifact.binding.plan.equilibrium_plan.plan_id
-            and all(isinstance(value, str) and value for value in identities.values())
-        ),
+    return {
         "deterministic_reexecution_exact": bool(
             _tree_exact(final, replay_final)
             and fixed_steps == replay_steps
@@ -1663,9 +1613,21 @@ def qualification_report(
             fixed_checkpoint["restored_exactly"]
             and fixed_checkpoint["maximum_restore_error"] == 0.0
             and fixed_checkpoint["runtime_id"] == runtime.runtime_id
-            and fixed_checkpoint["learned_energy_artifact_id"]
-            == artifact.binding.prepared_id
+            and fixed_checkpoint["learned_energy_artifact_id"] == binding.prepared_id
         ),
+    }
+
+
+def _dynamic_hybrid_gates(
+    decision: dict[str, Any],
+    migration: dict[str, Any],
+    failed_dynamic_lift: dict[str, Any],
+    migration_plan: DynamicHybridOwnershipPlan,
+    binding: PreparedLearnedEnergyEquilibriumBinding,
+    /,
+) -> dict[str, bool]:
+    migration_tolerance = THRESHOLDS["maximum_migration_conservation_residual"]
+    return {
         "dynamic_enter_exit_hysteresis": bool(
             decision["entered_cell"]
             and decision["exited_cell"]
@@ -1725,8 +1687,20 @@ def qualification_report(
             and migration["checkpoint_restore"]["maximum_restore_error"] == 0.0
             and migration["checkpoint_restore"]["plan_id"] == migration_plan.plan_id
             and migration["checkpoint_restore"]["learned_energy_artifact_id"]
-            == artifact.binding.prepared_id
+            == binding.prepared_id
         ),
+    }
+
+
+def _riemann_hybrid_gates(
+    riemann: dict[str, Any],
+    pure_fv_steps: list[dict[str, Any]],
+    decision: dict[str, Any],
+    runtime: PreparedFixedPartitionHybridRuntime,
+    /,
+) -> dict[str, bool]:
+    feature_values = tuple(riemann["features"].values())
+    return {
         "matched_low_amplitude_fixed_fv_region": bool(
             riemann["hybrid_step_count"] == RIEMANN_STEP_COUNT
             and riemann["hybrid_all_steps_accepted"]
@@ -1749,6 +1723,94 @@ def qualification_report(
             and riemann["claim"] == "FV-owned low-amplitude fixed-region comparison only"
             and not riemann["strong_shock_production_claimed"]
         ),
+    }
+
+
+def qualification_report(
+    *,
+    parent_spatial_path: Path = DEFAULT_PARENT_SPATIAL,
+    parent_stage_two_path: Path = DEFAULT_PARENT_STAGE_TWO,
+    model_artifact_path: Path = DEFAULT_MODEL_ARTIFACT,
+) -> dict[str, Any]:
+    """Execute deterministic FV/D2V17 static and dynamic hybrid qualification."""
+
+    artifact = read_learned_energy_equilibrium_artifact(model_artifact_path)
+    parents = _parent_records(parent_spatial_path, parent_stage_two_path, artifact)
+    runtime = _fixed_runtime(artifact.binding, maximum_retries=0)
+    left, right, riemann_initial_record = _riemann_states(runtime)
+    finite_volume_average = _riemann_field(runtime, left, right)
+    right_field = jnp.broadcast_to(right, SPATIAL_SHAPE + (4,))
+    initial, initial_support, initial_lift = _fixed_initial_state(
+        runtime, finite_volume_average, right_field
+    )
+    final, fixed_steps, last_result = _run_fixed_hybrid(
+        runtime, initial, RIEMANN_STEP_COUNT
+    )
+    replay_final, replay_steps, replay_last_result = _run_fixed_hybrid(
+        runtime, initial, RIEMANN_STEP_COUNT
+    )
+    pure_fv_final, pure_fv_steps = _run_pure_finite_volume(
+        runtime.finite_volume, finite_volume_average, RIEMANN_STEP_COUNT
+    )
+    riemann = _riemann_comparison(
+        runtime,
+        final,
+        pure_fv_final,
+        fixed_steps,
+        pure_fv_steps,
+        riemann_initial_record,
+    )
+    fixed_checkpoint = _accepted_fixed_checkpoint(runtime, final)
+    fixed_refusals = _wrong_step_and_retry_refusals(runtime, initial)
+    fixed_rollback = _fixed_rollback(runtime, finite_volume_average, right_field)
+
+    decision = _dynamic_decision_record(runtime.spatial.method, artifact.binding)
+    migration, migration_plan = _dynamic_migration_record(
+        runtime.spatial.method, artifact.binding
+    )
+    failed_dynamic_lift = _dynamic_failed_lift(migration_plan)
+
+    identities = {
+        "quadrature": runtime.spatial.method.quadrature.quadrature_id,
+        "material": runtime.spatial.method.material.material_id,
+        "transport_closure": runtime.spatial.method.transport.closure_id,
+        "kinetic_method": runtime.spatial.method.method_id,
+        "energy_plan": runtime.spatial.energy_plan.plan_id,
+        "model_artifact": artifact.artifact_id,
+        "model_numeric_revision": artifact.binding.numeric_revision.revision_id,
+        "prepared_binding": artifact.binding.prepared_id,
+        "finite_volume_runtime": runtime.finite_volume.runtime_id,
+        "kinetic_spatial_runtime": runtime.spatial.prepared_id,
+        "fixed_hybrid_runtime": runtime.runtime_id,
+        "dynamic_ownership_plan": migration_plan.plan_id,
+    }
+    gates = {
+        "parent_chain_and_frozen_model_bound": parents["all_compatible"],
+        "runtime_ids_bound_to_loaded_model": bool(
+            runtime.learned_energy.prepared_id == artifact.binding.prepared_id
+            and runtime.spatial.energy_plan.plan_id
+            == artifact.binding.plan.equilibrium_plan.plan_id
+            and all(isinstance(value, str) and value for value in identities.values())
+        ),
+        **_fixed_hybrid_gates(
+            initial_support,
+            initial_lift,
+            final,
+            replay_final,
+            fixed_steps,
+            replay_steps,
+            last_result,
+            replay_last_result,
+            fixed_refusals,
+            fixed_rollback,
+            fixed_checkpoint,
+            runtime,
+            artifact.binding,
+        ),
+        **_dynamic_hybrid_gates(
+            decision, migration, failed_dynamic_lift, migration_plan, artifact.binding
+        ),
+        **_riemann_hybrid_gates(riemann, pure_fv_steps, decision, runtime),
     }
     report = {
         "tool": "learned_energy_hybrid_qualification",

@@ -332,6 +332,31 @@ def power_of_two_scale_columns(
     return scaled, shift
 
 
+def _restoration_exponents(value: ArrayLike, name: str, /) -> Array:
+    # Beyond ±4096 every supported finite nonzero format, including binary64
+    # subnormals, has already overflowed or rounded to zero. Bound BEFORE int32
+    # arithmetic and before host input canonicalization when JAX x64 is off.
+    bound = 4096
+    if isinstance(value, int) and not isinstance(value, bool):
+        return jnp.asarray(max(-bound, min(bound, value)), dtype=jnp.int32)
+    if (
+        isinstance(value, (np.ndarray, np.integer))
+        and value.dtype.itemsize >= 4
+        and np.issubdtype(value.dtype, np.integer)
+    ):
+        lower = max(-bound, np.iinfo(value.dtype).min)
+        return jnp.asarray(np.clip(value, lower, bound).astype(np.int32, copy=False))
+    array = jnp.asarray(value)
+    if not jnp.issubdtype(array.dtype, jnp.integer):
+        raise TypeError(f"{name} must have an integer dtype; got {array.dtype}.")
+    if array.dtype.itemsize >= 2:
+        lower = max(-bound, np.iinfo(array.dtype).min)
+        array = jnp.clip(
+            array, jnp.asarray(lower, array.dtype), jnp.asarray(bound, array.dtype)
+        )
+    return array.astype(jnp.int32)
+
+
 def power_of_two_unscale_columns(
     columns: ArrayLike,
     exponents: ArrayLike,
@@ -341,15 +366,13 @@ def power_of_two_unscale_columns(
 ) -> Array:
     """Promote scaled column blocks to ``output_dtype`` and restore exponents."""
     columns_ = jnp.asarray(columns)
-    exponents_ = jnp.asarray(exponents)
+    exponents_ = _restoration_exponents(exponents, "exponents")
     if columns_.ndim < 2:
         raise ValueError(
             f"columns must have at least two dimensions (..., n, k); got {columns_.shape}."
         )
     if not jnp.issubdtype(columns_.dtype, jnp.inexact):
         raise TypeError(f"columns must have an inexact dtype; got {columns_.dtype}.")
-    if not jnp.issubdtype(exponents_.dtype, jnp.integer):
-        raise TypeError(f"exponents must have an integer dtype; got {exponents_.dtype}.")
     expected_shape = columns_.shape[:-2] + (columns_.shape[-1],)
     if exponents_.shape != expected_shape:
         raise ValueError(
@@ -359,7 +382,7 @@ def power_of_two_unscale_columns(
     _validate_complex_compatibility(columns_.dtype, out_dtype, "columns")
 
     promoted = columns_.astype(out_dtype)
-    shift = jax.lax.stop_gradient(exponents_.astype(jnp.int32))
+    shift = exponents_
     return _ldexp_array(promoted, shift[..., None, :])
 
 
@@ -414,16 +437,14 @@ def power_of_two_unscale_tree(
 ) -> PyTree[Array]:
     """Promote every array leaf of ``tree`` to ``output_dtype`` and restore ``exponent``."""
     out_dtype, _ = _resolve_target(output_dtype, None)
-    exponent_ = jnp.asarray(exponent)
+    exponent_ = _restoration_exponents(exponent, "exponent")
     if exponent_.ndim != 0:
         raise ValueError(f"exponent must be a scalar array; got shape {exponent_.shape}.")
-    if not jnp.issubdtype(exponent_.dtype, jnp.integer):
-        raise TypeError(f"exponent must have an integer dtype; got {exponent_.dtype}.")
     leaves, treedef = jax.tree.flatten(tree)
     if not leaves:
         return tree
 
-    shift = jax.lax.stop_gradient(exponent_.astype(jnp.int32))
+    shift = exponent_
     unscaled_leaves: list[Array] = []
     for leaf in leaves:
         array = jnp.asarray(leaf)

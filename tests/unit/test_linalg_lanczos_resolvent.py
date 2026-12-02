@@ -48,7 +48,7 @@ def _dense_resolvent_form(matrix: Any, initial: Any, shifts: Any) -> Any:
     )(shifts)
 
 
-def test_linalg_lanczos_resolvent_scenario_1() -> None:
+def test_lanczos_resolvent_form_matches_dense_and_transforms() -> None:
     matrix = jnp.asarray(
         [
             [2.0, 1.0 + 0.5j, 0.0],
@@ -78,6 +78,9 @@ def test_linalg_lanczos_resolvent_scenario_1() -> None:
     assert bool(eager.all_successful)
     assert bool(eager.diagnostics.projection_exact)
     assert bool(jnp.all(jnp.imag(eager.value) < 0.0))
+
+
+def test_lanczos_resolvent_reports_lane_failures_and_rejects_wrong_projection() -> None:
     matrix = jnp.asarray([[2.0]], dtype=jnp.float64)
     initial = jnp.asarray([1.0], dtype=jnp.float64)
     operator, projection = _projection(matrix, initial, 1, "resolvent-statuses")
@@ -113,6 +116,9 @@ def test_linalg_lanczos_resolvent_scenario_1() -> None:
             shifts[:2],
             terminal_resolvent=jnp.zeros((3,)),
         )
+
+
+def test_truncated_lanczos_resolvent_is_finite_without_false_success() -> None:
     diagonal = jnp.asarray([0.5, 1.0, 1.5, 2.0, 2.5], dtype=jnp.float64)
     off_diagonal = jnp.asarray([0.4, -0.3, 0.5, 0.2], dtype=jnp.float64)
     matrix = jnp.diag(diagonal)
@@ -140,6 +146,9 @@ def test_linalg_lanczos_resolvent_scenario_1() -> None:
     assert not bool(result.diagnostics.projection_exact)
     assert bool(jnp.all(result.diagnostics.indicator_available))
     assert bool(jnp.all(jnp.isfinite(result.diagnostics.truncation_indicator)))
+
+
+def test_terminal_resolvent_closes_uniform_chain_without_success_claim() -> None:
     coupling = jnp.asarray(0.7, dtype=jnp.float64)
     matrix = jnp.diag(jnp.full((6,), coupling), 1)
     matrix = matrix + matrix.T

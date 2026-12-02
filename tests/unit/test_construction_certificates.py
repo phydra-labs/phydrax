@@ -107,7 +107,7 @@ _CASES = {
 }
 
 
-def test_construction_certificates_scenario_1() -> None:
+def test_construction_certificates_cover_registered_builder_results() -> None:
     for capability in sorted(_CASES):
         build, identity = _CASES[capability]
         certificate = build()
@@ -115,6 +115,9 @@ def test_construction_certificates_scenario_1() -> None:
         assert isinstance(certificate, AbstractConstructionCertificate)
         assert certificate.capability_id == capability
         assert certificate.certificate_id == identity
+
+
+def test_meromorphic_construction_certifies_frame_and_residue() -> None:
     frame = _meromorphic_frame()
     certificate = phx.equations.MeromorphicMapCertificate(
         frame, parameter_mode="m", construction_dependency="d"

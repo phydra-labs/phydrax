@@ -103,74 +103,9 @@ def run_holomorphic_expansion_benchmarks() -> dict[str, Any]:
         jnp.max(jnp.abs(jnp.real(conditional_values) - jnp.asarray([0.4, -0.2])))
     )
 
-    physical_frame = phx.equations.HolomorphicPolynomialFrame.one_variable(2, 2)
-    physical_coefficients = jnp.linspace(
-        -0.3,
-        0.4,
-        physical_frame.real_coefficient_count,
-    )
-    physical_coordinate = 0.2 - 0.1j
-    physical_functional = phx.equations.plane_elasticity_stress_functional(
-        physical_coordinate,
-        "xx",
-    )
-    physical_value = (
-        physical_functional.assemble_row(physical_frame) @ physical_coefficients
-    )
-    first_derivative = (
-        physical_frame.basis_derivative(physical_coordinate, (1,)) @ physical_coefficients
-    )
-    second_derivative = (
-        physical_frame.basis_derivative(physical_coordinate, (2,)) @ physical_coefficients
-    )
-    physical_expected = jnp.real(
-        2.0 * first_derivative[0]
-        - jnp.conj(physical_coordinate) * second_derivative[0]
-        - first_derivative[1]
-    )
-    physical_functional_error = float(jnp.abs(physical_value - physical_expected))
-
-    trace_plan = phx.equations.DiskHolomorphicTracePlan(4)
-    cosine = jnp.asarray([0.2, 0.4, -0.1, 0.05, 0.03])
-    sine = jnp.asarray([0.0, -0.2, 0.15, 0.04, -0.02])
-    trace = trace_plan.lift(cosine, sine)
-    angles = jnp.linspace(0.0, 2.0 * jnp.pi, 257, endpoint=False)
-    boundary = jnp.exp(1j * angles)
-    expected = cosine[0] + sum(
-        cosine[mode] * jnp.cos(mode * angles) + sine[mode] * jnp.sin(mode * angles)
-        for mode in range(1, 5)
-    )
-    trace_error = float(
-        jnp.max(
-            jnp.abs(
-                jax.vmap(lambda point: jnp.real(trace(point)[0]))(boundary) - expected
-            )
-        )
-    )
-
-    indices = phx.equations.HolomorphicMultiIndexSet.total_degree(2, 2)
-    multivariable = phx.nn.models.HolomorphicMLP(
-        in_size=2,
-        out_size=1,
-        hidden_sizes=(6,),
-        key=jr.key(1),
-    )
-    coordinate = jnp.asarray([0.15 + 0.1j, -0.2 + 0.25j])
-    started = time.perf_counter()
-    multijet = multivariable.multi_jet(coordinate, indices)
-    jax.block_until_ready(multijet.derivative((1, 1)))
-    multijet_seconds = time.perf_counter() - started
-    hessian = jax.jacfwd(
-        jax.jacfwd(multivariable, holomorphic=True),
-        holomorphic=True,
-    )(coordinate)
-    multijet_error = float(
-        jnp.max(jnp.abs(multijet.derivative((1, 1)) - hessian[:, 0, 1]))
-    )
-    # ty: ignore[invalid-argument-type]
-    pluriharmonic = phx.equations.PluriharmonicPotential(multivariable)
-    real_point = jnp.asarray([0.15, -0.2, 0.1, 0.25])
-    laplacian_residual = float(jnp.abs(pluriharmonic.laplacian(real_point)))
+    physical_functional_error = _plane_stress_functional_error()
+    trace, trace_error = _disk_trace_case()
+    multijet_seconds, multijet_error, laplacian_residual = _multivariable_jet_case()
 
     poles = phx.equations.PoleSet(jnp.asarray([2.0 + 0.1j]), (1,))
     meromorphic_frame = phx.equations.MeromorphicLinearFrame(2, poles)
@@ -220,6 +155,84 @@ def run_holomorphic_expansion_benchmarks() -> dict[str, Any]:
     }
     payload["benchmark_id"] = canonical_fingerprint(payload)
     return payload
+
+
+def _plane_stress_functional_error() -> float:
+    physical_frame = phx.equations.HolomorphicPolynomialFrame.one_variable(2, 2)
+    physical_coefficients = jnp.linspace(
+        -0.3,
+        0.4,
+        physical_frame.real_coefficient_count,
+    )
+    physical_coordinate = 0.2 - 0.1j
+    physical_functional = phx.equations.plane_elasticity_stress_functional(
+        physical_coordinate,
+        "xx",
+    )
+    physical_value = (
+        physical_functional.assemble_row(physical_frame) @ physical_coefficients
+    )
+    first_derivative = (
+        physical_frame.basis_derivative(physical_coordinate, (1,)) @ physical_coefficients
+    )
+    second_derivative = (
+        physical_frame.basis_derivative(physical_coordinate, (2,)) @ physical_coefficients
+    )
+    physical_expected = jnp.real(
+        2.0 * first_derivative[0]
+        - jnp.conj(physical_coordinate) * second_derivative[0]
+        - first_derivative[1]
+    )
+    physical_functional_error = float(jnp.abs(physical_value - physical_expected))
+    return physical_functional_error
+
+
+def _disk_trace_case() -> tuple[phx.equations.DiskHolomorphicTraceLift, float]:
+    trace_plan = phx.equations.DiskHolomorphicTracePlan(4)
+    cosine = jnp.asarray([0.2, 0.4, -0.1, 0.05, 0.03])
+    sine = jnp.asarray([0.0, -0.2, 0.15, 0.04, -0.02])
+    trace = trace_plan.lift(cosine, sine)
+    angles = jnp.linspace(0.0, 2.0 * jnp.pi, 257, endpoint=False)
+    boundary = jnp.exp(1j * angles)
+    expected = cosine[0] + sum(
+        cosine[mode] * jnp.cos(mode * angles) + sine[mode] * jnp.sin(mode * angles)
+        for mode in range(1, 5)
+    )
+    trace_error = float(
+        jnp.max(
+            jnp.abs(
+                jax.vmap(lambda point: jnp.real(trace(point)[0]))(boundary) - expected
+            )
+        )
+    )
+    return trace, trace_error
+
+
+def _multivariable_jet_case() -> tuple[float, float, float]:
+    indices = phx.equations.HolomorphicMultiIndexSet.total_degree(2, 2)
+    multivariable = phx.nn.models.HolomorphicMLP(
+        in_size=2,
+        out_size=1,
+        hidden_sizes=(6,),
+        key=jr.key(1),
+    )
+    coordinate = jnp.asarray([0.15 + 0.1j, -0.2 + 0.25j])
+    started = time.perf_counter()
+    multijet = multivariable.multi_jet(coordinate, indices)
+    jax.block_until_ready(multijet.derivative((1, 1)))
+    multijet_seconds = time.perf_counter() - started
+    hessian = jax.jacfwd(
+        jax.jacfwd(multivariable, holomorphic=True),
+        holomorphic=True,
+    )(coordinate)
+    multijet_error = float(
+        jnp.max(jnp.abs(multijet.derivative((1, 1)) - hessian[:, 0, 1]))
+    )
+    # ty: ignore[invalid-argument-type]
+    pluriharmonic = phx.equations.PluriharmonicPotential(multivariable)
+    real_point = jnp.asarray([0.15, -0.2, 0.1, 0.25])
+    laplacian_residual = float(jnp.abs(pluriharmonic.laplacian(real_point)))
+    return multijet_seconds, multijet_error, laplacian_residual
 
 
 def main() -> None:

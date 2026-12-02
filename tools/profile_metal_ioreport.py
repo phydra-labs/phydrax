@@ -19,18 +19,21 @@ import hashlib
 import json
 import math
 import os
+import select
 import subprocess
 import sys
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, IO, Literal
+from typing import Any, IO, Literal, NamedTuple
 
 
 IOREPORT_SCOPE = "system_wide_apple_silicon_counters"
 DEFAULT_COMPILER = Path("/usr/bin/clang++")
 PROBE_SOURCE = Path(__file__).resolve().with_name("metal_ioreport_probe.cpp")
+_METER_REPLY_SECONDS = 30.0
+_METER_REPLY_BYTES = 4 * 1024 * 1024
 
 type BottleneckClassification = Literal[
     "gpu_starved_host_sync",
@@ -353,13 +356,6 @@ def _find_gpu_state_channel(
             and channel.format == 2
         ):
             return channel
-    for channel in channels:
-        if (
-            channel.group == "GPU Stats"
-            and (channel.subgroup == "GPU Performance States" or channel.name == "GPUPH")
-            and channel.format == 2
-        ):
-            return channel
     return None
 
 
@@ -490,9 +486,15 @@ def _extract_dram_bytes(
 
 def summarize_gpu_window(sample: Mapping[str, Any]) -> IOReportWindowSample:
     """Summarize one raw JSON window emitted by `metal_ioreport_probe --meter`."""
-    scope = str(sample.get("scope", IOREPORT_SCOPE))
-    not_process_isolated = bool(sample.get("not_process_isolated", True))
-    available = bool(sample.get("available", False))
+    scope = sample.get("scope", IOREPORT_SCOPE)
+    not_process_isolated = sample.get("not_process_isolated", True)
+    available = sample.get("available")
+    if not isinstance(available, bool) or not isinstance(not_process_isolated, bool):
+        raise TypeError("IOReport availability and isolation fields must be booleans.")
+    if scope != IOREPORT_SCOPE or not not_process_isolated:
+        raise ValueError(
+            "IOReport windows must identify system-wide, non-isolated counters."
+        )
     elapsed_seconds = _parse_optional_positive_float(sample.get("elapsed_seconds"))
 
     raw_list = sample.get("channels", ())
@@ -500,9 +502,12 @@ def summarize_gpu_window(sample: Mapping[str, Any]) -> IOReportWindowSample:
         raise TypeError(
             f"Sample 'channels' must be a sequence; got {type(raw_list).__name__}."
         )
-    parsed_channels = tuple(
-        _parse_channel(entry) for entry in raw_list if isinstance(entry, Mapping)
-    )
+    channels = []
+    for entry in raw_list:
+        if not isinstance(entry, Mapping):
+            raise TypeError("IOReport channel must be an object.")
+        channels.append(_parse_channel(entry))
+    parsed_channels = tuple(channels)
 
     if not available:
         reason = str(
@@ -561,11 +566,35 @@ def summarize_gpu_window(sample: Mapping[str, Any]) -> IOReportWindowSample:
     )
 
 
-def _mean_optional(values: Sequence[float | None]) -> float | None:
-    present = [value for value in values if value is not None]
-    if not present:
-        return None
-    return sum(present) / len(present)
+class _PairedMean(NamedTuple):
+    active: float | None
+    idle: float | None
+    delta: float | None
+
+
+def _paired_mean(
+    active: Sequence[IOReportWindowSample],
+    idle: Sequence[IOReportWindowSample],
+    metric: Callable[[IOReportWindowSample], float | None],
+) -> _PairedMean:
+    if len(active) != len(idle):
+        return _PairedMean(None, None, None)
+    total_active = total_idle = difference = 0.0
+    count = 0
+    for a, b in zip(active, idle, strict=True):
+        if not a.available or not b.available:
+            continue
+        x, y = metric(a), metric(b)
+        if x is not None and y is not None:
+            total_active += x
+            total_idle += y
+            difference += x - y
+            count += 1
+    return (
+        _PairedMean(total_active / count, total_idle / count, difference / count)
+        if count
+        else _PairedMean(None, None, None)
+    )
 
 
 def _window_dram_bandwidth_gbps(window: IOReportWindowSample) -> float | None:
@@ -586,35 +615,20 @@ def classify_bottleneck(
     idle: Sequence[IOReportWindowSample],
 ) -> BottleneckClassification:
     """Classify workload execution regime from paired active and idle windows."""
-    active_res = [
-        window.gpu_active_residency
-        for window in active
-        if window.available and window.gpu_active_residency is not None
-    ]
-    idle_res = [
-        window.gpu_active_residency
-        for window in idle
-        if window.available and window.gpu_active_residency is not None
-    ]
-    if not active_res or not idle_res:
+    residency = _paired_mean(active, idle, lambda w: w.gpu_active_residency)
+    bandwidth = _paired_mean(active, idle, _window_dram_bandwidth_gbps)
+    return _classify_deltas(residency.delta, bandwidth.delta)
+
+
+def _classify_deltas(
+    residency: float | None, bandwidth: float | None
+) -> BottleneckClassification:
+    if residency is None:
         return "unavailable"
-
-    mean_active_res = sum(active_res) / len(active_res)
-    mean_idle_res = sum(idle_res) / len(idle_res)
-    delta_res = mean_active_res - mean_idle_res
-
-    if delta_res < GPU_ACTIVE_DELTA_RESIDENCY_THRESHOLD:
+    if residency < GPU_ACTIVE_DELTA_RESIDENCY_THRESHOLD:
         return "gpu_starved_host_sync"
-
-    active_dram = _mean_optional(
-        [_window_dram_bandwidth_gbps(window) for window in active]
-    )
-    idle_dram = _mean_optional([_window_dram_bandwidth_gbps(window) for window in idle])
-    if active_dram is not None and idle_dram is not None:
-        delta_dram = active_dram - idle_dram
-        if delta_dram >= DRAM_BANDWIDTH_BOUND_DELTA_GBPS:
-            return "dram_bandwidth_bound"
-
+    if bandwidth is not None and bandwidth >= DRAM_BANDWIDTH_BOUND_DELTA_GBPS:
+        return "dram_bandwidth_bound"
     return "gpu_compute_active"
 
 
@@ -641,7 +655,7 @@ class _MeterSession:
 
     def __init__(self, probe_binary: Path) -> None:
         self._probe_binary = probe_binary
-        self._proc: subprocess.Popen[str] | None = None
+        self._proc: subprocess.Popen[bytes] | None = None
 
     def __enter__(self) -> _MeterSession:
         if not self._probe_binary.is_file():
@@ -650,43 +664,47 @@ class _MeterSession:
             [str(self._probe_binary), "--meter"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+            # Diagnostics go to the caller; an unread stderr pipe can block the meter.
+            stderr=None,
+            bufsize=0,
         )
         return self
 
     def _require_pipes(
         self,
-    ) -> tuple[subprocess.Popen[str], IO[str], IO[str]]:
+    ) -> tuple[subprocess.Popen[bytes], IO[bytes], IO[bytes]]:
         proc = self._proc
         if proc is None or proc.stdin is None or proc.stdout is None:
             raise RuntimeError("Meter session is not active.")
         return proc, proc.stdin, proc.stdout
 
-    def start_window(self) -> None:
-        proc, stdin, stdout = self._require_pipes()
-        stdin.write("START\n")
+    def _exchange(self, command: bytes, limit: int) -> bytearray:
+        _, stdin, stdout = self._require_pipes()
+        stdin.write(command + b"\n")
         stdin.flush()
-        response = stdout.readline()
-        if response.strip() != "OK":
-            stderr_text = proc.stderr.read() if proc.stderr is not None else ""
-            raise RuntimeError(
-                f"Expected 'OK' from probe --meter after START, got {response!r}. "
-                f"stderr: {stderr_text}"
-            )
+        reply = bytearray()
+        deadline = time.monotonic() + _METER_REPLY_SECONDS
+        while len(reply) < limit:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([stdout], [], [], remaining)[0]:
+                raise TimeoutError(f"Meter timed out replying to {command!r}.")
+            part = os.read(stdout.fileno(), min(65536, limit - len(reply)))
+            if not part:
+                raise RuntimeError(f"Meter closed stdout before completing {command!r}.")
+            reply.extend(part)
+            if b"\n" in part:
+                if part.find(b"\n") != len(part) - 1:
+                    raise ValueError("Meter sent unsolicited data after its response.")
+                return reply
+        raise ValueError(f"Meter response to {command!r} exceeded {limit} bytes.")
+
+    def start_window(self) -> None:
+        response = self._exchange(b"START", 64)
+        if response.strip() != b"OK":
+            raise RuntimeError(f"Expected 'OK' from probe after START, got {response!r}.")
 
     def stop_window(self) -> dict[str, Any]:
-        proc, stdin, stdout = self._require_pipes()
-        stdin.write("STOP\n")
-        stdin.flush()
-        line = stdout.readline()
-        if not line:
-            stderr_text = proc.stderr.read() if proc.stderr is not None else ""
-            raise RuntimeError(
-                f"Probe --meter closed stdout before returning STOP sample. "
-                f"stderr: {stderr_text}"
-            )
-        payload = json.loads(line)
+        payload = json.loads(self._exchange(b"STOP", _METER_REPLY_BYTES))
         if not isinstance(payload, dict):
             raise ValueError(
                 "Probe --meter STOP must emit a JSON object; "
@@ -701,7 +719,7 @@ class _MeterSession:
             return
         try:
             if proc.poll() is None and proc.stdin is not None and not proc.stdin.closed:
-                proc.stdin.write("QUIT\n")
+                proc.stdin.write(b"QUIT\n")
                 proc.stdin.flush()
                 proc.stdin.close()
             proc.wait(timeout=5.0)
@@ -726,10 +744,20 @@ class _MeterSession:
         self.close()
 
 
-def _delta_optional(active: float | None, idle: float | None) -> float | None:
-    if active is None or idle is None:
-        return None
-    return active - idle
+def _run_workload(
+    command: tuple[str, ...], env: Mapping[str, str], /
+) -> tuple[int, bytes]:
+    """Continuously drain the process; only its final 64 KiB are diagnostic."""
+    with subprocess.Popen(
+        command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    ) as proc:
+        if proc.stdout is None:
+            raise RuntimeError("Profiled command has no diagnostic stream.")
+        previous = final = b""
+        while chunk := proc.stdout.read(65536):
+            previous, final = final, chunk
+        code = proc.wait()
+        return code, (previous + final)[-65536:] if code else b""
 
 
 def profile_command(
@@ -781,43 +809,22 @@ def profile_command(
                     idle_windows.append(summarize_gpu_window(raw_window))
                 else:
                     meter.start_window()
-                    completed = subprocess.run(
-                        list(command_tuple),
-                        env=command_env,
-                        capture_output=True,
-                        text=True,
-                        check=False,
-                    )
+                    code, tail = _run_workload(command_tuple, command_env)
                     raw_window = meter.stop_window()
-                    if completed.returncode != 0:
+                    if code:
+                        diagnostic = tail.decode("utf-8", errors="replace")
                         raise RuntimeError(
-                            f"Profiled command failed with exit code "
-                            f"{completed.returncode}: {command_tuple!r}\n"
-                            f"stdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
+                            f"Profiled command failed with exit code {code}: {command_tuple!r}\nFinal output:\n{diagnostic}"
                         )
                     active_windows.append(summarize_gpu_window(raw_window))
             schedule.append((slot_phases[0], slot_phases[1]))
 
     active_tuple = tuple(active_windows)
     idle_tuple = tuple(idle_windows)
-    classification = classify_bottleneck(active_tuple, idle_tuple)
-
-    mean_active_res = _mean_optional(
-        [w.gpu_active_residency for w in active_tuple if w.available]
-    )
-    mean_idle_res = _mean_optional(
-        [w.gpu_active_residency for w in idle_tuple if w.available]
-    )
-    mean_active_power = _mean_optional(
-        [w.gpu_power_watts for w in active_tuple if w.available]
-    )
-    mean_idle_power = _mean_optional(
-        [w.gpu_power_watts for w in idle_tuple if w.available]
-    )
-    mean_active_dram = _mean_optional(
-        [_window_dram_bandwidth_gbps(w) for w in active_tuple]
-    )
-    mean_idle_dram = _mean_optional([_window_dram_bandwidth_gbps(w) for w in idle_tuple])
+    residency = _paired_mean(active_tuple, idle_tuple, lambda w: w.gpu_active_residency)
+    power = _paired_mean(active_tuple, idle_tuple, lambda w: w.gpu_power_watts)
+    bandwidth = _paired_mean(active_tuple, idle_tuple, _window_dram_bandwidth_gbps)
+    classification = _classify_deltas(residency.delta, bandwidth.delta)
 
     unique_reasons: list[str] = []
     for window in (*active_tuple, *idle_tuple):
@@ -837,15 +844,15 @@ def profile_command(
         active_windows=active_tuple,
         idle_windows=idle_tuple,
         classification=classification,
-        mean_active_gpu_residency=mean_active_res,
-        mean_idle_gpu_residency=mean_idle_res,
-        delta_gpu_residency=_delta_optional(mean_active_res, mean_idle_res),
-        mean_active_gpu_power_watts=mean_active_power,
-        mean_idle_gpu_power_watts=mean_idle_power,
-        delta_gpu_power_watts=_delta_optional(mean_active_power, mean_idle_power),
-        mean_active_dram_bandwidth_gbps=mean_active_dram,
-        mean_idle_dram_bandwidth_gbps=mean_idle_dram,
-        delta_dram_bandwidth_gbps=_delta_optional(mean_active_dram, mean_idle_dram),
+        mean_active_gpu_residency=residency.active,
+        mean_idle_gpu_residency=residency.idle,
+        delta_gpu_residency=residency.delta,
+        mean_active_gpu_power_watts=power.active,
+        mean_idle_gpu_power_watts=power.idle,
+        delta_gpu_power_watts=power.delta,
+        mean_active_dram_bandwidth_gbps=bandwidth.active,
+        mean_idle_dram_bandwidth_gbps=bandwidth.idle,
+        delta_dram_bandwidth_gbps=bandwidth.delta,
         unavailable_reason=unavailable_reason,
     )
 

@@ -532,7 +532,9 @@ def _symmetric_graph(relation: EdgeRelation, count: int, /) -> sp.csr_matrix:
     targets, sources, valid = jax.device_get(
         (relation.target_indices, relation.source_indices, relation.valid)
     )
-    keep = np.asarray(valid, dtype=bool) & (np.asarray(targets) != np.asarray(sources))
+    keep = np.asarray(valid, dtype=np.bool_) & (
+        np.asarray(targets) != np.asarray(sources)
+    )
     rows = np.asarray(targets, dtype=np.int64)[keep]
     columns = np.asarray(sources, dtype=np.int64)[keep]
     ones = np.ones(rows.size, dtype=np.int32)

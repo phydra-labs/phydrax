@@ -42,6 +42,7 @@ from .._norm import (
 from .._operators import AbstractLinearOperator
 from .._plans import _certified_rank, LinearSolvePlan
 from .._policies import (
+    AbstractLinearMethod,
     BiCGStab,
     Craig,
     FGMRES,
@@ -880,6 +881,70 @@ def _runtime_controls(
     )
 
 
+def _native_krylov_status(
+    problem: AbstractLinearProblem,
+    rhs: Array,
+    residual: Array,
+    condition: Array,
+    breakdown: Array,
+    method: AbstractLinearMethod,
+    method_name: str,
+    tolerance: tuple[Array, Array],
+    residual_scaling: ResidualScalingKind,
+    /,
+) -> Array:
+    """Classify true convergence, condition failure, and native breakdown in order."""
+    rhs_norms = jax.vmap(
+        lambda column: _space_norm(problem.operator.target, column), in_axes=1
+    )(rhs)
+    if isinstance(problem, LeastSquaresProblem):
+        # LSMR reports HAPPY only after its true stationarity residual met
+        # absolute + relative ||A* b|| or its roundoff floor at the returned point.
+        converged = breakdown == int(KrylovBreakdownStatus.HAPPY)
+    else:
+        match residual_scaling:
+            case "rhs-norm":
+                converged = residual <= tolerance[1] + tolerance[0] * rhs_norms
+            case "initial-residual" | "l1-mean-shifted":
+                converged = breakdown == int(KrylovBreakdownStatus.HAPPY)
+            case _:
+                assert_never(residual_scaling)
+    status = jnp.full(rhs_norms.shape, int(LinearSolveStatus.SUCCESS), dtype=jnp.int32)
+    status = jnp.where(
+        ~converged,
+        int(LinearSolveStatus.MAXIMUM_STEPS_REACHED),
+        status,
+    )
+    if method_name in (GeneralizedLSMR().name, LSMR().name):
+        selected_lsmr = (
+            method if isinstance(method, (GeneralizedLSMR, LSMR)) else GeneralizedLSMR()
+        )
+        status = jnp.where(
+            (~converged) & (condition >= selected_lsmr.condition_limit),
+            int(LinearSolveStatus.CONDITION_LIMIT_REACHED),
+            status,
+        )
+    status = jnp.where(
+        breakdown == int(KrylovBreakdownStatus.NONFINITE_ACTION),
+        int(LinearSolveStatus.NONFINITE_OUTPUT),
+        status,
+    )
+    status = jnp.where(
+        breakdown == int(KrylovBreakdownStatus.STAGNATION),
+        int(LinearSolveStatus.STAGNATION),
+        status,
+    )
+    status = jnp.where(
+        (breakdown != int(KrylovBreakdownStatus.NONE))
+        & (breakdown != int(KrylovBreakdownStatus.HAPPY))
+        & (breakdown != int(KrylovBreakdownStatus.NONFINITE_ACTION))
+        & (breakdown != int(KrylovBreakdownStatus.STAGNATION)),
+        int(LinearSolveStatus.BREAKDOWN),
+        status,
+    )
+    return status
+
+
 def solve_native_krylov(
     state: NativeKrylovState,
     rhs: Array,
@@ -1127,54 +1192,16 @@ def solve_native_krylov(
         adjoint_matvec_count,
         normal_residual_floor,
     ) = auxiliary
-    tolerance = (relative_tolerance, absolute_tolerance)
-    rhs_norms = jax.vmap(
-        lambda column: _space_norm(problem.operator.target, column), in_axes=1
-    )(rhs)
-    if isinstance(problem, LeastSquaresProblem):
-        # LSMR reports HAPPY only after its true stationarity residual met
-        # absolute + relative ||A* b|| or its roundoff floor at the returned point.
-        converged = breakdown == int(KrylovBreakdownStatus.HAPPY)
-    else:
-        match residual_scaling:
-            case "rhs-norm":
-                converged = residual <= tolerance[1] + tolerance[0] * rhs_norms
-            case "initial-residual" | "l1-mean-shifted":
-                converged = breakdown == int(KrylovBreakdownStatus.HAPPY)
-            case _:
-                assert_never(residual_scaling)
-    status = jnp.full(rhs_norms.shape, int(LinearSolveStatus.SUCCESS), dtype=jnp.int32)
-    status = jnp.where(
-        ~converged,
-        int(LinearSolveStatus.MAXIMUM_STEPS_REACHED),
-        status,
-    )
-    if method_name in (GeneralizedLSMR().name, LSMR().name):
-        selected_lsmr = (
-            method if isinstance(method, (GeneralizedLSMR, LSMR)) else GeneralizedLSMR()
-        )
-        status = jnp.where(
-            (~converged) & (condition >= selected_lsmr.condition_limit),
-            int(LinearSolveStatus.CONDITION_LIMIT_REACHED),
-            status,
-        )
-    status = jnp.where(
-        breakdown == int(KrylovBreakdownStatus.NONFINITE_ACTION),
-        int(LinearSolveStatus.NONFINITE_OUTPUT),
-        status,
-    )
-    status = jnp.where(
-        breakdown == int(KrylovBreakdownStatus.STAGNATION),
-        int(LinearSolveStatus.STAGNATION),
-        status,
-    )
-    status = jnp.where(
-        (breakdown != int(KrylovBreakdownStatus.NONE))
-        & (breakdown != int(KrylovBreakdownStatus.HAPPY))
-        & (breakdown != int(KrylovBreakdownStatus.NONFINITE_ACTION))
-        & (breakdown != int(KrylovBreakdownStatus.STAGNATION)),
-        int(LinearSolveStatus.BREAKDOWN),
-        status,
+    status = _native_krylov_status(
+        problem,
+        rhs,
+        residual,
+        condition,
+        breakdown,
+        method,
+        method_name,
+        (relative_tolerance, absolute_tolerance),
+        residual_scaling,
     )
     craig_multiplier: Array | None = None
     left_null_direction: Array | None = None

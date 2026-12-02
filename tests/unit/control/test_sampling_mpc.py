@@ -67,7 +67,7 @@ def _scalar_problem(
     return problem, parameterization
 
 
-def test_sampling_mpc_scenario_1() -> None:
+def test_zero_noise_is_nominal_and_complete_fixed_work_is_jittable() -> None:
     problem, parameterization = _scalar_problem(
         terminal_cost=lambda time, state, args: state[0] ** 2,
     )
@@ -100,6 +100,9 @@ def test_sampling_mpc_scenario_1() -> None:
     assert int(result.status) == SamplingMPCStatus.SUCCESS
     assert result.plan_id == plan.plan_id
     assert result.evidence.plan_id == plan.plan_id
+
+
+def test_zero_weight_failed_padding_cannot_contaminate_any_risk_or_acceptance() -> None:
     problem, parameterization = _explicit_realization_problem(failing_unsupported=True)
     realizations = SamplingMPCRealizations(
         {"gain": jnp.asarray([1.0, -1.0])},
@@ -139,6 +142,9 @@ def test_sampling_mpc_scenario_1() -> None:
         assert not bool(result.evidence.model_rollout_valid[0, 0, 1])
         assert bool(result.evidence.model_valid[0, 0, 1])
         assert bool(result.replay.accepted)
+
+
+def test_cem_updates_toward_a_better_deterministic_scalar_control() -> None:
     problem, parameterization = _scalar_problem(
         horizon=1,
         terminal_cost=lambda time, state, args: (state[0] - 1.0) ** 2,
@@ -165,6 +171,9 @@ def test_sampling_mpc_scenario_1() -> None:
     assert np.min(np.asarray(result.evidence.candidate_objectives[-1])) < np.min(
         np.asarray(result.evidence.candidate_objectives[0])
     )
+
+
+def test_warm_start_horizon_shift_is_exact_for_hold_and_zero_tail_policies() -> None:
     problem, parameterization = _scalar_problem(
         horizon=3,
         problem_id="sampling-mpc-warm-shift",
@@ -239,7 +248,7 @@ def test_failed_rollout_mask_is_separate_and_failed_candidate_cannot_win() -> No
     assert float(result.action[0]) >= 0.0
 
 
-def test_sampling_mpc_scenario_2() -> None:
+def test_expectation_worst_case_and_existing_risk_measure_aggregate_model_axis() -> None:
     problem, parameterization = _scalar_problem(
         initial_state=jnp.asarray([[0.0], [4.0]]),
         horizon=1,
@@ -298,6 +307,9 @@ def test_sampling_mpc_scenario_2() -> None:
     assert abs(float(worst.action[0]) + 2.0) < 0.2
     assert bool(mean_variance.successful)
     assert mean_variance_plan.aggregation == "risk_measure"
+
+
+def test_declared_clip_and_reject_bound_policies_are_auditable() -> None:
     problem, parameterization = _scalar_problem(
         horizon=1,
         terminal_cost=lambda time, state, args: (state[0] - 2.0) ** 2,
@@ -338,6 +350,9 @@ def test_sampling_mpc_scenario_2() -> None:
     assert np.any(np.abs(raw_reject) > 0.25)
     assert np.all(rejected[np.abs(raw_reject) > 0.25])
     assert -0.25 <= float(reject.action[0]) <= 0.25
+
+
+def test_explicit_parameter_pytrees_change_rollouts_and_replay_both_states() -> None:
     problem, parameterization = _explicit_realization_problem()
     realizations = SamplingMPCRealizations(
         {"gain": jnp.asarray([1.0, 3.0, 9.0])},
@@ -411,7 +426,7 @@ def _bind_gain(base_args: Any, realization_parameters: Any) -> Any:
     }
 
 
-def test_sampling_mpc_scenario_3() -> None:
+def test_positive_weight_rollout_failure_rejects_the_candidate() -> None:
     problem, parameterization = _explicit_realization_problem(failing_unsupported=True)
     realizations = SamplingMPCRealizations(
         {"gain": jnp.asarray([1.0, -1.0])},
@@ -440,6 +455,9 @@ def test_sampling_mpc_scenario_3() -> None:
     assert not bool(result.successful)
     assert int(result.status) == SamplingMPCStatus.NO_VALID_CANDIDATE
     assert not bool(result.replay.accepted)
+
+
+def test_mass_stiffness_and_friction_realizations_are_not_shared() -> None:
     problem, parameterization = _scalar_problem(
         initial_state=jnp.asarray([1.0]),
         horizon=1,
@@ -480,6 +498,9 @@ def test_sampling_mpc_scenario_3() -> None:
         [1.9, 1.4, 2.7],
     )
     assert np.unique(np.asarray(result.replay.model_objectives)).size == 3
+
+
+def test_restored_realizations_refuse_a_weight_axis_disagreeing_with_the_ids() -> None:
     realizations = SamplingMPCRealizations(
         {"gain": jnp.asarray([1.0, 3.0])},
         ("soft:low", "soft:high"),

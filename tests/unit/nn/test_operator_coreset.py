@@ -30,7 +30,7 @@ def _dataset() -> Any:
     return phx.nn.operator.training.OperatorDataset(batch, targets)
 
 
-def test_operator_coreset_scenario_1() -> None:
+def test_atomic_operator_case_coreset_carries_weights_and_provenance() -> None:
     dataset = _dataset()
     result = phx.nn.operator.training.compress_operator_cases(
         dataset,
@@ -47,10 +47,12 @@ def test_operator_coreset_scenario_1() -> None:
         assert case.case_log_weight == float(result.dataset.case_log_weights[index])
         assert case.case_active == bool(result.selection.mask[index])
     assert (
-        # ty: ignore[not-iterable]
         tuple(record.case_id for record in result.dataset.provenance)
         == result.source_case_ids
     )
+
+
+def test_named_query_coreset_aligns_geometry_targets_and_mass() -> None:
     dataset = _dataset()
     result = phx.nn.operator.training.compress_operator_queries(
         dataset,
@@ -63,6 +65,9 @@ def test_operator_coreset_scenario_1() -> None:
     assert target.values.shape[1] == query.sample_shape[0]
     # ty: ignore[invalid-argument-type]
     assert jnp.allclose(jnp.sum(query.quadrature_weights), result.source_physical_mass[0])
+
+
+def test_custom_weighted_losses_require_explicit_per_case_protocol() -> None:
     term = phx.nn.operator.training.OperatorLossTerm(
         "per-case",
         lambda *args, **kwargs: jnp.ones((3,)),

@@ -100,7 +100,7 @@ def _initial_states(dynamics: Any, table: Any, positions: Any) -> Any:
     )
 
 
-def test_multistate_free_energy_scenario_1() -> None:
+def test_multistate_jittable_thermodynamic_table_rejects_foreign_target() -> None:
     dynamics, table, runtime = _prepared_runtime([1.0, 2.0, 4.0], 2, sams=True)
     rows = eqx.filter_jit(table.state_at_replica)(jnp.asarray([2, 0]))
 
@@ -135,6 +135,9 @@ def test_multistate_free_energy_scenario_1() -> None:
             exchange=sampling.AtomisticReplicaExchangePlan(1),
             run_id="wrong-qualified-target",
         )
+
+
+def test_multistate_sample_plan_records_dependence_groups_and_independent_keys() -> None:
     dynamics, table, runtime = _prepared_runtime([1.0, 2.0], 2, exchange=True)
     np.testing.assert_array_equal(runtime.plan.dependence_group_indices, [0, 0])
     with pytest.raises(ValueError, match="dependence group"):
@@ -166,6 +169,9 @@ def test_multistate_free_energy_scenario_1() -> None:
     assert not bool(
         jnp.array_equal(first.dynamics.random_key, second.dynamics.random_key)
     )
+
+
+def test_multistate_execution_rejects_untracked_stateful_terms() -> None:
     dynamics, _, _ = _prepared_runtime([1.0, 2.0], 2, exchange=True)
     measure = sampling.AtomisticPhaseSpaceMeasurePlan(dynamics.system)
     # A bias row must name stateful bias terms of the bound Hamiltonian.
@@ -179,6 +185,8 @@ def test_multistate_free_energy_scenario_1() -> None:
             ),
         ).prepare(dynamics)
 
+
+def test_multistate_execution_requires_matching_prepared_executor() -> None:
     units = phx.atomistic.AtomisticUnitSystem.reduced()
     topology = phx.atomistic.MolecularTopologyPlan(
         constraints=[[10, 20]], constraint_distances=[1.0]
@@ -223,7 +231,7 @@ def test_multistate_free_energy_scenario_1() -> None:
         ).prepare(unconstrained)
 
 
-def test_multistate_free_energy_scenario_2() -> None:
+def test_sams_adaptation_draws_are_not_equilibrium_samples() -> None:
     dynamics, table, runtime = _prepared_runtime([1.0, 2.0, 3.0], 2, sams=True)
     position = jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     initial = runtime.initialize(
@@ -250,6 +258,9 @@ def test_multistate_free_energy_scenario_2() -> None:
     assert result.qualification_id == runtime.plan.qualification.qualification_id
     assert not result.sampling_exact
     assert result.sampling_bias_bound == 1.0
+
+
+def test_valid_rejected_exchange_consumes_counter_and_rebases_ledgers() -> None:
     dynamics, table, runtime = _prepared_runtime([1.0, 2.0], 2, exchange=True)
     positions = (
         jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]]),
@@ -281,6 +292,9 @@ def test_multistate_free_energy_scenario_2() -> None:
         iteration.state.dynamics.energy.kinetic_energy
         + iteration.state.dynamics.energy.potential_energy,
     )
+
+
+def test_accepted_temperature_swap_rescales_momenta_and_keeps_force_current() -> None:
     dynamics, table, runtime = _prepared_runtime([1.0, 2.0], 2, exchange=True)
     position = jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     velocity = jnp.asarray([[0.2, 0.0, 0.0], [0.2, 0.0, 0.0]])
@@ -324,7 +338,7 @@ def test_multistate_free_energy_scenario_2() -> None:
     )
 
 
-def test_multistate_free_energy_scenario_3() -> None:
+def test_invalid_iteration_rolls_back_every_action_counter() -> None:
     dynamics, table, runtime = _prepared_runtime([1.0, 2.0], 2, exchange=True)
     position = jnp.asarray([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]])
     initial = runtime.initialize(
@@ -356,6 +370,9 @@ def test_multistate_free_energy_scenario_3() -> None:
         iteration.state.dynamics.kinematics.positions,
         invalid.dynamics.kinematics.positions,
     )
+
+
+def test_multistate_segment_is_jittable_and_matches_eager() -> None:
     dynamics, table, runtime = _prepared_runtime([1.0, 2.0], 2, exchange=True)
     position = jnp.asarray([[0.0, 0.0, 0.0], [1.1, 0.0, 0.0]])
     initial = runtime.initialize(

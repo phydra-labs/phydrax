@@ -31,7 +31,7 @@ def _problem(count: Any = 8, *, beta: Any = 2.0) -> Any:
     return BarotropicBetaPlane(space, beta=beta)
 
 
-def test_beta_plane_interactions_scenario_1() -> None:
+def test_beta_plane_rossby_wave_inversion_and_budgets() -> None:
     problem = _problem()
     space = problem.discretization
     x = space.axes[0].nodes[:, None]
@@ -68,6 +68,9 @@ def test_beta_plane_interactions_scenario_1() -> None:
     np.testing.assert_allclose(budgets.energy_rate, 0.0, atol=1e-11)
     np.testing.assert_allclose(budgets.enstrophy_rate, 0.0, atol=1e-11)
     assert bool(budgets.successful)
+
+
+def test_beta_plane_coordinates_drive_exact_prepared_gce2_owner() -> None:
     problem = _problem(6, beta=0.0)
     partition = InteractionPartition.from_wavenumber_cutoff(
         problem.discretization,
@@ -106,6 +109,9 @@ def test_beta_plane_interactions_scenario_1() -> None:
     assert bool(result.evidence.accepted)
     np.testing.assert_allclose(result.state.mean, 0.0, atol=1e-12)
     np.testing.assert_allclose(result.state.covariance, 0.0, atol=1e-12)
+
+
+def test_dealiased_jacobian_conserves_energy_and_enstrophy() -> None:
     problem = _problem(beta=0.0)
     space = problem.discretization
     x = space.axes[0].nodes[:, None]
@@ -120,6 +126,9 @@ def test_beta_plane_interactions_scenario_1() -> None:
 
     np.testing.assert_allclose(budgets.nonlinear_energy_rate, 0.0, atol=2e-11)
     np.testing.assert_allclose(budgets.nonlinear_enstrophy_rate, 0.0, atol=2e-11)
+
+
+def test_hermitian_masks_close_and_ql_gql_reach_exact_limits() -> None:
     problem = _problem()
     space = problem.discretization
     partition = InteractionPartition.zonal_mean(

@@ -176,7 +176,7 @@ def test_tissue_scenario_1() -> None:
     assert bool(jnp.all(tir.terminal_state.directions[:, 0, 2] > 0.0))
 
 
-def test_tissue_scenario_2() -> None:
+def test_optical_transport_consumes_terminal_optical_depth_consistently() -> None:
     key = jr.key(62)
     thin = _plane(1e-6, 0, 1, (1.0, 1.0))
     attenuating = TissueOpticalMedium(
@@ -233,6 +233,9 @@ def test_tissue_scenario_2() -> None:
     )
     np.testing.assert_allclose(result.per_photon_tallies.ledger_residual, 0.0, atol=2e-6)
     np.testing.assert_allclose(result.tallies.absorption, [0.9], atol=2e-6)
+
+
+def test_optical_transport_repeat_replays_terminal_state_bitwise() -> None:
     medium = TissueOpticalMedium(
         jnp.asarray([0.3]), jnp.asarray([0.7]), jnp.asarray([0.2]), jnp.asarray([1.0])
     )
@@ -270,7 +273,7 @@ def test_tissue_scenario_2() -> None:
     )
 
 
-def test_tissue_scenario_3() -> None:
+def test_optical_transport_branch_capacity_failure_preserves_evidence() -> None:
     indices = (1.0, 1.5)
     medium = TissueOpticalMedium(
         jnp.zeros((2,)), jnp.zeros((2,)), jnp.zeros((2,)), jnp.asarray(indices)
@@ -287,6 +290,9 @@ def test_tissue_scenario_3() -> None:
     np.testing.assert_allclose(result.per_photon_tallies.truncated, [0.96], atol=2e-6)
     np.testing.assert_allclose(result.per_photon_tallies.live, [0.04], atol=2e-6)
     np.testing.assert_allclose(result.per_photon_tallies.ledger_residual, 0.0, atol=2e-6)
+
+
+def test_optical_surface_detector_routes_tallies_once() -> None:
     vertices = jnp.asarray(
         [[-2.0, -2.0, 0.0], [2.0, -2.0, 0.0], [2.0, 2.0, 0.0], [-2.0, 2.0, 0.0]]
     )

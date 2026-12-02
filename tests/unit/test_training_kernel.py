@@ -222,7 +222,7 @@ class _CurvaturePreconditioned(AbstractKernelUpdateRule):
         return candidate, next_state, next_state, accepted
 
 
-def test_training_kernel_scenario_1() -> None:
+def test_accepted_attempt_commits_every_training_quantity_and_runs_hooks() -> None:
     kernel, state = _kernel(
         OptaxUpdateRule(optax.sgd(0.1), rule_id="sgd"),
         target_policy=ExponentialMovingAverageTargetPolicy(decay=0.5),
@@ -248,6 +248,9 @@ def test_training_kernel_scenario_1() -> None:
     assert bool(next_state.accepted_boundary)
     assert len(calls) == 1
     assert kernel.tree(next_state).target is kernel.fixed.target
+
+
+def test_accepted_site_keys_repeat_across_attempts_and_attempt_keys_do_not() -> None:
     root = jr.key(3)
     accepted = [
         training_accepted_site_key(
@@ -268,6 +271,9 @@ def test_training_kernel_scenario_1() -> None:
     data = [jr.key_data(key) for key in (*accepted, *attempts, *lanes)]
     assert np.array_equal(data[0], data[1])
     assert len({tuple(np.asarray(value)) for value in data[1:]}) == 5
+
+
+def test_lm_like_rule_grows_damping_across_finite_rejections_only() -> None:
     kernel, state = _kernel(
         _DampedNewton(0.01),
         target_policy=ExponentialMovingAverageTargetPolicy(decay=0.5),
@@ -308,6 +314,9 @@ def test_training_kernel_scenario_1() -> None:
     assert int(state.finite_rejections) == 2
     assert int(state.consecutive_rejections) == 0
     assert len(hooks) == 1
+
+
+def test_kfac_like_rule_retains_curvature_on_a_finite_rejection() -> None:
     kernel, state = _kernel(_CurvaturePreconditioned(learning_rate=10.0))
     next_state, evidence = run_training_attempt(kernel, state, _payload())
 
@@ -321,7 +330,9 @@ def test_training_kernel_scenario_1() -> None:
     _assert_trees_equal(next_state.model_state, state.model_state)
 
 
-def test_training_kernel_scenario_2() -> None:
+def test_training_kernel_nonfinite_rejection_preserves_accepted_state_until_budget() -> (
+    None
+):
     kernel, state = _kernel(
         OptaxUpdateRule(optax.adam(0.1), rule_id="adam"),
         target_policy=ExponentialMovingAverageTargetPolicy(decay=0.5),
@@ -358,6 +369,11 @@ def test_training_kernel_scenario_2() -> None:
             run_training_attempt(kernel, state, _payload(scale=jnp.nan))
         assert caught.value.consecutive_rejections == budget + 1
         assert caught.value.outcome is TrainingAttemptOutcome.NONFINITE
+
+
+def test_training_kernel_checkpoint_requires_accepted_boundary_and_replays_exactly() -> (
+    None
+):
     kernel, initial = _resumable_kernel()
     like = build_training_checkpoint(kernel, initial)
     uninterrupted = _advance(kernel, initial, 4)
@@ -416,7 +432,7 @@ def _advance(kernel: Any, state: Any, steps: Any) -> Any:
     return state
 
 
-def test_training_kernel_scenario_3() -> None:
+def test_training_restore_rejects_changed_objective_and_payload_revisions() -> None:
     kernel, initial = _resumable_kernel()
     state = _advance(kernel, initial, 1)
     payload = build_training_checkpoint(kernel, state, sharding_identity="mesh-a")
@@ -448,6 +464,9 @@ def test_training_kernel_scenario_3() -> None:
             restore_training_checkpoint(
                 kernel, TrainingCheckpointPayload(payload.manifest, forge(payload.arrays))
             )
+
+
+def test_training_kernel_validates_trainable_state_and_target_leaf_roles() -> None:
     rule = OptaxUpdateRule(optax.sgd(0.1), rule_id="sgd")
     with pytest.raises(
         ValueError, match=r"PARAMETER leaves \['\.weight'\].*trained tree"
@@ -458,6 +477,11 @@ def test_training_kernel_scenario_3() -> None:
     kernel, state = _kernel(rule, objectives=(_fit(_HeldTarget(jnp.asarray(1.0))),))
     _, evidence = run_training_attempt(kernel, state, _payload())
     assert int(evidence.outcome) == TrainingAttemptOutcome.ACCEPTED
+
+
+def test_training_kernel_multiobjective_aggregation_preserves_declared_components() -> (
+    None
+):
     weight = jnp.asarray([2.0, -1.0])
     values = {}
     for support_b in (1.0, 100.0):
@@ -575,13 +599,16 @@ def _weighting_payload(support_b: Any) -> Any:
     }
 
 
-def test_training_kernel_scenario_4() -> None:
+def test_microbatches_of_one_objective_merge_by_support() -> None:
     kernel, state = _kernel(OptaxUpdateRule(optax.sgd(1.0), rule_id="sgd"))
     state = kernel.accumulate(state, _payload(scale=1.0, support=1.0))
     _, evidence = run_training_attempt(kernel, state, _payload(scale=2.0, support=3.0))
     weight, target = jnp.asarray([2.0, -1.0]), jnp.asarray([0.5, 0.25])
     total = jnp.sum((weight - target) ** 2) + jnp.sum((weight - 2.0 * target) ** 2)
     np.testing.assert_allclose(evidence.value, total / 4.0)
+
+
+def test_accelerator_parameters_need_an_admissible_work_objective() -> None:
     tree = _LearnedAccelerator(jnp.asarray(0.5))
     with pytest.raises(
         ValueError,
@@ -594,6 +621,9 @@ def test_training_kernel_scenario_4() -> None:
         tree, (_WORK,), _accelerator_spec(), root_authority=None
     )
     assert kernel.parameter_authorities == (ComponentAuthority.ACCELERATOR,)
+
+
+def test_component_binding_authority_overrides_the_root_authority() -> None:
     network = phx.nn.models.MLP(
         in_size=2, out_size="scalar", width_size=4, depth=1, key=jr.key(0)
     )
@@ -665,7 +695,7 @@ class _BoundHolder(StrictModule):
     shift: jax.Array = parameter_field()
 
 
-def test_training_kernel_scenario_5() -> None:
+def test_each_objective_trains_only_the_authorities_that_admit_it() -> None:
     tree = _AcceleratedSolver(_LearnedAccelerator(jnp.asarray(0.5)), jnp.asarray(1.0))
     kernel = prepare_training_kernel(
         tree,
@@ -686,6 +716,9 @@ def test_training_kernel_scenario_5() -> None:
         prepare_training_kernel(
             tree, (_SOLUTION, _WORK), _accelerator_spec(), root_authority=None
         )
+
+
+def test_rules_reading_the_payload_require_every_group_to_admit_every_objective() -> None:
     tree = _AcceleratedSolver(_LearnedAccelerator(jnp.asarray(0.5)), jnp.asarray(1.0))
     spec = TrainingKernelSpec(
         _PayloadNewtonRule(), context="authority test", rejection_budget=0
@@ -696,6 +729,9 @@ def test_training_kernel_scenario_5() -> None:
         prepare_training_kernel(
             tree, (_SOLUTION, _WORK), spec, root_authority=ComponentAuthority.MODEL
         )
+
+
+def test_rules_that_reevaluate_the_objective_refuse_microbatch_accumulation() -> None:
     kernel, state = _kernel(BacktrackingLineSearchRule(initial_step=4.0))
     with pytest.raises(ValueError, match="does not accumulate"):
         kernel.accumulate(state, _payload())
@@ -704,6 +740,9 @@ def test_training_kernel_scenario_5() -> None:
     assert float(evidence.value) > float(
         run_training_attempt(kernel, next_state, _payload())[1].value
     )
+
+
+def test_per_lane_parameters_train_as_independent_lanes() -> None:
     tree = _Regressor(
         jnp.asarray([[2.0, -1.0], [1.0, 1.0]]),
         jnp.zeros((2,)),

@@ -15,7 +15,7 @@ def _chart(name: Any) -> Any:
     return phx.metrix.CoordinateChart(name, ("t", "r", "theta", "phi"))
 
 
-def test_relativity_references_scenario_1() -> None:
+def test_minkowski_reference_has_zero_connection_and_curvature() -> None:
     for convention, timelike_sign in (("mostly_plus", -1.0), ("mostly_minus", 1.0)):
         metric = phx.metrix.minkowski_metric(
             _chart("minkowski"),
@@ -41,6 +41,9 @@ def test_relativity_references_scenario_1() -> None:
             ).maximum_absolute
             == 0.0
         )
+
+
+def test_schwarzschild_reference_has_expected_curvature_invariants() -> None:
     chart = _chart("schwarzschild")
     mass = 1.2
     metric = phx.metrix.schwarzschild_metric(mass, chart=chart)

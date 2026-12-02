@@ -10,6 +10,26 @@
   modeling or meshing engines.
 
 ### Fixed
+- Adaptive interval quadrature refuses out-of-support breakpoints before evaluation.
+  Polynomial proof receipts bind their actual binary64 coordinates and coefficients;
+  replay resource refusals are distinct from invalid witnesses.
+- Rao–Blackwellized backward paths include the likelihood of the full observation
+  suffix. Refused event-driven quantum trajectories return only reached states.
+- Residual-graph solvers apply factor derivatives without storing dense local Gram
+  matrices. `solve_schur_system` returns a `SchurSolveResult` with the full residual,
+  native status and nested work. Refresh numeric inverse factors before reuse.
+- Refuse scalar-index narrowing for ephemeris bodies and exact lattice remaps.
+  Domain sampling reports bounded exhaustion and returns the physical points that
+  passed the predicate. Mesh edge reconnection requires the matching rebuilt companion.
+- LU singularity admission scales with the operator; iterative refinement no longer
+  promotes a fatal fallback. Wide power-of-two exponents cannot alias to small shifts.
+  Metal profiler deltas require matching trials and a responsive bounded meter.
+- Laplace capacitance solves retain one `linear_result` with per-conductor status;
+  coordinate tangent results additionally distinguish the parameter axis. Tensor
+  conformation transport reuses a single factorization across tensor components.
+- Gaussian-process time-derivative orders refuse narrowing overflow. Correlated
+  ratio estimation preserves synchronous group covariance without a scan of all
+  observations per block. Invalid catalytic segments cannot commit later changes.
 - Compute symmetric interval PSD margins with outward rounding and qualify
   half-line polynomial matrix positivity by exact coefficient and Gram replay,
   not a decimal coefficient tolerance.

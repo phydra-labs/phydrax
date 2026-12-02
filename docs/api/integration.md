@@ -28,6 +28,9 @@ array. A bare callable raises `TypeError`; wrap it as
 External raw-sample measures, mapped targets, multilevel samplers, and the
 callable adaptive engines keep their raw-callable ABIs.
 
+Adaptive interval breakpoints split the requested support; they cannot extend it.
+An out-of-support breakpoint returns `INVALID_BOUNDS` (or raises under `throw=True`).
+
 Randomized plans require `key=`; deterministic plans reject it. Use
 `materialize(...)` followed by repeated `reduce(...)` calls when multiple
 integrands must share exactly the same nodes or random design.

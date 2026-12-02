@@ -26,7 +26,7 @@ def _species(bridge: Any, offset: Any, sign: Any, name: Any, count: Any = 4) -> 
     return charged, transfer
 
 
-def test_pic_runtimes_scenario_1() -> None:
+def test_electrostatic_pic_step_is_atomic_and_constraint_aware() -> None:
     grid = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformCellAxisSpec(16, periodic=True),),
         axis_names=("x",),
@@ -53,6 +53,9 @@ def test_pic_runtimes_scenario_1() -> None:
     np.testing.assert_array_equal(
         rejected.accepted_state.particles[0].position, state.particles[0].position
     )
+
+
+def test_electromagnetic_pic_preserves_zero_current_constraints() -> None:
     pic, maxwell = _electromagnetic_pic()
     position = jnp.asarray([[0.25, 0.25, 0.25], [0.7, 0.6, 0.5]])
     velocity = jnp.zeros((2, 3))
@@ -64,6 +67,9 @@ def test_pic_runtimes_scenario_1() -> None:
     assert result.diagnostics.particle_field_charge_defect < 1.0e-10
     assert result.diagnostics.electric_constraint < 1.0e-10
     assert result.diagnostics.magnetic_constraint < 1.0e-10
+
+
+def test_electromagnetic_pic_preserves_gauss_with_charge_separation_and_current() -> None:
     pic, maxwell = _electromagnetic_pic()
     position = jnp.asarray([[0.25, 0.25, 0.25], [0.7, 0.6, 0.5]])
     positive_velocity = jnp.asarray([[0.1, 0.0, 0.0], [0.1, 0.0, 0.0]])

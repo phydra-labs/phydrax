@@ -140,7 +140,7 @@ def _epoch(
     )
 
 
-def test_numerical_relativity_scaling_restart_scenario_1() -> None:
+def test_single_device_named_fields_and_authoritative_block_ownership_fillpatch() -> None:
     fixed = NumericalRelativityDistributedPlan(
         "z4c",
         (4, 4, 4),
@@ -187,6 +187,9 @@ def test_numerical_relativity_scaling_restart_scenario_1() -> None:
     assert bool(halo.finite)
     assert not request.required
     assert halo.source_class.shape == halo.valid.shape
+
+
+def test_z4c_and_material_transfers_report_constraints_and_conservation() -> None:
     source = flat_z4c_state((2, 2, 2), grid_id="coarse")
     values = source.values.at[1].set(4.0).at[8].set(0.3)
     transferred, z4c_evidence = Z4cAMRTransferPlan(constraint_tolerance=2.0e-5).prolong(
@@ -230,6 +233,9 @@ def test_numerical_relativity_scaling_restart_scenario_1() -> None:
     )
     assert bool(reflux.qualified)
     np.testing.assert_allclose(reflux.conservation_residual, 0.0, atol=1.0e-7)
+
+
+def test_magnetic_transfer_and_emf_curl_reflux_preserve_divergence() -> None:
     coarse = _bridge(2)
     fine = _bridge(4)
     magnetic = coarse.pack_normal_flux(

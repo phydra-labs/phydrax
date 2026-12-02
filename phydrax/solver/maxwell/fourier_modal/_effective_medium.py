@@ -10,6 +10,7 @@ from fractions import Fraction
 from typing import Literal, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -645,12 +646,15 @@ def _finite_band_kk_residual(frequencies: Array, values: Array, /) -> Array:
     omega = jnp.real(frequencies)
     delta = omega[1:] - omega[:-1]
     trapezoid = jnp.concatenate((delta[:1], 0.5 * (delta[:-1] + delta[1:]), delta[-1:]))
-    denominator = omega[None, :] ** 2 - omega[:, None] ** 2
-    mask = ~jnp.eye(count, dtype=jnp.bool_)
-    kernel = jnp.where(mask, omega[None, :] / denominator, 0.0)
-    predicted = (2.0 / jnp.pi) * jnp.sum(
-        kernel * trapezoid[None, :] * jnp.imag(values)[None, :], axis=1
-    )
+    index = jnp.arange(count, dtype=jnp.int32)
+
+    def principal_value(i: Array) -> Array:
+        denominator = omega**2 - omega[i] ** 2
+        mask = index != i
+        kernel = jnp.where(mask, omega / jnp.where(mask, denominator, 1.0), 0.0)
+        return (2.0 / jnp.pi) * jnp.sum(kernel * trapezoid * jnp.imag(values))
+
+    predicted = jax.lax.map(principal_value, index)
     offset = jnp.mean(jnp.real(values) - predicted)
     residual = jnp.real(values) - predicted - offset
     return jnp.sqrt(jnp.sum(residual**2)) / jnp.maximum(
@@ -778,42 +782,42 @@ def retrieve_equivalent_slab(
         & jnp.all(jnp.real(frequencies) > 0.0)
         & jnp.all(jnp.imag(frequencies) == 0.0)
     )
-    selected_indices = []
-    margins = []
-    ambiguous_rows = []
-    previous_selected = None
-    for frequency_index in range(frequencies.shape[0]):
-        if frequency_index == 0:
-            if plan.anchor == "low-frequency":
-                target = jnp.asarray(1.0 + 0.0j)
-            else:
-                assert plan.anchor_refractive_index is not None
-                target = (
-                    plan.anchor_refractive_index
-                    if plan.anchor_refractive_index.shape == ()
-                    else plan.anchor_refractive_index[frequency_index]
-                )
-        elif (
-            plan.anchor_refractive_index is not None
-            and plan.anchor_refractive_index.shape == frequencies.shape
-        ):
-            target = plan.anchor_refractive_index[frequency_index]
+    anchor = plan.anchor_refractive_index
+    if plan.anchor == "low-frequency":
+        initial = jnp.asarray(1.0 + 0.0j, dtype=refractive_array.dtype)
+    elif anchor is not None:
+        initial = jnp.asarray(
+            anchor if anchor.shape == () else anchor[0], dtype=refractive_array.dtype
+        )
+    else:
+        raise ValueError("Declared slab anchor requires a refractive index.")
+
+    def next_branch(
+        previous: Array, i: Array
+    ) -> tuple[Array, tuple[Array, Array, Array]]:
+        target = previous
+        if anchor is not None and anchor.shape == frequencies.shape:
+            target = jnp.where(i == 0, initial, anchor[i])
+        scores = jnp.where(
+            candidate_admissible[i], jnp.abs(refractive_array[i] - target), jnp.inf
+        )
+        if scores.size > 1:
+            ordered, indices = jax.lax.top_k(-scores, 2)
+            selected = indices[0].astype(jnp.int32)
+            best, second = -ordered[0], -ordered[1]
         else:
-            assert previous_selected is not None
-            target = previous_selected
-        scores = jnp.abs(refractive_array[frequency_index] - target)
-        scores = jnp.where(candidate_admissible[frequency_index], scores, jnp.inf)
-        ordering = np.argsort(np.asarray(scores))
-        selected = int(ordering[0])
-        best = float(np.asarray(scores[selected]))
-        second = float(np.asarray(scores[ordering[1]])) if ordering.size > 1 else np.inf
+            selected = jnp.zeros((), dtype=jnp.int32)
+            best, second = scores[0], jnp.asarray(jnp.inf, dtype=scores.dtype)
         margin = second - best
-        row_ambiguous = (not np.isfinite(best)) or margin <= plan.anchor_tolerance
-        selected_indices.append(selected)
-        margins.append(margin)
-        ambiguous_rows.append(row_ambiguous)
-        previous_selected = refractive_array[frequency_index, selected]
-    selected_array = jnp.asarray(selected_indices, dtype=jnp.int32)
+        return refractive_array[i, selected], (
+            selected,
+            margin,
+            ~jnp.isfinite(best) | (margin <= plan.anchor_tolerance),
+        )
+
+    _, (selected_array, margins, ambiguous_rows) = jax.lax.scan(
+        next_branch, initial, jnp.arange(frequencies.size, dtype=jnp.int32)
+    )
     frequency_indices = jnp.arange(frequencies.shape[0])
     selected_wave_number = wave_number_array[frequency_indices, selected_array]
     selected_refractive_index = refractive_array[frequency_indices, selected_array]
@@ -827,7 +831,7 @@ def retrieve_equivalent_slab(
     selected_permeability = permeability_array[frequency_indices, selected_array]
     selected_residual = reconstruction_residuals[frequency_indices, selected_array]
     branch_margin = jnp.asarray(margins, dtype=frequencies.real.dtype)
-    ambiguous = jnp.asarray(any(ambiguous_rows))
+    ambiguous = jnp.any(ambiguous_rows)
     eligible = sweep_eligible & jnp.all(
         candidate_admissible[frequency_indices, selected_array]
     )

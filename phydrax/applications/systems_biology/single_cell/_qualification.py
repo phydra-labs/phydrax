@@ -210,6 +210,211 @@ def assess_pulse_chase_prediction(
 ) -> PulseChaseQualificationAssessment:
     """Assess one frozen fit against disjoint locked cultures, plates, and times."""
 
+    expected_fit_cultures, expected_fit_plates = _admit_assessment_lineage(
+        assay,
+        schedule,
+        calibration_observations,
+        locked_observations,
+        prediction,
+        identifiability,
+        campaign,
+        claim,
+    )
+    latent = np.asarray(prediction.latent_means, dtype=np.float64)
+    latent_covariance = np.asarray(prediction.latent_covariance, dtype=np.float64)
+    expected_shape = locked_observations.counts.shape
+    if latent.shape != expected_shape:
+        raise ValueError("Frozen latent prediction must align with locked counts.")
+    if not math.isfinite(maximum_standardized_rms) or maximum_standardized_rms <= 0.0:
+        raise ValueError("maximum_standardized_rms must be finite and positive.")
+    predicted, observation_covariance = assay.conditional_moments(latent)
+    propagated_latent_covariance = ein.contract(
+        "ot,...tu,pu->...op",
+        np.asarray(assay.observation_probabilities),
+        latent_covariance,
+        np.asarray(assay.observation_probabilities),
+    )
+    combined_covariance = (
+        np.asarray(observation_covariance) + propagated_latent_covariance
+    )
+    mask = np.asarray(locked_observations.valid)
+    raw_residuals = np.asarray(predicted) - np.asarray(locked_observations.counts)
+    residuals = np.zeros_like(raw_residuals, dtype=np.float64)
+    whitening_valid = np.ones((raw_residuals.shape[0],), dtype=np.bool_)
+    covariance_missing: list[str] = []
+    covariance_failed: list[str] = []
+    for row in range(raw_residuals.shape[0]):
+        active_indices = np.flatnonzero(mask[row])
+        if not active_indices.size:
+            continue
+        covariance_block = combined_covariance[row][
+            np.ix_(active_indices, active_indices)
+        ]
+        if not np.all(np.isfinite(covariance_block)) or not np.allclose(
+            covariance_block,
+            covariance_block.T,
+            rtol=1e-10,
+            atol=1e-12,
+        ):
+            whitening_valid[row] = False
+            covariance_failed.append(f"invalid-observation-covariance:cell-{row}")
+            continue
+        eigenvalues, eigenvectors = np.linalg.eigh(covariance_block)
+        scale = max(float(np.max(np.abs(eigenvalues))), 1.0)
+        tolerance = 1e-12 * scale
+        if float(eigenvalues[0]) < -tolerance:
+            whitening_valid[row] = False
+            covariance_failed.append(f"invalid-observation-covariance:cell-{row}")
+            continue
+        if float(eigenvalues[0]) <= tolerance:
+            whitening_valid[row] = False
+            covariance_missing.append(f"singular-observation-covariance:cell-{row}")
+            continue
+        residuals[row, active_indices] = (
+            eigenvectors.T @ raw_residuals[row, active_indices]
+        ) / np.sqrt(eigenvalues)
+    cultures = np.asarray(locked_observations.culture_ids)
+    scores = []
+    missing_cultures = []
+    for culture in dict.fromkeys(locked_observations.culture_ids):
+        selected = cultures == culture
+        active = residuals[selected][mask[selected]]
+        if not active.size or not np.all(whitening_valid[selected]):
+            missing_cultures.append(f"locked-culture-whitened-observations:{culture}")
+        else:
+            scores.append(float(np.sqrt(np.mean(np.square(active)))))
+    metric = float(np.mean(scores)) if scores else float("inf")
+    missing = [*missing_cultures, *covariance_missing]
+    _record_missing_timing_evidence(assay, timing_reference, missing)
+    claimed = tuple(claimed_parameter_names)
+    if (
+        not claimed
+        or len(set(claimed)) != len(claimed)
+        or any(name not in identifiability.parameter_names for name in claimed)
+    ):
+        raise ValueError(
+            "Claimed rate names must be nonempty unique members of the sensitivity layout."
+        )
+    null = np.asarray(identifiability.unidentifiable_combinations)
+    for name in claimed:
+        index = identifiability.parameter_names.index(name)
+        if (
+            null.shape[0]
+            and np.linalg.norm(null[:, index]) > identifiability.relative_tolerance
+        ):
+            missing.append(f"individually-identifiable-rate:{name}")
+    missing.extend(
+        f"claim-required-stage:{stage}"
+        for stage in sorted(_REQUIRED_CLAIM_STAGES - set(claim.required_stage_ids))
+    )
+    failed = list(covariance_failed)
+    if set(calibration_observations.cell_ids) & set(locked_observations.cell_ids):
+        failed.append("cell-leakage")
+    if calibration_observations.observation_id == locked_observations.observation_id:
+        failed.append("observation-leakage")
+    if calibration_observations.source_id == locked_observations.source_id:
+        failed.append("source-leakage")
+    if set(calibration_observations.source_parent_ids) & set(
+        locked_observations.source_parent_ids
+    ):
+        failed.append("source-parent-leakage")
+    if set(calibration_observations.preprocessing_parent_ids) & set(
+        locked_observations.preprocessing_parent_ids
+    ):
+        failed.append("preprocessing-parent-leakage")
+    locked_cultures = set(locked_observations.culture_ids)
+    locked_plates = set(locked_observations.plate_ids)
+    if expected_fit_cultures & locked_cultures:
+        failed.append("culture-leakage")
+    if expected_fit_plates & locked_plates:
+        failed.append("plate-leakage")
+    if set(prediction.fit_culture_ids) & locked_cultures:
+        failed.append("prediction-fit-culture-leakage")
+    if set(prediction.fit_plate_ids) & locked_plates:
+        failed.append("prediction-fit-plate-leakage")
+    calibration_times = set(np.asarray(calibration_observations.times).tolist())
+    locked_times = set(np.asarray(locked_observations.times).tolist())
+    if not locked_times - calibration_times:
+        failed.append("no-heldout-physical-time-point")
+    if not np.all(np.isfinite(np.asarray(predicted))):
+        failed.append("nonfinite-observed-mean-prediction")
+    if not np.all(np.isfinite(residuals[mask & whitening_valid[:, None]])):
+        failed.append("nonfinite-whitened-residuals")
+    if (
+        not covariance_missing
+        and not covariance_failed
+        and metric > maximum_standardized_rms
+    ):
+        failed.append("pulse-chase-culture-macro-standardized-rms")
+    missing_tuple = tuple(sorted(set(missing)))
+    failed_tuple = tuple(sorted(set(failed)))
+    assessment_id = canonical_fingerprint(
+        {
+            "kind": "single-cell-pulse-chase-assessment",
+            "model": prediction.model_id,
+            "schedule": schedule.schedule_id,
+            "assay": assay.assay_id,
+            "calibration": calibration_observations.observation_id,
+            "locked": locked_observations.observation_id,
+            "prediction": prediction.prediction_id,
+            "identifiability": identifiability.evidence_id,
+            "campaign": campaign.campaign_id,
+            "campaign_criteria": campaign.criteria_ids,
+            "claimed_parameters": claimed,
+            "metric": float(metric).hex(),
+            "missing": missing_tuple,
+            "failed": failed_tuple,
+            "claim": claim.claim_id,
+        }
+    )
+    return PulseChaseQualificationAssessment(
+        predicted,
+        jnp.asarray(residuals),
+        metric,
+        identifiability.identified_combinations,
+        prediction.model_id,
+        schedule.schedule_id,
+        assay.assay_id,
+        prediction.prediction_id,
+        identifiability.evidence_id,
+        calibration_observations.observation_id,
+        locked_observations.observation_id,
+        campaign.campaign_id,
+        campaign.criteria_ids,
+        missing_tuple,
+        failed_tuple,
+        assessment_id,
+    )
+
+
+def _record_missing_timing_evidence(
+    assay: LabeledTranscriptAssay,
+    timing_reference: ReferenceArtifactManifest | None,
+    missing: list[str],
+) -> None:
+    if assay.calibration_covariance is None:
+        missing.append("assay-calibration-covariance")
+    if timing_reference is None:
+        missing.append("physical-schedule-timing-calibration")
+    elif not isinstance(timing_reference, ReferenceArtifactManifest):
+        raise TypeError("timing_reference must be a manifest or None.")
+    elif timing_reference.uncertainty is None:
+        missing.append("physical-schedule-timing-calibration:unquantified-uncertainty")
+    else:
+        timing_reference.require_rights()
+
+
+def _admit_assessment_lineage(
+    assay: LabeledTranscriptAssay,
+    schedule: PulseChaseSchedule,
+    calibration_observations: LabeledTranscriptCounts,
+    locked_observations: LabeledTranscriptCounts,
+    prediction: PulseChasePrediction,
+    identifiability: PulseChaseIdentifiability,
+    campaign: ScientificCampaign,
+    claim: ScientificClaimProfile,
+) -> tuple[frozenset[str], frozenset[str]]:
+    """Bind the recorded assay, schedule, fit and held-out lineage before scoring."""
     if not isinstance(assay, LabeledTranscriptAssay):
         raise TypeError("assay must be LabeledTranscriptAssay.")
     if not isinstance(schedule, PulseChaseSchedule):
@@ -320,180 +525,7 @@ def assess_pulse_chase_prediction(
         raise ValueError(
             "Identifiability evidence does not belong to the assessed prediction fit."
         )
-    latent = np.asarray(prediction.latent_means, dtype=np.float64)
-    latent_covariance = np.asarray(prediction.latent_covariance, dtype=np.float64)
-    expected_shape = locked_observations.counts.shape
-    if latent.shape != expected_shape:
-        raise ValueError("Frozen latent prediction must align with locked counts.")
-    if not math.isfinite(maximum_standardized_rms) or maximum_standardized_rms <= 0.0:
-        raise ValueError("maximum_standardized_rms must be finite and positive.")
-    predicted, observation_covariance = assay.conditional_moments(latent)
-    propagated_latent_covariance = ein.contract(
-        "ot,...tu,pu->...op",
-        np.asarray(assay.observation_probabilities),
-        latent_covariance,
-        np.asarray(assay.observation_probabilities),
-    )
-    combined_covariance = (
-        np.asarray(observation_covariance) + propagated_latent_covariance
-    )
-    mask = np.asarray(locked_observations.valid)
-    raw_residuals = np.asarray(predicted) - np.asarray(locked_observations.counts)
-    residuals = np.zeros_like(raw_residuals, dtype=np.float64)
-    whitening_valid = np.ones((raw_residuals.shape[0],), dtype=np.bool_)
-    covariance_missing: list[str] = []
-    covariance_failed: list[str] = []
-    for row in range(raw_residuals.shape[0]):
-        active_indices = np.flatnonzero(mask[row])
-        if not active_indices.size:
-            continue
-        covariance_block = combined_covariance[row][
-            np.ix_(active_indices, active_indices)
-        ]
-        if not np.all(np.isfinite(covariance_block)) or not np.allclose(
-            covariance_block,
-            covariance_block.T,
-            rtol=1e-10,
-            atol=1e-12,
-        ):
-            whitening_valid[row] = False
-            covariance_failed.append(f"invalid-observation-covariance:cell-{row}")
-            continue
-        eigenvalues, eigenvectors = np.linalg.eigh(covariance_block)
-        scale = max(float(np.max(np.abs(eigenvalues))), 1.0)
-        tolerance = 1e-12 * scale
-        if float(eigenvalues[0]) < -tolerance:
-            whitening_valid[row] = False
-            covariance_failed.append(f"invalid-observation-covariance:cell-{row}")
-            continue
-        if float(eigenvalues[0]) <= tolerance:
-            whitening_valid[row] = False
-            covariance_missing.append(f"singular-observation-covariance:cell-{row}")
-            continue
-        residuals[row, active_indices] = (
-            eigenvectors.T @ raw_residuals[row, active_indices]
-        ) / np.sqrt(eigenvalues)
-    cultures = np.asarray(locked_observations.culture_ids)
-    scores = []
-    missing_cultures = []
-    for culture in dict.fromkeys(locked_observations.culture_ids):
-        selected = cultures == culture
-        active = residuals[selected][mask[selected]]
-        if not active.size or not np.all(whitening_valid[selected]):
-            missing_cultures.append(f"locked-culture-whitened-observations:{culture}")
-        else:
-            scores.append(float(np.sqrt(np.mean(np.square(active)))))
-    metric = float(np.mean(scores)) if scores else float("inf")
-    missing = [*missing_cultures, *covariance_missing]
-    if assay.calibration_covariance is None:
-        missing.append("assay-calibration-covariance")
-    if timing_reference is None:
-        missing.append("physical-schedule-timing-calibration")
-    elif not isinstance(timing_reference, ReferenceArtifactManifest):
-        raise TypeError("timing_reference must be a manifest or None.")
-    elif timing_reference.uncertainty is None:
-        missing.append("physical-schedule-timing-calibration:unquantified-uncertainty")
-    else:
-        timing_reference.require_rights()
-    claimed = tuple(claimed_parameter_names)
-    if (
-        not claimed
-        or len(set(claimed)) != len(claimed)
-        or any(name not in identifiability.parameter_names for name in claimed)
-    ):
-        raise ValueError(
-            "Claimed rate names must be nonempty unique members of the sensitivity layout."
-        )
-    null = np.asarray(identifiability.unidentifiable_combinations)
-    for name in claimed:
-        index = identifiability.parameter_names.index(name)
-        if (
-            null.shape[0]
-            and np.linalg.norm(null[:, index]) > identifiability.relative_tolerance
-        ):
-            missing.append(f"individually-identifiable-rate:{name}")
-    missing.extend(
-        f"claim-required-stage:{stage}"
-        for stage in sorted(_REQUIRED_CLAIM_STAGES - set(claim.required_stage_ids))
-    )
-    failed = list(covariance_failed)
-    if set(calibration_observations.cell_ids) & set(locked_observations.cell_ids):
-        failed.append("cell-leakage")
-    if calibration_observations.observation_id == locked_observations.observation_id:
-        failed.append("observation-leakage")
-    if calibration_observations.source_id == locked_observations.source_id:
-        failed.append("source-leakage")
-    if set(calibration_observations.source_parent_ids) & set(
-        locked_observations.source_parent_ids
-    ):
-        failed.append("source-parent-leakage")
-    if set(calibration_observations.preprocessing_parent_ids) & set(
-        locked_observations.preprocessing_parent_ids
-    ):
-        failed.append("preprocessing-parent-leakage")
-    locked_cultures = set(locked_observations.culture_ids)
-    locked_plates = set(locked_observations.plate_ids)
-    if expected_fit_cultures & locked_cultures:
-        failed.append("culture-leakage")
-    if expected_fit_plates & locked_plates:
-        failed.append("plate-leakage")
-    if set(prediction.fit_culture_ids) & locked_cultures:
-        failed.append("prediction-fit-culture-leakage")
-    if set(prediction.fit_plate_ids) & locked_plates:
-        failed.append("prediction-fit-plate-leakage")
-    calibration_times = set(np.asarray(calibration_observations.times).tolist())
-    locked_times = set(np.asarray(locked_observations.times).tolist())
-    if not locked_times - calibration_times:
-        failed.append("no-heldout-physical-time-point")
-    if not np.all(np.isfinite(np.asarray(predicted))):
-        failed.append("nonfinite-observed-mean-prediction")
-    if not np.all(np.isfinite(residuals[mask & whitening_valid[:, None]])):
-        failed.append("nonfinite-whitened-residuals")
-    if (
-        not covariance_missing
-        and not covariance_failed
-        and metric > maximum_standardized_rms
-    ):
-        failed.append("pulse-chase-culture-macro-standardized-rms")
-    missing_tuple = tuple(sorted(set(missing)))
-    failed_tuple = tuple(sorted(set(failed)))
-    assessment_id = canonical_fingerprint(
-        {
-            "kind": "single-cell-pulse-chase-assessment",
-            "model": prediction.model_id,
-            "schedule": schedule.schedule_id,
-            "assay": assay.assay_id,
-            "calibration": calibration_observations.observation_id,
-            "locked": locked_observations.observation_id,
-            "prediction": prediction.prediction_id,
-            "identifiability": identifiability.evidence_id,
-            "campaign": campaign.campaign_id,
-            "campaign_criteria": campaign.criteria_ids,
-            "claimed_parameters": claimed,
-            "metric": float(metric).hex(),
-            "missing": missing_tuple,
-            "failed": failed_tuple,
-            "claim": claim.claim_id,
-        }
-    )
-    return PulseChaseQualificationAssessment(
-        predicted,
-        jnp.asarray(residuals),
-        metric,
-        identifiability.identified_combinations,
-        prediction.model_id,
-        schedule.schedule_id,
-        assay.assay_id,
-        prediction.prediction_id,
-        identifiability.evidence_id,
-        calibration_observations.observation_id,
-        locked_observations.observation_id,
-        campaign.campaign_id,
-        campaign.criteria_ids,
-        missing_tuple,
-        failed_tuple,
-        assessment_id,
-    )
+    return expected_fit_cultures, expected_fit_plates
 
 
 __all__ = ["PulseChaseQualificationAssessment", "assess_pulse_chase_prediction"]

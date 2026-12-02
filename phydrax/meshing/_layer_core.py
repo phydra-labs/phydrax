@@ -1483,6 +1483,41 @@ def _overlap_geometry(
     return carrier, rows
 
 
+def _require_unchanged_fixed_cap(
+    source: sources_owner.NativeLayerCoreSource, execution: LayerCoreExecution, /
+) -> None:
+    original_polygons = np.asarray(
+        source.complex.polygon_vertices, dtype=np.int64
+    ).reshape(-1, 3)
+    execution_polygons = np.asarray(
+        execution.complex.polygon_vertices, dtype=np.int64
+    ).reshape(-1, 3)
+    execution_facets = np.asarray(execution.complex.polygon_facets, dtype=np.int64)
+    recovered_caps: dict[int, tuple[int, ...]] = {}
+    for polygon in execution.cap_polygon_ids:
+        row = int(polygon)
+        facet = int(execution_facets[row])
+        candidates = execution.source_polygon_candidates[facet]
+        if len(candidates) != 1 or not execution.protected_facets[facet]:
+            raise ValueError("A fixed cap lost its original protected source facet.")
+        roots = []
+        for vertex in execution_polygons[row]:
+            terms = execution.vertex_stencils[int(vertex)]
+            if len(terms) != 1 or terms[0][1] != 1:
+                raise ValueError("A fixed cap contains a generated execution vertex.")
+            roots.append(int(terms[0][0]))
+        source_row = int(candidates[0])
+        if source_row in recovered_caps:
+            raise ValueError("A fixed cap source polygon was subdivided.")
+        recovered_caps[source_row] = tuple(sorted(roots))
+    expected_caps = {
+        int(row): tuple(sorted(int(vertex) for vertex in original_polygons[int(row)]))
+        for row in source.cap_polygon_ids
+    }
+    if recovered_caps != expected_caps:
+        raise ValueError("Execution changed the original fixed cap triangulation.")
+
+
 def _generate_conforming_layer_core(
     source: sources_owner.NativeLayerCoreSource,
     specification: VolumeMeshingSpec,
@@ -1551,36 +1586,7 @@ def _generate_conforming_layer_core(
         source, partition, source_authority=mapped_source
     )
     if source.cap_refinement == "fixed":
-        original_polygons = np.asarray(
-            source.complex.polygon_vertices, dtype=np.int64
-        ).reshape(-1, 3)
-        execution_polygons = np.asarray(
-            execution.complex.polygon_vertices, dtype=np.int64
-        ).reshape(-1, 3)
-        execution_facets = np.asarray(execution.complex.polygon_facets, dtype=np.int64)
-        recovered_caps: dict[int, tuple[int, ...]] = {}
-        for polygon in execution.cap_polygon_ids:
-            row = int(polygon)
-            facet = int(execution_facets[row])
-            candidates = execution.source_polygon_candidates[facet]
-            if len(candidates) != 1 or not execution.protected_facets[facet]:
-                raise ValueError("A fixed cap lost its original protected source facet.")
-            roots = []
-            for vertex in execution_polygons[row]:
-                terms = execution.vertex_stencils[int(vertex)]
-                if len(terms) != 1 or terms[0][1] != 1:
-                    raise ValueError("A fixed cap contains a generated execution vertex.")
-                roots.append(int(terms[0][0]))
-            source_row = int(candidates[0])
-            if source_row in recovered_caps:
-                raise ValueError("A fixed cap source polygon was subdivided.")
-            recovered_caps[source_row] = tuple(sorted(roots))
-        expected_caps = {
-            int(row): tuple(sorted(int(vertex) for vertex in original_polygons[int(row)]))
-            for row in source.cap_polygon_ids
-        }
-        if recovered_caps != expected_caps:
-            raise ValueError("Execution changed the original fixed cap triangulation.")
+        _require_unchanged_fixed_cap(source, execution)
     execution_specification = _execution_core_request(
         source, core_specification, execution
     )
@@ -1732,6 +1738,36 @@ def _generate_conforming_layer_core(
         source, specification, preliminary
     )
     return construction(zones, patches)
+
+
+def _require_fixed_cap_incidence(
+    mesh: CellMesh,
+    layer_faces: dict[tuple[int, ...], list[layer_topology.LayerCoreFace]],
+    combined_faces: dict[tuple[int, ...], list[layer_topology.LayerCoreFace]],
+    cap_ids: np.ndarray,
+    mapping: np.ndarray,
+    polygons: np.ndarray,
+    layer_ids: np.ndarray,
+    core_cell_ids: np.ndarray,
+) -> None:
+    layer_face_keys = set(layer_faces)
+    for index in cap_ids:
+        key = tuple(sorted(mapping[polygons[index]].tolist()))
+        incidents = combined_faces.get(key, [])
+        if key not in layer_face_keys or len(incidents) != 2:
+            raise ValueError(
+                "The fixed layer cap must be shared by one layer and one core cell."
+            )
+        incident_ids = {
+            int(np.sort(np.asarray(mesh.entity_set(3).entity_ids))[face.cell])
+            for face in incidents
+        }
+        if not incident_ids.intersection(
+            set(layer_ids.tolist())
+        ) or not incident_ids.intersection(set(core_cell_ids.tolist())):
+            raise ValueError(
+                "A fixed cap facet is not shared across the layer/core transition."
+            )
 
 
 @checked
@@ -1964,24 +2000,16 @@ def _generate_layer_core_unmapped(
         source.region_occurrence_paths,
     )
     combined_faces = layer_topology.faces(mesh, combined_regions)
-    layer_face_keys = set(layer_faces)
-    for index in cap_ids:
-        key = tuple(sorted(mapping[polygons[index]].tolist()))
-        incidents = combined_faces.get(key, [])
-        if key not in layer_face_keys or len(incidents) != 2:
-            raise ValueError(
-                "The fixed layer cap must be shared by one layer and one core cell."
-            )
-        incident_ids = {
-            int(np.sort(np.asarray(mesh.entity_set(3).entity_ids))[face.cell])
-            for face in incidents
-        }
-        if not incident_ids.intersection(
-            set(layer_ids.tolist())
-        ) or not incident_ids.intersection(set(core_cell_ids.tolist())):
-            raise ValueError(
-                "A fixed cap facet is not shared across the layer/core transition."
-            )
+    _require_fixed_cap_incidence(
+        mesh,
+        layer_faces,
+        combined_faces,
+        cap_ids,
+        mapping,
+        polygons,
+        layer_ids,
+        core_cell_ids,
+    )
     zones, patches, labels, attributes = _compose_organization(
         mesh,
         combined_regions,
@@ -2013,57 +2041,41 @@ def _generate_layer_core_unmapped(
             core_cell_ids,
         ),
     )
-    preliminary = layer_topology.LayerCoreConstruction(
-        mesh,
-        domain,
-        combined_regions,
-        zones,
-        patches,
-        labels,
-        attributes,
-        associations,
-        cell_geometry_owner.CellGeometrySpec.affine(mesh),
-        carrier_core,
-        core_vertex_map,
-        core_cell_ids,
-        region_ids,
-        source.source_id,
-        source.source_revision,
-        periodic_topology,
-        periodic_requested,
-        periodic_achieved,
-        (),
-        None,
-        None,
-        polyhedral_core=polyhedral_core,
-    )
+
+    def construction(
+        current_zones: tuple[organization_owner.MeshZone, ...],
+        current_patches: tuple[organization_owner.MeshPatch, ...],
+    ) -> layer_topology.LayerCoreConstruction:
+        return layer_topology.LayerCoreConstruction(
+            mesh,
+            domain,
+            combined_regions,
+            current_zones,
+            current_patches,
+            labels,
+            attributes,
+            associations,
+            cell_geometry_owner.CellGeometrySpec.affine(mesh),
+            carrier_core,
+            core_vertex_map,
+            core_cell_ids,
+            region_ids,
+            source.source_id,
+            source.source_revision,
+            periodic_topology,
+            periodic_requested,
+            periodic_achieved,
+            (),
+            None,
+            None,
+            polyhedral_core=polyhedral_core,
+        )
+
+    preliminary = construction(zones, patches)
     zones, patches = controls_owner.compose_layer_controls(
         source, specification, preliminary
     )
-    return layer_topology.LayerCoreConstruction(
-        mesh,
-        domain,
-        combined_regions,
-        zones,
-        patches,
-        labels,
-        attributes,
-        associations,
-        cell_geometry_owner.CellGeometrySpec.affine(mesh),
-        carrier_core,
-        core_vertex_map,
-        core_cell_ids,
-        region_ids,
-        source.source_id,
-        source.source_revision,
-        periodic_topology,
-        periodic_requested,
-        periodic_achieved,
-        (),
-        None,
-        None,
-        polyhedral_core=polyhedral_core,
-    )
+    return construction(zones, patches)
 
 
 def _mapped_reference_specification(

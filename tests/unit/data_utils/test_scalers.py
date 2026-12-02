@@ -12,7 +12,7 @@ from phydrax.data_utils.scalers import (
 )
 
 
-def test_scalers_scenario_1() -> None:
+def test_affine_scaler_respects_coefficients_and_shape() -> None:
     default = AffineScaler()
     assert jnp.array_equal(default.reference_value, jnp.asarray(0.0))
     assert jnp.array_equal(default.scale_value, jnp.asarray(1.0))
@@ -35,6 +35,9 @@ def test_scalers_scenario_1() -> None:
     for arguments in invalid:
         with pytest.raises(ValueError):
             AffineScaler(**arguments)
+
+
+def test_minmax_scaler_handles_axes_and_constant_features() -> None:
     values = jnp.asarray([1.0, 2.0, 3.0, 4.0, 5.0])
     default = MinMaxScaler(values)
     assert jnp.allclose(
@@ -60,6 +63,9 @@ def test_scalers_scenario_1() -> None:
     assert jnp.allclose(MinMaxScaler(constant).transform(constant), 0.0)
     with pytest.raises(ValueError, match="requires `min` and `max` to differ"):
         MinMaxScaler(constant, min=1.0, max=1.0)
+
+
+def test_maxabs_scaler_round_trips_axis_scaled_values() -> None:
     maxabs_values = jnp.asarray([-4.0, -2.0, 0.0, 2.0, 4.0])
     maxabs = MaxAbsScaler(maxabs_values)
     maxabs_transformed = maxabs.transform(maxabs_values)
@@ -71,6 +77,8 @@ def test_scalers_scenario_1() -> None:
         jnp.asarray([[-1.0, -0.5], [0.0, 0.0], [0.5, 1.0]]),
     )
 
+
+def test_standard_scaler_matches_feature_moments() -> None:
     standard_values = jnp.asarray([1.0, 2.0, 3.0, 4.0, 5.0])
     standard = StdScaler(standard_values)
     standard_transformed = standard.transform(standard_values)
@@ -82,6 +90,8 @@ def test_scalers_scenario_1() -> None:
     assert jnp.allclose(jnp.mean(standardized, axis=1), jnp.zeros((2,)), atol=1e-6)
     assert jnp.allclose(jnp.std(standardized, axis=1), jnp.ones((2,)), atol=1e-6)
 
+
+def test_norm_scaler_preserves_axis_and_inverse_contract() -> None:
     norm_values = jnp.asarray([3.0, 4.0])
     norm = NormScaler(norm_values)
     norm_transformed = norm.transform(norm_values)

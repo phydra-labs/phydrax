@@ -13,7 +13,7 @@ import pytest
 import phydrax as phx
 
 
-def test_analytic_sweeps_scenario_1() -> None:
+def test_circle_extrusion_is_an_exact_centered_cylinder() -> None:
     compiled = (
         phx.geometry.Circle(
             (0.0, 0.0),
@@ -43,6 +43,9 @@ def test_analytic_sweeps_scenario_1() -> None:
     assert compiled.measure == pytest.approx(24.0 * jnp.pi)
     assert compiled.boundary_measure == pytest.approx(32.0 * jnp.pi)
     assert bool(compiled.validity().accepted)
+
+
+def test_offset_circle_revolution_is_an_exact_torus_field() -> None:
     compiled = (
         phx.geometry.Circle(
             center=(2.0, 0.0),
@@ -71,6 +74,9 @@ def test_analytic_sweeps_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(eqx.filter_jit(compiled.boundary_normal)(points)))
     with pytest.raises(NotImplementedError, match="does not provide interior_measure"):
         _ = compiled.measure
+
+
+def test_revolution_rejects_a_profile_crossing_the_axis() -> None:
     compiled = (
         phx.geometry.Circle(
             center=(0.25, 0.0),

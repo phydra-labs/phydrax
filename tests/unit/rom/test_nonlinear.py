@@ -1,6 +1,7 @@
 from typing import Any
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -155,7 +156,7 @@ def _residual_basis(full: Any, role: Any, source: Any) -> Any:
     )
 
 
-def test_nonlinear_scenario_1() -> None:
+def test_full_galerkin_and_deim_agree_on_collateral_span() -> None:
     full, reduction = _reduction()
     state = jnp.asarray([2.0, 3.0, 0.0], dtype=jnp.float64)
     galerkin = phx.rom.FullResidualGalerkin(reduction, _Residual(full))
@@ -169,6 +170,9 @@ def test_nonlinear_scenario_1() -> None:
 
     np.testing.assert_allclose(deim.evaluate(provider, state), expected)
     assert deim.node_indices.size == 2
+
+
+def test_lspg_and_gnat_solve_same_time_discrete_residual() -> None:
     full, reduction = _reduction()
     stage = _StageResidual(full)
     lspg = phx.rom.ReducedLSPGProblem(reduction, stage)
@@ -200,6 +204,9 @@ def test_nonlinear_scenario_1() -> None:
         full_result.parameters,
         atol=1e-7,
     )
+
+
+def test_ecsw_selects_nonnegative_element_quadrature_and_reproduces_target() -> None:
     _, reduction = _reduction()
     training_contributions = jnp.asarray(
         [
@@ -255,3 +262,67 @@ def test_thin_gnat_rejects_nonintegral_duplicate_and_out_of_range_nodes() -> Non
                 metric,
                 provider_id="sampled-residual",
             )
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        np.diag([1.0, 1.0, -np.finfo(np.float64).eps]),
+        np.diag([1.0, 1.0, np.nan]),
+        np.array([[1.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
+    ],
+    ids=["indefinite", "nonfinite", "nonhermitian"],
+)
+def test_thin_gnat_refuses_invalid_full_metric(metric: np.ndarray) -> None:
+    full, _ = _reduction()
+    residual = _residual_basis(full, "residual", "thin-metric")
+    with pytest.raises(ValueError, match="metric"):
+        phx.rom.prepare_thin_gnat(residual, np.arange(3), metric, provider_id="samples")
+
+
+@pytest.mark.parametrize(
+    "metric",
+    [
+        np.diag([2.0, 0.0, 7.0]),
+        np.asarray([[3.0, 1j, 0.0], [-1j, 2.0, 0.0], [0.0, 0.0, 4.0]]),
+    ],
+    ids=["semidefinite", "complex-hermitian"],
+)
+def test_thin_gnat_squared_norm_and_gradient_match_full_reconstruction(
+    metric: np.ndarray,
+) -> None:
+    full, _ = _reduction()
+    basis = _residual_basis(full, "residual", "thin-norm")
+    # Reordered and oversampled. The third full-space coordinate is not in the basis.
+    nodes = np.asarray([2, 1, 0], dtype=np.int32)
+    artifact = phx.rom.prepare_thin_gnat(
+        basis, nodes, metric, provider_id="weighted-samples"
+    )
+    samples = jnp.asarray([9.0, -2.0, 3.0], dtype=jnp.float64)
+
+    def energy(s: jax.Array) -> jax.Array:
+        value = artifact.residual(s)
+        return jnp.real(jnp.vdot(value, value))
+
+    reconstructed = np.asarray([3.0, -2.0, 0.0])
+    expected = metric @ reconstructed
+    assert float(energy(samples)) == pytest.approx(
+        float(np.real(np.vdot(reconstructed, expected)))
+    )
+    np.testing.assert_allclose(
+        jax.grad(energy)(samples),
+        [0.0, 2 * expected[1].real, 2 * expected[0].real],
+        atol=1e-12,
+    )
+
+
+def test_thin_gnat_refuses_original_wide_node_before_jax_narrowing() -> None:
+    full, _ = _reduction()
+    basis = _residual_basis(full, "residual", "thin-index")
+    with jax.enable_x64(False), pytest.raises(ValueError, match="outside"):
+        phx.rom.prepare_thin_gnat(
+            basis,
+            np.asarray([2**32, 1], dtype=np.uint64),
+            jnp.eye(3),
+            provider_id="oversized",
+        )

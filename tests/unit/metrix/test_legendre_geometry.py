@@ -64,7 +64,7 @@ def _negative_entropy_geometry(dimension: Any = 3) -> Any:
     )
 
 
-def test_legendre_geometry_scenario_1() -> None:
+def test_quadratic_legendre_coordinates_match_bregman_geometry() -> None:
     geometry = _quadratic_geometry()
     diagonal = jnp.asarray([2.0, 4.0])
     left = jnp.asarray([[0.4, -0.7], [1.2, 0.3]])
@@ -123,6 +123,9 @@ def test_legendre_geometry_scenario_1() -> None:
             }
             assert operator.precision_evidence.domain == "geometry"
             assert operator.precision_evidence.provider == "phydrax-geometry"
+
+
+def test_negative_entropy_legendre_geometry_matches_dual_reference() -> None:
     geometry = _negative_entropy_geometry()
     left = jnp.asarray([0.3, 1.4, 2.2])
     right = jnp.asarray([0.7, 0.8, 1.1])

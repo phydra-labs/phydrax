@@ -1353,221 +1353,7 @@ def native_polyhedral(
             checkpoint({"profile_id": profile_id, "event": "profile-start"})
         profile = _profile_entry(profile_id, kind, resolution_scale)
         profiles[profile_id] = profile
-        if kind == "periodic-cube":
-            base_source, base_spec, base_options, base_input = _capture_gate(
-                profile,
-                "original_periodic_source_construction",
-                lambda: _periodic_source(),
-            ) or (None, None, None, None)
-            if (
-                base_source is None
-                or base_spec is None
-                or base_options is None
-                or base_input is None
-            ):
-                if checkpoint is not None:
-                    checkpoint(
-                        {
-                            "profile_id": profile_id,
-                            "event": "profile-complete",
-                            "record": profile,
-                        }
-                    )
-                continue
-            profile["source_input"] = base_input
-            target_parts = _capture_gate(
-                profile,
-                "periodic_site_orbit_insertion_input",
-                lambda: _adapt_periodic_source(resolution_scale, base_source),
-            )
-            if target_parts is None:
-                target_source = target_spec = target_options = None
-                target_input = None
-            else:
-                target_source, target_spec, target_options, target_input = target_parts
-                profile["adapted_source_input"] = target_input
-        else:
-            parts = _capture_gate(
-                profile,
-                "original_analytic_l_source_construction",
-                lambda: _l_source(profile_id, kind, 4 * resolution_scale),
-            )
-            if parts is None:
-                if checkpoint is not None:
-                    checkpoint(
-                        {
-                            "profile_id": profile_id,
-                            "event": "profile-complete",
-                            "record": profile,
-                        }
-                    )
-                continue
-            base_source, base_spec, base_options, base_input = parts
-            profile["source_input"] = base_input
-            adapted_parts = _capture_gate(
-                profile,
-                "restricted_power_site_insertion_input",
-                lambda: _adapt_l_source(kind, base_source),
-            )
-            if adapted_parts is None:
-                target_source = target_spec = target_options = None
-                target_input = None
-            else:
-                target_source, target_spec, target_options, target_input = adapted_parts
-                profile["adapted_source_input"] = target_input
-        if base_source is None or base_spec is None or base_options is None:
-            if checkpoint is not None:
-                checkpoint(
-                    {
-                        "profile_id": profile_id,
-                        "event": "profile-complete",
-                        "record": profile,
-                    }
-                )
-            continue
-
-        if kind == "periodic-cube":
-            expected_regions = {"material-0": Fraction(1)}
-        else:
-            stretch = 2 if kind == "stretched-L" else 1
-            expected_regions = {
-                "left": Fraction(2 * stretch),
-                "right": Fraction(stretch),
-            }
-
-        base_result = _capture_gate(
-            profile,
-            "original_source_native_generation",
-            lambda: _run_native_source(base_source, base_spec, base_options),
-        )
-        base_regions = None
-        if base_result is not None:
-            base_regions = _run_output(
-                profile,
-                base_result,
-                base_source,
-                kind,
-                expected_regions,
-                "original",
-            )
-        target_regions = None
-        if target_source is None or target_spec is None or target_options is None:
-            profile["gates"]["native_site_regeneration"] = {
-                "status": "failed",
-                "detail": "The profile-specific adapted source could not be constructed; no substitute source was used.",
-            }
-            profile["attempted_gates"].append("native_site_regeneration")
-            target_result = None
-        else:
-            target_result = _capture_gate(
-                profile,
-                "adapted_source_native_generation",
-                lambda: _run_native_source(target_source, target_spec, target_options),
-            )
-            base_ids = (
-                set(
-                    map(
-                        int,
-                        np.asarray(
-                            _periodic_point_orbits(base_source).point_ids, dtype=np.int64
-                        ),
-                    )
-                )
-                if isinstance(base_source, NativePeriodicSource)
-                else set(base_source.site_ids)
-            )
-            target_ids = (
-                set(
-                    map(
-                        int,
-                        np.asarray(
-                            _periodic_point_orbits(target_source).point_ids,
-                            dtype=np.int64,
-                        ),
-                    )
-                )
-                if isinstance(target_source, NativePeriodicSource)
-                else set(target_source.site_ids)
-            )
-            identity_evidence = {
-                "parent_site_ids": sorted(base_ids),
-                "target_site_ids": sorted(target_ids),
-                "retained_parent_site_ids": sorted(base_ids & target_ids),
-                "inserted_site_ids": sorted(target_ids - base_ids),
-                "source_revision_changed": base_source.source_revision
-                != target_source.source_revision,
-            }
-            _capture_gate(
-                profile,
-                "source_bound_site_regeneration_identity",
-                lambda: _validate_regeneration_identity(
-                    base_source, target_source, identity_evidence
-                ),
-            )
-            _capture_gate(
-                profile,
-                "native_site_regeneration",
-                lambda: _native_site_regeneration_evidence(
-                    base_result, target_result, identity_evidence
-                ),
-            )
-            if target_result is not None:
-                target_regions = _run_output(
-                    profile,
-                    target_result,
-                    target_source,
-                    kind,
-                    expected_regions,
-                    "adapted",
-                )
-        profile["profile_controls"] = {
-            "original_site_count": (
-                int(np.asarray(base_source.sites).shape[0])
-                if isinstance(base_source, NativePolyhedralSource)
-                else int(np.asarray(_periodic_point_orbits(base_source).point_ids).size)
-            ),
-            "resolution_scale": resolution_scale,
-            "adapted_site_count": (
-                None
-                if target_source is None
-                else (
-                    int(target_source.sites.shape[0])
-                    if isinstance(target_source, NativePolyhedralSource)
-                    else int(
-                        np.asarray(_periodic_point_orbits(target_source).point_ids).size
-                    )
-                )
-            ),
-            "mandatory_family": "polyhedron",
-            "fill_strategy": "polyhedral",
-            "resource_controls": "none",
-        }
-        if base_result is not None and target_result is not None:
-            _capture_gate(
-                profile,
-                "nonnested_conservative_remap_and_transpose",
-                lambda: _profile_remap(
-                    base_result,
-                    target_result,
-                    kind,
-                    base_regions,
-                    target_regions,
-                ),
-            )
-        else:
-            profile["attempted_gates"].append(
-                "nonnested_conservative_remap_and_transpose"
-            )
-            profile["gates"]["nonnested_conservative_remap_and_transpose"] = {
-                "status": "failed",
-                "detail": "The real source/target native output required for conservative remap was not produced; no fallback mesh was substituted.",
-            }
-        profile["status"] = (
-            "passed"
-            if all(gate["status"] == "passed" for gate in profile["gates"].values())
-            and len(profile["gates"]) == len(profile["attempted_gates"])
-            else "failed"
-        )
+        _run_native_polyhedral_profile(profile_id, kind, resolution_scale, profile)
         if checkpoint is not None:
             checkpoint(
                 {"profile_id": profile_id, "event": "profile-complete", "record": profile}
@@ -1591,6 +1377,227 @@ def native_polyhedral(
         "profiles": profiles,
         "runtime": runtime_identity(),
     }
+
+
+def _run_native_polyhedral_profile(
+    profile_id: str, kind: str, resolution_scale: int, profile: dict[str, Any]
+) -> None:
+    prepared = _prepare_polyhedral_profile(profile_id, kind, resolution_scale, profile)
+    if prepared is None:
+        return
+    base_source, base_spec, base_options, target_source, target_spec, target_options = (
+        prepared
+    )
+
+    if kind == "periodic-cube":
+        expected_regions = {"material-0": Fraction(1)}
+    else:
+        stretch = 2 if kind == "stretched-L" else 1
+        expected_regions = {
+            "left": Fraction(2 * stretch),
+            "right": Fraction(stretch),
+        }
+
+    base_result = _capture_gate(
+        profile,
+        "original_source_native_generation",
+        lambda: _run_native_source(base_source, base_spec, base_options),
+    )
+    base_regions = None
+    if base_result is not None:
+        base_regions = _run_output(
+            profile,
+            base_result,
+            base_source,
+            kind,
+            expected_regions,
+            "original",
+        )
+    target_regions = None
+    if target_source is None or target_spec is None or target_options is None:
+        profile["gates"]["native_site_regeneration"] = {
+            "status": "failed",
+            "detail": "The profile-specific adapted source could not be constructed; no substitute source was used.",
+        }
+        profile["attempted_gates"].append("native_site_regeneration")
+        target_result = None
+    else:
+        target_result = _capture_gate(
+            profile,
+            "adapted_source_native_generation",
+            lambda: _run_native_source(target_source, target_spec, target_options),
+        )
+        base_ids = (
+            set(
+                map(
+                    int,
+                    np.asarray(
+                        _periodic_point_orbits(base_source).point_ids, dtype=np.int64
+                    ),
+                )
+            )
+            if isinstance(base_source, NativePeriodicSource)
+            else set(base_source.site_ids)
+        )
+        target_ids = (
+            set(
+                map(
+                    int,
+                    np.asarray(
+                        _periodic_point_orbits(target_source).point_ids,
+                        dtype=np.int64,
+                    ),
+                )
+            )
+            if isinstance(target_source, NativePeriodicSource)
+            else set(target_source.site_ids)
+        )
+        identity_evidence: dict[str, object] = {
+            "parent_site_ids": sorted(base_ids),
+            "target_site_ids": sorted(target_ids),
+            "retained_parent_site_ids": sorted(base_ids & target_ids),
+            "inserted_site_ids": sorted(target_ids - base_ids),
+            "source_revision_changed": base_source.source_revision
+            != target_source.source_revision,
+        }
+        _capture_gate(
+            profile,
+            "source_bound_site_regeneration_identity",
+            lambda: _validate_regeneration_identity(
+                base_source, target_source, identity_evidence
+            ),
+        )
+        _capture_gate(
+            profile,
+            "native_site_regeneration",
+            lambda: _native_site_regeneration_evidence(
+                base_result, target_result, identity_evidence
+            ),
+        )
+        if target_result is not None:
+            target_regions = _run_output(
+                profile,
+                target_result,
+                target_source,
+                kind,
+                expected_regions,
+                "adapted",
+            )
+    profile["profile_controls"] = {
+        "original_site_count": (
+            int(np.asarray(base_source.sites).shape[0])
+            if isinstance(base_source, NativePolyhedralSource)
+            else int(np.asarray(_periodic_point_orbits(base_source).point_ids).size)
+        ),
+        "resolution_scale": resolution_scale,
+        "adapted_site_count": (
+            None
+            if target_source is None
+            else (
+                int(target_source.sites.shape[0])
+                if isinstance(target_source, NativePolyhedralSource)
+                else int(np.asarray(_periodic_point_orbits(target_source).point_ids).size)
+            )
+        ),
+        "mandatory_family": "polyhedron",
+        "fill_strategy": "polyhedral",
+        "resource_controls": "none",
+    }
+    if base_result is not None and target_result is not None:
+        _capture_gate(
+            profile,
+            "nonnested_conservative_remap_and_transpose",
+            lambda: _profile_remap(
+                base_result,
+                target_result,
+                kind,
+                base_regions,
+                target_regions,
+            ),
+        )
+    else:
+        profile["attempted_gates"].append("nonnested_conservative_remap_and_transpose")
+        profile["gates"]["nonnested_conservative_remap_and_transpose"] = {
+            "status": "failed",
+            "detail": "The real source/target native output required for conservative remap was not produced; no fallback mesh was substituted.",
+        }
+    profile["status"] = (
+        "passed"
+        if all(gate["status"] == "passed" for gate in profile["gates"].values())
+        and len(profile["gates"]) == len(profile["attempted_gates"])
+        else "failed"
+    )
+
+
+def _prepare_polyhedral_profile(
+    profile_id: str, kind: str, resolution_scale: int, profile: dict[str, Any]
+) -> (
+    tuple[
+        NativePolyhedralSource | NativePeriodicSource,
+        VolumeMeshingSpec,
+        NativeMeshingOptions,
+        NativePolyhedralSource | NativePeriodicSource | None,
+        VolumeMeshingSpec | None,
+        NativeMeshingOptions | None,
+    ]
+    | None
+):
+    if kind == "periodic-cube":
+        base_source, base_spec, base_options, base_input = _capture_gate(
+            profile,
+            "original_periodic_source_construction",
+            lambda: _periodic_source(),
+        ) or (None, None, None, None)
+        if (
+            base_source is None
+            or base_spec is None
+            or base_options is None
+            or base_input is None
+        ):
+            return
+        profile["source_input"] = base_input
+        target_parts = _capture_gate(
+            profile,
+            "periodic_site_orbit_insertion_input",
+            lambda: _adapt_periodic_source(resolution_scale, base_source),
+        )
+        if target_parts is None:
+            target_source = target_spec = target_options = None
+            target_input = None
+        else:
+            target_source, target_spec, target_options, target_input = target_parts
+            profile["adapted_source_input"] = target_input
+    else:
+        parts = _capture_gate(
+            profile,
+            "original_analytic_l_source_construction",
+            lambda: _l_source(profile_id, kind, 4 * resolution_scale),
+        )
+        if parts is None:
+            return
+        base_source, base_spec, base_options, base_input = parts
+        profile["source_input"] = base_input
+        adapted_parts = _capture_gate(
+            profile,
+            "restricted_power_site_insertion_input",
+            lambda: _adapt_l_source(kind, base_source),
+        )
+        if adapted_parts is None:
+            target_source = target_spec = target_options = None
+            target_input = None
+        else:
+            target_source, target_spec, target_options, target_input = adapted_parts
+            profile["adapted_source_input"] = target_input
+    if base_source is None or base_spec is None or base_options is None:
+        return
+    return (
+        base_source,
+        base_spec,
+        base_options,
+        target_source,
+        target_spec,
+        target_options,
+    )
 
 
 def _validate_regeneration_identity(

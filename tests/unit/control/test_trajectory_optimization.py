@@ -22,7 +22,7 @@ def _controlled_dae() -> Any:
     )
 
 
-def test_trajectory_optimization_scenario_1() -> None:
+def test_input_aware_dae_validates_inputs_and_differentiates() -> None:
     system = _controlled_dae()
     state = jnp.asarray((2.0, 6.0))
     state_rate = jnp.asarray((4.0, 0.0))
@@ -57,6 +57,9 @@ def test_trajectory_optimization_scenario_1() -> None:
             3.0,
             inputs=jnp.ones((2,)),
         )
+
+
+def test_autonomous_dae_rejects_extra_inputs_and_ivp_rejects_controlled_dae() -> None:
     autonomous = phx.dynamics.DifferentialAlgebraicSystem(
         lambda time, state, state_rate, args: state_rate + state,
         state_shape=(1,),
@@ -77,6 +80,9 @@ def test_trajectory_optimization_scenario_1() -> None:
             jnp.zeros(2),
             problem_id="controlled-ivp-rejected",
         )
+
+
+def test_controlled_mass_matrix_constructor_preserves_input_role() -> None:
     system = phx.dynamics.DifferentialAlgebraicSystem.from_mass_matrix(
         jnp.eye(2),
         lambda time, state, control, args: args * state + control[0],

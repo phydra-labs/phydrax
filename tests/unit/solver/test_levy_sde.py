@@ -18,7 +18,7 @@ def _driver(*, dimension: Any = 2, scale: Any = 0.2, drift: Any = 0.0) -> Any:
     )
 
 
-def test_levy_sde_scenario_1() -> None:
+def test_levy_euler_reproduces_additive_truncated_driver_path() -> None:
     driver = _driver(drift=jnp.asarray([0.1, -0.2]))
     initial = jnp.asarray([0.4, -0.7])
     deterministic_drift = jnp.asarray([0.3, 0.15])
@@ -62,6 +62,9 @@ def test_levy_sde_scenario_1() -> None:
     assert jnp.allclose(solution.states[:, -1], expected, rtol=0.0, atol=1e-11)
     assert trajectory.states.shape == (16, 3, 2)
     assert trajectory.realizations == (realization,)
+
+
+def test_levy_solver_reports_insufficient_series_capacity_without_fabrication() -> None:
     driver = _driver(dimension=1, scale=0.5)
     problem = phx.solver.LevySDEProblem(
         lambda time, state, args: jnp.zeros_like(state),
@@ -97,6 +100,9 @@ def test_levy_sde_scenario_1() -> None:
     )
     assert not jnp.any(result.successful)
     assert not jnp.any(result.diagnostics.capacity_sufficient)
+
+
+def test_truncated_levy_increment_rejects_incomplete_series() -> None:
     driver = _driver()
     realization = phx.stochastic.LevyProcessRealization.from_process(
         driver,
@@ -115,6 +121,9 @@ def test_levy_sde_scenario_1() -> None:
             jnp.asarray([1.0]),
             cutoff=cutoff,
         )
+
+
+def test_gaussian_small_jump_closure_uses_reserved_global_wiener_path() -> None:
     driver = _driver()
     problem = phx.solver.LevySDEProblem(
         lambda time, state, args: jnp.zeros_like(state),

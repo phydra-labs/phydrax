@@ -1898,6 +1898,225 @@ def _native_result(
     )
 
 
+def _prepare_periodic_profile_source(
+    profile: _Profile,
+    payload: dict[str, Any],
+    point_numerators: np.ndarray,
+    point_ids: np.ndarray,
+    record: dict[str, object],
+    /,
+) -> tuple[
+    PeriodicCell,
+    np.ndarray,
+    CellMesh,
+    np.ndarray,
+    NativePeriodicSource,
+    CellMesh,
+    np.ndarray | None,
+]:
+    vectors = np.asarray(payload["vectors"], dtype=np.float64)
+    cell = PeriodicCell(vectors)
+    points = (point_numerators.astype(np.float64) / profile.count) @ vectors
+    expected_fractional = tuple(
+        (Fraction(int(row[0]), profile.count), Fraction(int(row[1]), profile.count))
+        for row in point_numerators
+    )
+    if _fractional_rows(points) != expected_fractional:
+        raise RuntimeError(
+            "Authored periodic point coordinates differ from their exact rational fractional-site oracle."
+        )
+    record["exact_input_site_oracle"] = {
+        "fractional_sites_match_exact_rationals": True,
+        "exact_point_coordinates": True,
+    }
+    orbits = PeriodicPointOrbits(cell, points, point_ids)
+    if not np.allclose(
+        np.asarray(orbits.fractional_points, dtype=np.float64),
+        np.asarray([[float(value) for value in row] for row in expected_fractional]),
+        rtol=0.0,
+        atol=_SOURCE_COORDINATE_TOLERANCE,
+    ):
+        raise RuntimeError(
+            f"PeriodicPointOrbits fractional-coordinate projection exceeds {_SOURCE_COORDINATE_TOLERANCE}."
+        )
+    # This independent source-construction route checks stable IDs and permutation invariance.
+    point_mesh = periodic_delaunay_mesh(orbits).mesh
+    permutation = np.arange(point_ids.size - 1, -1, -1, dtype=np.int64)
+    permuted_orbits = PeriodicPointOrbits(
+        cell, points[permutation], point_ids[permutation]
+    )
+    permuted_point_mesh = periodic_delaunay_mesh(permuted_orbits).mesh
+    if point_mesh.mesh_id != permuted_point_mesh.mesh_id:
+        raise RuntimeError(
+            "Periodic Delaunay output changed under authored point-row permutation."
+        )
+    source, source_mesh, source_regions = _mesh_source(
+        profile, payload, cell, points, point_ids
+    )
+    return cell, points, point_mesh, permutation, source, source_mesh, source_regions
+
+
+def _prove_periodic_source_material(
+    profile: _Profile,
+    payload: dict[str, Any],
+    point_numerators: np.ndarray,
+    source_mesh: CellMesh,
+    source_regions: np.ndarray | None,
+    record: dict[str, object],
+    /,
+) -> tuple[np.ndarray, dict[int, int] | None]:
+    if profile.material_feature:
+        if source_regions is None:
+            raise RuntimeError(
+                "Material-feature profile has no authored source-region table."
+            )
+        source_fractional = _fractional_coordinates(source_mesh)
+        authored_simplices = payload["simplices"]
+        authored_shifts = payload["shifts"]
+        expected_triangles = tuple(
+            tuple(
+                (
+                    Fraction(int(point_numerators[site, 0]), profile.count)
+                    + int(shift[0]),
+                    Fraction(int(point_numerators[site, 1]), profile.count)
+                    + int(shift[1]),
+                )
+                for site, shift in zip(simplex, shifts, strict=True)
+            )
+            for simplex, shifts in zip(authored_simplices, authored_shifts, strict=True)
+        )
+        actual_triangles = tuple(
+            tuple(source_fractional[vertex] for vertex in vertices)
+            for _, vertices in _cells(source_mesh)
+        )
+        if actual_triangles != expected_triangles or not np.array_equal(
+            source_regions,
+            np.asarray(payload["cell_regions"], dtype=np.int32),
+        ):
+            raise RuntimeError(
+                "Represented periodic source does not preserve the donor simplices, windings, and cell-region map."
+            )
+        record["material_source_input_oracle"] = {
+            "authored_simplices_and_windings_match_exact_coordinates": True,
+            "authored_region_assignment_matches": True,
+            "source_triangle_count": len(expected_triangles),
+        }
+        source_cell_ids = _material_cell_ids(source_mesh)
+        source_region_by_id = {
+            int(identifier): int(code)
+            for identifier, code in zip(source_cell_ids, source_regions, strict=True)
+        }
+        source_feature_ids = _source_feature_ids(source_mesh)
+        source_measure, source_material, _ = _measure_oracles(
+            source_mesh, source_region_by_id
+        )
+        if source_measure != Fraction(1) or source_material != {
+            0: Fraction(1, 2),
+            1: Fraction(1, 2),
+        }:
+            raise RuntimeError(
+                f"Authored exact material source differs from its half-domain oracle: area={source_measure}, materials={source_material}."
+            )
+        source_interface = _material_interface_oracle(source_mesh, source_region_by_id)
+        expected_interface = sqrt(17.0) / 2.0
+        if abs(source_interface["length"] - expected_interface) > _MEASURE_TOLERANCE:
+            raise RuntimeError(
+                "Authored material interface differs from exact sqrt(17)/2 length."
+            )
+        source_edge_map = periodic_entity_orbit_map(source_mesh, 1)
+        feature_rows = np.flatnonzero(
+            np.isin(
+                np.asarray(source_edge_map.lifted_entity_ids, dtype=np.int64),
+                source_feature_ids,
+            )
+        )
+        feature_orbits = {
+            int(value)
+            for value in np.asarray(source_edge_map.quotient_entity_ids, dtype=np.int64)[
+                np.asarray(source_edge_map.lifted_to_quotient, dtype=np.int64)[
+                    feature_rows
+                ]
+            ]
+        }
+        if feature_orbits != set(source_interface["interface_quotient_ids"]):
+            raise RuntimeError(
+                "Authored material feature IDs do not match the exact region-interface quotient."
+            )
+        record["source_material_interface"] = {
+            "authored_feature_edge_ids": source_feature_ids.tolist(),
+            "source_material_measure_exact": {
+                str(code): str(value) for code, value in source_material.items()
+            },
+            "source_interface_quotient_ids": source_interface["interface_quotient_ids"],
+            "source_interface_length": source_interface["length"],
+            "source_interface_length_exact_oracle": "sqrt(17)/2",
+        }
+    else:
+        source_cell_ids = np.zeros((0,), dtype=np.int64)
+        source_region_by_id = None
+    return source_cell_ids, source_region_by_id
+
+
+def _prove_periodic_provider_permutation(
+    profile: _Profile,
+    result: phx.meshing.CellMeshingResult,
+    source: NativePeriodicSource,
+    source_mesh: CellMesh,
+    source_regions: np.ndarray | None,
+    cell: PeriodicCell,
+    points: np.ndarray,
+    point_ids: np.ndarray,
+    permutation: np.ndarray,
+    point_mesh: CellMesh,
+    source_quotient_id: str,
+    /,
+) -> None:
+    if profile.material_feature:
+        if source_regions is None:
+            raise RuntimeError(
+                "Material permutation attempt has no authored source-region data."
+            )
+        permuted_mesh, permuted_regions = _permuted_material_mesh(
+            source_mesh, source_regions
+        )
+        permuted_source = NativePeriodicSource(
+            permuted_mesh,
+            source.source_id,
+            source.source_revision,
+            cell_regions=permuted_regions,
+        )
+    else:
+        permuted_orbits = PeriodicPointOrbits(
+            cell, points[permutation], point_ids[permutation]
+        )
+        permuted_source = NativePeriodicSource(
+            permuted_orbits,
+            source.source_id,
+            source.source_revision,
+        )
+        permuted_mesh = point_mesh
+        permuted_regions = None
+    permuted_result = _native_result(
+        profile, permuted_source, permuted_mesh, permuted_regions
+    )
+    accepted_result_record(permuted_result)
+    if (
+        result.mesh.mesh_id != permuted_result.mesh.mesh_id
+        or source_quotient_id
+        != permuted_result.mesh.periodic_topology.periodic_topology_id
+    ):
+        raise RuntimeError(
+            "Native periodic provider output changed under source-row permutation."
+        )
+    if profile.material_feature:
+        first_material = _material_values(result)
+        second_material = _material_values(permuted_result)
+        if first_material != second_material:
+            raise RuntimeError(
+                "Material-ID mapping changed under source-row permutation."
+            )
+
+
 def _profile_record(profile: _Profile, /) -> dict[str, object]:
     payload = _payload(profile)
     revision = _source_revision(payload)
@@ -1932,143 +2151,14 @@ def _profile_record(profile: _Profile, /) -> dict[str, object]:
     stage = "native_dependency_preflight"
     try:
         meshcore = require_meshcore()
-        vectors = np.asarray(payload["vectors"], dtype=np.float64)
-        cell = PeriodicCell(vectors)
-        points = (point_numerators.astype(np.float64) / profile.count) @ vectors
-        expected_fractional = tuple(
-            (Fraction(int(row[0]), profile.count), Fraction(int(row[1]), profile.count))
-            for row in point_numerators
+        cell, points, point_mesh, permutation, source, source_mesh, source_regions = (
+            _prepare_periodic_profile_source(
+                profile, payload, point_numerators, point_ids, record
+            )
         )
-        if _fractional_rows(points) != expected_fractional:
-            raise RuntimeError(
-                "Authored periodic point coordinates differ from their exact rational fractional-site oracle."
-            )
-        record["exact_input_site_oracle"] = {
-            "fractional_sites_match_exact_rationals": True,
-            "exact_point_coordinates": True,
-        }
-        orbits = PeriodicPointOrbits(cell, points, point_ids)
-        if not np.allclose(
-            np.asarray(orbits.fractional_points, dtype=np.float64),
-            np.asarray([[float(value) for value in row] for row in expected_fractional]),
-            rtol=0.0,
-            atol=_SOURCE_COORDINATE_TOLERANCE,
-        ):
-            raise RuntimeError(
-                f"PeriodicPointOrbits fractional-coordinate projection exceeds {_SOURCE_COORDINATE_TOLERANCE}."
-            )
-        # This independent source-construction route checks stable IDs and permutation invariance.
-        point_mesh = periodic_delaunay_mesh(orbits).mesh
-        permutation = np.arange(point_ids.size - 1, -1, -1, dtype=np.int64)
-        permuted_orbits = PeriodicPointOrbits(
-            cell, points[permutation], point_ids[permutation]
+        source_cell_ids, source_region_by_id = _prove_periodic_source_material(
+            profile, payload, point_numerators, source_mesh, source_regions, record
         )
-        permuted_point_mesh = periodic_delaunay_mesh(permuted_orbits).mesh
-        if point_mesh.mesh_id != permuted_point_mesh.mesh_id:
-            raise RuntimeError(
-                "Periodic Delaunay output changed under authored point-row permutation."
-            )
-        source, source_mesh, source_regions = _mesh_source(
-            profile, payload, cell, points, point_ids
-        )
-        if profile.material_feature:
-            if source_regions is None:
-                raise RuntimeError(
-                    "Material-feature profile has no authored source-region table."
-                )
-            source_fractional = _fractional_coordinates(source_mesh)
-            authored_simplices = payload["simplices"]
-            authored_shifts = payload["shifts"]
-            expected_triangles = tuple(
-                tuple(
-                    (
-                        Fraction(int(point_numerators[site, 0]), profile.count)
-                        + int(shift[0]),
-                        Fraction(int(point_numerators[site, 1]), profile.count)
-                        + int(shift[1]),
-                    )
-                    for site, shift in zip(simplex, shifts, strict=True)
-                )
-                for simplex, shifts in zip(
-                    authored_simplices, authored_shifts, strict=True
-                )
-            )
-            actual_triangles = tuple(
-                tuple(source_fractional[vertex] for vertex in vertices)
-                for _, vertices in _cells(source_mesh)
-            )
-            if actual_triangles != expected_triangles or not np.array_equal(
-                source_regions,
-                np.asarray(payload["cell_regions"], dtype=np.int32),
-            ):
-                raise RuntimeError(
-                    "Represented periodic source does not preserve the donor simplices, windings, and cell-region map."
-                )
-            record["material_source_input_oracle"] = {
-                "authored_simplices_and_windings_match_exact_coordinates": True,
-                "authored_region_assignment_matches": True,
-                "source_triangle_count": len(expected_triangles),
-            }
-            source_cell_ids = _material_cell_ids(source_mesh)
-            source_region_by_id = {
-                int(identifier): int(code)
-                for identifier, code in zip(source_cell_ids, source_regions, strict=True)
-            }
-            source_feature_ids = _source_feature_ids(source_mesh)
-            source_measure, source_material, _ = _measure_oracles(
-                source_mesh, source_region_by_id
-            )
-            if source_measure != Fraction(1) or source_material != {
-                0: Fraction(1, 2),
-                1: Fraction(1, 2),
-            }:
-                raise RuntimeError(
-                    f"Authored exact material source differs from its half-domain oracle: area={source_measure}, materials={source_material}."
-                )
-            source_interface = _material_interface_oracle(
-                source_mesh, source_region_by_id
-            )
-            expected_interface = sqrt(17.0) / 2.0
-            if abs(source_interface["length"] - expected_interface) > _MEASURE_TOLERANCE:
-                raise RuntimeError(
-                    "Authored material interface differs from exact sqrt(17)/2 length."
-                )
-            source_edge_map = periodic_entity_orbit_map(source_mesh, 1)
-            feature_rows = np.flatnonzero(
-                np.isin(
-                    np.asarray(source_edge_map.lifted_entity_ids, dtype=np.int64),
-                    source_feature_ids,
-                )
-            )
-            feature_orbits = {
-                int(value)
-                for value in np.asarray(
-                    source_edge_map.quotient_entity_ids, dtype=np.int64
-                )[
-                    np.asarray(source_edge_map.lifted_to_quotient, dtype=np.int64)[
-                        feature_rows
-                    ]
-                ]
-            }
-            if feature_orbits != set(source_interface["interface_quotient_ids"]):
-                raise RuntimeError(
-                    "Authored material feature IDs do not match the exact region-interface quotient."
-                )
-            record["source_material_interface"] = {
-                "authored_feature_edge_ids": source_feature_ids.tolist(),
-                "source_material_measure_exact": {
-                    str(code): str(value) for code, value in source_material.items()
-                },
-                "source_interface_quotient_ids": source_interface[
-                    "interface_quotient_ids"
-                ],
-                "source_interface_length": source_interface["length"],
-                "source_interface_length_exact_oracle": "sqrt(17)/2",
-            }
-        else:
-            source_cell_ids = np.zeros((0,), dtype=np.int64)
-            source_region_by_id = None
-            source_feature_ids = np.zeros((0,), dtype=np.int64)
         source_area, _, source_cell_count = _measure_oracles(
             source_mesh, source_region_by_id
         )
@@ -2103,50 +2193,19 @@ def _profile_record(profile: _Profile, /) -> dict[str, object]:
                 result, source_mesh, source_regions, source_cell_ids
             )
         stage = "periodic_permutation_provider_execution"
-        if profile.material_feature:
-            if source_regions is None:
-                raise RuntimeError(
-                    "Material permutation attempt has no authored source-region data."
-                )
-            permuted_mesh, permuted_regions = _permuted_material_mesh(
-                source_mesh, source_regions
-            )
-            permuted_source = NativePeriodicSource(
-                permuted_mesh,
-                source.source_id,
-                source.source_revision,
-                cell_regions=permuted_regions,
-            )
-        else:
-            permuted_orbits = PeriodicPointOrbits(
-                cell, points[permutation], point_ids[permutation]
-            )
-            permuted_source = NativePeriodicSource(
-                permuted_orbits,
-                source.source_id,
-                source.source_revision,
-            )
-            permuted_mesh = point_mesh
-            permuted_regions = None
-        permuted_result = _native_result(
-            profile, permuted_source, permuted_mesh, permuted_regions
+        _prove_periodic_provider_permutation(
+            profile,
+            result,
+            source,
+            source_mesh,
+            source_regions,
+            cell,
+            points,
+            point_ids,
+            permutation,
+            point_mesh,
+            quotient["periodic_topology_id"],
         )
-        accepted_result_record(permuted_result)
-        if (
-            result.mesh.mesh_id != permuted_result.mesh.mesh_id
-            or result.mesh.periodic_topology.periodic_topology_id
-            != permuted_result.mesh.periodic_topology.periodic_topology_id
-        ):
-            raise RuntimeError(
-                "Native periodic provider output changed under source-row permutation."
-            )
-        if profile.material_feature:
-            first_material = _material_values(result)
-            second_material = _material_values(permuted_result)
-            if first_material != second_material:
-                raise RuntimeError(
-                    "Material-ID mapping changed under source-row permutation."
-                )
         stage = "marked_bisection_lifecycle"
         lifecycle, final, solution = _marked_bisection_lifecycle(
             result, point_ids, profile.material_feature

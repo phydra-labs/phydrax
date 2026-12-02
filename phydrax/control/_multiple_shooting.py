@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from math import isfinite, prod
-from typing import Any
+from typing import Any, NamedTuple
 
 import diffrax as dfx
 import equinox as eqx
@@ -1239,6 +1240,347 @@ def _seed_nodes(
     return states, controls
 
 
+def _shooting_line_search(
+    problem: ControlProblem,
+    layout: MultipleShootingDecisionLayout,
+    decision: Array,
+    values: _NonlinearValues,
+    direction: Array,
+    current_merit: Array,
+    predicted_reduction: Array,
+    options: dict[str, Any],
+    merit_penalty: float,
+    armijo_fraction: float,
+    line_search_contraction: float,
+    max_line_search_iterations: int,
+    /,
+) -> tuple[bool, Array, _NonlinearValues, Array, bool]:
+    dtype = decision.dtype
+    accepted = False
+    accepted_step = jnp.asarray(0.0, dtype=dtype)
+    candidate_values = values
+    candidate_decision = decision
+    all_trial_integrations_failed = False
+    if bool(np.asarray(jnp.isfinite(predicted_reduction))) and bool(
+        np.asarray(predicted_reduction > 0.0)
+    ):
+        step = 1.0
+        all_trial_integrations_failed = True
+        for _ in range(max_line_search_iterations):
+            trial_decision = decision + step * direction
+            trial_values = _nonlinear_values(
+                problem,
+                layout,
+                trial_decision,
+                solver_options=options,
+            )
+            trial_integration_valid = bool(
+                np.asarray(jnp.all(trial_values.integration_valid))
+            )
+            if trial_integration_valid:
+                all_trial_integrations_failed = False
+            trial_merit = _merit(trial_values, merit_penalty)
+            finite_trial = (
+                jnp.isfinite(trial_merit)
+                & jnp.all(jnp.isfinite(trial_values.equality_residuals))
+                & jnp.all(jnp.isfinite(trial_values.inequality_residuals))
+            )
+            sufficient_decrease = trial_merit <= (
+                current_merit - armijo_fraction * step * predicted_reduction
+            )
+            if trial_integration_valid and bool(
+                np.asarray(finite_trial & sufficient_decrease)
+            ):
+                accepted = True
+                accepted_step = jnp.asarray(step, dtype=dtype)
+                candidate_values = trial_values
+                candidate_decision = trial_decision
+                break
+            step *= line_search_contraction
+    return (
+        accepted,
+        accepted_step,
+        candidate_values,
+        candidate_decision,
+        all_trial_integrations_failed,
+    )
+
+
+def _certify_shooting_rollout(
+    problem: ControlProblem,
+    state_layout: StateLayout,
+    state_nodes: Array,
+    control_nodes: Array,
+    options: dict[str, Any],
+    constraint_tolerance: float,
+    rollout_tolerance: float,
+    /,
+) -> tuple[ControlResult, Array, Array]:
+    parameterization = PiecewiseConstantControlParameterization(
+        problem.time_grid,
+        problem.control_shape,
+        parameterization_id=f"multiple-shooting:{problem.problem_id}",
+    )
+    rollout_result = _evaluate_held_control(
+        problem,
+        parameterization,
+        control_nodes,
+        solver_options=_rollout_solver_options(problem, options),
+    )
+    rollout_errors = jax.vmap(
+        lambda reference, point: jnp.asarray(
+            state_layout.geometry.inverse_retract(reference, point)
+        ).reshape((state_layout.local_size,))
+    )(state_nodes, rollout_result.trajectory.states)
+    rollout_state_error = _maximum_abs(rollout_errors)
+    rollout_valid = (
+        jnp.all(rollout_result.trajectory.successful)
+        & jnp.all(rollout_result.sampled_loss.valid)
+        & (rollout_result.feasibility.maximum_violation <= constraint_tolerance)
+        & jnp.isfinite(rollout_state_error)
+        & (rollout_state_error <= rollout_tolerance)
+    )
+    return rollout_result, rollout_state_error, rollout_valid
+
+
+def _record_shooting_attempt(
+    records: dict[str, list[Array]],
+    values: _NonlinearValues,
+    merit: Array,
+    maximum_defect: Array,
+    maximum_violation: Array,
+    kkt: Array,
+    step: Array,
+    accepted: bool,
+    qp_status: Array,
+    /,
+) -> None:
+    records["objective"].append(values.objective)
+    records["merit"].append(merit)
+    records["maximum_defect"].append(maximum_defect)
+    records["maximum_constraint_violation"].append(maximum_violation)
+    records["kkt_residual_norm"].append(kkt)
+    records["step_size"].append(step)
+    records["accepted"].append(jnp.asarray(accepted))
+    records["qp_status"].append(qp_status)
+
+
+class _ShootingSQPPolicy(NamedTuple):
+    max_iterations: int
+    constraint_tolerance: float
+    optimality_tolerance: float
+    merit_penalty: float
+    armijo_fraction: float
+    line_search_contraction: float
+    max_line_search_iterations: int
+    qp_step_fraction: float
+    max_dense_dimension: int
+    qp_tolerance: float
+    qp_max_iterations: int
+    qp_regularization: float
+
+
+def _run_shooting_sqp(
+    problem: ControlProblem,
+    layout: MultipleShootingDecisionLayout,
+    decision: Array,
+    options: dict[str, Any],
+    policy: _ShootingSQPPolicy,
+    linearization_at: Callable[[Array, Array], MultipleShootingLinearization],
+    /,
+) -> tuple[
+    MultipleShootingDecisionLayout,
+    Array,
+    dict[str, list[Array]],
+    ConvexProgramResult | None,
+    int,
+    Array,
+]:
+    (
+        max_iterations,
+        constraint_tolerance,
+        optimality_tolerance,
+        merit_penalty,
+        armijo_fraction,
+        line_search_contraction,
+        max_line_search_iterations,
+        qp_step_fraction,
+        max_dense_dimension,
+        qp_tolerance,
+        qp_max_iterations,
+        qp_regularization,
+    ) = policy
+    dtype = decision.dtype
+    records = _empty_history(dtype)
+    last_qp_result = None
+    status = MULTIPLE_SHOOTING_MAX_ITERATIONS
+    kkt_norm = jnp.asarray(jnp.inf, dtype=dtype)
+    values = _nonlinear_values(problem, layout, decision, solver_options=options)
+    initial_finite = (
+        jnp.isfinite(values.objective)
+        & jnp.all(jnp.isfinite(values.equality_residuals))
+        & jnp.all(jnp.isfinite(values.inequality_residuals))
+    )
+    if not bool(np.asarray(jnp.all(values.integration_valid))):
+        status = MULTIPLE_SHOOTING_INTEGRATION_FAILED
+    elif not bool(np.asarray(initial_finite)):
+        status = MULTIPLE_SHOOTING_NONFINITE
+    else:
+        for _ in range(max_iterations):
+            current_states, current_controls = layout.unpack(decision)
+            linearization = linearization_at(current_states, current_controls)
+            layout = linearization.layout
+            decision = layout.pack(current_states, current_controls)
+            values = _nonlinear_values(problem, layout, decision, solver_options=options)
+            if not bool(np.asarray(jnp.all(linearization.integration_valid))):
+                status = MULTIPLE_SHOOTING_INTEGRATION_FAILED
+                break
+            if not _quadratic_is_positive_semidefinite(
+                linearization.quadratic_program.quadratic
+            ):
+                status = MULTIPLE_SHOOTING_QP_FAILED
+                break
+            last_qp_result = solve_quadratic_program(
+                linearization.quadratic_program,
+                policy=ConvexSolvePolicy(
+                    DensePrimalDualQP(
+                        step_fraction=qp_step_fraction,
+                        max_kkt_dimension=max_dense_dimension,
+                    ),
+                    termination=ConvexTermination(
+                        absolute=qp_tolerance,
+                        maximum_steps=qp_max_iterations,
+                    ),
+                    regularization=qp_regularization,
+                ),
+            )
+            current_merit = _merit(values, merit_penalty)
+            if not bool(np.asarray(last_qp_result.successful)):
+                kkt_norm = jnp.asarray(jnp.inf, dtype=dtype)
+                _record_shooting_attempt(
+                    records,
+                    values,
+                    current_merit,
+                    _maximum_abs(values.equality_residuals),
+                    _maximum_violation(values.inequality_residuals),
+                    kkt_norm,
+                    jnp.asarray(0.0, dtype=dtype),
+                    False,
+                    last_qp_result.status,
+                )
+                status = MULTIPLE_SHOOTING_QP_FAILED
+                break
+
+            current_kkt = _kkt_residual(
+                problem,
+                layout,
+                decision,
+                values,
+                last_qp_result,
+                solver_options=options,
+            )
+            kkt_norm = current_kkt
+            current_maximum_defect = _maximum_abs(values.equality_residuals)
+            current_maximum_violation = _maximum_violation(values.inequality_residuals)
+            current_converged = (
+                (current_maximum_defect <= constraint_tolerance)
+                & (current_maximum_violation <= constraint_tolerance)
+                & (current_kkt <= optimality_tolerance)
+            )
+            if bool(np.asarray(current_converged)):
+                kkt_norm = current_kkt
+                _record_shooting_attempt(
+                    records,
+                    values,
+                    current_merit,
+                    current_maximum_defect,
+                    current_maximum_violation,
+                    current_kkt,
+                    jnp.asarray(0.0, dtype=dtype),
+                    True,
+                    last_qp_result.status,
+                )
+                status = MULTIPLE_SHOOTING_SUCCESS
+                break
+
+            direction = last_qp_result.primal
+            predicted_reduction = current_merit - _linearized_merit(
+                linearization, direction, merit_penalty
+            )
+            (
+                accepted,
+                accepted_step,
+                candidate_values,
+                candidate_decision,
+                all_trial_integrations_failed,
+            ) = _shooting_line_search(
+                problem,
+                layout,
+                decision,
+                values,
+                direction,
+                current_merit,
+                predicted_reduction,
+                options,
+                merit_penalty,
+                armijo_fraction,
+                line_search_contraction,
+                max_line_search_iterations,
+            )
+
+            if not accepted:
+                _record_shooting_attempt(
+                    records,
+                    values,
+                    current_merit,
+                    _maximum_abs(values.equality_residuals),
+                    _maximum_violation(values.inequality_residuals),
+                    jnp.asarray(jnp.inf, dtype=dtype),
+                    accepted_step,
+                    False,
+                    last_qp_result.status,
+                )
+                status = (
+                    MULTIPLE_SHOOTING_INTEGRATION_FAILED
+                    if all_trial_integrations_failed
+                    else MULTIPLE_SHOOTING_LINE_SEARCH_FAILED
+                )
+                break
+
+            decision = candidate_decision
+            values = candidate_values
+            kkt_norm = _kkt_residual(
+                problem,
+                layout,
+                decision,
+                values,
+                last_qp_result,
+                solver_options=options,
+            )
+            maximum_defect = _maximum_abs(values.equality_residuals)
+            maximum_violation = _maximum_violation(values.inequality_residuals)
+            _record_shooting_attempt(
+                records,
+                values,
+                _merit(values, merit_penalty),
+                maximum_defect,
+                maximum_violation,
+                kkt_norm,
+                accepted_step,
+                True,
+                last_qp_result.status,
+            )
+            converged = (
+                (maximum_defect <= constraint_tolerance)
+                & (maximum_violation <= constraint_tolerance)
+                & (kkt_norm <= optimality_tolerance)
+            )
+            if bool(np.asarray(converged)):
+                status = MULTIPLE_SHOOTING_SUCCESS
+                break
+    return layout, decision, records, last_qp_result, status, kkt_norm
+
+
 def solve_multiple_shooting(
     problem: ControlProblem,
     /,
@@ -1331,227 +1673,54 @@ def solve_multiple_shooting(
     )
     decision = layout.pack(state_nodes, control_nodes)
     dtype = decision.dtype
-    records = _empty_history(dtype)
-    last_qp_result = None
-    status = MULTIPLE_SHOOTING_MAX_ITERATIONS
-    kkt_norm = jnp.asarray(jnp.inf, dtype=dtype)
 
-    values = _nonlinear_values(problem, layout, decision, solver_options=options)
-    initial_finite = (
-        jnp.isfinite(values.objective)
-        & jnp.all(jnp.isfinite(values.equality_residuals))
-        & jnp.all(jnp.isfinite(values.inequality_residuals))
+    def linearization_at(
+        current_states: Array, current_controls: Array
+    ) -> MultipleShootingLinearization:
+        return linearize_multiple_shooting(
+            problem,
+            current_states,
+            current_controls,
+            hessian_regularization=hessian_regularization,
+            solver=solver,
+            stepsize_controller=stepsize_controller,
+            adjoint=adjoint,
+            dt0=dt0,
+            event=event,
+            rtol=rtol,
+            atol=atol,
+            integration_max_steps=integration_max_steps,
+            integration_throw=integration_throw,
+        )
+
+    policy = _ShootingSQPPolicy(
+        max_iterations,
+        constraint_tolerance,
+        optimality_tolerance,
+        merit_penalty,
+        armijo_fraction,
+        line_search_contraction,
+        max_line_search_iterations,
+        qp_step_fraction,
+        max_dense_dimension,
+        qp_tolerance,
+        qp_max_iterations,
+        qp_regularization,
     )
-    if not bool(np.asarray(jnp.all(values.integration_valid))):
-        status = MULTIPLE_SHOOTING_INTEGRATION_FAILED
-    elif not bool(np.asarray(initial_finite)):
-        status = MULTIPLE_SHOOTING_NONFINITE
-    else:
-        for _ in range(max_iterations):
-            current_states, current_controls = layout.unpack(decision)
-            linearization = linearize_multiple_shooting(
-                problem,
-                current_states,
-                current_controls,
-                hessian_regularization=hessian_regularization,
-                solver=solver,
-                stepsize_controller=stepsize_controller,
-                adjoint=adjoint,
-                dt0=dt0,
-                event=event,
-                rtol=rtol,
-                atol=atol,
-                integration_max_steps=integration_max_steps,
-                integration_throw=integration_throw,
-            )
-            layout = linearization.layout
-            decision = layout.pack(current_states, current_controls)
-            values = _nonlinear_values(problem, layout, decision, solver_options=options)
-            if not bool(np.asarray(jnp.all(linearization.integration_valid))):
-                status = MULTIPLE_SHOOTING_INTEGRATION_FAILED
-                break
-            if not _quadratic_is_positive_semidefinite(
-                linearization.quadratic_program.quadratic
-            ):
-                status = MULTIPLE_SHOOTING_QP_FAILED
-                break
-            last_qp_result = solve_quadratic_program(
-                linearization.quadratic_program,
-                policy=ConvexSolvePolicy(
-                    DensePrimalDualQP(
-                        step_fraction=qp_step_fraction,
-                        max_kkt_dimension=max_dense_dimension,
-                    ),
-                    termination=ConvexTermination(
-                        absolute=qp_tolerance,
-                        maximum_steps=qp_max_iterations,
-                    ),
-                    regularization=qp_regularization,
-                ),
-            )
-            current_merit = _merit(values, merit_penalty)
-            if not bool(np.asarray(last_qp_result.successful)):
-                records["objective"].append(values.objective)
-                records["merit"].append(current_merit)
-                records["maximum_defect"].append(_maximum_abs(values.equality_residuals))
-                records["maximum_constraint_violation"].append(
-                    _maximum_violation(values.inequality_residuals)
-                )
-                records["kkt_residual_norm"].append(jnp.asarray(jnp.inf, dtype=dtype))
-                kkt_norm = jnp.asarray(jnp.inf, dtype=dtype)
-                records["step_size"].append(jnp.asarray(0.0, dtype=dtype))
-                records["accepted"].append(jnp.asarray(False))
-                records["qp_status"].append(last_qp_result.status)
-                status = MULTIPLE_SHOOTING_QP_FAILED
-                break
-
-            current_kkt = _kkt_residual(
-                problem,
-                layout,
-                decision,
-                values,
-                last_qp_result,
-                solver_options=options,
-            )
-            kkt_norm = current_kkt
-            current_maximum_defect = _maximum_abs(values.equality_residuals)
-            current_maximum_violation = _maximum_violation(values.inequality_residuals)
-            current_converged = (
-                (current_maximum_defect <= constraint_tolerance)
-                & (current_maximum_violation <= constraint_tolerance)
-                & (current_kkt <= optimality_tolerance)
-            )
-            if bool(np.asarray(current_converged)):
-                kkt_norm = current_kkt
-                records["objective"].append(values.objective)
-                records["merit"].append(current_merit)
-                records["maximum_defect"].append(current_maximum_defect)
-                records["maximum_constraint_violation"].append(current_maximum_violation)
-                records["kkt_residual_norm"].append(current_kkt)
-                records["step_size"].append(jnp.asarray(0.0, dtype=dtype))
-                records["accepted"].append(jnp.asarray(True))
-                records["qp_status"].append(last_qp_result.status)
-                status = MULTIPLE_SHOOTING_SUCCESS
-                break
-
-            direction = last_qp_result.primal
-            predicted_reduction = current_merit - _linearized_merit(
-                linearization, direction, merit_penalty
-            )
-            accepted = False
-            accepted_step = jnp.asarray(0.0, dtype=dtype)
-            candidate_values = values
-            candidate_decision = decision
-            all_trial_integrations_failed = False
-            if bool(np.asarray(jnp.isfinite(predicted_reduction))) and bool(
-                np.asarray(predicted_reduction > 0.0)
-            ):
-                step = 1.0
-                all_trial_integrations_failed = True
-                for _ in range(max_line_search_iterations):
-                    trial_decision = decision + step * direction
-                    trial_values = _nonlinear_values(
-                        problem,
-                        layout,
-                        trial_decision,
-                        solver_options=options,
-                    )
-                    trial_integration_valid = bool(
-                        np.asarray(jnp.all(trial_values.integration_valid))
-                    )
-                    if trial_integration_valid:
-                        all_trial_integrations_failed = False
-                    trial_merit = _merit(trial_values, merit_penalty)
-                    finite_trial = (
-                        jnp.isfinite(trial_merit)
-                        & jnp.all(jnp.isfinite(trial_values.equality_residuals))
-                        & jnp.all(jnp.isfinite(trial_values.inequality_residuals))
-                    )
-                    sufficient_decrease = trial_merit <= (
-                        current_merit - armijo_fraction * step * predicted_reduction
-                    )
-                    if trial_integration_valid and bool(
-                        np.asarray(finite_trial & sufficient_decrease)
-                    ):
-                        accepted = True
-                        accepted_step = jnp.asarray(step, dtype=dtype)
-                        candidate_values = trial_values
-                        candidate_decision = trial_decision
-                        break
-                    step *= line_search_contraction
-
-            if not accepted:
-                records["objective"].append(values.objective)
-                records["merit"].append(current_merit)
-                records["maximum_defect"].append(_maximum_abs(values.equality_residuals))
-                records["maximum_constraint_violation"].append(
-                    _maximum_violation(values.inequality_residuals)
-                )
-                records["kkt_residual_norm"].append(jnp.asarray(jnp.inf, dtype=dtype))
-                records["step_size"].append(accepted_step)
-                records["accepted"].append(jnp.asarray(False))
-                records["qp_status"].append(last_qp_result.status)
-                status = (
-                    MULTIPLE_SHOOTING_INTEGRATION_FAILED
-                    if all_trial_integrations_failed
-                    else MULTIPLE_SHOOTING_LINE_SEARCH_FAILED
-                )
-                break
-
-            decision = candidate_decision
-            values = candidate_values
-            kkt_norm = _kkt_residual(
-                problem,
-                layout,
-                decision,
-                values,
-                last_qp_result,
-                solver_options=options,
-            )
-            maximum_defect = _maximum_abs(values.equality_residuals)
-            maximum_violation = _maximum_violation(values.inequality_residuals)
-            records["objective"].append(values.objective)
-            records["merit"].append(_merit(values, merit_penalty))
-            records["maximum_defect"].append(maximum_defect)
-            records["maximum_constraint_violation"].append(maximum_violation)
-            records["kkt_residual_norm"].append(kkt_norm)
-            records["step_size"].append(accepted_step)
-            records["accepted"].append(jnp.asarray(True))
-            records["qp_status"].append(last_qp_result.status)
-            converged = (
-                (maximum_defect <= constraint_tolerance)
-                & (maximum_violation <= constraint_tolerance)
-                & (kkt_norm <= optimality_tolerance)
-            )
-            if bool(np.asarray(converged)):
-                status = MULTIPLE_SHOOTING_SUCCESS
-                break
+    layout, decision, records, last_qp_result, status, kkt_norm = _run_shooting_sqp(
+        problem, layout, decision, options, policy, linearization_at
+    )
 
     state_nodes, control_nodes = layout.unpack(decision)
     values = _nonlinear_values(problem, layout, decision, solver_options=options)
-    parameterization = PiecewiseConstantControlParameterization(
-        problem.time_grid,
-        problem.control_shape,
-        parameterization_id=f"multiple-shooting:{problem.problem_id}",
-    )
-    rollout_result = _evaluate_held_control(
+    rollout_result, rollout_state_error, rollout_valid = _certify_shooting_rollout(
         problem,
-        parameterization,
+        state_layout,
+        state_nodes,
         control_nodes,
-        solver_options=_rollout_solver_options(problem, options),
-    )
-    rollout_errors = jax.vmap(
-        lambda reference, point: jnp.asarray(
-            state_layout.geometry.inverse_retract(reference, point)
-        ).reshape((state_layout.local_size,))
-    )(state_nodes, rollout_result.trajectory.states)
-    rollout_state_error = _maximum_abs(rollout_errors)
-    rollout_valid = (
-        jnp.all(rollout_result.trajectory.successful)
-        & jnp.all(rollout_result.sampled_loss.valid)
-        & (rollout_result.feasibility.maximum_violation <= constraint_tolerance)
-        & jnp.isfinite(rollout_state_error)
-        & (rollout_state_error <= rollout_tolerance)
+        options,
+        constraint_tolerance,
+        rollout_tolerance,
     )
     if status == MULTIPLE_SHOOTING_SUCCESS and not bool(np.asarray(rollout_valid)):
         status = MULTIPLE_SHOOTING_ROLLOUT_FAILED

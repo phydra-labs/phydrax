@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from math import isfinite
 from typing import TYPE_CHECKING
 
 import equinox as eqx
@@ -193,12 +194,13 @@ def solve_mps_quantum_jump(
     root_residual_tolerance: float = 1e-8,
 ) -> MPSQuantumTrajectoryResult:
     step = jnp.asarray(step_size, dtype=jnp.float64).reshape(())
+    step_host = float(step)
     step_count = int(steps)
     event_limit = int(maximum_events)
     bond_limit = int(maximum_bond_dimension)
     if (
-        not bool(jnp.isfinite(step))
-        or float(step) <= 0.0
+        not isfinite(step_host)
+        or step_host <= 0.0
         or step_count <= 0
         or event_limit <= 0
         or bond_limit <= 0
@@ -215,6 +217,7 @@ def solve_mps_quantum_jump(
     discarded = []
     event_count = 0
     capacity_saturated = False
+    ambiguous_event = False
     threshold_address = SampleAddress(
         "quantum-trajectory",
         "mps-jump-threshold",
@@ -229,7 +232,7 @@ def solve_mps_quantum_jump(
     )
     threshold = jax.random.uniform(derive_key(key, threshold_address, 0))
     for index in range(step_count):
-        remaining = float(step)
+        remaining = step_host
         elapsed = 0.0
         while remaining > 1e-15:
             start = state
@@ -242,6 +245,8 @@ def solve_mps_quantum_jump(
             )
             discarded.append(evidence.cumulative_discarded_weight)
             crossing = candidate.norm() ** 2 <= threshold
+            # TEBD may change bond extents; commit or localize on the host rather
+            # than force the trajectory into a fixed-shape scan carry.
             if not bool(jax.device_get(crossing)):
                 state = candidate
                 break
@@ -289,6 +294,7 @@ def solve_mps_quantum_jump(
             )
             root_residuals = root_residuals.at[event_count].set(residual)
             if bool(jax.device_get(ambiguous)):
+                ambiguous_event = True
                 root_ambiguous = root_ambiguous.at[event_count].set(True)
                 state = candidate
                 remaining = 0.0
@@ -299,24 +305,28 @@ def solve_mps_quantum_jump(
             if not bool(
                 jnp.all(jnp.isfinite(rates)) & jnp.all(rates >= 0.0) & (total > 0.0)
             ):
+                ambiguous_event = True
                 root_ambiguous = root_ambiguous.at[event_count].set(True)
                 state = candidate
                 remaining = 0.0
                 break
             local_key = derive_key(key, channel_address, event_count)
             channel = jax.random.categorical(local_key, jnp.log(rates / total))
-            state = problem.jumps[int(channel)].apply(normalized_event, normalize=True)
+            channel_host, duration_host = jax.device_get((channel, event_duration))
+            state = problem.jumps[int(channel_host)].apply(
+                normalized_event, normalize=True
+            )
             event_time = index * step + elapsed + event_duration
             times = times.at[event_count].set(event_time)
             channels = channels.at[event_count].set(jnp.asarray(channel, dtype=jnp.int32))
             active = active.at[event_count].set(True)
             event_count += 1
-            elapsed += float(event_duration)
-            remaining -= float(event_duration)
+            elapsed += float(duration_host)
+            remaining -= float(duration_host)
             threshold = jax.random.uniform(
                 derive_key(key, threshold_address, event_count)
             )
-        if capacity_saturated or bool(jnp.any(root_ambiguous)):
+        if capacity_saturated or ambiguous_event:
             break
     final_state = state.normalized()
     return MPSQuantumTrajectoryResult(

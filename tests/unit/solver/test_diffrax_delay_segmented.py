@@ -241,7 +241,7 @@ def test_segmented_contracts() -> None:
     assert segmented.stats["num_segments"] > 1
 
 
-def test_diffrax_delay_segmented_scenario_1() -> None:
+def test_active_history_bytes_plateau_with_horizon() -> None:
     short = _fixed_segmented(_problem(t1=2.0), jnp.asarray([2.0]))
     long = _fixed_segmented(_problem(t1=8.0), jnp.asarray([8.0]))
 
@@ -249,6 +249,9 @@ def test_diffrax_delay_segmented_scenario_1() -> None:
     assert short.stats["active_history_bytes"] == long.stats["active_history_bytes"]
     assert long.continuation.active_history.size <= long.stats["history_capacity"]
     assert int(long.stats["num_segments"]) > int(short.stats["num_segments"])
+
+
+def test_rolling_history_wrap_preserves_logical_lookup_order() -> None:
     structure = {
         "y0": jax.ShapeDtypeStruct((1,), jnp.float64),
         "y1": jax.ShapeDtypeStruct((1,), jnp.float64),
@@ -273,6 +276,9 @@ def test_diffrax_delay_segmented_scenario_1() -> None:
         history.values(jnp.asarray([0.5, 1.0, 1.5]))[:, 0],
         jnp.asarray([0.5, 1.0, 1.5]),
     )
+
+
+def test_rejected_candidate_history_is_functionally_isolated() -> None:
     structure = {
         "y0": jax.ShapeDtypeStruct((1,), jnp.float64),
         "y1": jax.ShapeDtypeStruct((1,), jnp.float64),
@@ -298,6 +304,9 @@ def test_diffrax_delay_segmented_scenario_1() -> None:
     assert jnp.allclose(accepted.evaluate(jnp.asarray(0.25)), jnp.asarray([0.25]))
     assert candidate.size == 2
     assert jnp.allclose(candidate.evaluate(jnp.asarray(0.5)), jnp.asarray([10.0]))
+
+
+def test_rejected_diffrax_candidates_never_enter_rolling_history() -> None:
     solution = phx.solver.solve_diffrax_delay_segmented(
         _problem(t1=0.5, delay=1.0),
         save_times=jnp.asarray([0.5]),
@@ -374,7 +383,7 @@ def test_scalar_stochastic_segments_replay_one_realization() -> None:
     assert jnp.allclose(segmented.states, one_shot.states, rtol=1e-7, atol=1e-9)
 
 
-def test_diffrax_delay_segmented_scenario_2() -> None:
+def test_continuation_restart_matches_uninterrupted_segments() -> None:
     problem = _problem(t1=2.0, problem_id="restartable")
     full = _fixed_segmented(problem, jnp.asarray([2.0]))
     partial = _fixed_segmented(
@@ -392,6 +401,9 @@ def test_diffrax_delay_segmented_scenario_2() -> None:
     assert partial.backend_result is phx.solver.SegmentedDelayResult.segment_limit_reached
     assert jnp.allclose(restarted.states[-1], full.states[-1], rtol=2e-12, atol=2e-12)
     assert int(restarted.stats["num_segments"]) == int(full.stats["num_segments"])
+
+
+def test_adaptive_history_overflow_is_an_explicit_result() -> None:
     problem = _problem(t1=1.0)
     solution = phx.solver.solve_diffrax_delay_segmented(
         problem,

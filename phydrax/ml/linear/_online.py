@@ -175,16 +175,15 @@ def _online_score(prepared: PreparedBatch, beta: Array, indices: Array) -> Array
     cases = beta.shape[0]
     row = jnp.arange(cases)
     design = prepared.design
-    if not design.sparse:
-        assert design.dense is not None
+    if design.dense is not None:
         values = design.dense[row, indices]
         return ein.contract("cf,cfo->co", values, beta)
-    assert design.values is not None
-    assert design.indices is not None
-    assert design.entry_valid is not None
-    values = design.values[row, indices]
-    columns = design.indices[row, indices]
-    valid = design.entry_valid[row, indices]
+    entries, index_bank, entry_mask = design.sparse_rows()
+    values, columns, valid = (
+        entries[row, indices],
+        index_bank[row, indices],
+        entry_mask[row, indices],
+    )
     gathered = beta[row[:, None], columns]
     return jnp.sum(jnp.where(valid[..., None], values[..., None] * gathered, 0), axis=1)
 
@@ -198,16 +197,15 @@ def _online_update(
     cases = beta.shape[0]
     row = jnp.arange(cases)
     design = prepared.design
-    if not design.sparse:
-        assert design.dense is not None
+    if design.dense is not None:
         values = design.dense[row, indices]
         return beta + values[..., None] * direction[:, None, :]
-    assert design.values is not None
-    assert design.indices is not None
-    assert design.entry_valid is not None
-    entries = design.values[row, indices]
-    columns = design.indices[row, indices]
-    valid = design.entry_valid[row, indices]
+    value_bank, index_bank, entry_mask = design.sparse_rows()
+    entries, columns, valid = (
+        value_bank[row, indices],
+        index_bank[row, indices],
+        entry_mask[row, indices],
+    )
 
     def one(
         current: Array, values: Array, positions: Array, keep: Array, update: Array
@@ -796,16 +794,15 @@ class PassiveAggressiveClassifierRecipe(_AbstractPassiveAggressiveRecipe):
 def _row_norm(prepared: PreparedBatch, indices: Array) -> Array:
     row = jnp.arange(prepared.targets.shape[0])
     design = prepared.design
-    if not design.sparse:
-        assert design.dense is not None
+    if design.dense is not None:
         values = design.dense[row, indices]
         return jnp.sum(jnp.abs(values) ** 2, axis=-1)
-    assert design.values is not None
-    assert design.indices is not None
-    assert design.entry_valid is not None
-    values = design.values[row, indices]
-    columns = design.indices[row, indices]
-    valid = design.entry_valid[row, indices]
+    entries, index_bank, entry_mask = design.sparse_rows()
+    values, columns, valid = (
+        entries[row, indices],
+        index_bank[row, indices],
+        entry_mask[row, indices],
+    )
     same_feature = columns[:, :, None] == columns[:, None, :]
     keep = valid[:, :, None] & valid[:, None, :] & same_feature
     products = jnp.conj(values)[:, :, None] * values[:, None, :]

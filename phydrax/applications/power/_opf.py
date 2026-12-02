@@ -317,6 +317,66 @@ class ACOPFResult(StrictModule):
     optimality_scope: str = eqx.field(static=True, default="local-nonlinear-optimum-only")
 
 
+def _ac_derivative_sparsity(
+    compiled: CompiledNetwork,
+    nonrefs: tuple[int, ...],
+    free_p_ids: tuple[int, ...],
+    free_q_ids: tuple[int, ...],
+    limited_ids: tuple[int, ...],
+    nv: int,
+    size: int,
+    row_count: int,
+    /,
+) -> tuple[SparsePattern, SparsePattern]:
+    n = len(compiled.network.buses)
+    voltage_columns = [{i} for i in range(n)]
+    for k, i in enumerate(nonrefs):
+        voltage_columns[i].add(n + k)
+    neighbors = [{i} for i in range(n)]
+    for branch_spec, f, t in zip(
+        compiled.network.branches,
+        np.asarray(compiled.from_indices),
+        np.asarray(compiled.to_indices),
+        strict=True,
+    ):
+        if branch_spec.in_service:
+            neighbors[f].add(int(t))
+            neighbors[t].add(int(f))
+    rows: list[set[int]] = [set() for _ in range(row_count)]
+    hessian_entries = {(i, i) for i in range(size)}
+    for i in range(n):
+        columns = set().union(*(voltage_columns[j] for j in neighbors[i]))
+        rows[i].update(columns)
+        rows[n + i].update(columns)
+        # Power is bilinear only between a bus and its adjacent buses.
+        for j in neighbors[i]:
+            pair = voltage_columns[i] | voltage_columns[j]
+            hessian_entries.update((a, b) for a in pair for b in pair)
+    for k, g in enumerate(free_p_ids):
+        rows[int(compiled.generator_indices[g])].add(nv + k)
+    for k, g in enumerate(free_q_ids):
+        rows[n + int(compiled.generator_indices[g])].add(nv + len(free_p_ids) + k)
+    for k, i in enumerate(nonrefs):
+        rows[2 * n + k].update(voltage_columns[i])
+    for k, i in enumerate(limited_ids):
+        columns = (
+            voltage_columns[int(compiled.from_indices[i])]
+            | voltage_columns[int(compiled.to_indices[i])]
+        )
+        rows[2 * n + len(nonrefs) + k].update(columns)
+        rows[2 * n + len(nonrefs) + len(limited_ids) + k].update(columns)
+        hessian_entries.update((a, b) for a in columns for b in columns)
+    entries = tuple((i, j) for i, columns in enumerate(rows) for j in sorted(columns))
+    pattern = SparsePattern.from_coo(
+        [i for i, j in entries], [j for i, j in entries], (row_count, size)
+    )
+    hentries = sorted(hessian_entries)
+    hpattern = SparsePattern.from_coo(
+        [i for i, j in hentries], [j for i, j in hentries], (size, size), symmetric=True
+    )
+    return pattern, hpattern
+
+
 def compile_ac_opf(
     network: PowerNetwork | CompiledNetwork,
     *,
@@ -452,50 +512,8 @@ def compile_ac_opf(
             for i in limited_ids
         ]
     )
-    voltage_columns = [{i} for i in range(n)]
-    for k, i in enumerate(nonrefs):
-        voltage_columns[i].add(n + k)
-    neighbors = [{i} for i in range(n)]
-    for branch_spec, f, t in zip(
-        compiled.network.branches,
-        np.asarray(compiled.from_indices),
-        np.asarray(compiled.to_indices),
-        strict=True,
-    ):
-        if branch_spec.in_service:
-            neighbors[f].add(int(t))
-            neighbors[t].add(int(f))
-    rows = [set() for _ in sources]
-    hessian_entries = {(i, i) for i in range(size)}
-    for i in range(n):
-        columns = set().union(*(voltage_columns[j] for j in neighbors[i]))
-        rows[i].update(columns)
-        rows[n + i].update(columns)
-        # Power is bilinear only between a bus and its adjacent buses.
-        for j in neighbors[i]:
-            pair = voltage_columns[i] | voltage_columns[j]
-            hessian_entries.update((a, b) for a in pair for b in pair)
-    for k, g in enumerate(free_p_ids):
-        rows[int(compiled.generator_indices[g])].add(nv + k)
-    for k, g in enumerate(free_q_ids):
-        rows[n + int(compiled.generator_indices[g])].add(nv + len(free_p_ids) + k)
-    for k, i in enumerate(nonrefs):
-        rows[2 * n + k].update(voltage_columns[i])
-    for k, i in enumerate(limited_ids):
-        columns = (
-            voltage_columns[int(compiled.from_indices[i])]
-            | voltage_columns[int(compiled.to_indices[i])]
-        )
-        rows[2 * n + len(nonrefs) + k].update(columns)
-        rows[2 * n + len(nonrefs) + len(limited_ids) + k].update(columns)
-        hessian_entries.update((a, b) for a in columns for b in columns)
-    entries = tuple((i, j) for i, columns in enumerate(rows) for j in sorted(columns))
-    pattern = SparsePattern.from_coo(
-        [i for i, j in entries], [j for i, j in entries], (len(sources), size)
-    )
-    hentries = sorted(hessian_entries)
-    hpattern = SparsePattern.from_coo(
-        [i for i, j in hentries], [j for i, j in hentries], (size, size), symmetric=True
+    pattern, hpattern = _ac_derivative_sparsity(
+        compiled, nonrefs, free_p_ids, free_q_ids, limited_ids, nv, size, len(sources)
     )
     source = ArraySpace((size,), dtype=initial.dtype)
     target = ArraySpace((len(sources),), dtype=initial.dtype)

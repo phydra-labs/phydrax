@@ -367,6 +367,86 @@ def _wrap(point: Point, grid: _Grid) -> Point:
     return _lift(point, (-floor(fractional[0]), -floor(fractional[1])), grid.vectors)
 
 
+def _recover_commuting_grid_actions(
+    strata: _Strata,
+    points: tuple[Point, ...],
+    vectors: tuple[Point, Point],
+    n: int,
+    count: int,
+    work: _Predicates,
+    /,
+) -> tuple[list[tuple[int, ...]], list[Edge], dict[Edge, list[tuple[int, int]]]] | None:
+    """Prove a complete lifted grid orbit before testing the material cycles."""
+    incidence_lists: dict[Edge, list[tuple[int, int]]] = {}
+    actions: list[dict[int, tuple[int, Image]]] = [{}, {}]
+    for ci, (cell, images) in enumerate(zip(strata.cells, strata.shifts, strict=True)):
+        corners = [
+            _lift(points[int(root)], (int(image[0]), int(image[1])), vectors)
+            for root, image in zip(cell, images, strict=True)
+        ]
+        if work.orient(*corners) <= 0:
+            return None
+        for first, second in ((0, 1), (1, 2), (2, 0)):
+            ia = (int(images[first, 0]), int(images[first, 1]))
+            ib = (int(images[second, 0]), int(images[second, 1]))
+            edge, sign = _key(int(cell[first]), ia, int(cell[second]), ib)
+            incidence_lists.setdefault(edge, []).append((ci, sign))
+    if any(
+        (
+            len(members) != 2 or sum((sign for _, sign in members)) != 0
+            for members in incidence_lists.values()
+        )
+    ):
+        return None
+    for edge in sorted(incidence_lists):
+        first, second, sx, sy = edge
+        delta = _sub(_lift(points[second], (sx, sy), vectors), points[first])
+        for axis in range(2):
+            for direction in (-1, 1):
+                if _scale(delta, direction * n) == vectors[axis]:
+                    root, target = (first, second) if direction == 1 else (second, first)
+                    image = (direction * sx, direction * sy)
+                    old = actions[axis].get(root)
+                    if old is not None and old != (target, image):
+                        return None
+                    actions[axis][root] = (target, image)
+    if any((len(action) != count for action in actions)):
+        return None
+    anchor = min(actions[0])
+    rows: list[tuple[int, ...]] = []
+    vertical: list[Edge] = []
+    root = anchor
+    column_image = (0, 0)
+    seen: set[int] = set()
+    for column in range(n):
+        row_roots: list[int] = []
+        current, winding = (root, (0, 0))
+        for row in range(n):
+            if current in seen:
+                return None
+            seen.add(current)
+            row_roots.append(current)
+            target, shift = actions[1][current]
+            vertical.append(_key(current, (0, 0), target, shift)[0])
+            xroot, ximage = actions[0][current]
+            yxroot, yximage = actions[1][xroot]
+            xyroot, xyimage = actions[0][target]
+            if yxroot != xyroot or tuple(
+                (ximage[k] + yximage[k] for k in range(2))
+            ) != tuple((shift[k] + xyimage[k] for k in range(2))):
+                return None
+            current = target
+            winding = (winding[0] + shift[0], winding[1] + shift[1])
+        if current != root or winding != (0, 1):
+            return None
+        rows.append(tuple(row_roots))
+        root, shift = actions[0][root]
+        column_image = (column_image[0] + shift[0], column_image[1] + shift[1])
+    if root != anchor or column_image != (1, 0) or len(seen) != count:
+        return None
+    return rows, vertical, incidence_lists
+
+
 def _recover_grid(
     source: NativePeriodicSource,
     specification: SurfaceMeshingSpec | VolumeMeshingSpec,
@@ -374,9 +454,8 @@ def _recover_grid(
 ) -> _Grid | None:
     """Recover one source-action configuration, or refuse the construction's premises.
 
-    The admission proof intentionally keeps its commuting actions, metric,
-    material cycles, and circle-profile branch together: every later check
-    depends on the same recovered source-incidence configuration and charge order.
+    The exact action proof runs before checking its material cycles and
+    metric-dependent circle branch, preserving predicate charge order.
     """
     match source.domain:
         case CellMesh() as mesh:
@@ -482,73 +561,12 @@ def _recover_grid(
         (RadicalElement(a[0]), RadicalElement(a[1])),
         (RadicalElement(b[0]), RadicalElement(b[1])),
     )
-    incidence_lists: dict[Edge, list[tuple[int, int]]] = {}
-    actions: list[dict[int, tuple[int, Image]]] = [{}, {}]
-    for ci, (cell, images) in enumerate(zip(strata.cells, strata.shifts, strict=True)):
-        corners = [
-            _lift(points[int(root)], (int(image[0]), int(image[1])), vectors)
-            for root, image in zip(cell, images, strict=True)
-        ]
-        if work.orient(*corners) <= 0:
-            return None
-        for first, second in ((0, 1), (1, 2), (2, 0)):
-            ia = (int(images[first, 0]), int(images[first, 1]))
-            ib = (int(images[second, 0]), int(images[second, 1]))
-            edge, sign = _key(int(cell[first]), ia, int(cell[second]), ib)
-            incidence_lists.setdefault(edge, []).append((ci, sign))
-    if any(
-        (
-            len(members) != 2 or sum((sign for _, sign in members)) != 0
-            for members in incidence_lists.values()
-        )
-    ):
+    generator_orbits = _recover_commuting_grid_actions(
+        strata, points, vectors, n, count, work
+    )
+    if generator_orbits is None:
         return None
-    for edge in sorted(incidence_lists):
-        first, second, sx, sy = edge
-        delta = _sub(_lift(points[second], (sx, sy), vectors), points[first])
-        for axis in range(2):
-            for direction in (-1, 1):
-                if _scale(delta, direction * n) == vectors[axis]:
-                    root, target = (first, second) if direction == 1 else (second, first)
-                    image = (direction * sx, direction * sy)
-                    old = actions[axis].get(root)
-                    if old is not None and old != (target, image):
-                        return None
-                    actions[axis][root] = (target, image)
-    if any((len(action) != count for action in actions)):
-        return None
-    anchor = min(actions[0])
-    rows: list[tuple[int, ...]] = []
-    vertical: list[Edge] = []
-    root = anchor
-    column_image = (0, 0)
-    seen: set[int] = set()
-    for column in range(n):
-        row_roots: list[int] = []
-        current, winding = (root, (0, 0))
-        for row in range(n):
-            if current in seen:
-                return None
-            seen.add(current)
-            row_roots.append(current)
-            target, shift = actions[1][current]
-            vertical.append(_key(current, (0, 0), target, shift)[0])
-            xroot, ximage = actions[0][current]
-            yxroot, yximage = actions[1][xroot]
-            xyroot, xyimage = actions[0][target]
-            if yxroot != xyroot or tuple(
-                (ximage[k] + yximage[k] for k in range(2))
-            ) != tuple((shift[k] + xyimage[k] for k in range(2))):
-                return None
-            current = target
-            winding = (winding[0] + shift[0], winding[1] + shift[1])
-        if current != root or winding != (0, 1):
-            return None
-        rows.append(tuple(row_roots))
-        root, shift = actions[0][root]
-        column_image = (column_image[0] + shift[0], column_image[1] + shift[1])
-    if root != anchor or column_image != (1, 0) or len(seen) != count:
-        return None
+    rows, vertical, incidence_lists = generator_orbits
     protected = tuple(
         ((int(row[0]), int(row[1]), int(row[2]), int(row[3])) for row in strata.edges)
     )

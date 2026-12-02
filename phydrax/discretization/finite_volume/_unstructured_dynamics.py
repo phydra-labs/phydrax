@@ -67,7 +67,8 @@ from ._riemann import (
 )
 from ._small_cell import ConservativeSmallCellRedistributionPlan
 from ._unstructured import UnstructuredFiniteVolumeDiscretization
-from ._unstructured_overset import PeriodicSlidingCoupling
+from ._unstructured_overset import PeriodicSlidingCoupling, UnstructuredOversetPlan
+from ._unstructured_vof import JAXPLICStageReconstruction
 from ._unstructured_weno import PreparedUnstructuredWENOZReconstruction
 
 
@@ -189,6 +190,274 @@ class UnstructuredFiniteVolumeStageEvaluation(StrictModule):
     maximum_relative_rate: Array
     relative_cfl_step: Array
     precision_evidence: PrecisionEvidenceEnvelope = eqx.field(static=True)
+
+
+def _add_phase_change_stage_rate(
+    plan: PreparedUnstructuredFiniteVolumeDynamics,
+    average: Array,
+    metrics: FiniteVolumeStageMetrics,
+    stage_plic: JAXPLICStageReconstruction | None,
+    source_rate: Array,
+    /,
+) -> tuple[Array, Array, Array]:
+    """Apply owner thermal/Stefan sources and expose independent step limits."""
+    self = plan
+    phase_change_step = jnp.asarray(jnp.inf, dtype=average.dtype)
+    thermal_step = jnp.asarray(jnp.inf, dtype=average.dtype)
+    phase_change = self.coupling.phase_change
+    if phase_change is not None:
+        if stage_plic is None:
+            raise ValueError("VOF phase change requires stage PLIC reconstruction.")
+        volumes = self.precision.reduction(metrics.effective_cell_volumes)
+        area_density = self.precision.flux(stage_plic.interface_measures / volumes)
+        heat_flux0 = jnp.zeros_like(area_density)
+        heat_flux1 = jnp.zeros_like(area_density)
+        thermal_diffusion = phase_change.thermal_diffusion
+        if thermal_diffusion is not None:
+            thermal = thermal_diffusion.evaluate(
+                self.system, average, stage_metrics=metrics
+            )
+            source_rate = source_rate.at[:, self.system.layout.energy_index].add(
+                self.precision.reduction(thermal.cell_energy_rate)
+            )
+            thermal_step = self.precision.decision(thermal.explicit_step_restriction)
+            source_rate = eqx.error_if(
+                source_rate,
+                ~thermal.successful,
+                "Two-material thermal diffusion evaluation failed.",
+            )
+            from ...equations._vof_phase_change import (
+                StefanHeatFluxPhaseChangePlan,
+            )
+
+            if isinstance(
+                phase_change.phase_change.rate_law,
+                StefanHeatFluxPhaseChangePlan,
+            ):
+                stefan_flux = phase_change.stefan_heat_fluxes(
+                    thermal.temperature,
+                    stage_plic,
+                    cell_centers=metrics.cell_centers,
+                )
+                heat_flux0 = stefan_flux.phase0_normal_heat_flux
+                heat_flux1 = stefan_flux.phase1_normal_heat_flux
+                source_rate = eqx.error_if(
+                    source_rate,
+                    ~stefan_flux.successful,
+                    "Stefan one-sided heat-flux reconstruction failed.",
+                )
+        phase_source = phase_change.phase_change.differential_source(
+            self.precision.flux(average),
+            interface_area_density=area_density,
+            heat_flux0=heat_flux0,
+            heat_flux1=heat_flux1,
+        )
+        source_rate = (
+            source_rate
+            + self.precision.reduction(phase_source.state_rate) * volumes[:, None]
+        )
+        phase_change_step = self.precision.decision(
+            jnp.min(phase_source.explicit_step_restriction)
+        )
+        source_rate = eqx.error_if(
+            source_rate,
+            ~jnp.all(phase_source.successful),
+            "VOF phase-change source evaluation failed.",
+        )
+    return source_rate, phase_change_step, thermal_step
+
+
+def _replace_overset_vof_channels(
+    plan: PreparedUnstructuredFiniteVolumeDynamics,
+    stage_plic: JAXPLICStageReconstruction | None,
+    vof_plan_id: str,
+    route_flux: Array,
+    route_donor_trace: Array,
+    normals_array: Array,
+    route_right: Array,
+    grid_velocity: Array,
+    route_donor_cells: Array,
+    route_points: Array,
+    measures_array: Array,
+    route_fraction: Array,
+    /,
+) -> Array:
+    """Integrate donor PLIC phase mass and volume on the current overlap."""
+    self = plan
+    from ...equations._multiphase import TwoMaterialVOFSystem
+
+    if not isinstance(self.system, TwoMaterialVOFSystem):
+        raise TypeError("VOF overset correction requires TwoMaterialVOFSystem.")
+    if stage_plic is None or stage_plic.plan_id != vof_plan_id:
+        raise ValueError("VOF overset correction requires current stage PLIC.")
+    donor_primitive = self.system.conserved_to_primitive(route_donor_trace)
+    donor_velocity = donor_primitive[..., 2 : 2 + self.system.dimension]
+    receptor_normals = normals_array[route_right]
+    relative_normal_velocity = (
+        ein.contract(
+            "fqd,fqd->fq",
+            donor_velocity,
+            receptor_normals,
+        )
+        - grid_velocity[route_right]
+    )
+    canonical_volume_flux = -relative_normal_velocity
+    donor_normals = stage_plic.normals[route_donor_cells]
+    donor_offsets = stage_plic.offsets[route_donor_cells]
+    signed_phase0 = donor_offsets[:, None] - ein.contract(
+        "fd,fqd->fq",
+        donor_normals,
+        route_points,
+    )
+    donor_phase0_aperture = (signed_phase0 >= 0.0).astype(canonical_volume_flux.dtype)
+    route_quadrature_measures = measures_array[route_right] * route_fraction[:, None]
+    phase0_mass_flux = jnp.sum(
+        route_quadrature_measures
+        * canonical_volume_flux
+        * donor_primitive[..., 0]
+        * donor_phase0_aperture,
+        axis=1,
+    )
+    phase1_mass_flux = jnp.sum(
+        route_quadrature_measures
+        * canonical_volume_flux
+        * donor_primitive[..., 1]
+        * (1.0 - donor_phase0_aperture),
+        axis=1,
+    )
+    alpha_flux = jnp.sum(
+        route_quadrature_measures * canonical_volume_flux * donor_phase0_aperture,
+        axis=1,
+    )
+    route_flux = route_flux.at[:, 0].set(phase0_mass_flux)
+    route_flux = route_flux.at[:, 1].set(phase1_mass_flux)
+    route_flux = route_flux.at[:, self.system.alpha_index].set(alpha_flux)
+    return route_flux
+
+
+def _prepare_overset_stage_routes(
+    discretization: UnstructuredFiniteVolumeDiscretization
+    | DyadicFiniteVolumeDiscretization,
+    coupling_: PreparedUnstructuredFiniteVolumeCoupling,
+    overset: UnstructuredOversetPlan | None,
+    precision_: FiniteVolumePrecisionPolicy,
+    /,
+) -> tuple[np.ndarray, Array, ConservationStageFluxRateBlock | None]:
+    """Qualify activity, effective volume and donor-to-receptor conservation routes."""
+    overset_rate_block_template = None
+    if overset is None:
+        overset_active_cell_mask = np.ones((discretization.cell_count,), dtype=np.bool_)
+        overset_effective_cell_volumes = jnp.asarray(discretization.cell_volumes)
+    else:
+        donor_count = np.asarray(overset.donor_covered_measures).size
+        if donor_count != discretization.cell_count:
+            raise ValueError(
+                "Overset dynamics require donor and receptor cell layouts to share one single-device content axis."
+            )
+        donor_active = np.asarray(overset.donor_active_mask)
+        donor_hole = np.asarray(overset.donor_hole_mask)
+        donor_eligible = np.asarray(overset.donor_eligible_mask)
+        receptor_active = np.asarray(overset.receptor_active_mask)
+        receptor_hole = np.asarray(overset.receptor_hole_mask)
+        masks = (
+            donor_active,
+            donor_hole,
+            donor_eligible,
+            receptor_active,
+            receptor_hole,
+        )
+        if any(value.dtype.kind != "b" for value in masks):
+            raise TypeError("Overset activity and hole masks must be Boolean.")
+        donor_active = donor_active & ~donor_hole
+        donor_eligible = donor_eligible & ~donor_hole
+        receptor_active = receptor_active & ~receptor_hole
+        receptor_fringe = np.asarray(overset.receptor_fringe_mask)
+        if receptor_fringe.dtype.kind != "b":
+            raise TypeError("Overset receptor fringe mask must be Boolean.")
+        if (
+            donor_active.shape != (donor_count,)
+            or donor_hole.shape != (donor_count,)
+            or donor_eligible.shape != (donor_count,)
+            or receptor_active.shape != (discretization.cell_count,)
+            or receptor_hole.shape != (discretization.cell_count,)
+            or receptor_fringe.shape != (discretization.cell_count,)
+            or np.any(donor_active & donor_hole)
+            or np.any(donor_eligible & donor_hole)
+            or np.any(receptor_active & receptor_hole)
+            or np.any(receptor_fringe & receptor_hole)
+            or np.any(receptor_fringe & ~receptor_active)
+        ):
+            raise ValueError("Overset active/hole/fringe ownership is invalid.")
+        overset_active_cell_mask = receptor_active & ~receptor_hole
+        donor_indices = np.asarray(overset.donor_indices, dtype=np.int32)
+        receptor_cells = np.asarray(overset.receptor_cells, dtype=np.int32)
+        receptor_routes = np.asarray(overset.receptor_routes, dtype=np.int32)
+        sliding_coupling = coupling_.sliding_coupling
+        if sliding_coupling is None:
+            template_owner_cells = donor_indices
+            template_neighbor_cells = receptor_cells[receptor_routes]
+            if overset.receptor_face_cells is not None:
+                if overset.receptor_route_faces is None:
+                    raise ValueError(
+                        "Non-sliding overset correction requires an explicit "
+                        "route-to-face map."
+                    )
+                certified_face_cells = np.asarray(
+                    overset.receptor_face_cells, dtype=np.int32
+                )[np.asarray(overset.receptor_route_faces, dtype=np.int32)]
+                if not np.array_equal(certified_face_cells, template_neighbor_cells):
+                    raise ValueError(
+                        "Non-sliding overset route faces must belong to their "
+                        "mapped receptor cells."
+                    )
+            sliding_coupling_id = None
+        else:
+            if overset.receptor_face_cells is None:
+                raise ValueError(
+                    "Sliding overset correction requires certified receptor faces."
+                )
+            left_routes = np.asarray(sliding_coupling.left_routes, dtype=np.int32)
+            right_routes = np.asarray(sliding_coupling.right_routes, dtype=np.int32)
+            face_cells = np.asarray(overset.receptor_face_cells, dtype=np.int32)
+            template_owner_cells = donor_indices[left_routes]
+            template_neighbor_cells = face_cells[right_routes]
+            sliding_coupling_id = sliding_coupling.coupling_id
+        route_active = (
+            donor_active[template_owner_cells]
+            & donor_eligible[template_owner_cells]
+            & ~donor_hole[template_owner_cells]
+            & overset_active_cell_mask[template_neighbor_cells]
+            & receptor_fringe[template_neighbor_cells]
+            & (template_owner_cells != template_neighbor_cells)
+        )
+        overset_rate_block_template = ConservationStageFluxRateBlock(
+            jnp.zeros(
+                (template_owner_cells.size, discretization.component_count),
+                dtype=jnp.dtype(precision_.reduction_dtype),
+            ),
+            template_owner_cells,
+            template_neighbor_cells,
+            route_active,
+            canonical_fingerprint(
+                {
+                    "kind": "unstructured-overset-correction-route",
+                    "mapping": coupling_.overset_mapping_id,
+                    "epoch": coupling_.overset_epoch_id,
+                    "sliding_coupling": sliding_coupling_id,
+                }
+            ),
+            "overset-correction",
+        )
+        overset_effective_cell_volumes = jnp.where(
+            jnp.asarray(overset_active_cell_mask),
+            jnp.asarray(discretization.cell_volumes),
+            jnp.zeros_like(discretization.cell_volumes),
+        )
+    return (
+        overset_active_cell_mask,
+        overset_effective_cell_volumes,
+        overset_rate_block_template,
+    )
 
 
 class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
@@ -320,120 +589,14 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
             else precision
         )
         overset = coupling_.overset
-        overset_rate_block_template = None
         overset_policy_id = coupling_.overset_policy_id
         overset_mapping_id = coupling_.overset_mapping_id
         overset_epoch_id = coupling_.overset_epoch_id
-        if overset is None:
-            overset_active_cell_mask = np.ones(
-                (discretization.cell_count,), dtype=np.bool_
-            )
-            overset_effective_cell_volumes = jnp.asarray(discretization.cell_volumes)
-        else:
-            donor_count = np.asarray(overset.donor_covered_measures).size
-            if donor_count != discretization.cell_count:
-                raise ValueError(
-                    "Overset dynamics require donor and receptor cell layouts to share one single-device content axis."
-                )
-            donor_active = np.asarray(overset.donor_active_mask)
-            donor_hole = np.asarray(overset.donor_hole_mask)
-            donor_eligible = np.asarray(overset.donor_eligible_mask)
-            receptor_active = np.asarray(overset.receptor_active_mask)
-            receptor_hole = np.asarray(overset.receptor_hole_mask)
-            masks = (
-                donor_active,
-                donor_hole,
-                donor_eligible,
-                receptor_active,
-                receptor_hole,
-            )
-            if any(value.dtype.kind != "b" for value in masks):
-                raise TypeError("Overset activity and hole masks must be Boolean.")
-            donor_active = donor_active & ~donor_hole
-            donor_eligible = donor_eligible & ~donor_hole
-            receptor_active = receptor_active & ~receptor_hole
-            receptor_fringe = np.asarray(overset.receptor_fringe_mask)
-            if receptor_fringe.dtype.kind != "b":
-                raise TypeError("Overset receptor fringe mask must be Boolean.")
-            if (
-                donor_active.shape != (donor_count,)
-                or donor_hole.shape != (donor_count,)
-                or donor_eligible.shape != (donor_count,)
-                or receptor_active.shape != (discretization.cell_count,)
-                or receptor_hole.shape != (discretization.cell_count,)
-                or receptor_fringe.shape != (discretization.cell_count,)
-                or np.any(donor_active & donor_hole)
-                or np.any(donor_eligible & donor_hole)
-                or np.any(receptor_active & receptor_hole)
-                or np.any(receptor_fringe & receptor_hole)
-                or np.any(receptor_fringe & ~receptor_active)
-            ):
-                raise ValueError("Overset active/hole/fringe ownership is invalid.")
-            overset_active_cell_mask = receptor_active & ~receptor_hole
-            donor_indices = np.asarray(overset.donor_indices, dtype=np.int32)
-            receptor_cells = np.asarray(overset.receptor_cells, dtype=np.int32)
-            receptor_routes = np.asarray(overset.receptor_routes, dtype=np.int32)
-            sliding_coupling = coupling_.sliding_coupling
-            if sliding_coupling is None:
-                template_owner_cells = donor_indices
-                template_neighbor_cells = receptor_cells[receptor_routes]
-                if overset.receptor_face_cells is not None:
-                    if overset.receptor_route_faces is None:
-                        raise ValueError(
-                            "Non-sliding overset correction requires an explicit "
-                            "route-to-face map."
-                        )
-                    certified_face_cells = np.asarray(
-                        overset.receptor_face_cells, dtype=np.int32
-                    )[np.asarray(overset.receptor_route_faces, dtype=np.int32)]
-                    if not np.array_equal(certified_face_cells, template_neighbor_cells):
-                        raise ValueError(
-                            "Non-sliding overset route faces must belong to their "
-                            "mapped receptor cells."
-                        )
-                sliding_coupling_id = None
-            else:
-                if overset.receptor_face_cells is None:
-                    raise ValueError(
-                        "Sliding overset correction requires certified receptor faces."
-                    )
-                left_routes = np.asarray(sliding_coupling.left_routes, dtype=np.int32)
-                right_routes = np.asarray(sliding_coupling.right_routes, dtype=np.int32)
-                face_cells = np.asarray(overset.receptor_face_cells, dtype=np.int32)
-                template_owner_cells = donor_indices[left_routes]
-                template_neighbor_cells = face_cells[right_routes]
-                sliding_coupling_id = sliding_coupling.coupling_id
-            route_active = (
-                donor_active[template_owner_cells]
-                & donor_eligible[template_owner_cells]
-                & ~donor_hole[template_owner_cells]
-                & overset_active_cell_mask[template_neighbor_cells]
-                & receptor_fringe[template_neighbor_cells]
-                & (template_owner_cells != template_neighbor_cells)
-            )
-            overset_rate_block_template = ConservationStageFluxRateBlock(
-                jnp.zeros(
-                    (template_owner_cells.size, discretization.component_count),
-                    dtype=jnp.dtype(precision_.reduction_dtype),
-                ),
-                template_owner_cells,
-                template_neighbor_cells,
-                route_active,
-                canonical_fingerprint(
-                    {
-                        "kind": "unstructured-overset-correction-route",
-                        "mapping": coupling_.overset_mapping_id,
-                        "epoch": coupling_.overset_epoch_id,
-                        "sliding_coupling": sliding_coupling_id,
-                    }
-                ),
-                "overset-correction",
-            )
-            overset_effective_cell_volumes = jnp.where(
-                jnp.asarray(overset_active_cell_mask),
-                jnp.asarray(discretization.cell_volumes),
-                jnp.zeros_like(discretization.cell_volumes),
-            )
+        (
+            overset_active_cell_mask,
+            overset_effective_cell_volumes,
+            overset_rate_block_template,
+        ) = _prepare_overset_stage_routes(discretization, coupling_, overset, precision_)
         if overset is not None and not isinstance(
             reconstruction, PiecewiseConstantReconstruction
         ):
@@ -1027,7 +1190,7 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         state: Array,
         metrics: FiniteVolumeStageMetrics,
         args: Any,
-        stage_plic: Any = None,
+        stage_plic: JAXPLICStageReconstruction | None = None,
         /,
     ) -> tuple[ConservationStageFluxRateBlock | None, Array, Array]:
         """Evaluate one moved, stage-bound conservative sliding correction."""
@@ -1275,59 +1438,22 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
         # whereas the conservative ledger route is donor-owner to
         # receptor-neighbor. Canonicalize to that opposite positive direction.
         route_flux = -integrated_face_flux[route_right] * route_fraction[:, None]
-        if self.coupling.vof is not None:
-            from ...equations._multiphase import TwoMaterialVOFSystem
-
-            if not isinstance(self.system, TwoMaterialVOFSystem):
-                raise TypeError("VOF overset correction requires TwoMaterialVOFSystem.")
-            if stage_plic is None or stage_plic.plan_id != self.coupling.vof.plan_id:
-                raise ValueError("VOF overset correction requires current stage PLIC.")
-            donor_primitive = self.system.conserved_to_primitive(route_donor_trace)
-            donor_velocity = donor_primitive[..., 2 : 2 + self.system.dimension]
-            receptor_normals = normals_array[route_right]
-            relative_normal_velocity = (
-                ein.contract(
-                    "fqd,fqd->fq",
-                    donor_velocity,
-                    receptor_normals,
-                )
-                - grid_velocity[route_right]
-            )
-            canonical_volume_flux = -relative_normal_velocity
-            donor_normals = stage_plic.normals[route_donor_cells]
-            donor_offsets = stage_plic.offsets[route_donor_cells]
-            signed_phase0 = donor_offsets[:, None] - ein.contract(
-                "fd,fqd->fq",
-                donor_normals,
+        vof = self.coupling.vof
+        if vof is not None:
+            route_flux = _replace_overset_vof_channels(
+                self,
+                stage_plic,
+                vof.plan_id,
+                route_flux,
+                route_donor_trace,
+                normals_array,
+                route_right,
+                grid_velocity,
+                route_donor_cells,
                 route_points,
+                measures_array,
+                route_fraction,
             )
-            donor_phase0_aperture = (signed_phase0 >= 0.0).astype(
-                canonical_volume_flux.dtype
-            )
-            route_quadrature_measures = (
-                measures_array[route_right] * route_fraction[:, None]
-            )
-            phase0_mass_flux = jnp.sum(
-                route_quadrature_measures
-                * canonical_volume_flux
-                * donor_primitive[..., 0]
-                * donor_phase0_aperture,
-                axis=1,
-            )
-            phase1_mass_flux = jnp.sum(
-                route_quadrature_measures
-                * canonical_volume_flux
-                * donor_primitive[..., 1]
-                * (1.0 - donor_phase0_aperture),
-                axis=1,
-            )
-            alpha_flux = jnp.sum(
-                route_quadrature_measures * canonical_volume_flux * donor_phase0_aperture,
-                axis=1,
-            )
-            route_flux = route_flux.at[:, 0].set(phase0_mass_flux)
-            route_flux = route_flux.at[:, 1].set(phase1_mass_flux)
-            route_flux = route_flux.at[:, self.system.alpha_index].set(alpha_flux)
         route_flux = jnp.where(
             template.active_mask[:, None],
             route_flux,
@@ -1782,68 +1908,9 @@ class PreparedUnstructuredFiniteVolumeDynamics(StrictModule):
             source_rate = source_rate.at[:, self.system.layout.alpha_index].add(
                 self.precision.reduction(alpha_source) * volumes
             )
-        phase_change_step = jnp.asarray(jnp.inf, dtype=average.dtype)
-        thermal_step = jnp.asarray(jnp.inf, dtype=average.dtype)
-        phase_change = self.coupling.phase_change
-        if phase_change is not None:
-            if stage_plic is None:
-                raise ValueError("VOF phase change requires stage PLIC reconstruction.")
-            volumes = self.precision.reduction(metrics.effective_cell_volumes)
-            area_density = self.precision.flux(stage_plic.interface_measures / volumes)
-            heat_flux0 = jnp.zeros_like(area_density)
-            heat_flux1 = jnp.zeros_like(area_density)
-            thermal_diffusion = phase_change.thermal_diffusion
-            if thermal_diffusion is not None:
-                thermal = thermal_diffusion.evaluate(
-                    self.system, average, stage_metrics=metrics
-                )
-                source_rate = source_rate.at[:, self.system.layout.energy_index].add(
-                    self.precision.reduction(thermal.cell_energy_rate)
-                )
-                thermal_step = self.precision.decision(thermal.explicit_step_restriction)
-                source_rate = eqx.error_if(
-                    source_rate,
-                    ~thermal.successful,
-                    "Two-material thermal diffusion evaluation failed.",
-                )
-                from ...equations._vof_phase_change import (
-                    StefanHeatFluxPhaseChangePlan,
-                )
-
-                if isinstance(
-                    phase_change.phase_change.rate_law,
-                    StefanHeatFluxPhaseChangePlan,
-                ):
-                    stefan_flux = phase_change.stefan_heat_fluxes(
-                        thermal.temperature,
-                        stage_plic,
-                        cell_centers=metrics.cell_centers,
-                    )
-                    heat_flux0 = stefan_flux.phase0_normal_heat_flux
-                    heat_flux1 = stefan_flux.phase1_normal_heat_flux
-                    source_rate = eqx.error_if(
-                        source_rate,
-                        ~stefan_flux.successful,
-                        "Stefan one-sided heat-flux reconstruction failed.",
-                    )
-            phase_source = phase_change.phase_change.differential_source(
-                self.precision.flux(average),
-                interface_area_density=area_density,
-                heat_flux0=heat_flux0,
-                heat_flux1=heat_flux1,
-            )
-            source_rate = (
-                source_rate
-                + self.precision.reduction(phase_source.state_rate) * volumes[:, None]
-            )
-            phase_change_step = self.precision.decision(
-                jnp.min(phase_source.explicit_step_restriction)
-            )
-            source_rate = eqx.error_if(
-                source_rate,
-                ~jnp.all(phase_source.successful),
-                "VOF phase-change source evaluation failed.",
-            )
+        source_rate, phase_change_step, thermal_step = _add_phase_change_stage_rate(
+            self, average, metrics, stage_plic, source_rate
+        )
         capillary_step = jnp.asarray(jnp.inf, dtype=average.dtype)
         capillarity = self.coupling.capillarity
         if capillarity is not None:

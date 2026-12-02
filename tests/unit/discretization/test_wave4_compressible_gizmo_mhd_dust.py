@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
@@ -2516,8 +2518,21 @@ def test_wave4_jit_parity_gizmo_spmhd_and_dust() -> None:
     )
 
 
-@pytest.mark.strict_jax
-def test_wave4_owned_particle_modules_strict_jax_runtime() -> None:
+@dataclass(frozen=True)
+class _StrictParticleCase:
+    particles: ParticleDiscretization
+    pairs: ParticlePairRelation
+    geom: ParticlePairGeometry
+    kernel: WendlandC2SPHKernel
+    execution: ParticleExecutionPolicy
+    h: Array
+    rho: Array
+    vel: Array
+    u: Array
+    dx: float
+
+
+def _strict_particle_case() -> _StrictParticleCase:
     count = 12
     dx = 1.0 / count
     pos = (jnp.arange(count, dtype=jnp.float64) + 0.5)[:, None] * dx
@@ -2538,80 +2553,121 @@ def test_wave4_owned_particle_modules_strict_jax_runtime() -> None:
     rho = variable_h_density(particles, pairs, geom, kernel, h, execution)
     vel = 0.25 * jnp.sin(2.0 * jnp.pi * pos)
     u = jnp.full((count,), 1.5, dtype=jnp.float64)
-    pres = (5.0 / 3.0 - 1.0) * rho * u
-    cs = jnp.sqrt((5.0 / 3.0) * (5.0 / 3.0 - 1.0) * u)
-    mag = jnp.broadcast_to(jnp.asarray([0.5, 0.2, 0.0], dtype=jnp.float64), (count, 3))
-    psi = jnp.zeros((count,), dtype=jnp.float64)
+    return _StrictParticleCase(
+        particles, pairs, geom, kernel, execution, h, rho, vel, u, dx
+    )
 
+
+@pytest.mark.strict_jax
+def test_strict_jax_adaptive_smoothing_supports_pressure_energy_sph() -> None:
+    case = _strict_particle_case()
     adapt = adaptive_smoothing_state(
-        AdaptiveHRootPlan(1.4, 1, 0.2 * dx, 8.0 * dx, tolerance=1.0e-9),
-        particles,
-        pairs,
-        geom,
-        kernel,
-        execution,
-        initial_h=h,
+        AdaptiveHRootPlan(1.4, 1, 0.2 * case.dx, 8.0 * case.dx, tolerance=1.0e-9),
+        case.particles,
+        case.pairs,
+        case.geom,
+        case.kernel,
+        case.execution,
+        initial_h=case.h,
     )
     assert bool(adapt.converged)
     assert bool(
+        evaluate_pressure_energy_sph(
+            PressureEnergySPHPlan(),
+            case.particles,
+            case.vel,
+            case.u,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
+            adaptive=adapt,
+        ).successful
+    )
+
+
+@pytest.mark.strict_jax
+def test_strict_jax_compressible_sph_formulations_produce_success_status() -> None:
+    case = _strict_particle_case()
+    assert bool(
         evaluate_density_energy_sph(
             DensityEnergySPHPlan(),
-            particles,
-            rho,
-            vel,
-            u,
-            h,
-            pairs,
-            geom,
-            kernel,
-            execution,
+            case.particles,
+            case.rho,
+            case.vel,
+            case.u,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
             conductivity=SPHENIXShockGatedConductivity(),
         ).successful
     )
     assert bool(
-        evaluate_pressure_energy_sph(
-            PressureEnergySPHPlan(),
-            particles,
-            vel,
-            u,
-            h,
-            pairs,
-            geom,
-            kernel,
-            execution,
-            adaptive=adapt,
-        ).successful
-    )
-    assert bool(
         evaluate_remix_gdfr_sph(
-            REMIXGDFRSPHPlan(), particles, vel, u, h, pairs, geom, kernel, execution
+            REMIXGDFRSPHPlan(),
+            case.particles,
+            case.vel,
+            case.u,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
         ).successful
     )
     assert bool(
         evaluate_compsph(
-            CompSPHPlan(), particles, rho, vel, u, h, pairs, geom, kernel, execution
+            CompSPHPlan(),
+            case.particles,
+            case.rho,
+            case.vel,
+            case.u,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
         ).successful
     )
     assert bool(
         evaluate_crksph(
-            CRKSPHPlan(), particles, rho, vel, u, h, pairs, geom, kernel, execution
+            CRKSPHPlan(),
+            case.particles,
+            case.rho,
+            case.vel,
+            case.u,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
         ).successful
     )
+
+
+@pytest.mark.strict_jax
+def test_strict_jax_shock_switches_produce_finite_coefficients() -> None:
+    case = _strict_particle_case()
+    pres = (5.0 / 3.0 - 1.0) * case.rho * case.u
+    cs = jnp.sqrt((5.0 / 3.0) * (5.0 / 3.0 - 1.0) * case.u)
     assert bool(
         jnp.all(
             jnp.isfinite(
                 evaluate_cullen_dehnen_switch(
                     CullenDehnenSwitch(),
-                    particles,
-                    rho,
-                    vel,
-                    jnp.zeros_like(vel),
+                    case.particles,
+                    case.rho,
+                    case.vel,
+                    jnp.zeros_like(case.vel),
                     cs,
-                    h,
-                    pairs,
-                    geom,
-                    kernel,
-                    execution,
+                    case.h,
+                    case.pairs,
+                    case.geom,
+                    case.kernel,
+                    case.execution,
                 ).alpha
             )
         )
@@ -2621,15 +2677,15 @@ def test_wave4_owned_particle_modules_strict_jax_runtime() -> None:
             jnp.isfinite(
                 evaluate_read_hayfield_switch(
                     ReadHayfieldSwitch(),
-                    particles,
-                    rho,
-                    vel,
+                    case.particles,
+                    case.rho,
+                    case.vel,
                     cs,
-                    h,
-                    pairs,
-                    geom,
-                    kernel,
-                    execution,
+                    case.h,
+                    case.pairs,
+                    case.geom,
+                    case.kernel,
+                    case.execution,
                 ).alpha
             )
         )
@@ -2639,32 +2695,41 @@ def test_wave4_owned_particle_modules_strict_jax_runtime() -> None:
             jnp.isfinite(
                 evaluate_magma2_entropy_trigger(
                     MAGMA2EntropyTrigger(),
-                    particles,
-                    rho,
-                    vel,
+                    case.particles,
+                    case.rho,
+                    case.vel,
                     pres,
                     cs,
-                    h,
-                    pairs,
-                    geom,
-                    kernel,
-                    execution,
+                    case.h,
+                    case.pairs,
+                    case.geom,
+                    case.kernel,
+                    case.execution,
                 ).alpha
             )
         )
     )
+
+
+@pytest.mark.strict_jax
+def test_strict_jax_meshless_and_sph_mhd_formulations_produce_success_status() -> None:
+    case = _strict_particle_case()
+    count = case.rho.size
+    pres = (5.0 / 3.0 - 1.0) * case.rho * case.u
+    mag = jnp.broadcast_to(jnp.asarray([0.5, 0.2, 0.0], dtype=jnp.float64), (count, 3))
+    psi = jnp.zeros((count,), dtype=jnp.float64)
     assert bool(
         evaluate_gizmo_mfm(
             GizmoMFMPlan(physics_mode="glm-mhd"),
-            particles,
-            rho,
-            vel,
+            case.particles,
+            case.rho,
+            case.vel,
             pres,
-            h,
-            pairs,
-            geom,
-            kernel,
-            execution,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
             magnetic_field=mag,
             glm_scalar=psi,
         ).successful
@@ -2672,49 +2737,56 @@ def test_wave4_owned_particle_modules_strict_jax_runtime() -> None:
     assert bool(
         evaluate_gizmo_mfv(
             GizmoMFVPlan(physics_mode="ideal-mhd"),
-            particles,
-            rho,
-            vel,
+            case.particles,
+            case.rho,
+            case.vel,
             pres,
-            h,
-            pairs,
-            geom,
-            kernel,
-            execution,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
             magnetic_field=mag,
         ).successful
     )
     assert bool(
         evaluate_spmhd(
             ParticleSPMHDPlan(),
-            particles,
-            rho,
-            vel,
+            case.particles,
+            case.rho,
+            case.vel,
             pres,
             mag,
             psi,
-            h,
-            pairs,
-            geom,
-            kernel,
-            execution,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
             eta_ohmic=0.01,
             eta_hall=0.01,
             eta_ambipolar=0.01,
         ).successful
     )
+
+
+@pytest.mark.strict_jax
+def test_strict_jax_multigrain_dust_produces_success_status() -> None:
+    case = _strict_particle_case()
+    count = case.rho.size
+    pres = (5.0 / 3.0 - 1.0) * case.rho * case.u
     assert bool(
         evaluate_multigrain_one_fluid_dust(
             MultiGrainOneFluidDustPlan(2),
-            particles,
-            rho,
+            case.particles,
+            case.rho,
             pres,
             ballabio_from_dust_fractions(jnp.full((count, 2), 0.05, dtype=jnp.float64)),
             jnp.full((count, 2), 0.1, dtype=jnp.float64),
-            h,
-            pairs,
-            geom,
-            kernel,
-            execution,
+            case.h,
+            case.pairs,
+            case.geom,
+            case.kernel,
+            case.execution,
         ).successful
     )

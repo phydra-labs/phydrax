@@ -26,7 +26,7 @@ def _grid(shape: Any = (3, 3, 3), *, periodic: Any = False) -> Any:
     ).prepare(jnp.asarray([[0.0] * len(shape), [1.0] * len(shape)]))
 
 
-def test_maxwell_amoeba_scenario_1() -> None:
+def test_maxwell_db_state_boundaries_observers_and_cpml_are_composable() -> None:
     bridge = phx.discretization.StructuredCochainBridge(_grid())
     n0, n1, n2, _ = bridge.cochain.cell_counts
     constitutive = phx.solver.maxwell.DiagonalMaxwellConstitutivePlan(
@@ -74,6 +74,9 @@ def test_maxwell_amoeba_scenario_1() -> None:
     assert report.electric_constraint_linf < 1e-8
     assert report.magnetic_constraint_linf < 1e-8
     assert report.pml_dissipation >= 0.0
+
+
+def test_periodic_and_bloch_cochain_derivatives_preserve_chain_identity() -> None:
     bridge = phx.discretization.StructuredCochainBridge(_grid(periodic=True))
     values = jnp.sin(jnp.arange(bridge.cochain.cell_counts[0], dtype="float64"))
     np.testing.assert_allclose(
@@ -90,6 +93,9 @@ def test_maxwell_amoeba_scenario_1() -> None:
     np.testing.assert_allclose(
         bloch.chain_residual(0, values.astype(jnp.complex128)), 0.0, atol=2e-12
     )
+
+
+def test_material_families_are_fail_closed_and_differentiable() -> None:
     bridge = phx.discretization.StructuredCochainBridge(_grid((2, 2, 2)))
     layout = phx.solver.maxwell.MaxwellCochainLayout(bridge)
     n1 = bridge.cochain.cell_counts[1]
@@ -153,7 +159,7 @@ def test_maxwell_amoeba_scenario_1() -> None:
     )
 
 
-def test_maxwell_amoeba_scenario_2() -> None:
+def test_structured_maxwell_reconstructs_state_and_resolves_frequency_modes() -> None:
     bridge = phx.discretization.StructuredCochainBridge(_grid((2, 2, 2)))
     runtime = phx.solver.CompatibleMaxwellPlan(bridge).prepare()
     state = runtime.initialize()
@@ -173,6 +179,9 @@ def test_maxwell_amoeba_scenario_2() -> None:
     if operator.size <= 256:
         modes = operator.eigensystem(min(2, operator.size))
         assert jnp.all(modes.residuals < 1e-7)
+
+
+def test_fixed_frequency_guided_mode_matches_polynomial_oracle() -> None:
     identity = jnp.eye(2, dtype="complex128")
     transverse = phx.solver.maxwell.FixedFrequencyGuidedModePlan(
         -jnp.diag(jnp.asarray([4.0, 1.0], dtype="complex128")),
@@ -192,12 +201,17 @@ def test_maxwell_amoeba_scenario_2() -> None:
     assert jnp.all(transverse.polynomial_residuals < 1e-12)
     assert int(transverse.status) == 0
 
+
+def test_directional_derivative_audit_accepts_analytic_quadratic() -> None:
     report = phx.solver.maxwell.audit_directional_derivative(
         lambda value: jnp.sum(value**2),
         jnp.asarray([1.0, 2.0]),
         jnp.asarray([0.5, -0.25]),
     )
     assert report.passed
+
+
+def test_tetrahedral_measure_reports_positive_oriented_cell() -> None:
     vertices = jnp.asarray(
         [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     )
@@ -207,6 +221,9 @@ def test_maxwell_amoeba_scenario_2() -> None:
     np.testing.assert_allclose(quality.measures, jnp.asarray((1.0 / 6.0,)), atol=1e-12)
     quality_report = phx.meshing.summarize_cell_quality(mesh, quality)
     assert quality_report.sampled_invalid_count == 0
+
+
+def test_point_cloud_calculus_reproduces_polynomials_and_diffuses_energy() -> None:
     axis = jnp.linspace(-1.0, 1.0, 5)
     x, y = jnp.meshgrid(axis, axis, indexing="ij")
     points = jnp.stack((x.reshape(-1), y.reshape(-1)), axis=1)

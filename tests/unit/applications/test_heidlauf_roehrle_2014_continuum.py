@@ -64,7 +64,7 @@ def _numpy_source_equation(deformation: Any, pressure: Any, gamma: Any) -> Any:
     return deformation @ second
 
 
-def test_heidlauf_roehrle_2014_continuum_scenario_1() -> None:
+def test_heidlauf_roehrle_material_matches_source_piola_reference() -> None:
     for stretch in (0.79, 1.0, 1.26):
         material = _material(1.35)
         deformation = np.asarray(
@@ -74,6 +74,9 @@ def test_heidlauf_roehrle_2014_continuum_scenario_1() -> None:
         expected = _numpy_source_equation(deformation, 8600.0, 1.35)
         np.testing.assert_allclose(actual.first_piola, expected, rtol=3e-5, atol=0.2)
         assert bool(actual.evidence.valid)
+
+
+def test_heidlauf_roehrle_passive_piola_matches_energy_gradient() -> None:
     material = _material()
     deformation = jnp.diag(jnp.asarray((0.82, 1.1, 1.04)))
     pressure = 8500.0
@@ -100,6 +103,9 @@ def test_heidlauf_roehrle_2014_continuum_scenario_1() -> None:
         * (deformation[1, 1] ** 2 + deformation[2, 2] ** 2)
     )
     assert float(anisotropic_axial) < 0.0
+
+
+def test_heidlauf_roehrle_rest_and_activation_respond_at_declared_stretch() -> None:
     material = _material()
     rest_pressure = 2 * material.parameters.c10_pa + 4 * material.parameters.c01_pa
     np.testing.assert_allclose(
@@ -125,7 +131,7 @@ def test_heidlauf_roehrle_2014_continuum_scenario_1() -> None:
     )
 
 
-def test_heidlauf_roehrle_2014_continuum_scenario_2() -> None:
+def test_heidlauf_roehrle_material_tangent_matches_reference() -> None:
     material = _material(0.6)
     deformation = jnp.asarray(((0.94, 0.04, 0.01), (0.0, 1.03, 0.02), (0.01, 0.0, 1.01)))
     rate = jnp.asarray(((0.04, -0.02, 0.01), (0.01, -0.03, 0.02), (0.0, 0.01, 0.01)))
@@ -163,6 +169,9 @@ def test_heidlauf_roehrle_2014_continuum_scenario_2() -> None:
             strict=True,
         ):
             np.testing.assert_array_equal(before, after)
+
+
+def test_heidlauf_roehrle_stress_proposal_rejects_stale_and_foreign_owner() -> None:
     material = _material(0.3)
     first = material.propose_active_stress(_input(0.6, 1)).commit()
     advanced = material.with_commit(first)

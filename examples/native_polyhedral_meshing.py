@@ -112,104 +112,13 @@ def main() -> None:
         raise RuntimeError(
             "Set PHYDRAX_MESHCORE_LIBRARY to the native library before running."
         )
-    source_id = "polyhedral-l-domain"
-    complex_ = material_domain(source_id)
-    revision = "r1"
-    source = NativePlcSource(complex_, source_id, revision)
-    scope = MeshingScope(
-        source.source_id,
-        source.source_revision,
-        MeshingEntityKind.GEOMETRY,
-        2,
-        source.scope_entity_set_id(2),
-        source.scope_entity_ids(2),
+    source_id, revision = "polyhedral-l-domain", "r1"
+    source, complex_, seeds, plan, result = _generate_initial_polyhedra(
+        source_id, revision
     )
-    controls = tuple(
-        RegionControl(
-            MeshingScope(
-                source.source_id,
-                source.source_revision,
-                MeshingEntityKind.GEOMETRY,
-                3,
-                source.scope_entity_set_id(3),
-                np.asarray((complex_.region_entity_ids[i],), dtype=np.int64),
-            ),
-            name,
-            f"{name}-material",
-            RegionRole.SOLID,
-        )
-        for i, name in enumerate(complex_.region_ids)
+    measured_volumes, cell_ids, indices, site_ids = _check_initial_material_inventory(
+        result
     )
-    seeds = (
-        RegionSeed(
-            np.asarray((0.5, 0.5, 0.5), dtype=np.float64),
-            "left",
-            "left-material",
-            RegionRole.SOLID,
-        ),
-        RegionSeed(
-            np.asarray((1.5, 0.5, 0.5), dtype=np.float64),
-            "right",
-            "right-material",
-            RegionRole.SOLID,
-        ),
-    )
-    spec = VolumeMeshingSpec(
-        CellMeshingTarget(3, 3, CellFamilyPolicy(required=("polyhedron",))),
-        scope,
-        VolumeFillStrategy.POLYHEDRAL,
-        size_controls=(
-            UniformSizeControl(scope, 10.0, strength=SizeControlStrength.SOFT),
-        ),
-        region_controls=controls,
-        region_seeds=seeds,
-    )
-    options = NativeMeshingOptions("plc_restricted_power")
-    plan = NativeMeshingProvider(options).plan(
-        source, spec, coordinate_contract=phx.SpatialCoordinateContract.si()
-    )
-    if plan.route != "plc_restricted_power":
-        raise RuntimeError(f"Unexpected route {plan.route}")
-    result = plan.execute(prove=True)
-    if (
-        not result.audit.passed
-        or result.certification is None
-        or not result.certification.passed
-    ):
-        raise RuntimeError("Native source certification failed")
-    connectivity = result.mesh.connectivity
-    if not isinstance(connectivity, PolyhedralConnectivity) or {
-        b.cell_kind for b in result.mesh.blocks if b.cell_count
-    } != {"polyhedron"}:
-        raise RuntimeError("Native result is not polyhedral")
-    coverage = result.certification.coverage
-    if coverage is None:
-        raise RuntimeError("Missing material coverage certificate")
-    measures = dict(
-        zip(coverage.region_ids, coverage.achieved_region_measures, strict=True)
-    )
-    if set(measures) != {"left", "right"}:
-        raise RuntimeError(f"Material coverage mismatch: {measures}")
-    measured_volumes: dict[str, float] = {}
-    for region, expected in (("left", 2.0), ("right", 1.0)):
-        measure = measures[region]
-        if measure is None or abs(float(measure) - expected) > 1e-10:
-            raise RuntimeError(f"Material coverage mismatch: {measures}")
-        measured_volumes[region] = float(measure)
-    attribute = next((a for a in result.attributes if a.name == "power_site_index"), None)
-    cell_ids = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
-    if attribute is None or not np.array_equal(
-        np.asarray(attribute.scope.entity_ids, dtype=np.int64), np.sort(cell_ids)
-    ):
-        raise RuntimeError("Missing cell-aligned power-site ownership")
-    indices = np.asarray(attribute.values, dtype=np.int64)
-    site_ids = tuple(
-        label.name.removeprefix("power-site:")
-        for label in result.labels
-        if label.name.startswith("power-site:")
-    )
-    if indices.shape != cell_ids.shape or len(set(indices.tolist())) != len(site_ids):
-        raise RuntimeError("Generated power-site ownership is incomplete")
     fv = UnstructuredFiniteVolumePlan.from_cell_mesh(result.mesh).prepare()
     centers = np.asarray(fv.face_centers, dtype=np.float64)
     faces = np.flatnonzero(np.asarray(fv.neighbor_cells) < 0)
@@ -242,84 +151,10 @@ def main() -> None:
     )
     if not bool(jnp.all(solved.successful)) or error > 2e-8 or residual > 2e-8:
         raise RuntimeError(f"Mimetic FV affine solve failed: {error=} {residual=}")
-    target_sites = np.asarray(((0.5, 0.25, 0.5), (0.5, 1.75, 0.5)), dtype=np.float64)
-    target_ids = tuple(f"{source_id}:regenerated-site:{i}" for i in range(2))
-    target_revision = phx.NumericRevision(
-        phx.SemanticProvenance(
-            {
-                "complex": complex_.complex_id,
-                "coordinate_unit": "meter",
-                "parent_source": revision,
-                "operation": "regenerate-authored-sites",
-            }
-        ),
-        {"sites": target_sites},
-    ).revision_id
-    successor = NativePolyhedralSource(
-        complex_,
-        source_id,
-        target_revision,
-        sites=target_sites,
-        weights=np.zeros(len(target_sites), dtype=np.float64),
-        site_ids=target_ids,
-    )
-    successor_scope = MeshingScope(
-        successor.source_id,
-        successor.source_revision,
-        MeshingEntityKind.GEOMETRY,
-        2,
-        successor.scope_entity_set_id(2),
-        successor.scope_entity_ids(2),
-    )
-    successor_controls = tuple(
-        RegionControl(
-            MeshingScope(
-                successor.source_id,
-                successor.source_revision,
-                MeshingEntityKind.GEOMETRY,
-                3,
-                successor.scope_entity_set_id(3),
-                np.asarray((complex_.region_entity_ids[i],), dtype=np.int64),
-            ),
-            name,
-            f"{name}-material",
-            RegionRole.SOLID,
-        )
-        for i, name in enumerate(complex_.region_ids)
-    )
-    successor_spec = VolumeMeshingSpec(
-        CellMeshingTarget(3, 3, CellFamilyPolicy(required=("polyhedron",))),
-        successor_scope,
-        VolumeFillStrategy.POLYHEDRAL,
-        size_controls=(
-            UniformSizeControl(successor_scope, 10.0, strength=SizeControlStrength.SOFT),
-        ),
-        region_controls=successor_controls,
-        region_seeds=seeds,
-    )
-    request = PolyhedralAdaptationRequest(
-        PolyhedralAdaptationOperation.REGENERATE,
-        regeneration_source=successor,
-        volume_specification=successor_spec,
-        schedule=NativePolyhedralSchedule(),
-        frame_id=result.coordinate_contract.spatial_id,
-    )
-    adaptation = phx.meshing.execute_mesh_adaptation(
-        phx.meshing.prepare_mesh_adaptation(
-            result,
-            request,
-            policy=phx.meshing.MeshAdaptationPolicy(
-                phx.meshing.MeshAdaptationRoute.NATIVE_POLYHEDRAL
-            ),
-        )
+    target_revision, adaptation = _regenerate_authored_sites(
+        source_id, revision, complex_, seeds, result
     )
     target = adaptation.target
-    if (
-        target.mesh.topology_id == result.mesh.topology_id
-        or target.certification is None
-        or not target.certification.passed
-    ):
-        raise RuntimeError("Regeneration did not publish a certified successor")
     target_connectivity = target.mesh.connectivity
     if not isinstance(target_connectivity, PolyhedralConnectivity):
         raise TypeError("Regenerated VEM requires polyhedral connectivity.")
@@ -360,131 +195,9 @@ def main() -> None:
         or vem.evidence.minimum_rank_margin <= 0
     ):
         raise RuntimeError(f"Polyhedral VEM reaction solve failed: {vem_error=}")
-    common = phx.geometry.prepare_common_refinement(result.mesh, target.mesh)
-    if common.status is not phx.geometry.CommonRefinementStatus.SUCCESS:
-        raise RuntimeError(f"Common refinement failed: {common.status}")
-    target_fv = UnstructuredFiniteVolumePlan.from_cell_mesh(target.mesh).prepare()
-    face_offsets = np.asarray(target_connectivity.cell_face_offsets, dtype=np.int64)
-    face_rows = np.asarray(target_connectivity.cell_face_values, dtype=np.int64)
-    normals = np.asarray(target_fv.area_vectors, dtype=np.float64)
-    rank_margin = min(
-        float(
-            np.linalg.svd(
-                normals[face_rows[start:stop]] / float(target_fv.cell_volumes[cell]),
-                compute_uv=False,
-            )[-1]
-        )
-        for cell, (start, stop) in enumerate(
-            zip(face_offsets[:-1], face_offsets[1:], strict=True)
-        )
+    target_fv, rank_margin, common_refinement_id, before, after, receipt = (
+        _remap_and_rebind_inventory(result, target, target_connectivity, fv, cell_ids)
     )
-    if rank_margin <= 0.0:
-        raise RuntimeError("Regenerated FV face-normal rank is deficient.")
-    remap = phx.discretization.UnstructuredConservativeRemapPlan(
-        fv,
-        target_fv,
-        common.target_offsets,
-        common.source_cells,
-        common.volumes,
-        method="common-refinement",
-        provenance=common.refinement_id,
-    )
-    inventory = np.zeros(len(cell_ids), dtype=np.float64)
-    for zone in result.zones:
-        if zone.name in ("left", "right"):
-            inventory[
-                np.isin(cell_ids, np.asarray(zone.scope.entity_ids, dtype=np.int64))
-            ] = 2.0 if zone.name == "left" else 5.0
-    if np.any(inventory == 0.0):
-        raise RuntimeError("Source material zones do not cover the FV inventory")
-    transferred = np.asarray(remap.apply(inventory), dtype=np.float64)
-    before = float(np.dot(inventory, np.asarray(common.source_measures)))
-    after = float(np.dot(transferred, np.asarray(common.target_measures)))
-    if abs(before - after) > 1e-10:
-        raise RuntimeError("Regeneration changed material inventory")
-    source_epoch = phx.discretization.TopologyEpoch(
-        0, fv.geometry_id, fv.topology_id, "serial"
-    )
-    target_epoch = phx.discretization.TopologyEpoch(
-        1, target_fv.geometry_id, target_fv.topology_id, "serial"
-    )
-    transition = remap.epoch_transition(
-        fv.cell_space, target_fv.cell_space, source_epoch, target_epoch
-    )
-    old_mesh = phx.lifecycle.CompositionEntry(
-        result,
-        entry_id="mesh",
-        role="topology",
-        owner_id="meshing",
-        structure_id=source_epoch.epoch_id,
-        revision_id=result.result_id,
-        semantics_id="represented-polyhedral-domain",
-    )
-    new_mesh = phx.lifecycle.CompositionEntry(
-        target,
-        entry_id="mesh",
-        role="topology",
-        owner_id="meshing",
-        structure_id=target_epoch.epoch_id,
-        revision_id=target.result_id,
-        semantics_id="represented-polyhedral-domain",
-    )
-    old_state = phx.lifecycle.CompositionEntry(
-        inventory,
-        entry_id="inventory",
-        role="physical-state",
-        owner_id="finite-volume",
-        structure_id=source_epoch.epoch_id,
-        revision_id="accepted",
-        semantics_id="cell-average",
-        dependencies=(old_mesh.binding("structure"),),
-    )
-    new_state = phx.lifecycle.CompositionEntry(
-        transferred,
-        entry_id="inventory",
-        role="physical-state",
-        owner_id="finite-volume",
-        structure_id=target_epoch.epoch_id,
-        revision_id="regenerated",
-        semantics_id="cell-average",
-        dependencies=(new_mesh.binding("structure"),),
-    )
-    old_history = phx.lifecycle.CompositionEntry(
-        0.9 * inventory,
-        entry_id="previous-inventory",
-        role="history",
-        owner_id="finite-volume",
-        structure_id=source_epoch.epoch_id,
-        revision_id="accepted-history",
-        semantics_id="cell-average",
-        dependencies=(old_mesh.binding("structure"),),
-    )
-    new_history = phx.lifecycle.CompositionEntry(
-        remap.apply(0.9 * inventory),
-        entry_id="previous-inventory",
-        role="history",
-        owner_id="finite-volume",
-        structure_id=target_epoch.epoch_id,
-        revision_id="regenerated-history",
-        semantics_id="cell-average",
-        dependencies=(new_mesh.binding("structure"),),
-    )
-    composition = phx.lifecycle.Composition(
-        (old_mesh, old_state, old_history), boundary_id="accepted-step"
-    )
-    receipt = phx.lifecycle.commit_composition_rebind(
-        phx.lifecycle.CompositionRebind(
-            composition,
-            reprepare=(new_mesh,),
-            transports=(
-                transition.composition_transport(old_state, new_state),
-                transition.composition_transport(old_history, new_history),
-            ),
-        ),
-        accepted_boundary=True,
-    )
-    if not receipt.published:
-        raise RuntimeError("Conservative physical/history rebind failed")
     target_centers = np.asarray(target_fv.face_centers, dtype=np.float64)
     target_faces = np.flatnonzero(np.asarray(target_fv.neighbor_cells) < 0)
     target_boundary = HybridDiffusionBoundary(
@@ -579,7 +292,7 @@ def main() -> None:
                 "adaptation_status": adaptation.status.value,
                 "target_topology_id": target.mesh.topology_id,
                 "target_source_revision": target_revision,
-                "common_refinement_id": common.refinement_id,
+                "common_refinement_id": common_refinement_id,
                 "inventory_before": before,
                 "inventory_after": after,
                 "rebind_id": receipt.receipt_id,
@@ -588,6 +301,349 @@ def main() -> None:
             indent=2,
         )
     )
+
+
+def _generate_initial_polyhedra(
+    source_id: str, revision: str
+) -> tuple[
+    NativePlcSource,
+    PiecewiseLinearComplex,
+    tuple[RegionSeed, ...],
+    phx.meshing.NativeMeshingPlan,
+    phx.meshing.CellMeshingResult,
+]:
+    complex_ = material_domain(source_id)
+    source = NativePlcSource(complex_, source_id, revision)
+    scope = MeshingScope(
+        source.source_id,
+        source.source_revision,
+        MeshingEntityKind.GEOMETRY,
+        2,
+        source.scope_entity_set_id(2),
+        source.scope_entity_ids(2),
+    )
+    controls = tuple(
+        RegionControl(
+            MeshingScope(
+                source.source_id,
+                source.source_revision,
+                MeshingEntityKind.GEOMETRY,
+                3,
+                source.scope_entity_set_id(3),
+                np.asarray((complex_.region_entity_ids[i],), dtype=np.int64),
+            ),
+            name,
+            f"{name}-material",
+            RegionRole.SOLID,
+        )
+        for i, name in enumerate(complex_.region_ids)
+    )
+    seeds = (
+        RegionSeed(
+            np.asarray((0.5, 0.5, 0.5), dtype=np.float64),
+            "left",
+            "left-material",
+            RegionRole.SOLID,
+        ),
+        RegionSeed(
+            np.asarray((1.5, 0.5, 0.5), dtype=np.float64),
+            "right",
+            "right-material",
+            RegionRole.SOLID,
+        ),
+    )
+    spec = VolumeMeshingSpec(
+        CellMeshingTarget(3, 3, CellFamilyPolicy(required=("polyhedron",))),
+        scope,
+        VolumeFillStrategy.POLYHEDRAL,
+        size_controls=(
+            UniformSizeControl(scope, 10.0, strength=SizeControlStrength.SOFT),
+        ),
+        region_controls=controls,
+        region_seeds=seeds,
+    )
+    options = NativeMeshingOptions("plc_restricted_power")
+    plan = NativeMeshingProvider(options).plan(
+        source, spec, coordinate_contract=phx.SpatialCoordinateContract.si()
+    )
+    if plan.route != "plc_restricted_power":
+        raise RuntimeError(f"Unexpected route {plan.route}")
+    result = plan.execute(prove=True)
+    if not result.audit.passed:
+        raise RuntimeError("Native source certification failed")
+    return source, complex_, seeds, plan, result
+
+
+def _check_initial_material_inventory(
+    result: phx.meshing.CellMeshingResult,
+) -> tuple[dict[str, float], np.ndarray, np.ndarray, tuple[str, ...]]:
+    certification = result.certification
+    if certification is None or not certification.passed:
+        raise RuntimeError("Native source certification failed")
+    connectivity = result.mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity) or {
+        b.cell_kind for b in result.mesh.blocks if b.cell_count
+    } != {"polyhedron"}:
+        raise RuntimeError("Native result is not polyhedral")
+    coverage = certification.coverage
+    if coverage is None:
+        raise RuntimeError("Missing material coverage certificate")
+    measures = dict(
+        zip(coverage.region_ids, coverage.achieved_region_measures, strict=True)
+    )
+    if set(measures) != {"left", "right"}:
+        raise RuntimeError(f"Material coverage mismatch: {measures}")
+    measured_volumes: dict[str, float] = {}
+    for region, expected in (("left", 2.0), ("right", 1.0)):
+        measure = measures[region]
+        if measure is None or abs(float(measure) - expected) > 1e-10:
+            raise RuntimeError(f"Material coverage mismatch: {measures}")
+        measured_volumes[region] = float(measure)
+    attribute = next((a for a in result.attributes if a.name == "power_site_index"), None)
+    cell_ids = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
+    if attribute is None or not np.array_equal(
+        np.asarray(attribute.scope.entity_ids, dtype=np.int64), np.sort(cell_ids)
+    ):
+        raise RuntimeError("Missing cell-aligned power-site ownership")
+    indices = np.asarray(attribute.values, dtype=np.int64)
+    site_ids = tuple(
+        label.name.removeprefix("power-site:")
+        for label in result.labels
+        if label.name.startswith("power-site:")
+    )
+    if indices.shape != cell_ids.shape or len(set(indices.tolist())) != len(site_ids):
+        raise RuntimeError("Generated power-site ownership is incomplete")
+    return measured_volumes, cell_ids, indices, site_ids
+
+
+def _regenerate_authored_sites(
+    source_id: str,
+    revision: str,
+    complex_: PiecewiseLinearComplex,
+    seeds: tuple[RegionSeed, ...],
+    result: phx.meshing.CellMeshingResult,
+) -> tuple[str, phx.meshing.MeshAdaptationResult]:
+    target_sites = np.asarray(((0.5, 0.25, 0.5), (0.5, 1.75, 0.5)), dtype=np.float64)
+    target_ids = tuple(f"{source_id}:regenerated-site:{i}" for i in range(2))
+    target_revision = phx.NumericRevision(
+        phx.SemanticProvenance(
+            {
+                "complex": complex_.complex_id,
+                "coordinate_unit": "meter",
+                "parent_source": revision,
+                "operation": "regenerate-authored-sites",
+            }
+        ),
+        {"sites": target_sites},
+    ).revision_id
+    successor = NativePolyhedralSource(
+        complex_,
+        source_id,
+        target_revision,
+        sites=target_sites,
+        weights=np.zeros(len(target_sites), dtype=np.float64),
+        site_ids=target_ids,
+    )
+    successor_scope = MeshingScope(
+        successor.source_id,
+        successor.source_revision,
+        MeshingEntityKind.GEOMETRY,
+        2,
+        successor.scope_entity_set_id(2),
+        successor.scope_entity_ids(2),
+    )
+    successor_controls = tuple(
+        RegionControl(
+            MeshingScope(
+                successor.source_id,
+                successor.source_revision,
+                MeshingEntityKind.GEOMETRY,
+                3,
+                successor.scope_entity_set_id(3),
+                np.asarray((complex_.region_entity_ids[i],), dtype=np.int64),
+            ),
+            name,
+            f"{name}-material",
+            RegionRole.SOLID,
+        )
+        for i, name in enumerate(complex_.region_ids)
+    )
+    successor_spec = VolumeMeshingSpec(
+        CellMeshingTarget(3, 3, CellFamilyPolicy(required=("polyhedron",))),
+        successor_scope,
+        VolumeFillStrategy.POLYHEDRAL,
+        size_controls=(
+            UniformSizeControl(successor_scope, 10.0, strength=SizeControlStrength.SOFT),
+        ),
+        region_controls=successor_controls,
+        region_seeds=seeds,
+    )
+    request = PolyhedralAdaptationRequest(
+        PolyhedralAdaptationOperation.REGENERATE,
+        regeneration_source=successor,
+        volume_specification=successor_spec,
+        schedule=NativePolyhedralSchedule(),
+        frame_id=result.coordinate_contract.spatial_id,
+    )
+    adaptation = phx.meshing.execute_mesh_adaptation(
+        phx.meshing.prepare_mesh_adaptation(
+            result,
+            request,
+            policy=phx.meshing.MeshAdaptationPolicy(
+                phx.meshing.MeshAdaptationRoute.NATIVE_POLYHEDRAL
+            ),
+        )
+    )
+    target = adaptation.target
+    if (
+        target.mesh.topology_id == result.mesh.topology_id
+        or target.certification is None
+        or not target.certification.passed
+    ):
+        raise RuntimeError("Regeneration did not publish a certified successor")
+    return target_revision, adaptation
+
+
+def _remap_and_rebind_inventory(
+    result: phx.meshing.CellMeshingResult,
+    target: phx.meshing.CellMeshingResult,
+    target_connectivity: PolyhedralConnectivity,
+    fv: phx.discretization.UnstructuredFiniteVolumeDiscretization,
+    cell_ids: np.ndarray,
+) -> tuple[
+    phx.discretization.UnstructuredFiniteVolumeDiscretization,
+    float,
+    str,
+    float,
+    float,
+    "phx.lifecycle.CompositionRebindReceipt",
+]:
+    common = phx.geometry.prepare_common_refinement(result.mesh, target.mesh)
+    if common.status is not phx.geometry.CommonRefinementStatus.SUCCESS:
+        raise RuntimeError(f"Common refinement failed: {common.status}")
+    target_fv = UnstructuredFiniteVolumePlan.from_cell_mesh(target.mesh).prepare()
+    face_offsets = np.asarray(target_connectivity.cell_face_offsets, dtype=np.int64)
+    face_rows = np.asarray(target_connectivity.cell_face_values, dtype=np.int64)
+    normals = np.asarray(target_fv.area_vectors, dtype=np.float64)
+    rank_margin = min(
+        float(
+            np.linalg.svd(
+                normals[face_rows[start:stop]] / float(target_fv.cell_volumes[cell]),
+                compute_uv=False,
+            )[-1]
+        )
+        for cell, (start, stop) in enumerate(
+            zip(face_offsets[:-1], face_offsets[1:], strict=True)
+        )
+    )
+    if rank_margin <= 0.0:
+        raise RuntimeError("Regenerated FV face-normal rank is deficient.")
+    remap = phx.discretization.UnstructuredConservativeRemapPlan(
+        fv,
+        target_fv,
+        common.target_offsets,
+        common.source_cells,
+        common.volumes,
+        method="common-refinement",
+        provenance=common.refinement_id,
+    )
+    inventory = np.zeros(len(cell_ids), dtype=np.float64)
+    for zone in result.zones:
+        if zone.name in ("left", "right"):
+            inventory[
+                np.isin(cell_ids, np.asarray(zone.scope.entity_ids, dtype=np.int64))
+            ] = 2.0 if zone.name == "left" else 5.0
+    if np.any(inventory == 0.0):
+        raise RuntimeError("Source material zones do not cover the FV inventory")
+    transferred = np.asarray(remap.apply(inventory), dtype=np.float64)
+    before = float(np.dot(inventory, np.asarray(common.source_measures)))
+    after = float(np.dot(transferred, np.asarray(common.target_measures)))
+    if abs(before - after) > 1e-10:
+        raise RuntimeError("Regeneration changed material inventory")
+    source_epoch = phx.discretization.TopologyEpoch(
+        0, fv.geometry_id, fv.topology_id, "serial"
+    )
+    target_epoch = phx.discretization.TopologyEpoch(
+        1, target_fv.geometry_id, target_fv.topology_id, "serial"
+    )
+    transition = remap.epoch_transition(
+        fv.field_spaces[0], target_fv.field_spaces[0], source_epoch, target_epoch
+    )
+    old_mesh = phx.lifecycle.CompositionEntry(
+        result,
+        entry_id="mesh",
+        role="topology",
+        owner_id="meshing",
+        structure_id=source_epoch.epoch_id,
+        revision_id=result.result_id,
+        semantics_id="represented-polyhedral-domain",
+    )
+    new_mesh = phx.lifecycle.CompositionEntry(
+        target,
+        entry_id="mesh",
+        role="topology",
+        owner_id="meshing",
+        structure_id=target_epoch.epoch_id,
+        revision_id=target.result_id,
+        semantics_id="represented-polyhedral-domain",
+    )
+    old_state = phx.lifecycle.CompositionEntry(
+        inventory,
+        entry_id="inventory",
+        role="physical-state",
+        owner_id="finite-volume",
+        structure_id=source_epoch.epoch_id,
+        revision_id="accepted",
+        semantics_id="cell-average",
+        dependencies=(old_mesh.binding("structure"),),
+    )
+    new_state = phx.lifecycle.CompositionEntry(
+        transferred,
+        entry_id="inventory",
+        role="physical-state",
+        owner_id="finite-volume",
+        structure_id=target_epoch.epoch_id,
+        revision_id="regenerated",
+        semantics_id="cell-average",
+        dependencies=(new_mesh.binding("structure"),),
+    )
+    old_history = phx.lifecycle.CompositionEntry(
+        0.9 * inventory,
+        entry_id="previous-inventory",
+        role="history",
+        owner_id="finite-volume",
+        structure_id=source_epoch.epoch_id,
+        revision_id="accepted-history",
+        semantics_id="cell-average",
+        dependencies=(old_mesh.binding("structure"),),
+    )
+    new_history = phx.lifecycle.CompositionEntry(
+        remap.apply(0.9 * inventory),
+        entry_id="previous-inventory",
+        role="history",
+        owner_id="finite-volume",
+        structure_id=target_epoch.epoch_id,
+        revision_id="regenerated-history",
+        semantics_id="cell-average",
+        dependencies=(new_mesh.binding("structure"),),
+    )
+    composition = phx.lifecycle.Composition(
+        (old_mesh, old_state, old_history), boundary_id="accepted-step"
+    )
+    receipt = phx.lifecycle.commit_composition_rebind(
+        phx.lifecycle.CompositionRebind(
+            composition,
+            reprepare=(new_mesh,),
+            transports=(
+                transition.composition_transport(old_state, new_state),
+                transition.composition_transport(old_history, new_history),
+            ),
+        ),
+        accepted_boundary=True,
+    )
+    if not receipt.published:
+        raise RuntimeError("Conservative physical/history rebind failed")
+    return target_fv, rank_margin, common.refinement_id, before, after, receipt
 
 
 if __name__ == "__main__":

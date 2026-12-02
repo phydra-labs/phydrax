@@ -99,7 +99,7 @@ def _solve_transformed_neutral(
     )
 
 
-def test_diffrax_delay_neutral_scenario_1() -> None:
+def test_neutral_scalar_uses_exact_prehistory_and_native_dense_derivative() -> None:
     problem = _smooth_neutral_problem(jnp.asarray([1.0]))
     solution = _solve_smooth(problem, dense=True, rtol=1e-9, atol=1e-11)
     exact = jnp.exp(0.35 * solution.times)
@@ -115,6 +115,9 @@ def test_diffrax_delay_neutral_scenario_1() -> None:
     )
     assert bool(problem.initial_derivative_compatible)
     assert solution.metadata["delay_mode"] == "declared-neutral"
+
+
+def test_neutral_matrix_state_preserves_shape_and_manufactured_solution() -> None:
     base = jnp.asarray([[1.0, -0.5], [0.25, 2.0]])
     problem = _smooth_neutral_problem(base, t1=0.9)
     solution = _solve_smooth(problem, rtol=2e-9, atol=2e-11)
@@ -122,6 +125,9 @@ def test_diffrax_delay_neutral_scenario_1() -> None:
 
     assert solution.states.shape == expected.shape
     assert jnp.allclose(solution.states, expected, rtol=4e-7, atol=4e-8)
+
+
+def test_neutral_implicit_euler_supports_fixed_causal_steps() -> None:
     problem = _smooth_neutral_problem(jnp.asarray([1.0]), t1=0.8)
     solver = dfx.ImplicitEuler(
         root_finder=optx.Newton(rtol=1e-10, atol=1e-10),
@@ -141,6 +147,9 @@ def test_diffrax_delay_neutral_scenario_1() -> None:
         rtol=8e-3,
         atol=8e-4,
     )
+
+
+def test_derivative_delay_requires_explicit_history_derivative() -> None:
     with pytest.raises(ValueError, match="history_derivative is required"):
         phx.solver.DelayDifferentialProblem(
             lambda time, state, memory, args: memory["velocity"],
@@ -154,6 +163,9 @@ def test_diffrax_delay_neutral_scenario_1() -> None:
             t0=0.0,
             t1=1.0,
         )
+
+
+def test_stochastic_neutral_problem_is_rejected_before_execution() -> None:
     derivative_term = phx.solver.DerivativeDelay(
         "velocity",
         phx.solver.ConstantDelay("lag", 0.5),
@@ -275,7 +287,7 @@ def test_neutral_solution_gradient_flows_through_native_derivative_history() -> 
     assert jnp.allclose(jax.grad(terminal)(amplitude), expected_gradient, rtol=2e-5)
 
 
-def test_diffrax_delay_neutral_scenario_2() -> None:
+def test_nontrivial_manifold_neutral_term_uses_geometry_transport() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     problem = phx.solver.DelayDifferentialProblem(
         lambda time, state, memory, args: memory["velocity"],
@@ -293,6 +305,9 @@ def test_diffrax_delay_neutral_scenario_2() -> None:
     )
     assert problem.neutral
     assert jnp.allclose(problem.initial_right_derivative, jnp.zeros((2, 2)))
+
+
+def test_manifold_neutral_transport_must_return_current_state_tangent() -> None:
     geometry = phx.metrix.SpecialOrthogonalStateGeometry(2)
     with pytest.raises(
         (ValueError, eqx.EquinoxRuntimeError),
@@ -313,6 +328,9 @@ def test_diffrax_delay_neutral_scenario_2() -> None:
             history_derivative=lambda time, args: jnp.zeros((2, 2)),
             state_geometry=geometry,
         )
+
+
+def test_trivial_geometry_does_not_require_neutral_transport() -> None:
     problem = phx.solver.DelayDifferentialProblem(
         lambda time, state, memory, args: memory["velocity"],
         lambda time, args: jnp.asarray([jnp.exp(time)]),
@@ -330,7 +348,7 @@ def test_diffrax_delay_neutral_scenario_2() -> None:
     assert problem.neutral
 
 
-def test_diffrax_delay_neutral_scenario_3() -> None:
+def test_state_dependent_neutral_jump_roots_propagate_to_the_solve_horizon() -> None:
     factor = 0.5
     final_time = 2.6
     first_root = 1.0 / 0.9
@@ -368,6 +386,9 @@ def test_diffrax_delay_neutral_scenario_3() -> None:
     assert solution.stats["state_dependent_tracking"] == "high-order-dynamic-roots"
     assert int(solution.stats["num_dynamic_discontinuity_roots"]) == 2
     assert int(solution.stats["num_internal_discontinuity_restarts"]) >= 2
+
+
+def test_transformed_neutral_manufactured_solution_and_recovery_provenance() -> None:
     for endpoint_weight in [0.0, 0.15]:
         problem = _transformed_neutral_problem(
             endpoint_weight=endpoint_weight,
@@ -388,6 +409,9 @@ def test_diffrax_delay_neutral_scenario_3() -> None:
         assert solution.stats["neutral_recovery_mode"] == expected_mode
         assert solution.metadata["delay_mode"] == "transformed-neutral"
         assert solution.resolved_method == "Euler:transformed-neutral-method-of-steps"
+
+
+def test_transformed_neutral_full_rolling_and_segmented_execution_agree() -> None:
     problem = _transformed_neutral_problem(endpoint_weight=0.15, t1=1.2)
     whole = _solve_transformed_neutral(problem, 0.05, dense=True)
     rolling = _solve_transformed_neutral(
@@ -412,6 +436,9 @@ def test_diffrax_delay_neutral_scenario_3() -> None:
     assert segmented.stats["neutral_recovery_mode"] == "implicit-root"
     assert segmented.metadata["delay_mode"] == "segmented-transformed-neutral"
     assert int(segmented.stats["num_segments"]) > 1
+
+
+def test_transformed_neutral_nonconvergent_endpoint_recovery_raises() -> None:
     problem = phx.solver.NeutralDelayProblem(
         lambda time, memory, args: jnp.zeros((1,)),
         lambda time, state, memory, args: jnp.ones((1,)),
@@ -433,6 +460,9 @@ def test_diffrax_delay_neutral_scenario_3() -> None:
             dt0=0.1,
             max_steps=4,
         )
+
+
+def test_transformed_neutral_rejects_unsupported_solver_and_geometry() -> None:
     problem = _transformed_neutral_problem()
     with pytest.raises(ValueError, match="requires diffrax.Euler"):
         phx.solver.solve_diffrax_delay(

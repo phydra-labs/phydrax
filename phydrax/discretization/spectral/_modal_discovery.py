@@ -7,6 +7,7 @@ from typing import Any, Literal
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 from jax.typing import ArrayLike
 
@@ -47,30 +48,39 @@ class ModalSupportDiscoveryPlan(StrictModule, NonTrainableState):
             raise ValueError("Modal support capacity lies outside the candidate layout.")
         if method not in ("top_energy", "omp"):
             raise ValueError("Unknown modal discovery method.")
-        conjugates = (
-            None
-            if conjugate_indices is None
-            else jnp.asarray(conjugate_indices, dtype=jnp.int32).reshape((-1,))
-        )
+        conjugates = None
         signs = (
             None
             if conjugate_signs is None
             else jnp.asarray(conjugate_signs).reshape((-1,))
         )
-        if conjugates is not None:
-            if conjugates.shape != (size,) or bool(
-                jnp.any((conjugates < 0) | (conjugates >= size))
+        if conjugate_indices is not None:
+            source = np.asarray(conjugate_indices).ravel()
+            if not np.issubdtype(source.dtype, np.integer):
+                raise TypeError("conjugate_indices must contain integers.")
+            if (
+                source.shape != (size,)
+                or np.any(source < 0)
+                or np.any(source >= size)
+                or np.any(source > np.iinfo(np.int32).max)
             ):
                 raise ValueError("conjugate_indices must map every finite candidate.")
-            if bool(jnp.any(conjugates[conjugates] != jnp.arange(size))):
+            if not np.array_equal(source[source], np.arange(size)):
                 raise ValueError("conjugate_indices must be an involution.")
+            conjugates = jnp.asarray(source, dtype=jnp.int32)
             if signs is None:
                 signs = jnp.ones((size,), dtype=jnp.float64)
             if signs.shape != (size,):
                 raise ValueError("conjugate_signs must match candidate capacity.")
+            if not bool(jnp.all(jnp.isfinite(signs))):
+                raise ValueError("conjugate_signs must be finite.")
         elif signs is not None:
             raise ValueError("conjugate_signs require conjugate_indices.")
-        if int(omp_iterations) <= 0 or float(omp_step_size) <= 0.0:
+        if (
+            int(omp_iterations) <= 0
+            or not np.isfinite(omp_step_size)
+            or float(omp_step_size) <= 0.0
+        ):
             raise ValueError("OMP fixed-work policy values must be positive.")
         self.candidate_layout = candidate_layout
         self.conjugate_indices = conjugates
@@ -134,32 +144,38 @@ def discover_modal_support(
         target = jnp.asarray(observations)
         if matrix.ndim != 2 or matrix.shape[1] != flat.shape[-2]:
             raise ValueError("OMP measurement width must match candidate modes.")
-        if target.shape[-2] != matrix.shape[0]:
+        if target.ndim < 2 or target.shape[-2] != matrix.shape[0]:
             raise ValueError("OMP observations must carry measurement and channel axes.")
         estimate = jnp.zeros(
             target.shape[:-2] + (matrix.shape[1], target.shape[-1]),
-            dtype=jnp.result_type(matrix.dtype, target.dtype),
+            dtype=jnp.result_type(matrix.dtype, target.dtype, 0.0),
         )
         selected_mask = jnp.zeros((matrix.shape[1],), dtype=jnp.bool_)
         selected_count = jnp.asarray(0, dtype=jnp.int32)
-        selection_steps = plan.capacity
-        if plan.conjugate_indices is not None:
-            mode_indices = jnp.arange(matrix.shape[1], dtype=jnp.int32)
-            self_conjugate = plan.conjugate_indices == mode_indices
-            orbit_sizes = jnp.where(self_conjugate, 1, 2)
-        for _ in range(selection_steps):
+        partners = plan.conjugate_indices
+        self_conjugate = (
+            None
+            if partners is None
+            else partners == jnp.arange(matrix.shape[1], dtype=jnp.int32)
+        )
+        type Selection = tuple[Array, Array, Array]
+
+        def select_mode(_: int, state: Selection) -> Selection:
+            estimate, selected_mask, selected_count = state
             residual = target - contract("mn,...nc->...mc", matrix, estimate)
             correlation = jnp.sum(
                 jnp.abs(contract("mn,...mc->...nc", jnp.conj(matrix), residual)) ** 2,
                 axis=tuple(range(residual.ndim - 2)) + (-1,),
             )
-            if plan.conjugate_indices is None:
+            if partners is None or self_conjugate is None:
                 eligible = ~selected_mask
+                orbit_sizes = jnp.ones_like(selected_mask, dtype=jnp.int32)
             else:
+                orbit_sizes = jnp.where(self_conjugate, jnp.int32(1), jnp.int32(2))
                 correlation = jnp.where(
                     self_conjugate,
                     correlation,
-                    correlation + correlation[plan.conjugate_indices],
+                    correlation + correlation[partners],
                 )
                 eligible = (~selected_mask) & (
                     selected_count + orbit_sizes <= plan.capacity
@@ -168,27 +184,41 @@ def discover_modal_support(
             chosen = jnp.argmax(jnp.where(eligible, correlation, -jnp.inf))
             updated_mask = selected_mask.at[chosen].set(True)
             chosen_size = jnp.asarray(1, dtype=jnp.int32)
-            if plan.conjugate_indices is not None:
-                updated_mask = updated_mask.at[plan.conjugate_indices[chosen]].set(True)
+            if partners is not None:
+                updated_mask = updated_mask.at[partners[chosen]].set(True)
                 chosen_size = orbit_sizes[chosen]
             selected_mask = jnp.where(has_candidate, updated_mask, selected_mask)
             selected_count = selected_count + jnp.where(has_candidate, chosen_size, 0)
-            for _ in range(plan.omp_iterations):
+
+            def update_estimate(_: int, estimate: Array) -> Array:
                 residual = contract("mn,...nc->...mc", matrix, estimate) - target
                 gradient = contract(
                     "mn,...mc->...nc",
                     jnp.conj(matrix),
                     residual,
                 )
-                estimate = estimate - plan.omp_step_size * jnp.where(
+                return estimate - plan.omp_step_size * jnp.where(
                     selected_mask.reshape(
                         (1,) * (estimate.ndim - 2) + (estimate.shape[-2], 1)
                     ),
                     gradient,
                     0.0,
                 )
+
+            return (
+                jax.lax.fori_loop(0, plan.omp_iterations, update_estimate, estimate),
+                selected_mask,
+                selected_count,
+            )
+
+        estimate, _, _ = jax.lax.fori_loop(
+            0, plan.capacity, select_mode, (estimate, selected_mask, selected_count)
+        )
         if plan.conjugate_indices is not None:
-            assert plan.conjugate_signs is not None
+            if plan.conjugate_signs is None:
+                raise ValueError(
+                    "Conjugate discovery requires an admitted sign per mode."
+                )
             mirrored = plan.conjugate_signs.reshape(
                 (1,) * (estimate.ndim - 2) + (estimate.shape[-2], 1)
             ) * jnp.conj(estimate[..., plan.conjugate_indices, :])
@@ -206,18 +236,27 @@ def discover_modal_support(
             energy,
             energy + energy[plan.conjugate_indices],
         )
-        order = tuple(jax.device_get(jnp.argsort(-group_energy, stable=True)))
+        order, partners_host, positive = jax.device_get(
+            (
+                jnp.argsort(-group_energy, stable=True),
+                plan.conjugate_indices,
+                group_energy > 0.0,
+            )
+        )
+        seen = np.zeros(group_energy.size, dtype=np.bool_)
         selected_host: list[int] = []
         active_host: list[bool] = []
         for candidate in order:
-            partner = int(jax.device_get(plan.conjugate_indices[candidate]))
+            partner = partners_host[candidate]
             group = (candidate,) if partner == candidate else (candidate, partner)
-            if any(value in selected_host for value in group):
+            if seen[candidate]:
                 continue
             if len(selected_host) + len(group) > plan.capacity:
                 continue
+            for member in group:
+                seen[member] = True
             selected_host.extend(group)
-            group_active = bool(jax.device_get(group_energy[candidate] > 0.0))
+            group_active = bool(positive[candidate])
             active_host.extend((group_active,) * len(group))
             if len(selected_host) == plan.capacity:
                 break
@@ -353,21 +392,39 @@ class MissingModeRecoveryProblem(StrictModule):
     ) -> None:
         matrix = jnp.asarray(measurement)
         values = jnp.asarray(observations)
-        if matrix.ndim != 2 or values.shape[-1] != matrix.shape[0]:
+        if matrix.ndim != 2 or values.ndim < 1 or values.shape[-1] != matrix.shape[0]:
             raise ValueError("Measurement operator and observations are incompatible.")
         if matrix.shape[1] <= matrix.shape[0] and bool(
             jnp.all(matrix == jnp.eye(*matrix.shape, dtype=matrix.dtype))
         ):
             raise ValueError("A diagonal coefficient mask cannot identify missing modes.")
+        if (held_out_measurement is None) != (held_out_observations is None):
+            raise ValueError(
+                "Holdout measurement and observations must be supplied together."
+            )
+        holdout = (
+            None if held_out_measurement is None else jnp.asarray(held_out_measurement)
+        )
+        observed = (
+            None if held_out_observations is None else jnp.asarray(held_out_observations)
+        )
+        if (
+            holdout is not None
+            and observed is not None
+            and (
+                holdout.ndim != 2
+                or holdout.shape[1] != matrix.shape[1]
+                or observed.shape != values.shape[:-1] + (holdout.shape[0],)
+            )
+        ):
+            raise ValueError(
+                "Holdout measurement and observations must match the declared coefficient and case axes."
+            )
         self.measurement = matrix
         self.observations = values
         self.candidate_layout = candidate_layout
-        self.held_out_measurement = (
-            None if held_out_measurement is None else jnp.asarray(held_out_measurement)
-        )
-        self.held_out_observations = (
-            None if held_out_observations is None else jnp.asarray(held_out_observations)
-        )
+        self.held_out_measurement = holdout
+        self.held_out_observations = observed
 
 
 class MissingModeRecoveryResult(StrictModule):
@@ -392,7 +449,7 @@ def recover_missing_modes(
     target = problem.observations
     initial = jnp.zeros(
         target.shape[:-1] + (matrix.shape[1],),
-        dtype=jnp.result_type(matrix.dtype, target.dtype),
+        dtype=jnp.result_type(matrix.dtype, target.dtype, 0.0),
     )
 
     def step(_: int, coefficients: Array) -> Array:
@@ -412,16 +469,18 @@ def recover_missing_modes(
     data_residual = jnp.sqrt(jnp.sum(jnp.abs(residual) ** 2, axis=-1))
     regularizer = selected.regularization * jnp.sum(jnp.abs(coefficients) ** 2, axis=-1)
     kkt = jnp.sqrt(jnp.sum(jnp.abs(gradient) ** 2, axis=-1))
+    valid = jnp.isfinite(data_residual) & jnp.isfinite(kkt) & jnp.isfinite(regularizer)
     if problem.held_out_measurement is None:
-        held_out = jnp.full(data_residual.shape, jnp.nan)
-    else:
-        assert problem.held_out_observations is not None
+        held_out = jnp.full_like(data_residual, jnp.nan)
+    elif problem.held_out_observations is not None:
         held = (
             contract("mn,...n->...m", problem.held_out_measurement, coefficients)
             - problem.held_out_observations
         )
         held_out = jnp.sqrt(jnp.sum(jnp.abs(held) ** 2, axis=-1))
-    valid = jnp.isfinite(data_residual) & jnp.isfinite(kkt)
+        valid = valid & jnp.isfinite(held_out)
+    else:
+        raise ValueError("Missing held-out observations for the prepared measurement.")
     return MissingModeRecoveryResult(
         coefficients,
         data_residual,

@@ -51,7 +51,7 @@ def _taylor_green(discretization: Any) -> Any:
     )
 
 
-def test_mac_incompressible_scenario_1() -> None:
+def test_mac_compiler_projects_packs_and_diagnoses_physical_velocity() -> None:
     discretization, operators, compiled = _compiled()
     velocity = _taylor_green(discretization)
     state = compiled.project_state(velocity)
@@ -72,6 +72,9 @@ def test_mac_incompressible_scenario_1() -> None:
     np.testing.assert_allclose(
         operators.velocity_space.flatten(physical), state, atol=2e-10
     )
+
+
+def test_mac_compiler_advances_one_projected_ssprk_step() -> None:
     discretization, operators, compiled = _compiled()
     state = compiled.project_state(_taylor_green(discretization))
     method = phx.solver.SSPRK33FixedStepMethod(compiled)
@@ -88,6 +91,9 @@ def test_mac_incompressible_scenario_1() -> None:
     assert result.successful
     assert jnp.linalg.norm(operators.divergence(velocity)) < 2e-9
     assert jnp.linalg.norm(result.accepted_state - state) > 0.0
+
+
+def test_mac_compiler_rejects_nonunit_density_projection() -> None:
     discretization, operators, compiled = _compiled()
     projection = phx.solver.MACPressureProjectionPlan(operators, density=2.0)
 
@@ -101,6 +107,9 @@ def test_mac_incompressible_scenario_1() -> None:
         compiled.project_state(_taylor_green(discretization)).shape
         == compiled.state_shape
     )
+
+
+def test_bounded_mac_compiler_preserves_exact_couette_equilibrium() -> None:
     count = 8
     grid = phx.discretization.TensorGridPlan(
         (

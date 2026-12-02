@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import NamedTuple
 
 import jax.numpy as jnp
 import jax.random as jr
@@ -17,7 +17,10 @@ from phydrax.applications.cardiovascular._execution import (
     CardiovascularExecutionManifest,
     CardiovascularSerialExecution,
 )
-from phydrax.applications.cardiovascular._quantities import cardiovascular_quantity
+from phydrax.applications.cardiovascular._quantities import (
+    cardiovascular_quantity,
+    CardiovascularQuantitySpec,
+)
 from phydrax.applications.cardiovascular.circulation._components import (
     PressureSource,
     Resistance,
@@ -62,6 +65,7 @@ from phydrax.applications.cardiovascular.personalization._cohorts import (
     DeidentifiedCohortIdentity,
     OODSplitPolicy,
     prepare_learning_cohort,
+    PreparedLearningCohort,
     SiteSplitPolicy,
     split_cardiovascular_cohort,
     SubjectSplitPolicy,
@@ -91,6 +95,7 @@ from phydrax.applications.cardiovascular.personalization._surrogates import (
     FixedTopologyReferenceGeometry,
     GenerativeGeometryCandidate,
     GeometryCandidateStatus,
+    GeometryQualificationEvidence,
     GeometryQualificationPolicy,
     propose_cardiac_surrogate,
     qualify_generative_geometry,
@@ -195,7 +200,7 @@ def _cohort_cases() -> tuple[CardiovascularTruthCase, ...]:
     return (*complete, invalid)
 
 
-def test_cardiovascular_learning_scenario_1() -> None:
+def test_fixed_topology_cohort_split_and_preprocessing_are_leakage_safe() -> None:
     cases = _cohort_cases()
     batched = batch_fixed_topology_cohort(cases)
 
@@ -269,6 +274,9 @@ def test_cardiovascular_learning_scenario_1() -> None:
             "deidentification-policy",
             "deidentification-receipt-phi",
         )
+
+
+def test_canonical_random_field_has_covariance_and_exact_replay() -> None:
     coordinates = CanonicalCardiacCoordinates(
         jnp.asarray(
             [
@@ -312,7 +320,11 @@ def test_cardiovascular_learning_scenario_1() -> None:
     assert jnp.allclose(field.covariance.matrix, field.covariance.matrix.T)
 
 
-def _qualified_geometry() -> Any:
+def _qualified_geometry() -> tuple[
+    FixedTopologyReferenceGeometry,
+    GenerativeGeometryCandidate,
+    GeometryQualificationEvidence,
+]:
     reference = FixedTopologyReferenceGeometry(
         jnp.asarray(
             [
@@ -346,9 +358,17 @@ def _qualified_geometry() -> Any:
     return reference, candidate, evidence
 
 
-def test_calibrated_surrogate_refuses_ood_and_native_reanalysis_is_only_authority() -> (
-    None
-):
+class _CardiacSurrogateInputs(NamedTuple):
+    cohort: PreparedLearningCohort
+    split: CardiovascularCohortSplit
+    calibration: CardiacSurrogateCalibration
+    case: CardiovascularTruthCase
+    quantity: CardiovascularQuantitySpec
+    manifest: CardiacSurrogateProposalManifest
+
+
+@pytest.fixture(scope="module")
+def cardiac_surrogate_inputs() -> _CardiacSurrogateInputs:
     cases = _cohort_cases()
     split = split_cardiovascular_cohort(
         cases, OODSplitPolicy(("rare-geometry",), seed=19)
@@ -366,15 +386,6 @@ def test_calibrated_surrogate_refuses_ood_and_native_reanalysis_is_only_authorit
         prepared,
         alpha=0.5,
     )
-    assert calibration.calibration_case_ids == split.calibration_ids
-    with pytest.raises(ValueError, match="exactly match"):
-        CardiacSurrogateCalibration.fit(
-            jnp.zeros((calibration_count + 1, 3)),
-            jnp.ones((calibration_count + 1, 3)),
-            jnp.ones((calibration_count + 1, 3)),
-            prepared,
-            alpha=0.5,
-        )
     quantity = cardiovascular_quantity("pressure")
     manifest = CardiacSurrogateProposalManifest(
         "trained-operator-artifact",
@@ -389,7 +400,29 @@ def test_calibrated_surrogate_refuses_ood_and_native_reanalysis_is_only_authorit
     )
     case_by_id = {case.case_id: case for case in cases}
     supported_case = case_by_id[split.train_ids[0]]
-    reference, geometry, geometry_evidence = _qualified_geometry()
+    return _CardiacSurrogateInputs(
+        prepared, split, calibration, supported_case, quantity, manifest
+    )
+
+
+def test_cardiac_surrogate_calibration_requires_exact_split_membership(
+    cardiac_surrogate_inputs: _CardiacSurrogateInputs,
+) -> None:
+    prepared, split, calibration, _, _, _ = cardiac_surrogate_inputs
+    calibration_count = len(split.calibration_ids)
+    assert calibration.calibration_case_ids == split.calibration_ids
+    with pytest.raises(ValueError, match="exactly match"):
+        CardiacSurrogateCalibration.fit(
+            jnp.zeros((calibration_count + 1, 3)),
+            jnp.ones((calibration_count + 1, 3)),
+            jnp.ones((calibration_count + 1, 3)),
+            prepared,
+            alpha=0.5,
+        )
+
+
+def test_cardiac_geometry_qualification_refuses_inverted_elements() -> None:
+    reference, _, geometry_evidence = _qualified_geometry()
     assert geometry_evidence.status is GeometryCandidateStatus.QUALIFIED
     inverted = GenerativeGeometryCandidate(
         reference.coordinates_mm[jnp.asarray([0, 2, 1, 3])],
@@ -401,20 +434,13 @@ def test_calibrated_surrogate_refuses_ood_and_native_reanalysis_is_only_authorit
     )
     assert inverted_evidence.status is GeometryCandidateStatus.INVERTED_OR_DEGENERATE
 
-    proposal = propose_cardiac_surrogate(
-        manifest,
-        supported_case.parameters,
-        jnp.zeros((3,)),
-        jnp.full((3,), 0.2),
-        preprocessing,
-        calibration,
-        SurrogateRefusalPolicy(2.0),
-        topology_id="topology-fixed",
-        geometry_evidence=geometry_evidence,
-    )
-    assert proposal.status is SurrogateProposalStatus.QUALIFIED_FOR_REANALYSIS
-    assert not proposal.accepted
 
+def test_cardiac_surrogate_refuses_out_of_distribution_input(
+    cardiac_surrogate_inputs: _CardiacSurrogateInputs,
+) -> None:
+    prepared, _, calibration, _, _, manifest = cardiac_surrogate_inputs
+    preprocessing = prepared.features
+    _, _, geometry_evidence = _qualified_geometry()
     preflight = assess_surrogate_input(
         manifest,
         (("conductivity", 100.0), ("stiffness", 200.0)),
@@ -436,6 +462,29 @@ def test_calibrated_surrogate_refuses_ood_and_native_reanalysis_is_only_authorit
     )
     assert refused.status is SurrogateProposalStatus.OOD_REFUSAL
     assert not refused.accepted
+
+
+def test_cardiac_native_reanalysis_accepts_only_complete_native_receipts(
+    cardiac_surrogate_inputs: _CardiacSurrogateInputs,
+) -> None:
+    prepared, _, calibration, supported_case, quantity, manifest = (
+        cardiac_surrogate_inputs
+    )
+    preprocessing = prepared.features
+    _, geometry, geometry_evidence = _qualified_geometry()
+    proposal = propose_cardiac_surrogate(
+        manifest,
+        supported_case.parameters,
+        jnp.zeros((3,)),
+        jnp.full((3,), 0.2),
+        preprocessing,
+        calibration,
+        SurrogateRefusalPolicy(2.0),
+        topology_id="topology-fixed",
+        geometry_evidence=geometry_evidence,
+    )
+    assert proposal.status is SurrogateProposalStatus.QUALIFIED_FOR_REANALYSIS
+    assert not proposal.accepted
 
     plan = FullNativeReanalysisPlan(
         ElectrophysiologyReanalysisRoute("ep-native", "ep-mesh", "cell-model", 0.02),

@@ -14,7 +14,7 @@ import pytest
 import phydrax as phx
 
 
-def test_control_qp_mpc_scenario_1() -> None:
+def test_compiler_matches_finite_lqr_and_preserves_exact_primal_policy() -> None:
     horizon = 3
     dynamics = jnp.array([[[1.0]], [[0.9]], [[1.1]]])
     controls = jnp.ones((horizon, 1, 1))
@@ -92,6 +92,9 @@ def test_control_qp_mpc_scenario_1() -> None:
         qp_solution.qp_result.objective + 1.4,
         atol=1e-8,
     )
+
+
+def test_compiler_rejects_indefinite_joint_stage_costs() -> None:
     for control_cost, cross in [
         (jnp.array([[[-1.0]]]), None),
         (jnp.zeros((1, 1, 1)), jnp.ones((1, 1, 1))),
@@ -111,6 +114,9 @@ def test_control_qp_mpc_scenario_1() -> None:
             match="joint stage costs must be positive semidefinite",
         ):
             phx.control.solve_linear_quadratic_control(specification)
+
+
+def test_control_qp_decoder_rejects_foreign_numeric_binding() -> None:
     first_specification = phx.control.LinearQuadraticControlProblem(
         jnp.ones((1, 1, 1)),
         jnp.ones((1, 1, 1)),
@@ -134,6 +140,9 @@ def test_control_qp_mpc_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="provenance does not match"):
         phx.control.decode_linear_control_solution(prepared, foreign.qp_result)
+
+
+def test_box_polyhedral_and_terminal_constraints_are_enforced_without_repair() -> None:
     specification = phx.control.LinearQuadraticControlProblem(
         jnp.ones((2, 1, 1)),
         jnp.ones((2, 1, 1)),
@@ -523,7 +532,7 @@ def test_mpc_contracts() -> None:
         phx.control.prepare_receding_horizon_mpc_sensitivity(specification)
 
 
-def test_control_qp_mpc_scenario_2() -> None:
+def test_batched_cases_and_failure_statuses_remain_case_explicit() -> None:
     horizon = 2
     specification = phx.control.LinearQuadraticControlProblem(
         jnp.ones((2, horizon, 1, 1)),
@@ -567,6 +576,9 @@ def test_control_qp_mpc_scenario_2() -> None:
     assert nonfinite_solution.status == phx.optim.ConvexProgramStatus.NONFINITE_INPUT
     assert not nonfinite_solution.valid
     assert jnp.isnan(nonfinite_solution.qp_result.primal).any()
+
+
+def test_batched_mpc_sensitivity_refusal_names_the_weak_case_and_window() -> None:
     specification = phx.control.LinearQuadraticControlProblem(
         jnp.ones((2, 2, 1, 1)),
         jnp.ones((2, 2, 1, 1)),
@@ -598,6 +610,9 @@ def test_control_qp_mpc_scenario_2() -> None:
         ValueError, match=r"refused: \(case, window\) stages \[\(\(1,\), 1\)\] have"
     ):
         sensitivity.jvp(jax.tree.map(jnp.zeros_like, specification))
+
+
+def test_receding_horizon_state_handoff_and_terminal_policy_are_explicit() -> None:
     horizon = 3
     specification = phx.control.LinearQuadraticControlProblem(
         jnp.ones((horizon, 1, 1)),

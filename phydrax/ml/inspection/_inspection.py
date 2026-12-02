@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from math import prod
 from typing import Any
 
 import equinox as eqx
@@ -275,7 +276,8 @@ def _weighted_mean_squared_error(batch: MLBatch, prediction: Array) -> Array:
         raise ValueError(
             "Prediction and target shapes must match for the default metric."
         )
-    residual_loss = jnp.real((prediction - targets) * jnp.conj(prediction - targets))
+    residual = prediction - targets
+    residual_loss = jnp.real(residual * jnp.conj(residual))
     sample_ndim = len(batch.case_shape) + 1
     if batch.target_mask is not None:
         residual_loss = jnp.where(batch.target_mask, residual_loss, 0.0)
@@ -285,14 +287,9 @@ def _weighted_mean_squared_error(batch: MLBatch, prediction: Array) -> Array:
             else batch.target_mask.astype("int64")
         )
     else:
-        output_count = jnp.asarray(1 if residual_loss.ndim == sample_ndim else 1)
+        output_count = prod(residual_loss.shape[sample_ndim:])
     if residual_loss.ndim > sample_ndim:
         loss = jnp.sum(residual_loss, axis=tuple(range(sample_ndim, residual_loss.ndim)))
-        if batch.target_mask is None:
-            count = 1
-            for size in residual_loss.shape[sample_ndim:]:
-                count *= int(size)
-            output_count = jnp.full(loss.shape, count)
     else:
         loss = residual_loss
     weights = _validated_weights(batch)

@@ -7,7 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field as dataclass_field
 from fractions import Fraction
 from pathlib import Path
-from typing import assert_never, final, TYPE_CHECKING
+from typing import assert_never, final, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -71,6 +71,7 @@ from ..equations import (
     MaterialState,
     MaterialTransaction,
 )
+from ..equations._finite_element_variational import FiniteElementExecutionContext
 from ..geometry._common_root_volume_overlap import CurvedOverlapIntegrationPolicy
 from ..graph._partition import GraphPartitionPlan
 from ..lifecycle import (
@@ -99,7 +100,12 @@ from ..meshing._distribution import (
     OwnerLocalGraphPartitionEvidence,
     OwnerLocalTopologyTransferRoute,
 )
-from ..meshing._lineage import EntityLineageKind, MeshLineage, VertexInterpolationStencil
+from ..meshing._lineage import (
+    CellMeshTransition,
+    EntityLineageKind,
+    MeshLineage,
+    VertexInterpolationStencil,
+)
 from ..sparse import EdgeRelation, SparseLinearMap
 from ..typing import checked
 from ._finite_element_schedule import (
@@ -2098,42 +2104,22 @@ def _owner_local_cell_average_rows(
     return tuple(tuple(sorted(rows[int(identifier)])) for identifier in target_ids)
 
 
-def _transfer_finite_element_owner_local_adaptive_field(
-    transaction: "FiniteElementTopologyTransaction",
+def _preflight_owner_local_field_route(
     context: _FiniteElementRepartitionContext,
     layout: FiniteElementAcceptedFieldLayout,
-    source_plan: FiniteElementDofIdentityPlan,
-    target_plan: FiniteElementDofIdentityPlan,
-    source_ownership: FiniteElementDofOwnership,
-    target_ownership: FiniteElementDofOwnership,
-    source_entry: CompositionEntry,
-    source_values: Array,
+    source_map: FiniteElementDofMap,
+    target_map: FiniteElementDofMap,
+    source_keys: np.ndarray,
+    target_keys: np.ndarray,
     metadata: "_FiniteElementOwnerLocalAdaptiveMetadata",
-    /,
-    *,
-    target_structure_id: str,
+    conservative_cell_average: bool,
+    vertex_transfer: bool,
     action: FiniteElementFieldTransferAction | None,
-    field_index: int,
     axis_name: str,
-    explicit_action: bool = False,
-) -> tuple[FiniteElementOwnerLocalFieldTransferEvidence, Array]:
-    source_mesh = context.source_mesh
-    target_mesh = context.target_mesh
-    source_map = context.source_discretization.dof_maps[field_index]
-    target_map = context.target_discretization.dof_maps[field_index]
-    vertex_transfer = (
-        not explicit_action
-        and _vertex_p1_field_layout(layout, source_mesh)
-        and _vertex_p1_field_layout(layout, target_mesh)
-    )
-    conservative_cell_average = (
-        not explicit_action
-        and layout.transfer_semantics
-        is FiniteElementFieldTransferSemantics.CONSERVATIVE_CELL_AVERAGE
-    )
+    /,
+) -> tuple[tuple[tuple[int, Fraction], ...], ...]:
+    """Synchronize the exact transfer-route refusal before any per-route collective."""
     local_error = None
-    source_keys = np.asarray(source_ownership.dof_keys, dtype=np.int64)
-    target_keys = np.asarray(target_ownership.dof_keys, dtype=np.int64)
     target_rows: tuple[tuple[tuple[int, Fraction], ...], ...] = ()
     if conservative_cell_average:
         dimension = context.target_geometry_view.topological_dimension
@@ -2202,6 +2188,162 @@ def _transfer_finite_element_owner_local_adaptive_field(
         )
     except Exception as error:
         raise ValueError(f"{type(error).__name__}: {error}") from error
+    return target_rows
+
+
+def _interpolate_owner_local_parent_rows(
+    action_context: _FiniteElementOwnerLocalFieldActionContext,
+    target_rows: tuple[tuple[tuple[int, Fraction], ...], ...],
+    dimension: int,
+    source_values: Array,
+    axis_name: str,
+    /,
+) -> Array:
+    """Request only actual ancestry rows and evaluate their exact weighted ordering."""
+    unique_origins = np.asarray(
+        sorted({source for row in target_rows for source, _ in row}), dtype=np.int64
+    )
+    request_keys = np.zeros((unique_origins.size, 3), dtype=np.int64)
+    request_keys[:, 0] = dimension
+    request_keys[:, 1] = unique_origins
+    parent_values = action_context.request_source_rows(
+        request_keys,
+        axis_name=f"{axis_name}_source_parents",
+    )
+    origin_row = {
+        int(identifier): row for row, identifier in enumerate(unique_origins.tolist())
+    }
+    target_values = (
+        jnp.stack(
+            tuple(
+                sum(
+                    (
+                        parent_values[origin_row[source]] * float(weight)
+                        for source, weight in row
+                    ),
+                    jnp.zeros(source_values.shape[1:], dtype=source_values.dtype),
+                )
+                for row in target_rows
+            ),
+            axis=0,
+        )
+        if target_rows
+        else jnp.empty(
+            (0,) + tuple(int(size) for size in source_values.shape[1:]),
+            dtype=source_values.dtype,
+        )
+    )
+    return target_values
+
+
+def _interpolate_owner_local_p1_rows(
+    action_context: _FiniteElementOwnerLocalFieldActionContext,
+    stencil: VertexInterpolationStencil | None,
+    source_values: Array,
+    target_keys: np.ndarray,
+    axis_name: str,
+    /,
+) -> Array:
+    """Evaluate a certified P1 stencil on the requested vertex owner rows."""
+    if stencil is None:
+        source_vertex_ids = np.empty((0,), dtype=np.int64)
+        request_keys = np.empty((0, 3), dtype=np.int64)
+    else:
+        if not stencil.preserves_constants:
+            raise ValueError(
+                "Owner-local P1 transfer stencil does not preserve constants."
+            )
+        stencil_sources = np.asarray(stencil.source_global_ids, dtype=np.int64)
+        stencil_valid = np.asarray(stencil.valid, dtype=np.bool_)
+        source_vertex_ids = np.unique(stencil_sources[stencil_valid])
+        request_keys = np.zeros((source_vertex_ids.size, 3), dtype=np.int64)
+        request_keys[:, 1] = source_vertex_ids
+    source_vertex_values = action_context.request_source_rows(
+        request_keys,
+        axis_name=f"{axis_name}_vertex_sources",
+    )
+    if stencil is None:
+        target_values = jnp.empty(
+            (target_keys.shape[0],)
+            + tuple(int(size) for size in source_values.shape[1:]),
+            dtype=source_values.dtype,
+        )
+    else:
+        transferred_vertices = stencil.apply(
+            source_vertex_ids,
+            source_vertex_values,
+        )
+        target_vertex_ids = np.asarray(stencil.target_global_ids, dtype=np.int64)
+        target_row_by_id = {
+            int(identifier): row
+            for row, identifier in enumerate(target_vertex_ids.tolist())
+        }
+        try:
+            target_owned_rows = tuple(
+                transferred_vertices[target_row_by_id[int(identifier)]]
+                for identifier in target_keys[:, 1].tolist()
+            )
+        except KeyError as error:
+            raise ValueError("P1 stencil omits an owned target FE vertex.") from error
+        target_values = (
+            jnp.stack(target_owned_rows, axis=0)
+            if target_owned_rows
+            else jnp.empty(
+                (0,) + tuple(int(size) for size in source_values.shape[1:]),
+                dtype=source_values.dtype,
+            )
+        )
+    return target_values
+
+
+def _transfer_finite_element_owner_local_adaptive_field(
+    transaction: "FiniteElementTopologyTransaction",
+    context: _FiniteElementRepartitionContext,
+    layout: FiniteElementAcceptedFieldLayout,
+    source_plan: FiniteElementDofIdentityPlan,
+    target_plan: FiniteElementDofIdentityPlan,
+    source_ownership: FiniteElementDofOwnership,
+    target_ownership: FiniteElementDofOwnership,
+    source_entry: CompositionEntry,
+    source_values: Array,
+    metadata: "_FiniteElementOwnerLocalAdaptiveMetadata",
+    /,
+    *,
+    target_structure_id: str,
+    action: FiniteElementFieldTransferAction | None,
+    field_index: int,
+    axis_name: str,
+    explicit_action: bool = False,
+) -> tuple[FiniteElementOwnerLocalFieldTransferEvidence, Array]:
+    source_mesh = context.source_mesh
+    target_mesh = context.target_mesh
+    source_map = context.source_discretization.dof_maps[field_index]
+    target_map = context.target_discretization.dof_maps[field_index]
+    vertex_transfer = (
+        not explicit_action
+        and _vertex_p1_field_layout(layout, source_mesh)
+        and _vertex_p1_field_layout(layout, target_mesh)
+    )
+    conservative_cell_average = (
+        not explicit_action
+        and layout.transfer_semantics
+        is FiniteElementFieldTransferSemantics.CONSERVATIVE_CELL_AVERAGE
+    )
+    source_keys = np.asarray(source_ownership.dof_keys, dtype=np.int64)
+    target_keys = np.asarray(target_ownership.dof_keys, dtype=np.int64)
+    target_rows = _preflight_owner_local_field_route(
+        context,
+        layout,
+        source_map,
+        target_map,
+        source_keys,
+        target_keys,
+        metadata,
+        conservative_cell_average,
+        vertex_transfer,
+        action,
+        axis_name,
+    )
 
     action_context = _FiniteElementOwnerLocalFieldActionContext(
         context,
@@ -2227,127 +2369,20 @@ def _transfer_finite_element_owner_local_adaptive_field(
     )
 
     if conservative_cell_average:
-        unique_origins = np.asarray(
-            sorted({source for row in target_rows for source, _ in row}), dtype=np.int64
+        target_values = _interpolate_owner_local_parent_rows(
+            action_context,
+            target_rows,
+            context.target_geometry_view.topological_dimension,
+            source_values,
+            axis_name,
         )
-        request_keys = np.zeros((unique_origins.size, 3), dtype=np.int64)
-        request_keys[:, 0] = dimension
-        request_keys[:, 1] = unique_origins
-        parent_values = action_context.request_source_rows(
-            request_keys,
-            axis_name=f"{axis_name}_source_parents",
-        )
-        origin_row = {
-            int(identifier): row for row, identifier in enumerate(unique_origins.tolist())
-        }
-        target_values = (
-            jnp.stack(
-                tuple(
-                    sum(
-                        (
-                            parent_values[origin_row[source]] * float(weight)
-                            for source, weight in row
-                        ),
-                        jnp.zeros(source_values.shape[1:], dtype=source_values.dtype),
-                    )
-                    for row in target_rows
-                ),
-                axis=0,
-            )
-            if target_rows
-            else jnp.empty(
-                (0,) + tuple(int(size) for size in source_values.shape[1:]),
-                dtype=source_values.dtype,
-            )
-        )
-        target_local_values = _owner_local_gather_target_field(
-            context,
-            source_entry,
-            layout,
-            target_plan,
-            target_ownership,
-            target_values,
-            target_structure_id,
-            f"{axis_name}_target_local",
-        )
-        source_integral, target_integral, conservation_defect, conservation_bound = (
-            _owner_local_conservative_integrals(
-                context,
-                context.source_geometry_view,
-                source_keys,
-                source_values,
-                context.target_geometry_view,
-                target_keys,
-                target_values,
-                axis_name=f"{axis_name}_content",
-            )
-        )
-        conservative = True
-        action_id = f"cell-lineage:{context.adaptive_result_id}"
     elif vertex_transfer:
-        stencil = metadata.vertex_stencil
-        if stencil is None:
-            source_vertex_ids = np.empty((0,), dtype=np.int64)
-            request_keys = np.empty((0, 3), dtype=np.int64)
-        else:
-            if not stencil.preserves_constants:
-                raise ValueError(
-                    "Owner-local P1 transfer stencil does not preserve constants."
-                )
-            stencil_sources = np.asarray(stencil.source_global_ids, dtype=np.int64)
-            stencil_valid = np.asarray(stencil.valid, dtype=np.bool_)
-            source_vertex_ids = np.unique(stencil_sources[stencil_valid])
-            request_keys = np.zeros((source_vertex_ids.size, 3), dtype=np.int64)
-            request_keys[:, 1] = source_vertex_ids
-        source_vertex_values = action_context.request_source_rows(
-            request_keys,
-            axis_name=f"{axis_name}_vertex_sources",
-        )
-        if stencil is None:
-            target_values = jnp.empty(
-                (target_keys.shape[0],)
-                + tuple(int(size) for size in source_values.shape[1:]),
-                dtype=source_values.dtype,
-            )
-        else:
-            transferred_vertices = stencil.apply(
-                source_vertex_ids,
-                source_vertex_values,
-            )
-            target_vertex_ids = np.asarray(stencil.target_global_ids, dtype=np.int64)
-            target_row_by_id = {
-                int(identifier): row
-                for row, identifier in enumerate(target_vertex_ids.tolist())
-            }
-            try:
-                target_owned_rows = tuple(
-                    transferred_vertices[target_row_by_id[int(identifier)]]
-                    for identifier in target_keys[:, 1].tolist()
-                )
-            except KeyError as error:
-                raise ValueError("P1 stencil omits an owned target FE vertex.") from error
-            target_values = (
-                jnp.stack(target_owned_rows, axis=0)
-                if target_owned_rows
-                else jnp.empty(
-                    (0,) + tuple(int(size) for size in source_values.shape[1:]),
-                    dtype=source_values.dtype,
-                )
-            )
-        target_local_values = _owner_local_gather_target_field(
-            context,
-            source_entry,
-            layout,
-            target_plan,
-            target_ownership,
-            target_values,
-            target_structure_id,
-            f"{axis_name}_target_local",
-        )
-        action_id = (
-            "empty-owner-p1-interpolation"
-            if stencil is None
-            else f"vertex-stencil:{stencil.stencil_id}"
+        target_values = _interpolate_owner_local_p1_rows(
+            action_context,
+            metadata.vertex_stencil,
+            source_values,
+            target_keys,
+            axis_name,
         )
     else:
         source_local_values = action_context.request_source_rows(
@@ -2375,16 +2410,39 @@ def _transfer_finite_element_owner_local_adaptive_field(
             or not bool(np.asarray(jnp.all(jnp.isfinite(target_values))))
         ):
             raise ValueError("Owner-local FE action changed the declared field shape.")
-        target_local_values = _owner_local_gather_target_field(
-            context,
-            source_entry,
-            layout,
-            target_plan,
-            target_ownership,
-            target_values,
-            target_structure_id,
-            f"{axis_name}_target_local",
+    target_local_values = _owner_local_gather_target_field(
+        context,
+        source_entry,
+        layout,
+        target_plan,
+        target_ownership,
+        target_values,
+        target_structure_id,
+        f"{axis_name}_target_local",
+    )
+    if conservative_cell_average:
+        source_integral, target_integral, conservation_defect, conservation_bound = (
+            _owner_local_conservative_integrals(
+                context,
+                context.source_geometry_view,
+                source_keys,
+                source_values,
+                context.target_geometry_view,
+                target_keys,
+                target_values,
+                axis_name=f"{axis_name}_content",
+            )
         )
+        conservative = True
+        action_id = f"cell-lineage:{context.adaptive_result_id}"
+    elif vertex_transfer:
+        stencil = metadata.vertex_stencil
+        action_id = (
+            "empty-owner-p1-interpolation"
+            if stencil is None
+            else f"vertex-stencil:{stencil.stencil_id}"
+        )
+    else:
         action_id = _finite_element_owner_local_action_id(
             action, f"field-layout:{layout.layout_id}"
         )
@@ -3005,167 +3063,59 @@ def _finite_element_adapted_in_place_after_migration(
     )
 
 
-def _validate_finite_element_owner_local_topology_authority(
-    context: _FiniteElementRepartitionContext, /
-) -> None:
-
+def _validate_owner_local_fe_coordinate_spec(
+    context: _FiniteElementRepartitionContext,
+    view: OwnerLocalCellGeometry,
+    discretization: FiniteElementDiscretization,
+    label: str,
+    /,
+) -> CellGeometrySpec | None:
+    """Bind reconstructed coordinates or an exact empty-owner authority."""
     from ..discretization._cell_mesh import EmptyLocalCellMeshAuthority
-    from ..meshing._assembly import MeshPartManifest
+
+    mesh, geometry = view.reconstruct_local_geometry()
+    if mesh is None:
+        authority = discretization.mesh.empty_local_authority
+        if (
+            sum(block.cell_count for block in discretization.mesh.blocks) != 0
+            or view.cell_ids.size != 0
+            or view.vertex_ids.size != 0
+            or not isinstance(authority, EmptyLocalCellMeshAuthority)
+            or authority.source_topology_id != view.source_topology_id
+            or authority.source_geometry_id != view.source_geometry_id
+            or authority.distribution_id != view.distribution_id
+            or authority.group_id != context.execution_group.spec.group_id
+            or authority.local_rank != context.rank
+            or authority.part_count != context.parts
+        ):
+            raise ValueError(f"Empty {label} FE view lacks current local authority.")
+        return None
+    if (
+        mesh.mesh_id != discretization.mesh.mesh_id
+        or not isinstance(geometry, CellGeometrySpec)
+        or not _finite_element_prepared_geometry_matches(discretization, geometry)
+    ):
+        raise ValueError(
+            f"{label} FE compiled geometry differs from its current compact view."
+        )
+    return geometry
+
+
+def _validate_owner_local_fe_adaptation_result(
+    context: _FiniteElementRepartitionContext,
+    source_view: OwnerLocalCellGeometry,
+    target_view: OwnerLocalCellGeometry,
+    metadata: _FiniteElementOwnerLocalAdaptiveMetadata,
+    /,
+) -> None:
+    """Verify the exact generic or periodic adaptive evidence against both compact views."""
     from ..meshing._device_adaptation import (
         _require_owner_local_periodic_transfer,
         OwnerLocalAdaptivePartTransition,
         OwnerLocalPeriodicAdaptiveResult,
     )
 
-    state = context.source_state
-    source_view = context.source_geometry_view
-    target_view = context.target_geometry_view
     migration = context.migration
-    field_ownership = state.field_ownership
-    if not field_ownership:
-        raise ValueError("Owner-local FE topology transition lacks DOF ownership.")
-    in_place_after_migration = _finite_element_adapted_in_place_after_migration(context)
-    if (
-        not context.topology_change
-        or not isinstance(source_view, OwnerLocalCellGeometry)
-        or not isinstance(target_view, OwnerLocalCellGeometry)
-    ):
-        raise ValueError(
-            "Owner-local FE topology transition authority is stale: it needs compact "
-            "source/target views."
-        )
-    stale = tuple(
-        name
-        for name, failed in (
-            (
-                "migration-evidence",
-                isinstance(migration, OwnerLocalGraphMigrationEvidence)
-                and migration is not target_view.graph_migration_evidence,
-            ),
-            ("group", migration.group_id != context.execution_group.spec.group_id),
-            ("rank", migration.local_rank != context.rank),
-            ("part-count", migration.part_count != context.parts),
-            (
-                "migration-directories",
-                not in_place_after_migration
-                and (
-                    migration.source_directory_id != source_view.distribution_id
-                    or migration.target_directory_id != target_view.distribution_id
-                    or (
-                        isinstance(migration, OwnerLocalGraphMigrationEvidence)
-                        and migration.target_part_id != target_view.part_id
-                    )
-                ),
-            ),
-            (
-                "view-owner",
-                source_view.owner_rank != context.rank
-                or target_view.owner_rank != context.rank,
-            ),
-            ("source-topology", source_view.source_topology_id != state.topology_id),
-            (
-                "ownership-directory",
-                source_view.distribution_id != field_ownership[0].distribution_id,
-            ),
-            ("unchanged-topology", target_view.source_topology_id == state.topology_id),
-            (
-                "infeasible-migration",
-                isinstance(migration, OwnerLocalGraphMigrationEvidence)
-                and not migration.result.feasible,
-            ),
-            ("axis", not context.axis_name.strip()),
-        )
-        if failed
-    )
-    if stale:
-        raise ValueError(
-            f"Owner-local FE topology transition authority is stale: {', '.join(stale)}."
-        )
-    source_view.require_owner_directory_current(
-        context.execution_group,
-        axis_name=f"{context.axis_name}_source_directory",
-    )
-    target_view.require_owner_directory_current(
-        context.execution_group,
-        axis_name=f"{context.axis_name}_target_directory",
-    )
-    if not context.source_manifest.state.field_ownership:
-        raise ValueError("Owner-local FE adaptation needs source DOF ownership.")
-
-    def coordinate_spec(
-        view: OwnerLocalCellGeometry,
-        discretization: FiniteElementDiscretization,
-        label: str,
-        /,
-    ) -> CellGeometrySpec | None:
-        mesh, geometry = view.reconstruct_local_geometry()
-        if mesh is None:
-            authority = discretization.mesh.empty_local_authority
-            if (
-                sum(block.cell_count for block in discretization.mesh.blocks) != 0
-                or view.cell_ids.size != 0
-                or view.vertex_ids.size != 0
-                or not isinstance(authority, EmptyLocalCellMeshAuthority)
-                or authority.source_topology_id != view.source_topology_id
-                or authority.source_geometry_id != view.source_geometry_id
-                or authority.distribution_id != view.distribution_id
-                or authority.group_id != context.execution_group.spec.group_id
-                or authority.local_rank != context.rank
-                or authority.part_count != context.parts
-            ):
-                raise ValueError(f"Empty {label} FE view lacks current local authority.")
-            return None
-        if (
-            mesh.mesh_id != discretization.mesh.mesh_id
-            or not isinstance(geometry, CellGeometrySpec)
-            or not _finite_element_prepared_geometry_matches(discretization, geometry)
-        ):
-            raise ValueError(
-                f"{label} FE compiled geometry differs from its current compact view."
-            )
-        return geometry
-
-    context.source_coordinate_spec = coordinate_spec(
-        source_view, context.source_discretization, "source"
-    )
-    context.target_coordinate_spec = coordinate_spec(
-        target_view, context.target_discretization, "target"
-    )
-    geometry_entries = tuple(
-        entry
-        for entry in context.reprepared
-        if entry.entry_id == context.geometry_entry_id
-    )
-    if len(geometry_entries) != 1:
-        raise ValueError("FE topology adaptation needs one target geometry manifest.")
-    target_geometry_entry = geometry_entries[0]
-    target_manifest = target_geometry_entry.value
-    if (
-        target_geometry_entry.role != "discretization"
-        or not isinstance(target_manifest, MeshPartManifest)
-        or target_manifest.source_topology_id != target_view.source_topology_id
-        or target_manifest.source_geometry_id != target_view.source_geometry_id
-        or target_manifest.part_id != target_view.part_id
-        or target_manifest.distribution_id != target_view.distribution_id
-        or target_geometry_entry.structure_id != target_view.source_geometry_id
-        or target_geometry_entry.revision_id != target_manifest.manifest_id
-    ):
-        raise ValueError(
-            "Target FE geometry manifest differs from its compact authority."
-        )
-    target_source_entry = _finite_element_geometry_source_entry(
-        target_view,
-        (*context.reprepared, *context.source_composition.entries),
-    )
-    if not _finite_element_geometry_binds_source(
-        target_geometry_entry, target_source_entry
-    ):
-        raise ValueError("Target FE geometry manifest lacks its current source binding.")
-    context.target_global_geometry_id = target_manifest.source_geometry_id
-
-    metadata = _finite_element_owner_local_adaptive_metadata(context.adaptive_result)
-    context.adaptive_result_id = metadata.result_id or migration.evidence_id
-    context.vertex_stencil = metadata.vertex_stencil
     if context.adaptive_result is None:
         if (
             source_view.cell_ids.size
@@ -3293,6 +3243,133 @@ def _validate_finite_element_owner_local_topology_authority(
             raise ValueError("Generic FE adaptive transition differs from its views.")
     else:
         raise TypeError("Owner-local FE adaptation has an unsupported result type.")
+
+
+def _validate_finite_element_owner_local_topology_authority(
+    context: _FiniteElementRepartitionContext, /
+) -> None:
+
+    from ..meshing._assembly import MeshPartManifest
+
+    state = context.source_state
+    source_view = context.source_geometry_view
+    target_view = context.target_geometry_view
+    migration = context.migration
+    field_ownership = state.field_ownership
+    if not field_ownership:
+        raise ValueError("Owner-local FE topology transition lacks DOF ownership.")
+    in_place_after_migration = _finite_element_adapted_in_place_after_migration(context)
+    if (
+        not context.topology_change
+        or not isinstance(source_view, OwnerLocalCellGeometry)
+        or not isinstance(target_view, OwnerLocalCellGeometry)
+    ):
+        raise ValueError(
+            "Owner-local FE topology transition authority is stale: it needs compact "
+            "source/target views."
+        )
+    stale = tuple(
+        name
+        for name, failed in (
+            (
+                "migration-evidence",
+                isinstance(migration, OwnerLocalGraphMigrationEvidence)
+                and migration is not target_view.graph_migration_evidence,
+            ),
+            ("group", migration.group_id != context.execution_group.spec.group_id),
+            ("rank", migration.local_rank != context.rank),
+            ("part-count", migration.part_count != context.parts),
+            (
+                "migration-directories",
+                not in_place_after_migration
+                and (
+                    migration.source_directory_id != source_view.distribution_id
+                    or migration.target_directory_id != target_view.distribution_id
+                    or (
+                        isinstance(migration, OwnerLocalGraphMigrationEvidence)
+                        and migration.target_part_id != target_view.part_id
+                    )
+                ),
+            ),
+            (
+                "view-owner",
+                source_view.owner_rank != context.rank
+                or target_view.owner_rank != context.rank,
+            ),
+            ("source-topology", source_view.source_topology_id != state.topology_id),
+            (
+                "ownership-directory",
+                source_view.distribution_id != field_ownership[0].distribution_id,
+            ),
+            ("unchanged-topology", target_view.source_topology_id == state.topology_id),
+            (
+                "infeasible-migration",
+                isinstance(migration, OwnerLocalGraphMigrationEvidence)
+                and not migration.result.feasible,
+            ),
+            ("axis", not context.axis_name.strip()),
+        )
+        if failed
+    )
+    if stale:
+        raise ValueError(
+            f"Owner-local FE topology transition authority is stale: {', '.join(stale)}."
+        )
+    source_view.require_owner_directory_current(
+        context.execution_group,
+        axis_name=f"{context.axis_name}_source_directory",
+    )
+    target_view.require_owner_directory_current(
+        context.execution_group,
+        axis_name=f"{context.axis_name}_target_directory",
+    )
+    if not context.source_manifest.state.field_ownership:
+        raise ValueError("Owner-local FE adaptation needs source DOF ownership.")
+
+    context.source_coordinate_spec = _validate_owner_local_fe_coordinate_spec(
+        context, source_view, context.source_discretization, "source"
+    )
+    context.target_coordinate_spec = _validate_owner_local_fe_coordinate_spec(
+        context, target_view, context.target_discretization, "target"
+    )
+    geometry_entries = tuple(
+        entry
+        for entry in context.reprepared
+        if entry.entry_id == context.geometry_entry_id
+    )
+    if len(geometry_entries) != 1:
+        raise ValueError("FE topology adaptation needs one target geometry manifest.")
+    target_geometry_entry = geometry_entries[0]
+    target_manifest = target_geometry_entry.value
+    if (
+        target_geometry_entry.role != "discretization"
+        or not isinstance(target_manifest, MeshPartManifest)
+        or target_manifest.source_topology_id != target_view.source_topology_id
+        or target_manifest.source_geometry_id != target_view.source_geometry_id
+        or target_manifest.part_id != target_view.part_id
+        or target_manifest.distribution_id != target_view.distribution_id
+        or target_geometry_entry.structure_id != target_view.source_geometry_id
+        or target_geometry_entry.revision_id != target_manifest.manifest_id
+    ):
+        raise ValueError(
+            "Target FE geometry manifest differs from its compact authority."
+        )
+    target_source_entry = _finite_element_geometry_source_entry(
+        target_view,
+        (*context.reprepared, *context.source_composition.entries),
+    )
+    if not _finite_element_geometry_binds_source(
+        target_geometry_entry, target_source_entry
+    ):
+        raise ValueError("Target FE geometry manifest lacks its current source binding.")
+    context.target_global_geometry_id = target_manifest.source_geometry_id
+
+    metadata = _finite_element_owner_local_adaptive_metadata(context.adaptive_result)
+    context.adaptive_result_id = metadata.result_id or migration.evidence_id
+    context.vertex_stencil = metadata.vertex_stencil
+    _validate_owner_local_fe_adaptation_result(
+        context, source_view, target_view, metadata
+    )
 
     if isinstance(migration, OwnerLocalTopologyTransferRoute):
         if not np.array_equal(
@@ -5720,6 +5797,79 @@ def _commit_finite_element_composition_rebind(
     return receipt
 
 
+class _SerialFieldTransferPreparation(NamedTuple):
+    fields: tuple[Array, ...]
+    periodic: list[PeriodicFiniteElementTransfer]
+    forms: list[FiniteElementTransferResult]
+    conservative: list[FiniteElementConservativeContentEvidence]
+    surface: list[FiniteElementConservativeSurfaceEvidence]
+
+
+class _SerialReanalysisCandidate(NamedTuple):
+    fields: tuple[Array, ...]
+    prepared_id: str
+    compilation_id: str
+    evidence: FiniteElementReanalysisResult
+
+
+def _audit_current_reanalysis_system(
+    reanalysis: FiniteElementReanalysisResult,
+    context: FiniteElementExecutionContext,
+    /,
+) -> tuple[FiniteElementReanalysisResult, LinearSolveCheckEvidence]:
+    """Bind the replacement solve to the current operator, RHS and context."""
+    problem = reanalysis.problem
+    system, rhs = problem.linear_system(context)
+    original_check = reanalysis.solve_check
+    if original_check.kind != "primal" or not bool(
+        np.all(np.asarray(original_check.valid))
+    ):
+        raise ValueError("Reanalysis supplied an invalid primal solve.")
+    from .._model._structure import model_structure_recipe
+    from ..linalg._runtime import _assess_linear_system_result
+
+    current_check = _assess_linear_system_result(
+        system,
+        rhs,
+        reanalysis.solution,
+        reanalysis.check_policy,
+        kind="primal",
+        stability_operator=system.operator,
+        primal_valid=True,
+    )
+    context_values = (
+        context.user_args,
+        context.time,
+        context.lift,
+        context.lift_rate,
+        context.lift_acceleration,
+        context.metric_data,
+    )
+    operator_numeric_id = canonical_fingerprint(
+        {
+            "kind": "finite-element-reanalysis-current-operator",
+            "compilation": problem.compilation_id,
+            "operator": system.operator.operator_id,
+            "operator_arrays": array_tree_fingerprint(system.operator),
+            "context_structure": model_structure_recipe(
+                context_values, path="finite_element_reanalysis.context"
+            ),
+            "context_arrays": array_tree_fingerprint(context_values),
+        }
+    )
+    reanalysis = FiniteElementReanalysisResult(
+        problem,
+        reanalysis.solution,
+        current_check,
+        reanalysis.field_name,
+        state_problem=reanalysis.state_problem,
+        check_policy=reanalysis.check_policy,
+        rhs_id=canonical_fingerprint(array_tree_fingerprint(rhs)),
+        operator_numeric_id=operator_numeric_id,
+    )
+    return reanalysis, current_check
+
+
 class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
     """Transfer FE state through accepted mesh and hp transitions.
 
@@ -6255,34 +6405,123 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
             None if metadata.lineage is None else metadata.lineage.lineage_id,
         )
 
-    @checked
-    def execute(
+    def _transfer_serial_nested_field(
         self,
         accepted: FiniteElementAcceptedState,
         mesh: CellMesh,
-        adaptation: MeshAdaptationResult,
-        args: object = None,
+        candidate_mesh: CellMesh,
+        field: Array,
+        layout: FiniteElementAcceptedFieldLayout,
+        reference_maps: tuple[NestedReferenceWitnesses | ReferenceCellMapWitnesses, ...]
+        | None,
+        geometry_transition: CellGeometryTransition | None,
+        periodic_endpoints: bool,
+        transfer_cache: dict[
+            tuple[int, int, int, str, str, bool],
+            tuple[FiniteElementTransferResult, PeriodicFiniteElementTransfer | None],
+        ],
+        periodic_transfers: list[PeriodicFiniteElementTransfer],
+        field_transfers: list[FiniteElementTransferResult],
         /,
-        *,
-        reanalysis_action: Callable | None = None,
-    ) -> FiniteElementTopologyResult:
-        if reanalysis_action is not None and not callable(reanalysis_action):
-            raise TypeError("reanalysis_action must be callable or None.")
-        if (
-            mesh.topology_id != accepted.topology_id
-            or adaptation.source.mesh.mesh_id != mesh.mesh_id
-        ):
-            raise ValueError("Accepted state and mesh adaptation disagree.")
-        transition = adaptation.transition
-        if transition is None:
-            return self._retained(accepted, mesh, "adaptation-unchanged")
-        if accepted.field_ownership is not None:
+    ) -> Array | FiniteElementTopologyResult:
+        """Reuse the exact form/periodic map and retain its proof with this field."""
+        form_identity = layout.form_identity
+        if form_identity is None:
             return self._retained(
                 accepted,
                 mesh,
-                "owner-local-accepted-fields-require-pure-repartition",
+                "nested-fe-form-identity-unresolved",
+                periodic_transfers=periodic_transfers,
+                field_transfers=field_transfers,
             )
-        candidate_mesh = adaptation.target.mesh
+        if layout.periodic_quotient and not periodic_endpoints:
+            return self._retained(
+                accepted,
+                mesh,
+                "periodic-quotient-layout-requires-periodic-endpoints",
+                periodic_transfers=periodic_transfers,
+                field_transfers=field_transfers,
+            )
+        dimension, form_degree, order, family, twist = form_identity
+        key = (
+            dimension,
+            form_degree,
+            order,
+            family,
+            twist,
+            layout.periodic_quotient,
+        )
+        cached = transfer_cache.get(key)
+        if cached is None:
+            try:
+                if (
+                    reference_maps is None
+                    and geometry_transition is None
+                    and mesh.mesh_id != candidate_mesh.mesh_id
+                ):
+                    raise ValueError(
+                        "Accepted de Rham h-transfer requires exact reference maps."
+                    )
+                cached = _finite_element_transfer(
+                    layout,
+                    mesh,
+                    candidate_mesh,
+                    reference_maps,
+                    geometry_transition,
+                    self.integration_policy,
+                )
+                transfer_cache[key] = cached
+            except (TypeError, ValueError, NotImplementedError) as error:
+                if layout.periodic_quotient:
+                    return self._retained(
+                        accepted,
+                        mesh,
+                        f"periodic-quotient-transfer-refused: {error}",
+                        periodic_transfers=periodic_transfers,
+                        field_transfers=field_transfers,
+                    )
+                return self._retained(
+                    accepted,
+                    mesh,
+                    f"nested-fe-transfer-refused: {error}",
+                    periodic_transfers=periodic_transfers,
+                    field_transfers=field_transfers,
+                )
+        transfer_result, quotient_transfer = cached
+        if all(
+            item.transfer_id != transfer_result.transfer_id for item in field_transfers
+        ):
+            field_transfers.append(transfer_result)
+        try:
+            transferred = _apply_form_operator(
+                transfer_result.complex_map.map(form_degree), field
+            )
+        except (TypeError, ValueError, NotImplementedError) as error:
+            return self._retained(
+                accepted,
+                mesh,
+                f"declared-de-rham-layout-transfer-refused: {error}",
+                periodic_transfers=periodic_transfers,
+                field_transfers=field_transfers,
+            )
+        if quotient_transfer is not None and all(
+            item.transfer_id != quotient_transfer.transfer_id
+            for item in periodic_transfers
+        ):
+            periodic_transfers.append(quotient_transfer)
+        return transferred
+
+    def _prepare_serial_candidate_fields(
+        self,
+        accepted: FiniteElementAcceptedState,
+        mesh: CellMesh,
+        candidate_mesh: CellMesh,
+        adaptation: MeshAdaptationResult,
+        transition: CellMeshTransition,
+        args: object,
+        /,
+    ) -> _SerialFieldTransferPreparation | FiniteElementTopologyResult:
+        """Stage all declared field transfers before any accepted-state mutation."""
         reference_maps = _reference_maps_for_adaptation(adaptation)
         geometry_transition = transition.geometry_transition
         complete_vertex_ancestry = _has_complete_vertex_ancestry(
@@ -6397,104 +6636,32 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
                 explicit_indices.append(index)
                 continue
             if semantics is FiniteElementFieldTransferSemantics.NESTED_FE:
-                if form_identity is None:
-                    return self._retained(
-                        accepted,
-                        mesh,
-                        "nested-fe-form-identity-unresolved",
-                        periodic_transfers=periodic_transfers,
-                        field_transfers=field_transfers,
-                    )
-                if layout.periodic_quotient and not (source_periodic and target_periodic):
-                    return self._retained(
-                        accepted,
-                        mesh,
-                        "periodic-quotient-layout-requires-periodic-endpoints",
-                        periodic_transfers=periodic_transfers,
-                        field_transfers=field_transfers,
-                    )
-                dimension, form_degree, order, family, twist = form_identity
-                key = (
-                    dimension,
-                    form_degree,
-                    order,
-                    family,
-                    twist,
-                    layout.periodic_quotient,
+                nested_field = self._transfer_serial_nested_field(
+                    accepted,
+                    mesh,
+                    candidate_mesh,
+                    field,
+                    layout,
+                    reference_maps,
+                    geometry_transition,
+                    source_periodic and target_periodic,
+                    transfer_cache,
+                    periodic_transfers,
+                    field_transfers,
                 )
-                cached = transfer_cache.get(key)
-                if cached is None:
-                    try:
-                        if (
-                            reference_maps is None
-                            and geometry_transition is None
-                            and mesh.mesh_id != candidate_mesh.mesh_id
-                        ):
-                            raise ValueError(
-                                "Accepted de Rham h-transfer requires exact reference maps."
-                            )
-                        cached = _finite_element_transfer(
-                            layout,
-                            mesh,
-                            candidate_mesh,
-                            reference_maps,
-                            geometry_transition,
-                            self.integration_policy,
-                        )
-                        transfer_cache[key] = cached
-                    except (TypeError, ValueError, NotImplementedError) as error:
-                        if layout.periodic_quotient:
-                            return self._retained(
-                                accepted,
-                                mesh,
-                                f"periodic-quotient-transfer-refused: {error}",
-                                periodic_transfers=periodic_transfers,
-                                field_transfers=field_transfers,
-                            )
-                        return self._retained(
-                            accepted,
-                            mesh,
-                            f"nested-fe-transfer-refused: {error}",
-                            periodic_transfers=periodic_transfers,
-                            field_transfers=field_transfers,
-                        )
-                transfer_result, quotient_transfer = cached
-                if all(
-                    item.transfer_id != transfer_result.transfer_id
-                    for item in field_transfers
-                ):
-                    field_transfers.append(transfer_result)
-                try:
-                    candidate_fields[index] = _apply_form_operator(
-                        transfer_result.complex_map.map(form_degree), field
-                    )
-                except (TypeError, ValueError, NotImplementedError) as error:
-                    return self._retained(
-                        accepted,
-                        mesh,
-                        f"declared-de-rham-layout-transfer-refused: {error}",
-                        periodic_transfers=periodic_transfers,
-                        field_transfers=field_transfers,
-                    )
-                if quotient_transfer is not None and all(
-                    item.transfer_id != quotient_transfer.transfer_id
-                    for item in periodic_transfers
-                ):
-                    periodic_transfers.append(quotient_transfer)
+                if isinstance(nested_field, FiniteElementTopologyResult):
+                    return nested_field
+                candidate_fields[index] = nested_field
                 continue
             if (
                 _vertex_p1_field_layout(layout, mesh)
                 and _vertex_p1_field_layout(layout, candidate_mesh)
                 and vertex_transfer is not None
+                and complete_vertex_ancestry
+                and not unparented_target_cells
+                and vertex_transfer.preserves_constants
+                and vertex_transfer.preserves_linear
             ):
-                if (
-                    not complete_vertex_ancestry
-                    or unparented_target_cells
-                    or not vertex_transfer.preserves_constants
-                    or not vertex_transfer.preserves_linear
-                ):
-                    explicit_indices.append(index)
-                    continue
                 if field.shape[0] != vertex_transfer.source_size:
                     return self._retained(
                         accepted,
@@ -6504,85 +6671,22 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
                         field_transfers=field_transfers,
                     )
                 candidate_fields[index] = vertex_transfer.apply(field)
-                continue
-            explicit_indices.append(index)
-
+            else:
+                explicit_indices.append(index)
         if explicit_indices:
-            for index in explicit_indices:
-                layout = accepted.field_layouts[index]
-                action = self._field_transfer_action(layout.transfer_semantics)
-                if action is None:
-                    return self._retained(
-                        accepted,
-                        mesh,
-                        "declared-field-transfer-action-required",
-                        periodic_transfers=periodic_transfers,
-                        field_transfers=field_transfers,
-                    )
-                try:
-                    transferred = jnp.asarray(
-                        action(accepted.fields[index], layout, adaptation, args)
-                    )
-                except (TypeError, ValueError, NotImplementedError) as error:
-                    return self._retained(
-                        accepted,
-                        mesh,
-                        f"declared-field-transfer-refused: {error}",
-                        periodic_transfers=periodic_transfers,
-                        field_transfers=field_transfers,
-                    )
-                if (
-                    transferred.ndim == 0
-                    or transferred.shape[1:] != accepted.fields[index].shape[1:]
-                ):
-                    return self._retained(
-                        accepted,
-                        mesh,
-                        "declared-field-transfer-changed-payload-shape",
-                        periodic_transfers=periodic_transfers,
-                        field_transfers=field_transfers,
-                    )
-                candidate_fields[index] = transferred
-            canonical_indices = [
-                index
-                for index in explicit_indices
-                if accepted.field_layouts[index].storage_kind == "canonical_dofs"
-            ]
-            if canonical_indices:
-                source_layouts = tuple(
-                    accepted.field_layouts[index] for index in canonical_indices
-                )
-                try:
-                    source_counts = _canonical_field_dof_counts(
-                        mesh, adaptation.source.geometry, source_layouts
-                    )
-                    target_counts = _canonical_field_dof_counts(
-                        candidate_mesh, adaptation.target.geometry, source_layouts
-                    )
-                except (TypeError, ValueError, NotImplementedError) as error:
-                    return self._retained(
-                        accepted,
-                        mesh,
-                        f"explicit-field-layout-unresolved: {error}",
-                        periodic_transfers=periodic_transfers,
-                        field_transfers=field_transfers,
-                    )
-                for index, source_count, target_count in zip(
-                    canonical_indices, source_counts, target_counts, strict=True
-                ):
-                    candidate = candidate_fields[index]
-                    if (
-                        accepted.fields[index].shape[0] != source_count
-                        or candidate is None
-                        or candidate.shape[0] != target_count
-                    ):
-                        return self._retained(
-                            accepted,
-                            mesh,
-                            "explicit-field-transfer-does-not-match-declared-layout",
-                            periodic_transfers=periodic_transfers,
-                            field_transfers=field_transfers,
-                        )
+            refused = self._transfer_explicit_candidate_fields(
+                accepted,
+                mesh,
+                candidate_mesh,
+                adaptation,
+                args,
+                explicit_indices,
+                candidate_fields,
+                periodic_transfers,
+                field_transfers,
+            )
+            if refused is not None:
+                return refused
 
         if any(value is None for value in candidate_fields):
             return self._retained(
@@ -6593,6 +6697,343 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
                 field_transfers=field_transfers,
             )
         completed_fields = tuple(value for value in candidate_fields if value is not None)
+        return _SerialFieldTransferPreparation(
+            completed_fields,
+            periodic_transfers,
+            field_transfers,
+            conservative_transfers,
+            surface_conservative_transfers,
+        )
+
+    def _transfer_explicit_candidate_fields(
+        self,
+        accepted: FiniteElementAcceptedState,
+        mesh: CellMesh,
+        candidate_mesh: CellMesh,
+        adaptation: MeshAdaptationResult,
+        args: object,
+        explicit_indices: list[int],
+        candidate_fields: list[Array | None],
+        periodic_transfers: list[PeriodicFiniteElementTransfer],
+        field_transfers: list[FiniteElementTransferResult],
+        /,
+    ) -> FiniteElementTopologyResult | None:
+        """Admit the callback payloads and verify exact source/target DOF extents."""
+        for index in explicit_indices:
+            layout = accepted.field_layouts[index]
+            action = self._field_transfer_action(layout.transfer_semantics)
+            if action is None:
+                return self._retained(
+                    accepted,
+                    mesh,
+                    "declared-field-transfer-action-required",
+                    periodic_transfers=periodic_transfers,
+                    field_transfers=field_transfers,
+                )
+            try:
+                transferred = jnp.asarray(
+                    action(accepted.fields[index], layout, adaptation, args)
+                )
+            except (TypeError, ValueError, NotImplementedError) as error:
+                return self._retained(
+                    accepted,
+                    mesh,
+                    f"declared-field-transfer-refused: {error}",
+                    periodic_transfers=periodic_transfers,
+                    field_transfers=field_transfers,
+                )
+            if (
+                transferred.ndim == 0
+                or transferred.shape[1:] != accepted.fields[index].shape[1:]
+            ):
+                return self._retained(
+                    accepted,
+                    mesh,
+                    "declared-field-transfer-changed-payload-shape",
+                    periodic_transfers=periodic_transfers,
+                    field_transfers=field_transfers,
+                )
+            candidate_fields[index] = transferred
+        canonical_indices = [
+            index
+            for index in explicit_indices
+            if accepted.field_layouts[index].storage_kind == "canonical_dofs"
+        ]
+        if canonical_indices:
+            source_layouts = tuple(
+                accepted.field_layouts[index] for index in canonical_indices
+            )
+            try:
+                source_counts = _canonical_field_dof_counts(
+                    mesh, adaptation.source.geometry, source_layouts
+                )
+                target_counts = _canonical_field_dof_counts(
+                    candidate_mesh, adaptation.target.geometry, source_layouts
+                )
+            except (TypeError, ValueError, NotImplementedError) as error:
+                return self._retained(
+                    accepted,
+                    mesh,
+                    f"explicit-field-layout-unresolved: {error}",
+                    periodic_transfers=periodic_transfers,
+                    field_transfers=field_transfers,
+                )
+            for index, source_count, target_count in zip(
+                canonical_indices, source_counts, target_counts, strict=True
+            ):
+                candidate = candidate_fields[index]
+                if (
+                    accepted.fields[index].shape[0] != source_count
+                    or candidate is None
+                    or candidate.shape[0] != target_count
+                ):
+                    return self._retained(
+                        accepted,
+                        mesh,
+                        "explicit-field-transfer-does-not-match-declared-layout",
+                        periodic_transfers=periodic_transfers,
+                        field_transfers=field_transfers,
+                    )
+        return None
+
+    def _prepare_serial_candidate_reanalysis(
+        self,
+        accepted: FiniteElementAcceptedState,
+        mesh: CellMesh,
+        candidate_mesh: CellMesh,
+        adaptation: MeshAdaptationResult,
+        fields: _SerialFieldTransferPreparation,
+        candidate_materials: MaterialTransaction | None,
+        reanalysis_action: Callable[
+            [
+                CellMesh,
+                tuple[Array, ...],
+                MaterialTransaction | None,
+                MeshAdaptationResult,
+                object,
+            ],
+            object,
+        ],
+        args: object,
+        /,
+    ) -> _SerialReanalysisCandidate | FiniteElementTopologyResult:
+        """Verify the replacement field plus the complete prepared state before promotion."""
+        reanalysis: object = None
+        completed_fields = fields.fields
+        try:
+            reanalysis = reanalysis_action(
+                candidate_mesh,
+                completed_fields,
+                candidate_materials,
+                adaptation,
+                args,
+            )
+            if not isinstance(reanalysis, FiniteElementReanalysisResult):
+                raise TypeError("Reanalysis must return FiniteElementReanalysisResult.")
+            problem = reanalysis.problem
+            discretization = problem.discretization
+            if not isinstance(discretization, FiniteElementDiscretization):
+                raise TypeError("Reanalysis requires a finite-element discretization.")
+            matching = [
+                index
+                for index, layout in enumerate(accepted.field_layouts)
+                if layout.name == reanalysis.field_name
+            ]
+            if len(matching) != 1 or len(discretization.field_spaces) != 1:
+                raise ValueError("Reanalysis must bind one declared scalar field.")
+            index = matching[0]
+            layout = accepted.field_layouts[index]
+            if layout.transfer_semantics in (
+                FiniteElementFieldTransferSemantics.CONSERVATIVE_CELL_AVERAGE,
+                FiniteElementFieldTransferSemantics.CONSERVATIVE_SURFACE_CONTENT,
+                FiniteElementFieldTransferSemantics.MATERIAL_FOLLOWING_CONTENT,
+            ):
+                raise ValueError(
+                    "Reanalysis cannot replace a conservative field after its transfer proof."
+                )
+            from ..geometry._mesh_certificates import _same_tree_content
+
+            declared = layout.field_spec.resolve(candidate_mesh)
+            actual = discretization.elements[0]
+            if (
+                discretization.mesh.mesh_id != candidate_mesh.mesh_id
+                or discretization.default_runtime.geometry_layout_id
+                != adaptation.target.geometry.geometry_layout_id
+                or not np.array_equal(
+                    np.asarray(discretization.default_runtime.coordinates),
+                    np.asarray(adaptation.target.geometry.coordinates),
+                )
+                or discretization.field_spaces[0].name != layout.name
+                or not all(
+                    _same_tree_content(left, right)
+                    for left, right in zip(declared, actual, strict=True)
+                )
+            ):
+                raise ValueError(
+                    "Reanalysis problem does not bind the candidate field and geometry."
+                )
+            context = problem._execution_context(args)
+            runtime = context.runtime
+            if (
+                not isinstance(runtime, FiniteElementRuntimeData)
+                or runtime.topology_id != candidate_mesh.topology_id
+                or runtime.geometry_layout_id
+                != adaptation.target.geometry.geometry_layout_id
+                or not np.array_equal(
+                    np.asarray(runtime.coordinates),
+                    np.asarray(adaptation.target.geometry.coordinates),
+                )
+            ):
+                raise ValueError(
+                    "Reanalysis runtime does not bind the candidate geometry."
+                )
+            reanalysis, current_check = _audit_current_reanalysis_system(
+                reanalysis, context
+            )
+            if not bool(np.all(np.asarray(current_check.valid))):
+                raise ValueError(
+                    "Reanalysis state fails the current system's solve check."
+                )
+            residual = np.asarray(problem.residual(reanalysis.solution.value, context))
+            if residual.ndim != 1 or not np.all(np.isfinite(residual)):
+                raise ValueError(
+                    "Reanalysis state has an invalid current physical residual."
+                )
+            state_problem = reanalysis.state_problem
+            if state_problem is None:
+                if len(accepted.field_layouts) != 1:
+                    raise ValueError(
+                        "Multi-field reanalysis requires the complete candidate state program."
+                    )
+                state_problem = problem
+            state_space = state_problem.discretization
+            if not isinstance(state_space, FiniteElementDiscretization):
+                raise TypeError("State program requires a finite-element discretization.")
+            if (
+                state_space.mesh.mesh_id != candidate_mesh.mesh_id
+                or state_space.default_runtime.geometry_layout_id
+                != adaptation.target.geometry.geometry_layout_id
+                or not np.array_equal(
+                    np.asarray(state_space.default_runtime.coordinates),
+                    np.asarray(adaptation.target.geometry.coordinates),
+                )
+                or tuple(field.name for field in state_space.field_spaces)
+                != tuple(item.name for item in accepted.field_layouts)
+                or state_problem.form.field_names
+                != tuple(item.name for item in accepted.field_layouts)
+            ):
+                raise ValueError(
+                    "Complete state program does not bind all candidate fields and geometry."
+                )
+            from ..equations._finite_element_variational import _action_output_fields
+
+            reanalyzed_actions = tuple(
+                action
+                for action in state_problem.form.actions
+                if reanalysis.field_name in _action_output_fields(action)
+            )
+            if not _same_tree_content(reanalyzed_actions, problem.form.actions):
+                raise ValueError(
+                    "Complete state program does not bind the actual reanalysis actions."
+                )
+            for field_layout, actual_elements, dof_map, field_value in zip(
+                accepted.field_layouts,
+                state_space.elements,
+                state_space.dof_maps,
+                completed_fields,
+                strict=True,
+            ):
+                if (
+                    dof_map.component_shape != field_layout.field_spec.component_shape
+                    or tuple(field_value.shape)
+                    != (dof_map.global_dof_count, *dof_map.component_shape)
+                    or np.dtype(field_value.dtype) != state_space.coefficient_dtype
+                ):
+                    raise ValueError(
+                        "Complete state program changed a declared field DOF layout."
+                    )
+                declared_elements = field_layout.field_spec.resolve(candidate_mesh)
+                if not all(
+                    _same_tree_content(left, right)
+                    for left, right in zip(
+                        declared_elements, actual_elements, strict=True
+                    )
+                ):
+                    raise ValueError(
+                        "Complete state program changed a declared field basis."
+                    )
+            refreshed = jnp.asarray(problem.expand(reanalysis.solution.value, context))
+            if (
+                refreshed.shape != completed_fields[index].shape
+                or np.dtype(refreshed.dtype) != state_space.coefficient_dtype
+                or np.dtype(refreshed.dtype) != discretization.coefficient_dtype
+                or not bool(np.all(np.isfinite(np.asarray(refreshed))))
+            ):
+                raise ValueError(
+                    "Reanalysis changed the declared field layout or is nonfinite."
+                )
+            updated = list(completed_fields)
+            updated[index] = refreshed
+            completed_fields = tuple(updated)
+            prepared_id = state_space.prepared_id
+            compilation_id = state_problem.compilation_id
+            return _SerialReanalysisCandidate(
+                completed_fields, prepared_id, compilation_id, reanalysis
+            )
+        except (TypeError, ValueError, RuntimeError, NotImplementedError) as error:
+            return self._retained(
+                accepted,
+                mesh,
+                f"candidate-reanalysis-refused: {error}",
+                periodic_transfers=fields.periodic,
+                field_transfers=fields.forms,
+                conservative_transfers=fields.conservative,
+                surface_conservative_transfers=fields.surface,
+                reanalysis=reanalysis
+                if isinstance(reanalysis, FiniteElementReanalysisResult)
+                else None,
+            )
+
+    @checked
+    def execute(
+        self,
+        accepted: FiniteElementAcceptedState,
+        mesh: CellMesh,
+        adaptation: MeshAdaptationResult,
+        args: object = None,
+        /,
+        *,
+        reanalysis_action: Callable | None = None,
+    ) -> FiniteElementTopologyResult:
+        if reanalysis_action is not None and not callable(reanalysis_action):
+            raise TypeError("reanalysis_action must be callable or None.")
+        if (
+            mesh.topology_id != accepted.topology_id
+            or adaptation.source.mesh.mesh_id != mesh.mesh_id
+        ):
+            raise ValueError("Accepted state and mesh adaptation disagree.")
+        transition = adaptation.transition
+        if transition is None:
+            return self._retained(accepted, mesh, "adaptation-unchanged")
+        if accepted.field_ownership is not None:
+            return self._retained(
+                accepted,
+                mesh,
+                "owner-local-accepted-fields-require-pure-repartition",
+            )
+        candidate_mesh = adaptation.target.mesh
+        transfers = self._prepare_serial_candidate_fields(
+            accepted, mesh, candidate_mesh, adaptation, transition, args
+        )
+        if isinstance(transfers, FiniteElementTopologyResult):
+            return transfers
+        (
+            completed_fields,
+            periodic_transfers,
+            field_transfers,
+            conservative_transfers,
+            surface_conservative_transfers,
+        ) = transfers
         candidate_materials: MaterialTransaction | None
         if accepted.materials is None:
             candidate_materials = None
@@ -6625,231 +7066,19 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
             f"{accepted.compilation_id}:transition:{transition.transition_id}"
         )
         if reanalysis_action is not None:
-            try:
-                reanalysis = reanalysis_action(
-                    candidate_mesh,
-                    completed_fields,
-                    candidate_materials,
-                    adaptation,
-                    args,
-                )
-                if not isinstance(reanalysis, FiniteElementReanalysisResult):
-                    raise TypeError(
-                        "Reanalysis must return FiniteElementReanalysisResult."
-                    )
-                problem = reanalysis.problem
-                discretization = problem.discretization
-                if not isinstance(discretization, FiniteElementDiscretization):
-                    raise TypeError(
-                        "Reanalysis requires a finite-element discretization."
-                    )
-                matching = [
-                    index
-                    for index, layout in enumerate(accepted.field_layouts)
-                    if layout.name == reanalysis.field_name
-                ]
-                if len(matching) != 1 or len(discretization.field_spaces) != 1:
-                    raise ValueError("Reanalysis must bind one declared scalar field.")
-                index = matching[0]
-                layout = accepted.field_layouts[index]
-                if layout.transfer_semantics in (
-                    FiniteElementFieldTransferSemantics.CONSERVATIVE_CELL_AVERAGE,
-                    FiniteElementFieldTransferSemantics.CONSERVATIVE_SURFACE_CONTENT,
-                    FiniteElementFieldTransferSemantics.MATERIAL_FOLLOWING_CONTENT,
-                ):
-                    raise ValueError(
-                        "Reanalysis cannot replace a conservative field after its transfer proof."
-                    )
-                from ..geometry._mesh_certificates import _same_tree_content
-
-                declared = layout.field_spec.resolve(candidate_mesh)
-                actual = discretization.elements[0]
-                if (
-                    discretization.mesh.mesh_id != candidate_mesh.mesh_id
-                    or discretization.default_runtime.geometry_layout_id
-                    != adaptation.target.geometry.geometry_layout_id
-                    or not np.array_equal(
-                        np.asarray(discretization.default_runtime.coordinates),
-                        np.asarray(adaptation.target.geometry.coordinates),
-                    )
-                    or discretization.field_spaces[0].name != layout.name
-                    or not all(
-                        _same_tree_content(left, right)
-                        for left, right in zip(declared, actual, strict=True)
-                    )
-                ):
-                    raise ValueError(
-                        "Reanalysis problem does not bind the candidate field and geometry."
-                    )
-                context = problem._execution_context(args)
-                runtime = context.runtime
-                if (
-                    not isinstance(runtime, FiniteElementRuntimeData)
-                    or runtime.topology_id != candidate_mesh.topology_id
-                    or runtime.geometry_layout_id
-                    != adaptation.target.geometry.geometry_layout_id
-                    or not np.array_equal(
-                        np.asarray(runtime.coordinates),
-                        np.asarray(adaptation.target.geometry.coordinates),
-                    )
-                ):
-                    raise ValueError(
-                        "Reanalysis runtime does not bind the candidate geometry."
-                    )
-                system, rhs = problem.linear_system(context)
-                original_check = reanalysis.solve_check
-                if original_check.kind != "primal" or not bool(
-                    np.all(np.asarray(original_check.valid))
-                ):
-                    raise ValueError("Reanalysis supplied an invalid primal solve.")
-                from .._model._structure import model_structure_recipe
-                from ..linalg._runtime import _assess_linear_system_result
-
-                current_check = _assess_linear_system_result(
-                    system,
-                    rhs,
-                    reanalysis.solution,
-                    reanalysis.check_policy,
-                    kind="primal",
-                    stability_operator=system.operator,
-                    primal_valid=True,
-                )
-                context_values = (
-                    context.user_args,
-                    context.time,
-                    context.lift,
-                    context.lift_rate,
-                    context.lift_acceleration,
-                    context.metric_data,
-                )
-                operator_numeric_id = canonical_fingerprint(
-                    {
-                        "kind": "finite-element-reanalysis-current-operator",
-                        "compilation": problem.compilation_id,
-                        "operator": system.operator.operator_id,
-                        "operator_arrays": array_tree_fingerprint(system.operator),
-                        "context_structure": model_structure_recipe(
-                            context_values, path="finite_element_reanalysis.context"
-                        ),
-                        "context_arrays": array_tree_fingerprint(context_values),
-                    }
-                )
-                reanalysis = FiniteElementReanalysisResult(
-                    problem,
-                    reanalysis.solution,
-                    current_check,
-                    reanalysis.field_name,
-                    state_problem=reanalysis.state_problem,
-                    check_policy=reanalysis.check_policy,
-                    rhs_id=canonical_fingerprint(array_tree_fingerprint(rhs)),
-                    operator_numeric_id=operator_numeric_id,
-                )
-                if not bool(np.all(np.asarray(current_check.valid))):
-                    raise ValueError(
-                        "Reanalysis state fails the current system's solve check."
-                    )
-                residual = np.asarray(
-                    problem.residual(reanalysis.solution.value, context)
-                )
-                if residual.ndim != 1 or not np.all(np.isfinite(residual)):
-                    raise ValueError(
-                        "Reanalysis state has an invalid current physical residual."
-                    )
-                state_problem = reanalysis.state_problem
-                if state_problem is None:
-                    if len(accepted.field_layouts) != 1:
-                        raise ValueError(
-                            "Multi-field reanalysis requires the complete candidate state program."
-                        )
-                    state_problem = problem
-                state_space = state_problem.discretization
-                if not isinstance(state_space, FiniteElementDiscretization):
-                    raise TypeError(
-                        "State program requires a finite-element discretization."
-                    )
-                if (
-                    state_space.mesh.mesh_id != candidate_mesh.mesh_id
-                    or state_space.default_runtime.geometry_layout_id
-                    != adaptation.target.geometry.geometry_layout_id
-                    or not np.array_equal(
-                        np.asarray(state_space.default_runtime.coordinates),
-                        np.asarray(adaptation.target.geometry.coordinates),
-                    )
-                    or tuple(field.name for field in state_space.field_spaces)
-                    != tuple(item.name for item in accepted.field_layouts)
-                    or state_problem.form.field_names
-                    != tuple(item.name for item in accepted.field_layouts)
-                ):
-                    raise ValueError(
-                        "Complete state program does not bind all candidate fields and geometry."
-                    )
-                from ..equations._finite_element_variational import _action_output_fields
-
-                reanalyzed_actions = tuple(
-                    action
-                    for action in state_problem.form.actions
-                    if reanalysis.field_name in _action_output_fields(action)
-                )
-                if not _same_tree_content(reanalyzed_actions, problem.form.actions):
-                    raise ValueError(
-                        "Complete state program does not bind the actual reanalysis actions."
-                    )
-                for field_layout, actual_elements, dof_map, field_value in zip(
-                    accepted.field_layouts,
-                    state_space.elements,
-                    state_space.dof_maps,
-                    completed_fields,
-                    strict=True,
-                ):
-                    if (
-                        dof_map.component_shape != field_layout.field_spec.component_shape
-                        or tuple(field_value.shape)
-                        != (dof_map.global_dof_count, *dof_map.component_shape)
-                        or np.dtype(field_value.dtype) != state_space.coefficient_dtype
-                    ):
-                        raise ValueError(
-                            "Complete state program changed a declared field DOF layout."
-                        )
-                    declared_elements = field_layout.field_spec.resolve(candidate_mesh)
-                    if not all(
-                        _same_tree_content(left, right)
-                        for left, right in zip(
-                            declared_elements, actual_elements, strict=True
-                        )
-                    ):
-                        raise ValueError(
-                            "Complete state program changed a declared field basis."
-                        )
-                refreshed = jnp.asarray(
-                    problem.expand(reanalysis.solution.value, context)
-                )
-                if (
-                    refreshed.shape != completed_fields[index].shape
-                    or np.dtype(refreshed.dtype) != state_space.coefficient_dtype
-                    or np.dtype(refreshed.dtype) != discretization.coefficient_dtype
-                    or not bool(np.all(np.isfinite(np.asarray(refreshed))))
-                ):
-                    raise ValueError(
-                        "Reanalysis changed the declared field layout or is nonfinite."
-                    )
-                fields = list(completed_fields)
-                fields[index] = refreshed
-                completed_fields = tuple(fields)
-                prepared_id = state_space.prepared_id
-                compilation_id = state_problem.compilation_id
-            except (TypeError, ValueError, RuntimeError, NotImplementedError) as error:
-                return self._retained(
-                    accepted,
-                    mesh,
-                    f"candidate-reanalysis-refused: {error}",
-                    periodic_transfers=periodic_transfers,
-                    field_transfers=field_transfers,
-                    conservative_transfers=conservative_transfers,
-                    surface_conservative_transfers=surface_conservative_transfers,
-                    reanalysis=reanalysis
-                    if isinstance(reanalysis, FiniteElementReanalysisResult)
-                    else None,
-                )
+            reanalyzed = self._prepare_serial_candidate_reanalysis(
+                accepted,
+                mesh,
+                candidate_mesh,
+                adaptation,
+                transfers,
+                candidate_materials,
+                reanalysis_action,
+                args,
+            )
+            if isinstance(reanalyzed, FiniteElementTopologyResult):
+                return reanalyzed
+            completed_fields, prepared_id, compilation_id, reanalysis = reanalyzed
         certified = self.certify(
             candidate_mesh,
             completed_fields,
@@ -6901,6 +7130,78 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
             check_transformed_callables=True,
         )
 
+    def _prepare_hp_field_transfer(
+        self,
+        accepted: FiniteElementAcceptedState,
+        transaction: FiniteElementHPTransaction,
+        args: object,
+        /,
+    ) -> tuple[Array, ...] | str:
+        """Admit automatic nested or explicit per-field hp transfer before certification."""
+        transfers = transaction.p_transfers + transaction.h_transfers
+        for layout in accepted.field_layouts:
+            match layout.transfer_semantics:
+                case FiniteElementFieldTransferSemantics.MATERIAL_FOLLOWING_CONTENT:
+                    return (
+                        "material-following-hp-transfer-requires-validated-material-chain"
+                    )
+                case FiniteElementFieldTransferSemantics.EULERIAN_PHYSICAL_OVERLAP:
+                    if self.eulerian_field_transfer is None:
+                        return "eulerian-physical-overlap-transfer-policy-required"
+                case FiniteElementFieldTransferSemantics.NONCONSERVATIVE_INTERPOLATION:
+                    if self.nonconservative_field_transfer is None:
+                        return "nonconservative-interpolation-transfer-policy-required"
+                case FiniteElementFieldTransferSemantics.NESTED_FE:
+                    if (
+                        layout.storage_kind != "hp_cell_slots"
+                        and self.nested_field_transfer is None
+                    ):
+                        return "nested-fe-field-transfer-policy-required"
+                case FiniteElementFieldTransferSemantics.CONSERVATIVE_CELL_AVERAGE:
+                    return "conservative-cell-average-hp-storage-is-not-supported"
+                case FiniteElementFieldTransferSemantics.CONSERVATIVE_SURFACE_CONTENT:
+                    return "conservative-surface-content-hp-storage-is-not-supported"
+                case other:
+                    assert_never(other)
+        all_nested_hp = all(
+            layout.storage_kind == "hp_cell_slots"
+            and layout.transfer_semantics is FiniteElementFieldTransferSemantics.NESTED_FE
+            for layout in accepted.field_layouts
+        )
+        if all_nested_hp:
+            if len(transfers) != len(accepted.fields):
+                raise ValueError(
+                    "Automatic hp state transfer requires one transfer per field."
+                )
+            if not _hp_field_layouts_match(transaction.accepted, accepted.field_layouts):
+                return "hp-field-layout-mismatch"
+            candidate_fields = tuple(
+                transfer.apply_l2_projection(field)
+                for transfer, field in zip(transfers, accepted.fields, strict=True)
+            )
+        else:
+            if any(
+                layout.storage_kind == "hp_cell_slots"
+                for layout in accepted.field_layouts
+            ):
+                return "mixed-hp-cell-slot-transfer-is-not-supported"
+            candidate_rows: list[Array] = []
+            for field, layout in zip(
+                accepted.fields, accepted.field_layouts, strict=True
+            ):
+                action = self._field_transfer_action(layout.transfer_semantics)
+                if action is None:
+                    return "declared-hp-field-transfer-action-required"
+                try:
+                    candidate = jnp.asarray(action(field, layout, transaction, args))
+                except (TypeError, ValueError, NotImplementedError) as error:
+                    return f"declared-hp-field-transfer-refused: {error}"
+                if candidate.ndim == 0 or candidate.shape[1:] != field.shape[1:]:
+                    return "declared-hp-field-transfer-changed-payload-shape"
+                candidate_rows.append(candidate)
+            candidate_fields = tuple(candidate_rows)
+        return candidate_fields
+
     @checked
     def execute_hp(
         self,
@@ -6916,7 +7217,6 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
 
         if accepted.topology_id != transaction.accepted.topology.topology_id:
             raise ValueError("Accepted state and hp transaction topology disagree.")
-        transfers = transaction.p_transfers + transaction.h_transfers
 
         def retained(diagnostics: str, /) -> FiniteElementHPTopologyResult:
             return FiniteElementHPTopologyResult(
@@ -6934,115 +7234,16 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
         if accepted.field_ownership is not None:
             return retained("owner-local-accepted-fields-require-pure-repartition")
 
-        for layout in accepted.field_layouts:
-            match layout.transfer_semantics:
-                case FiniteElementFieldTransferSemantics.MATERIAL_FOLLOWING_CONTENT:
-                    return retained(
-                        "material-following-hp-transfer-requires-validated-material-chain"
-                    )
-                case FiniteElementFieldTransferSemantics.EULERIAN_PHYSICAL_OVERLAP:
-                    if self.eulerian_field_transfer is None:
-                        return retained(
-                            "eulerian-physical-overlap-transfer-policy-required"
-                        )
-                case FiniteElementFieldTransferSemantics.NONCONSERVATIVE_INTERPOLATION:
-                    if self.nonconservative_field_transfer is None:
-                        return retained(
-                            "nonconservative-interpolation-transfer-policy-required"
-                        )
-                case FiniteElementFieldTransferSemantics.NESTED_FE:
-                    if (
-                        layout.storage_kind != "hp_cell_slots"
-                        and self.nested_field_transfer is None
-                    ):
-                        return retained("nested-fe-field-transfer-policy-required")
-                case FiniteElementFieldTransferSemantics.CONSERVATIVE_CELL_AVERAGE:
-                    return retained(
-                        "conservative-cell-average-hp-storage-is-not-supported"
-                    )
-                case FiniteElementFieldTransferSemantics.CONSERVATIVE_SURFACE_CONTENT:
-                    return retained(
-                        "conservative-surface-content-hp-storage-is-not-supported"
-                    )
-                case other:
-                    assert_never(other)
-        all_nested_hp = all(
-            layout.storage_kind == "hp_cell_slots"
-            and layout.transfer_semantics is FiniteElementFieldTransferSemantics.NESTED_FE
-            for layout in accepted.field_layouts
-        )
-        if all_nested_hp:
-            if len(transfers) != len(accepted.fields):
-                raise ValueError(
-                    "Automatic hp state transfer requires one transfer per field."
-                )
-            if not _hp_field_layouts_match(transaction.accepted, accepted.field_layouts):
-                return FiniteElementHPTopologyResult(
-                    accepted,
-                    transaction.accepted,
-                    None,
-                    tuple(
-                        (str(name), jnp.asarray(value)) for name, value in auxiliary_state
-                    ),
-                    tuple(
-                        (str(name), jnp.asarray(value))
-                        for name, value in integrator_state
-                    ),
-                    jnp.asarray(False),
-                    "hp-field-layout-mismatch",
-                )
-            candidate_fields = tuple(
-                transfer.apply_l2_projection(field)
-                for transfer, field in zip(transfers, accepted.fields, strict=True)
-            )
-        else:
-            if any(
-                layout.storage_kind == "hp_cell_slots"
-                for layout in accepted.field_layouts
-            ):
-                return retained("mixed-hp-cell-slot-transfer-is-not-supported")
-            candidate_rows: list[Array] = []
-            for field, layout in zip(
-                accepted.fields, accepted.field_layouts, strict=True
-            ):
-                action = self._field_transfer_action(layout.transfer_semantics)
-                if action is None:
-                    return retained("declared-hp-field-transfer-action-required")
-                try:
-                    candidate = jnp.asarray(action(field, layout, transaction, args))
-                except (TypeError, ValueError, NotImplementedError) as error:
-                    return retained(f"declared-hp-field-transfer-refused: {error}")
-                if candidate.ndim == 0 or candidate.shape[1:] != field.shape[1:]:
-                    return retained("declared-hp-field-transfer-changed-payload-shape")
-                candidate_rows.append(candidate)
-            candidate_fields = tuple(candidate_rows)
+        candidate_fields = self._prepare_hp_field_transfer(accepted, transaction, args)
+        if isinstance(candidate_fields, str):
+            return retained(candidate_fields)
         if len(candidate_fields) != len(accepted.fields):
-            return FiniteElementHPTopologyResult(
-                accepted,
-                transaction.accepted,
-                None,
-                tuple((str(name), jnp.asarray(value)) for name, value in auxiliary_state),
-                tuple(
-                    (str(name), jnp.asarray(value)) for name, value in integrator_state
-                ),
-                jnp.asarray(False),
-                "hp-field-transfer-count-mismatch",
-            )
+            return retained("hp-field-transfer-count-mismatch")
         candidate_materials: MaterialTransaction | None
         if accepted.materials is None:
             candidate_materials = None
         elif self.material_transfer is None:
-            return FiniteElementHPTopologyResult(
-                accepted,
-                transaction.accepted,
-                None,
-                tuple((str(name), jnp.asarray(value)) for name, value in auxiliary_state),
-                tuple(
-                    (str(name), jnp.asarray(value)) for name, value in integrator_state
-                ),
-                jnp.asarray(False),
-                "material-transfer-policy-required",
-            )
+            return retained("material-transfer-policy-required")
         else:
             candidate_materials = self.material_transfer(
                 accepted.materials,
@@ -7050,20 +7251,7 @@ class FiniteElementTopologyTransaction(StrictModule, NonTrainableState):
                 args,
             )
             if not isinstance(candidate_materials, MaterialTransaction):
-                return FiniteElementHPTopologyResult(
-                    accepted,
-                    transaction.accepted,
-                    None,
-                    tuple(
-                        (str(name), jnp.asarray(value)) for name, value in auxiliary_state
-                    ),
-                    tuple(
-                        (str(name), jnp.asarray(value))
-                        for name, value in integrator_state
-                    ),
-                    jnp.asarray(False),
-                    "material-transfer-rejected",
-                )
+                return retained("material-transfer-rejected")
         auxiliary = tuple(
             (str(name), jnp.asarray(value)) for name, value in auxiliary_state
         )

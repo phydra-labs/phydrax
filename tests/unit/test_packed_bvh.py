@@ -107,7 +107,7 @@ def test_packed_bvh_keeps_x64_disabled_float_warning() -> None:
         assert bvh.left.dtype == jnp.int32
 
 
-def test_packed_bvh_scenario_1() -> None:
+def test_packed_bvh_point_queries_match_bounds() -> None:
     lower = jnp.stack(
         (jnp.arange(8, dtype="float64"), jnp.zeros(8), jnp.zeros(8)), axis=-1
     )
@@ -131,6 +131,9 @@ def test_packed_bvh_scenario_1() -> None:
     assert _candidate_sets(*chunked[:2]) == _candidate_sets(*vectorized[:2])
     assert jnp.all(chunked[2])
     assert jnp.array_equal(chunked[2], vectorized[2])
+
+
+def test_packed_bvh_ray_queries_preserve_closest_intersection() -> None:
     lower = jnp.asarray(((0.0, -1.0, -1.0), (2.0, -1.0, -1.0)))
     upper = jnp.asarray(((1.0, 1.0, 1.0), (3.0, 1.0, 1.0)))
     bvh = prepare_bvh(lower, upper, policy=BVHBuildPolicy(leaf_size=1))
@@ -175,6 +178,9 @@ def test_packed_bvh_scenario_1() -> None:
                 items = leaf_items[leaf][leaf_items[leaf] >= 0]
                 assert np.all(node_min[node] <= lower[items])
                 assert np.all(node_max[node] >= upper[items])
+
+
+def test_packed_bvh_leaf_items_form_complete_partition_within_depth_bound() -> None:
     lower = np.zeros((40, 2))
     upper = np.ones((40, 2))
     bvh = prepare_bvh(
@@ -187,7 +193,7 @@ def test_packed_bvh_scenario_1() -> None:
     assert bvh.max_depth <= 6
 
 
-def test_packed_bvh_scenario_2() -> None:
+def test_packed_bvh_nearest_item_matches_brute_force() -> None:
     lower = np.asarray(((0.1, 1.0 / 3.0), (0.7, 2.0 / 3.0)))
     upper = lower + np.asarray((1.0e-9, 0.2))
     bvh = prepare_bvh(lower, upper, dtype=jnp.float32)
@@ -214,6 +220,9 @@ def test_packed_bvh_scenario_2() -> None:
             np.asarray(result.distance_squared), np.take_along_axis(distance, expected, 1)
         )
         assert np.asarray(result.items)[-2:, :2].tolist() == [[5, 105], [6, 106]]
+
+
+def test_packed_bvh_bounded_nearest_query_returns_exact_reference() -> None:
     points = np.asarray(((0.0, 0.0), (1.0, 0.0)))
     bvh = prepare_bvh(points, points, dtype=jnp.float64)
 
@@ -252,7 +261,7 @@ def test_packed_bvh_scenario_2() -> None:
         np.testing.assert_allclose(np.asarray(gradient), expected)
 
 
-def test_packed_bvh_scenario_3() -> None:
+def test_packed_bvh_overlap_pairs_match_brute_force() -> None:
     for kind in _KINDS:
         for touching in (False, True):
             first_lower, first_upper = _random_boxes(11, 120)
@@ -304,6 +313,9 @@ def test_packed_bvh_scenario_3() -> None:
                 ),
                 expected,
             )
+
+
+def test_packed_bvh_overlap_checks_capacity_and_routes() -> None:
     lower, upper = _random_boxes(21, 60, scale=0.3)
     bvh = prepare_bvh(lower, upper, policy=BVHBuildPolicy(leaf_size=4))
     expected = _brute_pairs(lower, upper, lower, upper, False)

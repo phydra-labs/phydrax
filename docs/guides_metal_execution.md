@@ -514,3 +514,4 @@ delta and `+1.37 W` GPU power on `pinn-256-n4096`, `+5.60 GB/s` DRAM delta on
 SRAM-resident `batched-heun-1024`); these counters are system-wide (not
 process-isolated, including desktop WindowServer activity) and `libIOReport` is
 never linked into `phydrax-metal`.
+Only complete active/idle pairs from the same trial contribute to a metric or delta. Missing residency pairs leave classification unavailable; a different counter is not a substitute for GPUPH.

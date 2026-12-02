@@ -54,7 +54,9 @@ def discover_breakpoints(
         raise ValueError("Breakpoint discovery bounds must have shape (2,).")
     parameter = jnp.linspace(0.0, 1.0, plan.pilot_count)
     nested = 0.5 * (1.0 - jnp.cos(jnp.pi * parameter))
-    points = bounds_[0] + (bounds_[1] - bounds_[0]) * nested
+    points = jnp.clip(
+        (1.0 - nested) * bounds_[0] + nested * bounds_[1], bounds_[0], bounds_[1]
+    )
     values = jnp.asarray(integrand(points))
     if values.ndim == 0 or values.shape[0] != plan.pilot_count:
         raise ValueError("Breakpoint pilot integrands must preserve the point axis.")
@@ -97,7 +99,7 @@ def discover_breakpoints(
 
     def refine(carry: _RefineCarry, _: None) -> tuple[_RefineCarry, None]:
         lower, upper, lower_value, upper_value, lower_finite, upper_finite = carry
-        midpoint = 0.5 * (lower + upper)
+        midpoint = 0.5 * lower + 0.5 * upper
         mid_values = jnp.asarray(integrand(midpoint))
         mid_rows, mid_finite = _row_values(mid_values)
         left_defect = jnp.where(
@@ -127,7 +129,7 @@ def discover_breakpoints(
         length=plan.refinement_rounds,
     )
     left, right, _, _, left_finite, right_finite = refined
-    candidates = jax.lax.stop_gradient(0.5 * (left + right))
+    candidates = jax.lax.stop_gradient(0.5 * left + 0.5 * right)
     kinds = jnp.where(
         ~(left_finite & right_finite),
         _BREAKPOINT_NONFINITE,

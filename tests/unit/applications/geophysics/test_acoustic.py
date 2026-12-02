@@ -41,7 +41,7 @@ def _survey(steps: Any = 19, absorber: Any = 3) -> Any:
     return plan, acquisition, rates
 
 
-def test_acoustic_scenario_1() -> None:
+def test_acoustic_sampling_interpolates_affine_fields_and_is_adjoint() -> None:
     grid = AcousticGrid((7, 9), (0.002, 0.003), (0.01, -0.02), length_unit=KILOMETER)
     points = np.asarray([[11.2, -18.1], [17.3, 1.8], [22.0, 4.0]])
     sampling = PreparedAcousticSampling(grid, points)
@@ -85,6 +85,9 @@ def test_acoustic_scenario_1() -> None:
         np.testing.assert_allclose(
             neighbors, jnp.full((2 * dimensions,), neighbors[0]), rtol=2e-6
         )
+
+
+def test_acoustic_periodic_wave_matches_discrete_dispersion() -> None:
     nx, steps, dt, speed = 32, 40, 0.1, 2.0
     grid = AcousticGrid((nx, 4), (1.0, 1.0), (0.5, 0.5))
     # ty: ignore[invalid-argument-type]
@@ -111,7 +114,7 @@ def test_acoustic_scenario_1() -> None:
     assert float(jnp.max(jnp.abs(result.final_state.pressure - continuum))) < 0.02
 
 
-def test_acoustic_scenario_2() -> None:
+def test_cfl_preparation_and_dynamic_material_fail_closed() -> None:
     grid = AcousticGrid((7, 7), (1.0, 1.0))
     with pytest.raises(ValueError, match="CFL"):
         ConstantDensityAcousticPlan(grid, 0.8, 2, 1.0)
@@ -125,6 +128,9 @@ def test_acoustic_scenario_2() -> None:
             match="wavespeed",
         ):
             jax.block_until_ready(forward(speed))
+
+
+def test_checkpoint_continuation_preserves_split_absorber_state() -> None:
     plan, acquisition, _ = _survey(steps=9)
     full_plan = ConstantDensityAcousticPlan(
         plan.grid,
@@ -168,6 +174,9 @@ def test_acoustic_scenario_2() -> None:
     )
     with pytest.raises(ValueError, match="different prepared plan"):
         wrong_plan.restart(checkpoint, acquisition, jnp.zeros((9, 1)))
+
+
+def test_split_damping_reduces_late_box_energy_without_perfect_pml_claim() -> None:
     grid = AcousticGrid((41, 41), (0.5, 0.5))
     # ty: ignore[invalid-argument-type]
     acquisition = SeismicAcquisition(grid, [[10.0, 10.0]], [[10.0, 10.0]])

@@ -61,7 +61,7 @@ def test_oriented_incidence_is_canonical_and_preserves_repeated_faces() -> None:
             EntitySet("vertices", 0, np.asarray([7, 3, 7]) * scale)
 
 
-def test_cell_incidence_scenario_1() -> None:
+def test_polygonal_incidence_orients_mixed_blocks_and_rejects_defects() -> None:
     triangles = np.asarray([[0, 1, 3], [1, 4, 3]])
     quadrilaterals = np.asarray([[1, 2, 5, 4]])
     pentagons = np.asarray([[3, 4, 5, 6, 7]])
@@ -83,12 +83,20 @@ def test_cell_incidence_scenario_1() -> None:
         polygonal_connectivity(
             np.asarray([[0, 1, 2]]), None, 3, polygons=(np.asarray([[2, 0, 1]]),)
         )
+
+
+def test_tetrahedral_incidence_rejects_nonmanifold_faces_and_flipped_cells() -> None:
     with pytest.raises(ValueError, match="face-manifold"):
         tetrahedral_connectivity(
             np.asarray([[0, 1, 2, 3], [0, 2, 1, 4], [0, 1, 2, 5]]), 6
         )
     with pytest.raises(ValueError, match="opposite orientation"):
         tetrahedral_connectivity(np.asarray([[0, 1, 2, 3], [0, 1, 2, 4]]), 5)
+
+
+def test_hexahedral_incidence_rejects_incompatible_nonmanifold_and_mirrored_cells() -> (
+    None
+):
     lower = np.arange(8)
     upper = np.arange(8) + 4
     stacked = hexahedral_connectivity(np.stack((lower, upper)), 12)
@@ -155,7 +163,7 @@ def test_tetrahedral_entity_ids_ignore_cell_order_and_even_vertex_permutations()
     )
 
 
-def test_cell_incidence_scenario_2() -> None:
+def test_polyhedral_shared_faces_must_be_reversed_and_first_cell_defect_wins() -> None:
     first = ((0, 2, 1), (0, 1, 3), (1, 2, 3), (2, 0, 3))
     # The shared face (1, 2, 3) appears reversed and rotated as (3, 2, 1).
     second = ((3, 2, 1), (3, 1, 4), (2, 3, 4), (1, 2, 4))
@@ -185,6 +193,9 @@ def test_cell_incidence_scenario_2() -> None:
         polyhedral_connectivity((three_faces, non_simple), 5)
     with pytest.raises(ValueError, match="must be simple"):
         polyhedral_connectivity((non_simple, three_faces), 5)
+
+
+def test_mixed_standard_blocks_share_one_oriented_complex() -> None:
     points = np.asarray(
         [
             [0.0, 0.0, 0.0],

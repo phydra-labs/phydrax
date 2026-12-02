@@ -219,60 +219,9 @@ class DarkTwoBodyReactionPlan(StrictModule, NonTrainableState):
         charge_tolerance: float = 0.0,
         detailed_balance_tolerance: float = 1.0e-10,
     ) -> None:
-        if (
-            not isinstance(incoming_species, tuple)
-            or len(incoming_species) != 2
-            or not all(
-                isinstance(item, DarkSectorSpeciesPlan) for item in incoming_species
-            )
-        ):
-            raise TypeError(
-                "incoming_species must be a pair of DarkSectorSpeciesPlan objects."
-            )
-        if (
-            not isinstance(outgoing_species, tuple)
-            or len(outgoing_species) != 2
-            or not all(
-                isinstance(item, DarkSectorSpeciesPlan) for item in outgoing_species
-            )
-        ):
-            raise TypeError(
-                "outgoing_species must be a pair of DarkSectorSpeciesPlan objects."
-            )
-        if not isinstance(
-            forward_kernel, TwoBodyDifferentialKernelPlan
-        ) or not isinstance(reverse_kernel, TwoBodyDifferentialKernelPlan):
-            raise TypeError(
-                "Reaction kernels must be TwoBodyDifferentialKernelPlan objects."
-            )
-        incoming_ids = tuple(item.species_plan_id for item in incoming_species)
-        outgoing_ids = tuple(item.species_plan_id for item in outgoing_species)
-        if (
-            forward_kernel.first_species.species_plan_id,
-            forward_kernel.second_species.species_plan_id,
-        ) != incoming_ids:
-            raise ValueError(
-                "Forward kernel species do not match the incoming pair order."
-            )
-        if (
-            reverse_kernel.first_species.species_plan_id,
-            reverse_kernel.second_species.species_plan_id,
-        ) != outgoing_ids:
-            raise ValueError(
-                "Reverse kernel species do not match the outgoing pair order."
-            )
-        species = (*incoming_species, *outgoing_species)
-        mass_units = {item.mass_unit for item in species}
-        energy_units = {item.energy_unit for item in species}
-        if len(mass_units) != 1 or len(energy_units) != 1:
-            raise ValueError(
-                "All reaction species must share explicit mass and energy units."
-            )
-        if (
-            forward_kernel.speed_unit != reverse_kernel.speed_unit
-            or forward_kernel.cross_section_unit != reverse_kernel.cross_section_unit
-        ):
-            raise ValueError("Forward and reverse kernels must share physical units.")
+        incoming_ids, outgoing_ids, species = self._admit_reaction_pair(
+            incoming_species, outgoing_species, forward_kernel, reverse_kernel
+        )
         forward_outgoing_identical = outgoing_ids[0] == outgoing_ids[1]
         reverse_outgoing_identical = incoming_ids[0] == incoming_ids[1]
 
@@ -358,36 +307,13 @@ class DarkTwoBodyReactionPlan(StrictModule, NonTrainableState):
         if not np.isfinite(balance_tolerance) or balance_tolerance <= 0.0:
             raise ValueError("detailed_balance_tolerance must be finite and positive.")
 
-        declared_charge_names = incoming_species[0].charge_names
-        if any(item.charge_names != declared_charge_names for item in species):
-            raise ValueError(
-                "All reaction species must share one ordered conserved-charge basis."
-            )
-        if conserved_charge_names is None:
-            names = incoming_species[0].charge_names
-        else:
-            names = tuple(str(name).strip() for name in conserved_charge_names)
-        if names != declared_charge_names:
-            raise ValueError(
-                "conserved_charge_names must include the complete species charge basis."
-            )
-        if any(not name for name in names) or len(set(names)) != len(names):
-            raise ValueError("Conserved charge names must be non-empty and unique.")
-        incoming_charge = np.asarray(
-            [
-                sum(float(np.asarray(item.charge(name))) for item in incoming_species)
-                for name in names
-            ]
+        names, charge_residual = self._conserved_charge_bank(
+            incoming_species,
+            outgoing_species,
+            species,
+            conserved_charge_names,
+            charge_tolerance_,
         )
-        outgoing_charge = np.asarray(
-            [
-                sum(float(np.asarray(item.charge(name))) for item in outgoing_species)
-                for name in names
-            ]
-        )
-        charge_residual = outgoing_charge - incoming_charge
-        if np.any(np.abs(charge_residual) > charge_tolerance_):
-            raise ValueError("The declared two-body reaction does not conserve charge.")
 
         incoming_mass = tuple(item.mass for item in incoming_species)
         outgoing_mass = tuple(item.mass for item in outgoing_species)
@@ -471,6 +397,111 @@ class DarkTwoBodyReactionPlan(StrictModule, NonTrainableState):
                 "detailed_balance_tolerance": balance_tolerance,
             }
         )
+
+    @staticmethod
+    def _admit_reaction_pair(
+        incoming_species: tuple[DarkSectorSpeciesPlan, DarkSectorSpeciesPlan],
+        outgoing_species: tuple[DarkSectorSpeciesPlan, DarkSectorSpeciesPlan],
+        forward_kernel: TwoBodyDifferentialKernelPlan,
+        reverse_kernel: TwoBodyDifferentialKernelPlan,
+    ) -> tuple[tuple[str, ...], tuple[str, ...], tuple[DarkSectorSpeciesPlan, ...]]:
+        """Bind ordered species and physical units before chart construction."""
+        if (
+            not isinstance(incoming_species, tuple)
+            or len(incoming_species) != 2
+            or not all(
+                isinstance(item, DarkSectorSpeciesPlan) for item in incoming_species
+            )
+        ):
+            raise TypeError(
+                "incoming_species must be a pair of DarkSectorSpeciesPlan objects."
+            )
+        if (
+            not isinstance(outgoing_species, tuple)
+            or len(outgoing_species) != 2
+            or not all(
+                isinstance(item, DarkSectorSpeciesPlan) for item in outgoing_species
+            )
+        ):
+            raise TypeError(
+                "outgoing_species must be a pair of DarkSectorSpeciesPlan objects."
+            )
+        if not isinstance(
+            forward_kernel, TwoBodyDifferentialKernelPlan
+        ) or not isinstance(reverse_kernel, TwoBodyDifferentialKernelPlan):
+            raise TypeError(
+                "Reaction kernels must be TwoBodyDifferentialKernelPlan objects."
+            )
+        incoming_ids = tuple(item.species_plan_id for item in incoming_species)
+        outgoing_ids = tuple(item.species_plan_id for item in outgoing_species)
+        if (
+            forward_kernel.first_species.species_plan_id,
+            forward_kernel.second_species.species_plan_id,
+        ) != incoming_ids:
+            raise ValueError(
+                "Forward kernel species do not match the incoming pair order."
+            )
+        if (
+            reverse_kernel.first_species.species_plan_id,
+            reverse_kernel.second_species.species_plan_id,
+        ) != outgoing_ids:
+            raise ValueError(
+                "Reverse kernel species do not match the outgoing pair order."
+            )
+        species = (*incoming_species, *outgoing_species)
+        mass_units = {item.mass_unit for item in species}
+        energy_units = {item.energy_unit for item in species}
+        if len(mass_units) != 1 or len(energy_units) != 1:
+            raise ValueError(
+                "All reaction species must share explicit mass and energy units."
+            )
+        if (
+            forward_kernel.speed_unit != reverse_kernel.speed_unit
+            or forward_kernel.cross_section_unit != reverse_kernel.cross_section_unit
+        ):
+            raise ValueError("Forward and reverse kernels must share physical units.")
+        return incoming_ids, outgoing_ids, species
+
+    @staticmethod
+    def _conserved_charge_bank(
+        incoming_species: tuple[DarkSectorSpeciesPlan, DarkSectorSpeciesPlan],
+        outgoing_species: tuple[DarkSectorSpeciesPlan, DarkSectorSpeciesPlan],
+        species: tuple[DarkSectorSpeciesPlan, ...],
+        conserved_charge_names: Sequence[str] | None,
+        charge_tolerance: float,
+    ) -> tuple[tuple[str, ...], np.ndarray]:
+        declared_charge_names = incoming_species[0].charge_names
+        if any(item.charge_names != declared_charge_names for item in species):
+            raise ValueError(
+                "All reaction species must share one ordered conserved-charge basis."
+            )
+        names = (
+            declared_charge_names
+            if conserved_charge_names is None
+            else tuple(str(name).strip() for name in conserved_charge_names)
+        )
+        if names != declared_charge_names:
+            raise ValueError(
+                "conserved_charge_names must include the complete species charge basis."
+            )
+        if any(not name for name in names) or len(set(names)) != len(names):
+            raise ValueError("Conserved charge names must be non-empty and unique.")
+        incoming_charge = np.asarray(
+            [
+                sum(float(np.asarray(item.charge(name))) for item in incoming_species)
+                for name in names
+            ]
+        )
+        outgoing_charge = np.asarray(
+            [
+                sum(float(np.asarray(item.charge(name))) for item in outgoing_species)
+                for name in names
+            ]
+        )
+        charge_residual = outgoing_charge - incoming_charge
+        if np.any(np.abs(charge_residual) > charge_tolerance):
+            raise ValueError("The declared two-body reaction does not conserve charge.")
+        return names, charge_residual
 
     @property
     def threshold_energy(self) -> float:

@@ -27,9 +27,14 @@ from benchmarks._runtime import (
     measure_synchronized,
 )
 from phydrax._physical import SpatialCoordinateContract
+from phydrax.discretization._exact_algebraic_geometry import ExactScalar
 from phydrax.discretization.fem._generic import FiniteElementFieldSpec, FiniteElementPlan
 from phydrax.discretization.fem._reference import lagrange_element
-from phydrax.geometry._meshing_domain import MeshingDomain, SourcePreparation
+from phydrax.geometry._meshing_domain import (
+    _PlacedSurfacePatch,
+    MeshingDomain,
+    SourcePreparation,
+)
 from phydrax.geometry.brep import (
     brep_box,
     BRepAffinePlacement,
@@ -210,6 +215,185 @@ def _sharp_measure_case(count: int, *, warmup: int, repeats: int) -> Any:
 
 def _placement_case(instance_count: int) -> Any:
     """Time separate native placement, world evidence and scientific consumers."""
+    source, patches, pcurves = _authored_placement_assembly(instance_count)
+    pose = BRepAffinePlacement.from_matrix(
+        ((0, -1, 0, 2), (1, 0, 0, 1), (0, 0, 1, 0), (0, 0, 0, 1))
+    )
+    policy = BRepTessellationPolicy(
+        linear_deflection=0.1, angular_deflection=0.3, trim_samples_per_edge=3
+    )
+
+    def local_prepare() -> Any:
+        preparation = SourcePreparation(MeshingDomain.from_brep(source))
+        for patch in source.patches:
+            preparation.surface_spans(patch)
+        for pcurve in pcurves:
+            preparation.curve_spans(pcurve)
+        return preparation
+
+    local, local_seconds = measure_synchronized(local_prepare)
+
+    def place() -> Any:
+        first = phx.geometry.edit_brep_occurrence_placement(
+            source,
+            ("first", "leaf"),
+            BRepAffinePlacement.from_matrix(
+                ((1, 0, 0, 1), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
+            ),
+        )
+        return phx.geometry.edit_brep_occurrence_placement(
+            first.model, ("first", "leaf"), pose
+        )
+
+    edited, placement_seconds = measure_synchronized(place)
+    reused, reuse_seconds = measure_synchronized(
+        lambda: local.for_placement_domain(MeshingDomain.from_brep(edited.model))
+    )
+    reused_count = sum(
+        reused.surface_spans(patch) is local.surface_spans(patch)
+        for patch in source.patches
+    )
+    reused_trim_count = sum(
+        reused.curve_spans(pcurve) is local.curve_spans(pcurve) for pcurve in pcurves
+    )
+
+    def world(model: Any, preparation: Any) -> Any:
+        return tessellate_brep_model(model, policy, preparation=preparation)
+
+    (tessellation, certificate), world_seconds = measure_synchronized(
+        lambda: world(edited.model, reused)
+    )
+    (cold_tessellation, cold_certificate), cold_world_seconds = measure_synchronized(
+        lambda: world(
+            edited.model, SourcePreparation(MeshingDomain.from_brep(edited.model))
+        )
+    )
+    np.testing.assert_array_equal(tessellation.vertices, cold_tessellation.vertices)
+    np.testing.assert_array_equal(tessellation.triangles, cold_tessellation.triangles)
+    np.testing.assert_array_equal(
+        tessellation.triangle_occurrence_ids, cold_tessellation.triangle_occurrence_ids
+    )
+    if certificate.certificate_id != cold_certificate.certificate_id:
+        raise ValueError("Cold and reused placement world proofs differ.")
+
+    oracle = _check_prepared_placement_jets(source, patches, reused, pose)
+
+    faces, cells = _placement_coupling_mesh()
+
+    def coupling(model: Any, *, numeric_version: str) -> Any:
+        points = _placed_coupling_coordinates(model)
+        mesh = phx.discretization.CellMesh.from_tetrahedra(points, cells)
+        fem = FiniteElementPlan(
+            mesh, FiniteElementFieldSpec("u", lagrange_element("tetrahedron", 1))
+        ).prepare(numeric_version=numeric_version)
+        surface = phx.geometry.MeshRegion(points, faces, feature_id="placement-benchmark")
+        bem = prepare_scalar_calderon_dp0_3d(
+            surface,
+            policy=LaplaceSingleLayerDP0GalerkinPolicy3D(
+                regular_order=3,
+                singular_order=3,
+                near_order=3,
+                near_ratio=1.0,
+                absolute_tolerance=2.0e-3,
+                relative_tolerance=2.0e-3,
+                target_block_size=4,
+                source_block_size=4,
+            ),
+            numeric_version=numeric_version,
+        )
+        prepared = prepare_scalar_laplace_fem_bem_3d(fem, surface, bem)
+        gradient = jnp.asarray((0.75, -0.5, 0.25), dtype=points.dtype)
+        coefficients = 1.25 + points @ gradient
+        return prepared.interface.trace(coefficients), prepared.interface.conormal(
+            coefficients
+        )
+
+    def contact(model: Any, mesh: Any) -> Any:
+        others = (("second", "leaf"),) + tuple(
+            (f"instance-{index}", "leaf") for index in range(2, instance_count)
+        )
+        return tuple(_placement_contact_pair(model, mesh, path) for path in others)
+
+    epoch, contact_seconds = measure_synchronized(
+        lambda: contact(edited.model, tessellation)
+    )
+    traces, coupling_seconds = measure_synchronized(
+        lambda: coupling(edited.model, numeric_version=edited.model.source_revision)
+    )
+    cold_epoch, cold_contact_seconds = measure_synchronized(
+        lambda: contact(edited.model, cold_tessellation)
+    )
+    cold_traces, cold_coupling_seconds = measure_synchronized(
+        lambda: coupling(
+            edited.model, numeric_version="cold-" + edited.model.source_revision
+        )
+    )
+    for actual_epoch, cold in zip(epoch, cold_epoch, strict=True):
+        np.testing.assert_array_equal(
+            actual_epoch.reference_positions, cold.reference_positions
+        )
+        np.testing.assert_array_equal(actual_epoch.status, cold.status)
+        np.testing.assert_array_equal(actual_epoch.complete, cold.complete)
+        for actual, cold_batch in zip(actual_epoch.batches, cold.batches, strict=True):
+            np.testing.assert_array_equal(actual.valid, cold_batch.valid)
+            np.testing.assert_array_equal(
+                actual.vertex_indices, cold_batch.vertex_indices
+            )
+    for actual, cold_value in zip(traces, cold_traces, strict=True):
+        np.testing.assert_allclose(actual, cold_value)
+
+    def end_to_end() -> Any:
+        preparation = local_prepare()
+        result = place()
+        reused_preparation = preparation.for_placement_domain(
+            MeshingDomain.from_brep(result.model)
+        )
+        tessellated = world(result.model, reused_preparation)
+        return (
+            tessellated,
+            contact(result.model, tessellated[0]),
+            coupling(result.model, numeric_version=result.model.source_revision),
+        )
+
+    _, total_seconds = measure_synchronized(end_to_end)
+    return {
+        "instance_count": instance_count,
+        "source_id": source.source_id,
+        "source_revision": source.source_revision,
+        "edited_source_revision": edited.model.source_revision,
+        "world_certificate_id": certificate.certificate_id,
+        "cold_world_certificate_id": cold_certificate.certificate_id,
+        "surface_carriers": len(source.patches),
+        "prepared_jet_oracle": [[float(value) for value in row] for row in oracle],
+        "prepared_jet_cold_reuse_parity": True,
+        "trim_curve_carriers": len(pcurves),
+        "consumer_scope": "contact moved occurrence against every other; FEM/BEM moved occurrence",
+        "local_preparation_seconds": local_seconds,
+        "placement_seconds": placement_seconds,
+        "local_span_reuse_seconds": reuse_seconds,
+        "local_spans_reused": reused_count,
+        "local_trim_spans_reused": reused_trim_count,
+        "world_tessellation_and_proof_seconds": world_seconds,
+        "cold_world_tessellation_and_proof_seconds": cold_world_seconds,
+        "cold_contact_search_seconds": cold_contact_seconds,
+        "cold_coupling_preparation_and_trace_seconds": cold_coupling_seconds,
+        "cold_reuse_parity": True,
+        "contact_search_seconds": contact_seconds,
+        "coupling_preparation_and_trace_seconds": coupling_seconds,
+        "end_to_end_seconds": total_seconds,
+        "world_triangles": int(tessellation.triangles.shape[0]),
+        "world_certificate_status": certificate.status,
+        "contact_pairs": len(epoch),
+        "contact_candidates": sum(int(item.candidate_count) for item in epoch),
+        "contact_successful": all(bool(item.successful) for item in epoch),
+        "trace": traces[0].tolist(),
+        "conormal": traces[1].tolist(),
+    }
+
+
+def _authored_placement_assembly(
+    instance_count: int,
+) -> tuple[BRepModel, list[BSplineSurfacePatch], list[BSplineCurve]]:
     box = brep_box(
         (0, 0, 0), (1, 1, 1), coordinate_contract=SpatialCoordinateContract.si()
     )
@@ -342,73 +526,23 @@ def _placement_case(instance_count: int) -> Any:
         report=box.report,
         trim_domains=box.trim_domains,
     )
-    pose = BRepAffinePlacement.from_matrix(
-        ((0, -1, 0, 2), (1, 0, 0, 1), (0, 0, 1, 0), (0, 0, 0, 1))
-    )
-    policy = BRepTessellationPolicy(
-        linear_deflection=0.1, angular_deflection=0.3, trim_samples_per_edge=3
-    )
+    return source, patches, pcurves
 
-    def local_prepare() -> Any:
-        preparation = SourcePreparation(MeshingDomain.from_brep(source))
-        for patch in source.patches:
-            preparation.surface_spans(patch)
-        for pcurve in pcurves:
-            preparation.curve_spans(pcurve)
-        return preparation
 
-    local, local_seconds = measure_synchronized(local_prepare)
-
-    def place() -> Any:
-        first = phx.geometry.edit_brep_occurrence_placement(
-            source,
-            ("first", "leaf"),
-            BRepAffinePlacement.from_matrix(
-                ((1, 0, 0, 1), (0, 1, 0, 0), (0, 0, 1, 0), (0, 0, 0, 1))
-            ),
-        )
-        return phx.geometry.edit_brep_occurrence_placement(
-            first.model, ("first", "leaf"), pose
-        )
-
-    edited, placement_seconds = measure_synchronized(place)
-    reused, reuse_seconds = measure_synchronized(
-        lambda: local.for_placement_domain(MeshingDomain.from_brep(edited.model))
-    )
-    reused_count = sum(
-        reused.surface_spans(patch) is local.surface_spans(patch)
-        for patch in source.patches
-    )
-    reused_trim_count = sum(
-        reused.curve_spans(pcurve) is local.curve_spans(pcurve) for pcurve in pcurves
-    )
-
-    def world(model: Any, preparation: Any) -> Any:
-        return tessellate_brep_model(model, policy, preparation=preparation)
-
-    (tessellation, certificate), world_seconds = measure_synchronized(
-        lambda: world(edited.model, reused)
-    )
-    (cold_tessellation, cold_certificate), cold_world_seconds = measure_synchronized(
-        lambda: world(
-            edited.model, SourcePreparation(MeshingDomain.from_brep(edited.model))
-        )
-    )
-    np.testing.assert_array_equal(tessellation.vertices, cold_tessellation.vertices)
-    np.testing.assert_array_equal(tessellation.triangles, cold_tessellation.triangles)
-    np.testing.assert_array_equal(
-        tessellation.triangle_occurrence_ids, cold_tessellation.triangle_occurrence_ids
-    )
-    if certificate.certificate_id != cold_certificate.certificate_id:
-        raise ValueError("Cold and reused placement world proofs differ.")
-
+def _check_prepared_placement_jets(
+    source: BRepModel,
+    patches: list[BSplineSurfacePatch],
+    reused: SourcePreparation,
+    pose: BRepAffinePlacement,
+) -> tuple[tuple[ExactScalar | int, ...], ...]:
     # Compare the actual placed prepared-span jets with a fresh preparation.
     # The oracle differentiates the authored bilinear control net independently,
     # then applies the rigid linear map; it does not differentiate the host edit.
     placed_surface = next(
         item.surface
         for item in reused.domain.patches
-        if getattr(item.surface, "source", None) is source.patches[0]
+        if isinstance(item.surface, _PlacedSurfacePatch)
+        and item.surface.source is source.patches[0]
         and item.surface.placement == pose
     )
     warm_spans = reused.surface_spans(placed_surface)
@@ -451,31 +585,10 @@ def _placement_case(instance_count: int) -> Any:
             raise ValueError(
                 "Prepared placement jet excludes the rigid-transform oracle."
             )
+    return oracle
 
-    def coordinates(model: Any) -> Any:
-        occurrence = next(
-            item
-            for item in model.geometry.iter_occurrences()
-            if item.path == ("first", "leaf")
-        )
-        points = (
-            (0, 0, 0),
-            (1, 0, 0),
-            (0, 1, 0),
-            (1, 1, 0),
-            (0, 0, 1),
-            (1, 0, 1),
-            (0, 1, 1),
-            (1, 1, 1),
-        )
-        return jnp.asarray(
-            [
-                tuple(float(value) for value in occurrence.placement.apply(point))
-                for point in points
-            ],
-            dtype=jnp.float64,
-        )
 
+def _placement_coupling_mesh() -> tuple[jax.Array, jax.Array]:
     faces = jnp.asarray(
         (
             (0, 2, 3),
@@ -504,182 +617,97 @@ def _placement_case(instance_count: int) -> Any:
         ),
         dtype=jnp.int32,
     )
+    return faces, cells
 
-    def coupling(model: Any, *, numeric_version: str) -> Any:
-        points = coordinates(model)
-        mesh = phx.discretization.CellMesh.from_tetrahedra(points, cells)
-        fem = FiniteElementPlan(
-            mesh, FiniteElementFieldSpec("u", lagrange_element("tetrahedron", 1))
-        ).prepare(numeric_version=numeric_version)
-        surface = phx.geometry.MeshRegion(points, faces, feature_id="placement-benchmark")
-        bem = prepare_scalar_calderon_dp0_3d(
-            surface,
-            policy=LaplaceSingleLayerDP0GalerkinPolicy3D(
-                regular_order=3,
-                singular_order=3,
-                near_order=3,
-                near_ratio=1.0,
-                absolute_tolerance=2.0e-3,
-                relative_tolerance=2.0e-3,
-                target_block_size=4,
-                source_block_size=4,
-            ),
-            numeric_version=numeric_version,
-        )
-        prepared = prepare_scalar_laplace_fem_bem_3d(fem, surface, bem)
-        gradient = jnp.asarray((0.75, -0.5, 0.25), dtype=points.dtype)
-        coefficients = 1.25 + points @ gradient
-        return prepared.interface.trace(coefficients), prepared.interface.conormal(
-            coefficients
-        )
 
-    def contact_pair(model: Any, mesh: Any, other: tuple[str, str]) -> Any:
-        vertices = np.asarray(mesh.vertices)
-        triangles = np.asarray(mesh.triangles, dtype=np.int32)
-        triangle_occurrences = np.asarray(mesh.triangle_occurrence_ids)
-        occurrence_ids = {
-            occurrence.path: index
-            for index, occurrence in enumerate(model.geometry.iter_occurrences())
-        }
-        space = phx.linalg.ArraySpace((1, 3), dtype=vertices.dtype)
-        surfaces = []
-        counts = []
-        for body, path in enumerate((("first", "leaf"), other)):
-            occurrence_id = occurrence_ids[path]
-            selected = triangles[triangle_occurrences == occurrence_id]
-            vertex_indices = np.unique(selected)
-            local_faces = np.searchsorted(vertex_indices, selected)
-            points = jnp.asarray(vertices[vertex_indices])
-            count = len(vertex_indices)
-            counts.append((count, len(selected)))
-            edges = np.unique(
-                np.sort(
-                    np.concatenate(
-                        (
-                            local_faces[:, (0, 1)],
-                            local_faces[:, (1, 2)],
-                            local_faces[:, (2, 0)],
-                        )
-                    ),
-                    axis=1,
-                ),
-                axis=0,
-            )
-            feature_base = len(vertices) + body * 4 * len(triangles)
-            topology = phx.discretization.CollisionSurfacePlan(
-                jnp.asarray(vertex_indices, dtype=jnp.int64),
-                ambient_dimension=3,
-                faces=jnp.asarray(local_faces, dtype=jnp.int32),
-                body_ids=body,
-                participant_ids=body,
-                edge_ids=np.arange(
-                    feature_base, feature_base + len(edges), dtype=np.int64
-                ),
-                face_ids=np.arange(
-                    feature_base + 3 * len(triangles),
-                    feature_base + 3 * len(triangles) + len(local_faces),
-                    dtype=np.int64,
-                ),
-            )
-            surfaces.append(
-                phx.discretization.PreparedCollisionSurface(
-                    topology,
-                    points,
-                    phx.discretization.static_collision_operator(space, count, 3),
-                )
-            )
-        scene = phx.discretization.PreparedCollisionScene(tuple(surfaces))
-        total_vertices = sum(count for count, _ in counts)
-        total_faces = sum(count for _, count in counts)
-        search = phx.discretization.SweepAndPruneContactSearchPlan(
-            edge_vertex_capacity=3 * total_faces * total_vertices,
-            edge_edge_capacity=9 * total_faces**2,
-            face_vertex_capacity=total_faces * total_vertices,
-            activation_distance=0.1,
-        )
-        return search.build(scene, scene.positions(space.zeros()))
-
-    def contact(model: Any, mesh: Any) -> Any:
-        others = (("second", "leaf"),) + tuple(
-            (f"instance-{index}", "leaf") for index in range(2, instance_count)
-        )
-        return tuple(contact_pair(model, mesh, path) for path in others)
-
-    epoch, contact_seconds = measure_synchronized(
-        lambda: contact(edited.model, tessellation)
+def _placed_coupling_coordinates(model: BRepModel) -> jax.Array:
+    occurrence = next(
+        item
+        for item in model.geometry.iter_occurrences()
+        if item.path == ("first", "leaf")
     )
-    traces, coupling_seconds = measure_synchronized(
-        lambda: coupling(edited.model, numeric_version=edited.model.source_revision)
+    points = (
+        (0, 0, 0),
+        (1, 0, 0),
+        (0, 1, 0),
+        (1, 1, 0),
+        (0, 0, 1),
+        (1, 0, 1),
+        (0, 1, 1),
+        (1, 1, 1),
     )
-    cold_epoch, cold_contact_seconds = measure_synchronized(
-        lambda: contact(edited.model, cold_tessellation)
+    return jnp.asarray(
+        [
+            tuple(float(value) for value in occurrence.placement.apply(point))
+            for point in points
+        ],
+        dtype=jnp.float64,
     )
-    cold_traces, cold_coupling_seconds = measure_synchronized(
-        lambda: coupling(
-            edited.model, numeric_version="cold-" + edited.model.source_revision
-        )
-    )
-    for actual_epoch, cold in zip(epoch, cold_epoch, strict=True):
-        np.testing.assert_array_equal(
-            actual_epoch.reference_positions, cold.reference_positions
-        )
-        np.testing.assert_array_equal(actual_epoch.status, cold.status)
-        np.testing.assert_array_equal(actual_epoch.complete, cold.complete)
-        for actual, cold_batch in zip(actual_epoch.batches, cold.batches, strict=True):
-            np.testing.assert_array_equal(actual.valid, cold_batch.valid)
-            np.testing.assert_array_equal(
-                actual.vertex_indices, cold_batch.vertex_indices
-            )
-    for actual, cold_value in zip(traces, cold_traces, strict=True):
-        np.testing.assert_allclose(actual, cold_value)
 
-    def end_to_end() -> Any:
-        preparation = local_prepare()
-        result = place()
-        reused_preparation = preparation.for_placement_domain(
-            MeshingDomain.from_brep(result.model)
-        )
-        tessellated = world(result.model, reused_preparation)
-        return (
-            tessellated,
-            contact(result.model, tessellated[0]),
-            coupling(result.model, numeric_version=result.model.source_revision),
-        )
 
-    _, total_seconds = measure_synchronized(end_to_end)
-    return {
-        "instance_count": instance_count,
-        "source_id": source.source_id,
-        "source_revision": source.source_revision,
-        "edited_source_revision": edited.model.source_revision,
-        "world_certificate_id": certificate.certificate_id,
-        "cold_world_certificate_id": cold_certificate.certificate_id,
-        "surface_carriers": len(source.patches),
-        "prepared_jet_oracle": [[float(value) for value in row] for row in oracle],
-        "prepared_jet_cold_reuse_parity": True,
-        "trim_curve_carriers": len(pcurves),
-        "consumer_scope": "contact moved occurrence against every other; FEM/BEM moved occurrence",
-        "local_preparation_seconds": local_seconds,
-        "placement_seconds": placement_seconds,
-        "local_span_reuse_seconds": reuse_seconds,
-        "local_spans_reused": reused_count,
-        "local_trim_spans_reused": reused_trim_count,
-        "world_tessellation_and_proof_seconds": world_seconds,
-        "cold_world_tessellation_and_proof_seconds": cold_world_seconds,
-        "cold_contact_search_seconds": cold_contact_seconds,
-        "cold_coupling_preparation_and_trace_seconds": cold_coupling_seconds,
-        "cold_reuse_parity": True,
-        "contact_search_seconds": contact_seconds,
-        "coupling_preparation_and_trace_seconds": coupling_seconds,
-        "end_to_end_seconds": total_seconds,
-        "world_triangles": int(tessellation.triangles.shape[0]),
-        "world_certificate_status": certificate.status,
-        "contact_pairs": len(epoch),
-        "contact_candidates": sum(int(item.candidate_count) for item in epoch),
-        "contact_successful": all(bool(item.successful) for item in epoch),
-        "trace": traces[0].tolist(),
-        "conormal": traces[1].tolist(),
+def _placement_contact_pair(model: BRepModel, mesh: Any, other: tuple[str, str]) -> Any:
+    vertices = np.asarray(mesh.vertices)
+    triangles = np.asarray(mesh.triangles, dtype=np.int32)
+    triangle_occurrences = np.asarray(mesh.triangle_occurrence_ids)
+    occurrence_ids = {
+        occurrence.path: index
+        for index, occurrence in enumerate(model.geometry.iter_occurrences())
     }
+    space = phx.linalg.ArraySpace((1, 3), dtype=vertices.dtype)
+    surfaces = []
+    counts = []
+    for body, path in enumerate((("first", "leaf"), other)):
+        occurrence_id = occurrence_ids[path]
+        selected = triangles[triangle_occurrences == occurrence_id]
+        vertex_indices = np.unique(selected)
+        local_faces = np.searchsorted(vertex_indices, selected)
+        points = jnp.asarray(vertices[vertex_indices])
+        count = len(vertex_indices)
+        counts.append((count, len(selected)))
+        edges = np.unique(
+            np.sort(
+                np.concatenate(
+                    (
+                        local_faces[:, (0, 1)],
+                        local_faces[:, (1, 2)],
+                        local_faces[:, (2, 0)],
+                    )
+                ),
+                axis=1,
+            ),
+            axis=0,
+        )
+        feature_base = len(vertices) + body * 4 * len(triangles)
+        topology = phx.discretization.CollisionSurfacePlan(
+            jnp.asarray(vertex_indices, dtype=jnp.int64),
+            ambient_dimension=3,
+            faces=jnp.asarray(local_faces, dtype=jnp.int32),
+            body_ids=body,
+            participant_ids=body,
+            edge_ids=np.arange(feature_base, feature_base + len(edges), dtype=np.int64),
+            face_ids=np.arange(
+                feature_base + 3 * len(triangles),
+                feature_base + 3 * len(triangles) + len(local_faces),
+                dtype=np.int64,
+            ),
+        )
+        surfaces.append(
+            phx.discretization.PreparedCollisionSurface(
+                topology,
+                points,
+                phx.discretization.static_collision_operator(space, count, 3),
+            )
+        )
+    scene = phx.discretization.PreparedCollisionScene(tuple(surfaces))
+    total_vertices = sum(count for count, _ in counts)
+    total_faces = sum(count for _, count in counts)
+    search = phx.discretization.SweepAndPruneContactSearchPlan(
+        edge_vertex_capacity=3 * total_faces * total_vertices,
+        edge_edge_capacity=9 * total_faces**2,
+        face_vertex_capacity=total_faces * total_vertices,
+        activation_distance=0.1,
+    )
+    return search.build(scene, scene.positions(space.zeros()))
 
 
 def _placement_distribution(instance_count: int, *, warmup: int, repeats: int) -> Any:

@@ -440,6 +440,108 @@ def _default_remesh_capacity(
     )
 
 
+def _surface_species_plan_data(
+    species_diffusivity: NumPyArrayLike,
+    species_ids: Sequence[str] | None,
+    reaction_matrix: ArrayLike | None,
+    curvature_coupling: ArrayLike | None,
+) -> tuple[np.ndarray, tuple[str, ...], np.ndarray, np.ndarray]:
+    raw_diffusivity = np.asarray(species_diffusivity)
+    if not np.issubdtype(raw_diffusivity.dtype, np.number) or np.issubdtype(
+        raw_diffusivity.dtype, np.complexfloating
+    ):
+        raise TypeError("species_diffusivity must be real numerical data.")
+    diffusivity = np.asarray(raw_diffusivity, dtype=np.float64)
+    if diffusivity.ndim != 1:
+        raise ValueError("species_diffusivity must be one-dimensional.")
+    if np.any(~np.isfinite(diffusivity)) or np.any(diffusivity < 0.0):
+        raise ValueError("species_diffusivity must be finite and nonnegative.")
+    species_count = diffusivity.shape[0]
+    species_names = (
+        tuple(f"species-{index}" for index in range(species_count))
+        if species_ids is None
+        else unique_identifiers(species_ids, "species_ids", allow_empty=True)
+    )
+    if len(species_names) != species_count:
+        raise ValueError("species_ids must identify every surface species.")
+    if reaction_matrix is None:
+        reaction = np.zeros((species_count, species_count), dtype=np.float64)
+    else:
+        raw_reaction = np.asarray(reaction_matrix)
+        if (
+            raw_reaction.shape != (species_count, species_count)
+            or not np.issubdtype(raw_reaction.dtype, np.number)
+            or np.issubdtype(raw_reaction.dtype, np.complexfloating)
+        ):
+            raise TypeError("reaction_matrix must be a real square species matrix.")
+        reaction = np.asarray(raw_reaction, dtype=np.float64)
+        if np.any(~np.isfinite(reaction)):
+            raise ValueError("reaction_matrix must be finite.")
+        if reaction.size:
+            scale = max(float(np.max(np.abs(reaction))), 1.0)
+            if np.max(np.abs(np.sum(reaction, axis=0))) > 1.0e-12 * scale:
+                raise ValueError(
+                    "reaction_matrix columns must sum to zero for mass conservation."
+                )
+    if curvature_coupling is None:
+        coupling = np.zeros((species_count,), dtype=np.float64)
+    else:
+        coupling = _real_array(curvature_coupling, (species_count,), "curvature_coupling")
+    return diffusivity, species_names, reaction, coupling
+
+
+def _prepare_biomembrane_remesh(
+    vertex_count: int,
+    edge_count: int,
+    face_count: int,
+    remesh_capacity: MultiRegionSurfaceCapacityPlan | None,
+    remesh_policy: SurfaceEventPolicy | None,
+    remesh_region_ids: Sequence[str],
+) -> tuple[MultiRegionSurfaceCapacityPlan, SurfaceEventPolicy, tuple[str, str]]:
+    capacity = (
+        _default_remesh_capacity(vertex_count, edge_count, face_count)
+        if remesh_capacity is None
+        else remesh_capacity
+    )
+    if not isinstance(capacity, MultiRegionSurfaceCapacityPlan):
+        raise TypeError("remesh_capacity must be MultiRegionSurfaceCapacityPlan.")
+    if (
+        capacity.vertex_capacity < vertex_count
+        or capacity.edge_capacity < edge_count
+        or capacity.face_capacity < face_count
+        or capacity.region_capacity != 2
+        or capacity.region_pair_capacity != 1
+        or capacity.maximum_edge_valence != 2
+        or capacity.maximum_vertex_region_pairs != 1
+        or capacity.coordinate_dtype != "float64"
+    ):
+        raise ValueError(
+            "remesh_capacity must fit the membrane and declare exactly two "
+            "regions, one pair/slot, edge valence two, and float64 coordinates."
+        )
+    region_names = unique_identifiers(
+        remesh_region_ids, "remesh_region_ids", allow_empty=False
+    )
+    if len(region_names) != 2:
+        raise ValueError(
+            "remesh_region_ids must identify the finite interior and ambient."
+        )
+    policy = (
+        SurfaceEventPolicy(
+            validation=MultiRegionSurfaceValidationPolicy(profile="manifold_two_region")
+        )
+        if remesh_policy is None
+        else remesh_policy
+    )
+    if not isinstance(policy, SurfaceEventPolicy):
+        raise TypeError("remesh_policy must be SurfaceEventPolicy.")
+    if policy.validation.profile != "manifold_two_region":
+        raise ValueError(
+            "Biomembrane remeshing requires the manifold_two_region profile."
+        )
+    return capacity, policy, (region_names[0], region_names[1])
+
+
 class BiomembranePlan(StrictModule, NonTrainableState):
     """Closed oriented topology and constitutive data for a biomembrane.
 
@@ -548,92 +650,18 @@ class BiomembranePlan(StrictModule, NonTrainableState):
         traction = _real_array(active_traction, (vertex_count,), "active_traction")
         mobility_values = _nonnegative_array(mobility, (vertex_count,), "mobility")
 
-        raw_diffusivity = np.asarray(species_diffusivity)
-        if not np.issubdtype(raw_diffusivity.dtype, np.number) or np.issubdtype(
-            raw_diffusivity.dtype, np.complexfloating
-        ):
-            raise TypeError("species_diffusivity must be real numerical data.")
-        diffusivity = np.asarray(raw_diffusivity, dtype=np.float64)
-        if diffusivity.ndim != 1:
-            raise ValueError("species_diffusivity must be one-dimensional.")
-        if np.any(~np.isfinite(diffusivity)) or np.any(diffusivity < 0.0):
-            raise ValueError("species_diffusivity must be finite and nonnegative.")
+        diffusivity, species_names, reaction, coupling = _surface_species_plan_data(
+            species_diffusivity, species_ids, reaction_matrix, curvature_coupling
+        )
         species_count = diffusivity.shape[0]
-        species_names = (
-            tuple(f"species-{index}" for index in range(species_count))
-            if species_ids is None
-            else unique_identifiers(species_ids, "species_ids", allow_empty=True)
+        capacity, policy, region_names = _prepare_biomembrane_remesh(
+            vertex_count,
+            edges.shape[0],
+            face_count,
+            remesh_capacity,
+            remesh_policy,
+            remesh_region_ids,
         )
-        if len(species_names) != species_count:
-            raise ValueError("species_ids must identify every surface species.")
-        if reaction_matrix is None:
-            reaction = np.zeros((species_count, species_count), dtype=np.float64)
-        else:
-            raw_reaction = np.asarray(reaction_matrix)
-            if (
-                raw_reaction.shape != (species_count, species_count)
-                or not np.issubdtype(raw_reaction.dtype, np.number)
-                or np.issubdtype(raw_reaction.dtype, np.complexfloating)
-            ):
-                raise TypeError("reaction_matrix must be a real square species matrix.")
-            reaction = np.asarray(raw_reaction, dtype=np.float64)
-            if np.any(~np.isfinite(reaction)):
-                raise ValueError("reaction_matrix must be finite.")
-            if reaction.size:
-                scale = max(float(np.max(np.abs(reaction))), 1.0)
-                if np.max(np.abs(np.sum(reaction, axis=0))) > 1.0e-12 * scale:
-                    raise ValueError(
-                        "reaction_matrix columns must sum to zero for mass conservation."
-                    )
-        if curvature_coupling is None:
-            coupling = np.zeros((species_count,), dtype=np.float64)
-        else:
-            coupling = _real_array(
-                curvature_coupling, (species_count,), "curvature_coupling"
-            )
-        capacity = (
-            _default_remesh_capacity(vertex_count, edges.shape[0], face_count)
-            if remesh_capacity is None
-            else remesh_capacity
-        )
-        if not isinstance(capacity, MultiRegionSurfaceCapacityPlan):
-            raise TypeError("remesh_capacity must be MultiRegionSurfaceCapacityPlan.")
-        if (
-            capacity.vertex_capacity < vertex_count
-            or capacity.edge_capacity < edges.shape[0]
-            or capacity.face_capacity < face_count
-            or capacity.region_capacity != 2
-            or capacity.region_pair_capacity != 1
-            or capacity.maximum_edge_valence != 2
-            or capacity.maximum_vertex_region_pairs != 1
-            or capacity.coordinate_dtype != "float64"
-        ):
-            raise ValueError(
-                "remesh_capacity must fit the membrane and declare exactly two "
-                "regions, one pair/slot, edge valence two, and float64 coordinates."
-            )
-        region_names = unique_identifiers(
-            remesh_region_ids, "remesh_region_ids", allow_empty=False
-        )
-        if len(region_names) != 2:
-            raise ValueError(
-                "remesh_region_ids must identify the finite interior and ambient."
-            )
-        policy = (
-            SurfaceEventPolicy(
-                validation=MultiRegionSurfaceValidationPolicy(
-                    profile="manifold_two_region"
-                )
-            )
-            if remesh_policy is None
-            else remesh_policy
-        )
-        if not isinstance(policy, SurfaceEventPolicy):
-            raise TypeError("remesh_policy must be SurfaceEventPolicy.")
-        if policy.validation.profile != "manifold_two_region":
-            raise ValueError(
-                "Biomembrane remeshing requires the manifold_two_region profile."
-            )
 
         scalars = {
             "global_area_modulus": float(global_area_modulus),
@@ -742,7 +770,7 @@ class BiomembranePlan(StrictModule, NonTrainableState):
         self.edge_count = edges.shape[0]
         self.species_count = species_count
         self.species_ids = species_names
-        self.remesh_region_ids = (region_names[0], region_names[1])
+        self.remesh_region_ids = region_names
         self.target_area, self.target_volume = targets
         self.geometry_tolerance = scalars["geometry_tolerance"]
         self.plan_id = resolved

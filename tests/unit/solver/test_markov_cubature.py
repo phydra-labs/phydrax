@@ -50,7 +50,7 @@ def _moments(solution: Any, index: Any = -1) -> Any:
     return jnp.sum(weights * values), jnp.sum(weights * values**2)
 
 
-def test_markov_cubature_scenario_1() -> None:
+def test_weak_euler_recombination_preserves_linear_gaussian_moments() -> None:
     intervals = 4
     rate = 0.2
     initial = 1.0
@@ -87,6 +87,9 @@ def test_markov_cubature_scenario_1() -> None:
     assert estimate.successful
     assert estimate.error_estimate is None
     assert jnp.allclose(jnp.asarray(estimate.value.data), second, atol=1e-12)
+
+
+def test_markov_solver_preserves_float32_state_dtype_under_jit() -> None:
     problem = phx.solver.DifferentialProblem(
         lambda time, state, args: -jnp.asarray(0.2, dtype=state.dtype) * state,
         jnp.asarray([1.0], dtype=jnp.float32),
@@ -106,6 +109,9 @@ def test_markov_cubature_scenario_1() -> None:
 
     assert solution.points.dtype == jnp.float32
     assert solution.successful
+
+
+def test_markov_cubature_rejects_unsupported_static_problem_contracts() -> None:
     deterministic = phx.solver.DifferentialProblem(
         lambda time, state, args: state,
         jnp.asarray([1.0]),
@@ -138,6 +144,9 @@ def test_markov_cubature_scenario_1() -> None:
             _additive_problem(),
             _plan(maximum_expanded_particles=5),
         )
+
+
+def test_temporal_masks_hold_the_law_without_recording_fake_expansions() -> None:
     mesh = phx.discretization.TemporalMesh(
         jnp.asarray([0.0, 0.25, 0.5, 1.0]),
         role="driver",

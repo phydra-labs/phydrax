@@ -124,22 +124,26 @@ def weighted_mmd(
     block = int(block_size)
     if block <= 0:
         raise ValueError("block_size must be positive.")
-    source_weights, _, source_valid, _ = normalized_weights(
+    source_weights, source_active, source_valid, _ = normalized_weights(
         source.shape[0],
         log_weights=source_log_weights,
         mask=source_mask,
         rows_valid=source_rows,
     )
-    comparison_weights, _, comparison_valid, _ = normalized_weights(
+    comparison_weights, comparison_active, comparison_valid, _ = normalized_weights(
         comparison.shape[0],
         log_weights=comparison_log_weights,
         mask=comparison_mask,
         rows_valid=comparison_rows,
     )
     value = _mmd_from_weights(
-        jnp.nan_to_num(source),
+        jnp.where(source_active.reshape((-1,) + (1,) * (source.ndim - 1)), source, 0.0),
         source_weights,
-        jnp.nan_to_num(comparison),
+        jnp.where(
+            comparison_active.reshape((-1,) + (1,) * (comparison.ndim - 1)),
+            comparison,
+            0.0,
+        ),
         comparison_weights,
         kernel=kernel_,
         block_size=block,
@@ -177,7 +181,9 @@ def kernel_herd(
         mask=mask,
         rows_valid=rows_valid,
     )
-    safe_points = jnp.nan_to_num(values)
+    safe_points = jnp.where(
+        active_source.reshape((-1,) + (1,) * (values.ndim - 1)), values, 0.0
+    )
     target_mean = _weighted_kernel_mean(
         method.kernel,
         safe_points,

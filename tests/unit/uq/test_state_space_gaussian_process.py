@@ -22,7 +22,7 @@ def _dense_condition(
     return cross @ alpha, jnp.diag(query - projection.T @ projection)
 
 
-def test_state_space_gaussian_process_scenario_1() -> None:
+def test_bounded_temporal_components_match_dense_gp() -> None:
     for kernel in [
         phx.kernels.Matern32Kernel(length_scale=0.7),
         phx.kernels.Matern52Kernel(length_scale=0.7),
@@ -42,6 +42,9 @@ def test_state_space_gaussian_process_scenario_1() -> None:
         )
         assert jnp.allclose(result.posterior_mean, expected_mean, atol=2e-4)
         assert jnp.allclose(result.posterior_variance, expected_variance, atol=2e-4)
+
+
+def test_sums_repeated_rows_vector_noise_and_parallel_covariance() -> None:
     kernel = phx.kernels.Matern32Kernel(
         length_scale=0.4
     ) + 0.3 * phx.kernels.Matern52Kernel(length_scale=0.9)
@@ -82,6 +85,9 @@ def test_state_space_gaussian_process_scenario_1() -> None:
             temporal_method="parallel",
             covariance_form="square_root",
         )
+
+
+def test_time_derivative_and_state_capacity_guards() -> None:
     design = phx.uq.StateSpaceGaussianProcessDesign(
         jnp.asarray([0.0, 0.4]),
         jnp.asarray([0.2]),

@@ -32,7 +32,7 @@ def _scenario(name: Any, value: Any = 0.5) -> Any:
     return run
 
 
-def test_benchmark_report_scenario_1() -> None:
+def test_metric_uses_inclusive_finite_release_gates() -> None:
     lower = Metric(0.0, "accuracy", minimum=0.0, maximum=1.0)
     upper = Metric(1.0, "accuracy", minimum=0.0, maximum=1.0)
     failed = Metric(1.1, "accuracy", minimum=0.0, maximum=1.0)
@@ -47,6 +47,9 @@ def test_benchmark_report_scenario_1() -> None:
         Metric(0.5, "accuracy", minimum=1.0, maximum=0.0)
     with pytest.raises(ValueError, match="at least one metric"):
         ScenarioResult("empty", "no evidence", 0)
+
+
+def test_stochastic_gradient_benchmark_controls_are_profiled_and_registered() -> None:
     smoke = runner.get_configuration("smoke")
     standard = runner.get_configuration("standard")
 

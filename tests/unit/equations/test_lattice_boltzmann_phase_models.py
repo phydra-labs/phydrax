@@ -54,7 +54,7 @@ def _forced_method() -> Any:
     return LatticeBoltzmannMethodPlan(BGKCollisionPlan(), forcing=GuoForcingPlan())
 
 
-def test_lattice_boltzmann_phase_models_scenario_1() -> None:
+def test_color_gradient_compiler_routes_both_populations_and_fails_atomically() -> None:
     discretization = _discretization()
     method = ColorGradientLBMMethod(
         _forced_method(), ("red", "blue"), maximum_capillary_number=10.0
@@ -99,6 +99,11 @@ def test_lattice_boltzmann_phase_models_scenario_1() -> None:
     np.testing.assert_array_equal(
         rejected.accepted_state.near_contact_work, state.near_contact_work
     )
+
+
+def test_free_energy_compiler_preserves_moments_and_has_nonincreasing_accepted_energy() -> (
+    None
+):
     discretization = _discretization()
     method = FreeEnergyLBMMethod(
         _forced_method(),
@@ -162,6 +167,9 @@ def test_lattice_boltzmann_phase_models_scenario_1() -> None:
     np.testing.assert_array_equal(
         rejected.accepted_state.phase_populations, state.phase_populations
     )
+
+
+def test_free_energy_lbm_rejects_grid_beyond_declared_capacity() -> None:
     discretization = _discretization()
     method = FreeEnergyLBMMethod(
         _forced_method(),

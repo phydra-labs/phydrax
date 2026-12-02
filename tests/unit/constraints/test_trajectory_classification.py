@@ -70,7 +70,7 @@ def _binary_case_term(domain: Any, *, case_time: Any = "start", **kwargs: Any) -
     )
 
 
-def test_trajectory_classification_scenario_1() -> None:
+def test_trajectory_classification_case_support_respects_endpoints() -> None:
     for make_domain in [_regular_domain, _irregular_domain]:
         domain = make_domain()
         start_batch = _binary_case_term(domain, case_time="start").sample(key=jr.key(0))
@@ -120,6 +120,9 @@ def test_trajectory_classification_scenario_1() -> None:
             batch.target, targets[batch.case_indices, batch.time_indices]
         )
         assert not bool(jnp.any(batch.target == 99))
+
+
+def test_hard_trajectory_labels_reject_non_nearest_interpolation() -> None:
     domain = _regular_domain()
     targets = jnp.zeros((domain.size, domain.max_length), dtype=jnp.int32)
     with pytest.raises(ValueError, match="Hard.*nearest"):
@@ -133,6 +136,9 @@ def test_trajectory_classification_scenario_1() -> None:
             selection="case_time_uniform",
             interpolation="linear",
         )
+
+
+def test_ragged_hard_trajectory_labels_preserve_integer_dtype() -> None:
     domain = _regular_domain()
     case_term = TrajectoryCaseDataTerm(
         "value",
@@ -152,7 +158,7 @@ def test_trajectory_classification_scenario_1() -> None:
     assert ragged_term.sample(key=jr.key(13)).target.dtype == jnp.bool_
 
 
-def test_trajectory_classification_scenario_2() -> None:
+def test_ragged_trajectory_sampling_uses_only_valid_case_time_pairs() -> None:
     for selection in ["observation_uniform", "case_uniform", "case_time_uniform"]:
         domain = _regular_domain()
         targets = jnp.zeros((domain.size, domain.max_length), dtype="bool")
@@ -169,6 +175,9 @@ def test_trajectory_classification_scenario_2() -> None:
         batch = term.sample(key=jr.key(4))
         assert jnp.all(batch.case_indices == 2)
         assert jnp.all(batch.time_indices < domain.lengths[batch.case_indices])
+
+
+def test_soft_trajectory_targets_interpolate_probability_simplex() -> None:
     domain = _regular_domain()
     time = jnp.arange(domain.max_length, dtype="float64")
     probability = jnp.broadcast_to(
@@ -190,6 +199,9 @@ def test_trajectory_classification_scenario_2() -> None:
     assert batch.target.shape == (48, 2)
     assert jnp.all(batch.target >= 0.0)
     assert jnp.allclose(jnp.sum(batch.target, axis=-1), 1.0, atol=1e-6)
+
+
+def test_soft_trajectory_targets_reject_invalid_probability_simplex() -> None:
     domain = _regular_domain()
     probability = jnp.full((domain.size, domain.max_length, 3), 1.0 / 3.0)
     probability = probability.at[1, 1].set(jnp.asarray([0.8, 0.8, -0.6]))
@@ -204,6 +216,9 @@ def test_trajectory_classification_scenario_2() -> None:
             selection="case_time_uniform",
             interpolation="linear",
         )
+
+
+def test_physical_trajectory_weights_normalize_and_refuse_invalid_support() -> None:
     domain = TrajectoryDatasetDomain(
         jnp.asarray([[0.0], [1.0], [2.0]]),
         jnp.asarray([3, 3, 3]),

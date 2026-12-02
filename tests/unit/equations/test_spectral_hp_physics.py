@@ -11,7 +11,7 @@ from phydrax.equations.fem import (
 )
 
 
-def test_spectral_hp_physics_scenario_1() -> None:
+def test_wall_evidence() -> None:
     evidence = entropy_stable_wall_evidence(
         jnp.asarray(((1.0, 0.0, 0.0, 2.0),)),
         jnp.zeros((1, 4)),
@@ -19,6 +19,9 @@ def test_spectral_hp_physics_scenario_1() -> None:
         jnp.asarray(((1.0, 0.0),)),
     )
     assert bool(evidence.passed)
+
+
+def test_derived_entropy_defect_uses_declared_thermodynamic_values() -> None:
     left = jnp.asarray(((1.0, 2.0), (0.5, -0.25)))
     right = jnp.asarray(((2.0, 3.0), (1.5, 0.75)))
     flux = 0.5 * (left + right)

@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from enum import IntEnum
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -505,24 +506,18 @@ def _extract_physical_right_coordinates(
     coordinates = jnp.asarray(general.right_eigenvector_coordinates).reshape(
         (problem.degree, problem.dimension, -1)
     )
-    vectors = []
-    blocks = []
-    norms = []
-    for index in range(general.alpha.size):
-        candidates = coordinates[:, :, index]
-        candidate_norms = jnp.stack(
-            tuple(
-                _coordinate_norm(problem.coefficients[0].source, candidates[block])
-                for block in range(problem.degree)
-            )
+
+    def select(candidates: Array) -> tuple[Array, Array, Array]:
+        lengths = jax.lax.map(
+            lambda vector: _coordinate_norm(problem.coefficients[0].source, vector),
+            candidates,
         )
-        block = jnp.argmax(candidate_norms)
-        vector = jnp.take(candidates, block, axis=0)
-        norm = jnp.take(candidate_norms, block)
-        vectors.append(vector / jnp.where(norm > 0.0, norm, 1.0))
-        blocks.append(block)
-        norms.append(norm)
-    return jnp.stack(vectors, axis=1), jnp.stack(blocks), jnp.stack(norms)
+        block = jnp.argmax(lengths)
+        norm = lengths[block]
+        return candidates[block] / jnp.where(norm > 0.0, norm, 1.0), block, norm
+
+    vectors, blocks, norms = jax.lax.map(select, jnp.moveaxis(coordinates, -1, 0))
+    return vectors.T, blocks, norms
 
 
 def _original_residuals(
@@ -532,40 +527,24 @@ def _original_residuals(
     right_coordinates: Array,
     /,
 ) -> tuple[Array, Array, Array]:
-    count = alpha.size
-    residuals = []
-    relatives = []
-    scales = []
-    for index in range(count):
-        vector = right_coordinates[:, index]
+    def evaluate(data: tuple[Array, Array, Array]) -> tuple[Array, Array, Array]:
+        a, b, vector = data
         residual = jnp.zeros(
             (problem.coefficients[0].target.size,),
             dtype=jnp.result_type(vector.dtype, alpha.dtype),
         )
-        residual_scale = jnp.asarray(0.0, dtype=alpha.real.dtype)
+        scale = jnp.zeros((), dtype=alpha.real.dtype)
         for power, operator in enumerate(problem.coefficients):
-            action = _operator_coordinate_action(
-                operator,
-                vector,
-                adjoint_action=False,
-            )
-            coefficient = alpha[index] ** power * beta[index] ** (problem.degree - power)
+            action = _operator_coordinate_action(operator, vector, adjoint_action=False)
+            coefficient = a**power * b ** (problem.degree - power)
             residual = residual + coefficient * action
-            residual_scale = residual_scale + jnp.abs(coefficient) * _coordinate_norm(
-                operator.target,
-                action,
+            scale = scale + jnp.abs(coefficient) * _coordinate_norm(
+                operator.target, action
             )
-        residual_norm = _coordinate_norm(
-            problem.coefficients[0].target,
-            residual,
-        )
-        residuals.append(residual_norm)
-        scales.append(residual_scale)
-        relatives.append(
-            residual_norm
-            / jnp.maximum(residual_scale, jnp.finfo(residual_scale.dtype).tiny)
-        )
-    return jnp.stack(residuals), jnp.stack(relatives), jnp.stack(scales)
+        norm = _coordinate_norm(problem.coefficients[0].target, residual)
+        return norm, norm / jnp.maximum(scale, jnp.finfo(scale.dtype).tiny), scale
+
+    return jax.lax.map(evaluate, (alpha, beta, right_coordinates.T))
 
 
 def _coordinate_norm(space: AbstractVectorSpace, coordinates: Array, /) -> Array:

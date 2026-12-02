@@ -107,7 +107,10 @@ from phydrax.control import (
 from phydrax.discretization import (
     AdmissiblePathPlan,
     AdmissiblePathStatus,
+    ArticulatedMassActionResult,
+    ArticulatedMassAdjointEvidence,
     ArticulatedMassPolicy,
+    ArticulatedMassProductResult,
     ArticulatedMassStatus,
     ArticulatedPrimitiveKind,
     ArticulatedSparseTopology,
@@ -122,6 +125,7 @@ from phydrax.discretization import (
     prepare_articulated_mass,
     prepare_bilateral_constraints,
     prepare_sparse_articulated_mass,
+    PreparedArticulatedMass,
     PreparedReducedArticulation,
     PreparedRigidJointGraph,
     PrismaticJointSetPlan,
@@ -131,6 +135,8 @@ from phydrax.discretization import (
     reduced_mass_matrix,
     reduced_semi_implicit_velocity_euler_step,
     ReducedArticulationPlan,
+    ReducedForwardDynamicsResult,
+    ReducedInverseDynamicsResult,
     ReducedJointStopPlan,
     ReducedSemiImplicitVelocityEulerStepPolicy,
     RigidBodySetPlan,
@@ -1297,181 +1303,83 @@ def _baseline_comparison(
     }
 
 
-def _mass_record(
-    row: MassRow, settings: CampaignSettings, stage: _Stage, /
-) -> dict[str, Any]:
-    precision = np.dtype(row.precision)
-    tolerances = _MASS_TOLERANCES[row.precision]
-    stage.name = "host-topology-arrays"
-    arrays, host_seconds = measure_host(
-        lambda: _tree_arrays(row.topology, row.joint_count, precision)
-    )
-    stage.name = "plan-construction"
-    plans, plan_seconds = measure_synchronized(lambda: _tree_plans(arrays))
-    stage.name = "preparation"
-    articulation, preparation_seconds = measure_synchronized(
-        lambda: _prepare_tree(plans, arrays)
-    )
-    transfer = _transfer_record(articulation, stage)
+@dataclass(frozen=True, slots=True)
+class _MassInputs:
+    q: jax.Array
+    velocity: jax.Array
+    efforts: jax.Array
+    columns: jax.Array
+    effort: jax.Array
+    pair: np.ndarray
+    direction: jax.Array
+    cotangent: jax.Array
+    gravity: jax.Array
 
-    stage.name = "inputs"
-    dtype = np.dtype(articulation.reference_position.dtype)
-    nv = articulation.nv
-    generator = np.random.default_rng(_SEED + row.joint_count)
-    coordinates = np.arange(1, nv + 1, dtype=np.float64)
-    q = jnp.asarray(0.3 * np.sin(coordinates), dtype=dtype)
-    velocity = jnp.asarray(0.2 * np.cos(coordinates), dtype=dtype)
-    rows_host = generator.standard_normal((row.rhs_count, nv))
-    efforts = jnp.asarray(rows_host, dtype=dtype)
-    columns = jnp.asarray(np.ascontiguousarray(rows_host.T), dtype=dtype)
-    effort = jnp.asarray(rows_host[0], dtype=dtype)
-    pair = generator.standard_normal((2, nv))
-    direction = jnp.asarray(generator.standard_normal(nv), dtype=dtype)
-    cotangent = jnp.asarray(generator.standard_normal(nv), dtype=dtype)
-    gravity = jnp.asarray([0.0, 0.0, -9.81], dtype=dtype)
-    policy = ArticulatedMassPolicy(maximum_rhs=max(64, row.rhs_count))
 
-    def bind(articulation_: Any, q_: Any) -> Any:
-        return prepare_articulated_mass(articulation_, q_, policy=policy)
+@dataclass(frozen=True, slots=True)
+class _MassKernels:
+    bind: Callable[..., Any]
+    vector_action: Callable[..., Any]
+    multiple_action: Callable[..., Any]
+    repeated_actions: Callable[..., Any]
+    refactored_actions: Callable[..., Any]
+    mass_action: Callable[..., Any]
+    primal: Callable[..., Any]
+    configuration_jvp: Callable[..., Any]
+    configuration_vjp: Callable[..., Any]
+    forward: Callable[..., Any]
+    inverse_dynamics: Callable[..., Any]
+    dense: Callable[..., Any]
 
-    def vector_action(mass_: Any, articulation_: Any, q_: Any, effort_: Any) -> Any:
-        return mass_.apply_inverse(articulation_, q_, effort_)
 
-    def multiple_action(mass_: Any, articulation_: Any, q_: Any, columns_: Any) -> Any:
-        return mass_.apply_inverse(articulation_, q_, columns_, rhs_axis=1)
+@dataclass(frozen=True, slots=True)
+class _MassStudy:
+    phases: dict[str, Any]
+    mass: PreparedArticulatedMass
+    vector: ArticulatedMassActionResult
+    multiple: ArticulatedMassActionResult
+    repeated: ArticulatedMassActionResult
+    refactored: ArticulatedMassActionResult
+    product: ArticulatedMassProductResult
+    adjoint: ArticulatedMassAdjointEvidence
+    forward_result: ReducedForwardDynamicsResult
+    inverse_result: ReducedInverseDynamicsResult
+    repeated_vs_multiple: float | str
+    refactored_vs_reused: float | str
+    recovery: float | str
+    duality: float | str
+    finite_difference: float | str
+    step: float
+    reconstruction: float | str
+    dense_difference: float | str | None
+    baseline: dict[str, Any]
 
-    def repeated_actions(mass_: Any, articulation_: Any, q_: Any, rows_: Any) -> Any:
-        def one(value: Any) -> Any:
-            return mass_.apply_inverse(articulation_, q_, value)
 
-        return jax.lax.map(one, rows_)
-
-    def refactored_actions(articulation_: Any, q_: Any, rows_: Any) -> Any:
-        def one(value: Any) -> Any:
-            return prepare_articulated_mass(
-                articulation_, q_, policy=policy
-            ).apply_inverse(articulation_, q_, value)
-
-        return jax.lax.map(one, rows_)
-
-    def mass_action(mass_: Any, articulation_: Any, q_: Any, velocity_: Any) -> Any:
-        return mass_.apply_mass(articulation_, q_, velocity_)
-
-    def primal(articulation_: Any, q_: Any, effort_: Any) -> Any:
-        return (
-            prepare_articulated_mass(articulation_, q_, policy=policy)
-            .apply_inverse(articulation_, q_, effort_)
-            .value
-        )
-
-    def configuration_jvp(
-        articulation_: Any, q_: Any, effort_: Any, direction_: Any
-    ) -> Any:
-        def inverse(point: Any) -> Any:
-            return primal(articulation_, point, effort_)
-
-        return jax.jvp(inverse, (q_,), (direction_,))[1]
-
-    def configuration_vjp(
-        articulation_: Any, q_: Any, effort_: Any, cotangent_: Any
-    ) -> Any:
-        def inverse(point: Any) -> Any:
-            return primal(articulation_, point, effort_)
-
-        return jax.vjp(inverse, q_)[1](cotangent_)[0]
-
-    def forward(articulation_: Any, q_: Any, v_: Any, tau_: Any, gravity_: Any) -> Any:
-        return reduced_forward_dynamics(
-            articulation_,
-            q_,
-            v_,
-            tau_,
-            gravity_,
-            residual_tolerance=tolerances["inverse_reconstruction"],
-        )
-
-    def inverse_dynamics(
-        articulation_: Any, q_: Any, v_: Any, acceleration_: Any, gravity_: Any
-    ) -> Any:
-        return reduced_inverse_dynamics(
-            articulation_,
-            q_,
-            v_,
-            acceleration_,
-            gravity_,
-            power_tolerance=tolerances["inverse_reconstruction"],
-        )
-
-    def dense(articulation_: Any, q_: Any, columns_: Any) -> Any:
-        return jnp.linalg.solve(reduced_mass_matrix(articulation_, q_).matrix, columns_)
-
-    phases: dict[str, Any] = {}
-    mass, phases["mass_bind"], _ = _aot_phase(
-        "mass-bind", bind, (articulation, q), settings, stage
-    )
-    vector, phases["reused_vector_action"], _ = _aot_phase(
-        "reused-vector-action",
-        vector_action,
-        (mass, articulation, q, effort),
-        settings,
-        stage,
-    )
-    multiple, phases["reused_multiple_rhs_action"], _ = _aot_phase(
-        "reused-multiple-rhs-action",
-        multiple_action,
-        (mass, articulation, q, columns),
-        settings,
-        stage,
-    )
-    repeated, phases["reused_repeated_vector_actions"], _ = _aot_phase(
-        "reused-repeated-vector-actions",
-        repeated_actions,
-        (mass, articulation, q, efforts),
-        settings,
-        stage,
-    )
-    refactored, phases["refactor_per_vector_actions"], _ = _aot_phase(
-        "refactor-per-vector-actions",
-        refactored_actions,
-        (articulation, q, efforts),
-        settings,
-        stage,
-    )
-    product, phases["independent_mass_action"], _ = _aot_phase(
-        "independent-mass-action",
-        mass_action,
-        (mass, articulation, q, vector.value),
-        settings,
-        stage,
-    )
-    _, phases["bind_and_vector_action"], primal_executable = _aot_phase(
-        "bind-and-vector-action", primal, (articulation, q, effort), settings, stage
-    )
-    tangent, phases["configuration_jvp"], _ = _aot_phase(
-        "configuration-jvp",
-        configuration_jvp,
-        (articulation, q, effort, direction),
-        settings,
-        stage,
-    )
-    pullback, phases["configuration_vjp"], _ = _aot_phase(
-        "configuration-vjp",
-        configuration_vjp,
-        (articulation, q, effort, cotangent),
-        settings,
-        stage,
-    )
-    forward_arguments = (articulation, q, velocity, effort, gravity)
-    forward_result, phases["smooth_forward_dynamics"], _ = _aot_phase(
-        "smooth-forward-dynamics", forward, forward_arguments, settings, stage
-    )
-    inverse_result, phases["smooth_inverse_dynamics"], _ = _aot_phase(
-        "smooth-inverse-dynamics",
-        inverse_dynamics,
-        (articulation, q, velocity, forward_result.candidate_acceleration, gravity),
-        settings,
-        stage,
-    )
+def _measure_mass_oracles(
+    row: MassRow,
+    settings: CampaignSettings,
+    stage: _Stage,
+    articulation: PreparedReducedArticulation,
+    dtype: np.dtype,
+    inputs: _MassInputs,
+    dense: Callable[..., Any],
+    phases: dict[str, Any],
+    mass: PreparedArticulatedMass,
+    multiple: ArticulatedMassActionResult,
+    primal_executable: Callable[..., Any],
+    tangent: jax.Array,
+    pullback: jax.Array,
+    /,
+) -> tuple[
+    ArticulatedMassAdjointEvidence, float | str, float | str, float, float | str | None
+]:
+    """Run the admitted dense oracle, central differences, and adjoint certificate."""
+    q = inputs.q
+    effort = inputs.effort
+    columns = inputs.columns
+    pair = inputs.pair
+    direction = inputs.direction
+    cotangent = inputs.cotangent
     dense_difference: float | str | None = None
     if row.joint_count <= settings.dense_limit:
         dense_value, phases["independent_dense_reference"], _ = _aot_phase(
@@ -1512,6 +1420,115 @@ def _mass_record(
         abs(left - right) / max(abs(left), abs(right), np.finfo(np.float64).tiny)
     )
     finite_difference = _relative_difference(tangent, central)
+    return adjoint, duality, finite_difference, step, dense_difference
+
+
+def _measure_mass_study(
+    row: MassRow,
+    settings: CampaignSettings,
+    stage: _Stage,
+    articulation: PreparedReducedArticulation,
+    dtype: np.dtype,
+    tolerances: Mapping[str, float],
+    inputs: _MassInputs,
+    kernels: _MassKernels,
+    /,
+) -> _MassStudy:
+    """Measure factor reuse, then form independent reference/derivative witnesses."""
+    q = inputs.q
+    velocity = inputs.velocity
+    efforts = inputs.efforts
+    columns = inputs.columns
+    effort = inputs.effort
+    direction = inputs.direction
+    cotangent = inputs.cotangent
+    gravity = inputs.gravity
+    phases: dict[str, Any] = {}
+    mass, phases["mass_bind"], _ = _aot_phase(
+        "mass-bind", kernels.bind, (articulation, q), settings, stage
+    )
+    vector, phases["reused_vector_action"], _ = _aot_phase(
+        "reused-vector-action",
+        kernels.vector_action,
+        (mass, articulation, q, effort),
+        settings,
+        stage,
+    )
+    multiple, phases["reused_multiple_rhs_action"], _ = _aot_phase(
+        "reused-multiple-rhs-action",
+        kernels.multiple_action,
+        (mass, articulation, q, columns),
+        settings,
+        stage,
+    )
+    repeated, phases["reused_repeated_vector_actions"], _ = _aot_phase(
+        "reused-repeated-vector-actions",
+        kernels.repeated_actions,
+        (mass, articulation, q, efforts),
+        settings,
+        stage,
+    )
+    refactored, phases["refactor_per_vector_actions"], _ = _aot_phase(
+        "refactor-per-vector-actions",
+        kernels.refactored_actions,
+        (articulation, q, efforts),
+        settings,
+        stage,
+    )
+    product, phases["independent_mass_action"], _ = _aot_phase(
+        "independent-mass-action",
+        kernels.mass_action,
+        (mass, articulation, q, vector.value),
+        settings,
+        stage,
+    )
+    _, phases["bind_and_vector_action"], primal_executable = _aot_phase(
+        "bind-and-vector-action",
+        kernels.primal,
+        (articulation, q, effort),
+        settings,
+        stage,
+    )
+    tangent, phases["configuration_jvp"], _ = _aot_phase(
+        "configuration-jvp",
+        kernels.configuration_jvp,
+        (articulation, q, effort, direction),
+        settings,
+        stage,
+    )
+    pullback, phases["configuration_vjp"], _ = _aot_phase(
+        "configuration-vjp",
+        kernels.configuration_vjp,
+        (articulation, q, effort, cotangent),
+        settings,
+        stage,
+    )
+    forward_arguments = (articulation, q, velocity, effort, gravity)
+    forward_result, phases["smooth_forward_dynamics"], _ = _aot_phase(
+        "smooth-forward-dynamics", kernels.forward, forward_arguments, settings, stage
+    )
+    inverse_result, phases["smooth_inverse_dynamics"], _ = _aot_phase(
+        "smooth-inverse-dynamics",
+        kernels.inverse_dynamics,
+        (articulation, q, velocity, forward_result.candidate_acceleration, gravity),
+        settings,
+        stage,
+    )
+    adjoint, duality, finite_difference, step, dense_difference = _measure_mass_oracles(
+        row,
+        settings,
+        stage,
+        articulation,
+        dtype,
+        inputs,
+        kernels.dense,
+        phases,
+        mass,
+        multiple,
+        primal_executable,
+        tangent,
+        pullback,
+    )
     repeated_vs_multiple = _relative_difference(
         repeated.value, np.asarray(multiple.value).T
     )
@@ -1528,8 +1545,48 @@ def _mass_record(
         tolerances["baseline_agreement"],
         tolerances["inverse_reconstruction"],
     )
+    return _MassStudy(
+        phases,
+        mass,
+        vector,
+        multiple,
+        repeated,
+        refactored,
+        product,
+        adjoint,
+        forward_result,
+        inverse_result,
+        repeated_vs_multiple,
+        refactored_vs_reused,
+        recovery,
+        duality,
+        finite_difference,
+        step,
+        reconstruction,
+        dense_difference,
+        baseline,
+    )
 
-    mass_status = _enum_namer(ArticulatedMassStatus)
+
+def _mass_scientific_checks(
+    study: _MassStudy, tolerances: Mapping[str, float], /
+) -> tuple[dict[str, bool | None], list[str], bool, bool]:
+    mass = study.mass
+    vector = study.vector
+    multiple = study.multiple
+    repeated = study.repeated
+    refactored = study.refactored
+    product = study.product
+    adjoint = study.adjoint
+    forward_result = study.forward_result
+    inverse_result = study.inverse_result
+    repeated_vs_multiple = study.repeated_vs_multiple
+    refactored_vs_reused = study.refactored_vs_reused
+    recovery = study.recovery
+    duality = study.duality
+    finite_difference = study.finite_difference
+    reconstruction = study.reconstruction
+    dense_difference = study.dense_difference
     repeated_ok = bool(np.all(np.asarray(repeated.successful)))
     refactored_ok = bool(np.all(np.asarray(refactored.successful)))
     multiple_ok = bool(np.asarray(multiple.successful))
@@ -1567,6 +1624,47 @@ def _mass_record(
     )
     schedule_matched = (
         repeated_ok and multiple_ok and bool(checks["repeated_matches_multiple_rhs"])
+    )
+    return checks, failed, reuse_matched, schedule_matched
+
+
+def _mass_study_record(
+    row: MassRow,
+    arrays: _TreeArrays,
+    articulation: PreparedReducedArticulation,
+    policy: ArticulatedMassPolicy,
+    dtype: np.dtype,
+    tolerances: Mapping[str, float],
+    host_seconds: float,
+    plan_seconds: float,
+    preparation_seconds: float,
+    transfer: dict[str, Any],
+    study: _MassStudy,
+    /,
+) -> dict[str, Any]:
+    """Publish matched-work gates and timings for the already measured row."""
+    nv = articulation.nv
+    phases = study.phases
+    mass = study.mass
+    vector = study.vector
+    multiple = study.multiple
+    repeated = study.repeated
+    refactored = study.refactored
+    adjoint = study.adjoint
+    forward_result = study.forward_result
+    inverse_result = study.inverse_result
+    repeated_vs_multiple = study.repeated_vs_multiple
+    refactored_vs_reused = study.refactored_vs_reused
+    recovery = study.recovery
+    duality = study.duality
+    finite_difference = study.finite_difference
+    step = study.step
+    reconstruction = study.reconstruction
+    dense_difference = study.dense_difference
+    baseline = study.baseline
+    mass_status = _enum_namer(ArticulatedMassStatus)
+    checks, failed, reuse_matched, schedule_matched = _mass_scientific_checks(
+        study, tolerances
     )
     kinds = list(arrays.joint_kinds)
     return {
@@ -1680,6 +1778,154 @@ def _mass_record(
             "tolerances": tolerances,
         },
     }
+
+
+def _mass_record(
+    row: MassRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    precision = np.dtype(row.precision)
+    tolerances = _MASS_TOLERANCES[row.precision]
+    stage.name = "host-topology-arrays"
+    arrays, host_seconds = measure_host(
+        lambda: _tree_arrays(row.topology, row.joint_count, precision)
+    )
+    stage.name = "plan-construction"
+    plans, plan_seconds = measure_synchronized(lambda: _tree_plans(arrays))
+    stage.name = "preparation"
+    articulation, preparation_seconds = measure_synchronized(
+        lambda: _prepare_tree(plans, arrays)
+    )
+    transfer = _transfer_record(articulation, stage)
+
+    stage.name = "inputs"
+    dtype = np.dtype(articulation.reference_position.dtype)
+    nv = articulation.nv
+    generator = np.random.default_rng(_SEED + row.joint_count)
+    coordinates = np.arange(1, nv + 1, dtype=np.float64)
+    q = jnp.asarray(0.3 * np.sin(coordinates), dtype=dtype)
+    velocity = jnp.asarray(0.2 * np.cos(coordinates), dtype=dtype)
+    rows_host = generator.standard_normal((row.rhs_count, nv))
+    efforts = jnp.asarray(rows_host, dtype=dtype)
+    columns = jnp.asarray(np.ascontiguousarray(rows_host.T), dtype=dtype)
+    effort = jnp.asarray(rows_host[0], dtype=dtype)
+    pair = generator.standard_normal((2, nv))
+    direction = jnp.asarray(generator.standard_normal(nv), dtype=dtype)
+    cotangent = jnp.asarray(generator.standard_normal(nv), dtype=dtype)
+    gravity = jnp.asarray([0.0, 0.0, -9.81], dtype=dtype)
+    policy = ArticulatedMassPolicy(maximum_rhs=max(64, row.rhs_count))
+
+    def bind(articulation_: Any, q_: Any) -> Any:
+        return prepare_articulated_mass(articulation_, q_, policy=policy)
+
+    def vector_action(mass_: Any, articulation_: Any, q_: Any, effort_: Any) -> Any:
+        return mass_.apply_inverse(articulation_, q_, effort_)
+
+    def multiple_action(mass_: Any, articulation_: Any, q_: Any, columns_: Any) -> Any:
+        return mass_.apply_inverse(articulation_, q_, columns_, rhs_axis=1)
+
+    def repeated_actions(mass_: Any, articulation_: Any, q_: Any, rows_: Any) -> Any:
+        def one(value: Any) -> Any:
+            return mass_.apply_inverse(articulation_, q_, value)
+
+        return jax.lax.map(one, rows_)
+
+    def refactored_actions(articulation_: Any, q_: Any, rows_: Any) -> Any:
+        def one(value: Any) -> Any:
+            return prepare_articulated_mass(
+                articulation_, q_, policy=policy
+            ).apply_inverse(articulation_, q_, value)
+
+        return jax.lax.map(one, rows_)
+
+    def mass_action(mass_: Any, articulation_: Any, q_: Any, velocity_: Any) -> Any:
+        return mass_.apply_mass(articulation_, q_, velocity_)
+
+    def primal(articulation_: Any, q_: Any, effort_: Any) -> Any:
+        return (
+            prepare_articulated_mass(articulation_, q_, policy=policy)
+            .apply_inverse(articulation_, q_, effort_)
+            .value
+        )
+
+    def configuration_jvp(
+        articulation_: Any, q_: Any, effort_: Any, direction_: Any
+    ) -> Any:
+        def inverse(point: Any) -> Any:
+            return primal(articulation_, point, effort_)
+
+        return jax.jvp(inverse, (q_,), (direction_,))[1]
+
+    def configuration_vjp(
+        articulation_: Any, q_: Any, effort_: Any, cotangent_: Any
+    ) -> Any:
+        def inverse(point: Any) -> Any:
+            return primal(articulation_, point, effort_)
+
+        return jax.vjp(inverse, q_)[1](cotangent_)[0]
+
+    def forward(articulation_: Any, q_: Any, v_: Any, tau_: Any, gravity_: Any) -> Any:
+        return reduced_forward_dynamics(
+            articulation_,
+            q_,
+            v_,
+            tau_,
+            gravity_,
+            residual_tolerance=tolerances["inverse_reconstruction"],
+        )
+
+    def inverse_dynamics(
+        articulation_: Any, q_: Any, v_: Any, acceleration_: Any, gravity_: Any
+    ) -> Any:
+        return reduced_inverse_dynamics(
+            articulation_,
+            q_,
+            v_,
+            acceleration_,
+            gravity_,
+            power_tolerance=tolerances["inverse_reconstruction"],
+        )
+
+    def dense(articulation_: Any, q_: Any, columns_: Any) -> Any:
+        return jnp.linalg.solve(reduced_mass_matrix(articulation_, q_).matrix, columns_)
+
+    study = _measure_mass_study(
+        row,
+        settings,
+        stage,
+        articulation,
+        dtype,
+        tolerances,
+        _MassInputs(
+            q, velocity, efforts, columns, effort, pair, direction, cotangent, gravity
+        ),
+        _MassKernels(
+            bind,
+            vector_action,
+            multiple_action,
+            repeated_actions,
+            refactored_actions,
+            mass_action,
+            primal,
+            configuration_jvp,
+            configuration_vjp,
+            forward,
+            inverse_dynamics,
+            dense,
+        ),
+    )
+    return _mass_study_record(
+        row,
+        arrays,
+        articulation,
+        policy,
+        dtype,
+        tolerances,
+        host_seconds,
+        plan_seconds,
+        preparation_seconds,
+        transfer,
+        study,
+    )
 
 
 # ------------------------------------------------------- native plant rows
@@ -2371,9 +2617,19 @@ def _same_payload(left: PlantRuntimeState, right: PlantRuntimeState, /) -> bool:
     )
 
 
-def _native_record(
-    row: NativeRow, settings: CampaignSettings, stage: _Stage, /
-) -> dict[str, Any]:
+@dataclass(frozen=True, slots=True)
+class _NativeExecution:
+    scene: _NativeScene
+    prepared: PreparedNativeRobotModel
+    plant: PreparedArticulatedPlant
+    dtype: np.dtype
+    visits: int | None
+    policy: ArticulatedContactStepPolicy
+    host_phases: dict[str, Any]
+
+
+def _prepare_native_execution(row: NativeRow, stage: _Stage, /) -> _NativeExecution:
+    """Construct, prepare and transfer the native plant in the original fences."""
     stage.name = "host-model-construction"
     scene, model_seconds = measure_synchronized(lambda: _native_scene(row))
     stage.name = "model-preparation"
@@ -2382,7 +2638,6 @@ def _native_record(
     )
     articulation = prepared.articulation
     dtype = np.dtype(articulation.reference_position.dtype)
-    nv = articulation.nv
     lifted = np.zeros((articulation.nq,), dtype=dtype)
     lifted[_dof_index(prepared, scene.lift_joint)] = row.initial_gap
     visits = (
@@ -2396,7 +2651,7 @@ def _native_record(
         gravity=np.asarray([0.0, 0.0, -9.81]),
         actuation_mode=ArticulatedActuationMode.GENERALIZED_EFFORT,
         initial_lifted_configuration=lifted,
-        initial_velocity=np.zeros((nv,), dtype=dtype),
+        initial_velocity=np.zeros((articulation.nv,), dtype=dtype),
         case_ndim=1,
         search_backend=row.search_backend,
         activation_distance=_ACTIVATION_DISTANCE,
@@ -2408,6 +2663,157 @@ def _native_record(
         lambda: prepare_articulated_plant(prepared, plan)
     )
     transfer = _transfer_record(plant, stage)
+    return _NativeExecution(
+        scene,
+        prepared,
+        plant,
+        dtype,
+        visits,
+        policy,
+        {
+            "model_construction_seconds": model_seconds,
+            "model_construction_scope": "host declarations and lower_native_robot_tree, including plan-owned array placement",
+            "model_preparation_seconds": model_preparation_seconds,
+            "plant_preparation_seconds": plant_preparation_seconds,
+            "explicit_transfer": transfer,
+        },
+    )
+
+
+def _native_execution_record(
+    row: NativeRow,
+    settings: CampaignSettings,
+    stage: _Stage,
+    execution: _NativeExecution,
+    phases: dict[str, Any],
+    sections: dict[str, Any],
+    reset_result: Any,
+    step_result: Any,
+    canonical: Any,
+    source: PlantRuntimeState,
+    /,
+) -> dict[str, Any]:
+    """Qualify the recorded results and serialize native rollback and parity evidence."""
+    scene = execution.scene
+    prepared = execution.prepared
+    plant = execution.plant
+    articulation = prepared.articulation
+    contact_step = plant.contact_step
+    nv = articulation.nv
+    batch = row.batch_size
+    stage.name = "evidence"
+    reset_successful = _count(reset_result.successful)
+    step_evidence = _step_evidence(
+        step_result, source, contact_step.contact_capacity, contact_step.stop_capacity
+    )
+    reasons: list[str] = []
+    if reset_successful < batch:
+        reasons.append(f"reset refused for {batch - reset_successful} of {batch} cases")
+    if step_evidence["successful_cases"] < batch:
+        reasons.append(
+            f"plant step unsuccessful for {batch - step_evidence['successful_cases']} "
+            f"of {batch} cases"
+        )
+    if not step_evidence["rollback"]["verified"]:
+        reasons.append("a failed case changed its accepted payload or clock")
+    for name, section in sections.items():
+        if section["status"] not in ("completed", "not-requested"):
+            reasons.append(f"{name} section {section['status']} at {section['stage']}")
+    rollout = sections["rollout"]
+    if rollout["status"] == "completed":
+        valid_cases = rollout["evidence"]["all_nodes_valid_cases"]
+        if valid_cases < batch:
+            reasons.append(f"rollout invalid for {batch - valid_cases} of {batch} cases")
+    single = sections["single_case"]
+    if single["status"] == "completed":
+        derivative = single["fixed_branch_derivative"]
+        if derivative["status"] == "inconsistent-admission":
+            reasons.append("fixed-branch JVP and VJP disagree on admission")
+        if derivative["fixed_branch_candidate"] and not (
+            derivative["jvp"]["binding_current"] and derivative["vjp"]["binding_current"]
+        ):
+            reasons.append(
+                "derivative binding rejected the exact step, actuation and gravity inputs"
+            )
+        duality = derivative["duality_relative_residual"]
+        if duality is not None and not _within(duality, _NATIVE_DUALITY_TOLERANCE):
+            reasons.append("fixed-branch JVP/VJP duality exceeds its tolerance")
+    manifest = scene.model.manifest
+    return {
+        "kind": "native-plant",
+        "row_id": row.row_id,
+        "row": asdict(row),
+        "status": "completed",
+        "law": _CONTACT_LAW,
+        "identity": {
+            "model_id": scene.model.model_id,
+            "prepared_model_id": prepared.prepared_id,
+            "articulation_prepared_id": articulation.prepared_id,
+            "generalized_velocity_space_id": articulation.generalized_velocity_space.space_id,
+            "plant_id": plant.plant_id,
+            "execution_signature_id": plant.execution_signature.signature_id,
+            "contact_step_id": contact_step.step_id,
+            "contact_catalogue_id": contact_step.catalogue_id,
+            "step_policy_id": execution.policy.policy_id,
+        },
+        "size": {
+            "scene": row.scene,
+            "body_count": manifest.body_count,
+            "joint_count": manifest.joint_count,
+            "joint_kinds": list(scene.joint_kinds),
+            "generalized_velocities": nv,
+            "primitive_count": manifest.primitive_count,
+            "plane_count": manifest.plane_count,
+            "route_capacities": list(scene.route_capacities),
+            "contact_capacity": contact_step.contact_capacity,
+            "stop_capacity": contact_step.stop_capacity,
+            "history_capacity": contact_step.history_capacity,
+            "batch_size": batch,
+            "horizon": row.horizon,
+            "step_seconds": _STEP_SECONDS,
+            "initial_gap_m": row.initial_gap,
+            "activation_distance_m": _ACTIVATION_DISTANCE,
+            "search_backend": row.search_backend,
+            "maximum_traversal_visits": execution.visits,
+            "dtype": execution.dtype.name,
+            "dtype_scope": "lower_native_robot_tree prepares float64 coordinates; precision varies only in prepared-mass rows",
+        },
+        "host_phases": execution.host_phases,
+        "phases": phases,
+        "plant_step_internal_phases": _STEP_OWNERSHIP,
+        "evidence": {
+            "reset_successful_cases": reset_successful,
+            "reset_status": _histogram(reset_result.status, _plant_status_name),
+            "plant_step": step_evidence,
+            "aot_matches_canonical_step_bitwise": _same_payload(
+                step_result.accepted_state, canonical.accepted_state
+            ),
+            **sections,
+        },
+        "logical_retained_bytes": {
+            "prepared_plant": logical_array_bytes(plant),
+            "runtime_state": logical_array_bytes(source),
+        },
+        "provider_memory": _PROVIDER_MEMORY,
+        "scientific": {
+            "status": "passed" if not reasons else "unsuccessful",
+            "reasons": reasons,
+            "scope": (
+                "complete requested phases, including scalar components and derivatives"
+                if settings.native_details
+                else "reset, public step and complete-state rollout; scalar component and derivative measurements not requested"
+            ),
+        },
+    }
+
+
+def _native_record(
+    row: NativeRow, settings: CampaignSettings, stage: _Stage, /
+) -> dict[str, Any]:
+    execution = _prepare_native_execution(row, stage)
+    plant = execution.plant
+    articulation = execution.prepared.articulation
+    dtype = execution.dtype
     contact_step = plant.contact_step
     parameters = plant.bind_parameters()
     batch = row.batch_size
@@ -2585,116 +2991,18 @@ def _native_record(
         "rollout": _section(stage, rollout_section),
     }
 
-    stage.name = "evidence"
-    reset_successful = _count(reset_result.successful)
-    step_evidence = _step_evidence(
-        step_result, source, contact_step.contact_capacity, contact_step.stop_capacity
+    return _native_execution_record(
+        row,
+        settings,
+        stage,
+        execution,
+        phases,
+        sections,
+        reset_result,
+        step_result,
+        canonical,
+        source,
     )
-    reasons: list[str] = []
-    if reset_successful < batch:
-        reasons.append(f"reset refused for {batch - reset_successful} of {batch} cases")
-    if step_evidence["successful_cases"] < batch:
-        reasons.append(
-            f"plant step unsuccessful for {batch - step_evidence['successful_cases']} "
-            f"of {batch} cases"
-        )
-    if not step_evidence["rollback"]["verified"]:
-        reasons.append("a failed case changed its accepted payload or clock")
-    for name, section in sections.items():
-        if section["status"] not in ("completed", "not-requested"):
-            reasons.append(f"{name} section {section['status']} at {section['stage']}")
-    rollout = sections["rollout"]
-    if rollout["status"] == "completed":
-        valid_cases = rollout["evidence"]["all_nodes_valid_cases"]
-        if valid_cases < batch:
-            reasons.append(f"rollout invalid for {batch - valid_cases} of {batch} cases")
-    single = sections["single_case"]
-    if single["status"] == "completed":
-        derivative = single["fixed_branch_derivative"]
-        if derivative["status"] == "inconsistent-admission":
-            reasons.append("fixed-branch JVP and VJP disagree on admission")
-        if derivative["fixed_branch_candidate"] and not (
-            derivative["jvp"]["binding_current"] and derivative["vjp"]["binding_current"]
-        ):
-            reasons.append(
-                "derivative binding rejected the exact step, actuation and gravity inputs"
-            )
-        duality = derivative["duality_relative_residual"]
-        if duality is not None and not _within(duality, _NATIVE_DUALITY_TOLERANCE):
-            reasons.append("fixed-branch JVP/VJP duality exceeds its tolerance")
-    manifest = scene.model.manifest
-    return {
-        "kind": "native-plant",
-        "row_id": row.row_id,
-        "row": asdict(row),
-        "status": "completed",
-        "law": _CONTACT_LAW,
-        "identity": {
-            "model_id": scene.model.model_id,
-            "prepared_model_id": prepared.prepared_id,
-            "articulation_prepared_id": articulation.prepared_id,
-            "generalized_velocity_space_id": articulation.generalized_velocity_space.space_id,
-            "plant_id": plant.plant_id,
-            "execution_signature_id": plant.execution_signature.signature_id,
-            "contact_step_id": contact_step.step_id,
-            "contact_catalogue_id": contact_step.catalogue_id,
-            "step_policy_id": policy.policy_id,
-        },
-        "size": {
-            "scene": row.scene,
-            "body_count": manifest.body_count,
-            "joint_count": manifest.joint_count,
-            "joint_kinds": list(scene.joint_kinds),
-            "generalized_velocities": nv,
-            "primitive_count": manifest.primitive_count,
-            "plane_count": manifest.plane_count,
-            "route_capacities": list(scene.route_capacities),
-            "contact_capacity": contact_step.contact_capacity,
-            "stop_capacity": contact_step.stop_capacity,
-            "history_capacity": contact_step.history_capacity,
-            "batch_size": batch,
-            "horizon": row.horizon,
-            "step_seconds": _STEP_SECONDS,
-            "initial_gap_m": row.initial_gap,
-            "activation_distance_m": _ACTIVATION_DISTANCE,
-            "search_backend": row.search_backend,
-            "maximum_traversal_visits": visits,
-            "dtype": dtype.name,
-            "dtype_scope": "lower_native_robot_tree prepares float64 coordinates; precision varies only in prepared-mass rows",
-        },
-        "host_phases": {
-            "model_construction_seconds": model_seconds,
-            "model_construction_scope": "host declarations and lower_native_robot_tree, including plan-owned array placement",
-            "model_preparation_seconds": model_preparation_seconds,
-            "plant_preparation_seconds": plant_preparation_seconds,
-            "explicit_transfer": transfer,
-        },
-        "phases": phases,
-        "plant_step_internal_phases": _STEP_OWNERSHIP,
-        "evidence": {
-            "reset_successful_cases": reset_successful,
-            "reset_status": _histogram(reset_result.status, _plant_status_name),
-            "plant_step": step_evidence,
-            "aot_matches_canonical_step_bitwise": _same_payload(
-                step_result.accepted_state, canonical.accepted_state
-            ),
-            **sections,
-        },
-        "logical_retained_bytes": {
-            "prepared_plant": logical_array_bytes(plant),
-            "runtime_state": logical_array_bytes(source),
-        },
-        "provider_memory": _PROVIDER_MEMORY,
-        "scientific": {
-            "status": "passed" if not reasons else "unsuccessful",
-            "reasons": reasons,
-            "scope": (
-                "complete requested phases, including scalar components and derivatives"
-                if settings.native_details
-                else "reset, public step and complete-state rollout; scalar component and derivative measurements not requested"
-            ),
-        },
-    }
 
 
 # ------------------------------------------------ unified wave 2 / wave 3 rows

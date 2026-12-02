@@ -49,7 +49,7 @@ def test_polynomial_is_exact_for_scalar_vector_matrix_and_complex_outputs() -> N
     )
 
 
-def test_smolyak_interpolation_scenario_1() -> None:
+def test_named_batched_evaluation_jit_and_dependency_order_are_preserved() -> None:
     domain = _square_domain()
     function = domain.Function("y", "x")(lambda y, x: y**3 + x * y + 2.0 * x)
     approximation = phx.operators.interpolate_smolyak(
@@ -72,6 +72,9 @@ def test_smolyak_interpolation_scenario_1() -> None:
     assert approximation.func.axis_labels == ("y", "x")
     assert evaluated.dims == expected.dims
     assert jnp.allclose(jnp.asarray(evaluated.data), expected.data, atol=1e-11)
+
+
+def test_interpolation_preserves_unused_domain_factors() -> None:
     x = phx.domain.ScalarInterval(-1.0, 1.0, label="x")
     y = phx.domain.ScalarInterval(0.0, 2.0, label="y")
     domain = phx.domain.ProductDomain(x, y)
@@ -89,6 +92,9 @@ def test_smolyak_interpolation_scenario_1() -> None:
         0.3**3,
         abs=1e-12,
     )
+
+
+def test_interpolation_rejects_invalid_domains_rules_and_source_values() -> None:
     interval = phx.domain.ScalarInterval(-1.0, 1.0, label="x")
     function = interval.Function("x")(lambda x: x)
 
@@ -121,6 +127,9 @@ def test_smolyak_interpolation_scenario_1() -> None:
             empirical.Function("e")(lambda e: e),
             phx.operators.SmolyakInterpolationPlan(1, 2),
         )
+
+
+def test_stochastic_fitting_is_reproducible_for_the_same_key() -> None:
     interval = phx.domain.ScalarInterval(-1.0, 1.0, label="x")
     function = interval.Function(
         "x",

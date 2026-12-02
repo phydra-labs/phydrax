@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from dataclasses import asdict
 from time import perf_counter
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 import equinox as eqx
 import jax
@@ -1443,60 +1443,26 @@ def _recordable_solve(value: _PhysicalSolveRecord, /) -> dict[str, object]:
     }
 
 
-def _profile_case(
-    name: str,
-    lattice_factor: int,
-    /,
-    *,
-    combined_target: bool,
-    meshcore: str,
-) -> dict[str, object]:
-    profile: dict[str, object] = {
-        "profile_id": {
-            "routine-sphere": "native-design-lifecycle",
-            "larger-sphere": "native-design-lifecycle:larger-sphere",
-            "combined-design-target": "native-design-lifecycle:combined-design-target",
-        }[name],
-        "case": name,
-        "positive_intent": True,
-        "source_registry": "tools/meshing_qualification/native_case_migration.json#design-learned-loop",
-        "provenance": {
-            "source_branch": "feature/native-meshing-20260929",
-            "source_commit": "c56614a9fe52c4a8f56484874e91fde6498ec9ff",
-            "source_file": "tools/meshing_qualification/scenarios/design.py::_design_qualification_source",
-            "source_id": "design-sphere",
-            "lattice_half_width_m": 1.4,
-            "resolution": 4,
-            "lattice_factor": lattice_factor,
-            "lattice_points_per_axis": lattice_factor * 4 + 1,
-            "radius_m": 0.75,
-            "load": "x^2",
-            "objective": "authored-continuous-sphere-x2-moment",
-        },
-        "meshcore_identity": meshcore,
-        "status": "failed",
-        "failures": [],
-        "proposal_attempts": [],
-        "missing_profile_contracts": [],
-    }
-    failures = profile["failures"]
-    try:
-        geometry, _, _, native_plan, source, source_record = _sphere_source(
-            lattice_factor
-        )
-        profile["source"] = source_record
-    except Exception as error:
-        failures.append(f"native implicit sphere source: {type(error).__name__}: {error}")
-        return profile
+class _DesignEpoch(NamedTuple):
+    geometry: phx.geometry.CompiledGeometry
+    native_plan: NativeMeshingPlan
+    source: phx.meshing.CellMeshingResult
+    solve: _PhysicalSolveRecord
+    radius: float
+    fixed_derivative: dict[str, object] | None
 
-    try:
-        source_solve = _physical_solve(source, 0.75)
-    except Exception as error:
-        failures.append(f"source FE solve: {type(error).__name__}: {error}")
-        return profile
-    profile["source_physical_reanalysis"] = _recordable_solve(source_solve)
-    profile["source_result_id"] = source.result_id
-    profile["source_cell_count"] = sum(block.cell_count for block in source.mesh.blocks)
+
+def _qualify_design_epoch(
+    profile: dict[str, object],
+    failures: list[str],
+    lattice_factor: int,
+    geometry: phx.geometry.CompiledGeometry,
+    native_plan: NativeMeshingPlan,
+    source: phx.meshing.CellMeshingResult,
+    source_solve: _PhysicalSolveRecord,
+    combined_target: bool,
+    /,
+) -> _DesignEpoch | None:
     current_radius = 0.75
     derivative = _derivative_oracle(0.75)
     profile["independent_derivative_oracle"] = derivative
@@ -1571,55 +1537,23 @@ def _profile_case(
             f"fixed-epoch represented FE derivative: {type(error).__name__}: {error}"
         )
         if combined_target:
-            return profile
+            return None
+    return _DesignEpoch(
+        geometry, native_plan, source, source_solve, current_radius, fixed_derivative
+    )
 
-    physical = source_solve["physical_oracle"]
-    qoi_certificate_id = canonical_fingerprint(
-        {
-            "kind": "continuous-sphere-x2-moment",
-            "radius": current_radius,
-            "value": physical["continuous_sphere_qoi"],
-        }
-    )
-    objective_tolerance = 0.05
-    objective = phx.meshing.MeshAdaptationObjective(
-        "represented-surface-reaction-L2", objective_tolerance, intent="improve"
-    )
-    baseline = _field_error(
-        source,
-        source_solve,
-        current_radius,
-        "native-source-duffy-order-10",
-        quadrature_order=10,
-    )
-    baseline_qoi = _qoi_error(
-        source,
-        source_solve,
-        current_radius,
-        "native-source-duffy-order-10-qoi",
-        qoi_certificate_id,
-        quadrature_order=10,
-    )
-    profile["objective"] = {
-        "objective_id": objective.objective_id,
-        "quantity": objective.quantity,
-        "intent": objective.intent,
-        "qoi_certificate_id": qoi_certificate_id,
-        "absolute_tolerance": objective_tolerance,
-        "baseline_error_bound": baseline.bound,
-        "baseline_components": {
-            "field_error": baseline.field_error,
-            "geometry_error": baseline.geometry_error,
-            "algebraic_error": baseline.algebraic_error,
-            "transfer_error": baseline.transfer_error,
-        },
-        "continuous_qoi_components": {
-            "field_error": baseline_qoi.field_error,
-            "geometry_error": baseline_qoi.geometry_error,
-            "algebraic_error": baseline_qoi.algebraic_error,
-        },
-    }
 
+class _DesignProposalSetup(NamedTuple):
+    scope: MeshingScope
+    features: np.ndarray
+    held_out: np.ndarray
+    safety: MeshProposalSafetyPolicy
+
+
+def _prepare_design_proposals(
+    epoch: _DesignEpoch, attempts: list[dict[str, object]], failures: list[str], /
+) -> tuple[_DesignProposalSetup | None, list[tuple[str, MeshMarkingProposal]]]:
+    source, source_solve, current_radius = epoch.source, epoch.solve, epoch.radius
     proposals: list[tuple[str, MeshMarkingProposal]] = []
     try:
         scope, features, analytic_scores, held_out = _proposal_features(
@@ -1632,10 +1566,9 @@ def _profile_case(
             maximum_displacement=0.0,
         )
     except Exception as error:
-        safety = None
         setup_error = f"{type(error).__name__}: {error}"
         for proposal_name in ("uniform", "analytic", "learned"):
-            profile["proposal_attempts"].append(
+            attempts.append(
                 {
                     "proposal": proposal_name,
                     "status": "failed",
@@ -1644,47 +1577,74 @@ def _profile_case(
                 }
             )
         failures.append(f"source-bound proposal setup: {setup_error}")
+        return None, proposals
 
-    if safety is not None:
-        try:
-            uniform = MeshMarkingProposal(
-                source,
-                scope,
-                np.ones(scope.entity_ids.size, dtype=np.float64),
-                proposer_id="uniform-native-sphere-marking",
-            )
-            proposals.append(("uniform", uniform))
-        except Exception as error:
-            detail = f"{type(error).__name__}: {error}"
-            profile["proposal_attempts"].append(
-                {
-                    "proposal": "uniform",
-                    "status": "failed",
-                    "stage": "proposal creation",
-                    "error": detail,
-                }
-            )
-            failures.append(f"uniform proposal creation: {detail}")
-        try:
-            analytic = MeshMarkingProposal(
-                source,
-                scope,
-                analytic_scores,
-                proposer_id="analytic-sphere-fe-error-marking",
-            )
-            proposals.append(("analytic", analytic))
-        except Exception as error:
-            detail = f"{type(error).__name__}: {error}"
-            profile["proposal_attempts"].append(
-                {
-                    "proposal": "analytic",
-                    "status": "failed",
-                    "stage": "proposal creation",
-                    "error": detail,
-                }
-            )
-            failures.append(f"analytic proposal creation: {detail}")
+    try:
+        uniform = MeshMarkingProposal(
+            source,
+            scope,
+            np.ones(scope.entity_ids.size, dtype=np.float64),
+            proposer_id="uniform-native-sphere-marking",
+        )
+        proposals.append(("uniform", uniform))
+    except Exception as error:
+        detail = f"{type(error).__name__}: {error}"
+        attempts.append(
+            {
+                "proposal": "uniform",
+                "status": "failed",
+                "stage": "proposal creation",
+                "error": detail,
+            }
+        )
+        failures.append(f"uniform proposal creation: {detail}")
+    try:
+        analytic = MeshMarkingProposal(
+            source,
+            scope,
+            analytic_scores,
+            proposer_id="analytic-sphere-fe-error-marking",
+        )
+        proposals.append(("analytic", analytic))
+    except Exception as error:
+        detail = f"{type(error).__name__}: {error}"
+        attempts.append(
+            {
+                "proposal": "analytic",
+                "status": "failed",
+                "stage": "proposal creation",
+                "error": detail,
+            }
+        )
+        failures.append(f"analytic proposal creation: {detail}")
+    return _DesignProposalSetup(scope, features, held_out, safety), proposals
 
+
+type _DesignTargets = dict[
+    str,
+    tuple[
+        phx.meshing.CellMeshingResult,
+        _PhysicalSolveRecord,
+        phx.meshing.MeshAdaptationResult,
+    ],
+]
+
+
+def _measure_design_proposals(
+    epoch: _DesignEpoch,
+    profile: dict[str, object],
+    attempts: list[dict[str, object]],
+    failures: list[str],
+    setup: _DesignProposalSetup | None,
+    proposals: list[tuple[str, MeshMarkingProposal]],
+    qoi_certificate_id: str,
+    /,
+) -> tuple[
+    list[phx.meshing.MeshAdaptationCandidate],
+    list[phx.meshing.MeshAdaptationCandidate],
+    _DesignTargets,
+]:
+    source, source_solve, current_radius = epoch.source, epoch.solve, epoch.radius
     candidates: list[phx.meshing.MeshAdaptationCandidate] = []
     targets: dict[
         str,
@@ -1695,7 +1655,8 @@ def _profile_case(
         ],
     ] = {}
     qoi_candidates: list[phx.meshing.MeshAdaptationCandidate] = []
-    if safety is not None:
+    if setup is not None:
+        scope, features, held_out, safety = setup
         for proposal_name, proposal in proposals:
             try:
                 record, candidate, target, target_solve, adaptation, qoi = (
@@ -1709,7 +1670,7 @@ def _profile_case(
                         qoi_certificate_id,
                     )
                 )
-                profile["proposal_attempts"].append(record)
+                attempts.append(record)
                 candidates.append(candidate)
                 targets[candidate.candidate_id] = (target, target_solve, adaptation)
                 qoi_candidates.append(
@@ -1731,7 +1692,7 @@ def _profile_case(
                         proposals.append(("learned", learned))
                     except Exception as error:
                         detail = f"{type(error).__name__}: {error}"
-                        profile["proposal_attempts"].append(
+                        attempts.append(
                             {
                                 "proposal": "learned",
                                 "status": "failed",
@@ -1741,7 +1702,7 @@ def _profile_case(
                         )
                         failures.append(f"learned proposal creation: {detail}")
             except Exception as error:
-                profile["proposal_attempts"].append(
+                attempts.append(
                     {
                         "proposal": proposal_name,
                         "status": "failed",
@@ -1751,7 +1712,18 @@ def _profile_case(
                 failures.append(
                     f"{proposal_name} source-bound proposal: {type(error).__name__}: {error}"
                 )
+    return candidates, qoi_candidates, targets
 
+
+def _decide_design_candidates(
+    profile: dict[str, object],
+    objective: phx.meshing.MeshAdaptationObjective,
+    baseline: phx.meshing.PhysicalErrorEvidence,
+    baseline_qoi: phx.meshing.PhysicalErrorEvidence,
+    candidates: list[phx.meshing.MeshAdaptationCandidate],
+    qoi_candidates: list[phx.meshing.MeshAdaptationCandidate],
+    /,
+) -> phx.meshing.MeshAdaptationDecision:
     decision = objective.decide(baseline, candidates)
     profile["decision"] = {
         "decision_id": decision.decision_id,
@@ -1799,6 +1771,20 @@ def _profile_case(
             "field refinement does not remesh the analytic source geometry"
         ),
     }
+    return decision
+
+
+def _reanalyze_selected_design(
+    epoch: _DesignEpoch,
+    profile: dict[str, object],
+    failures: list[str],
+    decision: phx.meshing.MeshAdaptationDecision,
+    targets: _DesignTargets,
+    /,
+) -> tuple[
+    phx.meshing.FixedEpochDerivativeEvidence | None, tuple[tuple[str, float], ...]
+]:
+    geometry, native_plan, source, source_solve, current_radius, fixed_derivative = epoch
     derivative_evidence = None
     derivative_margins: tuple[tuple[str, float], ...] = ()
     if decision.selected is not None:
@@ -1855,7 +1841,22 @@ def _profile_case(
         failures.append(
             "MeshAdaptationObjective found no candidate improving to the authored field L2 target"
         )
+    return derivative_evidence, derivative_margins
 
+
+def _qualify_design_event(
+    epoch: _DesignEpoch,
+    profile: dict[str, object],
+    failures: list[str],
+    decision: phx.meshing.MeshAdaptationDecision,
+    lattice_factor: int,
+    safety: MeshProposalSafetyPolicy | None,
+    proposals: list[tuple[str, MeshMarkingProposal]],
+    derivative_evidence: phx.meshing.FixedEpochDerivativeEvidence | None,
+    derivative_margins: tuple[tuple[str, float], ...],
+    /,
+) -> None:
+    geometry, native_plan, source, _, current_radius, _ = epoch
     try:
         if safety is None:
             raise RuntimeError("Source-bound proposal safety policy is unavailable.")
@@ -1948,6 +1949,148 @@ def _profile_case(
     except Exception as error:
         failures.append(f"source event invalidation: {type(error).__name__}: {error}")
 
+
+def _profile_case(
+    name: str,
+    lattice_factor: int,
+    /,
+    *,
+    combined_target: bool,
+    meshcore: str,
+) -> dict[str, object]:
+    failures: list[str] = []
+    proposal_attempts: list[dict[str, object]] = []
+    profile: dict[str, object] = {
+        "profile_id": {
+            "routine-sphere": "native-design-lifecycle",
+            "larger-sphere": "native-design-lifecycle:larger-sphere",
+            "combined-design-target": "native-design-lifecycle:combined-design-target",
+        }[name],
+        "case": name,
+        "positive_intent": True,
+        "source_registry": "tools/meshing_qualification/native_case_migration.json#design-learned-loop",
+        "provenance": {
+            "source_branch": "feature/native-meshing-20260929",
+            "source_commit": "c56614a9fe52c4a8f56484874e91fde6498ec9ff",
+            "source_file": "tools/meshing_qualification/scenarios/design.py::_design_qualification_source",
+            "source_id": "design-sphere",
+            "lattice_half_width_m": 1.4,
+            "resolution": 4,
+            "lattice_factor": lattice_factor,
+            "lattice_points_per_axis": lattice_factor * 4 + 1,
+            "radius_m": 0.75,
+            "load": "x^2",
+            "objective": "authored-continuous-sphere-x2-moment",
+        },
+        "meshcore_identity": meshcore,
+        "status": "failed",
+        "failures": failures,
+        "proposal_attempts": proposal_attempts,
+        "missing_profile_contracts": [],
+    }
+    try:
+        geometry, _, _, native_plan, source, source_record = _sphere_source(
+            lattice_factor
+        )
+        profile["source"] = source_record
+    except Exception as error:
+        failures.append(f"native implicit sphere source: {type(error).__name__}: {error}")
+        return profile
+
+    try:
+        source_solve = _physical_solve(source, 0.75)
+    except Exception as error:
+        failures.append(f"source FE solve: {type(error).__name__}: {error}")
+        return profile
+    profile["source_physical_reanalysis"] = _recordable_solve(source_solve)
+    profile["source_result_id"] = source.result_id
+    profile["source_cell_count"] = sum(block.cell_count for block in source.mesh.blocks)
+    epoch = _qualify_design_epoch(
+        profile,
+        failures,
+        lattice_factor,
+        geometry,
+        native_plan,
+        source,
+        source_solve,
+        combined_target,
+    )
+    if epoch is None:
+        return profile
+    source, source_solve, current_radius = epoch.source, epoch.solve, epoch.radius
+
+    physical = source_solve["physical_oracle"]
+    qoi_certificate_id = canonical_fingerprint(
+        {
+            "kind": "continuous-sphere-x2-moment",
+            "radius": current_radius,
+            "value": physical["continuous_sphere_qoi"],
+        }
+    )
+    objective_tolerance = 0.05
+    objective = phx.meshing.MeshAdaptationObjective(
+        "represented-surface-reaction-L2", objective_tolerance, intent="improve"
+    )
+    baseline = _field_error(
+        source,
+        source_solve,
+        current_radius,
+        "native-source-duffy-order-10",
+        quadrature_order=10,
+    )
+    baseline_qoi = _qoi_error(
+        source,
+        source_solve,
+        current_radius,
+        "native-source-duffy-order-10-qoi",
+        qoi_certificate_id,
+        quadrature_order=10,
+    )
+    profile["objective"] = {
+        "objective_id": objective.objective_id,
+        "quantity": objective.quantity,
+        "intent": objective.intent,
+        "qoi_certificate_id": qoi_certificate_id,
+        "absolute_tolerance": objective_tolerance,
+        "baseline_error_bound": baseline.bound,
+        "baseline_components": {
+            "field_error": baseline.field_error,
+            "geometry_error": baseline.geometry_error,
+            "algebraic_error": baseline.algebraic_error,
+            "transfer_error": baseline.transfer_error,
+        },
+        "continuous_qoi_components": {
+            "field_error": baseline_qoi.field_error,
+            "geometry_error": baseline_qoi.geometry_error,
+            "algebraic_error": baseline_qoi.algebraic_error,
+        },
+    }
+
+    setup, proposals = _prepare_design_proposals(epoch, proposal_attempts, failures)
+
+    candidates, qoi_candidates, targets = _measure_design_proposals(
+        epoch, profile, proposal_attempts, failures, setup, proposals, qoi_certificate_id
+    )
+
+    decision = _decide_design_candidates(
+        profile, objective, baseline, baseline_qoi, candidates, qoi_candidates
+    )
+    derivative_evidence, derivative_margins = _reanalyze_selected_design(
+        epoch, profile, failures, decision, targets
+    )
+
+    _qualify_design_event(
+        epoch,
+        profile,
+        failures,
+        decision,
+        lattice_factor,
+        None if setup is None else setup.safety,
+        proposals,
+        derivative_evidence,
+        derivative_margins,
+    )
+
     profile_gaps = []
     for key, detail in (
         (
@@ -1964,7 +2107,7 @@ def _profile_case(
             profile_gaps.append(detail)
     if combined_target and "designed_state" not in profile:
         profile_gaps.append("combined represented-QoI design and fresh republication")
-    if len(profile["proposal_attempts"]) != 3:
+    if len(proposal_attempts) != 3:
         profile_gaps.append(
             "all three source-bound uniform/analytic/learned proposals were not executed"
         )

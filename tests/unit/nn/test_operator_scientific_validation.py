@@ -79,7 +79,7 @@ class _ConstantDifferentialKernel(eqx.Module):
         return jnp.ones((1,))
 
 
-def test_operator_scientific_validation_scenario_1() -> None:
+def test_fourier_spectral_conv_exactly_preserves_retained_mode() -> None:
     count = 32
     x = jnp.arange(count, dtype="float64")
     signal = jnp.cos(2.0 * jnp.pi * 2.0 * x / count)[:, None]
@@ -94,6 +94,9 @@ def test_operator_scientific_validation_scenario_1() -> None:
 
     output = layer(signal)
     assert jnp.allclose(output, signal, rtol=1e-11, atol=1e-11)
+
+
+def test_fourier_spectral_conv_exactly_learns_negative_signed_block() -> None:
     nx, ny = 18, 20
     x = jnp.arange(nx, dtype="float64")[:, None]
     y = jnp.arange(ny, dtype="float64")[None, :]
@@ -111,6 +114,9 @@ def test_operator_scientific_validation_scenario_1() -> None:
 
     output = layer(signal)
     assert jnp.allclose(output, signal, rtol=1e-11, atol=1e-11)
+
+
+def test_basis_projection_reconstructs_representable_functions() -> None:
     for basis in ("fourier", "sine", "cosine", "legendre"):
         if basis == "fourier":
             nodes = jnp.linspace(0.0, 1.0, 40, endpoint=False)
@@ -149,6 +155,9 @@ def test_operator_scientific_validation_scenario_1() -> None:
         layer, axis = _identity_basis_layer(basis, modes, axis)
         reconstructed = layer(signal[:, None], (axis,))[..., 0]
         assert jnp.allclose(reconstructed, signal, rtol=1e-9, atol=1e-9)
+
+
+def test_basis_projection_error_decreases_with_modes() -> None:
     for basis in ("fourier", "sine", "cosine", "legendre"):
         if basis == "fourier":
             nodes = jnp.linspace(0.0, 1.0, 80, endpoint=False)
@@ -178,6 +187,9 @@ def test_operator_scientific_validation_scenario_1() -> None:
         low_error = jnp.linalg.norm(low(signal[:, None], (axis,))[..., 0] - signal)
         high_error = jnp.linalg.norm(high(signal[:, None], (axis,))[..., 0] - signal)
         assert high_error < 0.25 * low_error
+
+
+def test_basis_projection_is_jittable_and_differentiable() -> None:
     nodes = jnp.linspace(0.0, 1.0, 32) ** 1.2
     axis = phx.nn.operator.OperatorAxis("x", nodes, basis="legendre")
     layer, _ = _identity_basis_layer("legendre", 8, axis)
@@ -188,6 +200,9 @@ def test_operator_scientific_validation_scenario_1() -> None:
     gradient = jax.grad(lambda x: jnp.sum(evaluate(x) ** 2))(values)
     assert jnp.all(jnp.isfinite(output))
     assert jnp.all(jnp.isfinite(gradient))
+
+
+def test_basis_transform_plan_reuses_exact_projection_matrices() -> None:
     nodes = jnp.linspace(0.0, 1.0, 41) ** 1.3
     axis = phx.nn.operator.OperatorAxis("x", nodes, basis="legendre")
     layer, _ = _identity_basis_layer("legendre", 8, axis)
@@ -197,6 +212,9 @@ def test_operator_scientific_validation_scenario_1() -> None:
     expected = layer(values, (axis,))
     actual = eqx.filter_jit(lambda x: layer(x, (axis,), plan=plan))(values)
     assert jnp.allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_integral_branch_padding_and_permutation_are_exact_invariances() -> None:
     coordinates = jnp.array([[0.1], [0.3], [0.6], [0.9]])
     values = jnp.array([1.0, 2.0, 4.0, 8.0])
     weights = jnp.array([0.1, 0.2, 0.3, 0.4])
@@ -352,11 +370,14 @@ def _graph_integral_estimate(count: Any) -> Any:
     return operator(graph).nodes["integral"][target]
 
 
-def test_operator_scientific_validation_scenario_2() -> None:
+def test_local_and_graph_integrals_have_midpoint_continuum_convergence() -> None:
     for estimate in (_local_integral_estimate, _graph_integral_estimate):
         coarse = jnp.abs(estimate(8) - 1.0 / 3.0)
         fine = jnp.abs(estimate(64) - 1.0 / 3.0)
         assert fine < 0.02 * coarse
+
+
+def test_laplace_recurrence_agrees_with_direct_aligned_evaluation() -> None:
     model = _known_exponential_laplace_operator()
     batch = _aligned_temporal_batch(37)
     assert jnp.allclose(
@@ -365,6 +386,9 @@ def test_operator_scientific_validation_scenario_2() -> None:
         rtol=1e-11,
         atol=1e-11,
     )
+
+
+def test_laplace_recurrence_is_stable_and_differentiable_for_long_sequences() -> None:
     count = 1025
     model = _known_exponential_laplace_operator()
     values = jnp.sin(jnp.linspace(0.0, 20.0, count))
@@ -379,6 +403,9 @@ def test_operator_scientific_validation_scenario_2() -> None:
     assert jnp.all(jnp.isfinite(output))
     assert jnp.all(jnp.isfinite(gradient))
     assert jnp.max(jnp.abs(output)) < 2.0
+
+
+def test_laplace_terminal_gradient_matches_trapezoidal_convolution_weights() -> None:
     decay = 1.3
     count = 9
     model = _known_exponential_laplace_operator(decay)
@@ -398,16 +425,25 @@ def test_operator_scientific_validation_scenario_2() -> None:
         0.5 * (delta[:-1] + delta[1:]) * jnp.exp(-decay * (time[-1] - time[1:-1]))
     )
     assert jnp.allclose(gradient, expected, rtol=1e-11, atol=1e-11)
+
+
+def test_spherical_constant_mode_is_exact_on_sampling_theorems() -> None:
     for sampling in ("mw", "mwss", "dh", "gl"):
         layer, plan = _degree_filter((1.0, 0.0, 0.0, 0.0), sampling=sampling)
         values = jnp.ones((*plan.sample_shape, 1))
         error = jnp.linalg.norm(layer(values, plan)[..., 0] - 1.0) / jnp.sqrt(values.size)
         assert error < 1e-11
+
+
+def test_spherical_filter_applies_one_gain_per_harmonic_degree() -> None:
     layer, plan = _degree_filter((0.0, 0.0, 1.7, 0.0))
     mode = jnp.real(_harmonic(2, 1, plan))
     output = layer(mode[..., None], plan)[..., 0]
     relative_error = jnp.linalg.norm(output - 1.7 * mode) / jnp.linalg.norm(mode)
     assert relative_error < 1e-11
+
+
+def test_spherical_operator_is_equivariant_to_longitude_rotations() -> None:
     layer, plan = _degree_filter((0.8, -0.3, 1.2, 0.4))
     values = (jnp.real(_harmonic(1, 1, plan)) + 0.3 * jnp.real(_harmonic(3, -2, plan)))[
         ..., None
@@ -416,6 +452,9 @@ def test_operator_scientific_validation_scenario_2() -> None:
     expected = jnp.roll(layer(values, plan), shift, axis=1)
     actual = layer(jnp.roll(values, shift, axis=1), plan)
     assert jnp.allclose(actual, expected, rtol=1e-11, atol=1e-11)
+
+
+def test_spherical_degree_filter_is_equivariant_to_arbitrary_rotation() -> None:
     layer, plan = _degree_filter((0.0, 0.0, 1.7, 0.0))
     theta, phi = jnp.meshgrid(plan.theta, plan.phi, indexing="ij")
     points = jnp.stack(
@@ -449,6 +488,9 @@ def test_operator_scientific_validation_scenario_2() -> None:
         degree_two_field
     )
     assert relative_error < 1e-11
+
+
+def test_spherical_execution_plans_are_interchangeable_and_jittable() -> None:
     layer, recursive = _degree_filter((0.8, -0.3, 1.2, 0.4))
     precomputed = phx.discretization.SphericalHarmonicPlan(4, execution="precomputed")
     values = jr.normal(jr.key(40), (*recursive.sample_shape, 1))
@@ -593,7 +635,7 @@ def _attention_samples(weights: Any, mask: Any = None) -> Any:
     )
 
 
-def test_operator_scientific_validation_scenario_3() -> None:
+def test_operator_attention_is_permutation_equivariant() -> None:
     values = jr.normal(jr.key(20), (7, 3))
     weights = jnp.array([0.05, 0.1, 0.15, 0.2, 0.1, 0.25, 0.15])
     samples = _attention_samples(weights)
@@ -612,6 +654,9 @@ def test_operator_scientific_validation_scenario_3() -> None:
     )
     actual = attention(values[permutation], permuted_samples)
     assert jnp.allclose(actual, reference[permutation], rtol=1e-11, atol=1e-11)
+
+
+def test_operator_attention_is_invariant_to_masked_padding() -> None:
     for kind in ("operator", "slice"):
         values = jr.normal(jr.key(22), (5, 3))
         samples = _attention_samples(jnp.full((5,), 0.2))
@@ -641,6 +686,9 @@ def test_operator_scientific_validation_scenario_3() -> None:
         actual = attention(padded_values, padded_samples)
         assert jnp.allclose(actual[:5], reference, rtol=1e-10, atol=1e-10)
         assert jnp.allclose(actual[5:], 0.0)
+
+
+def test_cross_attention_is_continuum_consistent_under_measure_splitting() -> None:
     attention = phx.nn.operator.layers.OperatorAttention(
         source_channels=2,
         query_channels=2,
@@ -658,6 +706,9 @@ def test_operator_scientific_validation_scenario_3() -> None:
     split_source = _attention_samples(jnp.array([0.15, 0.15, 0.7]))
     actual = attention.cross(split_values, query_values, split_source, query)
     assert jnp.allclose(actual, reference, rtol=1e-11, atol=1e-11)
+
+
+def test_retained_fourier_mode_has_identity_energy_gradient() -> None:
     count = 32
     x = jnp.arange(count, dtype="float64")
     signal = (

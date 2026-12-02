@@ -114,7 +114,7 @@ def _block(ledger: Any, kind: Any) -> Any:
     return next(block for block in ledger.blocks if block.block_kind == kind)
 
 
-def test_unstructured_embedded_runtime_scenario_1() -> None:
+def test_nonzero_time_free_stream_uses_true_ssprk_times_and_zero_cut_mass_flux() -> None:
     discretization, system, _, runtime = _runtime(
         lambda points, args: points[:, 0] - 0.25,
         field_id="nonzero-time-free-stream",
@@ -139,6 +139,9 @@ def test_unstructured_embedded_runtime_scenario_1() -> None:
     )
     cut = _block(result.accepted_flux_integrals, "cut")
     np.testing.assert_allclose(cut.flux_integral[:, 0], 0.0, atol=2.0e-8)
+
+
+def test_mixed_hllc_routes_and_content_never_assign_solid_ownership() -> None:
     discretization, system, _, runtime = _runtime(
         lambda points, args: points[:, 0] - 0.75,
         interface_solver=phx.discretization.HLLCFluxPlan(),
@@ -169,6 +172,11 @@ def test_unstructured_embedded_runtime_scenario_1() -> None:
             neighbors = np.asarray(face.layout.neighbor_cells)
             assert np.all(active[owners])
             assert np.all(active[neighbors[neighbors >= 0]])
+
+
+def test_stage_positivity_blends_physical_cut_and_redistribution_on_active_cells() -> (
+    None
+):
     system = phx.equations.EulerSystem(1)
     active_state = system.primitive_to_conserved(
         jnp.asarray(((1.0, 0.0, 1.0), (1.0, 0.0, 1.0)))
@@ -491,7 +499,7 @@ def test_sliver_redistribution_is_conservative_and_cfl_uses_stabilized_volume() 
     )
 
 
-def test_unstructured_embedded_runtime_scenario_2() -> None:
+def test_full_fluid_embedded_runtime_matches_static_runtime() -> None:
     discretization, system, _, embedded_runtime = _runtime(
         lambda points, args: jnp.ones((points.shape[0],)),
         field_id="full-fluid-parity",
@@ -546,6 +554,8 @@ def test_unstructured_embedded_runtime_scenario_2() -> None:
         atol=3.0e-8,
     )
 
+
+def test_full_solid_hllc_skips_physics_and_advances_zero_content() -> None:
     def forbidden_source(time: Any, state: Any, centers: Any, args: Any) -> None:
         raise AssertionError("full-solid source must not be evaluated")
 
@@ -576,6 +586,9 @@ def test_unstructured_embedded_runtime_scenario_2() -> None:
         result.runtime_state.cell_average(),
         jnp.zeros_like(result.runtime_state.cell_average()),
     )
+
+
+def test_cfl_rejection_preserves_content_journal_and_publishes_zero_ledger() -> None:
     policy = phx.solver.FiniteVolumeStepPolicy(
         cfl=0.45,
         maximum_retries=0,

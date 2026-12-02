@@ -27,7 +27,7 @@ from phydrax.metrix import (
 )
 
 
-def test_calabi_yau_observables_scenario_1() -> None:
+def test_complex_structure_family_preserves_pivot_and_evaluates_deformations() -> None:
     base = TrainableHomogeneousHypersurface(
         # ty: ignore[invalid-argument-type]
         ((2, 0), (1, 1), (0, 2)),
@@ -47,6 +47,9 @@ def test_calabi_yau_observables_scenario_1() -> None:
     np.testing.assert_allclose(values, ((2.0,),))
     deformed = family.deformed(jnp.asarray((0.25 + 0.0j,)))
     np.testing.assert_allclose(deformed.coefficients, (1.0, 0.25, 1.0))
+
+
+def test_chern_character_form_and_sampled_number_use_explicit_convention() -> None:
     curvature = jnp.asarray(
         [
             [[[-2.0j * np.pi]]],
@@ -81,6 +84,9 @@ def test_calabi_yau_observables_scenario_1() -> None:
         source_id="u1-second-character-control",
     )
     np.testing.assert_allclose(second_character.coefficients[0, 0], 1.0, atol=1e-12)
+
+
+def test_sampled_harmonic_moduli_observables_report_wp_yukawa_and_batch_errors() -> None:
     measure = _measure()
     representatives = jnp.asarray(
         (
@@ -141,7 +147,7 @@ def _measure() -> Any:
     )
 
 
-def test_calabi_yau_observables_scenario_2() -> None:
+def test_algebraic_representatives_never_promote_to_harmonic_authority() -> None:
     measure = _measure()
     representatives = jnp.ones((4, 1, 1), dtype=jnp.complex128)
     yukawa = jnp.ones((4, 1, 1, 1), dtype=jnp.complex128)
@@ -157,6 +163,9 @@ def test_calabi_yau_observables_scenario_2() -> None:
     assert bool(result.accepted)
     assert not bool(result.authoritative)
     assert "not-harmonic" in result.claim
+
+
+def test_projective_integral_masks_invalid_sample_values_before_reduction() -> None:
     points = jnp.asarray(
         (
             (1.0 + 0.0j, 0.0j),

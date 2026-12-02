@@ -16,7 +16,7 @@ def _rotation_map(angle: Any) -> Any:
     return jnp.asarray([[cosine, sine], [-sine, cosine]])
 
 
-def test_hep_accelerator_heavy_ion_closure_scenario_1() -> None:
+def test_accelerator_optics_reports_stable_tune_and_bunch_transport() -> None:
     accelerator = phx.applications.accelerator
     convention = accelerator.AcceleratorConvention()
     matrix = jnp.zeros((6, 6))
@@ -73,6 +73,9 @@ def test_hep_accelerator_heavy_ion_closure_scenario_1() -> None:
     assert jnp.any(wake.kicks != 0.0)
     assert float(wake.energy_change) < 0.0
     assert float(wake.causality_defect) == 0.0
+
+
+def test_qcd_transport_interpolates_shear_viscosity_over_entropy() -> None:
     qcd = phx.applications.lattice_field
     table = qcd.QCDTransportTable(
         jnp.asarray([0.15, 0.25]),
@@ -87,6 +90,8 @@ def test_hep_accelerator_heavy_ion_closure_scenario_1() -> None:
     assert bool(evaluated.valid)
     assert jnp.isclose(evaluated.shear_viscosity_over_entropy, 0.115)
 
+
+def test_heavy_ion_flow_and_hydrodynamic_budget_report_validity() -> None:
     heavy_ion = phx.applications.heavy_ion
     flow = heavy_ion.compute_flow_observables(
         heavy_ion.FlowObservablePlan((2, 3)),

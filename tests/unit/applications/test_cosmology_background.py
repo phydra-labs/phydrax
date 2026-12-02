@@ -36,7 +36,7 @@ def test_flat_background_limits_and_parameter_gradient() -> None:
     np.testing.assert_allclose(derivative, finite_difference, rtol=2e-5)
 
 
-def test_cosmology_background_scenario_1() -> None:
+def test_curvature_and_cpl_expansion_match_closed_form() -> None:
     background = cosmology.FLRWBackground(
         70.0,
         0.3,
@@ -59,6 +59,9 @@ def test_cosmology_background_scenario_1() -> None:
         "dark_energy_w0",
         "dark_energy_wa",
     )
+
+
+def test_background_and_flat_execution_reject_invalid_domains() -> None:
     with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="satisfying closure"):
         value = cosmology.FLRWBackground(1.0, -0.1)
         jax.block_until_ready(value.hubble_constant)
@@ -70,6 +73,9 @@ def test_cosmology_background_scenario_1() -> None:
         (ValueError, eqx.EquinoxRuntimeError), match="zero spatial curvature"
     ):
         jax.block_until_ready(curved.require_flat(jnp.asarray(1.0)))
+
+
+def test_growth_matches_einstein_de_sitter_and_supports_flat_cpl() -> None:
     nodes = jnp.geomspace(1.0e-2, 1.0, 24)
     background = cosmology.FLRWBackground(1.0, 1.0)
     plan = cosmology.FLRWGrowthPlan(nodes)

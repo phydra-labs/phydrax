@@ -43,7 +43,7 @@ def _scalar_plan(*, minimum_heat_rate: Any = 1.0) -> Any:
     )
 
 
-def test_skeletal_muscle_energetics_scenario_1() -> None:
+def test_muscle_energetics_reference_heat_rate_is_finite_and_matches_table() -> None:
     plan = _plan()
     zeros = jnp.zeros(2)
     result = plan.evaluate(
@@ -59,6 +59,9 @@ def test_skeletal_muscle_energetics_scenario_1() -> None:
     np.testing.assert_allclose(result.heat_rate_W_per_kg, 1.0)
     np.testing.assert_allclose(result.muscle_metabolic_power_W, (0.5, 1.0))
     assert bool(jnp.all(result.evidence.heat_floor_active))
+
+
+def test_muscle_energetics_preserves_signed_work_and_heat_budget() -> None:
     plan = _plan()
     excitation = jnp.asarray((0.8, 0.8))
     activation = jnp.asarray((0.7, 0.7))
@@ -102,6 +105,9 @@ def test_skeletal_muscle_energetics_scenario_1() -> None:
         jnp.stack((result.muscle_metabolic_power_W, result.muscle_metabolic_power_W)),
     )
     assert corrected_energy[1] == 0.0
+
+
+def test_muscle_metabolic_energy_accumulates_accepted_rate() -> None:
     plan = _plan()
     excitation = jnp.asarray((0.75, 0.65))
     activation = jnp.asarray((0.6, 0.55))

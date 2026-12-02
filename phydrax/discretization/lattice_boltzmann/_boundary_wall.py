@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 from jax import Array
 
@@ -59,28 +60,23 @@ def _wall_velocity(
     /,
 ) -> Array:
     dimension = link_points.shape[-1]
-    velocity = jnp.zeros_like(link_points)
-    for body in range(body_centers.shape[0]):
-        selected = body_index == body
-        radius = link_points - body_centers[body]
-        if dimension == 2:
-            omega = body_angular_velocities[body, 0]
-            rotational = jnp.stack(
-                (-omega * radius[..., 1], omega * radius[..., 0]), axis=-1
-            )
-        else:
-            angular = body_angular_velocities[body]
-            rotational = jnp.stack(
-                (
-                    angular[1] * radius[..., 2] - angular[2] * radius[..., 1],
-                    angular[2] * radius[..., 0] - angular[0] * radius[..., 2],
-                    angular[0] * radius[..., 1] - angular[1] * radius[..., 0],
-                ),
-                axis=-1,
-            )
-        rigid = body_linear_velocities[body] + rotational
-        velocity = jnp.where(selected[..., None], rigid, velocity)
-    return velocity
+    count = body_centers.shape[0]
+    if count == 0:
+        return jnp.zeros_like(link_points)
+    owned = (body_index >= 0) & (body_index < count)
+    owner = jnp.where(owned, body_index, 0)
+    radius = link_points - body_centers[owner]
+    angular = body_angular_velocities[owner]
+    if dimension == 2:
+        omega = angular[..., 0]
+        rotational = jnp.stack((-omega * radius[..., 1], omega * radius[..., 0]), axis=-1)
+    else:
+        rotational = jnp.cross(angular, radius)
+    return jnp.where(
+        owned[..., None],
+        body_linear_velocities[owner] + rotational,
+        jnp.zeros((), dtype=link_points.dtype),
+    )
 
 
 def _ledger(
@@ -115,13 +111,6 @@ def _ledger(
         (1,) * (incoming.ndim - 1) + velocities.shape
     )
     fluid_link_impulse = jnp.where(wall_mask[..., None], fluid_link_impulse, 0.0)
-    one_hot = body_index[..., None] == jnp.arange(
-        body_count, dtype=body_index.dtype
-    ).reshape((1,) * body_index.ndim + (body_count,))
-    fluid_impulse = ein.contract(
-        "...qb,...qd->bd", one_hot.astype(incoming.dtype), fluid_link_impulse
-    )
-    body_impulse = -fluid_impulse
     body_link_impulse = -fluid_link_impulse
     radius = link_points - body_centers[body_index.clip(0)]
     radius = jnp.where(wall_mask[..., None], radius, 0.0)
@@ -142,11 +131,20 @@ def _ledger(
             ),
             axis=-1,
         )
-    angular_impulse = ein.contract(
-        "...qb,...qa->ba", one_hot.astype(incoming.dtype), angular_link
-    )
     link_work = ein.contract("...qd,...qd->...q", body_link_impulse, wall_velocity)
-    work = ein.contract("...qb,...q->b", one_hot.astype(incoming.dtype), link_work)
+
+    def body_ledger(body: Array) -> tuple[Array, Array, Array]:
+        present = (body_index == body).astype(incoming.dtype)
+        return (
+            ein.contract("...q,...qd->d", present, fluid_link_impulse),
+            ein.contract("...q,...qa->a", present, angular_link),
+            ein.contract("...q,...q->", present, link_work),
+        )
+
+    fluid_impulse, angular_impulse, work = jax.lax.map(
+        body_ledger, jnp.arange(body_count, dtype=body_index.dtype)
+    )
+    body_impulse = -fluid_impulse
     return LatticeBoltzmannWallLedger(
         fluid_impulse,
         body_impulse,

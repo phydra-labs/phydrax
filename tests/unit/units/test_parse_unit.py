@@ -50,7 +50,7 @@ from phydrax.units import (
 )
 
 
-def test_parse_unit_scenario_1() -> None:
+def test_unit_parser_round_trips_catalog_symbols() -> None:
     catalog = {
         name: value
         for name, value in vars(units).items()
@@ -59,6 +59,9 @@ def test_parse_unit_scenario_1() -> None:
     assert catalog
     for name, unit in catalog.items():
         assert parse_unit(unit.symbol) == unit, name
+
+
+def test_unit_parser_handles_composed_exact_rational_units() -> None:
     cases: tuple[tuple[str, DimensionSignature, Fraction], ...] = (
         ("kg/m^3", MASS / LENGTH**3, Fraction(1)),
         ("kg/(m^2*s)", MASS / (LENGTH**2 * TIME), Fraction(1)),
@@ -84,6 +87,9 @@ def test_parse_unit_scenario_1() -> None:
         assert unit.symbol == expression
         assert unit.dimension == dimension, expression
         assert unit.scale_to_reference == scale, expression
+
+
+def test_unit_parser_equivalent_compositions_and_density_spelling_match() -> None:
     left = parse_unit("kg/(m^2*s)")
     right = parse_unit("kg m^-2 s^-1")
     assert (left.dimension, left.scale_to_reference) == (
@@ -93,7 +99,7 @@ def test_parse_unit_scenario_1() -> None:
     assert parse_unit("kg/m3") == units.KILOGRAM_PER_CUBIC_METER
 
 
-def test_parse_unit_scenario_2() -> None:
+def test_parsed_unit_preserves_dimension_semantics_and_canonical_text() -> None:
     assert parse_unit("kg/m/s").dimension == DimensionSignature(
         {"mass": 1, "length": -1, "time": -1}
     )
@@ -101,6 +107,9 @@ def test_parse_unit_scenario_2() -> None:
         with pytest.raises(ValueError, match="unknown unit symbol") as error:
             parse_unit(expression)
         assert repr(expression) in str(error.value)
+
+
+def test_unit_parser_enforces_exact_external_symbol_grammar() -> None:
     malformed = (
         "",
         " m",
@@ -121,9 +130,12 @@ def test_parse_unit_scenario_2() -> None:
             parse_unit(expression)
 
 
-def test_parse_unit_scenario_3() -> None:
+def test_rational_power_without_exact_scale_fails_closed() -> None:
     with pytest.raises(ValueError, match="exact rational scale"):
         parse_unit("mm^(1/2)")
+
+
+def test_non_string_expression_is_a_type_error() -> None:
     with pytest.raises(TypeError):
         # ty: ignore[invalid-argument-type]
         parse_unit(units.METER)

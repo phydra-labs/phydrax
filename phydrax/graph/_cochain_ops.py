@@ -80,7 +80,8 @@ def _apply_native(
         target_start = binding.degree_start(target_degree)
         target_end = target_start + realization.cell_counts[target_degree]
         output = output.at[target_start:target_end].set(result)
-    assert output is not None
+    if output is None:
+        raise RuntimeError("A prepared native cochain graph produced no output.")
     if graph.node_mask is not None:
         output = jnp.where(
             graph.node_mask.reshape((count,) + (1,) * (array.ndim - 1)), output, 0
@@ -221,7 +222,10 @@ def cochain_harmonic_projection(
         if graph.graph_mask is not None:
             projected = jnp.where(graph.graph_mask[binding.graph_index], projected, 0)
         output = output.at[start + indices].set(projected)
-    assert output is not None
+    if output is None:
+        raise RuntimeError(
+            "A prepared native cochain graph produced no harmonic projection."
+        )
     return eqx.error_if(
         output,
         ~_cochain_metric_valid(graph.cochain_bindings),

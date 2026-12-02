@@ -164,7 +164,7 @@ def test_nonlinear_conjugate_gradient_forced_restart_uses_steepest_descent() -> 
     assert jnp.allclose(next_state.direction, -next_state.gradient)
 
 
-def test_optimization_extensions_scenario_1() -> None:
+def test_builtin_proximal_functionals_have_exact_observable_maps() -> None:
     vector = {"x": jnp.array([-2.0, -0.25, 3.0])}
     assert jnp.allclose(
         phx.optim.L1Functional(1.0).proximal(vector, 0.5)["x"],
@@ -209,6 +209,9 @@ def test_optimization_extensions_scenario_1() -> None:
         atol=1e-6,
     )
     assert jnp.allclose(nuclear.value(matrix), 2.5)
+
+
+def test_filter_and_soc_accept_full_step_rejected_by_plain_merit_model() -> None:
     filter_policy = phx.optim.FilterGlobalization(
         objective_margin=0.9,
         violation_margin=1e-4,
@@ -265,6 +268,9 @@ def test_optimization_extensions_scenario_1() -> None:
         result.diagnostics.final_step_norm,
         jnp.linalg.norm(result.parameters - jnp.array([0.0, 1.0])),
     )
+
+
+def test_filter_switches_to_armijo_at_feasible_point() -> None:
     inactive = phx.optim.NonlinearConstraint(
         lambda parameters, args: parameters,
         lower=jnp.array([-100.0]),
@@ -289,6 +295,9 @@ def test_optimization_extensions_scenario_1() -> None:
     assert result.diagnostics.accepted_steps == 1
     assert result.diagnostics.accepted_step_size < 1.0
     assert result.objective < 1.0
+
+
+def test_finite_difference_gauss_newton_honors_exact_remaining_budget() -> None:
     result = phx.optim.least_squares(
         lambda parameters, args: parameters - 1.0,
         jnp.array([3.0, -2.0]),

@@ -1,6 +1,8 @@
 // Copyright © 2026 PHYDRA, Inc. All rights reserved.
 // AmgX's blocking legacy-stream C API is an explicit synchronization boundary.
 #include "phx_cuda_common.hpp"
+#include "resource_retirement.hpp"
+#include "tensor_cleanup.hpp"
 #include <amgx_c.h>
 #include <cuda_runtime_api.h>
 #include <xla/ffi/api/ffi.h>
@@ -32,24 +34,41 @@ void amgx_check(AMGX_RC rc) {
   throw std::runtime_error(std::string("AmgX: ") + text);
 }
 bool initialized = false;
+phx::amgx::Retirement retirement;
+struct RetirementOperations {
+  int current() { int device; cuda_check(cudaGetDevice(&device)); return device; }
+  void select(int device) { cuda_check(cudaSetDevice(device)); }
+  void drain() { cuda_check(cudaDeviceSynchronize()); }
+  void destroy_resource(AMGX_resources_handle handle) { amgx_check(AMGX_resources_destroy(handle)); }
+  void destroy_config(AMGX_config_handle config) { amgx_check(AMGX_config_destroy(config)); }
+  void finalize() { amgx_check(AMGX_finalize()); }
+};
 int64_t references = 0;
 struct Resources {
   int device;
   AMGX_config_handle config = nullptr;
   AMGX_resources_handle handle = nullptr;
+  bool uncertain = false;
 };
 // Resources destruction frees that device's pools and library handles. Retain
 // each resource until all hierarchies are released, then destroy it on its owner.
 std::map<int, Resources>& resources() { static auto* value = new std::map<int, Resources>; return *value; }
 AMGX_resources_handle acquire_resources(int device) {
+  retirement.require_available();
   if (!initialized) { amgx_check(AMGX_initialize()); initialized = true; }
   auto found = resources().find(device);
   if (found != resources().end()) return found->second.handle;
-  Resources item{device};
-  amgx_check(AMGX_config_create(&item.config, "{\"config_version\":2}"));
-  try { amgx_check(AMGX_resources_create(&item.handle, item.config, nullptr, 1, &device)); }
-  catch (...) { AMGX_config_destroy(item.config); throw; }
-  resources().emplace(device, item);
+  // Reserve the owning record before calling the vendor. A failed create
+  // need not establish whether an output handle is safe to destroy.
+  auto& item = resources().try_emplace(device, Resources{device}).first->second;
+  try {
+    amgx_check(AMGX_config_create(&item.config, "{\"config_version\":2}"));
+    amgx_check(AMGX_resources_create(&item.handle, item.config, nullptr, 1, &device));
+  } catch (...) {
+    item.uncertain = true;
+    retirement.pending = true;
+    throw;
+  }
   return item.handle;
 }
 struct Entry {
@@ -66,16 +85,38 @@ struct Entry {
   AMGX_solver_handle solver = nullptr;
   AMGX_vector_handle rhs = nullptr, solution = nullptr;
   explicit Entry(int device_) : device(device_) { ++references; }
-  ~Entry() {
+  void cleanup_error(const char* operation, const char* detail) noexcept {
+    retirement.pending = true;
+    const auto found = resources().find(device);
+    if (found != resources().end()) found->second.uncertain = true;
+    phx::cuda::set_cleanup_error(operation, detail);
+  }
+  bool cuda_cleanup(cudaError_t status, const char* operation) noexcept {
+    if (status == cudaSuccess) return true;
+    cleanup_error(operation, cudaGetErrorString(status));
+    return false;
+  }
+  bool get_device(int& previous) noexcept { return cuda_cleanup(cudaGetDevice(&previous), "cudaGetDevice(AmgX cleanup)"); }
+  bool set_device(int target) noexcept { return cuda_cleanup(cudaSetDevice(target), "cudaSetDevice(AmgX cleanup)"); }
+  bool drain() noexcept { return cuda_cleanup(cudaDeviceSynchronize(), "cudaDeviceSynchronize(AmgX cleanup)"); }
+  bool destroy(AMGX_RC status, const char* operation) noexcept {
+    if (status == AMGX_RC_OK) return true;
+    char detail[512] = {};
+    AMGX_get_error_string(status, detail, sizeof(detail));
+    cleanup_error(operation, detail);
+    return false;
+  }
+  ~Entry() noexcept {
     std::lock_guard<std::recursive_mutex> lock(mutex());
-    int previous = 0; cudaGetDevice(&previous); cudaSetDevice(device);
-    if (solution) AMGX_vector_destroy(solution);
-    if (rhs) AMGX_vector_destroy(rhs);
-    if (solver) AMGX_solver_destroy(solver);
-    if (matrix) AMGX_matrix_destroy(matrix);
-    if (config) AMGX_config_destroy(config);
     --references;
-    cudaSetDevice(previous);
+    if (!solution && !rhs && !solver && !matrix && !config) return;
+    phx::cuda::TensorCleanup<Entry> cleanup(*this, device);
+    if (!cleanup.ready()) return;
+    if (solution && !destroy(AMGX_vector_destroy(solution), "AMGX_vector_destroy(solution)")) return;
+    if (rhs && !destroy(AMGX_vector_destroy(rhs), "AMGX_vector_destroy(rhs)")) return;
+    if (solver && !destroy(AMGX_solver_destroy(solver), "AMGX_solver_destroy")) return;
+    if (matrix && !destroy(AMGX_matrix_destroy(matrix), "AMGX_matrix_destroy")) return;
+    if (config) destroy(AMGX_config_destroy(config), "AMGX_config_destroy");
   }
 };
 phx::cuda::Registry<Entry>& registry() { static auto* value = new phx::cuda::Registry<Entry>; return *value; }
@@ -124,23 +165,33 @@ void output_int(RI32 output, int32_t value) {
 }
 void validate_attrs(int64_t partition, int64_t capacity) {
   if (partition <= 0 || capacity < 1) throw std::invalid_argument("AmgX partition and hierarchy cache capacity must be positive.");
+  retirement.require_available();
+}
+std::string record_failure(const char* primary) {
+  std::string message(primary);
+  if (retirement.pending && *phx_cuda_last_error()) {
+    message += "; cleanup: ";
+    message += phx_cuda_last_error();
+  }
+  phx::cuda::set_last_error(message);
+  return message;
 }
 template <typename F> ffi::Error invoke(cudaStream_t stream, F operation) {
   std::lock_guard<std::recursive_mutex> lock(mutex());
+  phx::cuda::set_last_error("");
   try {
     cuda_check(cudaStreamSynchronize(stream));
     operation();
+    if (retirement.pending && *phx_cuda_last_error()) return ffi::Error::Internal(phx_cuda_last_error());
     // The legacy API does not accept the XLA stream. Wait for its default-stream
     // work too, then synchronize XLA before returning ownership of result buffers.
     cuda_check(cudaDeviceSynchronize());
     cuda_check(cudaStreamSynchronize(stream));
     return ffi::Error::Success();
   } catch (const std::invalid_argument& error) {
-    phx::cuda::set_last_error(error.what());
-    return ffi::Error::InvalidArgument(error.what());
+    return ffi::Error::InvalidArgument(record_failure(error.what()));
   } catch (const std::exception& error) {
-    phx::cuda::set_last_error(error.what());
-    return ffi::Error::Internal(error.what());
+    return ffi::Error::Internal(record_failure(error.what()));
   }
 }
 ffi::Error Setup(cudaStream_t stream, I32 offsets, I32 columns, F64 values, RI32 id,
@@ -239,15 +290,8 @@ int32_t component_shutdown() {
   std::lock_guard<std::recursive_mutex> lock(mutex());
   if (references != 0) { set_last_error("AmgX shutdown requires releasing all live hierarchies first."); return PHX_CUDA_PROVIDER_ERROR; }
   try {
-    int previous = device_id();
-    for (auto& pair : resources()) {
-      cuda_check(cudaSetDevice(pair.first));
-      amgx_check(AMGX_resources_destroy(pair.second.handle));
-      amgx_check(AMGX_config_destroy(pair.second.config));
-    }
-    resources().clear();
-    if (initialized) { amgx_check(AMGX_finalize()); initialized = false; }
-    cuda_check(cudaSetDevice(previous));
+    RetirementOperations operations;
+    phx::amgx::retire(resources(), initialized, retirement, operations);
     return PHX_CUDA_SUCCESS;
   } catch (const std::exception& error) { set_last_error(error.what()); return PHX_CUDA_PROVIDER_ERROR; }
 }

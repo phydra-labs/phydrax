@@ -11,6 +11,7 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+from numpy.typing import NDArray
 
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._strict import StrictModule
@@ -29,9 +30,10 @@ from ...equations import (
 )
 from ...geometry import CompartmentMeshingSource
 from ...geometry._affine_plc_domain import AffinePlcDomain
+from ...geometry._compartments import CompartmentDefinition
 from ...imaging import DiffusionTensorImage, MedicalImageAsset
 from ...meshing import CellMeshingResult, GeometryAssociationKind
-from ...meshing._association import GeometrySourceEntityRole
+from ...meshing._association import GeometryAssociation, GeometrySourceEntityRole
 from ...meshing._organization import MeshPatch, MeshZoneRole, RegionRole
 from ...meshing._scope import MeshingEntityKind
 from ...units import conversion_factor, derived_unit, LENGTH, TIME, UnitDefinition
@@ -89,6 +91,30 @@ def _require_compartment_mesh_binding(
         raise ValueError(
             "Bulk mesh boundary must refine the compartment source outer surface."
         )
+    cell_set_id, cell_ids, cell_compartments = _require_compartment_cell_associations(
+        source, result, source_regions, compartment_ids
+    )
+    _require_certified_region_assignments(
+        source, result, cell_ids, cell_compartments, compartment_ids
+    )
+    zone_material_by_id = _require_compartment_material_zones(
+        result, cell_set_id, cell_ids, cell_compartments, compartments, compartment_ids
+    )
+    _require_compartment_interfaces(
+        source, result, source_regions, compartment_ids, zone_material_by_id
+    )
+    _require_region_boundary_source_evidence(
+        source, result, source_regions_by_scope_id, compartments
+    )
+
+
+def _require_compartment_cell_associations(
+    source: CompartmentMeshingSource,
+    result: CellMeshingResult,
+    source_regions: dict[tuple[str, tuple[str, ...]], str],
+    compartment_ids: set[str],
+) -> tuple[str, NDArray[np.int64], dict[int, str]]:
+    mesh = result.mesh
     cell_set = mesh.entity_set(3)
     cell_ids = np.asarray(cell_set.entity_ids, dtype=np.int64)
     cell_associations = tuple(
@@ -128,6 +154,17 @@ def _require_compartment_mesh_binding(
         cell_compartments[int(target)] = compartment_id
     if set(cell_compartments.values()) != compartment_ids:
         raise ValueError("Bulk source associations must represent every compartment.")
+    return cell_set.entity_set_id, cell_ids, cell_compartments
+
+
+def _require_certified_region_assignments(
+    source: CompartmentMeshingSource,
+    result: CellMeshingResult,
+    cell_ids: NDArray[np.int64],
+    cell_compartments: dict[int, str],
+    compartment_ids: set[str],
+) -> None:
+    mesh = result.mesh
 
     certification = result.certification
     if certification is None:
@@ -194,6 +231,16 @@ def _require_compartment_mesh_binding(
             "Certified source-region assignments must match actual target-cell associations."
         )
 
+
+def _require_compartment_material_zones(
+    result: CellMeshingResult,
+    cell_set_id: str,
+    cell_ids: NDArray[np.int64],
+    cell_compartments: dict[int, str],
+    compartments: dict[str, CompartmentDefinition],
+    compartment_ids: set[str],
+) -> dict[str, str]:
+    mesh = result.mesh
     zone_cell_ids: set[int] = set()
     zone_material_by_id: dict[str, str] = {}
     zone_ids_by_material: dict[str, set[str]] = {}
@@ -208,7 +255,7 @@ def _require_compartment_mesh_binding(
             or scope.source_revision != mesh.numeric_version
             or scope.entity_kind is not MeshingEntityKind.MESH
             or scope.entity_dimension != 3
-            or scope.entity_set_id != cell_set.entity_set_id
+            or scope.entity_set_id != cell_set_id
         ):
             raise ValueError(
                 "Bulk material zones must bind declared source compartments and mesh cells."
@@ -238,6 +285,17 @@ def _require_compartment_mesh_binding(
         raise ValueError(
             "Bulk material zones must cover exactly the source-associated cells."
         )
+    return zone_material_by_id
+
+
+def _require_compartment_interfaces(
+    source: CompartmentMeshingSource,
+    result: CellMeshingResult,
+    source_regions: dict[tuple[str, tuple[str, ...]], str],
+    compartment_ids: set[str],
+    zone_material_by_id: dict[str, str],
+) -> None:
+    mesh = result.mesh
 
     source_facets = {
         source.source_entity_key_for_scope(2, int(identifier))
@@ -306,7 +364,18 @@ def _require_compartment_mesh_binding(
         raise ValueError(
             "Bulk source-face adjacency must match the observed label adjacency."
         )
+    _require_compartment_interface_patches(
+        source, result, face_association, face_row_by_id, zone_material_by_id
+    )
 
+
+def _require_compartment_interface_patches(
+    source: CompartmentMeshingSource,
+    result: CellMeshingResult,
+    face_association: GeometryAssociation,
+    face_row_by_id: dict[int, int],
+    zone_material_by_id: dict[str, str],
+) -> None:
     source_interfaces = {
         value.definition.interface_id: value.definition
         for value in source.interfaces.surfaces
@@ -347,6 +416,13 @@ def _require_compartment_mesh_binding(
                 "Bulk interface adjacency must match its source compartment endpoints."
             )
 
+
+def _require_region_boundary_source_evidence(
+    source: CompartmentMeshingSource,
+    result: CellMeshingResult,
+    source_regions_by_scope_id: dict[int, str],
+    compartments: dict[str, CompartmentDefinition],
+) -> None:
     for evidence in result.region_boundary_evidence:
         scope = evidence.source_scope
         if (

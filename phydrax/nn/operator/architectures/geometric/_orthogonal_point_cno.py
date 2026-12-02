@@ -147,7 +147,10 @@ class OrthogonalEquivariantPointCNO(AbstractOperatorModel):
         source_mask: Array,
         query_mask: Array,
     ) -> Array:
-        assert self.topology is not None
+        if self.topology is None:
+            raise RuntimeError(
+                "Sparse point CNO evaluation requires the prepared topology."
+            )
         topology = self.topology
         query_index = topology.query_indices
         source_index = topology.source_indices

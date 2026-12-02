@@ -2932,6 +2932,63 @@ def test_terminal_status_honesty_for_tier2_failure_and_unbacked_violation_fallba
     assert int(unbacked_res.diagnostics.iterations) == 1
 
 
+def test_fatal_fallback_with_exact_candidate_is_not_a_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from phydrax.linalg.backends import _native_refinement as native
+
+    solve_columns = native._solve_child_columns
+
+    def failing_fallback(
+        prepared: la.PreparedLinearSolve,
+        rhs: Array,
+        /,
+        *,
+        transpose: bool,
+        adjoint: bool,
+        control: la.LinearSolveControl | None,
+        apply_metric: bool = True,
+    ) -> native._ChildSolveOutput:
+        result = solve_columns(
+            prepared,
+            rhs,
+            transpose=transpose,
+            adjoint=adjoint,
+            control=control,
+            apply_metric=apply_metric,
+        )
+        if rhs.dtype == jnp.float64:
+            return result._replace(
+                status=jnp.full_like(result.status, int(la.LinearSolveStatus.BREAKDOWN))
+            )
+        return result
+
+    monkeypatch.setattr(native, "_solve_child_columns", failing_fallback)
+    system = la.LinearSystem(la.DenseLinearOperator(jnp.eye(2, dtype=jnp.float64)))
+    policy = la.LinearSolvePolicy(
+        la.IterativeRefinement(
+            la.LinearSolvePolicy(la.DenseLU()),
+            child_dtype="float32",
+            fallback=la.LinearSolvePolicy(la.DenseLU()),
+            acceptance=la.RefinementAcceptancePolicy(
+                residual_scaling="none", zero_guard="fail", on_violation="fallback"
+            ),
+        ),
+        tolerance=la.TolerancePolicy(relative=1e-12, absolute=0.0, max_steps=4),
+    )
+    rhs = jnp.asarray([1e-50, -2e-50], dtype=jnp.float64)
+    result = la.solve(system, rhs, policy=policy)
+    assert result.refinement is not None
+    assert int(result.refinement.active_tier) == 2
+    assert (
+        int(result.refinement.child_status)
+        == int(result.status)
+        == int(la.LinearSolveStatus.BREAKDOWN)
+    )
+    assert not bool(result.successful)
+    assert bool(jnp.array_equal(result.value, jnp.zeros_like(rhs)))
+
+
 def test_plan_id_distinguishes_child_and_fallback_subpolicies() -> None:
     full_rank_props = la.OperatorProperties(rank=4, evidence={"rank": "construction"})
     system = la.LinearSystem(

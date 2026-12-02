@@ -18,18 +18,19 @@ from ..discretization.finite_volume._unstructured import (
 )
 from ..geometry._source_identity import _SourceEntityScopes, source_entity_id
 from ..geometry.brep._differentiable import FixedTopologyBRepSource
-from ..geometry.brep._model import BRepModel
+from ..geometry.brep._model import BRepEntityId, BRepModel
 from ..geometry.brep._partition import _entity_occurrence_id
 from ..geometry.brep._source import BRepSource
 from ._association import _incidence_pairs, _ordered_vertices, GeometryAssociation
 from ._interface_binding import _outward_relation, _witness_rows
-from ._organization import MeshZoneRole
+from ._organization import MeshPatch, MeshZone, MeshZoneRole
 from ._result import CellMeshingResult
 from ._scope import (
     _geometry_model,
     _source_scope_owner,
     MeshingEntityKind,
     MeshingScope,
+    MeshingScopeSide,
 )
 
 
@@ -98,6 +99,206 @@ def _subset_domain(
         periodic_face_mask=np.asarray(base.periodic_face_mask)[rows],
         selection_id=selection_id,
     )
+
+
+def _require_sided_source_occurrence(
+    result: CellMeshingResult,
+    mesh: CellMesh,
+    scope: MeshingScope,
+    record: MeshingScopeSide,
+    model: BRepModel,
+    entities: dict[str, BRepEntityId],
+    owner: _SourceEntityScopes,
+    facets: GeometryAssociation,
+    cells: GeometryAssociation,
+    patches: dict[str, MeshPatch],
+    zones: dict[str, MeshZone],
+    facet_ids: np.ndarray,
+    cell_ids: np.ndarray,
+    top: int,
+    tolerance: float,
+    /,
+) -> tuple[np.ndarray, np.ndarray, MeshZone]:
+    """Prove one CAD face use against exact solid, region patch and oriented facet associations."""
+    solid = entities.get(record.solid.occurrence_id)
+    if (
+        solid is None
+        or solid.kind != "solid"
+        or solid.index != record.solid_index
+        or solid.occurrence_path != record.region_path
+    ):
+        raise ValueError("The selected solid occurrence is absent from the source.")
+    solid_key = source_entity_id(
+        model.source_id,
+        model.source_revision,
+        "solid",
+        solid.index,
+        occurrence_path=solid.occurrence_path,
+    )
+    region_matches = [
+        e
+        for e in result.region_boundary_evidence
+        if e.source_scope.source_id == scope.source_id
+        and e.source_scope.source_revision == scope.source_revision
+        and e.source_scope.entity_set_id == owner.scope_entity_set_id(top)
+        and owner.source_entity_key_for_scope(
+            top, int(np.asarray(e.source_scope.entity_ids)[0])
+        )
+        == (solid_key, solid.occurrence_path)
+        and e.target_mesh_id == mesh.mesh_id
+        and e.target_topology_id == mesh.topology_id
+    ]
+    if len(region_matches) != 1:
+        raise ValueError("Selected solid needs unique current region boundary evidence.")
+    evidence = region_matches[0]
+    face_key, face_path = owner.source_entity_key_for_scope(top - 1, record.entity_id)
+    selected = np.asarray(
+        [
+            i
+            for i, key in enumerate(facets.source_entity_ids)
+            if key == face_key and facets.source_occurrence_paths[i] == face_path
+        ],
+        dtype=np.int64,
+    )
+    if selected.size == 0:
+        raise ValueError("Selected CAD face has no associated mesh facets.")
+    selected_ids = np.asarray(facets.target_global_ids, dtype=np.int64)[selected]
+    if not np.all(
+        np.isin(selected_ids, np.asarray(evidence.boundary_label.scope.entity_ids))
+    ):
+        raise ValueError("Selected facets are not in the incident region boundary.")
+    matching_patches = [
+        patches[pid]
+        for pid, sign in evidence.patch_sides
+        if pid in patches
+        and np.any(np.isin(selected_ids, np.asarray(patches[pid].scope.entity_ids)))
+    ]
+    if not matching_patches:
+        raise ValueError("Selected face lacks oriented region patch evidence.")
+    covered = set()
+    zone_candidates = set()
+    for patch in matching_patches:
+        sign = dict(evidence.patch_sides)[patch.patch_id]
+        pair, paths = (
+            patch.source_adjacent_region_ids,
+            patch.source_adjacent_region_occurrence_paths,
+        )
+        if pair is None or paths is None:
+            raise ValueError("Patch lacks exact adjacent region occurrences.")
+        index = 0 if sign == 1 else 1
+        if (pair[index], paths[index]) != (
+            evidence.source_region_id,
+            evidence.source_occurrence_path,
+        ):
+            raise ValueError("Patch side does not match its region evidence.")
+        covered.update(
+            int(x) for x in np.asarray(patch.scope.entity_ids) if x in selected_ids
+        )
+        zone_candidates.update(patch.adjacent_zone_ids)
+    if covered != set(selected_ids.tolist()):
+        raise ValueError("Region patches do not cover every selected facet.")
+    region_zones = []
+    for zid in zone_candidates:
+        zone = zones.get(zid)
+        if zone is None or zone.scope.entity_set_id != mesh.entity_set(top).entity_set_id:
+            continue
+        ids = np.asarray(zone.scope.entity_ids, dtype=np.int64)
+        rows = cells.target_rows(ids)
+        if (
+            np.all(np.asarray(cells.resolved)[rows])
+            and not np.any(np.asarray(cells.ambiguous)[rows])
+            and all(
+                cells.source_entity_ids[i] == solid_key
+                and cells.source_occurrence_paths[i] == solid.occurrence_path
+                for i in rows
+            )
+        ):
+            region_zones.append(zone)
+    if len(region_zones) != 1:
+        raise ValueError("Selected side needs a unique associated incident region zone.")
+    zone = region_zones[0]
+    if any(zone.zone_id not in patch.adjacent_zone_ids for patch in matching_patches):
+        raise ValueError("Each source patch must name the incident region zone.")
+    facet_scope = MeshingScope(
+        mesh.mesh_id,
+        mesh.numeric_version,
+        MeshingEntityKind.MESH,
+        top - 1,
+        mesh.entity_set(top - 1).entity_set_id,
+        selected_ids,
+    )
+    _witness_rows(result, facets, facet_scope, (face_key,), tolerance)
+    if not np.all(np.asarray(facets.resolved)[selected]) or np.any(
+        np.asarray(facets.ambiguous)[selected]
+    ):
+        raise ValueError("Selected facet association is unresolved or ambiguous.")
+    orientations = np.asarray(facets.orientations)[selected]
+    if np.any(orientations == 0):
+        raise ValueError("Selected facets have no source orientation evidence.")
+    facet_rows = np.flatnonzero(np.isin(facet_ids, selected_ids))
+    region_rows = np.flatnonzero(np.isin(cell_ids, np.asarray(zone.scope.entity_ids)))
+    assoc_rows = facets.target_rows(facet_ids[facet_rows])
+    if np.any(
+        np.asarray(facets.orientations)[assoc_rows]
+        * _outward_relation(mesh, facet_rows, region_rows)
+        != record.orientation
+    ):
+        raise ValueError(
+            "CAD face use orientation disagrees with the incident mesh region."
+        )
+    return facet_rows, selected_ids, zone
+
+
+def _append_sided_prepared_domains(
+    routes: list[tuple[IntegrationDomain, FieldTraceSide]],
+    discretization: FiniteElementDiscretization
+    | TriangleFiniteVolumeDiscretization
+    | UnstructuredFiniteVolumeDiscretization,
+    scope: MeshingScope,
+    record: MeshingScopeSide,
+    prepared_facet_rows: np.ndarray,
+    prepared_region_rows: np.ndarray,
+    /,
+) -> None:
+    """Publish exact owner and neighbor-side domains only if every prepared facet is covered."""
+    found = set()
+    for kind in ("exterior_facet", "interior_facet"):
+        base = discretization.integration_domain(kind)
+        indices = np.asarray(base.entity_indices, dtype=np.int64)
+        positions = np.flatnonzero(np.isin(indices, prepared_facet_rows))
+        if not positions.size:
+            continue
+        if np.any(np.asarray(base.periodic_face_mask)[positions]):
+            raise ValueError("Periodic facets do not have a single shared embedding.")
+        owner_members = np.isin(
+            np.asarray(base.owner_cells)[positions], prepared_region_rows
+        )
+        neighbor_members = np.isin(
+            np.asarray(base.neighbor_cells)[positions], prepared_region_rows
+        )
+        if np.any(owner_members == neighbor_members):
+            raise ValueError(
+                "Every selected facet must have exactly one incident region cell."
+            )
+        for side, mask in (("owner", owner_members), ("neighbor", neighbor_members)):
+            subset = positions[mask]
+            if subset.size:
+                identity = canonical_fingerprint(
+                    {
+                        "kind": "cad-sided-integration-selection",
+                        "scope": scope.scope_id,
+                        "face": record.face.occurrence_id,
+                        "solid": record.solid.occurrence_id,
+                        "side": side,
+                        "domain": kind,
+                    }
+                )
+                routes.append((_subset_domain(base, subset, identity), side))
+                found.update(indices[subset].tolist())
+    if found != set(prepared_facet_rows.tolist()):
+        raise ValueError(
+            "The prepared discretization does not route all selected facets."
+        )
 
 
 def resolve_sided_integration_domains(
@@ -197,139 +398,23 @@ def resolve_sided_integration_domains(
         raise ValueError("Prepared mesh has ambiguous facet incidence.")
     routes: list[tuple[IntegrationDomain, FieldTraceSide]] = []
     for record in scope.side_records:
-        solid = entities.get(record.solid.occurrence_id)
-        if (
-            solid is None
-            or solid.kind != "solid"
-            or solid.index != record.solid_index
-            or solid.occurrence_path != record.region_path
-        ):
-            raise ValueError("The selected solid occurrence is absent from the source.")
-        solid_key = source_entity_id(
-            model.source_id,
-            model.source_revision,
-            "solid",
-            solid.index,
-            occurrence_path=solid.occurrence_path,
+        facet_rows, selected_ids, zone = _require_sided_source_occurrence(
+            result,
+            mesh,
+            scope,
+            record,
+            model,
+            entities,
+            owner,
+            facets,
+            cells,
+            patches,
+            zones,
+            facet_ids,
+            cell_ids,
+            top,
+            tolerance,
         )
-        region_matches = [
-            e
-            for e in result.region_boundary_evidence
-            if e.source_scope.source_id == scope.source_id
-            and e.source_scope.source_revision == scope.source_revision
-            and e.source_scope.entity_set_id == owner.scope_entity_set_id(top)
-            and owner.source_entity_key_for_scope(
-                top, int(np.asarray(e.source_scope.entity_ids)[0])
-            )
-            == (solid_key, solid.occurrence_path)
-            and e.target_mesh_id == mesh.mesh_id
-            and e.target_topology_id == mesh.topology_id
-        ]
-        if len(region_matches) != 1:
-            raise ValueError(
-                "Selected solid needs unique current region boundary evidence."
-            )
-        evidence = region_matches[0]
-        face_key, face_path = owner.source_entity_key_for_scope(top - 1, record.entity_id)
-        selected = np.asarray(
-            [
-                i
-                for i, key in enumerate(facets.source_entity_ids)
-                if key == face_key and facets.source_occurrence_paths[i] == face_path
-            ],
-            dtype=np.int64,
-        )
-        if selected.size == 0:
-            raise ValueError("Selected CAD face has no associated mesh facets.")
-        selected_ids = np.asarray(facets.target_global_ids, dtype=np.int64)[selected]
-        if not np.all(
-            np.isin(selected_ids, np.asarray(evidence.boundary_label.scope.entity_ids))
-        ):
-            raise ValueError("Selected facets are not in the incident region boundary.")
-        matching_patches = [
-            patches[pid]
-            for pid, sign in evidence.patch_sides
-            if pid in patches
-            and np.any(np.isin(selected_ids, np.asarray(patches[pid].scope.entity_ids)))
-        ]
-        if not matching_patches:
-            raise ValueError("Selected face lacks oriented region patch evidence.")
-        covered = set()
-        zone_candidates = set()
-        for patch in matching_patches:
-            sign = dict(evidence.patch_sides)[patch.patch_id]
-            pair, paths = (
-                patch.source_adjacent_region_ids,
-                patch.source_adjacent_region_occurrence_paths,
-            )
-            if pair is None or paths is None:
-                raise ValueError("Patch lacks exact adjacent region occurrences.")
-            index = 0 if sign == 1 else 1
-            if (pair[index], paths[index]) != (
-                evidence.source_region_id,
-                evidence.source_occurrence_path,
-            ):
-                raise ValueError("Patch side does not match its region evidence.")
-            covered.update(
-                int(x) for x in np.asarray(patch.scope.entity_ids) if x in selected_ids
-            )
-            zone_candidates.update(patch.adjacent_zone_ids)
-        if covered != set(selected_ids.tolist()):
-            raise ValueError("Region patches do not cover every selected facet.")
-        region_zones = []
-        for zid in zone_candidates:
-            zone = zones.get(zid)
-            if (
-                zone is None
-                or zone.scope.entity_set_id != mesh.entity_set(top).entity_set_id
-            ):
-                continue
-            ids = np.asarray(zone.scope.entity_ids, dtype=np.int64)
-            rows = cells.target_rows(ids)
-            if (
-                np.all(np.asarray(cells.resolved)[rows])
-                and not np.any(np.asarray(cells.ambiguous)[rows])
-                and all(
-                    cells.source_entity_ids[i] == solid_key
-                    and cells.source_occurrence_paths[i] == solid.occurrence_path
-                    for i in rows
-                )
-            ):
-                region_zones.append(zone)
-        if len(region_zones) != 1:
-            raise ValueError(
-                "Selected side needs a unique associated incident region zone."
-            )
-        zone = region_zones[0]
-        if any(zone.zone_id not in patch.adjacent_zone_ids for patch in matching_patches):
-            raise ValueError("Each source patch must name the incident region zone.")
-        facet_scope = MeshingScope(
-            mesh.mesh_id,
-            mesh.numeric_version,
-            MeshingEntityKind.MESH,
-            top - 1,
-            mesh.entity_set(top - 1).entity_set_id,
-            selected_ids,
-        )
-        _witness_rows(result, facets, facet_scope, (face_key,), tolerance)
-        if not np.all(np.asarray(facets.resolved)[selected]) or np.any(
-            np.asarray(facets.ambiguous)[selected]
-        ):
-            raise ValueError("Selected facet association is unresolved or ambiguous.")
-        orientations = np.asarray(facets.orientations)[selected]
-        if np.any(orientations == 0):
-            raise ValueError("Selected facets have no source orientation evidence.")
-        facet_rows = np.flatnonzero(np.isin(facet_ids, selected_ids))
-        region_rows = np.flatnonzero(np.isin(cell_ids, np.asarray(zone.scope.entity_ids)))
-        assoc_rows = facets.target_rows(facet_ids[facet_rows])
-        if np.any(
-            np.asarray(facets.orientations)[assoc_rows]
-            * _outward_relation(mesh, facet_rows, region_rows)
-            != record.orientation
-        ):
-            raise ValueError(
-                "CAD face use orientation disagrees with the incident mesh region."
-            )
         try:
             prepared_facet_rows = np.asarray(
                 [
@@ -358,44 +443,14 @@ def resolve_sided_integration_domains(
             raise ValueError(
                 "Prepared mesh does not preserve the selected entity identities."
             )
-        found = set()
-        for kind in ("exterior_facet", "interior_facet"):
-            base = discretization.integration_domain(kind)
-            indices = np.asarray(base.entity_indices, dtype=np.int64)
-            positions = np.flatnonzero(np.isin(indices, prepared_facet_rows))
-            if not positions.size:
-                continue
-            if np.any(np.asarray(base.periodic_face_mask)[positions]):
-                raise ValueError("Periodic facets do not have a single shared embedding.")
-            owner_members = np.isin(
-                np.asarray(base.owner_cells)[positions], prepared_region_rows
-            )
-            neighbor_members = np.isin(
-                np.asarray(base.neighbor_cells)[positions], prepared_region_rows
-            )
-            if np.any(owner_members == neighbor_members):
-                raise ValueError(
-                    "Every selected facet must have exactly one incident region cell."
-                )
-            for side, mask in (("owner", owner_members), ("neighbor", neighbor_members)):
-                subset = positions[mask]
-                if subset.size:
-                    identity = canonical_fingerprint(
-                        {
-                            "kind": "cad-sided-integration-selection",
-                            "scope": scope.scope_id,
-                            "face": record.face.occurrence_id,
-                            "solid": record.solid.occurrence_id,
-                            "side": side,
-                            "domain": kind,
-                        }
-                    )
-                    routes.append((_subset_domain(base, subset, identity), side))
-                    found.update(indices[subset].tolist())
-        if found != set(prepared_facet_rows.tolist()):
-            raise ValueError(
-                "The prepared discretization does not route all selected facets."
-            )
+        _append_sided_prepared_domains(
+            routes,
+            discretization,
+            scope,
+            record,
+            prepared_facet_rows,
+            prepared_region_rows,
+        )
     return tuple(routes)
 
 

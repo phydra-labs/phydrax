@@ -141,12 +141,11 @@ def _cell_matrix(
         ),
         axis=1,
     )
-    singular_values = np.linalg.svd(monomials, compute_uv=False)
+    basis, singular_values, _ = np.linalg.svd(monomials, full_matrices=False)
     rank_margin = float(singular_values[-1])
     if rank_margin <= np.finfo(np.float64).eps * singular_values[0] * vertices.size:
         raise ValueError("Polyhedral VEM affine projector is rank deficient.")
-    gram_inverse = np.linalg.inv(monomials.T @ monomials)
-    projector = monomials @ gram_inverse @ monomials.T
+    projector = basis @ basis.T
     kernel = np.eye(vertices.size) - projector
     scale = float(np.trace(consistency) / max(vertices.size, 1))
     if not np.isfinite(scale) or scale <= 0.0:

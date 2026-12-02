@@ -239,6 +239,148 @@ def _curve_orientations(
     )
 
 
+def _curve_association(
+    domain: domain_owner.MeshingDomain,
+    mesh: cell_mesh_owner.CellMesh,
+    construction: SurfaceConstruction,
+    kind: association_owner.GeometryAssociationKind,
+    points: np.ndarray,
+    /,
+) -> association_owner.GeometryAssociation:
+    """Bind canonical edge incidence to authored curves and exact intervals."""
+    edge_set = mesh.entity_set(1)
+    canonical_edges = _surface_edges(mesh)
+    if canonical_edges.shape != (edge_set.count, 2):
+        raise ValueError(
+            "NativeSurfaceAssociation.mesh edge incidence must align with its entity set; got mismatched rows."
+        )
+    edge_rows = simplex_rows(canonical_edges, construction.curve_edges)
+    edge_ids = np.asarray(edge_set.entity_ids, dtype=np.int64)[edge_rows]
+    if np.unique(edge_ids).size != edge_ids.size:
+        raise ValueError(
+            "NativeSurfaceAssociation.curve_edges must retain distinct topological source strata; got shared mesh-edge identity for separate curves."
+        )
+    order = np.argsort(edge_ids, kind="stable")
+    edge_ids = edge_ids[order]
+    curves = np.asarray(construction.curve_edge_curves, dtype=np.int64)[order]
+    along = np.asarray(construction.curve_edges, dtype=np.int64)[order]
+    canonical = canonical_edges[edge_rows[order]]
+    source_senses = np.ones(curves.shape, dtype=np.int8)
+    if kind is association_owner.GeometryAssociationKind.BREP:
+        for row, curve in enumerate(curves.tolist()):
+            patch, loop, position = map(int, domain.curve_owners[curve])
+            use = domain.patches[patch].loops[loop][position]
+            if use.last == use.first:
+                raise ValueError(
+                    "NativeSurfaceAssociation.curve must retain a nonzero authored orientation; got collapsed coedge interval."
+                )
+            source_senses[row] = 1 if use.last > use.first else -1
+    (
+        edge_sources,
+        edge_dimensions,
+        edge_indices,
+        edge_occurrences,
+        edge_roles,
+    ) = _source_metadata(
+        domain,
+        np.full(curves.shape, 1, dtype=np.int8),
+        curves,
+    )
+    edge_parameter_intervals = construction.curve_edge_parameter_intervals()
+    if len(edge_parameter_intervals) != edge_ids.size:
+        raise ValueError(
+            "NativeSurfaceAssociation.curve_parameters must align exact physical-edge intervals; got mismatched rows."
+        )
+    return association_owner.GeometryAssociation(
+        association_owner.GeometryAssociationKind.CURVE,
+        domain.source_id,
+        domain.source_revision,
+        edge_set.entity_set_id,
+        edge_ids,
+        edge_sources,
+        np.asarray(construction.curve_edge_deviations, dtype=np.float64)[order],
+        exact=False,
+        source_dimensions=edge_dimensions,
+        source_roles=edge_roles,
+        source_indices=edge_indices,
+        source_occurrence_paths=edge_occurrences,
+        source_parameter_intervals=tuple(
+            edge_parameter_intervals[int(row)] for row in order
+        ),
+        orientations=_curve_orientations(points, canonical, along, source_senses),
+    )
+
+
+def _vertex_association(
+    domain: domain_owner.MeshingDomain,
+    mesh: cell_mesh_owner.CellMesh,
+    construction: SurfaceConstruction,
+    kind: association_owner.GeometryAssociationKind,
+    /,
+) -> association_owner.GeometryAssociation:
+    """Resolve exact curve parameters at classified vertices."""
+    vertex_set = mesh.entity_set(0)
+    vertex_ids = np.asarray(vertex_set.entity_ids, dtype=np.int64)
+    (
+        vertex_sources,
+        vertex_dimensions,
+        vertex_indices,
+        vertex_occurrences,
+        vertex_roles,
+    ) = _source_metadata(
+        domain,
+        np.asarray(construction.vertex_source_dimensions, dtype=np.int8),
+        np.asarray(construction.vertex_source_indices, dtype=np.int64),
+    )
+    if vertex_ids.size != len(vertex_sources):
+        raise ValueError(
+            "NativeSurfaceAssociation.vertices must align source classification with mesh vertex IDs; got mismatched rows."
+        )
+    parameters = np.array(construction.vertex_parameters, dtype=np.float64, copy=True)
+    curve_rows = np.asarray(construction.vertex_source_indices, dtype=np.int64)
+    exact_by_vertex: dict[tuple[int, int], Fraction] = {}
+    for edge, curve, interval in zip(
+        np.asarray(construction.curve_edges, dtype=np.int64).tolist(),
+        np.asarray(construction.curve_edge_curves, dtype=np.int64),
+        construction.curve_edge_parameter_intervals(),
+        strict=True,
+    ):
+        for vertex, parameter in zip(edge, interval, strict=True):
+            if int(vertex_dimensions[int(vertex)]) != 1:
+                continue
+            key = (int(vertex), int(curve))
+            previous = exact_by_vertex.setdefault(key, parameter)
+            if previous != parameter:
+                raise ValueError("Curve vertex has conflicting exact source parameters.")
+    for row in np.flatnonzero(vertex_dimensions == 1):
+        curve = int(curve_rows[row])
+        parameter = exact_by_vertex.get((int(row), curve))
+        if parameter is None:
+            raise ValueError("Curve vertex lacks its exact source parameter.")
+        parameters[row, 0] = float(
+            domain.curve_native_parameter(curve, parameter)
+            if kind is association_owner.GeometryAssociationKind.BREP
+            else parameter
+        )
+    return association_owner.GeometryAssociation(
+        kind,
+        domain.source_id,
+        domain.source_revision,
+        vertex_set.entity_set_id,
+        vertex_ids,
+        vertex_sources,
+        np.zeros((vertex_ids.size,), dtype=np.float64),
+        # Numeric construction parameters do not prove exact source equality.
+        exact=False,
+        source_dimensions=vertex_dimensions,
+        source_roles=vertex_roles,
+        source_indices=vertex_indices,
+        source_occurrence_paths=vertex_occurrences,
+        source_parameter_intervals=(None,) * vertex_ids.size,
+        parameters=parameters,
+    )
+
+
 @checked
 def associations(
     domain: domain_owner.MeshingDomain,
@@ -347,132 +489,8 @@ def associations(
     associations = [face_association]
 
     if construction.curve_edges.shape[0]:
-        edge_set = mesh.entity_set(1)
-        canonical_edges = _surface_edges(mesh)
-        if canonical_edges.shape != (edge_set.count, 2):
-            raise ValueError(
-                "NativeSurfaceAssociation.mesh edge incidence must align with its entity set; got mismatched rows."
-            )
-        edge_rows = simplex_rows(canonical_edges, construction.curve_edges)
-        edge_ids = np.asarray(edge_set.entity_ids, dtype=np.int64)[edge_rows]
-        if np.unique(edge_ids).size != edge_ids.size:
-            raise ValueError(
-                "NativeSurfaceAssociation.curve_edges must retain distinct topological source strata; got shared mesh-edge identity for separate curves."
-            )
-        order = np.argsort(edge_ids, kind="stable")
-        edge_ids = edge_ids[order]
-        curves = np.asarray(construction.curve_edge_curves, dtype=np.int64)[order]
-        along = np.asarray(construction.curve_edges, dtype=np.int64)[order]
-        canonical = canonical_edges[edge_rows[order]]
-        source_senses = np.ones(curves.shape, dtype=np.int8)
-        if kind is association_owner.GeometryAssociationKind.BREP:
-            for row, curve in enumerate(curves.tolist()):
-                patch, loop, position = map(int, domain.curve_owners[curve])
-                use = domain.patches[patch].loops[loop][position]
-                if use.last == use.first:
-                    raise ValueError(
-                        "NativeSurfaceAssociation.curve must retain a nonzero authored orientation; got collapsed coedge interval."
-                    )
-                source_senses[row] = 1 if use.last > use.first else -1
-        (
-            edge_sources,
-            edge_dimensions,
-            edge_indices,
-            edge_occurrences,
-            edge_roles,
-        ) = _source_metadata(
-            domain,
-            np.full(curves.shape, 1, dtype=np.int8),
-            curves,
-        )
-        edge_parameter_intervals = construction.curve_edge_parameter_intervals()
-        if len(edge_parameter_intervals) != edge_ids.size:
-            raise ValueError(
-                "NativeSurfaceAssociation.curve_parameters must align exact physical-edge intervals; got mismatched rows."
-            )
-        associations.append(
-            association_owner.GeometryAssociation(
-                association_owner.GeometryAssociationKind.CURVE,
-                domain.source_id,
-                domain.source_revision,
-                edge_set.entity_set_id,
-                edge_ids,
-                edge_sources,
-                np.asarray(construction.curve_edge_deviations, dtype=np.float64)[order],
-                exact=False,
-                source_dimensions=edge_dimensions,
-                source_roles=edge_roles,
-                source_indices=edge_indices,
-                source_occurrence_paths=edge_occurrences,
-                source_parameter_intervals=tuple(
-                    edge_parameter_intervals[int(row)] for row in order
-                ),
-                orientations=_curve_orientations(points, canonical, along, source_senses),
-            )
-        )
-
-    vertex_set = mesh.entity_set(0)
-    vertex_ids = np.asarray(vertex_set.entity_ids, dtype=np.int64)
-    (
-        vertex_sources,
-        vertex_dimensions,
-        vertex_indices,
-        vertex_occurrences,
-        vertex_roles,
-    ) = _source_metadata(
-        domain,
-        np.asarray(construction.vertex_source_dimensions, dtype=np.int8),
-        np.asarray(construction.vertex_source_indices, dtype=np.int64),
-    )
-    if vertex_ids.size != len(vertex_sources):
-        raise ValueError(
-            "NativeSurfaceAssociation.vertices must align source classification with mesh vertex IDs; got mismatched rows."
-        )
-    parameters = np.array(construction.vertex_parameters, dtype=np.float64, copy=True)
-    curve_rows = np.asarray(construction.vertex_source_indices, dtype=np.int64)
-    exact_by_vertex: dict[tuple[int, int], Fraction] = {}
-    for edge, curve, interval in zip(
-        np.asarray(construction.curve_edges, dtype=np.int64).tolist(),
-        np.asarray(construction.curve_edge_curves, dtype=np.int64),
-        construction.curve_edge_parameter_intervals(),
-        strict=True,
-    ):
-        for vertex, parameter in zip(edge, interval, strict=True):
-            if int(vertex_dimensions[int(vertex)]) != 1:
-                continue
-            key = (int(vertex), int(curve))
-            previous = exact_by_vertex.setdefault(key, parameter)
-            if previous != parameter:
-                raise ValueError("Curve vertex has conflicting exact source parameters.")
-    for row in np.flatnonzero(vertex_dimensions == 1):
-        curve = int(curve_rows[row])
-        parameter = exact_by_vertex.get((int(row), curve))
-        if parameter is None:
-            raise ValueError("Curve vertex lacks its exact source parameter.")
-        parameters[row, 0] = float(
-            domain.curve_native_parameter(curve, parameter)
-            if kind is association_owner.GeometryAssociationKind.BREP
-            else parameter
-        )
-    associations.append(
-        association_owner.GeometryAssociation(
-            kind,
-            domain.source_id,
-            domain.source_revision,
-            vertex_set.entity_set_id,
-            vertex_ids,
-            vertex_sources,
-            np.zeros((vertex_ids.size,), dtype=np.float64),
-            # Numeric construction parameters do not prove exact source equality.
-            exact=False,
-            source_dimensions=vertex_dimensions,
-            source_roles=vertex_roles,
-            source_indices=vertex_indices,
-            source_occurrence_paths=vertex_occurrences,
-            source_parameter_intervals=(None,) * vertex_ids.size,
-            parameters=parameters,
-        )
-    )
+        associations.append(_curve_association(domain, mesh, construction, kind, points))
+    associations.append(_vertex_association(domain, mesh, construction, kind))
     return tuple(associations)
 
 

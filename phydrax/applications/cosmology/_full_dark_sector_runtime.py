@@ -636,6 +636,126 @@ class FullDarkSectorRuntimePlan(StrictModule, NonTrainableState):
                 "Pinned provider executions differ from the runtime units, frame "
                 "realization, or matrix-element revision."
             )
+        self._require_internal_owner_binding(
+            contract,
+            gravity,
+            epoch,
+            quantum,
+            thermal,
+            coherent,
+            off_shell,
+            kadanoff_baym,
+            wigner,
+            shower,
+            hadronization,
+            bound_states,
+            radiative_capture,
+            decay_cascade,
+            radiation,
+        )
+        tolerances = tuple(
+            _nonnegative_tolerance(value, name)
+            for value, name in (
+                (conservation_tolerance, "conservation_tolerance"),
+                (constraint_tolerance, "constraint_tolerance"),
+                (gauge_tolerance, "gauge_tolerance"),
+                (unitarity_tolerance, "unitarity_tolerance"),
+                (entropy_tolerance, "entropy_tolerance"),
+            )
+        )
+        gravity_id = (
+            gravity.plan_id
+            if isinstance(gravity, WeakFieldRelativisticPMPlan)
+            else gravity.runtime_id
+        )
+        hadronization_id = hadronization.profile_id
+        radiation_id = radiation.plan_id
+        profiles = (
+            ("gravity", gravity_id),
+            ("epoch", epoch.plan_id),
+            ("quantum", quantum.plan_id),
+            ("thermal", thermal.plan_id),
+            ("coherent", coherent.plan_id),
+            ("off-shell", off_shell.plan_id),
+            ("kadanoff-baym", kadanoff_baym.plan_id),
+            ("gauge-covariant-wigner", wigner.plan_id),
+            ("shower", shower.plan_id),
+            ("hadronization", hadronization_id),
+            ("bound-states", bound_states.spectrum_id),
+            ("radiative-capture", radiative_capture.plan_id),
+            ("decay-cascade", decay_cascade.plan_id),
+            ("radiation", radiation_id),
+        ) + (
+            ()
+            if provider_chain is None
+            else (("external-provider-chain", provider_chain.chain_id),)
+        )
+        revisions = (
+            ("matrix-element", revision_id),
+            ("species", epoch.species_revision_id),
+            ("topology", epoch.topology_revision_id),
+            ("thermal-artifact", thermal.artifact.artifact_id),
+            ("capacity", epoch.capacity_revision_id),
+            ("compile", epoch.compile_signature_id),
+            ("shower-model", shower.model_revision_id),
+            ("hadronization-model", hadronization.model_revision_id),
+            ("bound-state-model", bound_states.model_revision_id),
+            ("decay-model", decay_cascade.model_revision_id),
+        )
+        self.units = units
+        self.gravity = gravity
+        self.epoch = epoch
+        self.quantum = quantum
+        self.coherent = coherent
+        self.thermal = thermal
+        self.off_shell = off_shell
+        self.kadanoff_baym = kadanoff_baym
+        self.wigner = wigner
+        self.shower = shower
+        self.hadronization = hadronization
+        self.bound_states = bound_states
+        self.radiative_capture = radiative_capture
+        self.decay_cascade = decay_cascade
+        self.radiation = radiation
+        self.matrix_element_revision = matrix_element_revision
+        self.provider_chain = provider_chain
+        (
+            self.conservation_tolerance,
+            self.constraint_tolerance,
+            self.gauge_tolerance,
+            self.unitarity_tolerance,
+            self.entropy_tolerance,
+        ) = tolerances
+        self.profile_ids = profiles
+        self.revision_ids = revisions
+        self.plan_id = canonical_fingerprint(
+            {
+                "kind": "full-relativistic-dark-sector-runtime-plan",
+                "units": contract,
+                "profiles": [list(value) for value in profiles],
+                "revisions": [list(value) for value in revisions],
+                "tolerances": list(tolerances),
+            }
+        )
+
+    @staticmethod
+    def _require_internal_owner_binding(
+        contract: str,
+        gravity: GravityPlan,
+        epoch: DarkSectorEpochPlan,
+        quantum: QuantumDarkKineticsPlan,
+        thermal: ThermalDarkRatePlan,
+        coherent: CoherentTransportPlan,
+        off_shell: OffShellTransportPlan,
+        kadanoff_baym: KadanoffBaymTransportPlan,
+        wigner: GaugeCovariantWignerPlan,
+        shower: DarkShowerEpochPlan,
+        hadronization: HadronizationPlan,
+        bound_states: DarkBoundStateSpectrum,
+        radiative_capture: RadiativeCapturePlan,
+        decay_cascade: DarkDecayCascadePlan,
+        radiation: RadiationPlan,
+    ) -> None:
         owner_units = (
             quantum.units.contract_id,
             coherent.unit_contract_id,
@@ -744,90 +864,6 @@ class FullDarkSectorRuntimePlan(StrictModule, NonTrainableState):
             raise ValueError("Stage-bound owners must share one exact frame realization.")
         if len(set(frame_ids)) != 1:
             raise ValueError("All stage-bound owners must share one exact local frame.")
-        tolerances = tuple(
-            _nonnegative_tolerance(value, name)
-            for value, name in (
-                (conservation_tolerance, "conservation_tolerance"),
-                (constraint_tolerance, "constraint_tolerance"),
-                (gauge_tolerance, "gauge_tolerance"),
-                (unitarity_tolerance, "unitarity_tolerance"),
-                (entropy_tolerance, "entropy_tolerance"),
-            )
-        )
-        gravity_id = (
-            gravity.plan_id
-            if isinstance(gravity, WeakFieldRelativisticPMPlan)
-            else gravity.runtime_id
-        )
-        hadronization_id = hadronization.profile_id
-        radiation_id = radiation.plan_id
-        profiles = (
-            ("gravity", gravity_id),
-            ("epoch", epoch.plan_id),
-            ("quantum", quantum.plan_id),
-            ("thermal", thermal.plan_id),
-            ("coherent", coherent.plan_id),
-            ("off-shell", off_shell.plan_id),
-            ("kadanoff-baym", kadanoff_baym.plan_id),
-            ("gauge-covariant-wigner", wigner.plan_id),
-            ("shower", shower.plan_id),
-            ("hadronization", hadronization_id),
-            ("bound-states", bound_states.spectrum_id),
-            ("radiative-capture", radiative_capture.plan_id),
-            ("decay-cascade", decay_cascade.plan_id),
-            ("radiation", radiation_id),
-        ) + (
-            ()
-            if provider_chain is None
-            else (("external-provider-chain", provider_chain.chain_id),)
-        )
-        revisions = (
-            ("matrix-element", revision_id),
-            ("species", epoch.species_revision_id),
-            ("topology", epoch.topology_revision_id),
-            ("thermal-artifact", thermal.artifact.artifact_id),
-            ("capacity", epoch.capacity_revision_id),
-            ("compile", epoch.compile_signature_id),
-            ("shower-model", shower.model_revision_id),
-            ("hadronization-model", hadronization.model_revision_id),
-            ("bound-state-model", bound_states.model_revision_id),
-            ("decay-model", decay_cascade.model_revision_id),
-        )
-        self.units = units
-        self.gravity = gravity
-        self.epoch = epoch
-        self.quantum = quantum
-        self.coherent = coherent
-        self.thermal = thermal
-        self.off_shell = off_shell
-        self.kadanoff_baym = kadanoff_baym
-        self.wigner = wigner
-        self.shower = shower
-        self.hadronization = hadronization
-        self.bound_states = bound_states
-        self.radiative_capture = radiative_capture
-        self.decay_cascade = decay_cascade
-        self.radiation = radiation
-        self.matrix_element_revision = matrix_element_revision
-        self.provider_chain = provider_chain
-        (
-            self.conservation_tolerance,
-            self.constraint_tolerance,
-            self.gauge_tolerance,
-            self.unitarity_tolerance,
-            self.entropy_tolerance,
-        ) = tolerances
-        self.profile_ids = profiles
-        self.revision_ids = revisions
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "full-relativistic-dark-sector-runtime-plan",
-                "units": contract,
-                "profiles": [list(value) for value in profiles],
-                "revisions": [list(value) for value in revisions],
-                "tolerances": list(tolerances),
-            }
-        )
 
     @checked
     def ledger(

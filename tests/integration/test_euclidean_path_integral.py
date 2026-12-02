@@ -32,7 +32,7 @@ def _harmonic_kernel(
     return normalization * jnp.exp(exponent)
 
 
-def test_euclidean_path_integral_scenario_1() -> None:
+def test_free_kernel_normalization_and_semigroup_composition() -> None:
     x0 = jnp.array([-0.3])
     x2 = jnp.array([0.4])
     duration_1 = 0.35
@@ -63,6 +63,9 @@ def test_euclidean_path_integral_scenario_1() -> None:
     )
     composed = jnp.trapezoid(left * right, intermediate)
     assert jnp.allclose(composed, exact, atol=2e-8, rtol=0.0)
+
+
+def test_harmonic_bridge_estimate_matches_analytic_kernel() -> None:
     duration = 1.0
     omega = 0.8
     x0 = jnp.array([0.0])
@@ -99,6 +102,9 @@ def test_euclidean_path_integral_scenario_1() -> None:
     assert jnp.abs(estimate.value - exact) < 5.0 * estimate.standard_error + 7e-4
     assert estimate.effective_sample_size > 0.95 * estimate.num_paths
     assert jnp.abs(estimate.value - exact) < 0.2 * jnp.abs(coarse.value - exact)
+
+
+def test_kernel_function_runs_through_operator_constraint_solver() -> None:
     # ty: ignore[invalid-argument-type]
     q0 = phx.domain.HyperRectangle([-0.5], [0.5], label="q0")
     # ty: ignore[invalid-argument-type]

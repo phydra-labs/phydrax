@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from phydrax._document_resource import _reject_json_constant, _unique_json_object
 from phydrax.qualification import (
     application_promotion_portfolios,
     builtin_capability_catalog,
@@ -21,6 +22,20 @@ from phydrax.qualification import (
     validate_closure_catalog,
     validate_source_coverage,
 )
+
+
+def _read_manifest(path: Path, /) -> dict[str, Any]:
+    try:
+        record = json.loads(
+            path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+    if not isinstance(record, dict):
+        raise TypeError(f"{path}: expected a capability object.")
+    return record
 
 
 def _resolve_symbol(symbol: str, /) -> object:
@@ -113,12 +128,17 @@ def capability_consistency_errors(
     public_api: Path = Path("docs/data/public_api.json"),
 ) -> tuple[str, ...]:
     errors: list[str] = []
+    multiphysics = root / "docs/data/multiphysics_capabilities.json"
+    if not multiphysics.is_file():
+        errors.append("missing-multiphysics-capabilities")
+    else:
+        _read_manifest(multiphysics)
     public_api_path = root / public_api
     public_paths: set[str] = set()
     if not public_api_path.is_file():
         errors.append(f"missing-public-api-manifest:{public_api.as_posix()}")
     else:
-        public_record = json.loads(public_api_path.read_text(encoding="utf-8"))
+        public_record = _read_manifest(public_api_path)
         public_modules = public_record.get("modules")
         if not isinstance(public_modules, dict):
             raise TypeError("Public API manifest modules must be a dictionary.")
@@ -139,7 +159,7 @@ def capability_consistency_errors(
     if not qualification_path.is_file():
         errors.append("missing-omniphysics-qualification-evidence")
     else:
-        qualification = json.loads(qualification_path.read_text(encoding="utf-8"))
+        qualification = _read_manifest(qualification_path)
         for collection in ("controls", "refinements", "applications", "providers"):
             for record in qualification.get(collection, ()):
                 evidence_id = record.get("evidence_id")
@@ -162,7 +182,7 @@ def capability_consistency_errors(
     if not inventory_path.is_file():
         errors.append(f"missing-generated-inventory:{inventory.as_posix()}")
     else:
-        checked = json.loads(inventory_path.read_text(encoding="utf-8"))
+        checked = _read_manifest(inventory_path)
         if checked != catalog.to_record():
             errors.append("generated-inventory-drift")
     if portfolios is not None:
@@ -170,7 +190,7 @@ def capability_consistency_errors(
         if not portfolio_path.is_file():
             errors.append(f"missing-generated-portfolios:{portfolios.as_posix()}")
         else:
-            checked_portfolios = json.loads(portfolio_path.read_text(encoding="utf-8"))
+            checked_portfolios = _read_manifest(portfolio_path)
             expected_portfolios = {
                 "kind": "application-promotion-portfolios",
                 "catalog_id": catalog.catalog_id,
@@ -192,14 +212,14 @@ def capability_consistency_errors(
         }
         if not closure_path.is_file():
             errors.append(f"missing-generated-closure:{closure.as_posix()}")
-        elif json.loads(closure_path.read_text(encoding="utf-8")) != expected_closure:
+        elif _read_manifest(closure_path) != expected_closure:
             errors.append("generated-closure-drift")
     if sources is not None:
         source_path = root / sources
         expected_sources = builtin_source_absorption_ledger().to_record()
         if not source_path.is_file():
             errors.append(f"missing-generated-sources:{sources.as_posix()}")
-        elif json.loads(source_path.read_text(encoding="utf-8")) != expected_sources:
+        elif _read_manifest(source_path) != expected_sources:
             errors.append("generated-source-ledger-drift")
     _validate_capability_declarations(root, catalog, public_paths, errors)
     return tuple(sorted(errors))

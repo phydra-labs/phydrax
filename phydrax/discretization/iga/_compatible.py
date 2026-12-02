@@ -2090,6 +2090,28 @@ def _complex_numeric_revision(complex_: _SplineComplex, /) -> NumericRevision:
     )
 
 
+def _compatible_friedrichs_evidence(
+    complex_: _SplineComplex, tolerance: float, /
+) -> tuple[list[float], list[float], list[int]]:
+    minimum_singular_values: list[float] = []
+    friedrichs_constants: list[float] = []
+    complement_dimensions: list[int] = []
+    for derivative in complex_.absolute_complex.differentials:
+        singular_values = np.linalg.svd(
+            np.asarray(_operator_matrix(derivative)), compute_uv=False
+        )
+        positive = singular_values[singular_values > tolerance]
+        complement_dimensions.append(positive.size)
+        if positive.size:
+            minimum = float(np.min(positive))
+            minimum_singular_values.append(minimum)
+            friedrichs_constants.append(1.0 / minimum)
+        else:
+            minimum_singular_values.append(float("inf"))
+            friedrichs_constants.append(0.0)
+    return minimum_singular_values, friedrichs_constants, complement_dimensions
+
+
 def qualify_compatible_complex(
     complex_: _SplineComplex,
     projector: ComplexMap,
@@ -2172,22 +2194,9 @@ def qualify_compatible_complex(
     source_projection_defect = np.asarray(source_defects, dtype=np.float64)
     relative_closure = np.asarray(relative.closure_defects, dtype=np.float64)
 
-    minimum_singular_values: list[float] = []
-    friedrichs_constants: list[float] = []
-    complement_dimensions: list[int] = []
-    for derivative in complex_.absolute_complex.differentials:
-        singular_values = np.linalg.svd(
-            np.asarray(_operator_matrix(derivative)), compute_uv=False
-        )
-        positive = singular_values[singular_values > tolerance]
-        complement_dimensions.append(positive.size)
-        if positive.size:
-            minimum = float(np.min(positive))
-            minimum_singular_values.append(minimum)
-            friedrichs_constants.append(1.0 / minimum)
-        else:
-            minimum_singular_values.append(float("inf"))
-            friedrichs_constants.append(0.0)
+    minimum_singular_values, friedrichs_constants, complement_dimensions = (
+        _compatible_friedrichs_evidence(complex_, tolerance)
+    )
     projector_norms = [
         float(np.linalg.norm(np.asarray(value), ord=2)) for value in projections
     ]

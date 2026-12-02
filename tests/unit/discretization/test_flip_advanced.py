@@ -23,7 +23,7 @@ def _mac(count: Any = 8) -> Any:
     return grid, finite_volume, mac
 
 
-def test_flip_advanced_scenario_1() -> None:
+def test_particle_level_set_capillarity_and_ghost_projection() -> None:
     grid, finite_volume, mac = _mac()
     position = jnp.asarray([[0.4, 0.4], [0.5, 0.4], [0.4, 0.5], [0.5, 0.5]])
     geometry = phx.discretization.flip.ParticleLevelSetPlan(grid, 0.15).evaluate(
@@ -46,6 +46,9 @@ def test_flip_advanced_scenario_1() -> None:
     )
     assert result.successful
     assert result.projection.air_pressure_defect == 0.0
+
+
+def test_nonperiodic_level_set_faces_do_not_compare_opposite_boundaries() -> None:
     grid, _, _ = _mac(count=4)
     geometry = phx.discretization.flip.ParticleLevelSetPlan(grid, 0.1).evaluate(
         jnp.asarray(((0.05, 0.5),)),
@@ -56,6 +59,9 @@ def test_flip_advanced_scenario_1() -> None:
         geometry.face_fraction[0][-1, :],
         geometry.cell_fraction[-1, :],
     )
+
+
+def test_cut_cell_and_variational_viscosity_are_finite_and_dissipative() -> None:
     grid, finite_volume, mac = _mac()
     position = jnp.asarray([[0.35, 0.35], [0.55, 0.35], [0.35, 0.55], [0.55, 0.55]])
     interface = phx.discretization.flip.ParticleLevelSetPlan(grid, 0.2).evaluate(

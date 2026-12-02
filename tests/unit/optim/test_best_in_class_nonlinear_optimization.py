@@ -24,7 +24,7 @@ def _termination(maximum_steps: Any = 100) -> Any:
     )
 
 
-def test_best_in_class_nonlinear_optimization_scenario_1() -> None:
+def test_residual_graph_robust_losses_and_certificate() -> None:
     parameter = opt.ParameterBlock(
         lambda value: value["x"],
         lambda value, replacement: {"x": replacement},
@@ -61,6 +61,9 @@ def test_best_in_class_nonlinear_optimization_scenario_1() -> None:
     assert bool(certificate.certified)
     assert opt.CauchyLoss().evaluate(4.0).first < 1.0
     assert opt.TukeyLoss().evaluate(4.0).first == 0.0
+
+
+def test_route_and_schur_planning_solve_declared_partition() -> None:
     eliminated = opt.ParameterBlock(
         lambda value: value[:1],
         lambda value, replacement: value.at[:1].set(replacement),
@@ -94,7 +97,11 @@ def test_best_in_class_nonlinear_optimization_scenario_1() -> None:
     )
 
     assert route.route == "schur"
-    assert jnp.allclose(step, jnp.asarray([0.2, 0.6]))
+    assert bool(step.successful)
+    assert jnp.allclose(step.step, jnp.asarray([0.2, 0.6]))
+
+
+def test_graph_route_executes_schur_and_clips_nonconvex_robust_curvature() -> None:
     eliminated = opt.ParameterBlock(
         lambda value: value[:1],
         lambda value, replacement: value.at[:1].set(replacement),
@@ -167,7 +174,7 @@ def test_best_in_class_nonlinear_optimization_scenario_1() -> None:
     assert float(jnp.min(jnp.linalg.eigvalsh(dense_curvature))) >= -1e-12
 
 
-def test_best_in_class_nonlinear_optimization_scenario_2() -> None:
+def test_least_squares_trust_family() -> None:
     for method in [
         opt.DoglegLeastSquares(),
         opt.DoglegLeastSquares("subspace"),
@@ -192,6 +199,9 @@ def test_best_in_class_nonlinear_optimization_scenario_2() -> None:
         expected = jnp.asarray([1.0, 0.0]) if method.mode == "dogbox" else target
         assert bool(result.successful)
         assert jnp.allclose(result.parameters, expected, atol=1e-6)
+
+
+def test_variable_projection_recovers_linear_and_nonlinear_blocks() -> None:
     time = jnp.linspace(0.0, 1.0, 20)
     observations = 3.0 * jnp.exp(-2.0 * time)
     problem = opt.VariableProjectionProblem(
@@ -206,6 +216,9 @@ def test_best_in_class_nonlinear_optimization_scenario_2() -> None:
     assert bool(result.successful)
     assert jnp.allclose(result.nonlinear_parameters, jnp.asarray([2.0]), atol=1e-5)
     assert jnp.allclose(result.linear_parameters, jnp.asarray([3.0]), atol=1e-5)
+
+
+def test_pounders_solves_bound_constrained_black_box_residual() -> None:
     problem = opt.NonlinearLeastSquaresProblem(
         lambda parameters, target: jnp.asarray(
             [parameters[0] ** 2 - target[0], parameters[1] - target[1]]
@@ -221,6 +234,9 @@ def test_best_in_class_nonlinear_optimization_scenario_2() -> None:
     )
     assert bool(result.successful)
     assert jnp.allclose(result.parameters, jnp.asarray([2.0, 3.0]), atol=1e-4)
+
+
+def test_pounders_demotes_model_success_when_physical_stationarity_fails() -> None:
     problem = opt.NonlinearLeastSquaresProblem(
         lambda parameters, args: jnp.asarray(
             [
@@ -300,12 +316,12 @@ def test_physical_stationarity_certificate_never_steps_outside_narrow_bounds() -
     )
 
     assert bool(certificate.finite)
-    assert evaluated
+    assert len(evaluated) == int(certificate.evaluation_work) == 3
     assert min(evaluated) >= 0.0
     assert max(evaluated) <= 1e-6
 
 
-def test_best_in_class_nonlinear_optimization_scenario_3() -> None:
+def test_manifold_and_incremental_factor_graph_lifecycle() -> None:
     point = jnp.asarray([1.0, 0.0, 0.0])
     geometry = opt.ParameterGeometry(
         point,
@@ -341,6 +357,9 @@ def test_best_in_class_nonlinear_optimization_scenario_3() -> None:
     assert bool(graph.manifold_valid(moved))
     assert bool(evidence.affected_parameters[0])
     assert int(updated.update_count) == 1
+
+
+def test_scaled_constrained_model_sqp_ipm_and_kkt_inertia() -> None:
     problem = _constrained_problem()
     target = jnp.asarray([0.2, 0.8])
     prepared = opt.prepare_constrained_model(
@@ -421,6 +440,9 @@ def test_best_in_class_nonlinear_optimization_scenario_3() -> None:
         jnp.asarray([0.5]),
     )
     assert float(reused.residual_norm) <= 1e-12
+
+
+def test_constrained_forward_reverse_solution_maps() -> None:
     problem = _constrained_problem()
     parameters = jnp.asarray([0.2, 0.8])
     args = jnp.asarray([0.2, 0.8])
@@ -441,6 +463,9 @@ def test_best_in_class_nonlinear_optimization_scenario_3() -> None:
     assert bool(reverse.regular)
     assert jnp.allclose(forward.value, jnp.asarray([0.5, -0.5]))
     assert jnp.allclose(reverse.value, jnp.asarray([0.5, -0.5]))
+
+
+def test_constrained_vjp_rejects_mismatched_parameter_cotangent() -> None:
     problem = _constrained_problem()
     with pytest.raises(ValueError, match="parameter PyTree"):
         opt.constrained_solution_vjp(
@@ -466,7 +491,7 @@ def _constrained_problem() -> Any:
     )
 
 
-def test_best_in_class_nonlinear_optimization_scenario_4() -> None:
+def test_model_based_multistart_and_external_recertification() -> None:
     bounds_problem = opt.MinimizationProblem(
         lambda parameters, target: jnp.sum((parameters - target) ** 2),
         bounds=opt.Bounds(-2.0, 2.0),
@@ -510,12 +535,18 @@ def test_best_in_class_nonlinear_optimization_scenario_4() -> None:
     assert bool(multistart.successful)
     assert bool(scipy.successful)
     assert bool(ceres.successful)
+
+
+def test_implicit_least_squares_rejects_bounded_problem() -> None:
     problem = opt.NonlinearLeastSquaresProblem(
         lambda value, _: value - 2.0,
         bounds=opt.Bounds(0.0, 1.0),
     )
     with pytest.raises(ValueError, match="constrained KKT"):
         opt.implicit_least_squares(problem, jnp.asarray([0.5]))
+
+
+def test_ceres_recertification_rejects_out_of_bounds_zero_residual() -> None:
     problem = opt.NonlinearLeastSquaresProblem(
         lambda value, _: value - 2.0,
         bounds=opt.Bounds(0.0, 1.0),
@@ -534,7 +565,7 @@ def test_best_in_class_nonlinear_optimization_scenario_4() -> None:
     assert result.diagnostics.primal_feasibility > 0.0
 
 
-def test_best_in_class_nonlinear_optimization_scenario_5() -> None:
+def test_multistart_rejects_budget_smaller_than_start_count() -> None:
     problem = opt.MinimizationProblem(lambda value, _: jnp.sum(value**2))
     with pytest.raises(ValueError, match="one local step"):
         opt.multistart_minimize(
@@ -543,6 +574,9 @@ def test_best_in_class_nonlinear_optimization_scenario_5() -> None:
             policy=opt.MultiStartPolicy(count=4, generator="normal"),
             termination=opt.OptimizationTermination(maximum_steps=3),
         )
+
+
+def test_multistart_prefers_certified_result_over_failed_nan_objective() -> None:
     problem = opt.MinimizationProblem(
         lambda value, _: jnp.where(
             value[0] == 0.0,
@@ -568,6 +602,9 @@ def test_best_in_class_nonlinear_optimization_scenario_5() -> None:
 
     assert bool(result.successful)
     assert int(result.best_index) == 0
+
+
+def test_trust_region_methods_report_evaluation_exhaustion() -> None:
     for method in (
         opt.DoglegLeastSquares(),
         opt.BoundedNewtonTrustRegion(),
@@ -603,6 +640,9 @@ def test_best_in_class_nonlinear_optimization_scenario_5() -> None:
         assert int(result.status) == int(
             opt.OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED
         )
+
+
+def test_external_kkt_recertification_rejects_negative_inequality_multiplier() -> None:
     from phydrax.optim._external_backends import _certify_minimization
 
     problem = opt.MinimizationProblem(
@@ -629,7 +669,7 @@ def test_best_in_class_nonlinear_optimization_scenario_5() -> None:
     assert not bool(certified)
 
 
-def test_best_in_class_nonlinear_optimization_scenario_6() -> None:
+def test_filter_ipm_stops_when_initial_evaluation_consumes_budget() -> None:
     result = opt.minimize(
         _constrained_problem(),
         jnp.asarray([0.5, 0.5]),
@@ -650,6 +690,11 @@ def test_best_in_class_nonlinear_optimization_scenario_6() -> None:
     assert int(result.diagnostics.iterations) == 0
     assert int(result.diagnostics.objective_evaluations) == 1
     assert int(result.diagnostics.globalization_evaluations) == 0
+
+
+def test_filter_ipm_refuses_indivisible_trial_batch_larger_than_remaining_budget() -> (
+    None
+):
     result = opt.minimize(
         _constrained_problem(),
         jnp.asarray([0.5, 0.5]),
@@ -669,6 +714,9 @@ def test_best_in_class_nonlinear_optimization_scenario_6() -> None:
     assert int(result.status) == int(opt.OptimizationStatus.MAXIMUM_EVALUATIONS_REACHED)
     assert int(result.diagnostics.objective_evaluations) == 1
     assert int(result.diagnostics.globalization_evaluations) == 0
+
+
+def test_filter_ipm_counts_entire_vectorized_line_search_batch() -> None:
     result = opt.minimize(
         _constrained_problem(),
         jnp.asarray([0.5, 0.5]),
@@ -686,6 +734,9 @@ def test_best_in_class_nonlinear_optimization_scenario_6() -> None:
     )
 
     assert int(result.diagnostics.globalization_evaluations) == 4
+
+
+def test_bounded_least_squares_step_advances_supplied_adaptive_state() -> None:
     method = opt.BoundedLevenbergMarquardt()
     residual = opt.BoundedResidualFunction(
         lambda value: value - 2.0,
@@ -726,6 +777,9 @@ def test_best_in_class_nonlinear_optimization_scenario_6() -> None:
     assert int(small_state.iteration) == 1
     assert int(large_state.iteration) == 1
     assert not jnp.allclose(small_parameters, large_parameters)
+
+
+def test_barrier_sensitivity_initializes_at_combined_primal_dual_root() -> None:
     from phydrax._nonlinear_precision import NonlinearPrecisionPolicy
     from phydrax.optim._constrained_sensitivity import _sensitivity_system
 

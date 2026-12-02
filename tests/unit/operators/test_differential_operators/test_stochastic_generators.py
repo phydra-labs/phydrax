@@ -25,7 +25,7 @@ def _square_function(function: Any) -> Any:
     return domain.Function("x")(function)
 
 
-def test_stochastic_generators_scenario_1() -> None:
+def test_diffusion_covariance_accepts_rectangular_diffusion_and_covariance() -> None:
     diffusion = _square_function(
         lambda x: jnp.asarray([[1.0, x[0], -0.5], [2.0, 0.0, x[1]]])
     )
@@ -44,6 +44,9 @@ def test_stochastic_generators_scenario_1() -> None:
     assert from_diffusion.func(point).shape == (2, 2)
     assert jnp.allclose(from_diffusion.func(point), expected)
     assert jnp.allclose(from_covariance.func(point), jnp.trace(expected))
+
+
+def test_kolmogorov_generator_matches_quadratic_formula_and_vector_components() -> None:
     observable = _square_function(lambda x: x[0] ** 2 + 3.0 * x[1] ** 2)
     drift = _square_function(lambda x: jnp.asarray([0.4, -0.2]))
     diffusion = _square_function(lambda x: jnp.asarray([[1.0, 0.5], [0.0, 2.0]]))
@@ -78,6 +81,9 @@ def test_stochastic_generators_scenario_1() -> None:
     assert jnp.allclose(generator.func(point), expected)
     assert vector_generator.func(vector_point).shape == (2,)
     assert jnp.allclose(vector_generator.func(vector_point), vector_expected)
+
+
+def test_fokker_planck_uses_full_state_dependent_adjoint_and_time_dependence() -> None:
     density = _interval_function(lambda x: x[0] ** 4)
     state_dependent = phx.operators.fokker_planck_operator(
         density,
@@ -104,7 +110,7 @@ def test_stochastic_generators_scenario_1() -> None:
     )
 
 
-def test_stochastic_generators_scenario_2() -> None:
+def test_stratonovich_correction_handles_multiplicative_and_rectangular_noise() -> None:
     zero_drift = _interval_function(lambda x: jnp.asarray([0.0]))
     scalar_diffusion = _interval_function(lambda x: jnp.asarray([[1.5 * x[0]]]))
     point = jnp.asarray([0.4])
@@ -132,6 +138,9 @@ def test_stochastic_generators_scenario_2() -> None:
         + jnp.asarray([0.5 * vector_point[0], 2.0 * vector_point[1]]),
     )
     assert jnp.allclose(additive.func(vector_point), vector_drift.func(vector_point))
+
+
+def test_stratonovich_generators_equal_explicit_corrected_ito_forms() -> None:
     observable = _interval_function(lambda x: x[0] ** 3)
     density = _interval_function(lambda x: jnp.exp(-(x[0] ** 2)))
     drift = _interval_function(lambda x: jnp.asarray([0.2 * x[0]]))
@@ -166,6 +175,9 @@ def test_stochastic_generators_scenario_2() -> None:
 
     assert jnp.allclose(stratonovich_generator.func(point), ito_generator.func(point))
     assert jnp.allclose(stratonovich_adjoint.func(point), ito_adjoint.func(point))
+
+
+def test_stochastic_operator_contracts_reject_ambiguous_or_malformed_fields() -> None:
     observable = _interval_function(lambda x: x[0] ** 2)
     density = _interval_function(lambda x: jnp.asarray([x[0], x[0] ** 2]))
     drift = _interval_function(lambda x: jnp.asarray([0.0]))
@@ -188,6 +200,9 @@ def test_stochastic_generators_scenario_2() -> None:
             drift,
             diffusion=diffusion,
         ).func(point)
+
+
+def test_stochastic_trace_estimate_reports_replayable_probe_uncertainty() -> None:
     matrix = jnp.asarray([[1.4, 0.3, -0.2], [0.3, 0.8, 0.1], [-0.2, 0.1, 1.1]])
     state = jnp.asarray([0.2, -0.4, 0.7])
     observable = lambda x: jnp.asarray(
@@ -219,6 +234,9 @@ def test_stochastic_generators_scenario_2() -> None:
     assert jnp.array_equal(first.standard_error, replay.standard_error)
     assert jnp.all(jnp.abs(first.value - exact) <= 5.0 * first.standard_error + 1e-12)
     assert first.num_probes == 2048
+
+
+def test_factor_hvp_generator_matches_dense_contraction_componentwise() -> None:
     observable = _square_function(
         lambda x: jnp.asarray(
             [

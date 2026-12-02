@@ -22,7 +22,7 @@ from phydrax.rendering import (
 )
 
 
-def test_point_rendering_scenario_1() -> None:
+def test_noiseless_gaussian_raster_is_deterministic_and_flux_audited() -> None:
     geometry = ImagePlaneSupport((21, 25))
     rasterizer = GaussianRasterizer(6, cutoff=3.0)
     row_column = jnp.asarray([[10.25, 12.5], [4.0, 6.0]])
@@ -37,6 +37,9 @@ def test_point_rendering_scenario_1() -> None:
     assert jnp.allclose(first.evidence.deposited_flux, jnp.asarray([7.0, 0.0]))
     assert first.evidence.supported_count == 1
     assert first.successful
+
+
+def test_gaussian_raster_exposes_border_and_support_overflow() -> None:
     geometry = ImagePlaneSupport((12, 12))
     rasterizer = GaussianRasterizer(3, cutoff=3.0)
     result = rasterizer.render(
@@ -51,6 +54,9 @@ def test_point_rendering_scenario_1() -> None:
     assert result.evidence.overflow.tolist() == [False, True]
     assert result.evidence.status.tolist() == [RASTER_CLIPPED, RASTER_SUPPORT_OVERFLOW]
     assert not result.successful
+
+
+def test_tiled_gaussian_raster_matches_reference_and_reports_route_capacity() -> None:
     geometry = ImagePlaneSupport((21, 25))
     coordinates = jnp.asarray([[10.25, 12.5], [4.0, 6.0]])
     amplitude = jnp.asarray([7.0, 3.0])

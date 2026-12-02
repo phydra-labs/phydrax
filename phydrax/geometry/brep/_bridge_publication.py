@@ -290,6 +290,89 @@ def _transverse_curve(patch: BSplineSurfacePatch, end: int) -> BSplineCurve:
     )
 
 
+def _stage_bridge_transverse_edges(
+    builder: _Builder,
+    bridge: BSplineSurfacePatch,
+    region: SurfaceRegion,
+    corners: list[tuple[int, int]],
+) -> list[int]:
+    cross = []
+    for i in range(2):
+        curve = _transverse_curve(bridge, i)
+        pc = ExactLineCurve((Fraction(i), Fraction(0)), (Fraction(i), Fraction(1)))
+        if not exact_source_lift(curve, pc, region, 0.0, 1.0):
+            raise _Unresolved("bridge transverse boundary source lift was not proved")
+        for endpoint in range(2):
+            point = builder.vertex_exact_points[corners[endpoint][i]]
+            endpoint_point = exact_curve_parameter_point(curve, Fraction(endpoint))
+            if endpoint_point is None:
+                raise _Unresolved("exact bridge corner evaluation unavailable")
+            if endpoint_point != point:
+                raise _Refuse("bridge corner does not equal the source vertex")
+        vertices = (corners[0][i], corners[1][i])
+        edge_roots = tuple(
+            _transport_conic_endpoint(builder.vertex_roots[vertex], curve, endpoint)
+            for endpoint, vertex in enumerate(vertices)
+        )
+        coedge_roots = tuple(
+            _transport_conic_endpoint(builder.vertex_roots[vertex], pc, endpoint)
+            for endpoint, vertex in enumerate(vertices)
+        )
+        edge = builder.edge(
+            curve,
+            0.0,
+            1.0,
+            *vertices,
+            endpoint_roots=(edge_roots[0], edge_roots[1]),
+        )
+        cross.append(
+            builder.coedge(
+                edge,
+                1 if i else -1,
+                pc,
+                endpoint_roots=(coedge_roots[0], coedge_roots[1]),
+            )
+        )
+        if any(builder.vertex_roots[v] is not None for v in vertices):
+            lift = BRepCurveSurfaceLift(curve, bridge, pc, 0.0, 1.0, source_region=region)
+            _attach_lift(builder, vertices, lift)
+    return cross
+
+
+def _require_bridge_corner_incidence(
+    builder: _Builder,
+    bridge: BSplineSurfacePatch,
+    corners: list[tuple[int, int]],
+    coedges: tuple[int, ...],
+) -> None:
+    for vertex in (v for pair in corners for v in pair):
+        root = builder.vertex_roots[vertex]
+        if root is None:
+            continue
+        uses = []
+        for coedge in coedges:
+            edge = builder.coedge_edges[coedge]
+            for endpoint, edge_vertex in enumerate(builder.edge_vertices[edge]):
+                if edge_vertex == vertex:
+                    uses.append(
+                        (
+                            builder.pcurves[coedge],
+                            builder.coedge_endpoint_roots[coedge][endpoint],
+                        )
+                    )
+        if (
+            len(uses) != 2
+            or any(
+                root.source_endpoint_uv_box(bridge, curve, endpoint) is None
+                for curve, endpoint in uses
+            )
+            or not root.same_uv_endpoint(
+                bridge, uses[0][0], uses[0][1], uses[1][0], uses[1][1]
+            )
+        ):
+            raise _Unresolved("rooted bridge corner UV incidence was not proved")
+
+
 def publish_bridge(
     models: tuple[BRepModel, BRepModel],
     faces: tuple[BRepEntityId, BRepEntityId],
@@ -403,74 +486,10 @@ def publish_bridge(
             )
         if orientations[0] != orientations[1]:
             raise _Refuse("source face orientations are incompatible across the bridge")
-        cross = []
-        for i in range(2):
-            curve = _transverse_curve(bridge, i)
-            pc = ExactLineCurve((Fraction(i), Fraction(0)), (Fraction(i), Fraction(1)))
-            if not exact_source_lift(curve, pc, region, 0.0, 1.0):
-                raise _Unresolved("bridge transverse boundary source lift was not proved")
-            for endpoint in range(2):
-                point = builder.vertex_exact_points[corners[endpoint][i]]
-                endpoint_point = exact_curve_parameter_point(curve, Fraction(endpoint))
-                if endpoint_point is None:
-                    raise _Unresolved("exact bridge corner evaluation unavailable")
-                if endpoint_point != point:
-                    raise _Refuse("bridge corner does not equal the source vertex")
-            vertices = (corners[0][i], corners[1][i])
-            edge_roots = tuple(
-                _transport_conic_endpoint(builder.vertex_roots[vertex], curve, endpoint)
-                for endpoint, vertex in enumerate(vertices)
-            )
-            coedge_roots = tuple(
-                _transport_conic_endpoint(builder.vertex_roots[vertex], pc, endpoint)
-                for endpoint, vertex in enumerate(vertices)
-            )
-            edge = builder.edge(
-                curve,
-                0.0,
-                1.0,
-                *vertices,
-                endpoint_roots=(edge_roots[0], edge_roots[1]),
-            )
-            cross.append(
-                builder.coedge(
-                    edge,
-                    1 if i else -1,
-                    pc,
-                    endpoint_roots=(coedge_roots[0], coedge_roots[1]),
-                )
-            )
-            if any(builder.vertex_roots[v] is not None for v in vertices):
-                lift = BRepCurveSurfaceLift(
-                    curve, bridge, pc, 0.0, 1.0, source_region=region
-                )
-                _attach_lift(builder, vertices, lift)
-        for vertex in (v for pair in corners for v in pair):
-            root = builder.vertex_roots[vertex]
-            if root is None:
-                continue
-            uses = []
-            for coedge in (*bridge_edges, *cross):
-                edge = builder.coedge_edges[coedge]
-                for endpoint, edge_vertex in enumerate(builder.edge_vertices[edge]):
-                    if edge_vertex == vertex:
-                        uses.append(
-                            (
-                                builder.pcurves[coedge],
-                                builder.coedge_endpoint_roots[coedge][endpoint],
-                            )
-                        )
-            if (
-                len(uses) != 2
-                or any(
-                    root.source_endpoint_uv_box(bridge, curve, endpoint) is None
-                    for curve, endpoint in uses
-                )
-                or not root.same_uv_endpoint(
-                    bridge, uses[0][0], uses[0][1], uses[1][0], uses[1][1]
-                )
-            ):
-                raise _Unresolved("rooted bridge corner UV incidence was not proved")
+        cross = _stage_bridge_transverse_edges(builder, bridge, region, corners)
+        _require_bridge_corner_incidence(
+            builder, bridge, corners, (*bridge_edges, *cross)
+        )
         builder.face(
             bridge,
             ((0.0, 0.0), (1.0, 1.0)),

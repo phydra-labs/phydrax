@@ -139,10 +139,10 @@ class MechanicalLoadAction(StrictModule, NonTrainableState):
                 "The deformed-measure plan does not match the action quadrature layout."
             ) from error
         if measure_plan.kind == "surface":
-            assert measure_plan.reference_normal is not None
+            reference_normal = measure_plan._require_surface_normal()
             try:
                 jnp.broadcast_to(
-                    measure_plan.reference_normal,
+                    reference_normal,
                     quadrature_shape + (reference.shape[-1],),
                 )
             except ValueError as error:

@@ -1127,6 +1127,134 @@ def build_report(
     return report
 
 
+def _qualify_smooth_oracle_routes(
+    coarse_runtime: PreparedSmoothCompressibleD2V17SpatialDynamics,
+    fine_runtime: PreparedSmoothCompressibleD2V17SpatialDynamics,
+    resolution: int,
+    fine_resolution: int,
+    coarse_step_count: int,
+    fine_step_count: int,
+    /,
+) -> tuple[
+    SmoothCompressibleKineticState, SmoothCompressibleKineticState, dict[str, Any]
+]:
+    coarse_conserved = _primitive_conserved(
+        resolution, coarse_runtime.method.material, uniform=False
+    )
+    fine_conserved = _primitive_conserved(
+        fine_resolution, fine_runtime.method.material, uniform=False
+    )
+    coarse_initial, coarse_initialization = _initial_state(
+        coarse_runtime, coarse_conserved
+    )
+    fine_initial, fine_initialization = _initial_state(fine_runtime, fine_conserved)
+    coarse_oracle_final, coarse_oracle = _rollout_oracle(
+        coarse_runtime, coarse_initial, coarse_step_count
+    )
+    fine_oracle_final, fine_oracle = _rollout_oracle(
+        fine_runtime, fine_initial, fine_step_count
+    )
+    smooth_record = {
+        "amplitude_regime": "low",
+        "periodicity": "two-dimensional unit torus",
+        "coarse_initialization": coarse_initialization,
+        "fine_initialization": fine_initialization,
+        "reference_restriction": "2x2 conservative cell average",
+        "coarse_oracle": coarse_oracle,
+        "fine_oracle": fine_oracle,
+        "two_resolution_reference": _two_resolution_comparison(
+            coarse_runtime,
+            coarse_oracle_final,
+            fine_runtime,
+            fine_oracle_final,
+        ),
+    }
+    return coarse_initial, coarse_oracle_final, smooth_record
+
+
+def _qualify_learned_spatial_route(
+    artifact: LearnedEnergyEquilibriumArtifact | None,
+    learned_artifact_path: Path | None,
+    parent_payload: dict[str, Any],
+    coarse_runtime: PreparedSmoothCompressibleD2V17SpatialDynamics,
+    coarse_initial: SmoothCompressibleKineticState,
+    coarse_oracle_final: SmoothCompressibleKineticState,
+    coarse_step_count: int,
+    warmups_: int,
+    repetitions_: int,
+    /,
+) -> tuple[
+    dict[str, Any],
+    dict[str, Any],
+    PreparedLearnedEnergyEquilibriumBinding | None,
+    SmoothCompressibleKineticState,
+    str | None,
+]:
+    binding = None if artifact is None else artifact.binding
+    if artifact is None:
+        learned_record: dict[str, Any] = {
+            "requested": False,
+            "path": None,
+            "performed": False,
+            "reason": "no learned artifact supplied",
+            "artifact": None,
+            "coarse": None,
+            "comparison_to_oracle": None,
+        }
+        runtime_record: dict[str, Any] = {
+            "performed": False,
+            "paired": False,
+            "reason": "no learned artifact supplied",
+        }
+        checkpoint_binding = None
+        checkpoint_final = coarse_oracle_final
+        learned_artifact_id = None
+    else:
+        learned_final, learned_rollout = _rollout_learned(
+            coarse_runtime,
+            # ty: ignore[invalid-argument-type]
+            binding,
+            coarse_initial,
+            coarse_step_count,
+        )
+        learned_record = {
+            "requested": True,
+            "path": str(learned_artifact_path),
+            "performed": True,
+            "reason": None,
+            "artifact": _learned_artifact_record(
+                artifact,
+                parent_payload,
+                coarse_runtime,
+            ),
+            "coarse": learned_rollout,
+            "comparison_to_oracle": _learned_oracle_comparison(
+                coarse_runtime,
+                learned_final,
+                coarse_oracle_final,
+            ),
+        }
+        runtime_record = _paired_runtime(
+            coarse_runtime,
+            # ty: ignore[invalid-argument-type]
+            binding,
+            coarse_initial,
+            coarse_step_count,
+            warmups=warmups_,
+            repetitions=repetitions_,
+        )
+        checkpoint_binding = binding
+        checkpoint_final = learned_final
+        learned_artifact_id = artifact.artifact_id
+    return (
+        learned_record,
+        runtime_record,
+        checkpoint_binding,
+        checkpoint_final,
+        learned_artifact_id,
+    )
+
+
 def qualification_report(
     *,
     parent_stage_one_path: Path = DEFAULT_PARENT,
@@ -1185,93 +1313,31 @@ def qualification_report(
         "maximum_population_error": _state_maximum_error(uniform_final, uniform_initial),
     }
 
-    coarse_conserved = _primitive_conserved(
-        resolution, coarse_runtime.method.material, uniform=False
+    coarse_initial, coarse_oracle_final, smooth_record = _qualify_smooth_oracle_routes(
+        coarse_runtime,
+        fine_runtime,
+        resolution,
+        fine_resolution,
+        coarse_step_count,
+        fine_step_count,
     )
-    fine_conserved = _primitive_conserved(
-        fine_resolution, fine_runtime.method.material, uniform=False
+    (
+        learned_record,
+        runtime_record,
+        checkpoint_binding,
+        checkpoint_final,
+        learned_artifact_id,
+    ) = _qualify_learned_spatial_route(
+        artifact,
+        learned_artifact_path,
+        parent_payload,
+        coarse_runtime,
+        coarse_initial,
+        coarse_oracle_final,
+        coarse_step_count,
+        warmups_,
+        repetitions_,
     )
-    coarse_initial, coarse_initialization = _initial_state(
-        coarse_runtime, coarse_conserved
-    )
-    fine_initial, fine_initialization = _initial_state(fine_runtime, fine_conserved)
-    coarse_oracle_final, coarse_oracle = _rollout_oracle(
-        coarse_runtime, coarse_initial, coarse_step_count
-    )
-    fine_oracle_final, fine_oracle = _rollout_oracle(
-        fine_runtime, fine_initial, fine_step_count
-    )
-    smooth_record = {
-        "amplitude_regime": "low",
-        "periodicity": "two-dimensional unit torus",
-        "coarse_initialization": coarse_initialization,
-        "fine_initialization": fine_initialization,
-        "reference_restriction": "2x2 conservative cell average",
-        "coarse_oracle": coarse_oracle,
-        "fine_oracle": fine_oracle,
-        "two_resolution_reference": _two_resolution_comparison(
-            coarse_runtime,
-            coarse_oracle_final,
-            fine_runtime,
-            fine_oracle_final,
-        ),
-    }
-
-    if artifact is None:
-        learned_record: dict[str, Any] = {
-            "requested": False,
-            "path": None,
-            "performed": False,
-            "reason": "no learned artifact supplied",
-            "artifact": None,
-            "coarse": None,
-            "comparison_to_oracle": None,
-        }
-        runtime_record: dict[str, Any] = {
-            "performed": False,
-            "paired": False,
-            "reason": "no learned artifact supplied",
-        }
-        checkpoint_binding = None
-        checkpoint_final = coarse_oracle_final
-        learned_artifact_id = None
-    else:
-        learned_final, learned_rollout = _rollout_learned(
-            coarse_runtime,
-            # ty: ignore[invalid-argument-type]
-            binding,
-            coarse_initial,
-            coarse_step_count,
-        )
-        learned_record = {
-            "requested": True,
-            "path": str(learned_artifact_path),
-            "performed": True,
-            "reason": None,
-            "artifact": _learned_artifact_record(
-                artifact,
-                parent_payload,
-                coarse_runtime,
-            ),
-            "coarse": learned_rollout,
-            "comparison_to_oracle": _learned_oracle_comparison(
-                coarse_runtime,
-                learned_final,
-                coarse_oracle_final,
-            ),
-        }
-        runtime_record = _paired_runtime(
-            coarse_runtime,
-            # ty: ignore[invalid-argument-type]
-            binding,
-            coarse_initial,
-            coarse_step_count,
-            warmups=warmups_,
-            repetitions=repetitions_,
-        )
-        checkpoint_binding = binding
-        checkpoint_final = learned_final
-        learned_artifact_id = artifact.artifact_id
 
     checkpoint_record = _checkpoint_resume(
         coarse_runtime,

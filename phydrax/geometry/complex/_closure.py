@@ -26,9 +26,11 @@ from ..._strict import StrictModule
 from ...algebraic import SparsePolynomialSystem
 from ...algebraic._exact_integer import exact_integer_rank
 from ...linalg import (
+    DenseLinearOperator,
     FactorizationPolicy,
-    inverse as invert_matrix,
+    factorize,
     LinearDerivativeSolvePolicy,
+    RHSLayout,
 )
 from ...typing import checked, parse
 from ._hypersurface_patch import _minimum_hermitian_eigenvalue
@@ -133,38 +135,31 @@ def evaluate_calabi_yau_ricci(
     if not math.isfinite(maximum) or maximum < 0.0 or not math.isfinite(floor):
         raise ValueError("Ricci and positivity tolerances must be finite.")
     metric = jet.metric
+    if not metric.shape[0] or not metric.shape[-1]:
+        raise ValueError(
+            "Ricci evaluation requires nonempty sample and metric dimensions."
+        )
     hermitian = 0.5 * (metric + jnp.conj(jnp.swapaxes(metric, -1, -2)))
-    inverse_result = invert_matrix(
-        hermitian,
+    factorization = factorize(
+        DenseLinearOperator(hermitian),
         FactorizationPolicy(
             "lu",
             derivative_solve=LinearDerivativeSolvePolicy(route="primal-factors"),
         ),
     )
-    inverse = inverse_result.value
-    dimension = metric.shape[-1]
-    ricci_samples = []
-    for sample in range(metric.shape[0]):
-        entries = []
-        for holomorphic in range(dimension):
-            row = []
-            first = jet.holomorphic_derivative[sample, holomorphic]
-            for antiholomorphic in range(dimension):
-                second = jet.antiholomorphic_derivative[sample, antiholomorphic]
-                mixed = jet.mixed_derivative[
-                    sample,
-                    holomorphic,
-                    antiholomorphic,
-                ]
-                value = -jnp.trace(
-                    inverse[sample] @ mixed
-                    - inverse[sample] @ second @ inverse[sample] @ first
-                )
-                row.append(value)
-            entries.append(jnp.stack(tuple(row)))
-        ricci_samples.append(jnp.stack(tuple(entries)))
-    ricci = jnp.stack(tuple(ricci_samples))
-    scalars = jnp.real(ein.contract("sij,sji->s", inverse, ricci))
+
+    def raise_metric_index(matrices: Array, /) -> tuple[Array, Array]:
+        # Sample is the operator batch; all but the left matrix index are RHS axes.
+        rhs = jnp.moveaxis(matrices, -2, 1)
+        solved = factorization.solve(rhs, rhs_layout=RHSLayout(rhs.shape[2:]))
+        return jnp.moveaxis(jnp.asarray(solved.value), 1, -2), jnp.all(solved.successful)
+
+    first, first_success = raise_metric_index(jet.holomorphic_derivative)
+    second, second_success = raise_metric_index(jet.antiholomorphic_derivative)
+    mixed, mixed_success = raise_metric_index(jet.mixed_derivative)
+    ricci = -jnp.trace(mixed - second[:, None] @ first[:, :, None], axis1=-2, axis2=-1)
+    raised_ricci, ricci_success = raise_metric_index(ricci)
+    scalars = jnp.real(jnp.trace(raised_ricci, axis1=-2, axis2=-1))
     hermiticity = jnp.max(
         jnp.abs(metric - jnp.conj(jnp.swapaxes(metric, -1, -2))),
         axis=(-2, -1),
@@ -172,7 +167,10 @@ def evaluate_calabi_yau_ricci(
     minimum = _minimum_hermitian_eigenvalue(hermitian)
     norms = jnp.linalg.norm(ricci.reshape((ricci.shape[0], -1)), axis=-1)
     finite = (
-        jnp.all(inverse_result.successful)
+        first_success
+        & second_success
+        & mixed_success
+        & ricci_success
         & jnp.all(jnp.isfinite(ricci))
         & jnp.all(jnp.isfinite(scalars))
         & jnp.all(jnp.isfinite(norms))

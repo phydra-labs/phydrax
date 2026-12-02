@@ -19,9 +19,9 @@ import numpy.typing as npt
 from jax import Array
 from jax.typing import ArrayLike
 
+from .. import config
 from .._fingerprint import canonical_fingerprint
-from ..linalg._exact import solve_exact
-from ..linalg._exact_proof_resources import ExactProofResources
+from ..linalg._exact_proof_resources import ExactProofResourceError, ExactProofResources
 from ._exact_univariate import isolate_real_roots
 from ._system import SparsePolynomialSystem
 
@@ -37,6 +37,52 @@ type _MultiIndex = tuple[tuple[int, int], ...]
 type _IntervalTerm = tuple[int, _MultiIndex, Fraction]
 _ZERO_RANGE = (Fraction(0), Fraction(0))
 _UNIT_RANGE = (Fraction(1), Fraction(1))
+_PROOF_RESOURCES = ExactProofResources()
+
+
+def _require_binary64() -> None:
+    if not config.x64_enabled():
+        raise TypeError("Polynomial proof receipts require x64-enabled binary64 outputs.")
+
+
+def _proof_point(value: ArrayLike | Sequence[complex]) -> np.ndarray:
+    # A mixed Python sequence can lose an integer before NumPy infers its dtype.
+    original = (
+        np.asarray(value, dtype=np.object_)
+        if isinstance(value, Sequence)
+        else np.asarray(value)
+    )
+    complex_point = np.iscomplexobj(original)
+    if original.dtype.kind in "iuO":
+        for item in original.flat:
+            complex_point |= isinstance(item, (complex, np.complexfloating))
+            if isinstance(item, (bool, np.bool_)) or not isinstance(
+                item, (int, float, complex, np.number)
+            ):
+                raise TypeError(
+                    "Alpha-theory point requires real or complex coordinates."
+                )
+            if isinstance(item, (int, np.integer)):
+                integer = int(item)
+                magnitude = abs(integer)
+                if magnitude.bit_length() > 1024 or (
+                    magnitude
+                    and magnitude.bit_length()
+                    - ((magnitude & -magnitude).bit_length() - 1)
+                    > 53
+                ):
+                    raise ValueError(
+                        "Integral proof coordinate is not exactly representable in binary64."
+                    )
+            elif isinstance(item, np.inexact) and item.real.dtype.itemsize > 8:
+                raise TypeError(
+                    "Extended-precision proof coordinates cannot be narrowed."
+                )
+    elif original.dtype.kind not in "fc" or original.real.dtype.itemsize > 8:
+        raise TypeError(
+            "Alpha-theory point requires representable real or complex coordinates."
+        )
+    return np.asarray(original, dtype=np.complex128 if complex_point else np.float64)
 
 
 def _outward_float(value: Fraction, /, *, upward: bool) -> float:
@@ -55,7 +101,7 @@ def _outward_float(value: Fraction, /, *, upward: bool) -> float:
     return nearest
 
 
-def _root_upper(value: Fraction, degree: int, /) -> float:
+def _root_upper(value: Fraction, degree: int, resources: ExactProofResources, /) -> float:
     """Return a binary64 upper bound of ``value ** (1 / degree)`` for ``value >= 0``."""
     if value == 0:
         return 0.0
@@ -71,7 +117,18 @@ def _root_upper(value: Fraction, degree: int, /) -> float:
     # The estimate is verified exactly: ulp steps absorb the libm error, and
     # geometric steps end the rare shortfall of a large logarithm.
     steps = 0
-    while math.isfinite(bound) and Fraction(bound) ** degree < value:
+    while math.isfinite(bound):
+        rational = resources.fraction(Fraction(bound))
+        resources.require_bits(
+            degree
+            * max(rational.numerator.bit_length(), rational.denominator.bit_length())
+        )
+        if rational**degree >= value:
+            break
+        if steps >= 64:
+            raise ExactProofResourceError(
+                "Exact root rounding exceeded its refinement work bound."
+            )
         steps += 1
         bound = math.nextafter(
             bound if steps <= 8 else bound * (1.0 + 2.0**-40), math.inf
@@ -79,19 +136,27 @@ def _root_upper(value: Fraction, degree: int, /) -> float:
     return bound
 
 
-def _gaussian(value: complex, /) -> _Gaussian:
-    return Fraction(float(value.real)), Fraction(float(value.imag))
+def _gaussian(value: complex, resources: ExactProofResources, /) -> _Gaussian:
+    return resources.fraction(Fraction(value.real)), resources.fraction(
+        Fraction(value.imag)
+    )
 
 
-def _gaussian_product(left: _Gaussian, right: _Gaussian, /) -> _Gaussian:
+def _gaussian_product(
+    left: _Gaussian, right: _Gaussian, resources: ExactProofResources, /
+) -> _Gaussian:
+    mul_ = resources.multiply
     return (
-        left[0] * right[0] - left[1] * right[1],
-        left[0] * right[1] + left[1] * right[0],
+        resources.subtract(mul_(left[0], right[0]), mul_(left[1], right[1])),
+        resources.add(mul_(left[0], right[1]), mul_(left[1], right[0])),
     )
 
 
 def _point_derivatives(
-    system: SparsePolynomialSystem, point: tuple[_Gaussian, ...], /
+    system: SparsePolynomialSystem,
+    point: tuple[_Gaussian, ...],
+    resources: ExactProofResources,
+    /,
 ) -> dict[_MultiIndex, list[_Gaussian]]:
     """Exact partial derivatives ``∂^α f(point)`` for every nonvanishing ``α``.
 
@@ -105,7 +170,7 @@ def _point_derivatives(
     for variable, highest in enumerate(np.max(exponents, axis=0).tolist()):
         for _ in range(int(highest)):
             powers[variable].append(
-                _gaussian_product(powers[variable][-1], point[variable])
+                _gaussian_product(powers[variable][-1], point[variable], resources)
             )
     derivatives: dict[_MultiIndex, list[_Gaussian]] = {}
     for equation, exponent, coefficient in zip(
@@ -114,7 +179,7 @@ def _point_derivatives(
         np.asarray(system.coefficients).tolist(),
         strict=True,
     ):
-        scale = _gaussian(complex(coefficient))
+        scale = _gaussian(complex(coefficient), resources)
         active = [
             (variable, int(power)) for variable, power in enumerate(exponent) if power
         ]
@@ -123,17 +188,26 @@ def _point_derivatives(
             value = scale
             for (variable, power), order in zip(active, orders, strict=True):
                 weight *= math.perm(power, order)
-                value = _gaussian_product(value, powers[variable][power - order])
+                value = _gaussian_product(
+                    value, powers[variable][power - order], resources
+                )
             index = tuple(
                 (variable, order)
                 for (variable, _), order in zip(active, orders, strict=True)
                 if order
             )
-            entries = derivatives.setdefault(index, [zero] * support.equation_count)
+            entries = derivatives.get(index)
+            if entries is None:
+                entries = [zero] * support.equation_count
+                derivatives[index] = entries
             previous = entries[equation]
             entries[equation] = (
-                previous[0] + weight * value[0],
-                previous[1] + weight * value[1],
+                resources.add(
+                    previous[0], resources.multiply(Fraction(weight), value[0])
+                ),
+                resources.add(
+                    previous[1], resources.multiply(Fraction(weight), value[1])
+                ),
             )
     return derivatives
 
@@ -168,16 +242,19 @@ def _realified_system(
 
 
 def _exact_squared_norms(
-    matrix: list[list[Fraction]], right: list[list[Fraction]], /
+    matrix: list[list[Fraction]],
+    right: list[list[Fraction]],
+    resources: ExactProofResources,
+    /,
 ) -> list[Fraction] | None:
     """Exact ``||M^{-1} v||_2^2`` for each column ``v``; ``None`` if ``M`` is singular."""
     try:
-        solution = solve_exact(matrix, right, singular_error=_SingularJacobian)
+        solution = resources.solve(matrix, right, singular_error=_SingularJacobian)
     except _SingularJacobian:
         return None
     return [
-        sum((row[column] * row[column] for row in solution), Fraction(0))
-        for column in range(len(right[0]))
+        resources.matmul((column,), tuple((x,) for x in column), reserved_entries=0)[0][0]
+        for column in zip(*solution, strict=True)
     ]
 
 
@@ -287,8 +364,19 @@ def _alpha_threshold_power(power: int, /) -> tuple[Fraction, Fraction]:
     return rational, radical
 
 
-def _below_alpha_threshold_power(value: Fraction, power: int, /) -> bool:
+def _below_alpha_threshold_power(
+    value: Fraction, power: int, resources: ExactProofResources = _PROOF_RESOURCES, /
+) -> bool:
     """Decide ``value < alpha_0 ** power`` exactly in ``Q(sqrt 17)``."""
+    # The recurrence's unreduced coefficients grow by less than 8 bits per step.
+    # Include both products in the final squared comparison against the rational.
+    resources.require_bits(
+        4
+        * (
+            max(value.numerator.bit_length(), value.denominator.bit_length())
+            + 8 * (power + 1)
+        )
+    )
     rational, radical = _alpha_threshold_power(power)
     difference = rational - value
     # Sign of difference + radical * sqrt(17).
@@ -400,8 +488,11 @@ class SmaleAlphaCertificate:
 
 def smale_alpha_certificate(
     system: SparsePolynomialSystem,
-    point: ArrayLike,
+    point: ArrayLike | Sequence[complex],
     /,
+    *,
+    resources: ExactProofResources = _PROOF_RESOURCES,
+    maximum_operations: int = 10_000_000,
 ) -> SmaleAlphaCertificate:
     """Certify a square regular polynomial point with a conservative gamma bound.
 
@@ -418,7 +509,12 @@ def smale_alpha_certificate(
 
     if not isinstance(system, SparsePolynomialSystem):
         raise TypeError("system must be SparsePolynomialSystem.")
-    point_ = jnp.asarray(point)
+    _require_binary64()
+    if type(maximum_operations) is not int or maximum_operations < 1:
+        raise ValueError("maximum_operations must be a positive integer.")
+    resources.require_dimension(system.support.variable_count)
+    host_point = _proof_point(point)
+    point_ = jnp.asarray(host_point)
     if point_.shape != (system.support.variable_count,):
         raise ValueError("Alpha-theory point has the wrong variable dimension.")
     if system.support.equation_count != system.support.variable_count:
@@ -426,11 +522,13 @@ def smale_alpha_certificate(
     payload = {
         "kind": "smale-alpha-certificate",
         "system_id": system.system_id,
-        "point": np.asarray(point_).tolist(),
+        "coefficients": np.asarray(system.coefficients),
+        "equation_indices": np.asarray(system.support.equation_indices),
+        "exponents": np.asarray(system.support.exponents),
+        "point": host_point,
         "threshold": _SMALE_ALPHA_THRESHOLD,
     }
     certificate_id = canonical_fingerprint(payload)
-    host_point = np.asarray(point_)
     unbounded = jnp.asarray(math.inf, dtype=jnp.float64)
     if not (
         np.all(np.isfinite(host_point))
@@ -439,23 +537,24 @@ def smale_alpha_certificate(
         return SmaleAlphaCertificate(
             point_, unbounded, unbounded, unbounded, False, certificate_id
         )
-    matrix, right, higher = _smale_system(system, host_point)
+    _admit_smale_expansion(system, host_point, resources, maximum_operations)
+    matrix, right, higher = _smale_system(system, host_point, resources)
     # Binary64 bounds decide all but threshold-straddling points; the decision
     # is the exact one either way (see ``_filtered_alpha``).
     bounds = _float_squared_norms(matrix, right)
     filtered = None if bounds is None else _filtered_alpha(*bounds, higher)
     if filtered is not None:
         approximate, beta_squared_upper, gamma_uppers = filtered
-        beta = _float_root_upper(beta_squared_upper, 2)
+        beta = _float_root_upper(beta_squared_upper, 2, resources)
         gamma = max(
             (
-                _float_root_upper(bound, 2 * (order - 1))
+                _float_root_upper(bound, 2 * (order - 1), resources)
                 for order, bound in gamma_uppers.items()
             ),
             default=0.0,
         )
     else:
-        norms = _exact_alpha_norms(matrix, right, higher)
+        norms = _exact_alpha_norms(matrix, right, higher, resources)
         if norms is None:
             return SmaleAlphaCertificate(
                 point_, unbounded, unbounded, unbounded, False, certificate_id
@@ -465,14 +564,18 @@ def smale_alpha_certificate(
         # for every order k.
         approximate = all(
             _below_alpha_threshold_power(
-                beta_squared ** (order - 1) * bound, 2 * (order - 1)
+                resources.multiply(
+                    _range_power(beta_squared, order - 1, resources), bound
+                ),
+                2 * (order - 1),
+                resources,
             )
             for order, bound in gamma_powers.items()
         )
-        beta = _root_upper(beta_squared, 2)
+        beta = _root_upper(beta_squared, 2, resources)
         gamma = max(
             (
-                _root_upper(bound, 2 * (order - 1))
+                _root_upper(bound, 2 * (order - 1), resources)
                 for order, bound in gamma_powers.items()
             ),
             default=0.0,
@@ -482,7 +585,9 @@ def smale_alpha_certificate(
     elif math.isinf(beta) or math.isinf(gamma):
         alpha = math.inf
     else:
-        alpha = _outward_float(Fraction(beta) * Fraction(gamma), upward=True)
+        alpha = _outward_float(
+            resources.multiply(Fraction(beta), Fraction(gamma)), upward=True
+        )
     return SmaleAlphaCertificate(
         point_,
         jnp.asarray(beta, dtype=jnp.float64),
@@ -493,12 +598,59 @@ def smale_alpha_certificate(
     )
 
 
-def _float_root_upper(value: float, degree: int, /) -> float:
-    return _root_upper(Fraction(value), degree) if math.isfinite(value) else math.inf
+def _float_root_upper(
+    value: float, degree: int, resources: ExactProofResources, /
+) -> float:
+    return (
+        _root_upper(Fraction(value), degree, resources)
+        if math.isfinite(value)
+        else math.inf
+    )
+
+
+def _admit_smale_expansion(
+    system: SparsePolynomialSystem,
+    point: np.ndarray,
+    resources: ExactProofResources,
+    maximum_operations: int,
+    /,
+) -> None:
+    support = system.support
+    n = support.variable_count
+    # Plane doubling is needed only for represented complex data.
+    m = 2 * n if np.any(point.imag) or np.any(np.asarray(system.coefficients).imag) else n
+    resources.require_dimension(m)
+    resources.require_workspace(support.term_count * (n + 2))
+    visits = 0
+    highest = 0
+    for row in np.asarray(support.exponents):
+        size, degree = 1, 0
+        for exponent in row:
+            e = int(exponent)
+            if e < 0:
+                raise ValueError("Polynomial proof exponents must be nonnegative.")
+            degree += e
+            size *= e + 1
+            resources.require_workspace(size)
+        visits += size
+        highest = max(highest, degree)
+        # Raw permutations, factorial squares and threshold arithmetic below.
+        resources.require_bits(max(1, 2 * degree * max(1, degree.bit_length())))
+        resources.require_workspace(
+            (4 * n + 32 * m) * visits + 32 * m * m + 4 * n * (highest + 1)
+        )
+    work = 128 * (1 + visits) * (1 + n + highest + m * m) + 32 * m**3
+    if work > maximum_operations:
+        raise ExactProofResourceError(
+            f"Smale expansion work bound {work} exceeds {maximum_operations}."
+        )
 
 
 def _smale_system(
-    system: SparsePolynomialSystem, point: npt.NDArray[np.generic], /
+    system: SparsePolynomialSystem,
+    point: npt.NDArray[np.generic],
+    resources: ExactProofResources,
+    /,
 ) -> tuple[list[list[Fraction]], list[list[Fraction]], list[tuple[int, int]]]:
     """Exact real system for ``J z = f`` and ``J z = ∂^α f`` with ``|α| >= 2``.
 
@@ -508,18 +660,21 @@ def _smale_system(
     """
     size = system.support.variable_count
     derivatives = _point_derivatives(
-        system, tuple(_gaussian(complex(value)) for value in point.tolist())
+        system,
+        tuple(_gaussian(complex(value), resources) for value in point.tolist()),
+        resources,
     )
     zero = (Fraction(0), Fraction(0))
+    zero_column = [zero] * size
     jacobian = [
         [
-            derivatives.get(((variable, 1),), [zero] * size)[equation]
+            derivatives.get(((variable, 1),), zero_column)[equation]
             for variable in range(size)
         ]
         for equation in range(size)
     ]
     indices = [index for index in derivatives if sum(order for _, order in index) >= 2]
-    columns = [derivatives.get((), [zero] * size)] + [
+    columns = [derivatives.get((), zero_column)] + [
         derivatives[index] for index in indices
     ]
     higher = [
@@ -538,17 +693,22 @@ def _exact_alpha_norms(
     matrix: list[list[Fraction]],
     right: list[list[Fraction]],
     higher: list[tuple[int, int]],
+    resources: ExactProofResources,
     /,
 ) -> tuple[Fraction, dict[int, Fraction]] | None:
     """Return ``beta**2`` and ``gamma_k**(2(k-1))`` per order ``k >= 2`` exactly."""
-    squared = _exact_squared_norms(matrix, right)
+    squared = _exact_squared_norms(matrix, right, resources)
     if squared is None:
         return None
     frobenius: dict[int, Fraction] = {}
     for (order, multiplicity), norm in zip(higher, squared[1:], strict=True):
-        frobenius[order] = frobenius.get(order, Fraction(0)) + multiplicity * norm
+        frobenius[order] = resources.add(
+            frobenius.get(order, Fraction(0)),
+            resources.multiply(Fraction(multiplicity), norm),
+        )
     gamma_powers = {
-        order: total / math.factorial(order) ** 2 for order, total in frobenius.items()
+        order: resources.divide(total, Fraction(math.factorial(order) ** 2))
+        for order, total in frobenius.items()
     }
     return squared[0], gamma_powers
 
@@ -814,6 +974,7 @@ def krawczyk_certificate(
     without changing the scientific certificate identity.
     """
 
+    _require_binary64()
     center_ = np.asarray(center, dtype=np.float64)
     radius_ = np.asarray(radius, dtype=np.float64)
     if (
@@ -901,6 +1062,9 @@ def krawczyk_certificate(
     payload = {
         "kind": "krawczyk-certificate",
         "system_id": system.system_id,
+        "coefficients": coefficients,
+        "equation_indices": np.asarray(system.support.equation_indices),
+        "exponents": np.asarray(system.support.exponents),
         "center": center_.tolist(),
         "radius": radius_.tolist(),
     }

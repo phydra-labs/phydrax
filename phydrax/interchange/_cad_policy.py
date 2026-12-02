@@ -714,49 +714,10 @@ class CadImportResult(StrictModule):
                     f"CadImportResult.source_tolerance must be nonnegative; got {resolved_source_tolerance!r}"
                 )
         canonical_tolerances = _canonical_source_tolerances(source_tolerances)
-        if tolerance_evidence is not None:
-            from ._cad_certification import (
-                CadImportToleranceEvidence as _CadImportToleranceEvidence,
-            )
-
-            if not isinstance(tolerance_evidence, _CadImportToleranceEvidence):
-                raise TypeError(
-                    f"CadImportResult.tolerance_evidence must be CadImportToleranceEvidence or None; got {type(tolerance_evidence).__name__}"
-                )
-            if tolerance_evidence.model_id != model.model_id:
-                raise ValueError(
-                    f"CadImportResult.tolerance_evidence.model_id must match the imported model; got {tolerance_evidence.model_id!r}, expected={model.model_id!r}"
-                )
-        if healing_evidence is not None:
-            from ._healing._policy import BRepHealingEvidence as _BRepHealingEvidence
-
-            if not isinstance(healing_evidence, _BRepHealingEvidence):
-                raise TypeError(
-                    f"CadImportResult.healing_evidence must be BRepHealingEvidence or None; got {type(healing_evidence).__name__}"
-                )
-        for rep_label, rep_length, rep_angle in representation_units:
-            if not isinstance(rep_label, str) or not rep_label:
-                raise ValueError(
-                    "CadImportResult.representation_units labels must be nonempty strings."
-                )
-            positive_finite_float(
-                rep_length, f"CadImportResult.representation_units[{rep_label}].length"
-            )
-            positive_finite_float(
-                rep_angle, f"CadImportResult.representation_units[{rep_label}].angle"
-            )
-        mixed_lengths = len({row[1] for row in representation_units}) > 1
-        mixed_angles = len({row[2] for row in representation_units}) > 1
-        if not (mixed_lengths and np.isnan(source_length_unit_meters)):
-            positive_finite_float(
-                source_length_unit_meters,
-                "CadImportResult.source_length_unit_meters",
-            )
-        if not (mixed_angles and np.isnan(source_angle_unit_radians)):
-            positive_finite_float(
-                source_angle_unit_radians,
-                "CadImportResult.source_angle_unit_radians",
-            )
+        _validate_cad_import_proofs(model, tolerance_evidence, healing_evidence)
+        mixed_lengths, mixed_angles = _validate_cad_representation_units(
+            representation_units, source_length_unit_meters, source_angle_unit_radians
+        )
         self.model = model
         self.format = format
         self.schema = schema
@@ -1030,3 +991,61 @@ def length_factor(
 ) -> float:
     """Return the source-to-target length factor from a rational unit ratio."""
     return float(source_meters / contract.length_unit.scale_to_reference)
+
+
+def _validate_cad_import_proofs(
+    model: BRepModel,
+    tolerance_evidence: CadImportToleranceEvidence | None,
+    healing_evidence: BRepHealingEvidence | None,
+) -> None:
+    if tolerance_evidence is not None:
+        from ._cad_certification import (
+            CadImportToleranceEvidence as _CadImportToleranceEvidence,
+        )
+
+        if not isinstance(tolerance_evidence, _CadImportToleranceEvidence):
+            raise TypeError(
+                f"CadImportResult.tolerance_evidence must be CadImportToleranceEvidence or None; got {type(tolerance_evidence).__name__}"
+            )
+        if tolerance_evidence.model_id != model.model_id:
+            raise ValueError(
+                f"CadImportResult.tolerance_evidence.model_id must match the imported model; got {tolerance_evidence.model_id!r}, expected={model.model_id!r}"
+            )
+    if healing_evidence is not None:
+        from ._healing._policy import BRepHealingEvidence as _BRepHealingEvidence
+
+        if not isinstance(healing_evidence, _BRepHealingEvidence):
+            raise TypeError(
+                f"CadImportResult.healing_evidence must be BRepHealingEvidence or None; got {type(healing_evidence).__name__}"
+            )
+
+
+def _validate_cad_representation_units(
+    representation_units: tuple[tuple[str, float, float], ...],
+    source_length_unit_meters: float,
+    source_angle_unit_radians: float,
+) -> tuple[bool, bool]:
+    for rep_label, rep_length, rep_angle in representation_units:
+        if not isinstance(rep_label, str) or not rep_label:
+            raise ValueError(
+                "CadImportResult.representation_units labels must be nonempty strings."
+            )
+        positive_finite_float(
+            rep_length, f"CadImportResult.representation_units[{rep_label}].length"
+        )
+        positive_finite_float(
+            rep_angle, f"CadImportResult.representation_units[{rep_label}].angle"
+        )
+    mixed_lengths = len({row[1] for row in representation_units}) > 1
+    mixed_angles = len({row[2] for row in representation_units}) > 1
+    if not (mixed_lengths and np.isnan(source_length_unit_meters)):
+        positive_finite_float(
+            source_length_unit_meters,
+            "CadImportResult.source_length_unit_meters",
+        )
+    if not (mixed_angles and np.isnan(source_angle_unit_radians)):
+        positive_finite_float(
+            source_angle_unit_radians,
+            "CadImportResult.source_angle_unit_radians",
+        )
+    return mixed_lengths, mixed_angles

@@ -9,6 +9,7 @@ from typing import TypeAlias
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from jax import Array
 
 from ...._fingerprint import canonical_fingerprint
 from ...._strict import StrictModule
@@ -283,46 +284,18 @@ class PreparedGaussianErfDirectVortex3D(AbstractPreparedVortexVelocity):
             }
         )
 
-    def evaluate(
+    def _evaluate_chunks(
         self,
-        source: VortexSourceState,
-        target: VortexTargetState,
+        safe_position: Array,
+        safe_strength: Array,
+        safe_core: Array,
+        source_active_mask: Array,
+        safe_targets: Array,
+        self_indices: Array,
+        request: VortexFieldRequest,
         /,
-        *,
-        request: VortexFieldRequest = DEFAULT_VORTEX_FIELD_REQUEST,
-    ) -> VortexVelocityEvaluation:
-        source, target = validate_vortex_velocity_evaluation(
-            self.capabilities,
-            self.compatibility,
-            source,
-            target,
-            request,
-        )
-        safe_position = self.precision.compute(source.safe_positions())
-        safe_strength = self.precision.compute(source.safe_strength())
-        safe_core = self.precision.compute(source.safe_core_radius())
-        safe_targets = self.precision.compute(target.positions)
-        self_indices = (
-            -jnp.ones((self.target_capacity,), dtype=jnp.int32)
-            if target.source_indices is None
-            else target.source_indices
-        )
-        mapping_mode = "none" if target.source_indices is None else "explicit"
-        compute_dtype = jnp.result_type(
-            safe_position.dtype, safe_strength.dtype, safe_core.dtype, safe_targets.dtype
-        )
-        safe_position = safe_position.astype(compute_dtype)
-        safe_strength = safe_strength.astype(compute_dtype)
-        safe_core = safe_core.astype(compute_dtype)
-        safe_targets = safe_targets.astype(compute_dtype)
-        inputs_finite = (
-            jnp.all(jnp.isfinite(safe_position))
-            & jnp.all(jnp.isfinite(safe_strength))
-            & jnp.all(jnp.isfinite(safe_core))
-            & jnp.all(safe_core > 0.0)
-            & jnp.all(jnp.isfinite(safe_targets))
-        )
-
+    ) -> _AccumulationCarry:
+        """Reduce source chunks per target tile using the prepared precision."""
         padded_source_count = self.source_chunk_count * self.source_chunk_size
         source_padding = padded_source_count - self.source_capacity
         padded_target_count = self.target_chunk_count * self.target_chunk_size
@@ -333,7 +306,7 @@ class PreparedGaussianErfDirectVortex3D(AbstractPreparedVortexVelocity):
             safe_core, ((0, source_padding),), constant_values=1.0
         )
         source_valid = jnp.pad(
-            source.active_mask,
+            source_active_mask,
             ((0, source_padding),),
             constant_values=False,
         )
@@ -365,7 +338,7 @@ class PreparedGaussianErfDirectVortex3D(AbstractPreparedVortexVelocity):
             ),
         )
         accumulation_dtype = self.precision.accumulation(
-            jnp.zeros((), dtype=compute_dtype)
+            jnp.zeros((), dtype=safe_position.dtype)
         ).dtype
 
         def evaluate_target_chunk(target_chunk: _TargetChunk) -> _AccumulationCarry:
@@ -458,6 +431,71 @@ class PreparedGaussianErfDirectVortex3D(AbstractPreparedVortexVelocity):
         )
         vorticity_raw = self.precision.output(
             vorticity_chunks.reshape(padded_target_count, 3)[: self.target_capacity]
+        )
+        return (
+            velocity_raw,
+            gradient_raw,
+            vorticity_raw,
+            active_counts,
+            excluded_counts,
+            coincident_counts,
+        )
+
+    def evaluate(
+        self,
+        source: VortexSourceState,
+        target: VortexTargetState,
+        /,
+        *,
+        request: VortexFieldRequest = DEFAULT_VORTEX_FIELD_REQUEST,
+    ) -> VortexVelocityEvaluation:
+        source, target = validate_vortex_velocity_evaluation(
+            self.capabilities,
+            self.compatibility,
+            source,
+            target,
+            request,
+        )
+        safe_position = self.precision.compute(source.safe_positions())
+        safe_strength = self.precision.compute(source.safe_strength())
+        safe_core = self.precision.compute(source.safe_core_radius())
+        safe_targets = self.precision.compute(target.positions)
+        self_indices = (
+            -jnp.ones((self.target_capacity,), dtype=jnp.int32)
+            if target.source_indices is None
+            else target.source_indices
+        )
+        mapping_mode = "none" if target.source_indices is None else "explicit"
+        compute_dtype = jnp.result_type(
+            safe_position.dtype, safe_strength.dtype, safe_core.dtype, safe_targets.dtype
+        )
+        safe_position = safe_position.astype(compute_dtype)
+        safe_strength = safe_strength.astype(compute_dtype)
+        safe_core = safe_core.astype(compute_dtype)
+        safe_targets = safe_targets.astype(compute_dtype)
+        inputs_finite = (
+            jnp.all(jnp.isfinite(safe_position))
+            & jnp.all(jnp.isfinite(safe_strength))
+            & jnp.all(jnp.isfinite(safe_core))
+            & jnp.all(safe_core > 0.0)
+            & jnp.all(jnp.isfinite(safe_targets))
+        )
+
+        (
+            velocity_raw,
+            gradient_raw,
+            vorticity_raw,
+            active_counts,
+            excluded_counts,
+            coincident_counts,
+        ) = self._evaluate_chunks(
+            safe_position,
+            safe_strength,
+            safe_core,
+            source.active_mask,
+            safe_targets,
+            self_indices,
+            request,
         )
         outputs_finite = jnp.asarray(True)
         if request.velocity:

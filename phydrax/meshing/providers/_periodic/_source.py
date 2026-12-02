@@ -122,6 +122,80 @@ class _OwnerLocalPeriodicSourceRefresh(NamedTuple):
     exact_root_coordinates: tuple[tuple[int, tuple[Fraction, ...]], ...]
 
 
+def _represented_periodic_source_scopes(
+    domain: CellMesh,
+    cell_regions: ArrayLike | None,
+    site_weights: ArrayLike | None,
+    point_owner_ranks: ArrayLike | None,
+    dimension_banks: list[np.ndarray],
+    key_banks: list[tuple[tuple[str, tuple[str, ...]], ...]],
+    set_ids: list[str],
+    /,
+) -> tuple[int, str, np.ndarray | None]:
+    """Verify the represented quotient and bind its canonical region and scope rows."""
+    if site_weights is not None:
+        raise ValueError(
+            "site_weights require an authored PeriodicPointOrbits source, not a represented CellMesh."
+        )
+    if point_owner_ranks is not None:
+        raise ValueError(
+            "point_owner_ranks apply only to owner-local periodic point sources."
+        )
+    periodic = domain.periodic_topology
+    if not isinstance(periodic, PeriodicMeshTopology):
+        raise ValueError("A represented periodic source must carry PeriodicMeshTopology.")
+    periodic.require_lifted(domain.topology, domain.topology_id, domain.blocks)
+    periodic.require_coordinates(domain.coordinates)
+    dimension = domain.ambient_dimension
+    count = sum(block.cell_count for block in domain.blocks)
+    if cell_regions is None:
+        regions = None
+    else:
+        raw_regions = np.asarray(cell_regions)
+        if raw_regions.shape != (count,) or raw_regions.dtype.kind not in "iu":
+            raise ValueError(
+                "cell_regions must be one integer material ID per represented cell."
+            )
+        if raw_regions.size and (
+            np.any(raw_regions < 0) or np.any(raw_regions > np.iinfo(np.int32).max)
+        ):
+            raise ValueError("cell_regions must fit nonnegative int32 material IDs.")
+        regions = np.array(raw_regions, dtype=np.int32, copy=True)
+    domain_id = canonical_fingerprint(
+        {
+            "kind": "represented-periodic-mesh-source",
+            "mesh_id": domain.mesh_id,
+            "numeric_version": domain.numeric_version,
+            "mesh_topology": domain.topology_id,
+            "coordinates": array_tree_fingerprint(domain.coordinates),
+            "periodic_topology": periodic.periodic_topology_id,
+        }
+    )
+    for entity_dimension in range(4):
+        if entity_dimension <= domain.topological_dimension:
+            entity_set = domain.entity_set(entity_dimension)
+            identifiers = np.sort(np.asarray(entity_set.entity_ids, dtype=np.int64))
+            dimension_banks[entity_dimension] = np.array(identifiers, copy=True)
+            key_banks[entity_dimension] = tuple(
+                (
+                    f"mesh:{domain.mesh_id}:d{entity_dimension}:id:{int(identifier)}",
+                    (),
+                )
+                for identifier in identifiers.tolist()
+            )
+            set_ids[entity_dimension] = entity_set.entity_set_id
+        else:
+            set_ids[entity_dimension] = canonical_fingerprint(
+                {
+                    "kind": "empty-periodic-mesh-source-scope",
+                    "mesh_id": domain.mesh_id,
+                    "numeric_version": domain.numeric_version,
+                    "dimension": entity_dimension,
+                }
+            )
+    return dimension, domain_id, regions
+
+
 @final
 class NativePeriodicSource(StrictModule, NonTrainableState):
     """Bind periodic sites or a represented quotient mesh to owned source scopes."""
@@ -219,81 +293,16 @@ class NativePeriodicSource(StrictModule, NonTrainableState):
                 key_banks[dimension] = ((domain.cell.cell_id, ()),)
                 set_ids[dimension] = domain.cell.cell_id
             case CellMesh():
-                if site_weights is not None:
-                    raise ValueError(
-                        "site_weights require an authored PeriodicPointOrbits source, not a represented CellMesh."
-                    )
-                if point_owner_ranks is not None:
-                    raise ValueError(
-                        "point_owner_ranks apply only to owner-local periodic point sources."
-                    )
+                dimension, domain_id, regions = _represented_periodic_source_scopes(
+                    domain,
+                    cell_regions,
+                    site_weights,
+                    point_owner_ranks,
+                    dimension_banks,
+                    key_banks,
+                    set_ids,
+                )
                 weights = None
-                periodic = domain.periodic_topology
-                if not isinstance(periodic, PeriodicMeshTopology):
-                    raise ValueError(
-                        "A represented periodic source must carry PeriodicMeshTopology."
-                    )
-                periodic.require_lifted(
-                    domain.topology, domain.topology_id, domain.blocks
-                )
-                periodic.require_coordinates(domain.coordinates)
-                dimension = domain.ambient_dimension
-                count = sum(block.cell_count for block in domain.blocks)
-                if cell_regions is None:
-                    regions = None
-                else:
-                    raw_regions = np.asarray(cell_regions)
-                    if (
-                        raw_regions.shape != (count,)
-                        or raw_regions.dtype.kind not in "iu"
-                    ):
-                        raise ValueError(
-                            "cell_regions must be one integer material ID per represented cell."
-                        )
-                    if raw_regions.size and (
-                        np.any(raw_regions < 0)
-                        or np.any(raw_regions > np.iinfo(np.int32).max)
-                    ):
-                        raise ValueError(
-                            "cell_regions must fit nonnegative int32 material IDs."
-                        )
-                    regions = np.array(raw_regions, dtype=np.int32, copy=True)
-                domain_id = canonical_fingerprint(
-                    {
-                        "kind": "represented-periodic-mesh-source",
-                        "mesh_id": domain.mesh_id,
-                        "numeric_version": domain.numeric_version,
-                        "mesh_topology": domain.topology_id,
-                        "coordinates": array_tree_fingerprint(domain.coordinates),
-                        "periodic_topology": periodic.periodic_topology_id,
-                    }
-                )
-                for entity_dimension in range(4):
-                    if entity_dimension <= domain.topological_dimension:
-                        entity_set = domain.entity_set(entity_dimension)
-                        identifiers = np.sort(
-                            np.asarray(entity_set.entity_ids, dtype=np.int64)
-                        )
-                        dimension_banks[entity_dimension] = np.array(
-                            identifiers, copy=True
-                        )
-                        key_banks[entity_dimension] = tuple(
-                            (
-                                f"mesh:{domain.mesh_id}:d{entity_dimension}:id:{int(identifier)}",
-                                (),
-                            )
-                            for identifier in identifiers.tolist()
-                        )
-                        set_ids[entity_dimension] = entity_set.entity_set_id
-                    else:
-                        set_ids[entity_dimension] = canonical_fingerprint(
-                            {
-                                "kind": "empty-periodic-mesh-source-scope",
-                                "mesh_id": domain.mesh_id,
-                                "numeric_version": domain.numeric_version,
-                                "dimension": entity_dimension,
-                            }
-                        )
             case _:
                 raise TypeError("domain must be PeriodicPointOrbits or CellMesh.")
 

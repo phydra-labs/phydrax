@@ -19,7 +19,7 @@ from phydrax.finance.models._jump import (
 from phydrax.finance.models._rough import RoughBergomiModel
 
 
-def test_finance_models_scenario_1() -> None:
+def test_local_volatility_interpolation_and_invalid_variance_fail_closed() -> None:
     model = LocalVolatilityModel(
         jnp.array([0.5, 1.0]),
         jnp.array([-0.2, 0.2]),
@@ -32,6 +32,9 @@ def test_finance_models_scenario_1() -> None:
             jnp.array([-0.2, 0.2]),
             jnp.array([[0.02, 0.04], [0.04, -0.01]]),
         )
+
+
+def test_diffusion_and_rough_model_admissibility() -> None:
     with pytest.raises((ValueError, eqx.EquinoxRuntimeError), match="Heston"):
         HestonModel(1.0, 0.01, 1.0, -0.5, 0.01)
     sabr = SABRModel(0.2, 0.5, 0.4, -0.2)
@@ -46,6 +49,9 @@ def test_finance_models_scenario_1() -> None:
     weights = rough.kernel_weights(0.01, 8)
     assert jnp.all(weights > 0.0)
     assert jnp.all(jnp.diff(weights) < 0.0)
+
+
+def test_jump_characteristic_exponents_normalize_and_moment_checks_fail_closed() -> None:
     models = (
         MertonJumpDiffusionModel(0.2, 0.5, -0.1, 0.2),
         KouJumpDiffusionModel(0.2, 0.5, 0.4, 3.0, 4.0),

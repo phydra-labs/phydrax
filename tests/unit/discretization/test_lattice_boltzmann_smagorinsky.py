@@ -59,7 +59,9 @@ def _collide(
     )
 
 
-def test_lattice_boltzmann_smagorinsky_scenario_1() -> None:
+def test_nonzero_smagorinsky_uses_local_nonequilibrium_stress_and_reports_evidence() -> (
+    None
+):
     lattice, precision, density, velocity, equilibrium, populations = (
         _nonequilibrium_state()
     )
@@ -113,6 +115,9 @@ def test_lattice_boltzmann_smagorinsky_scenario_1() -> None:
     np.testing.assert_allclose(new_mass, old_mass, rtol=0.0, atol=5.0e-16)
     np.testing.assert_allclose(new_momentum, old_momentum, rtol=0.0, atol=5.0e-16)
     assert float(evidence.conserved_moment_defect) <= 5.0e-16
+
+
+def test_zero_coefficient_parity_equilibrium_limit_and_monotonic_response() -> None:
     lattice, precision, density, velocity, equilibrium, populations = (
         _nonequilibrium_state()
     )
@@ -165,6 +170,9 @@ def test_lattice_boltzmann_smagorinsky_scenario_1() -> None:
     assert float(higher.effective_kinematic_viscosity) > float(
         lower.effective_kinematic_viscosity
     )
+
+
+def test_smagorinsky_rejects_invalid_coefficient_and_relaxation_rate() -> None:
     for coefficient in (-0.1, np.nan, np.inf):
         with pytest.raises(ValueError, match="finite and nonnegative"):
             SmagorinskyCollisionPlan(coefficient)
@@ -179,6 +187,9 @@ def test_lattice_boltzmann_smagorinsky_scenario_1() -> None:
                 0.16, populations, density, velocity, lattice, precision, rate
             )
             jax.block_until_ready(result.populations)
+
+
+def test_smagorinsky_decaying_shear_qualification_is_observable_and_scoped() -> None:
     record = qualification(
         resolution=12,
         steps=8,

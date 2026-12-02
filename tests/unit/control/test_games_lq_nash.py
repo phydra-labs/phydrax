@@ -85,7 +85,9 @@ def _terminal_cost(values: Any, player: Any, state: Any) -> Any:
     )
 
 
-def test_games_lq_nash_scenario_1() -> None:
+def test_player_control_partition_round_trips_leading_axes_and_rejects_invalid_data() -> (
+    None
+):
     partition = PlayerControlPartition(("pursuer", "evader"), (2, 1))
     controls = jnp.arange(24.0).reshape(2, 4, 3)
     pursuer, evader = partition.split_controls(controls)
@@ -114,6 +116,9 @@ def test_games_lq_nash_scenario_1() -> None:
         partition.split_controls(jnp.zeros((2,)))
     with pytest.raises(ValueError, match="share leading axes"):
         partition.join_controls((jnp.zeros((2, 2)), jnp.zeros((3, 1))))
+
+
+def test_player_permutation_preserves_physical_policy_and_permutes_values() -> None:
     values = _rational_game()
     baseline = _solve_rational()
     control_permutation = jnp.asarray([1, 0])
@@ -156,6 +161,11 @@ def test_games_lq_nash_scenario_1() -> None:
     )
     np.testing.assert_allclose(permuted.values[1].matrices, baseline.values[0].matrices)
     np.testing.assert_allclose(permuted.values[0].matrices, baseline.values[1].matrices)
+
+
+def test_rational_affine_two_player_game_matches_closed_form_feedback_and_values() -> (
+    None
+):
     result = _solve_rational()
 
     assert bool(result.valid)
@@ -194,6 +204,9 @@ def test_games_lq_nash_scenario_1() -> None:
     assert result.diagnostics.linear_backend == "jax-dense"
     assert result.diagnostics.maximum_stationarity_residual < 1e-13
     assert result.diagnostics.maximum_bellman_residual < 1e-13
+
+
+def test_one_player_game_matches_finite_horizon_lqr_on_shared_affine_domain() -> None:
     horizon = 3
     time_grid = phx.dynamics.TimeGrid(
         jnp.arange(horizon + 1, dtype="float64"),
@@ -463,7 +476,7 @@ def test_multistage_policy_satisfies_unilateral_bellman_conditions_and_rolls_out
         )
 
 
-def test_games_lq_nash_scenario_2() -> None:
+def test_jitted_mixed_cases_report_independent_numeric_failures() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     time_grid = phx.dynamics.TimeGrid(jnp.asarray([0.0, 1.0]), time_id="mixed-cases")
     cases = 5
@@ -513,6 +526,9 @@ def test_games_lq_nash_scenario_2() -> None:
         time_grid=time_grid,
     )
     np.testing.assert_allclose(result.feedback_gain[0], valid.feedback_gain)
+
+
+def test_rank_cutoff_and_condition_limit_are_distinct_from_lu_success() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     time_grid = phx.dynamics.TimeGrid(jnp.asarray([0.0, 1.0]), time_id="rank-policy")
     delta = 2.0**-20
@@ -574,6 +590,9 @@ def test_games_lq_nash_scenario_2() -> None:
     np.testing.assert_allclose(
         accepted.diagnostics.coupled_condition_numbers, [1.0 / delta]
     )
+
+
+def test_structural_validation_rejects_shape_dtype_grid_and_tolerance_errors() -> None:
     values = _rational_game()
     required = (
         values["dynamics_matrices"],
@@ -624,7 +643,7 @@ def test_games_lq_nash_scenario_2() -> None:
         )
 
 
-def test_games_lq_nash_scenario_3() -> None:
+def test_reverse_failures_preserve_causal_stage_and_terminal_index() -> None:
     partition = PlayerControlPartition(("left", "right"), (1, 1))
     time_grid = phx.dynamics.TimeGrid(
         jnp.asarray([0.0, 1.0, 2.0]),
@@ -683,6 +702,9 @@ def test_games_lq_nash_scenario_3() -> None:
         LQFeedbackNashStatus.DEPENDENCY_FAILED
     )
     assert not bool(terminal_failure.diagnostics.diagnostic_available[0])
+
+
+def test_public_surface_is_namespaced_under_control_games() -> None:
     expected = {
         "FiniteHorizonLQFeedbackNashDiagnostics",
         "FiniteHorizonLQFeedbackNashResult",

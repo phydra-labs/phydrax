@@ -25,6 +25,7 @@ from ..nonlinear import (
     NonlinearSystemProblem,
     NonlinearTermination,
     prepare_nonlinear,
+    PreparedNonlinearSolve,
     refresh_nonlinear,
 )
 from ..typing import checked
@@ -63,14 +64,16 @@ class GeneralizedAlphaMethod(StrictModule, NonTrainableState):
     ) -> None:
         explicit = (alpha_m, alpha_f, beta, gamma)
         if any(value is not None for value in explicit):
-            if spectral_radius is not None or any(value is None for value in explicit):
+            if (
+                spectral_radius is not None
+                or alpha_m is None
+                or alpha_f is None
+                or beta is None
+                or gamma is None
+            ):
                 raise ValueError(
                     "Explicit generalized-alpha parameters require spectral_radius=None and all four coefficients."
                 )
-            assert alpha_m is not None
-            assert alpha_f is not None
-            assert beta is not None
-            assert gamma is not None
             am = float(alpha_m)
             af = float(alpha_f)
             beta_ = float(beta)
@@ -380,76 +383,18 @@ def solve_generalized_alpha(
         precision=nonlinear_precision,
     )
 
-    def advance(
-        carry: _AlphaCarry, values: tuple[Array, Array]
-    ) -> tuple[_AlphaCarry, _AlphaStepOutput]:
-        configuration, velocity, acceleration, prior_valid = carry
-        target_time, step_size = values
-        arguments = _GeneralizedAlphaArguments(
-            target_time,
-            step_size,
-            configuration,
-            velocity,
-            acceleration,
-            runtime_args,
-        )
-
-        def solve_step(_: None) -> _AlphaStepOutput:
-            refreshed = refresh_nonlinear(
-                stage_prepared,
-                stage_problem,
-                acceleration,
-                args=arguments,
-            )
-            result = implicit_root_result(refreshed)
-            next_acceleration = jnp.asarray(result.state)
-            next_configuration, next_velocity, *_kinematics = stage_residual.kinematics(
-                next_acceleration, arguments
-            )
-            residual = precision_.residual(stage_residual(next_acceleration, arguments))
-            residual_norm = precision_.decision(
-                jnp.sqrt(jnp.mean(jnp.abs(precision_.accumulation(residual)) ** 2))
-            )
-            finite = (
-                jnp.all(jnp.isfinite(next_configuration))
-                & jnp.all(jnp.isfinite(next_velocity))
-                & jnp.all(jnp.isfinite(next_acceleration))
-                & jnp.isfinite(residual_norm)
-            )
-            valid = (result.status == int(NonlinearStatus.SUCCESS)) & finite
-            return (
-                next_configuration,
-                next_velocity,
-                next_acceleration,
-                valid,
-                residual_norm,
-                result.diagnostics.iterations,
-            )
-
-        def skip_step(_: None) -> _AlphaStepOutput:
-            nan = jnp.full_like(configuration, jnp.nan)
-            return (
-                nan,
-                nan,
-                nan,
-                jnp.asarray(False),
-                jnp.asarray(jnp.inf, dtype=configuration.real.dtype),
-                jnp.asarray(0, dtype=jnp.int32),
-            )
-
-        output = lax.cond(prior_valid, solve_step, skip_step, operand=None)
-        q, v, a, valid, *_ = output
-        return (q, v, a, valid), output
-
-    _, outputs = lax.scan(
-        advance,
+    outputs = _scan_generalized_alpha(
+        stage_prepared,
+        stage_problem,
+        stage_residual,
         (
             problem.initial_configuration,
             problem.initial_velocity,
             initial_acceleration,
             initial_valid,
         ),
-        (time_grid.times[1:], time_grid.durations),
+        time_grid,
+        runtime_args,
     )
     step_q, step_v, step_a, step_valid, residuals, iterations = outputs
     initial_residual = precision_.residual(
@@ -495,6 +440,87 @@ def solve_generalized_alpha(
         problem_id=problem.problem_id,
         time_id=time_grid.time_id,
     )
+
+
+def _scan_generalized_alpha(
+    stage_prepared: PreparedNonlinearSolve,
+    stage_problem: NonlinearSystemProblem,
+    stage_residual: _GeneralizedAlphaResidual,
+    initial: _AlphaCarry,
+    time_grid: TimeGrid,
+    runtime_args: Any,
+    /,
+) -> _AlphaStepOutput:
+    """Advance prepared stages; hold numerical failure across later nodes."""
+    precision = stage_residual.precision
+
+    def advance(
+        carry: _AlphaCarry, values: tuple[Array, Array]
+    ) -> tuple[_AlphaCarry, _AlphaStepOutput]:
+        configuration, velocity, acceleration, prior_valid = carry
+        target_time, step_size = values
+        arguments = _GeneralizedAlphaArguments(
+            target_time,
+            step_size,
+            configuration,
+            velocity,
+            acceleration,
+            runtime_args,
+        )
+
+        def solve_step(_: None) -> _AlphaStepOutput:
+            refreshed = refresh_nonlinear(
+                stage_prepared,
+                stage_problem,
+                acceleration,
+                args=arguments,
+            )
+            result = implicit_root_result(refreshed)
+            next_acceleration = jnp.asarray(result.state)
+            next_configuration, next_velocity, *_kinematics = stage_residual.kinematics(
+                next_acceleration, arguments
+            )
+            residual = precision.residual(stage_residual(next_acceleration, arguments))
+            residual_norm = precision.decision(
+                jnp.sqrt(jnp.mean(jnp.abs(precision.accumulation(residual)) ** 2))
+            )
+            finite = (
+                jnp.all(jnp.isfinite(next_configuration))
+                & jnp.all(jnp.isfinite(next_velocity))
+                & jnp.all(jnp.isfinite(next_acceleration))
+                & jnp.isfinite(residual_norm)
+            )
+            valid = (result.status == int(NonlinearStatus.SUCCESS)) & finite
+            return (
+                next_configuration,
+                next_velocity,
+                next_acceleration,
+                valid,
+                residual_norm,
+                result.diagnostics.iterations,
+            )
+
+        def skip_step(_: None) -> _AlphaStepOutput:
+            nan = jnp.full_like(configuration, jnp.nan)
+            return (
+                nan,
+                nan,
+                nan,
+                jnp.asarray(False),
+                jnp.asarray(jnp.inf, dtype=configuration.real.dtype),
+                jnp.asarray(0, dtype=jnp.int32),
+            )
+
+        output = lax.cond(prior_valid, solve_step, skip_step, operand=None)
+        q, v, a, valid, *_ = output
+        return (q, v, a, valid), output
+
+    _, outputs = lax.scan(
+        advance,
+        initial,
+        (time_grid.times[1:], time_grid.durations),
+    )
+    return outputs
 
 
 __all__ = [

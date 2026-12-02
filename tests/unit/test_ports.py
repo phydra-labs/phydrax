@@ -79,7 +79,7 @@ def _bind(
     return resolve_port_mapping(model, owner, PortMapping(**mapping))
 
 
-def test_ports_scenario_1() -> None:
+def test_explicit_mapping_binds_fully_declared_ports() -> None:
     position, time, velocity = _position(), _time(), _velocity()
     evidence = _bind((position, time), (position, time), (velocity,), (velocity,))
 
@@ -100,6 +100,9 @@ def test_ports_scenario_1() -> None:
     assert velocity_only.frames_verified
     assert velocity_only.normalizations_verified
     assert velocity_only.spaces_verified
+
+
+def test_owner_may_offer_unused_ports_but_model_ports_must_all_bind() -> None:
     position, time, velocity = _position(), _time(), _velocity()
     evidence = _bind(
         (time,),
@@ -146,6 +149,9 @@ def test_ports_scenario_1() -> None:
             inputs=[(time.port_id, time.port_id)],
             outputs=[(velocity.port_id, time.port_id)],
         )
+
+
+def test_mappings_reject_duplicate_bindings() -> None:
     position, time = _position(), _time()
     with pytest.raises(ValueError, match="model port more than once"):
         PortMapping(
@@ -165,7 +171,7 @@ def test_ports_scenario_1() -> None:
     )
 
 
-def test_ports_scenario_2() -> None:
+def test_port_binding_refuses_semantic_mismatch() -> None:
     mismatches: tuple[tuple[str, ValuePort], ...] = (
         (
             "semantic_id",
@@ -194,6 +200,9 @@ def test_ports_scenario_2() -> None:
             match=rf"output port pair 'fluid.velocity'.*{aspect}",
         ):
             _bind((time,), (time,), (velocity,), (owner,))
+
+
+def test_port_binding_reports_unverified_dimension_and_fingerprint() -> None:
     time, velocity = _time(), _velocity()
     undeclared_owner = _velocity(dimensions=None)
     evidence = _bind((time,), (time,), (velocity,), (undeclared_owner,))
@@ -214,6 +223,8 @@ def test_ports_scenario_2() -> None:
     relaxed = _bind((_time(),), (_time(),), (_velocity(),), (_velocity(frame_id=None),))
     assert relaxed.binding_fingerprint != first.binding_fingerprint
 
+
+def test_port_payload_round_trip_preserves_identity_and_rejects_tampering() -> None:
     ports = ModelPorts(inputs=(_position(), _time()), outputs=(_velocity(),))
     swapped = ModelPorts(inputs=(_time(), _position()), outputs=(_velocity(),))
     assert ports.ports_id != swapped.ports_id

@@ -41,7 +41,7 @@ def _compiled(cells: Any = 16) -> Any:
     return phx.equations.compile_conservation_problem(problem, discretization, method)
 
 
-def test_finite_volume_distributed_scenario_1() -> None:
+def test_named_sharding_plan_validates_local_extent_and_shards_state() -> None:
     plan = phx.discretization.FiniteVolumeDecompositionPlan(
         (16,), (1,), ("x",), halo_width=2
     )
@@ -51,6 +51,9 @@ def test_finite_volume_distributed_scenario_1() -> None:
     assert prepared.local_shape == (16,)
     assert prepared.report.device_count == 1
     assert state.sharding == prepared.cell_sharding
+
+
+def test_distributed_residual_matches_local_residual_on_one_device() -> None:
     compiled = _compiled()
     decomposition = phx.discretization.FiniteVolumeDecompositionPlan(
         (16,), (1,), ("x",), halo_width=1
@@ -62,6 +65,9 @@ def test_finite_volume_distributed_scenario_1() -> None:
     local = compiled(0.0, state)
 
     np.testing.assert_allclose(distributed, local, rtol=1e-12, atol=1e-12)
+
+
+def test_periodic_halo_on_sharded_state_has_expected_wrapped_layers() -> None:
     decomposition = phx.discretization.FiniteVolumeDecompositionPlan(
         (8,), (1,), ("x",), halo_width=2
     ).prepare((jax.devices()[0],))
@@ -132,7 +138,14 @@ def test_decomposition_halo_mode_selection_and_plan_id() -> None:
 def _assert_multidevice_shard_map_parity() -> None:
     devices = jax.devices()
     assert len(devices) >= 4
+    _assert_viscous_1d_shard_map_parity(devices)
+    _assert_cartesian_and_mapped_2d_shard_map_parity(devices)
+    _assert_nonuniform_and_mixed_precision_shard_map_parity(devices)
+    _assert_degenerate_pole_shard_map_parity(devices)
+    _assert_cellwise_les_resolves_gspmd(devices)
 
+
+def _assert_viscous_1d_shard_map_parity(devices: list[jax.Device]) -> None:
     # 1D 2-device periodic and bounded MUSCL + HLLC + viscous parity
     for periodic in (True, False):
         grid_1d = phx.discretization.TensorGridPlan(
@@ -201,6 +214,8 @@ def _assert_multidevice_shard_map_parity() -> None:
         np.testing.assert_allclose(got_1d, expected_1d, rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(got_jit_1d, expected_1d, rtol=1e-11, atol=1e-11)
 
+
+def _assert_cartesian_and_mapped_2d_shard_map_parity(devices: list[jax.Device]) -> None:
     # 2D 4-device (2x2) periodic + all 3 viscous schemes + gspmd parity
     grid_2d = phx.discretization.TensorGridPlan(
         (
@@ -269,6 +284,14 @@ def _assert_multidevice_shard_map_parity() -> None:
         )
         np.testing.assert_allclose(got_2d, expected_2d, rtol=1e-11, atol=1e-11)
         np.testing.assert_allclose(got_gspmd, expected_2d, rtol=1e-11, atol=1e-11)
+
+    # BUG-6: cell-shaped transport_args inside SpalartAllmarasArguments and cell-shaped system leaves route to gspmd
+    sa_cell_args = phx.equations.SpalartAllmarasArguments(
+        jnp.ones((8, 8)), {"cell_field": jnp.ones((8, 8))}
+    )
+    assert decomp_2d.resolved_halo_mode(dynamics_2d, sa_cell_args) == "gspmd"
+    sa_scalar_args = phx.equations.SpalartAllmarasArguments(jnp.ones((8, 8)), None)
+    assert decomp_2d.resolved_halo_mode(dynamics_2d, sa_scalar_args) == "shard-map"
 
     # 2D 4-device (2x2) bounded warped mapped mesh + wall boundary + Roe + diamond viscous
     grid_mapped = phx.discretization.TensorGridPlan(
@@ -350,6 +373,10 @@ def _assert_multidevice_shard_map_parity() -> None:
     )
     np.testing.assert_allclose(got_mapped, expected_mapped, rtol=1e-11, atol=1e-11)
 
+
+def _assert_nonuniform_and_mixed_precision_shard_map_parity(
+    devices: list[jax.Device],
+) -> None:
     # BUG-1: Nonuniform stretched Cartesian grid (spacing_mode="physical") conservation + parity on 2 devices
     edges_12 = jnp.asarray(
         (
@@ -425,6 +452,56 @@ def _assert_multidevice_shard_map_parity() -> None:
         atol=1e-13,
     )
 
+    # QUALITY-3: mixed-precision (float32 storage, float64 compute) shard-map matches single-device bit-for-bit
+    mixed_prec = phx.discretization.FiniteVolumePrecisionPolicy(
+        jnp.float32,
+        reconstruction_dtype=jnp.float64,
+        flux_dtype=jnp.float64,
+        reduction_dtype=jnp.float64,
+    )
+    mixed_dyn = phx.discretization.PreparedFiniteVolumeDynamics(
+        euler_1d,
+        nu_disc,
+        nu_method,
+        phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
+        precision=mixed_prec,
+    )
+    mixed_state = nu_state.astype(jnp.float32)
+    mixed_expected = mixed_dyn(jnp.asarray(0.0, dtype=jnp.float32), mixed_state)
+    mixed_got = nu_decomp.residual(
+        mixed_dyn,
+        jnp.asarray(0.0, dtype=jnp.float32),
+        nu_decomp.shard_state(mixed_state),
+    )
+    assert mixed_got.dtype == jnp.float32
+    np.testing.assert_allclose(mixed_got, mixed_expected, rtol=0.0, atol=0.0)
+
+    # Also verify float32 reconstruction + float64 flux/reduction matches within float32 rounding tolerance
+    mixed_f32_recon = phx.discretization.FiniteVolumePrecisionPolicy(
+        jnp.float32,
+        flux_dtype=jnp.float64,
+        reduction_dtype=jnp.float64,
+    )
+    mixed_dyn_f32 = phx.discretization.PreparedFiniteVolumeDynamics(
+        euler_1d,
+        nu_disc,
+        nu_method,
+        phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
+        precision=mixed_f32_recon,
+    )
+    np.testing.assert_allclose(
+        nu_decomp.residual(
+            mixed_dyn_f32,
+            jnp.asarray(0.0, dtype=jnp.float32),
+            nu_decomp.shard_state(mixed_state),
+        ),
+        mixed_dyn_f32(jnp.asarray(0.0, dtype=jnp.float32), mixed_state),
+        rtol=1e-4,
+        atol=1e-5,
+    )
+
+
+def _assert_degenerate_pole_shard_map_parity(devices: list[jax.Device]) -> None:
     # BUG-3: Degenerate pole boundary on 2 devices with CharacteristicOutflowBoundary
     pole_grid = phx.discretization.TensorGridPlan(
         (
@@ -484,14 +561,8 @@ def _assert_multidevice_shard_map_parity() -> None:
         pole_got, pole_compiled(jnp.asarray(0.0), pole_state), rtol=1e-12, atol=1e-12
     )
 
-    # BUG-6: cell-shaped transport_args inside SpalartAllmarasArguments and cell-shaped system leaves route to gspmd
-    sa_cell_args = phx.equations.SpalartAllmarasArguments(
-        jnp.ones((8, 8)), {"cell_field": jnp.ones((8, 8))}
-    )
-    assert decomp_2d.resolved_halo_mode(dynamics_2d, sa_cell_args) == "gspmd"
-    sa_scalar_args = phx.equations.SpalartAllmarasArguments(jnp.ones((8, 8)), None)
-    assert decomp_2d.resolved_halo_mode(dynamics_2d, sa_scalar_args) == "shard-map"
 
+def _assert_cellwise_les_resolves_gspmd(devices: list[jax.Device]) -> None:
     # Cell-shaped Favre-LES filter widths inside dynamics.system route multi-device to gspmd cleanly
     r_gas = phx.equations.UNIVERSAL_GAS_CONSTANT
     les_schema = phx.equations.ChemicalSpeciesSchema.from_unique_species(
@@ -575,54 +646,6 @@ def _assert_multidevice_shard_map_parity() -> None:
         (4, 2, 2), (2, 1, 1), ("x", "y", "z"), halo_width=1, periodic=(True, True, True)
     ).prepare(devices[:2])
     assert les_decomp.resolved_halo_mode(les_dyn) == "gspmd"
-
-    # QUALITY-3: mixed-precision (float32 storage, float64 compute) shard-map matches single-device bit-for-bit
-    mixed_prec = phx.discretization.FiniteVolumePrecisionPolicy(
-        jnp.float32,
-        reconstruction_dtype=jnp.float64,
-        flux_dtype=jnp.float64,
-        reduction_dtype=jnp.float64,
-    )
-    mixed_dyn = phx.discretization.PreparedFiniteVolumeDynamics(
-        euler_1d,
-        nu_disc,
-        nu_method,
-        phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
-        precision=mixed_prec,
-    )
-    mixed_state = nu_state.astype(jnp.float32)
-    mixed_expected = mixed_dyn(jnp.asarray(0.0, dtype=jnp.float32), mixed_state)
-    mixed_got = nu_decomp.residual(
-        mixed_dyn,
-        jnp.asarray(0.0, dtype=jnp.float32),
-        nu_decomp.shard_state(mixed_state),
-    )
-    assert mixed_got.dtype == jnp.float32
-    np.testing.assert_allclose(mixed_got, mixed_expected, rtol=0.0, atol=0.0)
-
-    # Also verify float32 reconstruction + float64 flux/reduction matches within float32 rounding tolerance
-    mixed_f32_recon = phx.discretization.FiniteVolumePrecisionPolicy(
-        jnp.float32,
-        flux_dtype=jnp.float64,
-        reduction_dtype=jnp.float64,
-    )
-    mixed_dyn_f32 = phx.discretization.PreparedFiniteVolumeDynamics(
-        euler_1d,
-        nu_disc,
-        nu_method,
-        phx.discretization.FiniteVolumeBoundarySet.periodic(("x",)),
-        precision=mixed_f32_recon,
-    )
-    np.testing.assert_allclose(
-        nu_decomp.residual(
-            mixed_dyn_f32,
-            jnp.asarray(0.0, dtype=jnp.float32),
-            nu_decomp.shard_state(mixed_state),
-        ),
-        mixed_dyn_f32(jnp.asarray(0.0, dtype=jnp.float32), mixed_state),
-        rtol=1e-4,
-        atol=1e-5,
-    )
 
 
 def test_rotational_seam_and_resolved_halo_mode_parity() -> None:

@@ -20,7 +20,7 @@ def _grid(count: Any = 9) -> Any:
     ).prepare(jnp.asarray([[-1.4, -1.4, -1.4], [1.4, 1.4, 1.4]]))
 
 
-def test_implicit_surface_scenario_1() -> None:
+def test_dual_surface_has_static_watertight_topology_and_dynamic_coordinates() -> None:
     geometry = phx.geometry.Sphere(
         (0.0, 0.0, 0.0),
         0.75,
@@ -48,6 +48,9 @@ def test_implicit_surface_scenario_1() -> None:
     mesh = moved.to_triangle_mesh()
     assert mesh.topology.watertight
     assert mesh.topology.num_face_components == 1
+
+
+def test_ambiguous_lattice_zero_fails_closed() -> None:
     geometry = phx.geometry.Sphere(
         (0.0, 0.0, 0.0),
         0.7,

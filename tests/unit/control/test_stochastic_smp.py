@@ -124,7 +124,7 @@ def _evaluate(
     )
 
 
-def test_stochastic_smp_scenario_1() -> None:
+def test_stochastic_smp_reduces_to_deterministic_pmp() -> None:
     paths = _paths(
         states=[[[1.0], [0.5]], [[1.0], [0.5]]],
         actions=[[[-0.5]], [[-0.5]]],
@@ -150,6 +150,9 @@ def test_stochastic_smp_scenario_1() -> None:
     assert not result.feedback_claim
     assert not result.markov_perfect_claim
     assert not result.global_optimality_claim
+
+
+def test_stochastic_smp_includes_q_sigma_action_term() -> None:
     paths = _paths(
         states=[[[0.0], [0.0]], [[0.0], [0.0]]],
         actions=[[[0.0]], [[0.0]]],
@@ -170,6 +173,9 @@ def test_stochastic_smp_scenario_1() -> None:
     assert jnp.allclose(mutated_derivative.hamiltonian_action_gradients, 0.0)
     assert not jnp.any(controlled_diffusion.stationary)
     assert jnp.all(mutated_derivative.stationary)
+
+
+def test_stochastic_smp_reports_terminal_adjoint_mismatch() -> None:
     paths = _paths(
         states=[[[0.0], [2.0]]],
         actions=[[[2.0]]],
@@ -184,6 +190,9 @@ def test_stochastic_smp_scenario_1() -> None:
     assert not bool(result.stationary[0])
     assert jnp.allclose(result.terminal_adjoint_residuals[0], -2.0)
     assert float(result.terminal_adjoint_rms_norms[0]) == 2.0
+
+
+def test_stochastic_smp_quarantines_nonfinite_derivative_evidence() -> None:
     paths = _paths(
         states=[[[0.0], [0.0]], [[1.0], [1.0]]],
         actions=[[[0.0]], [[0.0]]],
@@ -202,6 +211,9 @@ def test_stochastic_smp_scenario_1() -> None:
     )
     assert jnp.isinf(result.maximum_residual_norms[1])
     assert int(result.path_evidence.valid_path_count) == 1
+
+
+def test_stochastic_smp_emits_no_valid_paths_when_every_path_is_invalid() -> None:
     paths = _paths(
         states=[[[0.0], [0.0]], [[0.0], [0.0]]],
         actions=[[[0.0]], [[0.0]]],
@@ -228,6 +240,9 @@ def test_stochastic_smp_scenario_1() -> None:
 
     assert jnp.all(result.status == int(StochasticMaximumPrincipleStatus.NO_VALID_PATHS))
     assert int(result.path_evidence.valid_path_count) == 0
+
+
+def test_zero_empirical_smp_residual_does_not_claim_global_optimality() -> None:
     for sample_role in ["training", "holdout"]:
         paths = _paths(
             states=[[[1.0], [0.5]], [[1.0], [0.5]]],

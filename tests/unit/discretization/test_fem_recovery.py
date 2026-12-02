@@ -61,7 +61,7 @@ def _sine_source(points: Any) -> Any:
     )
 
 
-def test_fem_recovery_scenario_1() -> None:
+def test_hessian_recovery_is_exact_for_quadratics_on_p2() -> None:
     discretization = _discretization(_square(4), 2)
     prepared = fem.prepare_gradient_recovery(discretization, "u")
     nodes = np.asarray(discretization.dof_maps[0].dof_coordinates)
@@ -82,16 +82,25 @@ def test_fem_recovery_scenario_1() -> None:
     assert gradient_evidence.passed and hessian_evidence.passed
     assert hessian_evidence.extended_patch_count > 0
     assert hessian_evidence.maximum_asymmetry < 1e-8
+
+
+def test_recovery_rejects_patches_that_cannot_determine_the_fit() -> None:
     mesh = phx.discretization.CellMesh.from_triangles(
         np.asarray(((0.0, 0.0), (1.0, 0.0), (0.0, 1.0))),
         np.asarray(((0, 1, 2),), dtype=np.int32),
     )
     with pytest.raises(ValueError, match="ill conditioned"):
         fem.prepare_gradient_recovery(_discretization(mesh, 2), "u")
+
+
+def test_recovery_estimator_is_asymptotically_exact_for_a_smooth_solution() -> None:
     coarse = _effectivity(8)
     fine = _effectivity(16)
     assert 0.9 < fine < 1.3
     assert abs(fine - 1.0) < abs(coarse - 1.0)
+
+
+def test_dual_weighted_indicators_sum_to_the_enriched_goal_error() -> None:
     mesh = _square(6)
     base = _discretization(mesh, 1)
     enriched = _discretization(mesh, 2)

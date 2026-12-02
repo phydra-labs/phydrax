@@ -575,6 +575,93 @@ def _compliance(
     )
 
 
+def _append_planar_vertex_associations(
+    associations: list[association_owner.GeometryAssociation],
+    source: sources_owner.NativePlanarSource,
+    prepared: PreparedPlanarDomain,
+    mesh: cell_mesh_owner.CellMesh,
+    region_source_key: tuple[str, tuple[str, ...]],
+    source_dimensions: np.ndarray,
+    source_indices: np.ndarray,
+    parameters: np.ndarray,
+    exact_parameters: tuple[Fraction, ...],
+    point_deviations: np.ndarray,
+    /,
+) -> None:
+    vertex_set = mesh.entity_set(0)
+    vertex_ids = np.asarray(vertex_set.entity_ids, dtype=np.int64)
+
+    def vertex_source_key(dimension: int, index: int, /) -> tuple[str, tuple[str, ...]]:
+        if dimension == 0:
+            return source.source_entity_key_for_scope(
+                0, int(prepared.source_vertex_ids[index])
+            )
+        if dimension == 2:
+            return source.region_entity_id, region_source_key[1]
+        raise ValueError(f"Unsupported non-curve planar source dimension {dimension}.")
+
+    edge_vertices = np.flatnonzero(source_dimensions == 1)
+    if edge_vertices.size:
+        edge_point_keys = tuple(
+            source.source_entity_key_for_scope(
+                1, int(prepared.source_edge_ids[source_indices[row]])
+            )
+            for row in edge_vertices.tolist()
+        )
+        edge_point_sources = tuple(key[0] for key in edge_point_keys)
+        associations.append(
+            association_owner.GeometryAssociation(
+                association_owner.GeometryAssociationKind.CURVE,
+                source.source_id,
+                source.source_revision,
+                vertex_set.entity_set_id,
+                vertex_ids[edge_vertices],
+                edge_point_sources,
+                point_deviations[edge_vertices],
+                source_occurrence_paths=tuple(key[1] for key in edge_point_keys),
+                exact=bool(np.all(point_deviations[edge_vertices] == 0.0)),
+                source_roles=(association_owner.GeometrySourceEntityRole.EDGE,)
+                * edge_vertices.size,
+                parameters=parameters[edge_vertices],
+                source_parameter_points=tuple(
+                    exact_parameters[row] for row in edge_vertices.tolist()
+                ),
+            )
+        )
+    noncurve_vertices = np.flatnonzero(source_dimensions != 1)
+    if noncurve_vertices.size:
+        dimensions = source_dimensions[noncurve_vertices]
+        vertex_source_keys = tuple(
+            vertex_source_key(int(dimension), int(index))
+            for dimension, index in zip(
+                dimensions.tolist(),
+                source_indices[noncurve_vertices].tolist(),
+                strict=True,
+            )
+        )
+        associations.append(
+            association_owner.GeometryAssociation(
+                association_owner.GeometryAssociationKind.PIECEWISE_LINEAR,
+                source.source_id,
+                source.source_revision,
+                vertex_set.entity_set_id,
+                vertex_ids[noncurve_vertices],
+                tuple(key[0] for key in vertex_source_keys),
+                point_deviations[noncurve_vertices],
+                exact=bool(np.all(point_deviations[noncurve_vertices] == 0.0)),
+                source_roles=tuple(
+                    (
+                        association_owner.GeometrySourceEntityRole.VERTEX,
+                        association_owner.GeometrySourceEntityRole.REGION,
+                    )[int(dimension) if int(dimension) == 0 else 1]
+                    for dimension in dimensions.tolist()
+                ),
+                parameters=parameters[noncurve_vertices],
+                source_occurrence_paths=tuple(key[1] for key in vertex_source_keys),
+            )
+        )
+
+
 def _organization(
     source: sources_owner.NativePlanarSource,
     specification: SurfaceMeshingSpec,
@@ -754,78 +841,18 @@ def _organization(
                 source_occurrence_paths=(region_source_key[1],) * free_edge_ids.size,
             )
         )
-    vertex_set = mesh.entity_set(0)
-    vertex_ids = np.asarray(vertex_set.entity_ids, dtype=np.int64)
-
-    def vertex_source_key(dimension: int, index: int, /) -> tuple[str, tuple[str, ...]]:
-        if dimension == 0:
-            return source.source_entity_key_for_scope(
-                0, int(prepared.source_vertex_ids[index])
-            )
-        if dimension == 2:
-            return source.region_entity_id, region_source_key[1]
-        raise ValueError(f"Unsupported non-curve planar source dimension {dimension}.")
-
-    edge_vertices = np.flatnonzero(source_dimensions == 1)
-    if edge_vertices.size:
-        edge_point_keys = tuple(
-            source.source_entity_key_for_scope(
-                1, int(prepared.source_edge_ids[source_indices[row]])
-            )
-            for row in edge_vertices.tolist()
-        )
-        edge_point_sources = tuple(key[0] for key in edge_point_keys)
-        associations.append(
-            association_owner.GeometryAssociation(
-                association_owner.GeometryAssociationKind.CURVE,
-                source.source_id,
-                source.source_revision,
-                vertex_set.entity_set_id,
-                vertex_ids[edge_vertices],
-                edge_point_sources,
-                point_deviations[edge_vertices],
-                source_occurrence_paths=tuple(key[1] for key in edge_point_keys),
-                exact=bool(np.all(point_deviations[edge_vertices] == 0.0)),
-                source_roles=(association_owner.GeometrySourceEntityRole.EDGE,)
-                * edge_vertices.size,
-                parameters=parameters[edge_vertices],
-                source_parameter_points=tuple(
-                    exact_parameters[row] for row in edge_vertices.tolist()
-                ),
-            )
-        )
-    noncurve_vertices = np.flatnonzero(source_dimensions != 1)
-    if noncurve_vertices.size:
-        dimensions = source_dimensions[noncurve_vertices]
-        vertex_source_keys = tuple(
-            vertex_source_key(int(dimension), int(index))
-            for dimension, index in zip(
-                dimensions.tolist(),
-                source_indices[noncurve_vertices].tolist(),
-                strict=True,
-            )
-        )
-        associations.append(
-            association_owner.GeometryAssociation(
-                association_owner.GeometryAssociationKind.PIECEWISE_LINEAR,
-                source.source_id,
-                source.source_revision,
-                vertex_set.entity_set_id,
-                vertex_ids[noncurve_vertices],
-                tuple(key[0] for key in vertex_source_keys),
-                point_deviations[noncurve_vertices],
-                exact=bool(np.all(point_deviations[noncurve_vertices] == 0.0)),
-                source_roles=tuple(
-                    (
-                        association_owner.GeometrySourceEntityRole.VERTEX,
-                        association_owner.GeometrySourceEntityRole.REGION,
-                    )[int(dimension) if int(dimension) == 0 else 1]
-                    for dimension in dimensions.tolist()
-                ),
-                parameters=parameters[noncurve_vertices],
-                source_occurrence_paths=tuple(key[1] for key in vertex_source_keys),
-            )
-        )
+    _append_planar_vertex_associations(
+        associations,
+        source,
+        prepared,
+        mesh,
+        region_source_key,
+        source_dimensions,
+        source_indices,
+        parameters,
+        exact_parameters,
+        point_deviations,
+    )
     return NativeMeshOrganization(
         patches=patches,
         labels=tuple(labels),

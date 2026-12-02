@@ -378,22 +378,23 @@ def fit_har(
     if values.shape[0] - maximum <= feature_count:
         raise ValueError("series is too short for the requested HAR windows.")
     columns = []
-    window_masks = []
+    times = jnp.arange(maximum, values.shape[0], dtype=jnp.int32)
     if include_intercept:
         columns.append(jnp.ones((values.shape[0] - maximum,), dtype=values.dtype))
+
+    def trailing_mean(time: Array, window: int) -> Array:
+        interval = jax.lax.dynamic_slice_in_dim(values, time - window, window)
+        return jnp.sum(interval) / window
+
     for window in windows_:
-        means = []
-        complete = []
-        for time in range(maximum, values.shape[0]):
-            interval = values[time - window : time]
-            interval_valid = valid[time - window : time]
-            means.append(jnp.sum(jnp.where(interval_valid, interval, 0.0)) / window)
-            complete.append(jnp.all(interval_valid))
-        columns.append(jnp.stack(means))
-        window_masks.append(jnp.stack(complete))
+        columns.append(jax.lax.map(lambda t: trailing_mean(t, window), times))
+    # Every other trailing window is a subset of the largest one.
+    complete = jax.lax.reduce_window(
+        valid, jnp.asarray(True), jax.lax.bitwise_and, (maximum,), (1,), "VALID"
+    )[:-1]
     design = jnp.stack(columns, axis=-1)
     target = values[maximum:]
-    fit_mask = valid[maximum:] & jnp.all(jnp.stack(window_masks, axis=-1), axis=-1)
+    fit_mask = valid[maximum:] & complete
     least_squares = solve_weighted_least_squares(
         design,
         target,

@@ -91,61 +91,7 @@ def _case(case_id: Any, passed: Any, **metrics: Any) -> Any:
 
 
 def run() -> Any:
-    cases = []
-    extrusion = (
-        phx.geometry.Circle((0.0, 0.0), 2.0, feature_id="profile")
-        .extruded(6.0, feature_id="extrusion")
-        .compile()
-    )
-    extrusion_error = float(
-        jnp.max(
-            jnp.abs(
-                extrusion.signed_distance(jnp.asarray([[3.0, 0.0, 4.0]])) - jnp.sqrt(2.0)
-            )
-        )
-    )
-    cases.append(
-        _case(
-            "extrusion_exactness",
-            extrusion_error < 1.0e-6,
-            field_error=extrusion_error,
-            volume_error=abs(float(extrusion.measure - 24.0 * jnp.pi)),
-        )
-    )
-    revolution = (
-        phx.geometry.Circle((2.0, 0.0), 0.5, feature_id="radial-profile")
-        .revolved()
-        .compile()
-    )
-    revolution_error = float(
-        jnp.max(
-            jnp.abs(
-                revolution.signed_distance(
-                    jnp.asarray([[2.5, 0.0, 0.0], [0.0, 0.0, 0.0]])
-                )
-                - jnp.asarray([0.0, 1.5])
-            )
-        )
-    )
-    cases.append(
-        _case(
-            "revolution_exactness",
-            bool(revolution.validity().accepted) and revolution_error < 1.0e-6,
-            field_error=revolution_error,
-        )
-    )
-    invalid_revolution = (
-        phx.geometry.Circle((0.25, 0.0), 0.5, feature_id="invalid-profile")
-        .revolved()
-        .compile()
-    )
-    cases.append(
-        _case(
-            "geometry_validity",
-            not bool(invalid_revolution.validity().accepted),
-            invalid_detected=not bool(invalid_revolution.validity().accepted),
-        )
-    )
+    cases = _primitive_realization_cases()
 
     geometry, discretization, motion, radius_index = _motion_setup()
 
@@ -169,31 +115,7 @@ def run() -> Any:
         )
     )
 
-    sphere, surface_plan, sphere_radius_index = _surface_setup()
-    surface = surface_plan.realize(sphere.state)
-    mesh = surface.to_triangle_mesh()
-    cases.append(
-        _case(
-            "implicit_surface_topology",
-            bool(surface.accepted) and mesh.topology.watertight,
-            vertices=surface.vertices.shape[0],
-            faces=surface.faces.shape[0],
-            components=mesh.topology.num_face_components,
-            minimum_face_area=float(surface.evidence.minimum_face_area),
-        )
-    )
-    expired_surface = surface_plan.realize(
-        sphere.state.replace_at(sphere_radius_index, jnp.asarray(1.2))
-    )
-    cases.append(
-        _case(
-            "implicit_surface_refresh",
-            (not bool(expired_surface.accepted))
-            and bool(expired_surface.refresh_required),
-            accepted=bool(expired_surface.accepted),
-            refresh_required=bool(expired_surface.refresh_required),
-        )
-    )
+    cases.extend(_implicit_surface_cases())
 
     def coordinates(radius: Any) -> Any:
         design = geometry.state.replace_at(radius_index, radius)
@@ -314,6 +236,95 @@ def run() -> Any:
         "passed": all(case["passed"] for case in cases),
         "cases": cases,
     }
+
+
+def _primitive_realization_cases() -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    extrusion = (
+        phx.geometry.Circle((0.0, 0.0), 2.0, feature_id="profile")
+        .extruded(6.0, feature_id="extrusion")
+        .compile()
+    )
+    extrusion_error = float(
+        jnp.max(
+            jnp.abs(
+                extrusion.signed_distance(jnp.asarray([[3.0, 0.0, 4.0]])) - jnp.sqrt(2.0)
+            )
+        )
+    )
+    cases.append(
+        _case(
+            "extrusion_exactness",
+            extrusion_error < 1.0e-6,
+            field_error=extrusion_error,
+            volume_error=abs(float(extrusion.measure - 24.0 * jnp.pi)),
+        )
+    )
+    revolution = (
+        phx.geometry.Circle((2.0, 0.0), 0.5, feature_id="radial-profile")
+        .revolved()
+        .compile()
+    )
+    revolution_error = float(
+        jnp.max(
+            jnp.abs(
+                revolution.signed_distance(
+                    jnp.asarray([[2.5, 0.0, 0.0], [0.0, 0.0, 0.0]])
+                )
+                - jnp.asarray([0.0, 1.5])
+            )
+        )
+    )
+    cases.append(
+        _case(
+            "revolution_exactness",
+            bool(revolution.validity().accepted) and revolution_error < 1.0e-6,
+            field_error=revolution_error,
+        )
+    )
+    invalid_revolution = (
+        phx.geometry.Circle((0.25, 0.0), 0.5, feature_id="invalid-profile")
+        .revolved()
+        .compile()
+    )
+    cases.append(
+        _case(
+            "geometry_validity",
+            not bool(invalid_revolution.validity().accepted),
+            invalid_detected=not bool(invalid_revolution.validity().accepted),
+        )
+    )
+    return cases
+
+
+def _implicit_surface_cases() -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    sphere, surface_plan, sphere_radius_index = _surface_setup()
+    surface = surface_plan.realize(sphere.state)
+    mesh = surface.to_triangle_mesh()
+    cases.append(
+        _case(
+            "implicit_surface_topology",
+            bool(surface.accepted) and mesh.topology.watertight,
+            vertices=surface.vertices.shape[0],
+            faces=surface.faces.shape[0],
+            components=mesh.topology.num_face_components,
+            minimum_face_area=float(surface.evidence.minimum_face_area),
+        )
+    )
+    expired_surface = surface_plan.realize(
+        sphere.state.replace_at(sphere_radius_index, jnp.asarray(1.2))
+    )
+    cases.append(
+        _case(
+            "implicit_surface_refresh",
+            (not bool(expired_surface.accepted))
+            and bool(expired_surface.refresh_required),
+            accepted=bool(expired_surface.accepted),
+            refresh_required=bool(expired_surface.refresh_required),
+        )
+    )
+    return cases
 
 
 def main() -> None:

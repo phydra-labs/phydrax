@@ -14,6 +14,7 @@ from jax.typing import ArrayLike
 from jaxtyping import PyTree
 
 from .._fingerprint import canonical_fingerprint
+from ..typing import PRNGKey
 from ._matrix_function_contracts import MatrixFunctionProvenance, MatrixFunctionResult
 from ._operators import (
     AbstractLinearOperator,
@@ -92,7 +93,7 @@ def matrix_exponential_phi_combination_action(
     /,
     *,
     policy: MatrixFunctionPolicy | TaylorExponentialPolicy | None = None,
-    key: Array | None = None,
+    key: PRNGKey | None = None,
 ) -> MatrixFunctionResult:
     """Apply exp(tA)v0 + sum(t^k phi_k(tA)vk, k=1..3) in one action.
 

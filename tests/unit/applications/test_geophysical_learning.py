@@ -87,7 +87,7 @@ def _dataset(binding: Any, *, forcing: Any = None, forcing_bounds: Any = None) -
     )
 
 
-def test_geophysical_learning_scenario_1() -> None:
+def test_column_labels_subtract_finite_resolved_increment_and_keep_mass_order() -> None:
     binding = _column()
     data = _dataset(binding)
     np.testing.assert_allclose(
@@ -104,6 +104,9 @@ def test_geophysical_learning_scenario_1() -> None:
         _column(kind="instantaneous_rhs")
     with pytest.raises(ValueError, match="intervals"):
         replace(binding, interval_seconds=30.0)
+
+
+def test_column_forcing_shift_is_rejected_even_when_duration_matches() -> None:
     binding = _column(control=True)
     samples = phx.nn.operator.FunctionSamples(
         values=jnp.ones((12, 2)),
@@ -121,6 +124,9 @@ def test_geophysical_learning_scenario_1() -> None:
             forcing={"forcing": samples},
             forcing_bounds={"forcing": np.broadcast_to([60.0, 120.0], (12, 2))},
         )
+
+
+def test_same_model_simulation_holdout_and_train_only_normalization() -> None:
     binding = _column()
     experiment = GeophysicalLearningExperiment.prepare(binding.task, _dataset(binding))
     partitions = (
@@ -131,14 +137,12 @@ def test_geophysical_learning_scenario_1() -> None:
     groups = [
         {
             tuple(record.identities[key] for key in ("scenario", "model", "member"))
-            # ty: ignore[not-iterable]
             for record in part.provenance
         }
         for part in partitions
     ]
     assert not (groups[0] & groups[1] or groups[0] & groups[2] or groups[1] & groups[2])
     assert all(
-        # ty: ignore[not-iterable]
         {record.identities["model"] for record in part.provenance} == {"shared-model"}
         for part in partitions
     )
@@ -204,6 +208,11 @@ def test_geophysical_learning_scenario_1() -> None:
             _dataset(binding),
             policy=op.training.OperatorSplitPolicy(group_by=("model",)),
         )
+
+
+def test_declared_simulation_groups_reject_disjoint_cases_from_the_same_simulation() -> (
+    None
+):
     binding = _column()
     experiment = GeophysicalLearningExperiment.prepare(binding.task, _dataset(binding))
     train = experiment.split.train
@@ -213,7 +222,9 @@ def test_geophysical_learning_scenario_1() -> None:
         GeophysicalLearningExperiment(binding.task, split)
 
 
-def test_geophysical_learning_scenario_2() -> None:
+def test_explicit_chronological_window_split_accepts_same_simulation_but_rejects_overlap() -> (
+    None
+):
     binding = _column()
     dataset = _dataset(binding)
     records = tuple(
@@ -242,12 +253,10 @@ def test_geophysical_learning_scenario_2() -> None:
         experiment.split.test,
     )
     for left, right in zip(partitions[:-1], partitions[1:], strict=True):
-        # ty: ignore[not-iterable]
         assert max(record.order["end"] for record in left.provenance) <= min(
             record.order["start"] for record in right.provenance
         )
     assert all(
-        # ty: ignore[not-iterable]
         {record.identities["member"] for record in part.provenance} == {"r1"}
         for part in partitions
     )
@@ -259,9 +268,7 @@ def test_geophysical_learning_scenario_2() -> None:
         order={
             **overlapping[index].order,
             "end": min(
-                record.order["start"]
-                # ty: ignore[not-iterable]
-                for record in experiment.split.validation.provenance
+                record.order["start"] for record in experiment.split.validation.provenance
             )
             + 1.0,
         },
@@ -273,6 +280,9 @@ def test_geophysical_learning_scenario_2() -> None:
             policy=policy,
             temporal_bounds=("start", "end"),
         )
+
+
+def test_budget_projection_reports_corrections_and_rejects_unphysical_state() -> None:
     binding = _column()
     before = jnp.asarray([[280.0], [280.0]])
     report = admit_column_closure(
@@ -298,6 +308,9 @@ def test_geophysical_learning_scenario_2() -> None:
     np.testing.assert_allclose(rejected.increment, [[-600.0], [300.0]])
     with pytest.raises(ValueError, match="admission"):
         rejected.require_state()
+
+
+def test_masked_weighted_metrics_keep_lead_members_and_physical_error_units() -> None:
     q = _column().quantities[0]
     truth = jnp.zeros((2, 1, 2, 1, 1))
     forecast = jnp.asarray(
@@ -339,7 +352,7 @@ def test_geophysical_learning_scenario_2() -> None:
     assert not np.any(np.asarray(empty.fields[0].rmse.valid))
 
 
-def test_geophysical_learning_scenario_3() -> None:
+def test_anomaly_provenance_and_explicit_multivariate_scaling() -> None:
     q = _column().quantities[0]
     climatology = fit_geophysical_climatology(
         jnp.full((2, 2, 1, 1), 280.0),
@@ -385,6 +398,9 @@ def test_geophysical_learning_scenario_3() -> None:
     # ty: ignore[unresolved-attribute]
     np.testing.assert_allclose(result.scaled_energy_score.value, [0.5])
     assert result.climatology_id == climatology.climatology_id
+
+
+def test_extreme_reliability_empty_bins_and_native_complex_spectral_error() -> None:
     q = _column().quantities[0]
     result = geophysical_extreme_reliability(
         [[0.0, 2.0]],

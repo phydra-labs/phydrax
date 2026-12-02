@@ -54,7 +54,7 @@ def _manifold_cases() -> Any:
     )
 
 
-def test_manifold_scenario_1() -> None:
+def test_abstract_riemannian_manifold_refuses_missing_capability() -> None:
     with pytest.raises(TypeError):
         # ty: ignore[call-non-callable, missing-argument]
         phx.metrix.AbstractRiemannianManifold()
@@ -127,6 +127,9 @@ def test_manifold_scenario_1() -> None:
         )
         assert manifold.transport_method == "tangent-projection"
         assert not manifold.transport_is_parallel
+
+
+def test_affine_invariant_spd_manifold_retracts_with_declared_metric() -> None:
     manifold = phx.metrix.AffineInvariantSPDManifold(3)
     point = jnp.array([[2.0, 0.2, -0.1], [0.2, 1.4, 0.15], [-0.1, 0.15, 1.1]])
     left = manifold.project_tangent(
@@ -153,7 +156,7 @@ def test_manifold_scenario_1() -> None:
     assert jnp.all(jnp.linalg.eigvalsh(destination) > 0.0)
 
 
-def test_manifold_scenario_2() -> None:
+def test_grassmann_operations_are_invariant_under_basis_change() -> None:
     manifold = phx.metrix.GrassmannManifold(5, 2)
     point = _orthonormal(5, 2)
     rotation = jnp.array([[0.0, -1.0], [1.0, 0.0]])
@@ -172,6 +175,9 @@ def test_manifold_scenario_2() -> None:
         transformed_destination @ transformed_destination.T,
         atol=2e-9,
     )
+
+
+def test_manifolds_support_leading_product_axes() -> None:
     sphere = phx.metrix.SphereManifold(3)
     points = jnp.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
     ambient = jnp.array([[0.0, 0.2, -0.1], [0.3, 0.0, 0.4]])

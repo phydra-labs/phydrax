@@ -305,7 +305,7 @@ def test_passive_aggressive_regression_and_classification_variants_sparse_and_gr
         assert all(jnp.all(jnp.isfinite(value)) for value in classification_gradients)
 
 
-def test_online_scenario_1() -> None:
+def test_one_step_online_updates_match_weighted_equations() -> None:
     features = jnp.array([[2.0]])
     weight = jnp.array([2.0])
     regression = (
@@ -337,6 +337,9 @@ def test_online_scenario_1() -> None:
     assert jnp.allclose(perceptron.coefficients, jnp.array([2.0]))
     # ty: ignore[unresolved-attribute]
     assert jnp.allclose(perceptron.intercept, 1.0)
+
+
+def test_online_updates_ignore_zero_weight_samples_exactly() -> None:
     features, regression, classification = _online_data()
     weights = jnp.ones((features.shape[0],)).at[2].set(0.0)
     changed_regression = regression.at[2].set(jnp.array([1e4, -1e4]))
@@ -364,6 +367,9 @@ def test_online_scenario_1() -> None:
     assert jnp.allclose(first_classifier.coefficients, second_classifier.coefficients)
     # ty: ignore[unresolved-attribute]
     assert jnp.allclose(first_classifier.intercept, second_classifier.intercept)
+
+
+def test_online_capacity_and_deterministic_no_shuffle_policy() -> None:
     features, regression, classification = _online_data()
     deterministic = SGDRegressorRecipe(passes=2, shuffle=False, fit_intercept=False)
     first = deterministic.fit_batch(MLBatch(features, regression)).as_trainable()

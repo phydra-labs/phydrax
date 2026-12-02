@@ -241,7 +241,10 @@ def solve_asynchronous_schwarz(
         trace_history = trace_history[-(plan.maximum_staleness + 1) :]
         completed = update + 1
         if session is not None:
-            assert iteration_scope is not None
+            if iteration_scope is None:
+                raise RuntimeError(
+                    "Asynchronous Schwarz session is missing its bound iteration scope."
+                )
             stopped = session.emit(
                 iteration_scope,
                 _decomposition_iteration_record(
@@ -271,7 +274,10 @@ def solve_asynchronous_schwarz(
         maximum_observed_staleness=maximum_observed,
     )
     if session is not None:
-        assert iteration_scope is not None
+        if iteration_scope is None:
+            raise RuntimeError(
+                "Asynchronous Schwarz session is missing its bound iteration scope."
+            )
         session.emit(
             iteration_scope,
             _decomposition_iteration_record(

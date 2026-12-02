@@ -8,7 +8,7 @@ import phydrax as phx
 from phydrax.control._direct_collocation_refinement import _maximum_state_error
 
 
-def test_direct_collocation_refinement_scenario_1() -> None:
+def test_refinement_state_error_ignores_quaternion_pose_sign() -> None:
     geometry = phx.metrix.QuaternionPoseStateGeometry()
     local_space = phx.linalg.ArraySpace((6,), dtype=jnp.float32)
     state_layout = phx.dynamics.StateLayout(
@@ -26,6 +26,9 @@ def test_direct_collocation_refinement_scenario_1() -> None:
         _maximum_state_error(state_layout, references, points),
         0.0,
     )
+
+
+def test_refinement_requires_provider_for_mesh_shaped_bounds() -> None:
     state_guess = 0.5 * jnp.linspace(0.0, 1.0, 5)[:, None] ** 2
     source = _source_result(
         bounds=phx.control.DirectCollocationBounds(
@@ -45,6 +48,9 @@ def test_direct_collocation_refinement_scenario_1() -> None:
         ),
     )
     assert transfer.bounds.states is not None
+
+
+def test_refinement_study_reduces_sampled_defect_and_converges() -> None:
     source = _source_result()
     study = phx.control.solve_refined_direct_collocation(
         source,
@@ -67,6 +73,9 @@ def test_direct_collocation_refinement_scenario_1() -> None:
         < source.diagnostics.maximum_off_grid_defect
     )
     assert study.levels[0].defect_reduction >= 0.4
+
+
+def test_refinement_capacity_and_failed_source_are_explicit() -> None:
     source = _source_result()
     selection = phx.control.select_direct_collocation_intervals(
         source,
@@ -88,6 +97,9 @@ def test_direct_collocation_refinement_scenario_1() -> None:
     )
     assert int(study.status) == phx.control.DIRECT_REFINEMENT_SOURCE_FAILED
     assert not bool(study.converged)
+
+
+def test_off_grid_audit_retains_per_interval_defects() -> None:
     result = _source_result()
     audit = result.diagnostics.off_grid
     assert bool(result.successful)
@@ -99,6 +111,9 @@ def test_direct_collocation_refinement_scenario_1() -> None:
     assert jnp.allclose(audit.maximum_defect, jnp.max(audit.interval_defects))
     assert bool(audit.finite)
     assert not audit.certified
+
+
+def test_uniform_refinement_transfers_only_primal_decisions() -> None:
     source = _source_result()
     selection = phx.control.select_direct_collocation_intervals(source, _policy())
     assert selection.selected_indices.tolist() == [0, 1, 2, 3]

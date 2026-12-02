@@ -137,7 +137,7 @@ def test_markov_sampling_is_jittable_reproducible_and_prefix_stable() -> None:
     assert trace.records.metrics.accepted.shape[1:] == (2,)
 
 
-def test_markov_scenario_1() -> None:
+def test_refresh_rejects_a_different_explicit_target_identity() -> None:
     kernel = phx.sampling.MetropolisHastings(_normal_proposal())
     original = _standard_target()
     changed = phx.sampling.FullMarkovTarget(
@@ -148,6 +148,9 @@ def test_markov_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="Target identity"):
         kernel.refresh(changed, state)
+
+
+def test_rebind_replaces_full_target_identity_without_advancing_chain() -> None:
     kernel = phx.sampling.MetropolisHastings(_normal_proposal())
     original = phx.sampling.FullMarkovTarget(
         _standard_normal,
@@ -174,6 +177,9 @@ def test_markov_scenario_1() -> None:
     assert rebound.target_id == "shifted-normal"
     assert jnp.allclose(rebound.log_target, jnp.asarray([0.0, -9.0]))
     assert jnp.all(rebound.valid)
+
+
+def test_markov_chain_measure_preserves_correlation_and_never_claims_iid_error() -> None:
     kernel = phx.sampling.MetropolisHastings(_normal_proposal())
     target_law = _standard_target()
     state = kernel.initialize(target_law, jnp.asarray([[-0.5], [0.75]]))
@@ -200,6 +206,9 @@ def test_markov_scenario_1() -> None:
         estimate.value.data,
         jnp.mean(result.samples**2, axis=(0, 1)),
     )
+
+
+def test_markov_sampling_rejects_invalid_contracts() -> None:
     kernel = phx.sampling.MetropolisHastings(_normal_proposal())
     with pytest.raises(TypeError, match="explicit target_id"):
         # ty: ignore[invalid-argument-type]

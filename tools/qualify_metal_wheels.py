@@ -1531,112 +1531,32 @@ def main() -> int:
     venv = work_dir / "venv"
     venv_python = venv / "bin" / "python"
     if not errors and version is not None and companion is not None:
-        work_dir.mkdir(parents=True)
-        wheelhouse = work_dir / "wheelhouse"
-        wheelhouse.mkdir()
-        shutil.copy2(companion_wheel, wheelhouse / companion_wheel.name)
-        steps = (
-            [str(python), "-m", "venv", str(venv)],
-            [
-                "uv",
-                "pip",
-                "install",
-                "--no-config",
-                "--no-build",
-                "--python",
-                str(venv_python),
-                "--find-links",
-                str(wheelhouse),
-                f"phydrax[metal] @ {core_wheel.as_uri()}",
-                *test_requirements(core_wheel),
-            ],
+        _install_qualification_environment(
+            python, core_wheel, companion_wheel, work_dir, venv, venv_python, evidence
         )
-        for step in steps:
-            result = run(step, cwd=work_dir, environment=install_environment(venv))
-            evidence["commands"].append(result)
-            if result["returncode"]:
-                errors.append(f"Command failed: {' '.join(step[:4])}")
-                break
     if not errors and version is not None and companion is not None:
-        probe_dir = work_dir / "probe"
-        (probe_dir / "benchmarks").mkdir(parents=True)
-        shutil.copy2(
-            ROOT / "benchmarks" / "_runtime.py", probe_dir / "benchmarks" / "_runtime.py"
+        _probe_qualification_runtime(
+            core_wheel,
+            companion_wheel,
+            work_dir,
+            venv,
+            venv_python,
+            version,
+            companion,
+            args.file_timeout,
+            evidence,
         )
-        host = run(
-            [str(venv_python), "-c", HOST_PROBE],
-            cwd=probe_dir,
-            environment=clean_environment(venv, None),
-        )
-        evidence["commands"].append(host)
-        installed = probe_record(host)
-        evidence["installed"] = installed
-        errors.extend(
-            host_probe_errors(
-                installed,
-                version=version,
-                jax_version=companion["jax_version"],
-                venv=venv,
-            )
-        )
-        site_packages = None if installed is None else installed.get("site_packages")
-        if isinstance(site_packages, list):
-            roots = [Path(str(path)) for path in site_packages]
-            for wheel in (core_wheel, companion_wheel):
-                errors.extend(installed_file_errors(wheel, roots))
-        if not errors:
-            device = run(
-                [str(venv_python), "-c", DEVICE_PROBE],
-                cwd=probe_dir,
-                environment=clean_environment(venv, "device"),
-                timeout=args.file_timeout,
-            )
-            evidence["commands"].append(device)
-            evidence["identity"] = probe_record(device)
-            found, expected_runtime = identity_errors(
-                evidence["identity"], companion=companion, version=version
-            )
-            errors.extend(found)
-            evidence["expected_runtime"] = expected_runtime
     expected_runtime = evidence["expected_runtime"]
     if not errors and expected_runtime is not None:
-        suite = work_dir / "suite"
-        suite.mkdir()
-        stage_suite(suite)
-        for path, required in REQUIRED_FILES.items():
-            record, coverage = run_file(
-                venv_python,
-                venv,
-                suite,
-                path,
-                required,
-                run_id=run_id,
-                expected_runtime=expected_runtime,
-                timeout=args.file_timeout,
-            )
-            evidence["files"][path] = record
-            evidence["coverage"].update(coverage)
-            errors.extend(record["errors"])
-            print(f"{path}: {'PASS' if not record['errors'] else 'FAIL'}", flush=True)
-        if not (ROOT / EXAMPLE).is_file():
-            errors.append(f"Required example is absent: {EXAMPLE}")
-        else:
-            example_dir = work_dir / "example"
-            example_dir.mkdir()
-            shutil.copy2(ROOT / EXAMPLE, example_dir / EXAMPLE.name)
-            result = run(
-                [str(venv_python), EXAMPLE.name],
-                cwd=example_dir,
-                environment=clean_environment(venv, "device"),
-                timeout=args.file_timeout,
-            )
-            found, example_output = example_errors(result, expected_runtime)
-            evidence["example"] = {
-                "command": result,
-                "output": example_output,
-                "errors": found,
-            }
-            errors.extend(found)
+        _run_installed_qualification(
+            work_dir,
+            venv,
+            venv_python,
+            run_id,
+            expected_runtime,
+            args.file_timeout,
+            evidence,
+        )
     else:
         for path in (*REQUIRED_FILES, EXAMPLE.as_posix()):
             errors.append(
@@ -1663,6 +1583,147 @@ def main() -> int:
         print(error, file=sys.stderr)
     print(f"Evidence: {output}")
     return 0 if evidence["successful"] else 1
+
+
+def _install_qualification_environment(
+    python: Path,
+    core_wheel: Path,
+    companion_wheel: Path,
+    work_dir: Path,
+    venv: Path,
+    venv_python: Path,
+    evidence: Evidence,
+) -> None:
+    errors = evidence["errors"]
+    work_dir.mkdir(parents=True)
+    wheelhouse = work_dir / "wheelhouse"
+    wheelhouse.mkdir()
+    shutil.copy2(companion_wheel, wheelhouse / companion_wheel.name)
+    steps = (
+        [str(python), "-m", "venv", str(venv)],
+        [
+            "uv",
+            "pip",
+            "install",
+            "--no-config",
+            "--no-build",
+            "--python",
+            str(venv_python),
+            "--find-links",
+            str(wheelhouse),
+            f"phydrax[metal] @ {core_wheel.as_uri()}",
+            *test_requirements(core_wheel),
+        ],
+    )
+    for step in steps:
+        result = run(step, cwd=work_dir, environment=install_environment(venv))
+        evidence["commands"].append(result)
+        if result["returncode"]:
+            errors.append(f"Command failed: {' '.join(step[:4])}")
+            break
+
+
+def _probe_qualification_runtime(
+    core_wheel: Path,
+    companion_wheel: Path,
+    work_dir: Path,
+    venv: Path,
+    venv_python: Path,
+    version: str,
+    companion: CompanionFacts,
+    file_timeout: float,
+    evidence: Evidence,
+) -> None:
+    errors = evidence["errors"]
+    probe_dir = work_dir / "probe"
+    (probe_dir / "benchmarks").mkdir(parents=True)
+    shutil.copy2(
+        ROOT / "benchmarks" / "_runtime.py", probe_dir / "benchmarks" / "_runtime.py"
+    )
+    host = run(
+        [str(venv_python), "-c", HOST_PROBE],
+        cwd=probe_dir,
+        environment=clean_environment(venv, None),
+    )
+    evidence["commands"].append(host)
+    installed = probe_record(host)
+    evidence["installed"] = installed
+    errors.extend(
+        host_probe_errors(
+            installed,
+            version=version,
+            jax_version=companion["jax_version"],
+            venv=venv,
+        )
+    )
+    site_packages = None if installed is None else installed.get("site_packages")
+    if isinstance(site_packages, list):
+        roots = [Path(str(path)) for path in site_packages]
+        for wheel in (core_wheel, companion_wheel):
+            errors.extend(installed_file_errors(wheel, roots))
+    if not errors:
+        device = run(
+            [str(venv_python), "-c", DEVICE_PROBE],
+            cwd=probe_dir,
+            environment=clean_environment(venv, "device"),
+            timeout=file_timeout,
+        )
+        evidence["commands"].append(device)
+        evidence["identity"] = probe_record(device)
+        found, expected_runtime = identity_errors(
+            evidence["identity"], companion=companion, version=version
+        )
+        errors.extend(found)
+        evidence["expected_runtime"] = expected_runtime
+
+
+def _run_installed_qualification(
+    work_dir: Path,
+    venv: Path,
+    venv_python: Path,
+    run_id: str,
+    expected_runtime: dict[str, object],
+    file_timeout: float,
+    evidence: Evidence,
+) -> None:
+    errors = evidence["errors"]
+    suite = work_dir / "suite"
+    suite.mkdir()
+    stage_suite(suite)
+    for path, required in REQUIRED_FILES.items():
+        record, coverage = run_file(
+            venv_python,
+            venv,
+            suite,
+            path,
+            required,
+            run_id=run_id,
+            expected_runtime=expected_runtime,
+            timeout=file_timeout,
+        )
+        evidence["files"][path] = record
+        evidence["coverage"].update(coverage)
+        errors.extend(record["errors"])
+        print(f"{path}: {'PASS' if not record['errors'] else 'FAIL'}", flush=True)
+    if not (ROOT / EXAMPLE).is_file():
+        errors.append(f"Required example is absent: {EXAMPLE}")
+    else:
+        example_dir = work_dir / "example"
+        example_dir.mkdir()
+        shutil.copy2(ROOT / EXAMPLE, example_dir / EXAMPLE.name)
+        result = run(
+            [str(venv_python), EXAMPLE.name],
+            cwd=example_dir,
+            environment=clean_environment(venv, "device"),
+            timeout=file_timeout,
+        )
+        found, example_output = example_errors(result, expected_runtime)
+        evidence["example"] = {
+            "command": result,
+            "output": example_output,
+            "errors": found,
+        }
+        errors.extend(found)
 
 
 if __name__ == "__main__":

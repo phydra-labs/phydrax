@@ -45,7 +45,7 @@ def _one_qubit_problem(*, occurrences: Any = 1) -> Any:
     return template, prepared, observable_plan, state
 
 
-def test_quantum_gradients_scenario_1() -> None:
+def test_template_materialization_preserves_program_schema() -> None:
     template, prepared, _observable_plan, state = _one_qubit_problem()
     first = materialize_quantum_program(template, jnp.asarray([0.1]))
     second = materialize_quantum_program(template, jnp.asarray([0.7]))
@@ -64,6 +64,9 @@ def test_quantum_gradients_scenario_1() -> None:
     assert first_result.prepared_id == second_result.prepared_id
     assert int(first_result.numeric_version) == 1
     assert int(second_result.numeric_version) == 1
+
+
+def test_template_validation_rejects_invalid_bindings_and_qudit_rotations() -> None:
     layout = HilbertRegisterLayout(("q",), (2,))
     with pytest.raises(ValueError, match="contiguous"):
         QuantumProgramTemplate(
@@ -92,6 +95,9 @@ def test_quantum_gradients_scenario_1() -> None:
             (PauliRotationInstruction(("Z",), ("t",), 0),),
             state_kind="state-vector",
         )
+
+
+def test_parameter_shift_sums_shared_angle_occurrences() -> None:
     _template, prepared, observable_plan, state = _one_qubit_problem(occurrences=2)
     shift_plan = plan_parameter_shift(prepared.template)
     theta = jnp.asarray([0.23], dtype=jnp.float64)

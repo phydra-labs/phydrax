@@ -16,13 +16,16 @@ from phydrax.nn.layers import Dropout, inference_mode
 from phydrax.nn.models import EquinoxModel, EquinoxStructuredModel, FunctionalJAXAdapter
 
 
-def test_equinox_wrappers_scenario_1() -> None:
+def test_equinox_model_value_layout_tensor_io() -> None:
     module = eqx.nn.MLP(in_size=4, out_size=6, width_size=8, depth=2, key=jr.key(0))
     model = EquinoxModel(module, in_size=(2, 2), out_size=(3, 2))
 
     x = jnp.ones((2, 2))
     y = model(x)
     assert y.shape == (3, 2)
+
+
+def test_equinox_model_value_layout_scalar_io() -> None:
     module = eqx.nn.MLP(
         in_size="scalar",
         out_size="scalar",
@@ -35,12 +38,18 @@ def test_equinox_wrappers_scenario_1() -> None:
     x = jnp.array(1.25)
     y = model(x)
     assert y.shape == ()
+
+
+def test_equinox_model_passthrough_forwards_key_and_kwargs() -> None:
     module = eqx.nn.Dropout(p=0.5, inference=False)
     model = EquinoxModel(module, in_size=4, out_size=4, layout="passthrough")
 
     x = jnp.ones((4,))
     y = model(x, key=jr.key(2), inference=False)
     assert y.shape == x.shape
+
+
+def test_equinox_structured_model_value_layout_concatenates_tuple() -> None:
     module = eqx.nn.MLP(
         in_size=2, out_size="scalar", width_size=8, depth=2, key=jr.key(3)
     )
@@ -48,6 +57,9 @@ def test_equinox_wrappers_scenario_1() -> None:
 
     y = model((jnp.array(1.0), jnp.array(2.0)))
     assert y.shape == ()
+
+
+def test_equinox_wrappers_declare_wrapped_module_arrays_as_parameters() -> None:
     module = eqx.nn.MLP(in_size=2, out_size=3, width_size=4, depth=1, key=jr.key(4))
     arrays = jax.tree_util.tree_leaves(eqx.filter(module, eqx.is_inexact_array))
 
@@ -67,12 +79,20 @@ def test_equinox_wrappers_scenario_1() -> None:
         leaves = jax.tree_util.tree_leaves(parameters)
         assert len(leaves) == len(arrays)
         assert all(left is right for left, right in zip(leaves, arrays, strict=True))
+
+
+def test_equinox_wrappers_reject_stateful_modules_and_name_the_functional_adapter() -> (
+    None
+):
     module, _ = eqx.nn.make_with_state(eqx.nn.BatchNorm)(3, axis_name="batch")
 
     with pytest.raises(TypeError, match="stateful Equinox modules.*FunctionalJAXAdapter"):
         EquinoxModel(module, in_size=3, out_size=3)
     with pytest.raises(TypeError, match="stateful Equinox modules.*FunctionalJAXAdapter"):
         EquinoxStructuredModel(module, in_size=3, out_size=3)
+
+
+def test_functional_jax_adapter_threads_explicit_state_and_inference_mode() -> None:
     adapter = _running_mean_adapter(inference=False)
     x = jnp.asarray([1.0, 2.0, 3.0])
 
@@ -98,6 +118,9 @@ def test_equinox_wrappers_scenario_1() -> None:
         True,
     )
     assert jnp.allclose(eqx.filter_jit(lambda model, v: model(v))(adapter, x), output)
+
+
+def test_functional_jax_adapter_rejects_incongruent_next_state() -> None:
     adapter = FunctionalJAXAdapter(
         lambda parameters, model_state, x, key, *, inference: (
             x,
@@ -113,6 +136,9 @@ def test_equinox_wrappers_scenario_1() -> None:
         adapter(jnp.ones(3))
     with pytest.raises(TypeError, match="inference must be bool"):
         _running_mean_adapter(inference=1)
+
+
+def test_inference_mode_switches_mixed_phydrax_and_equinox_tree() -> None:
     tree = {
         "phydrax": Dropout(4, p=0.5, inference=False),
         "equinox": eqx.nn.Dropout(p=0.5, inference=False),

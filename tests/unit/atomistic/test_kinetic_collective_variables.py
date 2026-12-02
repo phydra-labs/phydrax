@@ -80,7 +80,7 @@ def _runtime() -> Any:
     return system, dynamics, state
 
 
-def test_kinetic_collective_variables_scenario_1() -> None:
+def test_kinetic_collective_variable_fit_preserves_learned_dimension_and_names() -> None:
     system, dynamics, state = _runtime()
     distance = phx.atomistic.sampling.CollectiveVariablePlan(
         phx.atomistic.sampling.CollectiveVariableKind.DISTANCE, [0, 1]
@@ -124,6 +124,9 @@ def test_kinetic_collective_variables_scenario_1() -> None:
         - energy(state.kinematics.positions - step * direction)
     ) / (2.0 * step)
     assert jnp.allclose(jnp.sum(gradient * direction), finite, rtol=1e-5)
+
+
+def test_kinetic_collective_variable_evaluates_runtime_native_support() -> None:
     system, dynamics, state = _runtime()
     distance = phx.atomistic.sampling.CollectiveVariablePlan(
         phx.atomistic.sampling.CollectiveVariableKind.DISTANCE, [0, 1]

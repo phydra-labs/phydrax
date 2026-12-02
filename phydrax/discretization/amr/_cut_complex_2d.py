@@ -343,6 +343,34 @@ def _fine_scale(hierarchy: CanonicalPatchHierarchy, level: int) -> int:
     )
 
 
+def _oriented_cut_cell_edges(
+    component_edges: list[tuple[_Edge2D, ...]], face_capacity: int, /
+) -> list[tuple[int, int, _Edge2D]]:
+    """Pair exact edge keys and keep the lower component as each internal owner."""
+    face_incidents: dict[tuple[Any, ...], list[tuple[int, _Edge2D]]] = {}
+    for component, edges in enumerate(component_edges):
+        for edge in edges:
+            key = tuple(sorted((edge.start.key, edge.stop.key), key=repr))
+            face_incidents.setdefault(key, []).append((component, edge))
+    records = []
+    for key in sorted(face_incidents, key=repr):
+        values = face_incidents[key]
+        if len(values) == 1:
+            records.append((values[0][0], -1, values[0][1]))
+        elif len(values) == 2:
+            first, second = values
+            records.append(
+                (first[0], second[0], first[1])
+                if first[0] < second[0]
+                else (second[0], first[0], second[1])
+            )
+        else:
+            raise ValueError("2-D cut face has more than two incidents.")
+    if len(records) > face_capacity:
+        raise ValueError("2-D cut face capacity is exceeded.")
+    return records
+
+
 class MultivaluedCutCell2DPlan(StrictModule, NonTrainableState):
     """Prepare disconnected and hole-bearing 2-D component face graphs."""
 
@@ -606,27 +634,7 @@ class MultivaluedCutCell2DPlan(StrictModule, NonTrainableState):
         )
         if active_count == 0 or active_count > capacity:
             raise ValueError("2-D cut component capacity is empty or exceeded.")
-        face_incidents: dict[tuple[Any, ...], list[tuple[int, _Edge2D]]] = {}
-        for component, edges in enumerate(component_edges):
-            for edge in edges:
-                key = tuple(sorted((edge.start.key, edge.stop.key), key=repr))
-                face_incidents.setdefault(key, []).append((component, edge))
-        records = []
-        for key in sorted(face_incidents, key=repr):
-            values = face_incidents[key]
-            if len(values) == 1:
-                records.append((values[0][0], -1, values[0][1]))
-            elif len(values) == 2:
-                first, second = values
-                records.append(
-                    (first[0], second[0], first[1])
-                    if first[0] < second[0]
-                    else (second[0], first[0], second[1])
-                )
-            else:
-                raise ValueError("2-D cut face has more than two incidents.")
-        if len(records) > face_capacity:
-            raise ValueError("2-D cut face capacity is exceeded.")
+        records = _oriented_cut_cell_edges(component_edges, face_capacity)
         component_active = np.zeros((capacity,), dtype=np.bool_)
         component_active[:active_count] = True
         level_array = np.full((capacity,), -1, dtype=np.int32)

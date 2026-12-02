@@ -81,7 +81,7 @@ class OnePlusTimeLatent(_AbstractBaseModel):
         return jnp.stack([jnp.array(1.0), t], axis=-1)
 
 
-def test_axis_aware_latent_contraction_scenario_1() -> None:
+def test_axis_contraction_plan_supports_multi_term_and_gather() -> None:
     case = AxisFactor(
         "case",
         jnp.asarray([[[1.0], [2.0]], [[3.0], [4.0]]]),
@@ -113,6 +113,9 @@ def test_axis_aware_latent_contraction_scenario_1() -> None:
 
     assert out.axes == ("obs",)
     assert jnp.allclose(out.data[:, 0], expected)
+
+
+def test_irregular_ragged_constraint_uses_case_major_axis_batch() -> None:
     inputs = jnp.asarray([[0.0], [1.0], [2.0]])
     times = jnp.asarray(
         [

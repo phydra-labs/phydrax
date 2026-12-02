@@ -48,8 +48,9 @@ def _direct(
     return jnp.sum(numerator * strengths[None, :] / (4.0 * jnp.pi * radii), axis=1)
 
 
-def test_multipole3d_scenario_1() -> None:
-    for plan_type, keyword, kernel in [
+@pytest.mark.parametrize(
+    ("plan_type", "keyword", "kernel"),
+    [
         (phx.operators.LaplaceMultipolePlan3D, {}, "laplace"),
         (phx.operators.HelmholtzMultipolePlan3D, {"wavenumber": 0.7}, "helmholtz"),
         (
@@ -57,38 +58,45 @@ def test_multipole3d_scenario_1() -> None:
             {"decay": 0.7},
             "modified-helmholtz",
         ),
-    ]:
-        sources, targets, strengths = _clustered_cloud()
-        prepared = plan_type(
-            sources,
-            [-1.0, -1.0, -1.0],
-            [1.0, 1.0, 1.0],
-            reference_targets=targets,
-            depth=4,
-            expansion_order=4,
-            source_leaf_occupancy=2,
-            **keyword,
-        ).prepare()
-        result = prepared.evaluate(sources, strengths, targets)
-        expected = _direct(kernel, sources, strengths, targets, 0.7)
-        # Expansion truncation scales with the absolute potential sum(|q| / (4 pi r)),
-        # not with the signed sum, which cancels about 450-fold at one screened target.
-        # At order 4 the Laplace tail bound sum(|q| rho**5 / (4 pi R (1 - rho))) of the
-        # realized V, W, and X routes stays below 7.5e-3 of that scale at every target;
-        # screened and low-frequency Helmholtz expansions share this geometric tail.
-        scale = _direct("laplace", sources, jnp.abs(strengths), targets)
-        np.testing.assert_array_less(jnp.abs(result.values - expected), 1e-2 * scale)
-        assert bool(result.successful)
-        assert int(result.p2m_count) == sources.shape[0]
-        assert int(result.m2m_count) > 0
-        assert int(result.m2l_count) > 0
-        assert int(result.p2l_count) > 0
-        assert int(result.l2l_count) > 0
-        assert int(result.l2p_count) == targets.shape[0]
-        assert int(result.m2p_count) > 0
-        assert int(result.p2p_count) > 0
-        assert bool(result.capacity.successful)
-        assert bool(result.truncation.well_separated)
+    ],
+)
+def test_complete_multipole_pipelines_match_direct_on_clustered_points(
+    plan_type: Any, keyword: Any, kernel: Any
+) -> None:
+    sources, targets, strengths = _clustered_cloud()
+    prepared = plan_type(
+        sources,
+        [-1.0, -1.0, -1.0],
+        [1.0, 1.0, 1.0],
+        reference_targets=targets,
+        depth=4,
+        expansion_order=4,
+        source_leaf_occupancy=2,
+        **keyword,
+    ).prepare()
+    result = prepared.evaluate(sources, strengths, targets)
+    expected = _direct(kernel, sources, strengths, targets, 0.7)
+    # Expansion truncation scales with the absolute potential sum(|q| / (4 pi r)),
+    # not with the signed sum, which cancels about 450-fold at one screened target.
+    # At order 4 the Laplace tail bound sum(|q| rho**5 / (4 pi R (1 - rho))) of the
+    # realized V, W, and X routes stays below 7.5e-3 of that scale at every target;
+    # screened and low-frequency Helmholtz expansions share this geometric tail.
+    scale = _direct("laplace", sources, jnp.abs(strengths), targets)
+    np.testing.assert_array_less(jnp.abs(result.values - expected), 1e-2 * scale)
+    assert bool(result.successful)
+    assert int(result.p2m_count) == sources.shape[0]
+    assert int(result.m2m_count) > 0
+    assert int(result.m2l_count) > 0
+    assert int(result.p2l_count) > 0
+    assert int(result.l2l_count) > 0
+    assert int(result.l2p_count) == targets.shape[0]
+    assert int(result.m2p_count) > 0
+    assert int(result.p2p_count) > 0
+    assert bool(result.capacity.successful)
+    assert bool(result.truncation.well_separated)
+
+
+def test_level_octree_accepts_source_motion_within_padding() -> None:
     sources, _, strengths = _clustered_cloud()
     prepared = phx.operators.LaplaceMultipolePlan3D(
         sources,
@@ -114,6 +122,9 @@ def test_multipole3d_scenario_1() -> None:
     far = sources + jnp.asarray([0.03, 0.0, 0.0])
     with pytest.raises(eqx.EquinoxRuntimeError, match="frozen-topology envelope"):
         prepared.evaluate(far, strengths)
+
+
+def test_laplace_elementary_translations_compose() -> None:
     prepared = phx.operators.LaplaceMultipolePlan3D(
         SOURCES,
         [-2.0, -2.0, -2.0],

@@ -236,20 +236,22 @@ def simulation_calibration(
             for path in plan.parameter_paths:
                 sample_components = sample_paths[path].reshape((weights.size, -1))
                 truth_components = truth[path].reshape((-1,))
-                lower_values.extend(
+                lower_values.append(
                     jnp.sum(
-                        weights * (sample_components[:, index] < truth_components[index])
+                        weights[:, None]
+                        * (sample_components < truth_components[None, :]),
+                        axis=0,
                     )
-                    for index in range(truth_components.size)
                 )
-                upper_values.extend(
+                upper_values.append(
                     jnp.sum(
-                        weights * (sample_components[:, index] <= truth_components[index])
+                        weights[:, None]
+                        * (sample_components <= truth_components[None, :]),
+                        axis=0,
                     )
-                    for index in range(truth_components.size)
                 )
-            lower = jnp.stack(tuple(lower_values))
-            upper = jnp.stack(tuple(upper_values))
+            lower = jnp.concatenate(lower_values)
+            upper = jnp.concatenate(upper_values)
         if plan.tie_policy == "randomized" and key is not None:
             random = jr.uniform(
                 derive_key(key, _CALIBRATION_RANK_ADDRESS, case_index), lower.shape
@@ -267,11 +269,11 @@ def simulation_calibration(
     case_valid = jnp.asarray(validity, dtype=jnp.bool_)
     valid_count = jnp.sum(case_valid)
     edges = jnp.linspace(0.0, 1.0, plan.num_bins + 1)
-    histograms = []
-    p_values = []
-    for component in range(ranks.shape[1]):
+    expected = valid_count / plan.num_bins
+
+    def component_histogram(rank: Array) -> tuple[Array, Array]:
         bins = jnp.clip(
-            jnp.searchsorted(edges, ranks[:, component], side="right") - 1,
+            jnp.searchsorted(edges, rank, side="right") - 1,
             0,
             plan.num_bins - 1,
         )
@@ -280,15 +282,13 @@ def simulation_calibration(
             .at[bins]
             .add(case_valid.astype(jnp.int32))
         )
-        expected = valid_count / plan.num_bins
         statistic = jnp.sum(
             (counts - expected) ** 2 / jnp.where(expected > 0.0, expected, 1.0)
         )
         p_value = jsp.special.gammaincc(0.5 * (plan.num_bins - 1), 0.5 * statistic)
-        histograms.append(counts)
-        p_values.append(p_value)
-    histogram_counts = jnp.stack(tuple(histograms))
-    raw_p_values = jnp.stack(tuple(p_values))
+        return counts, p_value
+
+    histogram_counts, raw_p_values = jax.lax.map(component_histogram, ranks.T)
     testing = adjust_p_values(
         raw_p_values,
         method=plan.multiple_testing_method,

@@ -22,7 +22,7 @@ def _lattice(nodes: Any) -> Any:
     return jnp.stack(jnp.meshgrid(*nodes, indexing="ij"), axis=-1)
 
 
-def test_generalized_warp_geometry_scenario_1() -> None:
+def test_rectilinear_sampling_identity_and_periodic_cell_translation() -> None:
     for spatial_shape in ((7,), (5, 6), (4, 5, 6)):
         dimensions = len(spatial_shape)
         nodes = tuple(_periodic_nodes(size) for size in spatial_shape)
@@ -55,6 +55,9 @@ def test_generalized_warp_geometry_scenario_1() -> None:
 
         assert jnp.allclose(identity, values)
         assert jnp.allclose(translated, expected, rtol=1e-6, atol=1e-6)
+
+
+def test_rectilinear_sampling_promotes_integral_inputs_before_interpolation() -> None:
     result = phx.nn.layers.sample_rectilinear_grid(
         jnp.array([0, 2])[:, None],
         jnp.array([[0.0]]),
@@ -66,6 +69,9 @@ def test_generalized_warp_geometry_scenario_1() -> None:
 
     assert jnp.issubdtype(result.dtype, jnp.inexact)
     assert jnp.allclose(result, jnp.array([[1.0]]))
+
+
+def test_rectilinear_boundary_modes() -> None:
     for boundary, coordinates, fill_value, expected, support in (
         (
             "periodic",
@@ -107,6 +113,9 @@ def test_generalized_warp_geometry_scenario_1() -> None:
 
         assert jnp.allclose(sampled[:, 0], jnp.asarray(expected))
         assert jnp.array_equal(actual_support, jnp.asarray(support))
+
+
+def test_masked_nan_corners_follow_nonreject_mask_semantics() -> None:
     for mask_mode, fill_value, expected, expected_support in (
         ("renormalize", -7.0, 1.0, True),
         ("strict", -7.0, -7.0, False),
@@ -125,6 +134,9 @@ def test_generalized_warp_geometry_scenario_1() -> None:
         assert jnp.isfinite(sampled[0, 0])
         assert sampled[0, 0] == expected
         assert support[0] == expected_support
+
+
+def test_reject_mask_mode_rejects_holes_even_when_payload_is_nan() -> None:
     with pytest.raises(
         eqx.EquinoxRuntimeError,
         match="reject mode does not permit source holes",
@@ -172,7 +184,7 @@ def test_nonuniform_rectilinear_nodes_are_affine_exact_eager_and_jit() -> None:
     assert jnp.allclose(compiled, eager, rtol=1e-6, atol=1e-6)
 
 
-def test_generalized_warp_geometry_scenario_2() -> None:
+def test_affine_warp_jacobian_and_determinant_are_exact_on_nonuniform_nodes() -> None:
     x = jnp.array([-1.0, -0.45, 0.2, 1.0])
     y = jnp.array([-1.0, -0.7, 0.15, 0.6, 1.0])
     coordinates = _lattice((x, y))
@@ -188,6 +200,9 @@ def test_generalized_warp_geometry_scenario_2() -> None:
 
     assert jnp.allclose(jacobian, expected, rtol=1e-5, atol=1e-6)
     assert jnp.allclose(jnp.linalg.det(jacobian), jnp.linalg.det(expected))
+
+
+def test_vector_covector_and_rank_two_tensor_transformation_laws() -> None:
     for variance, components in (
         (("contravariant",), jnp.array([2.0, -3.0])),
         (("covariant",), jnp.array([2.0, -3.0])),
@@ -219,6 +234,9 @@ def test_generalized_warp_geometry_scenario_2() -> None:
             expected = components / scales[:, None] * scales[None, :]
 
         assert jnp.allclose(transformed, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_periodic_density_remap_preserves_discrete_total_mass() -> None:
     size = 24
     x = _periodic_nodes(size)
     density = jnp.ones((size,))
@@ -239,7 +257,7 @@ def test_generalized_warp_geometry_scenario_2() -> None:
     assert jnp.allclose(jnp.sum(remapped), jnp.sum(density), rtol=1e-6, atol=1e-6)
 
 
-def test_generalized_warp_geometry_scenario_3() -> None:
+def test_manifold_projection_retraction_and_masked_nan_payloads() -> None:
     points = jnp.array(
         [
             [1.0, 0.0, 0.0],
@@ -293,6 +311,11 @@ def test_generalized_warp_geometry_scenario_3() -> None:
         atol=1e-6,
     )
     assert jnp.allclose(jnp.sum(diagnostics.interpolation_weights, axis=1), 1.0)
+
+
+def test_probabilistic_warp_mean_and_sample_routes_are_coherent_and_differentiable() -> (
+    None
+):
     layer = phx.nn.layers.ProbabilisticMultiheadWarp(
         spatial_ndim=1,
         in_channels=2,

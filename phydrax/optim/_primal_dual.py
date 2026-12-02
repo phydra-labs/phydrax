@@ -16,7 +16,7 @@ from jax import Array
 from jax.flatten_util import ravel_pytree
 from jaxtyping import PyTree
 
-from .._linear_refresh import prepare_refresh_state
+from .._linear_refresh import LinearRefreshState, prepare_refresh_state
 from .._tree_math import (
     tree_allfinite as _tree_allfinite,
 )
@@ -32,6 +32,7 @@ from ..linalg import (
     OperatorProperties,
     prepare_linearization,
     PreparedLinearization,
+    PreparedLinearSolve,
     saddle_point_system,
     solve as solve_linear,
     TolerancePolicy,
@@ -532,741 +533,328 @@ def _build_kkt_system(
     )
 
 
-def _solve_primal_dual_newton_krylov(
-    method: _AbstractPrimalDualInteriorMethod,
-    problem: MinimizationProblem,
-    initial_parameters: PyTree[Any],
+def _solve_primal_dual_direction(
+    prepared_kkt: PreparedLinearSolve,
+    constraint_linearization: PreparedLinearization,
+    current: _PrimalDualState,
+    current_equality: Array,
+    current_inequality: Array,
+    stationarity: Array,
+    inequality_slack: Array,
+    inverse_slack: Array,
+    complementarity_vector: Array,
+    target: Array,
+    correction: Array,
     /,
-    *,
-    termination: OptimizationTermination,
-    args: Any,
-) -> MinimizationResult:
-    if not problem.constraints and problem.bounds is None:
-        raise ValueError(
-            "Primal-dual interior methods require nonlinear constraints or parameter bounds."
+) -> tuple[LinearSolveResult, Array, Array, Array, Array]:
+    if current_inequality.size:
+        reduced_rhs_part = inverse_slack * (
+            complementarity_vector
+            + correction
+            - target
+            - current.inequality_multipliers * inequality_slack
         )
-    if not isinstance(termination, OptimizationTermination):
-        raise TypeError("termination must be an OptimizationTermination.")
-
-    layout = _constraint_layout(problem, initial_parameters, args)
-    flat_parameters, unravel = ravel_pytree(initial_parameters)
-    equality, inequality = _canonical_constraints(
-        problem,
-        layout,
-        initial_parameters,
-        args,
-    )
-    if method.predictor_corrector and inequality.size == 0:
-        raise ValueError(
-            "PrimalDualPredictorCorrector requires at least one inequality "
-            "constraint or finite one-sided parameter bound."
+        reduced_rhs = -stationarity + constraint_linearization.vjp(
+            (
+                jnp.zeros_like(current_equality),
+                reduced_rhs_part,
+            )
         )
-    equality_multipliers = jnp.zeros_like(equality)
-    inequality_multipliers = jnp.ones_like(inequality)
-    slacks = jnp.maximum(-inequality, method.initial_barrier)
-    barrier = jnp.asarray(method.initial_barrier, dtype=flat_parameters.dtype)
-    constraint_sources = len(problem.constraints) + int(problem.bounds is not None)
-    constraint_sources_ = jnp.asarray(constraint_sources, dtype=jnp.int32)
-    equality_action_factor = jnp.asarray(
-        1 + int(equality.size > 0),
-        dtype=jnp.int32,
+    else:
+        reduced_rhs = -stationarity
+    result = solve_linear(
+        prepared_kkt,
+        (reduced_rhs, -current_equality),
     )
-
-    def initial_constraints(candidate: Array) -> tuple[Array, Array]:
-        return _canonical_constraints(problem, layout, unravel(candidate), args)
-
-    initial_kkt = _build_kkt_system(
-        method,
-        problem,
-        layout,
-        unravel,
-        args,
-        flat_parameters,
-        equality_multipliers,
-        equality,
-        inequality_multipliers,
-        slacks,
-        initial_constraints,
-        prepare_linearization(initial_constraints, flat_parameters),
-    )
-    _, linear_refresh_state = prepare_refresh_state(
-        initial_kkt,
-        method.linear_policy,
-    )
-    linear_refresh_arrays, linear_refresh_static = eqx.partition(
-        linear_refresh_state,
-        eqx.is_array,
-    )
-    zero = jnp.asarray(0, dtype=jnp.int32)
-    counters = _PrimalDualCounters(
-        accepted_steps=zero,
-        rejected_steps=zero,
-        objective_evaluations=zero,
-        gradient_evaluations=zero,
-        constraint_evaluations=constraint_sources_,
-        linear_solves=zero,
-        numeric_refreshes=jnp.asarray(1, dtype=jnp.int32),
-        linear_iterations=zero,
-        globalization_evaluations=zero,
-        direction_fallbacks=zero,
-        jvp_evaluations=zero,
-        vjp_evaluations=zero,
-        hvp_evaluations=zero,
-    )
-    finite_initial = (
-        _tree_allfinite(initial_parameters)
-        & jnp.all(jnp.isfinite(equality))
-        & jnp.all(jnp.isfinite(inequality))
-    )
-    infeasible_start = method.requires_feasible_start & (
-        _constraint_violation(equality, inequality) > method.active_tolerance
-    )
-    initial_status = jnp.where(
-        ~finite_initial,
-        int(OptimizationStatus.NONFINITE_INPUT),
-        jnp.where(
-            infeasible_start,
-            int(OptimizationStatus.INFEASIBLE),
-            int(OptimizationStatus.ITERATING),
-        ),
-    ).astype(jnp.int32)
-    state = _PrimalDualState(
-        iteration=zero,
-        parameters=flat_parameters,
-        equality_multipliers=equality_multipliers,
-        inequality_multipliers=inequality_multipliers,
-        slacks=slacks,
-        barrier=barrier,
-        status=initial_status,
-        initial_optimality=jnp.asarray(jnp.nan, dtype=flat_parameters.dtype),
-        final_step_norm=jnp.asarray(0.0, dtype=flat_parameters.dtype),
-        accepted_rate=jnp.asarray(0.0, dtype=flat_parameters.dtype),
-        counters=counters,
-        linear_refresh_arrays=linear_refresh_arrays,
-    )
-
-    def outer_condition(current: _PrimalDualState) -> Array:
-        within_evaluations = (
-            jnp.asarray(True)
-            if termination.maximum_evaluations is None
-            else current.counters.objective_evaluations < termination.maximum_evaluations
+    primal_direction, equality_direction_ = result.value
+    if current_inequality.size:
+        inequality_direction = constraint_linearization.jvp(primal_direction)[1]
+        slack_direction_ = -inequality_slack - inequality_direction
+        multiplier_direction_ = inverse_slack * (
+            -complementarity_vector
+            - correction
+            + target
+            + current.inequality_multipliers * inequality_slack
+            + current.inequality_multipliers * inequality_direction
         )
-        return (
-            (current.status == int(OptimizationStatus.ITERATING))
-            & (current.iteration < termination.maximum_steps)
-            & within_evaluations
+    else:
+        slack_direction_ = current.slacks
+        multiplier_direction_ = current.inequality_multipliers
+    return (
+        result,
+        primal_direction,
+        equality_direction_,
+        slack_direction_,
+        multiplier_direction_,
+    )
+
+
+def _primal_dual_direction_pair(
+    method: _AbstractPrimalDualInteriorMethod,
+    current: _PrimalDualState,
+    current_inequality: Array,
+    complementarity_vector: Array,
+    solve_direction: Callable[
+        [Array, Array], tuple[LinearSolveResult, Array, Array, Array, Array]
+    ],
+    /,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
+    zero_correction = jnp.zeros_like(complementarity_vector)
+    if isinstance(method, PrimalDualPredictorCorrector) and current_inequality.size:
+        (
+            affine_result,
+            _,
+            _,
+            affine_slack_direction,
+            affine_multiplier_direction,
+        ) = solve_direction(
+            jnp.asarray(0.0, dtype=current.parameters.dtype),
+            zero_correction,
         )
-
-    def outer_body(current: _PrimalDualState) -> _PrimalDualState:
-        def current_constraints(candidate: Array) -> tuple[Array, Array]:
-            return _canonical_constraints(problem, layout, unravel(candidate), args)
-
-        constraint_linearization = prepare_linearization(
-            current_constraints,
-            current.parameters,
-            linearization_id="primal-dual-constraints",
+        affine_primal_rate = _fraction_to_boundary(
+            current.slacks,
+            affine_slack_direction,
+            1.0,
+        )
+        affine_dual_rate = _fraction_to_boundary(
+            current.inequality_multipliers,
+            affine_multiplier_direction,
+            1.0,
+        )
+        average_complementarity = jnp.mean(complementarity_vector)
+        affine_complementarity = jnp.mean(
+            (current.slacks + affine_primal_rate * affine_slack_direction)
+            * (
+                current.inequality_multipliers
+                + affine_dual_rate * affine_multiplier_direction
+            )
+        )
+        centering_ratio = jnp.clip(
+            affine_complementarity / jnp.maximum(average_complementarity, 1e-30),
+            0.0,
+            1.0,
+        )
+        centering_parameter = centering_ratio**method.centering_power
+        target_barrier = centering_parameter * average_complementarity
+        complementarity_correction = affine_slack_direction * affine_multiplier_direction
+        (
+            linear_result,
+            direction,
+            equality_direction,
+            slack_direction,
+            multiplier_direction,
+        ) = solve_direction(
+            target_barrier,
+            complementarity_correction,
+        )
+        solve_count = jnp.asarray(2, dtype=jnp.int32)
+        operator_actions = jnp.asarray(
+            affine_result.diagnostics.matvec_count,
+            dtype=jnp.int32,
+        ) + jnp.asarray(
+            linear_result.diagnostics.matvec_count,
+            dtype=jnp.int32,
+        )
+        linear_iterations = jnp.asarray(
+            affine_result.diagnostics.iterations,
+            dtype=jnp.int32,
+        ) + jnp.asarray(
+            linear_result.diagnostics.iterations,
+            dtype=jnp.int32,
+        )
+        usable_linear_status = _usable_linear_status(
+            affine_result.status
+        ) & _usable_linear_status(linear_result.status)
+    else:
+        target_barrier = (
+            jnp.minimum(
+                current.barrier,
+                method.centering * jnp.mean(complementarity_vector),
+            )
+            if current_inequality.size
+            else jnp.asarray(
+                0.0,
+                dtype=current.parameters.dtype,
+            )
         )
         (
-            value,
+            linear_result,
+            direction,
+            equality_direction,
+            slack_direction,
+            multiplier_direction,
+        ) = solve_direction(
+            target_barrier,
+            zero_correction,
+        )
+        solve_count = jnp.asarray(1, dtype=jnp.int32)
+        operator_actions = jnp.asarray(
+            linear_result.diagnostics.matvec_count,
+            dtype=jnp.int32,
+        )
+        linear_iterations = jnp.asarray(
+            linear_result.diagnostics.iterations,
+            dtype=jnp.int32,
+        )
+        usable_linear_status = _usable_linear_status(linear_result.status)
+    return (
+        direction,
+        equality_direction,
+        slack_direction,
+        multiplier_direction,
+        target_barrier,
+        solve_count,
+        operator_actions,
+        linear_iterations,
+        usable_linear_status,
+    )
+
+
+def _search_primal_dual_step(
+    method: _AbstractPrimalDualInteriorMethod,
+    problem: MinimizationProblem,
+    layout: _ConstraintLayout,
+    unravel: _Unravel,
+    current: _PrimalDualState,
+    directions: tuple[Array, Array, Array, Array],
+    current_residual: Array,
+    target_barrier: Array,
+    args: Any,
+    /,
+) -> _LineSearchCarry:
+    direction, equality_direction, slack_direction, multiplier_direction = directions
+    initial_rate = jnp.minimum(
+        _fraction_to_boundary(
+            current.slacks,
+            slack_direction,
+            method.fraction_to_boundary,
+        ),
+        _fraction_to_boundary(
+            current.inequality_multipliers,
+            multiplier_direction,
+            method.fraction_to_boundary,
+        ),
+    )
+
+    def line_condition(carry: _LineSearchCarry) -> Array:
+        trial, _, accepted, *_ = carry
+        return (trial < method.maximum_line_search_steps) & (~accepted)
+
+    def line_body(carry: _LineSearchCarry) -> _LineSearchCarry:
+        (
+            trial,
+            rate,
             _,
-            current_equality,
-            current_inequality,
-            stationarity,
-            constraints,
+            accepted_parameters,
+            accepted_equality_multipliers,
+            accepted_inequality_multipliers,
+            accepted_slacks,
+            accepted_step_norm,
+            accepted_rate,
+        ) = carry
+        candidate_parameters = current.parameters + rate * direction
+        candidate_equality_multipliers = (
+            current.equality_multipliers + rate * equality_direction
+        )
+        candidate_inequality_multipliers = (
+            current.inequality_multipliers + rate * multiplier_direction
+        )
+        candidate_slacks = current.slacks + rate * slack_direction
+        (
+            candidate_value,
+            _,
+            candidate_equality,
+            candidate_inequality,
+            candidate_stationarity,
+            _,
         ) = _point_data(
             problem,
             layout,
             unravel,
-            current.parameters,
+            candidate_parameters,
             args,
             (
-                current.equality_multipliers,
-                current.inequality_multipliers,
-            ),
-            constraint_linearization,
-        )
-        evaluated_counters = current.counters._replace(
-            objective_evaluations=current.counters.objective_evaluations + 1,
-            gradient_evaluations=current.counters.gradient_evaluations + 1,
-            constraint_evaluations=(
-                current.counters.constraint_evaluations + constraint_sources_
-            ),
-            vjp_evaluations=current.counters.vjp_evaluations + 1,
-        )
-        inequality_slack = current_inequality + current.slacks
-        complementarity_vector = current.slacks * current.inequality_multipliers
-        primal = _constraint_violation(current_equality, current_inequality)
-        dual = jnp.maximum(
-            jnp.linalg.norm(stationarity),
-            _max_positive(-current.inequality_multipliers),
-        )
-        complementarity = _max_abs(complementarity_vector)
-        optimality = jnp.maximum(
-            jnp.maximum(jnp.maximum(primal, dual), complementarity),
-            _max_abs(inequality_slack),
-        )
-        initial_optimality = jnp.where(
-            current.iteration == 0,
-            optimality,
-            current.initial_optimality,
-        )
-        evaluated = current._replace(
-            initial_optimality=initial_optimality,
-            counters=evaluated_counters,
-        )
-        finite = (
-            jnp.isfinite(value)
-            & jnp.isfinite(optimality)
-            & jnp.all(jnp.isfinite(stationarity))
-        )
-        converged = optimality <= termination.optimality_threshold(initial_optimality)
-
-        def nonfinite_step(_: None) -> _PrimalDualState:
-            return evaluated._replace(
-                status=jnp.asarray(
-                    int(OptimizationStatus.NONFINITE_EVALUATION),
-                    dtype=jnp.int32,
-                ),
-                counters=evaluated.counters._replace(
-                    rejected_steps=evaluated.counters.rejected_steps + 1,
-                ),
-            )
-
-        def converged_step(_: None) -> _PrimalDualState:
-            return evaluated._replace(
-                status=jnp.asarray(
-                    int(OptimizationStatus.SUCCESS),
-                    dtype=jnp.int32,
-                )
-            )
-
-        def newton_step(_operand: None) -> _PrimalDualState:
-            inverse_slack = (
-                1.0 / jnp.maximum(current.slacks, method.minimum_slack)
-                if current_inequality.size
-                else current.slacks
-            )
-            kkt_system = _build_kkt_system(
-                method,
-                problem,
-                layout,
-                unravel,
-                args,
-                current.parameters,
-                current.equality_multipliers,
-                current_equality,
-                current.inequality_multipliers,
-                current.slacks,
-                constraints,
-                constraint_linearization,
-            )
-            current_refresh_state = eqx.combine(
-                current.linear_refresh_arrays,
-                linear_refresh_static,
-            )
-            prepared_kkt, next_refresh_state = current_refresh_state.refresh(kkt_system)
-            next_refresh_arrays, _ = eqx.partition(
-                next_refresh_state,
-                eqx.is_array,
-            )
-
-            def solve_direction(
-                target: Array,
-                correction: Array,
-            ) -> tuple[LinearSolveResult, Array, Array, Array, Array]:
-                if current_inequality.size:
-                    reduced_rhs_part = inverse_slack * (
-                        complementarity_vector
-                        + correction
-                        - target
-                        - current.inequality_multipliers * inequality_slack
-                    )
-                    reduced_rhs = -stationarity + constraint_linearization.vjp(
-                        (
-                            jnp.zeros_like(current_equality),
-                            reduced_rhs_part,
-                        )
-                    )
-                else:
-                    reduced_rhs = -stationarity
-                result = solve_linear(
-                    prepared_kkt,
-                    (reduced_rhs, -current_equality),
-                )
-                primal_direction, equality_direction_ = result.value
-                if current_inequality.size:
-                    inequality_direction = constraint_linearization.jvp(primal_direction)[
-                        1
-                    ]
-                    slack_direction_ = -inequality_slack - inequality_direction
-                    multiplier_direction_ = inverse_slack * (
-                        -complementarity_vector
-                        - correction
-                        + target
-                        + current.inequality_multipliers * inequality_slack
-                        + current.inequality_multipliers * inequality_direction
-                    )
-                else:
-                    slack_direction_ = current.slacks
-                    multiplier_direction_ = current.inequality_multipliers
-                return (
-                    result,
-                    primal_direction,
-                    equality_direction_,
-                    slack_direction_,
-                    multiplier_direction_,
-                )
-
-            zero_correction = jnp.zeros_like(complementarity_vector)
-            if (
-                isinstance(method, PrimalDualPredictorCorrector)
-                and current_inequality.size
-            ):
-                (
-                    affine_result,
-                    _,
-                    _,
-                    affine_slack_direction,
-                    affine_multiplier_direction,
-                ) = solve_direction(
-                    jnp.asarray(0.0, dtype=current.parameters.dtype),
-                    zero_correction,
-                )
-                affine_primal_rate = _fraction_to_boundary(
-                    current.slacks,
-                    affine_slack_direction,
-                    1.0,
-                )
-                affine_dual_rate = _fraction_to_boundary(
-                    current.inequality_multipliers,
-                    affine_multiplier_direction,
-                    1.0,
-                )
-                average_complementarity = jnp.mean(complementarity_vector)
-                affine_complementarity = jnp.mean(
-                    (current.slacks + affine_primal_rate * affine_slack_direction)
-                    * (
-                        current.inequality_multipliers
-                        + affine_dual_rate * affine_multiplier_direction
-                    )
-                )
-                centering_ratio = jnp.clip(
-                    affine_complementarity / jnp.maximum(average_complementarity, 1e-30),
-                    0.0,
-                    1.0,
-                )
-                centering_parameter = centering_ratio**method.centering_power
-                target_barrier = centering_parameter * average_complementarity
-                complementarity_correction = (
-                    affine_slack_direction * affine_multiplier_direction
-                )
-                (
-                    linear_result,
-                    direction,
-                    equality_direction,
-                    slack_direction,
-                    multiplier_direction,
-                ) = solve_direction(
-                    target_barrier,
-                    complementarity_correction,
-                )
-                solve_count = jnp.asarray(2, dtype=jnp.int32)
-                operator_actions = jnp.asarray(
-                    affine_result.diagnostics.matvec_count,
-                    dtype=jnp.int32,
-                ) + jnp.asarray(
-                    linear_result.diagnostics.matvec_count,
-                    dtype=jnp.int32,
-                )
-                linear_iterations = jnp.asarray(
-                    affine_result.diagnostics.iterations,
-                    dtype=jnp.int32,
-                ) + jnp.asarray(
-                    linear_result.diagnostics.iterations,
-                    dtype=jnp.int32,
-                )
-                usable_linear_status = _usable_linear_status(
-                    affine_result.status
-                ) & _usable_linear_status(linear_result.status)
-            else:
-                target_barrier = (
-                    jnp.minimum(
-                        current.barrier,
-                        method.centering * jnp.mean(complementarity_vector),
-                    )
-                    if current_inequality.size
-                    else jnp.asarray(
-                        0.0,
-                        dtype=current.parameters.dtype,
-                    )
-                )
-                (
-                    linear_result,
-                    direction,
-                    equality_direction,
-                    slack_direction,
-                    multiplier_direction,
-                ) = solve_direction(
-                    target_barrier,
-                    zero_correction,
-                )
-                solve_count = jnp.asarray(1, dtype=jnp.int32)
-                operator_actions = jnp.asarray(
-                    linear_result.diagnostics.matvec_count,
-                    dtype=jnp.int32,
-                )
-                linear_iterations = jnp.asarray(
-                    linear_result.diagnostics.iterations,
-                    dtype=jnp.int32,
-                )
-                usable_linear_status = _usable_linear_status(linear_result.status)
-
-            derivative_increment = jnp.where(
-                current_inequality.size > 0,
-                solve_count,
-                jnp.asarray(0, dtype=jnp.int32),
-            )
-            solve_counters = evaluated.counters._replace(
-                linear_solves=(evaluated.counters.linear_solves + solve_count),
-                numeric_refreshes=evaluated.counters.numeric_refreshes + 1,
-                linear_iterations=(
-                    evaluated.counters.linear_iterations + linear_iterations
-                ),
-                hvp_evaluations=(evaluated.counters.hvp_evaluations + operator_actions),
-                jvp_evaluations=(
-                    evaluated.counters.jvp_evaluations
-                    + equality_action_factor * operator_actions
-                    + derivative_increment
-                ),
-                vjp_evaluations=(
-                    evaluated.counters.vjp_evaluations
-                    + equality_action_factor * operator_actions
-                    + derivative_increment
-                ),
-            )
-            usable_direction = (
-                usable_linear_status
-                & jnp.all(jnp.isfinite(direction))
-                & jnp.all(jnp.isfinite(equality_direction))
-                & jnp.all(jnp.isfinite(multiplier_direction))
-                & jnp.all(jnp.isfinite(slack_direction))
-            )
-            current_residual = _residual_norm(
-                stationarity,
-                current_equality,
-                inequality_slack,
-                complementarity_vector - target_barrier,
-            )
-
-            def line_search(_: None) -> _LineSearchCarry:
-                initial_rate = jnp.minimum(
-                    _fraction_to_boundary(
-                        current.slacks,
-                        slack_direction,
-                        method.fraction_to_boundary,
-                    ),
-                    _fraction_to_boundary(
-                        current.inequality_multipliers,
-                        multiplier_direction,
-                        method.fraction_to_boundary,
-                    ),
-                )
-
-                def line_condition(carry: _LineSearchCarry) -> Array:
-                    trial, _, accepted, *_ = carry
-                    return (trial < method.maximum_line_search_steps) & (~accepted)
-
-                def line_body(carry: _LineSearchCarry) -> _LineSearchCarry:
-                    (
-                        trial,
-                        rate,
-                        _,
-                        accepted_parameters,
-                        accepted_equality_multipliers,
-                        accepted_inequality_multipliers,
-                        accepted_slacks,
-                        accepted_step_norm,
-                        accepted_rate,
-                    ) = carry
-                    candidate_parameters = current.parameters + rate * direction
-                    candidate_equality_multipliers = (
-                        current.equality_multipliers + rate * equality_direction
-                    )
-                    candidate_inequality_multipliers = (
-                        current.inequality_multipliers + rate * multiplier_direction
-                    )
-                    candidate_slacks = current.slacks + rate * slack_direction
-                    (
-                        candidate_value,
-                        _,
-                        candidate_equality,
-                        candidate_inequality,
-                        candidate_stationarity,
-                        _,
-                    ) = _point_data(
-                        problem,
-                        layout,
-                        unravel,
-                        candidate_parameters,
-                        args,
-                        (
-                            candidate_equality_multipliers,
-                            candidate_inequality_multipliers,
-                        ),
-                    )
-                    candidate_residual = _residual_norm(
-                        candidate_stationarity,
-                        candidate_equality,
-                        candidate_inequality + candidate_slacks,
-                        (
-                            candidate_slacks * candidate_inequality_multipliers
-                            - target_barrier
-                        ),
-                    )
-                    sufficient = (
-                        candidate_residual
-                        <= (1.0 - method.sufficient_decrease * rate) * current_residual
-                    )
-                    accepted = (
-                        jnp.isfinite(candidate_value)
-                        & jnp.isfinite(candidate_residual)
-                        & jnp.all(candidate_slacks > 0.0)
-                        & jnp.all(candidate_inequality_multipliers > 0.0)
-                        & sufficient
-                    )
-                    return (
-                        trial + 1,
-                        rate * method.line_search_contraction,
-                        accepted,
-                        jnp.where(
-                            accepted,
-                            candidate_parameters,
-                            accepted_parameters,
-                        ),
-                        jnp.where(
-                            accepted,
-                            candidate_equality_multipliers,
-                            accepted_equality_multipliers,
-                        ),
-                        jnp.where(
-                            accepted,
-                            candidate_inequality_multipliers,
-                            accepted_inequality_multipliers,
-                        ),
-                        jnp.where(
-                            accepted,
-                            candidate_slacks,
-                            accepted_slacks,
-                        ),
-                        jnp.where(
-                            accepted,
-                            rate * jnp.linalg.norm(direction),
-                            accepted_step_norm,
-                        ),
-                        jnp.where(accepted, rate, accepted_rate),
-                    )
-
-                return jax.lax.while_loop(
-                    line_condition,
-                    line_body,
-                    (
-                        jnp.asarray(0, dtype=jnp.int32),
-                        initial_rate,
-                        jnp.asarray(False),
-                        current.parameters,
-                        current.equality_multipliers,
-                        current.inequality_multipliers,
-                        current.slacks,
-                        current.final_step_norm,
-                        current.accepted_rate,
-                    ),
-                )
-
-            def unusable_line_search(_: None) -> _LineSearchCarry:
-                return (
-                    jnp.asarray(0, dtype=jnp.int32),
-                    jnp.asarray(0.0, dtype=current.parameters.dtype),
-                    jnp.asarray(False),
-                    current.parameters,
-                    current.equality_multipliers,
-                    current.inequality_multipliers,
-                    current.slacks,
-                    current.final_step_norm,
-                    current.accepted_rate,
-                )
-
-            (
-                line_evaluations,
-                _,
-                accepted,
-                candidate_parameters,
                 candidate_equality_multipliers,
                 candidate_inequality_multipliers,
-                candidate_slacks,
-                candidate_step_norm,
-                candidate_rate,
-            ) = jax.lax.cond(
-                usable_direction,
-                line_search,
-                unusable_line_search,
-                None,
-            )
-            trial_counters = solve_counters._replace(
-                objective_evaluations=(
-                    solve_counters.objective_evaluations + line_evaluations
-                ),
-                gradient_evaluations=(
-                    solve_counters.gradient_evaluations + line_evaluations
-                ),
-                constraint_evaluations=(
-                    solve_counters.constraint_evaluations
-                    + constraint_sources_ * line_evaluations
-                ),
-                globalization_evaluations=(
-                    solve_counters.globalization_evaluations + line_evaluations
-                ),
-                vjp_evaluations=(solve_counters.vjp_evaluations + line_evaluations),
-            )
-
-            def accept_newton_step(_: None) -> _PrimalDualState:
-                stagnated = candidate_step_norm <= termination.step_threshold(
-                    jnp.linalg.norm(candidate_parameters)
-                )
-                next_status = jnp.where(
-                    stagnated,
-                    int(OptimizationStatus.STAGNATION),
-                    int(OptimizationStatus.ITERATING),
-                ).astype(jnp.int32)
-                return evaluated._replace(
-                    iteration=evaluated.iteration + 1,
-                    parameters=candidate_parameters,
-                    equality_multipliers=candidate_equality_multipliers,
-                    inequality_multipliers=candidate_inequality_multipliers,
-                    slacks=candidate_slacks,
-                    barrier=jnp.maximum(
-                        method.minimum_slack,
-                        evaluated.barrier * method.barrier_reduction,
-                    ),
-                    status=next_status,
-                    final_step_norm=candidate_step_norm,
-                    accepted_rate=candidate_rate,
-                    counters=trial_counters._replace(
-                        accepted_steps=trial_counters.accepted_steps + 1,
-                    ),
-                    linear_refresh_arrays=next_refresh_arrays,
-                )
-
-            def restore_step(_operand: None) -> _PrimalDualState:
-                (
-                    restored_parameters,
-                    _,
-                    restored_inequality,
-                    restored,
-                    restoration_evaluations,
-                    restoration_rate,
-                ) = _restore_feasibility(
-                    method,
-                    constraints,
-                    current.parameters,
-                    current_equality,
-                    current_inequality,
-                )
-                restoration_counters = trial_counters._replace(
-                    accepted_steps=(
-                        trial_counters.accepted_steps + restored.astype(jnp.int32)
-                    ),
-                    rejected_steps=trial_counters.rejected_steps + 1,
-                    gradient_evaluations=(trial_counters.gradient_evaluations + 1),
-                    constraint_evaluations=(
-                        trial_counters.constraint_evaluations
-                        + constraint_sources_ * (restoration_evaluations + 1)
-                    ),
-                    globalization_evaluations=(
-                        trial_counters.globalization_evaluations + restoration_evaluations
-                    ),
-                    direction_fallbacks=(trial_counters.direction_fallbacks + 1),
-                    vjp_evaluations=trial_counters.vjp_evaluations + 1,
-                )
-                failed_restoration = evaluated._replace(
-                    iteration=evaluated.iteration + 1,
-                    status=jnp.asarray(
-                        int(OptimizationStatus.RESTORATION_FAILED),
-                        dtype=jnp.int32,
-                    ),
-                    counters=restoration_counters,
-                    linear_refresh_arrays=next_refresh_arrays,
-                )
-
-                def commit_restoration(_: None) -> _PrimalDualState:
-                    return failed_restoration._replace(
-                        parameters=restored_parameters,
-                        inequality_multipliers=jnp.maximum(
-                            current.inequality_multipliers,
-                            method.initial_barrier,
-                        ),
-                        slacks=jnp.maximum(
-                            -restored_inequality,
-                            method.initial_barrier,
-                        ),
-                        status=jnp.asarray(
-                            int(OptimizationStatus.ITERATING),
-                            dtype=jnp.int32,
-                        ),
-                        final_step_norm=jnp.linalg.norm(
-                            restored_parameters - current.parameters
-                        ),
-                        accepted_rate=restoration_rate,
-                    )
-
-                return jax.lax.cond(
-                    restored,
-                    commit_restoration,
-                    lambda _: failed_restoration,
-                    None,
-                )
-
-            if method.predictor_corrector:
-
-                def reject_predictor_corrector(_: None) -> _PrimalDualState:
-                    return evaluated._replace(
-                        iteration=evaluated.iteration + 1,
-                        status=jnp.where(
-                            usable_direction,
-                            int(OptimizationStatus.LINE_SEARCH_FAILED),
-                            int(OptimizationStatus.LINEAR_SOLVE_FAILED),
-                        ).astype(jnp.int32),
-                        counters=trial_counters._replace(
-                            rejected_steps=trial_counters.rejected_steps + 1,
-                        ),
-                        linear_refresh_arrays=next_refresh_arrays,
-                    )
-
-                return jax.lax.cond(
-                    accepted,
-                    accept_newton_step,
-                    reject_predictor_corrector,
-                    None,
-                )
-            return jax.lax.cond(
-                accepted,
-                accept_newton_step,
-                restore_step,
-                None,
-            )
-
-        return jax.lax.cond(
-            finite,
-            lambda _: jax.lax.cond(
-                converged,
-                converged_step,
-                newton_step,
-                None,
             ),
-            nonfinite_step,
-            None,
+        )
+        candidate_residual = _residual_norm(
+            candidate_stationarity,
+            candidate_equality,
+            candidate_inequality + candidate_slacks,
+            (candidate_slacks * candidate_inequality_multipliers - target_barrier),
+        )
+        sufficient = (
+            candidate_residual
+            <= (1.0 - method.sufficient_decrease * rate) * current_residual
+        )
+        accepted = (
+            jnp.isfinite(candidate_value)
+            & jnp.isfinite(candidate_residual)
+            & jnp.all(candidate_slacks > 0.0)
+            & jnp.all(candidate_inequality_multipliers > 0.0)
+            & sufficient
+        )
+        return (
+            trial + 1,
+            rate * method.line_search_contraction,
+            accepted,
+            jnp.where(
+                accepted,
+                candidate_parameters,
+                accepted_parameters,
+            ),
+            jnp.where(
+                accepted,
+                candidate_equality_multipliers,
+                accepted_equality_multipliers,
+            ),
+            jnp.where(
+                accepted,
+                candidate_inequality_multipliers,
+                accepted_inequality_multipliers,
+            ),
+            jnp.where(
+                accepted,
+                candidate_slacks,
+                accepted_slacks,
+            ),
+            jnp.where(
+                accepted,
+                rate * jnp.linalg.norm(direction),
+                accepted_step_norm,
+            ),
+            jnp.where(accepted, rate, accepted_rate),
         )
 
-    state = jax.lax.while_loop(outer_condition, outer_body, state)
+    return jax.lax.while_loop(
+        line_condition,
+        line_body,
+        (
+            jnp.asarray(0, dtype=jnp.int32),
+            initial_rate,
+            jnp.asarray(False),
+            current.parameters,
+            current.equality_multipliers,
+            current.inequality_multipliers,
+            current.slacks,
+            current.final_step_norm,
+            current.accepted_rate,
+        ),
+    )
+
+
+def _primal_dual_result(
+    method: _AbstractPrimalDualInteriorMethod,
+    problem: MinimizationProblem,
+    layout: _ConstraintLayout,
+    unravel: _Unravel,
+    state: _PrimalDualState,
+    termination: OptimizationTermination,
+    constraint_sources_: Array,
+    args: Any,
+    /,
+) -> MinimizationResult:
     if termination.maximum_evaluations is not None:
         state = state._replace(
             status=jnp.where(
@@ -1409,6 +997,561 @@ def _solve_primal_dual_newton_krylov(
         diagnostics,
         provenance,
         certificate=certificate,
+    )
+
+
+def _restore_primal_dual_step(
+    method: _AbstractPrimalDualInteriorMethod,
+    constraints: _ConstraintFunction,
+    current: _PrimalDualState,
+    evaluated: _PrimalDualState,
+    current_equality: Array,
+    current_inequality: Array,
+    trial_counters: _PrimalDualCounters,
+    constraint_sources_: Array,
+    next_refresh_arrays: LinearRefreshState,
+    /,
+) -> _PrimalDualState:
+    (
+        restored_parameters,
+        _,
+        restored_inequality,
+        restored,
+        restoration_evaluations,
+        restoration_rate,
+    ) = _restore_feasibility(
+        method,
+        constraints,
+        current.parameters,
+        current_equality,
+        current_inequality,
+    )
+    restoration_counters = trial_counters._replace(
+        accepted_steps=(trial_counters.accepted_steps + restored.astype(jnp.int32)),
+        rejected_steps=trial_counters.rejected_steps + 1,
+        gradient_evaluations=(trial_counters.gradient_evaluations + 1),
+        constraint_evaluations=(
+            trial_counters.constraint_evaluations
+            + constraint_sources_ * (restoration_evaluations + 1)
+        ),
+        globalization_evaluations=(
+            trial_counters.globalization_evaluations + restoration_evaluations
+        ),
+        direction_fallbacks=(trial_counters.direction_fallbacks + 1),
+        vjp_evaluations=trial_counters.vjp_evaluations + 1,
+    )
+    failed_restoration = evaluated._replace(
+        iteration=evaluated.iteration + 1,
+        status=jnp.asarray(
+            int(OptimizationStatus.RESTORATION_FAILED),
+            dtype=jnp.int32,
+        ),
+        counters=restoration_counters,
+        linear_refresh_arrays=next_refresh_arrays,
+    )
+
+    def commit_restoration(_: None) -> _PrimalDualState:
+        return failed_restoration._replace(
+            parameters=restored_parameters,
+            inequality_multipliers=jnp.maximum(
+                current.inequality_multipliers,
+                method.initial_barrier,
+            ),
+            slacks=jnp.maximum(
+                -restored_inequality,
+                method.initial_barrier,
+            ),
+            status=jnp.asarray(
+                int(OptimizationStatus.ITERATING),
+                dtype=jnp.int32,
+            ),
+            final_step_norm=jnp.linalg.norm(restored_parameters - current.parameters),
+            accepted_rate=restoration_rate,
+        )
+
+    return jax.lax.cond(
+        restored,
+        commit_restoration,
+        lambda _: failed_restoration,
+        None,
+    )
+
+
+def _advance_primal_dual_iteration(
+    method: _AbstractPrimalDualInteriorMethod,
+    problem: MinimizationProblem,
+    layout: _ConstraintLayout,
+    unravel: _Unravel,
+    args: Any,
+    termination: OptimizationTermination,
+    linear_refresh_static: LinearRefreshState,
+    equality_action_factor: Array,
+    constraint_sources_: Array,
+    current: _PrimalDualState,
+    /,
+) -> _PrimalDualState:
+    def current_constraints(candidate: Array) -> tuple[Array, Array]:
+        return _canonical_constraints(problem, layout, unravel(candidate), args)
+
+    constraint_linearization = prepare_linearization(
+        current_constraints,
+        current.parameters,
+        linearization_id="primal-dual-constraints",
+    )
+    (
+        value,
+        _,
+        current_equality,
+        current_inequality,
+        stationarity,
+        constraints,
+    ) = _point_data(
+        problem,
+        layout,
+        unravel,
+        current.parameters,
+        args,
+        (
+            current.equality_multipliers,
+            current.inequality_multipliers,
+        ),
+        constraint_linearization,
+    )
+    evaluated_counters = current.counters._replace(
+        objective_evaluations=current.counters.objective_evaluations + 1,
+        gradient_evaluations=current.counters.gradient_evaluations + 1,
+        constraint_evaluations=(
+            current.counters.constraint_evaluations + constraint_sources_
+        ),
+        vjp_evaluations=current.counters.vjp_evaluations + 1,
+    )
+    inequality_slack = current_inequality + current.slacks
+    complementarity_vector = current.slacks * current.inequality_multipliers
+    primal = _constraint_violation(current_equality, current_inequality)
+    dual = jnp.maximum(
+        jnp.linalg.norm(stationarity),
+        _max_positive(-current.inequality_multipliers),
+    )
+    complementarity = _max_abs(complementarity_vector)
+    optimality = jnp.maximum(
+        jnp.maximum(jnp.maximum(primal, dual), complementarity),
+        _max_abs(inequality_slack),
+    )
+    initial_optimality = jnp.where(
+        current.iteration == 0,
+        optimality,
+        current.initial_optimality,
+    )
+    evaluated = current._replace(
+        initial_optimality=initial_optimality,
+        counters=evaluated_counters,
+    )
+    finite = (
+        jnp.isfinite(value)
+        & jnp.isfinite(optimality)
+        & jnp.all(jnp.isfinite(stationarity))
+    )
+    converged = optimality <= termination.optimality_threshold(initial_optimality)
+
+    def nonfinite_step(_: None) -> _PrimalDualState:
+        return evaluated._replace(
+            status=jnp.asarray(
+                int(OptimizationStatus.NONFINITE_EVALUATION),
+                dtype=jnp.int32,
+            ),
+            counters=evaluated.counters._replace(
+                rejected_steps=evaluated.counters.rejected_steps + 1,
+            ),
+        )
+
+    def converged_step(_: None) -> _PrimalDualState:
+        return evaluated._replace(
+            status=jnp.asarray(
+                int(OptimizationStatus.SUCCESS),
+                dtype=jnp.int32,
+            )
+        )
+
+    def newton_step(_operand: None) -> _PrimalDualState:
+        inverse_slack = (
+            1.0 / jnp.maximum(current.slacks, method.minimum_slack)
+            if current_inequality.size
+            else current.slacks
+        )
+        kkt_system = _build_kkt_system(
+            method,
+            problem,
+            layout,
+            unravel,
+            args,
+            current.parameters,
+            current.equality_multipliers,
+            current_equality,
+            current.inequality_multipliers,
+            current.slacks,
+            constraints,
+            constraint_linearization,
+        )
+        current_refresh_state = eqx.combine(
+            current.linear_refresh_arrays,
+            linear_refresh_static,
+        )
+        prepared_kkt, next_refresh_state = current_refresh_state.refresh(kkt_system)
+        next_refresh_arrays, _ = eqx.partition(
+            next_refresh_state,
+            eqx.is_array,
+        )
+
+        def solve_direction(
+            target: Array,
+            correction: Array,
+        ) -> tuple[LinearSolveResult, Array, Array, Array, Array]:
+            return _solve_primal_dual_direction(
+                prepared_kkt,
+                constraint_linearization,
+                current,
+                current_equality,
+                current_inequality,
+                stationarity,
+                inequality_slack,
+                inverse_slack,
+                complementarity_vector,
+                target,
+                correction,
+            )
+
+        (
+            direction,
+            equality_direction,
+            slack_direction,
+            multiplier_direction,
+            target_barrier,
+            solve_count,
+            operator_actions,
+            linear_iterations,
+            usable_linear_status,
+        ) = _primal_dual_direction_pair(
+            method, current, current_inequality, complementarity_vector, solve_direction
+        )
+
+        derivative_increment = jnp.where(
+            current_inequality.size > 0,
+            solve_count,
+            jnp.asarray(0, dtype=jnp.int32),
+        )
+        solve_counters = evaluated.counters._replace(
+            linear_solves=(evaluated.counters.linear_solves + solve_count),
+            numeric_refreshes=evaluated.counters.numeric_refreshes + 1,
+            linear_iterations=(evaluated.counters.linear_iterations + linear_iterations),
+            hvp_evaluations=(evaluated.counters.hvp_evaluations + operator_actions),
+            jvp_evaluations=(
+                evaluated.counters.jvp_evaluations
+                + equality_action_factor * operator_actions
+                + derivative_increment
+            ),
+            vjp_evaluations=(
+                evaluated.counters.vjp_evaluations
+                + equality_action_factor * operator_actions
+                + derivative_increment
+            ),
+        )
+        usable_direction = (
+            usable_linear_status
+            & jnp.all(jnp.isfinite(direction))
+            & jnp.all(jnp.isfinite(equality_direction))
+            & jnp.all(jnp.isfinite(multiplier_direction))
+            & jnp.all(jnp.isfinite(slack_direction))
+        )
+        current_residual = _residual_norm(
+            stationarity,
+            current_equality,
+            inequality_slack,
+            complementarity_vector - target_barrier,
+        )
+
+        def line_search(_: None) -> _LineSearchCarry:
+            return _search_primal_dual_step(
+                method,
+                problem,
+                layout,
+                unravel,
+                current,
+                (direction, equality_direction, slack_direction, multiplier_direction),
+                current_residual,
+                target_barrier,
+                args,
+            )
+
+        def unusable_line_search(_: None) -> _LineSearchCarry:
+            return (
+                jnp.asarray(0, dtype=jnp.int32),
+                jnp.asarray(0.0, dtype=current.parameters.dtype),
+                jnp.asarray(False),
+                current.parameters,
+                current.equality_multipliers,
+                current.inequality_multipliers,
+                current.slacks,
+                current.final_step_norm,
+                current.accepted_rate,
+            )
+
+        (
+            line_evaluations,
+            _,
+            accepted,
+            candidate_parameters,
+            candidate_equality_multipliers,
+            candidate_inequality_multipliers,
+            candidate_slacks,
+            candidate_step_norm,
+            candidate_rate,
+        ) = jax.lax.cond(
+            usable_direction,
+            line_search,
+            unusable_line_search,
+            None,
+        )
+        trial_counters = solve_counters._replace(
+            objective_evaluations=(
+                solve_counters.objective_evaluations + line_evaluations
+            ),
+            gradient_evaluations=(solve_counters.gradient_evaluations + line_evaluations),
+            constraint_evaluations=(
+                solve_counters.constraint_evaluations
+                + constraint_sources_ * line_evaluations
+            ),
+            globalization_evaluations=(
+                solve_counters.globalization_evaluations + line_evaluations
+            ),
+            vjp_evaluations=(solve_counters.vjp_evaluations + line_evaluations),
+        )
+
+        def accept_newton_step(_: None) -> _PrimalDualState:
+            stagnated = candidate_step_norm <= termination.step_threshold(
+                jnp.linalg.norm(candidate_parameters)
+            )
+            next_status = jnp.where(
+                stagnated,
+                int(OptimizationStatus.STAGNATION),
+                int(OptimizationStatus.ITERATING),
+            ).astype(jnp.int32)
+            return evaluated._replace(
+                iteration=evaluated.iteration + 1,
+                parameters=candidate_parameters,
+                equality_multipliers=candidate_equality_multipliers,
+                inequality_multipliers=candidate_inequality_multipliers,
+                slacks=candidate_slacks,
+                barrier=jnp.maximum(
+                    method.minimum_slack,
+                    evaluated.barrier * method.barrier_reduction,
+                ),
+                status=next_status,
+                final_step_norm=candidate_step_norm,
+                accepted_rate=candidate_rate,
+                counters=trial_counters._replace(
+                    accepted_steps=trial_counters.accepted_steps + 1,
+                ),
+                linear_refresh_arrays=next_refresh_arrays,
+            )
+
+        def restore_step(_: None) -> _PrimalDualState:
+            return _restore_primal_dual_step(
+                method,
+                constraints,
+                current,
+                evaluated,
+                current_equality,
+                current_inequality,
+                trial_counters,
+                constraint_sources_,
+                next_refresh_arrays,
+            )
+
+        if method.predictor_corrector:
+
+            def reject_predictor_corrector(_: None) -> _PrimalDualState:
+                return evaluated._replace(
+                    iteration=evaluated.iteration + 1,
+                    status=jnp.where(
+                        usable_direction,
+                        int(OptimizationStatus.LINE_SEARCH_FAILED),
+                        int(OptimizationStatus.LINEAR_SOLVE_FAILED),
+                    ).astype(jnp.int32),
+                    counters=trial_counters._replace(
+                        rejected_steps=trial_counters.rejected_steps + 1,
+                    ),
+                    linear_refresh_arrays=next_refresh_arrays,
+                )
+
+            return jax.lax.cond(
+                accepted,
+                accept_newton_step,
+                reject_predictor_corrector,
+                None,
+            )
+        return jax.lax.cond(
+            accepted,
+            accept_newton_step,
+            restore_step,
+            None,
+        )
+
+    return jax.lax.cond(
+        finite,
+        lambda _: jax.lax.cond(
+            converged,
+            converged_step,
+            newton_step,
+            None,
+        ),
+        nonfinite_step,
+        None,
+    )
+
+
+def _solve_primal_dual_newton_krylov(
+    method: _AbstractPrimalDualInteriorMethod,
+    problem: MinimizationProblem,
+    initial_parameters: PyTree[Any],
+    /,
+    *,
+    termination: OptimizationTermination,
+    args: Any,
+) -> MinimizationResult:
+    if not problem.constraints and problem.bounds is None:
+        raise ValueError(
+            "Primal-dual interior methods require nonlinear constraints or parameter bounds."
+        )
+    if not isinstance(termination, OptimizationTermination):
+        raise TypeError("termination must be an OptimizationTermination.")
+
+    layout = _constraint_layout(problem, initial_parameters, args)
+    flat_parameters, unravel = ravel_pytree(initial_parameters)
+    equality, inequality = _canonical_constraints(
+        problem,
+        layout,
+        initial_parameters,
+        args,
+    )
+    if method.predictor_corrector and inequality.size == 0:
+        raise ValueError(
+            "PrimalDualPredictorCorrector requires at least one inequality "
+            "constraint or finite one-sided parameter bound."
+        )
+    equality_multipliers = jnp.zeros_like(equality)
+    inequality_multipliers = jnp.ones_like(inequality)
+    slacks = jnp.maximum(-inequality, method.initial_barrier)
+    barrier = jnp.asarray(method.initial_barrier, dtype=flat_parameters.dtype)
+    constraint_sources = len(problem.constraints) + int(problem.bounds is not None)
+    constraint_sources_ = jnp.asarray(constraint_sources, dtype=jnp.int32)
+    equality_action_factor = jnp.asarray(
+        1 + int(equality.size > 0),
+        dtype=jnp.int32,
+    )
+
+    def initial_constraints(candidate: Array) -> tuple[Array, Array]:
+        return _canonical_constraints(problem, layout, unravel(candidate), args)
+
+    initial_kkt = _build_kkt_system(
+        method,
+        problem,
+        layout,
+        unravel,
+        args,
+        flat_parameters,
+        equality_multipliers,
+        equality,
+        inequality_multipliers,
+        slacks,
+        initial_constraints,
+        prepare_linearization(initial_constraints, flat_parameters),
+    )
+    _, linear_refresh_state = prepare_refresh_state(
+        initial_kkt,
+        method.linear_policy,
+    )
+    linear_refresh_arrays, linear_refresh_static = eqx.partition(
+        linear_refresh_state,
+        eqx.is_array,
+    )
+    zero = jnp.asarray(0, dtype=jnp.int32)
+    counters = _PrimalDualCounters(
+        accepted_steps=zero,
+        rejected_steps=zero,
+        objective_evaluations=zero,
+        gradient_evaluations=zero,
+        constraint_evaluations=constraint_sources_,
+        linear_solves=zero,
+        numeric_refreshes=jnp.asarray(1, dtype=jnp.int32),
+        linear_iterations=zero,
+        globalization_evaluations=zero,
+        direction_fallbacks=zero,
+        jvp_evaluations=zero,
+        vjp_evaluations=zero,
+        hvp_evaluations=zero,
+    )
+    finite_initial = (
+        _tree_allfinite(initial_parameters)
+        & jnp.all(jnp.isfinite(equality))
+        & jnp.all(jnp.isfinite(inequality))
+    )
+    infeasible_start = method.requires_feasible_start & (
+        _constraint_violation(equality, inequality) > method.active_tolerance
+    )
+    initial_status = jnp.where(
+        ~finite_initial,
+        int(OptimizationStatus.NONFINITE_INPUT),
+        jnp.where(
+            infeasible_start,
+            int(OptimizationStatus.INFEASIBLE),
+            int(OptimizationStatus.ITERATING),
+        ),
+    ).astype(jnp.int32)
+    state = _PrimalDualState(
+        iteration=zero,
+        parameters=flat_parameters,
+        equality_multipliers=equality_multipliers,
+        inequality_multipliers=inequality_multipliers,
+        slacks=slacks,
+        barrier=barrier,
+        status=initial_status,
+        initial_optimality=jnp.asarray(jnp.nan, dtype=flat_parameters.dtype),
+        final_step_norm=jnp.asarray(0.0, dtype=flat_parameters.dtype),
+        accepted_rate=jnp.asarray(0.0, dtype=flat_parameters.dtype),
+        counters=counters,
+        linear_refresh_arrays=linear_refresh_arrays,
+    )
+
+    def outer_condition(current: _PrimalDualState) -> Array:
+        within_evaluations = (
+            jnp.asarray(True)
+            if termination.maximum_evaluations is None
+            else current.counters.objective_evaluations < termination.maximum_evaluations
+        )
+        return (
+            (current.status == int(OptimizationStatus.ITERATING))
+            & (current.iteration < termination.maximum_steps)
+            & within_evaluations
+        )
+
+    state = jax.lax.while_loop(
+        outer_condition,
+        lambda current: _advance_primal_dual_iteration(
+            method,
+            problem,
+            layout,
+            unravel,
+            args,
+            termination,
+            linear_refresh_static,
+            equality_action_factor,
+            constraint_sources_,
+            current,
+        ),
+        state,
+    )
+    return _primal_dual_result(
+        method, problem, layout, unravel, state, termination, constraint_sources_, args
     )
 
 

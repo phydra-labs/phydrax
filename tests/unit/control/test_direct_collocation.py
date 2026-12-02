@@ -6,7 +6,7 @@ import jax.numpy as jnp
 import phydrax as phx
 
 
-def test_direct_collocation_scenario_1() -> None:
+def test_direct_collocation_decision_uses_six_pose_coordinates() -> None:
     geometry = phx.metrix.QuaternionPoseStateGeometry()
     local_space = phx.linalg.ArraySpace((6,), dtype=jnp.float32)
     state_layout = phx.dynamics.StateLayout(
@@ -48,6 +48,9 @@ def test_direct_collocation_scenario_1() -> None:
         jax.vmap(geometry.inverse_retract)(equivalent, decoded.states),
         0.0,
     )
+
+
+def test_direct_collocation_pose_defect_uses_exact_six_dimensional_tangent() -> None:
     geometry = phx.metrix.QuaternionPoseStateGeometry()
     local_space = phx.linalg.ArraySpace((6,), dtype=jnp.float32)
     state_layout = phx.dynamics.StateLayout(
@@ -98,6 +101,9 @@ def test_direct_collocation_scenario_1() -> None:
     assert jnp.allclose(values.state_rates, 0.0)
     assert jnp.allclose(values.dynamics, 0.0)
     assert jnp.allclose(values.initial, 0.0)
+
+
+def test_backward_euler_transcription_uses_nonuniform_physical_widths() -> None:
     problem = _integrator_problem()
     plan = _plan(phx.solver.ThetaMethod(1.0, endpoint=True))
     states = jnp.asarray(((0.0,), (0.5,), (2.0,)))
@@ -124,6 +130,9 @@ def test_direct_collocation_scenario_1() -> None:
         map(int, compilation.structured_program.jacobian_plan.pattern.cols.tolist())
     )
     assert set(range(control_start, control_stop)) <= jacobian_columns
+
+
+def test_midpoint_objective_gradient_matches_its_discretized_scalar() -> None:
     running = lambda time, state, control, args: state[0] ** 2
     problem = _integrator_problem(running_cost=running)
     plan = _plan(phx.solver.ThetaMethod(0.5, endpoint=False))
@@ -200,7 +209,7 @@ def _plan(
     )
 
 
-def test_direct_collocation_scenario_2() -> None:
+def test_variable_duration_rescales_time_and_state_rate() -> None:
     problem = _integrator_problem()
     plan = _plan(
         phx.solver.ThetaMethod(0.5, endpoint=False),
@@ -222,6 +231,9 @@ def test_direct_collocation_scenario_2() -> None:
     assert jnp.allclose(values.state_rates[:, 0], jnp.asarray((1.0, 1.0)))
     # ty: ignore[invalid-argument-type]
     assert jnp.allclose(values.decision.duration, 2.0)
+
+
+def test_input_aware_dae_and_shared_parameters_compile_as_one_sparse_nlp() -> None:
     system = phx.dynamics.DifferentialAlgebraicSystem(
         lambda time, state, state_rate, control, context: jnp.asarray(
             (
@@ -261,6 +273,9 @@ def test_direct_collocation_scenario_2() -> None:
     columns = compilation.structured_program.jacobian_plan.pattern.cols
     affected_rows = rows[columns == parameter_column]
     assert affected_rows.size == 4
+
+
+def test_sparse_jacobian_action_matches_direct_jvp() -> None:
     problem = _integrator_problem(
         trajectory_cost=lambda trajectory, args: 0.1 * jnp.sum(trajectory.states**2)
     )

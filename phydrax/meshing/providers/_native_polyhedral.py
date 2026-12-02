@@ -411,24 +411,12 @@ def _carrier_segment_rows(
     }
 
 
-def _edge_association(
-    source: NativePlcSource | NativePolyhedralSource,
-    construction: PolyhedralConstruction,
-    vertex_association: GeometryAssociation,
-    vertex_carriers: np.ndarray,
-    vertex_roles: tuple[GeometrySourceEntityRole, ...],
-    /,
-) -> GeometryAssociation:
-    mesh = construction.mesh
-    connectivity = mesh.connectivity
-    if not isinstance(connectivity, PolyhedralConnectivity):
-        raise TypeError("Polyhedral source association requires polyhedral connectivity.")
-    edges = np.asarray(connectivity.edges, dtype=np.int64)
-    vertex_ids = vertex_association.source_entity_ids
-    vertex_paths = vertex_association.source_occurrence_paths
-    vertex_dims = tuple(vertex_roles)
-    vertex_residuals = np.asarray(vertex_association.residuals, dtype=np.float64)
-    segment_by_carriers = _carrier_segment_rows(construction)
+type _SourceOccurrence = tuple[str, tuple[str, ...]]
+
+
+def _edge_incident_source_owners(
+    connectivity: PolyhedralConnectivity, construction: PolyhedralConstruction, /
+) -> tuple[list[set[int]], list[set[int]]]:
     face_edge_offsets = np.asarray(connectivity.face_edge_offsets, dtype=np.int64)
     face_edge_values = np.asarray(connectivity.face_edge_values, dtype=np.int64)
     face_regions: list[set[int]] = [set() for _ in range(connectivity.edge_count)]
@@ -447,7 +435,18 @@ def _edge_association(
             face_regions[int(edge)].update(adjacent)
             if face_facets[face] >= 0:
                 edge_facets[int(edge)].add(int(face_facets[face]))
+    return face_regions, edge_facets
 
+
+def _polyhedral_source_occurrences(
+    source: NativePlcSource | NativePolyhedralSource, /
+) -> tuple[
+    tuple[_SourceOccurrence, ...],
+    dict[_SourceOccurrence, set[_SourceOccurrence]],
+    dict[_SourceOccurrence, set[_SourceOccurrence]],
+    dict[frozenset[_SourceOccurrence], _SourceOccurrence],
+    dict[_SourceOccurrence, frozenset[_SourceOccurrence]],
+]:
     complex_ = source.complex
     facet_keys = tuple(
         zip(complex_.facet_ids, complex_.facet_occurrence_paths, strict=True)
@@ -499,6 +498,140 @@ def _edge_association(
             )
         source_edge_by_endpoints[endpoints] = record
         source_edge_endpoints[record] = endpoints
+    return (
+        facet_keys,
+        facet_vertex_keys,
+        vertex_facet_keys,
+        source_edge_by_endpoints,
+        source_edge_endpoints,
+    )
+
+
+def _polyhedral_endpoint_edge_owner(
+    first_key: _SourceOccurrence,
+    second_key: _SourceOccurrence,
+    first_role: GeometrySourceEntityRole,
+    second_role: GeometrySourceEntityRole,
+    edge_facets: set[int],
+    facet_keys: tuple[_SourceOccurrence, ...],
+    facet_vertex_keys: dict[_SourceOccurrence, set[_SourceOccurrence]],
+    vertex_facet_keys: dict[_SourceOccurrence, set[_SourceOccurrence]],
+    source_edge_by_endpoints: dict[frozenset[_SourceOccurrence], _SourceOccurrence],
+    source_edge_endpoints: dict[_SourceOccurrence, frozenset[_SourceOccurrence]],
+    /,
+) -> tuple[GeometrySourceEntityRole, str, tuple[str, ...]]:
+    first_id, first_path = first_key
+    second_id, second_path = second_key
+    identifier = ""
+    occurrence_path: tuple[str, ...] = ()
+    role = GeometrySourceEntityRole.REGION
+    if (
+        first_role is second_role
+        and first_id == second_id
+        and first_path == second_path
+        and first_role is not GeometrySourceEntityRole.VERTEX
+    ):
+        role, identifier, occurrence_path = first_role, first_id, first_path
+    elif (
+        first_role is GeometrySourceEntityRole.VERTEX
+        and second_role is GeometrySourceEntityRole.VERTEX
+    ):
+        record = source_edge_by_endpoints.get(frozenset((first_key, second_key)))
+        if record is not None:
+            role, identifier, occurrence_path = (
+                GeometrySourceEntityRole.EDGE,
+                record[0],
+                record[1],
+            )
+        else:
+            common_facets = vertex_facet_keys.get(
+                first_key, set()
+            ) & vertex_facet_keys.get(second_key, set())
+            # A carrier diagonal inside one facet touches only that
+            # facet's recovered faces, which disambiguates corners
+            # shared by several facets.
+            if len(common_facets) > 1 and edge_facets:
+                common_facets &= {facet_keys[row] for row in edge_facets}
+            if len(common_facets) == 1:
+                facet_key = next(iter(common_facets))
+                role, identifier, occurrence_path = (
+                    GeometrySourceEntityRole.FACET,
+                    facet_key[0],
+                    facet_key[1],
+                )
+    elif (
+        first_role is GeometrySourceEntityRole.VERTEX
+        and second_role is GeometrySourceEntityRole.FACET
+        and first_key in facet_vertex_keys.get((second_id, second_path), set())
+    ):
+        role, identifier, occurrence_path = (
+            GeometrySourceEntityRole.FACET,
+            second_id,
+            second_path,
+        )
+    elif (
+        second_role is GeometrySourceEntityRole.VERTEX
+        and first_role is GeometrySourceEntityRole.FACET
+        and second_key in facet_vertex_keys.get((first_id, first_path), set())
+    ):
+        role, identifier, occurrence_path = (
+            GeometrySourceEntityRole.FACET,
+            first_id,
+            first_path,
+        )
+    elif (
+        first_role is GeometrySourceEntityRole.EDGE
+        and second_role is GeometrySourceEntityRole.VERTEX
+    ):
+        record = (first_id, first_path)
+        if second_key in source_edge_endpoints.get(record, frozenset()):
+            role, identifier, occurrence_path = (
+                GeometrySourceEntityRole.EDGE,
+                first_id,
+                first_path,
+            )
+    elif (
+        second_role is GeometrySourceEntityRole.EDGE
+        and first_role is GeometrySourceEntityRole.VERTEX
+    ):
+        record = (second_id, second_path)
+        if first_key in source_edge_endpoints.get(record, frozenset()):
+            role, identifier, occurrence_path = (
+                GeometrySourceEntityRole.EDGE,
+                second_id,
+                second_path,
+            )
+    return role, identifier, occurrence_path
+
+
+def _edge_association(
+    source: NativePlcSource | NativePolyhedralSource,
+    construction: PolyhedralConstruction,
+    vertex_association: GeometryAssociation,
+    vertex_carriers: np.ndarray,
+    vertex_roles: tuple[GeometrySourceEntityRole, ...],
+    /,
+) -> GeometryAssociation:
+    mesh = construction.mesh
+    connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity):
+        raise TypeError("Polyhedral source association requires polyhedral connectivity.")
+    edges = np.asarray(connectivity.edges, dtype=np.int64)
+    vertex_ids = vertex_association.source_entity_ids
+    vertex_paths = vertex_association.source_occurrence_paths
+    vertex_dims = tuple(vertex_roles)
+    vertex_residuals = np.asarray(vertex_association.residuals, dtype=np.float64)
+    segment_by_carriers = _carrier_segment_rows(construction)
+    face_regions, edge_facets = _edge_incident_source_owners(connectivity, construction)
+
+    (
+        facet_keys,
+        facet_vertex_keys,
+        vertex_facet_keys,
+        source_edge_by_endpoints,
+        source_edge_endpoints,
+    ) = _polyhedral_source_occurrences(source)
+    complex_ = source.complex
 
     source_ids: list[str] = []
     source_paths: list[tuple[str, ...]] = []
@@ -524,88 +657,18 @@ def _edge_association(
             role = GeometrySourceEntityRole.EDGE
             identifier, occurrence_path = segment_record
         else:
-            first_role, second_role = vertex_dims[first], vertex_dims[second]
-            first_id, first_path = first_key
-            second_id, second_path = second_key
-            identifier = ""
-            occurrence_path = ()
-            role = GeometrySourceEntityRole.REGION
-            if (
-                first_role is second_role
-                and first_id == second_id
-                and first_path == second_path
-                and first_role is not GeometrySourceEntityRole.VERTEX
-            ):
-                role, identifier, occurrence_path = first_role, first_id, first_path
-            elif (
-                first_role is GeometrySourceEntityRole.VERTEX
-                and second_role is GeometrySourceEntityRole.VERTEX
-            ):
-                record = source_edge_by_endpoints.get(frozenset((first_key, second_key)))
-                if record is not None:
-                    role, identifier, occurrence_path = (
-                        GeometrySourceEntityRole.EDGE,
-                        record[0],
-                        record[1],
-                    )
-                else:
-                    common_facets = vertex_facet_keys.get(
-                        first_key, set()
-                    ) & vertex_facet_keys.get(second_key, set())
-                    # A carrier diagonal inside one facet touches only that
-                    # facet's recovered faces, which disambiguates corners
-                    # shared by several facets.
-                    if len(common_facets) > 1 and edge_facets[edge]:
-                        common_facets &= {facet_keys[row] for row in edge_facets[edge]}
-                    if len(common_facets) == 1:
-                        facet_key = next(iter(common_facets))
-                        role, identifier, occurrence_path = (
-                            GeometrySourceEntityRole.FACET,
-                            facet_key[0],
-                            facet_key[1],
-                        )
-            elif (
-                first_role is GeometrySourceEntityRole.VERTEX
-                and second_role is GeometrySourceEntityRole.FACET
-                and first_key in facet_vertex_keys.get((second_id, second_path), set())
-            ):
-                role, identifier, occurrence_path = (
-                    GeometrySourceEntityRole.FACET,
-                    second_id,
-                    second_path,
-                )
-            elif (
-                second_role is GeometrySourceEntityRole.VERTEX
-                and first_role is GeometrySourceEntityRole.FACET
-                and second_key in facet_vertex_keys.get((first_id, first_path), set())
-            ):
-                role, identifier, occurrence_path = (
-                    GeometrySourceEntityRole.FACET,
-                    first_id,
-                    first_path,
-                )
-            elif (
-                first_role is GeometrySourceEntityRole.EDGE
-                and second_role is GeometrySourceEntityRole.VERTEX
-            ):
-                record = (first_id, first_path)
-                if second_key in source_edge_endpoints.get(record, frozenset()):
-                    role, identifier, occurrence_path = (
-                        GeometrySourceEntityRole.EDGE,
-                        first_id,
-                        first_path,
-                    )
-            elif (
-                second_role is GeometrySourceEntityRole.EDGE
-                and first_role is GeometrySourceEntityRole.VERTEX
-            ):
-                record = (second_id, second_path)
-                if first_key in source_edge_endpoints.get(record, frozenset()):
-                    role, identifier, occurrence_path = (
-                        GeometrySourceEntityRole.EDGE,
-                        second_id,
-                        second_path,
-                    )
+            role, identifier, occurrence_path = _polyhedral_endpoint_edge_owner(
+                first_key,
+                second_key,
+                vertex_dims[first],
+                vertex_dims[second],
+                edge_facets[edge],
+                facet_keys,
+                facet_vertex_keys,
+                vertex_facet_keys,
+                source_edge_by_endpoints,
+                source_edge_endpoints,
+            )
             if not identifier and len(edge_facets[edge]) == 1:
                 # Every recovered face around this edge lies on one PLC facet,
                 # so the edge is in that facet (a cross-facet edge would also

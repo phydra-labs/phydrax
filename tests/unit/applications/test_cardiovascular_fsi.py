@@ -54,7 +54,7 @@ def _finite_volume(count: Any = 4) -> Any:
     return phx.discretization.FiniteVolumePlan(_grid(count, periodic=False)).prepare()
 
 
-def test_cardiovascular_fsi_scenario_1() -> None:
+def test_sparse_lbm_marker_transfer_preserves_transpose_force_torque_and_power() -> None:
     lattice = _lattice()
     position = jnp.asarray([[0.31, 0.37], [0.68, 0.59], [0.2, 0.8]])
     transfer_plan = SparseMarkerTransferPlan(
@@ -91,6 +91,9 @@ def test_cardiovascular_fsi_scenario_1() -> None:
     assert jnp.max(jnp.abs(diagnostics.torque_residual)) < 1.0e-10
     assert jnp.abs(diagnostics.transpose_power_residual) < 1.0e-10
     assert jnp.abs(diagnostics.interface_power_residual) < 1.0e-10
+
+
+def test_sparse_direct_forcing_couples_a_compliant_marker_without_dense_action() -> None:
     lattice = _lattice()
     position = jnp.asarray([[0.44, 0.53]])
     transfer = SparseMarkerTransferPlan(
@@ -118,6 +121,9 @@ def test_cardiovascular_fsi_scenario_1() -> None:
     assert jnp.max(jnp.abs(result.evidence.transpose.force_residual)) < 1.0e-10
     assert jnp.max(jnp.abs(result.evidence.transpose.torque_residual)) < 1.0e-10
     assert result.force_density.shape == lattice.grid.shape + (2,)
+
+
+def test_fixed_marker_routes_fail_closed_after_losing_prepared_coverage() -> None:
     lattice = _lattice()
     initial = jnp.asarray([[0.45, 0.45]])
     transfer = SparseMarkerTransferPlan(
@@ -129,6 +135,9 @@ def test_cardiovascular_fsi_scenario_1() -> None:
     assert not relation.evidence.successful
     assert not bool(relation.evidence.covered[0])
     assert relation.evidence.coverage_fraction[0] < transfer.plan.minimum_coverage
+
+
+def test_conforming_ale_qualifies_gcl_and_rolls_back_on_minimum_gap() -> None:
     finite_volume = _finite_volume()
     motion = phx.solver.MACALEGeometryPlan(
         finite_volume,
@@ -437,7 +446,7 @@ def _stationary_leaflet_step(
     )
 
 
-def test_cardiovascular_fsi_scenario_2() -> None:
+def test_cut_cell_leaflet_contact_reports_leakage_without_sealing_claim() -> None:
     workflow = LeafletContactWorkflowPlan(
         _contact_residual(),
         _cut_cell_route(1.0),
@@ -457,6 +466,11 @@ def test_cardiovascular_fsi_scenario_2() -> None:
     assert 0.0 < result.evidence.fluid.leakage_proxy <= 1.0
     assert not result.evidence.fluid.exact_sealing_certified
     assert not result.evidence.fluid.refinement_required
+
+
+def test_leaflet_leakage_failure_rolls_back_structure_and_cut_cell_state_atomically() -> (
+    None
+):
     workflow = LeafletContactWorkflowPlan(
         _contact_residual(),
         _cut_cell_route(0.5),

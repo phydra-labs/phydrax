@@ -71,7 +71,6 @@ def test_compressible_operator_adapter_builds_group_safe_dataset() -> None:
     groups = []
     for partition in (split.train, split.validation, split.test):
         groups.append(
-            # ty: ignore[not-iterable]
             {record.identities["geometry_id"] for record in partition.provenance}
         )
     assert groups[0].isdisjoint(groups[1])

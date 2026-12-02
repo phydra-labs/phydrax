@@ -7,7 +7,7 @@ from __future__ import annotations
 from abc import abstractmethod
 from collections.abc import Callable
 from math import prod
-from typing import Literal, TypeAlias
+from typing import Literal, NamedTuple, TypeAlias
 
 import equinox as eqx
 import jax
@@ -581,32 +581,14 @@ def guided_particle_filter(
     state_rank = len(state_shape)
     identity = jnp.arange(count, dtype=jnp.int32)
 
-    initial_cases = []
-    initial_valid = []
-    for case_index, case_id in enumerate(sequence.case_ids):
-        draws = []
-        draw_valid = []
-        for particle_index in range(count):
-            draw_key = state_space_key(
-                key, "guided-particle-prior", case_id, 0, member=particle_index
-            )
-            complete = problem.model.prior.sample(draw_key)
-            draw = (
-                complete
-                if not case_shape
-                else complete.reshape((case_count,) + state_shape)[case_index]
-            )
-            draws.append(draw)
-            draw_valid.append(jnp.all(jnp.isfinite(draw)))
-        initial_cases.append(jnp.stack(draws))
-        initial_valid.append(jnp.all(jnp.stack(draw_valid)))
-    particles = jnp.stack(initial_cases)
+    particles, alive = _initialize_guided_particles(
+        key, problem, count, case_shape, case_count, state_shape
+    )
     log_weights = jnp.full(
         (case_count, count), -jnp.log(float(count)), dtype=particles.dtype
     )
     times = problem.initial_time.reshape((case_count,))
     cumulative = jnp.zeros((case_count,), dtype=particles.dtype)
-    alive = jnp.stack(initial_valid)
     final_status = jnp.where(
         alive, PARTICLE_FILTER_SUCCESS, PARTICLE_FILTER_NONFINITE
     ).astype(jnp.int32)
@@ -636,242 +618,51 @@ def guided_particle_filter(
     flat_masks = sequence.observation_mask.reshape(
         (case_count, num_steps) + sequence.observation_shape
     )
+    observations = _GuidedObservationArrays(
+        flat_active, flat_times, flat_values, flat_masks
+    )
 
     for index in range(num_steps):
-        step_predicted = []
-        step_corrections = []
-        step_lookahead = []
-        step_posterior = []
-        step_particles = []
-        step_weights = []
-        step_proposal_ancestors = []
-        step_ancestors = []
-        step_proposal_valid = []
-        step_ess = []
-        step_auxiliary_resampled = []
-        step_resampled = []
-        step_increment = []
-        step_cumulative = []
-        step_validity = []
-        step_status = []
-
-        for case_index, case_id in enumerate(sequence.case_ids):
-            active = bool(flat_active[case_index, index])
-            if not active or not bool(alive[case_index]):
-                step_predicted.append(particles[case_index])
-                step_corrections.append(jnp.zeros((count,), dtype=particles.dtype))
-                step_lookahead.append(jnp.zeros((count,), dtype=particles.dtype))
-                step_posterior.append(log_weights[case_index])
-                step_particles.append(particles[case_index])
-                step_weights.append(log_weights[case_index])
-                step_proposal_ancestors.append(identity)
-                step_ancestors.append(identity)
-                step_proposal_valid.append(
-                    jnp.full((count,), alive[case_index], dtype=jnp.bool_)
-                )
-                step_ess.append(effective_sample_size(log_weights[case_index]))
-                step_auxiliary_resampled.append(jnp.asarray(False))
-                step_resampled.append(jnp.asarray(False))
-                step_increment.append(jnp.asarray(0.0, dtype=particles.dtype))
-                step_cumulative.append(cumulative[case_index])
-                step_validity.append(alive[case_index])
-                step_status.append(final_status[case_index])
-                continue
-
-            value = flat_values[case_index, index]
-            mask = flat_masks[case_index, index]
-            start = times[case_index]
-            context = problem.step_context(case_index, index)
-            end = flat_times[case_index, index]
-            zero_duration = bool(jnp.equal(start, end))
-            lookahead = (
-                jnp.zeros((count,), dtype=particles.dtype)
-                if zero_duration
-                else jnp.stack(
-                    [
-                        proposal.lookahead_log_weight(
-                            problem,
-                            particles[case_index, particle_index],
-                            start,
-                            end,
-                            value,
-                            mask,
-                            context,
-                        )
-                        for particle_index in range(count)
-                    ]
-                )
-            )
-            auxiliary_candidates = log_weights[case_index] + lookahead
-            auxiliary_weights, auxiliary_normalizer, auxiliary_valid = (
-                normalize_log_weights(auxiliary_candidates)
-            )
-            auxiliary_ess = effective_sample_size(auxiliary_weights)
-            use_auxiliary = bool(auxiliary_valid) and (
-                _resampling_decision(auxiliary_policy, auxiliary_ess, count, threshold)
-            )
-            if use_auxiliary:
-                auxiliary_key = state_space_key(
-                    key, "guided-particle-auxiliary", case_id, index
-                )
-                proposal_ancestors = resample_indices(
-                    auxiliary_key, auxiliary_weights, method=method
-                )
-            else:
-                proposal_ancestors = identity
-            parents = particles[case_index, proposal_ancestors]
-            parent_lookahead = lookahead[proposal_ancestors]
-
-            proposals = []
-            for particle_index in range(count):
-                if zero_duration:
-                    proposals.append(
-                        ParticleProposalSample(
-                            values=parents[particle_index],
-                            log_importance_correction=jnp.zeros(
-                                (), dtype=particles.dtype
-                            ),
-                            valid=jnp.asarray(context.input_valid),
-                            status=jnp.where(
-                                context.input_valid,
-                                0,
-                                GUIDED_PARTICLE_PROPOSAL_FAILURE,
-                            ).astype(jnp.int32),
-                            proposal_id=proposal.proposal_id,
-                        )
-                    )
-                else:
-                    proposal_key = state_space_key(
-                        key,
-                        "guided-particle-proposal",
-                        case_id,
-                        index,
-                        member=particle_index,
-                    )
-                    proposals.append(
-                        proposal.propose(
-                            proposal_key,
-                            problem,
-                            parents[particle_index],
-                            start,
-                            end,
-                            value,
-                            mask,
-                            context,
-                        )
-                    )
-            predicted = jnp.stack([sample.values for sample in proposals])
-            corrections = jnp.stack(
-                [sample.log_importance_correction for sample in proposals]
-            )
-            proposal_valid = jnp.stack([sample.valid for sample in proposals])
-            observation_log_weights = jnp.stack(
-                [
-                    problem.model.observation.log_prob(
-                        value,
-                        predicted[particle_index],
-                        end,
-                        mask,
-                        context,
-                    )
-                    for particle_index in range(count)
-                ]
-            )
-            finite_observations = ~jnp.isnan(observation_log_weights)
-            proposal_valid = proposal_valid & finite_observations
-            corrected = jnp.where(
-                proposal_valid,
-                observation_log_weights + corrections,
-                -jnp.inf,
-            )
-            if use_auxiliary:
-                child_candidates = corrected - parent_lookahead
-                log_increment = (
-                    auxiliary_normalizer
-                    + jax.scipy.special.logsumexp(child_candidates)
-                    - jnp.log(float(count))
-                )
-            else:
-                child_candidates = log_weights[case_index, proposal_ancestors] + corrected
-                log_increment = jax.scipy.special.logsumexp(child_candidates)
-            posterior, _, weights_valid = normalize_log_weights(child_candidates)
-            finite_particles = jnp.all(
-                jnp.isfinite(predicted),
-                axis=tuple(range(1, 1 + state_rank)),
-            )
-            proposal_case_valid = jnp.any(proposal_valid & finite_particles)
-            accepted = bool(
-                proposal_case_valid & weights_valid & jnp.isfinite(log_increment)
-            )
-            posterior_ess = effective_sample_size(posterior)
-            post_resample = accepted and _resampling_decision(
-                policy, posterior_ess, count, threshold
-            )
-            if post_resample:
-                resampling_key = state_space_key(
-                    key, "guided-particle-resampling", case_id, index
-                )
-                child_indices = resample_indices(resampling_key, posterior, method=method)
-                output_particles = predicted[child_indices]
-                output_weights = jnp.full_like(posterior, -jnp.log(float(count)))
-                ancestors = proposal_ancestors[child_indices]
-            elif accepted:
-                output_particles = predicted
-                output_weights = posterior
-                ancestors = proposal_ancestors
-            else:
-                output_particles = particles[case_index]
-                output_weights = log_weights[case_index]
-                ancestors = identity
-            if accepted:
-                status = PARTICLE_FILTER_SUCCESS
-            elif not bool(proposal_case_valid):
-                status = GUIDED_PARTICLE_PROPOSAL_FAILURE
-            elif not bool(weights_valid) or not bool(jnp.isfinite(log_increment)):
-                status = PARTICLE_FILTER_WEIGHT_DEGENERACY
-            else:
-                status = PARTICLE_FILTER_NONFINITE
-            next_cumulative = cumulative[case_index] + jnp.where(
-                accepted, log_increment, 0.0
-            )
-
-            step_predicted.append(predicted)
-            step_corrections.append(corrections)
-            step_lookahead.append(lookahead)
-            step_posterior.append(posterior)
-            step_particles.append(output_particles)
-            step_weights.append(output_weights)
-            step_proposal_ancestors.append(proposal_ancestors)
-            step_ancestors.append(ancestors)
-            step_proposal_valid.append(proposal_valid)
-            step_ess.append(posterior_ess)
-            step_auxiliary_resampled.append(jnp.asarray(use_auxiliary))
-            step_resampled.append(jnp.asarray(post_resample))
-            step_increment.append(jnp.where(accepted, log_increment, 0.0))
-            step_cumulative.append(next_cumulative)
-            step_validity.append(jnp.asarray(accepted))
-            step_status.append(jnp.asarray(status, dtype=jnp.int32))
-
-        particles = jnp.stack(step_particles)
-        log_weights = jnp.stack(step_weights)
-        cumulative = jnp.stack(step_cumulative)
-        step_valid_array = jnp.stack(step_validity)
+        step = _collect_guided_observation_rows(
+            key,
+            problem,
+            proposal,
+            index,
+            count,
+            state_rank,
+            particles,
+            log_weights,
+            cumulative,
+            times,
+            alive,
+            final_status,
+            identity,
+            observations,
+            auxiliary_policy,
+            method,
+            policy,
+            threshold,
+        )
+        particles = jnp.stack(step.particles)
+        log_weights = jnp.stack(step.weights)
+        cumulative = jnp.stack(step.cumulative)
+        step_valid_array = jnp.stack(step.validity)
         alive = alive & step_valid_array
-        final_status = jnp.stack(step_status)
+        final_status = jnp.stack(step.status)
         times = jnp.where(flat_active[:, index], flat_times[:, index], times)
-        predicted_history.append(jnp.stack(step_predicted))
-        correction_history.append(jnp.stack(step_corrections))
-        lookahead_history.append(jnp.stack(step_lookahead))
-        posterior_history.append(jnp.stack(step_posterior))
+        predicted_history.append(jnp.stack(step.predicted))
+        correction_history.append(jnp.stack(step.corrections))
+        lookahead_history.append(jnp.stack(step.lookahead))
+        posterior_history.append(jnp.stack(step.posterior))
         particle_history.append(particles)
         weight_history.append(log_weights)
-        proposal_ancestor_history.append(jnp.stack(step_proposal_ancestors))
-        ancestor_history.append(jnp.stack(step_ancestors))
-        proposal_valid_history.append(jnp.stack(step_proposal_valid))
-        ess_history.append(jnp.stack(step_ess))
-        auxiliary_resampled_history.append(jnp.stack(step_auxiliary_resampled))
-        resampled_history.append(jnp.stack(step_resampled))
-        increment_history.append(jnp.stack(step_increment))
+        proposal_ancestor_history.append(jnp.stack(step.proposal_ancestors))
+        ancestor_history.append(jnp.stack(step.ancestors))
+        proposal_valid_history.append(jnp.stack(step.proposal_valid))
+        ess_history.append(jnp.stack(step.ess))
+        auxiliary_resampled_history.append(jnp.stack(step.auxiliary_resampled))
+        resampled_history.append(jnp.stack(step.resampled))
+        increment_history.append(jnp.stack(step.increment))
         cumulative_history.append(cumulative)
         valid_history.append(step_valid_array)
         status_history.append(final_status)
@@ -928,6 +719,432 @@ def guided_particle_filter(
     if raise_on_failure and not bool(jnp.all(result.successful)):
         raise RuntimeError("Guided particle filtering failed for at least one case.")
     return result
+
+
+def _initialize_guided_particles(
+    key: PRNGKey,
+    problem: StateSpaceProblem,
+    count: int,
+    case_shape: tuple[int, ...],
+    case_count: int,
+    state_shape: tuple[int, ...],
+) -> tuple[Array, Array]:
+    sequence = problem.observations
+    initial_cases = []
+    initial_valid = []
+    for case_index, case_id in enumerate(sequence.case_ids):
+        draws = []
+        draw_valid = []
+        for particle_index in range(count):
+            draw_key = state_space_key(
+                key, "guided-particle-prior", case_id, 0, member=particle_index
+            )
+            complete = problem.model.prior.sample(draw_key)
+            draw = (
+                complete
+                if not case_shape
+                else complete.reshape((case_count,) + state_shape)[case_index]
+            )
+            draws.append(draw)
+            draw_valid.append(jnp.all(jnp.isfinite(draw)))
+        initial_cases.append(jnp.stack(draws))
+        initial_valid.append(jnp.all(jnp.stack(draw_valid)))
+    particles = jnp.stack(initial_cases)
+    return particles, jnp.stack(initial_valid)
+
+
+class _GuidedCaseStep[T](NamedTuple):
+    predicted: T
+    corrections: T
+    lookahead: T
+    posterior: T
+    particles: T
+    weights: T
+    proposal_ancestors: T
+    ancestors: T
+    proposal_valid: T
+    ess: T
+    auxiliary_resampled: T
+    resampled: T
+    increment: T
+    cumulative: T
+    validity: T
+    status: T
+
+
+class _GuidedObservationArrays(NamedTuple):
+    active: Array
+    times: Array
+    values: Array
+    masks: Array
+
+
+def _collect_guided_observation_rows(
+    key: PRNGKey,
+    problem: StateSpaceProblem,
+    proposal: AbstractParticleProposal,
+    index: int,
+    count: int,
+    state_rank: int,
+    particles: Array,
+    log_weights: Array,
+    cumulative: Array,
+    times: Array,
+    alive: Array,
+    final_status: Array,
+    identity: Array,
+    observations: _GuidedObservationArrays,
+    auxiliary_policy: AuxiliaryResamplingPolicy,
+    method: ResamplingMethod,
+    policy: ResamplingPolicy,
+    threshold: float,
+) -> _GuidedCaseStep[list[Array]]:
+    step_predicted = []
+    step_corrections = []
+    step_lookahead = []
+    step_posterior = []
+    step_particles = []
+    step_weights = []
+    step_proposal_ancestors = []
+    step_ancestors = []
+    step_proposal_valid = []
+    step_ess = []
+    step_auxiliary_resampled = []
+    step_resampled = []
+    step_increment = []
+    step_cumulative = []
+    step_validity = []
+    step_status = []
+
+    for case_index, case_id in enumerate(problem.observations.case_ids):
+        active = bool(observations.active[case_index, index])
+        if not active or not bool(alive[case_index]):
+            row = _GuidedCaseStep(
+                particles[case_index],
+                jnp.zeros((count,), dtype=particles.dtype),
+                jnp.zeros((count,), dtype=particles.dtype),
+                log_weights[case_index],
+                particles[case_index],
+                log_weights[case_index],
+                identity,
+                identity,
+                jnp.full((count,), alive[case_index], dtype=jnp.bool_),
+                effective_sample_size(log_weights[case_index]),
+                jnp.asarray(False),
+                jnp.asarray(False),
+                jnp.asarray(0.0, dtype=particles.dtype),
+                cumulative[case_index],
+                alive[case_index],
+                final_status[case_index],
+            )
+        else:
+            value = observations.values[case_index, index]
+            mask = observations.masks[case_index, index]
+            start = times[case_index]
+            context = problem.step_context(case_index, index)
+            end = observations.times[case_index, index]
+            row = _advance_guided_case(
+                key,
+                problem,
+                proposal,
+                case_id,
+                case_index,
+                index,
+                count,
+                state_rank,
+                particles,
+                log_weights,
+                cumulative,
+                identity,
+                start,
+                end,
+                value,
+                mask,
+                context,
+                auxiliary_policy,
+                method,
+                policy,
+                threshold,
+            )
+        step_predicted.append(row.predicted)
+        step_corrections.append(row.corrections)
+        step_lookahead.append(row.lookahead)
+        step_posterior.append(row.posterior)
+        step_particles.append(row.particles)
+        step_weights.append(row.weights)
+        step_proposal_ancestors.append(row.proposal_ancestors)
+        step_ancestors.append(row.ancestors)
+        step_proposal_valid.append(row.proposal_valid)
+        step_ess.append(row.ess)
+        step_auxiliary_resampled.append(row.auxiliary_resampled)
+        step_resampled.append(row.resampled)
+        step_increment.append(row.increment)
+        step_cumulative.append(row.cumulative)
+        step_validity.append(row.validity)
+        step_status.append(row.status)
+    return _GuidedCaseStep(
+        step_predicted,
+        step_corrections,
+        step_lookahead,
+        step_posterior,
+        step_particles,
+        step_weights,
+        step_proposal_ancestors,
+        step_ancestors,
+        step_proposal_valid,
+        step_ess,
+        step_auxiliary_resampled,
+        step_resampled,
+        step_increment,
+        step_cumulative,
+        step_validity,
+        step_status,
+    )
+
+
+def _guided_case_proposals(
+    key: PRNGKey,
+    problem: StateSpaceProblem,
+    proposal: AbstractParticleProposal,
+    case_id: str,
+    case_index: int,
+    index: int,
+    count: int,
+    identity: Array,
+    particles: Array,
+    log_weights: Array,
+    start: Array,
+    end: Array,
+    value: Array,
+    mask: Array,
+    context: StateSpaceStepContext,
+    auxiliary_policy: AuxiliaryResamplingPolicy,
+    method: ResamplingMethod,
+    threshold: float,
+) -> tuple[Array, Array, bool, Array, Array, Array, Array, Array]:
+    zero_duration = bool(jnp.equal(start, end))
+    lookahead = (
+        jnp.zeros((count,), dtype=particles.dtype)
+        if zero_duration
+        else jnp.stack(
+            [
+                proposal.lookahead_log_weight(
+                    problem,
+                    particles[case_index, particle_index],
+                    start,
+                    end,
+                    value,
+                    mask,
+                    context,
+                )
+                for particle_index in range(count)
+            ]
+        )
+    )
+    auxiliary_candidates = log_weights[case_index] + lookahead
+    auxiliary_weights, auxiliary_normalizer, auxiliary_valid = normalize_log_weights(
+        auxiliary_candidates
+    )
+    auxiliary_ess = effective_sample_size(auxiliary_weights)
+    use_auxiliary = bool(auxiliary_valid) and (
+        _resampling_decision(auxiliary_policy, auxiliary_ess, count, threshold)
+    )
+    if use_auxiliary:
+        auxiliary_key = state_space_key(key, "guided-particle-auxiliary", case_id, index)
+        proposal_ancestors = resample_indices(
+            auxiliary_key, auxiliary_weights, method=method
+        )
+    else:
+        proposal_ancestors = identity
+    parents = particles[case_index, proposal_ancestors]
+    parent_lookahead = lookahead[proposal_ancestors]
+
+    proposals = []
+    for particle_index in range(count):
+        if zero_duration:
+            proposals.append(
+                ParticleProposalSample(
+                    values=parents[particle_index],
+                    log_importance_correction=jnp.zeros((), dtype=particles.dtype),
+                    valid=jnp.asarray(context.input_valid),
+                    status=jnp.where(
+                        context.input_valid,
+                        0,
+                        GUIDED_PARTICLE_PROPOSAL_FAILURE,
+                    ).astype(jnp.int32),
+                    proposal_id=proposal.proposal_id,
+                )
+            )
+        else:
+            proposal_key = state_space_key(
+                key,
+                "guided-particle-proposal",
+                case_id,
+                index,
+                member=particle_index,
+            )
+            proposals.append(
+                proposal.propose(
+                    proposal_key,
+                    problem,
+                    parents[particle_index],
+                    start,
+                    end,
+                    value,
+                    mask,
+                    context,
+                )
+            )
+    predicted = jnp.stack([sample.values for sample in proposals])
+    corrections = jnp.stack([sample.log_importance_correction for sample in proposals])
+    proposal_valid = jnp.stack([sample.valid for sample in proposals])
+    return (
+        lookahead,
+        auxiliary_normalizer,
+        use_auxiliary,
+        proposal_ancestors,
+        parent_lookahead,
+        predicted,
+        corrections,
+        proposal_valid,
+    )
+
+
+def _advance_guided_case(
+    key: PRNGKey,
+    problem: StateSpaceProblem,
+    proposal: AbstractParticleProposal,
+    case_id: str,
+    case_index: int,
+    index: int,
+    count: int,
+    state_rank: int,
+    particles: Array,
+    log_weights: Array,
+    cumulative: Array,
+    identity: Array,
+    start: Array,
+    end: Array,
+    value: Array,
+    mask: Array,
+    context: StateSpaceStepContext,
+    auxiliary_policy: AuxiliaryResamplingPolicy,
+    method: ResamplingMethod,
+    policy: ResamplingPolicy,
+    threshold: float,
+) -> _GuidedCaseStep[Array]:
+    (
+        lookahead,
+        auxiliary_normalizer,
+        use_auxiliary,
+        proposal_ancestors,
+        parent_lookahead,
+        predicted,
+        corrections,
+        proposal_valid,
+    ) = _guided_case_proposals(
+        key,
+        problem,
+        proposal,
+        case_id,
+        case_index,
+        index,
+        count,
+        identity,
+        particles,
+        log_weights,
+        start,
+        end,
+        value,
+        mask,
+        context,
+        auxiliary_policy,
+        method,
+        threshold,
+    )
+    observation_log_weights = jnp.stack(
+        [
+            problem.model.observation.log_prob(
+                value,
+                predicted[particle_index],
+                end,
+                mask,
+                context,
+            )
+            for particle_index in range(count)
+        ]
+    )
+    finite_observations = ~jnp.isnan(observation_log_weights)
+    proposal_valid = proposal_valid & finite_observations
+    corrected = jnp.where(
+        proposal_valid,
+        observation_log_weights + corrections,
+        -jnp.inf,
+    )
+    if use_auxiliary:
+        child_candidates = corrected - parent_lookahead
+        log_increment = (
+            auxiliary_normalizer
+            + jax.scipy.special.logsumexp(child_candidates)
+            - jnp.log(float(count))
+        )
+    else:
+        child_candidates = log_weights[case_index, proposal_ancestors] + corrected
+        log_increment = jax.scipy.special.logsumexp(child_candidates)
+    posterior, _, weights_valid = normalize_log_weights(child_candidates)
+    finite_particles = jnp.all(
+        jnp.isfinite(predicted),
+        axis=tuple(range(1, 1 + state_rank)),
+    )
+    proposal_case_valid = jnp.any(proposal_valid & finite_particles)
+    accepted = bool(proposal_case_valid & weights_valid & jnp.isfinite(log_increment))
+    posterior_ess = effective_sample_size(posterior)
+    post_resample = accepted and _resampling_decision(
+        policy, posterior_ess, count, threshold
+    )
+    if post_resample:
+        resampling_key = state_space_key(
+            key, "guided-particle-resampling", case_id, index
+        )
+        child_indices = resample_indices(resampling_key, posterior, method=method)
+        output_particles = predicted[child_indices]
+        output_weights = jnp.full_like(posterior, -jnp.log(float(count)))
+        ancestors = proposal_ancestors[child_indices]
+    elif accepted:
+        output_particles = predicted
+        output_weights = posterior
+        ancestors = proposal_ancestors
+    else:
+        output_particles = particles[case_index]
+        output_weights = log_weights[case_index]
+        ancestors = identity
+    if accepted:
+        status = PARTICLE_FILTER_SUCCESS
+    elif not bool(proposal_case_valid):
+        status = GUIDED_PARTICLE_PROPOSAL_FAILURE
+    elif not bool(weights_valid) or not bool(jnp.isfinite(log_increment)):
+        status = PARTICLE_FILTER_WEIGHT_DEGENERACY
+    else:
+        status = PARTICLE_FILTER_NONFINITE
+    next_cumulative = cumulative[case_index] + jnp.where(accepted, log_increment, 0.0)
+    return _GuidedCaseStep(
+        predicted,
+        corrections,
+        lookahead,
+        posterior,
+        output_particles,
+        output_weights,
+        proposal_ancestors,
+        ancestors,
+        proposal_valid,
+        posterior_ess,
+        jnp.asarray(use_auxiliary),
+        jnp.asarray(post_resample),
+        jnp.where(accepted, log_increment, 0.0),
+        next_cumulative,
+        jnp.asarray(accepted),
+        jnp.asarray(status, dtype=jnp.int32),
+    )
 
 
 __all__ = [

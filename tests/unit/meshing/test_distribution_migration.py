@@ -921,9 +921,283 @@ def test_real_process_split_live_families_reunite_and_coarsen(tmp_path: Path) ->
     )
 
 
-def _distributed_migration_worker() -> None:
+def _write_distributed_migration_source(
+    source_directory: Path,
+    parts: int,
+    rank: int,
+    group: ExecutionGroup,
+) -> dict[str, object]:
+    _layout, state, _ = _mesh_state()
+    full = extract_simplex_forest(state)
+    cell_owners, vertex_owners = _owner_maps(full, parts)
+    host_ids = np.asarray(state.mesh.cell_ids, dtype=np.int64)
+    host_vertex_ids = np.asarray(state.mesh.vertex_ids, dtype=np.int64)
+    cell_owner_slots = np.full(host_ids.shape, -1, dtype=np.int32)
+    vertex_owner_slots = np.full(host_vertex_ids.shape, -1, dtype=np.int32)
+    for slot, identifier in enumerate(host_ids):
+        if identifier >= 0:
+            cell_owner_slots[slot] = cell_owners[
+                np.searchsorted(np.asarray(full.cell_ids), identifier)
+            ]
+    for slot, identifier in enumerate(host_vertex_ids):
+        if identifier >= 0:
+            vertex_owner_slots[slot] = vertex_owners[
+                np.searchsorted(np.asarray(full.vertex_ids), identifier)
+            ]
+    full = extract_simplex_forest(
+        state,
+        cell_owner_ranks=cell_owner_slots,
+        vertex_owner_ranks=vertex_owner_slots,
+    )
+    local = _slice_forest(full, cell_owners, vertex_owners, rank)
+    if not isinstance(local, SimplexForestRecords):
+        raise TypeError("Source owner does not have SimplexForestRecords.")
+    cell_fields = dict((name, np.asarray(value)) for name, value in local.cell_fields)
+    vertex_fields = dict((name, np.asarray(value)) for name, value in local.vertex_fields)
+    state_value = OwnerLocalMigrationState(
+        local,
+        cell_payloads={
+            "temperature": np.asarray(local.cell_ids, dtype=np.float64) * 0.25
+            + np.asarray(cell_fields["generations"], dtype=np.float64),
+            "history": np.stack(
+                (
+                    np.asarray(local.cell_ids, dtype=np.int64),
+                    np.asarray(cell_fields["generations"], dtype=np.int64),
+                ),
+                axis=1,
+            ),
+        },
+        vertex_payloads={
+            "potential": np.asarray(local.vertex_ids, dtype=np.float64) + 0.125,
+            "history": np.stack(
+                (
+                    np.asarray(local.vertex_ids, dtype=np.int64),
+                    np.asarray(vertex_fields["levels"], dtype=np.int64),
+                ),
+                axis=1,
+            ),
+        },
+    )
+    target_cell_owners = np.full(local.cell_ids.shape, rank, dtype=np.int32)
+    target_vertex_owners = np.full(local.vertex_ids.shape, rank, dtype=np.int32)
+    prepared = prepare_ownerlocal_migration(
+        state_value,
+        target_cell_owners,
+        target_vertex_owners,
+        local.cell_ids,
+        local.vertex_ids,
+        group,
+        axis_name="simplex_initial_owner_commit",
+    )
+    accepted = accept_ownerlocal_migration(
+        prepared, group, axis_name="simplex_initial_owner_accept"
+    )
+    witness = ShardedOwnerDirectoryWitness(
+        group,
+        rank,
+        "simplex-migration-source-manifest",
+        "simplex-migration-owner-directory",
+        accepted.forest.vertex_ids,
+        np.full(accepted.forest.vertex_ids.shape, rank, dtype=np.int32),
+        np.ones(accepted.forest.vertex_ids.shape, dtype=np.bool_),
+        accepted.forest.cell_ids,
+        np.full(accepted.forest.cell_ids.shape, rank, dtype=np.int32),
+        accepted.forest.vertex_ids,
+        np.full(accepted.forest.vertex_ids.shape, rank, dtype=np.int32),
+        axis_name="simplex_initial_owner_directory",
+    )
+    directory_data = ShardedOwnerDirectoryData.from_witness(witness)
+    _save_archive(
+        source_directory / f"rank-{rank}.npz",
+        accepted,
+        directory_data,
+        prepared.evidence.target_identity,
+    )
+    report: dict[str, object] = {
+        "phase": "write3",
+        "rank": rank,
+        "source_identity": prepared.evidence.source_identity,
+        "target_identity": prepared.evidence.target_identity,
+        "directory_id": witness.directory_id,
+    }
+    return report
+
+
+def _coarsen_restored_forest(
+    forest: SimplexForestRecords, parts: int, rank: int
+) -> list[int]:
     from phydrax.discretization import coarsen_adaptive_simplex
 
+    layout, template_state, roots = _mesh_state()
+    restored = reconstruct_adaptive_simplex_state(forest, template_state, layout)
+    update = coarsen_adaptive_simplex(
+        layout,
+        restored,
+        np.asarray(restored.mesh.cell_active, dtype=np.bool_),
+    )
+    active_ids = np.asarray(update.state.mesh.cell_ids, dtype=np.int64)[
+        np.asarray(update.state.mesh.cell_active, dtype=np.bool_)
+    ]
+    expected_roots = np.asarray(roots, dtype=np.int64)[
+        np.asarray([int(value) % parts == rank for value in roots], dtype=np.bool_)
+    ]
+    if not np.array_equal(np.sort(active_ids), np.sort(expected_roots)):
+        raise ValueError("Coarsening did not restore this owner's original forest roots.")
+    from jax.experimental import multihost_utils
+
+    gathered_roots = np.asarray(multihost_utils.process_allgather(active_ids))
+    if not np.array_equal(np.sort(gathered_roots.reshape(-1)), np.sort(roots)):
+        raise ValueError("Collective coarsening did not restore all original roots.")
+    return np.sort(gathered_roots.reshape(-1)).tolist()
+
+
+def _replay_historical_owner_routes(group: ExecutionGroup) -> list[int]:
+    from jax import lax
+    from jax.sharding import PartitionSpec
+
+    from phydrax.meshing._migration_execution import (
+        LogicalMigrationParts,
+        partition_map,
+    )
+
+    logical_axis = "historical_owner"
+    routes = ((0, 1), (1, 2), (2, 0))
+    logical = LogicalMigrationParts(
+        group, 3, axis_name=logical_axis, neighbor_pairs=routes
+    )
+
+    def route_values(values: jax.Array, /) -> jax.Array:
+        return lax.ppermute(values, logical_axis, logical.neighbor_pairs)
+
+    replay = partition_map(
+        route_values,
+        parts=logical,
+        in_specs=(PartitionSpec(logical_axis),),
+        out_specs=PartitionSpec(logical_axis),
+    )
+    observed = np.asarray(replay(np.asarray((10, 20, 30), dtype=np.int32)))
+    if observed.tolist() != [30, 10, 20]:
+        raise ValueError("Historical logical-rank replay changed its route semantics.")
+    return observed.tolist()
+
+
+def _restore_distributed_migration_source(
+    phase: str,
+    source_directory: Path,
+    target_directory: Path,
+    old_part_count: int,
+    parts: int,
+    rank: int,
+    group: ExecutionGroup,
+) -> dict[str, object]:
+    all_records = tuple(
+        _load_archive(source_directory / f"rank-{old_rank}.npz")
+        for old_rank in range(old_part_count)
+    )
+    state_shards = tuple(value[0] for value in all_records)
+    directory_shards = tuple(value[1] for value in all_records)
+    source_ids = {value[2] for value in all_records}
+    if len(source_ids) != 1:
+        raise ValueError("Restart archive owner records disagree on source identity.")
+    source_identity = source_ids.pop()
+    all_state = _merge_states(
+        state_shards,
+        state_shards[0],
+        max(state.forest.next_vertex_id for state in state_shards),
+        max(state.forest.next_cell_id for state in state_shards),
+    )
+    if not isinstance(all_state, OwnerLocalMigrationState):
+        raise TypeError("Merged restart archive did not produce migration state.")
+    global_cell_owners, global_vertex_owners = _owner_maps(all_state.forest, parts)
+    global_cell_owner_by_id = {
+        int(identifier): int(owner)
+        for identifier, owner in zip(
+            all_state.forest.cell_ids, global_cell_owners, strict=True
+        )
+    }
+    global_vertex_owner_by_id = {
+        int(identifier): int(owner)
+        for identifier, owner in zip(
+            all_state.forest.vertex_ids, global_vertex_owners, strict=True
+        )
+    }
+    local_sources = tuple(
+        state for state, directory, _, _ in all_records if directory.rank % parts == rank
+    )
+    local_state = _merge_states(
+        local_sources,
+        state_shards[0],
+        all_state.forest.next_vertex_id,
+        all_state.forest.next_cell_id,
+    )
+    if not isinstance(local_state, OwnerLocalMigrationState):
+        raise TypeError("Local archived owners did not produce migration state.")
+    target_cell_owners = np.asarray(
+        [global_cell_owner_by_id[int(value)] for value in local_state.forest.cell_ids],
+        dtype=np.int32,
+    )
+    target_vertex_owners = np.asarray(
+        [
+            global_vertex_owner_by_id[int(value)]
+            for value in local_state.forest.vertex_ids
+        ],
+        dtype=np.int32,
+    )
+    target_cell_ids = np.asarray(all_state.forest.cell_ids, dtype=np.int64)[
+        global_cell_owners == rank
+    ]
+    target_vertex_ids = np.asarray(all_state.forest.vertex_ids, dtype=np.int64)[
+        global_vertex_owners == rank
+    ]
+    repacked = repack_simplex_restart(
+        local_state,
+        directory_shards,
+        target_cell_owners,
+        target_vertex_owners,
+        target_cell_ids,
+        target_vertex_ids,
+        group,
+        target_vertex_ids,
+        np.full(target_vertex_ids.shape, rank, dtype=np.int32),
+        np.ones(target_vertex_ids.shape, dtype=np.bool_),
+        target_cell_ids,
+        np.full(target_cell_ids.shape, rank, dtype=np.int32),
+        target_vertex_ids,
+        np.full(target_vertex_ids.shape, rank, dtype=np.int32),
+        directory_entry_id="simplex-migration-owner-directory",
+        axis_name=f"simplex-restart-{phase}",
+    )
+    if (
+        repacked.migration_evidence.source_identity != source_identity
+        or repacked.migration_evidence.target_identity != source_identity
+    ):
+        raise ValueError(
+            "Changed-topology restart changed scientific forest or field history."
+        )
+    directory_data = ShardedOwnerDirectoryData.from_witness(repacked.owner_directory)
+    _save_archive(
+        target_directory / f"rank-{rank}.npz",
+        repacked.state,
+        directory_data,
+        repacked.migration_evidence.target_identity,
+    )
+    report: dict[str, object] = {
+        "phase": phase,
+        "rank": rank,
+        "source_identity": repacked.migration_evidence.source_identity,
+        "target_identity": repacked.migration_evidence.target_identity,
+        "directory_id": repacked.owner_directory.directory_id,
+    }
+    if phase == "coarsen3":
+        report["coarsened_roots"] = _coarsen_restored_forest(
+            repacked.state.forest, parts, rank
+        )
+    if phase == "restore4":
+        report["logical_replay"] = _replay_historical_owner_routes(group)
+    return report
+
+
+def _distributed_migration_worker() -> None:
     phase = sys.argv[2]
     source_directory = Path(sys.argv[3])
     target_directory = Path(sys.argv[4])
@@ -935,265 +1209,11 @@ def _distributed_migration_worker() -> None:
         print(json.dumps(_distributed_live_family_worker(group, rank), sort_keys=True))
         return
     if phase == "write3":
-        _layout, state, _ = _mesh_state()
-        full = extract_simplex_forest(state)
-        cell_owners, vertex_owners = _owner_maps(full, parts)
-        host_ids = np.asarray(state.mesh.cell_ids, dtype=np.int64)
-        host_vertex_ids = np.asarray(state.mesh.vertex_ids, dtype=np.int64)
-        cell_owner_slots = np.full(host_ids.shape, -1, dtype=np.int32)
-        vertex_owner_slots = np.full(host_vertex_ids.shape, -1, dtype=np.int32)
-        for slot, identifier in enumerate(host_ids):
-            if identifier >= 0:
-                cell_owner_slots[slot] = cell_owners[
-                    np.searchsorted(np.asarray(full.cell_ids), identifier)
-                ]
-        for slot, identifier in enumerate(host_vertex_ids):
-            if identifier >= 0:
-                vertex_owner_slots[slot] = vertex_owners[
-                    np.searchsorted(np.asarray(full.vertex_ids), identifier)
-                ]
-        full = extract_simplex_forest(
-            state,
-            cell_owner_ranks=cell_owner_slots,
-            vertex_owner_ranks=vertex_owner_slots,
-        )
-        local = _slice_forest(full, cell_owners, vertex_owners, rank)
-        if not isinstance(local, SimplexForestRecords):
-            raise TypeError("Source owner does not have SimplexForestRecords.")
-        cell_fields = dict((name, np.asarray(value)) for name, value in local.cell_fields)
-        vertex_fields = dict(
-            (name, np.asarray(value)) for name, value in local.vertex_fields
-        )
-        state_value = OwnerLocalMigrationState(
-            local,
-            cell_payloads={
-                "temperature": np.asarray(local.cell_ids, dtype=np.float64) * 0.25
-                + np.asarray(cell_fields["generations"], dtype=np.float64),
-                "history": np.stack(
-                    (
-                        np.asarray(local.cell_ids, dtype=np.int64),
-                        np.asarray(cell_fields["generations"], dtype=np.int64),
-                    ),
-                    axis=1,
-                ),
-            },
-            vertex_payloads={
-                "potential": np.asarray(local.vertex_ids, dtype=np.float64) + 0.125,
-                "history": np.stack(
-                    (
-                        np.asarray(local.vertex_ids, dtype=np.int64),
-                        np.asarray(vertex_fields["levels"], dtype=np.int64),
-                    ),
-                    axis=1,
-                ),
-            },
-        )
-        target_cell_owners = np.full(local.cell_ids.shape, rank, dtype=np.int32)
-        target_vertex_owners = np.full(local.vertex_ids.shape, rank, dtype=np.int32)
-        prepared = prepare_ownerlocal_migration(
-            state_value,
-            target_cell_owners,
-            target_vertex_owners,
-            local.cell_ids,
-            local.vertex_ids,
-            group,
-            axis_name="simplex_initial_owner_commit",
-        )
-        accepted = accept_ownerlocal_migration(
-            prepared, group, axis_name="simplex_initial_owner_accept"
-        )
-        witness = ShardedOwnerDirectoryWitness(
-            group,
-            rank,
-            "simplex-migration-source-manifest",
-            "simplex-migration-owner-directory",
-            accepted.forest.vertex_ids,
-            np.full(accepted.forest.vertex_ids.shape, rank, dtype=np.int32),
-            np.ones(accepted.forest.vertex_ids.shape, dtype=np.bool_),
-            accepted.forest.cell_ids,
-            np.full(accepted.forest.cell_ids.shape, rank, dtype=np.int32),
-            accepted.forest.vertex_ids,
-            np.full(accepted.forest.vertex_ids.shape, rank, dtype=np.int32),
-            axis_name="simplex_initial_owner_directory",
-        )
-        directory_data = ShardedOwnerDirectoryData.from_witness(witness)
-        _save_archive(
-            source_directory / f"rank-{rank}.npz",
-            accepted,
-            directory_data,
-            prepared.evidence.target_identity,
-        )
-        report = {
-            "phase": phase,
-            "rank": rank,
-            "source_identity": prepared.evidence.source_identity,
-            "target_identity": prepared.evidence.target_identity,
-            "directory_id": witness.directory_id,
-        }
+        report = _write_distributed_migration_source(source_directory, parts, rank, group)
     else:
-        all_records = tuple(
-            _load_archive(source_directory / f"rank-{old_rank}.npz")
-            for old_rank in range(old_part_count)
+        report = _restore_distributed_migration_source(
+            phase, source_directory, target_directory, old_part_count, parts, rank, group
         )
-        state_shards = tuple(value[0] for value in all_records)
-        directory_shards = tuple(value[1] for value in all_records)
-        source_ids = {value[2] for value in all_records}
-        if len(source_ids) != 1:
-            raise ValueError("Restart archive owner records disagree on source identity.")
-        source_identity = source_ids.pop()
-        all_state = _merge_states(
-            state_shards,
-            state_shards[0],
-            max(state.forest.next_vertex_id for state in state_shards),
-            max(state.forest.next_cell_id for state in state_shards),
-        )
-        if not isinstance(all_state, OwnerLocalMigrationState):
-            raise TypeError("Merged restart archive did not produce migration state.")
-        global_cell_owners, global_vertex_owners = _owner_maps(all_state.forest, parts)
-        global_cell_owner_by_id = {
-            int(identifier): int(owner)
-            for identifier, owner in zip(
-                all_state.forest.cell_ids, global_cell_owners, strict=True
-            )
-        }
-        global_vertex_owner_by_id = {
-            int(identifier): int(owner)
-            for identifier, owner in zip(
-                all_state.forest.vertex_ids, global_vertex_owners, strict=True
-            )
-        }
-        local_sources = tuple(
-            state
-            for state, directory, _, _ in all_records
-            if directory.rank % parts == rank
-        )
-        local_state = _merge_states(
-            local_sources,
-            state_shards[0],
-            all_state.forest.next_vertex_id,
-            all_state.forest.next_cell_id,
-        )
-        if not isinstance(local_state, OwnerLocalMigrationState):
-            raise TypeError("Local archived owners did not produce migration state.")
-        target_cell_owners = np.asarray(
-            [
-                global_cell_owner_by_id[int(value)]
-                for value in local_state.forest.cell_ids
-            ],
-            dtype=np.int32,
-        )
-        target_vertex_owners = np.asarray(
-            [
-                global_vertex_owner_by_id[int(value)]
-                for value in local_state.forest.vertex_ids
-            ],
-            dtype=np.int32,
-        )
-        target_cell_ids = np.asarray(all_state.forest.cell_ids, dtype=np.int64)[
-            global_cell_owners == rank
-        ]
-        target_vertex_ids = np.asarray(all_state.forest.vertex_ids, dtype=np.int64)[
-            global_vertex_owners == rank
-        ]
-        repacked = repack_simplex_restart(
-            local_state,
-            directory_shards,
-            target_cell_owners,
-            target_vertex_owners,
-            target_cell_ids,
-            target_vertex_ids,
-            group,
-            target_vertex_ids,
-            np.full(target_vertex_ids.shape, rank, dtype=np.int32),
-            np.ones(target_vertex_ids.shape, dtype=np.bool_),
-            target_cell_ids,
-            np.full(target_cell_ids.shape, rank, dtype=np.int32),
-            target_vertex_ids,
-            np.full(target_vertex_ids.shape, rank, dtype=np.int32),
-            directory_entry_id="simplex-migration-owner-directory",
-            axis_name=f"simplex-restart-{phase}",
-        )
-        if (
-            repacked.migration_evidence.source_identity != source_identity
-            or repacked.migration_evidence.target_identity != source_identity
-        ):
-            raise ValueError(
-                "Changed-topology restart changed scientific forest or field history."
-            )
-        directory_data = ShardedOwnerDirectoryData.from_witness(repacked.owner_directory)
-        _save_archive(
-            target_directory / f"rank-{rank}.npz",
-            repacked.state,
-            directory_data,
-            repacked.migration_evidence.target_identity,
-        )
-        report = {
-            "phase": phase,
-            "rank": rank,
-            "source_identity": repacked.migration_evidence.source_identity,
-            "target_identity": repacked.migration_evidence.target_identity,
-            "directory_id": repacked.owner_directory.directory_id,
-        }
-        if phase == "coarsen3":
-            layout, template_state, roots = _mesh_state()
-            restored = reconstruct_adaptive_simplex_state(
-                repacked.state.forest, template_state, layout
-            )
-            update = coarsen_adaptive_simplex(
-                layout,
-                restored,
-                np.asarray(restored.mesh.cell_active, dtype=np.bool_),
-            )
-            active_ids = np.asarray(update.state.mesh.cell_ids, dtype=np.int64)[
-                np.asarray(update.state.mesh.cell_active, dtype=np.bool_)
-            ]
-            expected_roots = np.asarray(roots, dtype=np.int64)[
-                np.asarray(
-                    [int(value) % parts == rank for value in roots], dtype=np.bool_
-                )
-            ]
-            if not np.array_equal(np.sort(active_ids), np.sort(expected_roots)):
-                raise ValueError(
-                    "Coarsening did not restore this owner's original forest roots."
-                )
-            from jax.experimental import multihost_utils
-
-            gathered_roots = np.asarray(multihost_utils.process_allgather(active_ids))
-            if not np.array_equal(np.sort(gathered_roots.reshape(-1)), np.sort(roots)):
-                raise ValueError(
-                    "Collective coarsening did not restore all original roots."
-                )
-            report["coarsened_roots"] = np.sort(gathered_roots.reshape(-1)).tolist()
-        if phase == "restore4":
-            from jax import lax
-            from jax.sharding import PartitionSpec
-
-            from phydrax.meshing._migration_execution import (
-                LogicalMigrationParts,
-                partition_map,
-            )
-
-            logical_axis = "historical_owner"
-            routes = ((0, 1), (1, 2), (2, 0))
-            logical = LogicalMigrationParts(
-                group, 3, axis_name=logical_axis, neighbor_pairs=routes
-            )
-
-            def route_values(values: jax.Array, /) -> jax.Array:
-                return lax.ppermute(values, logical_axis, logical.neighbor_pairs)
-
-            replay = partition_map(
-                route_values,
-                parts=logical,
-                in_specs=(PartitionSpec(logical_axis),),
-                out_specs=PartitionSpec(logical_axis),
-            )
-            observed = np.asarray(replay(np.asarray((10, 20, 30), dtype=np.int32)))
-            if observed.tolist() != [30, 10, 20]:
-                raise ValueError(
-                    "Historical logical-rank replay changed its route semantics."
-                )
-            report["logical_replay"] = observed.tolist()
     print(json.dumps(report, sort_keys=True))
 
 

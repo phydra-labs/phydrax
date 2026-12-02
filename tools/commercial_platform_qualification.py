@@ -1179,52 +1179,9 @@ def verify_provider_qualification(record: Mapping[str, object], /) -> None:
     if context.to_record() != dict(context_record):
         raise ValueError("Provider qualification context is not exact.")
 
-    matrix = record.get("fault_matrix")
-    if not isinstance(matrix, Mapping):
-        raise TypeError("Provider qualification fault_matrix must be a mapping.")
-    _verify_content_address(matrix, "matrix_id", "Fault matrix")
-    if (
-        matrix.get("route") != route
-        or matrix.get("provider_id") != provider_id
-        or matrix.get("deployment_id") != deployment_id
-        or matrix.get("binding_role") != _ROUTE_BINDING_ROLE[route]
-    ):
-        raise ValueError("Provider qualification and fault matrix identities differ.")
-    cases = matrix.get("cases")
-    if not isinstance(cases, Sequence) or isinstance(cases, (str, bytes, bytearray)):
-        raise TypeError("Serialized fault cases must be a sequence.")
-    boundary_ids = []
-    case_by_id: dict[str, Mapping[str, object]] = {}
-    for case in cases:
-        if not isinstance(case, Mapping):
-            raise TypeError("Serialized fault cases must be mappings.")
-        _verify_content_address(case, "case_id", "Fault case")
-        boundary = _identifier(case.get("boundary_id"), "fault boundary ID")
-        case_id = _identifier(case.get("case_id"), "fault case ID")
-        if case.get("gate") != boundary_gate(route, boundary):
-            raise ValueError("Serialized fault case has an incorrect evidence gate.")
-        expected_facts = case.get("expected_facts")
-        allowed_effects = case.get("allowed_effects")
-        if (
-            not isinstance(expected_facts, Mapping)
-            or not isinstance(allowed_effects, Sequence)
-            or isinstance(allowed_effects, (str, bytes, bytearray))
-        ):
-            raise TypeError("Serialized fault-case expectations are invalid.")
-        _identifier(case.get("stimulus_id"), "fault stimulus ID")
-        _json_object(expected_facts, "serialized expected facts")
-        _identifiers(
-            tuple(allowed_effects), "serialized allowed effect IDs", allow_empty=True
-        )
-        if case_id in case_by_id:
-            raise ValueError("Serialized fault matrix repeats a fault case ID.")
-        boundary_ids.append(boundary)
-        case_by_id[case_id] = case
-    expected_boundaries = required_boundaries(route)
-    if set(boundary_ids) != set(expected_boundaries) or len(boundary_ids) != len(
-        expected_boundaries
-    ):
-        raise ValueError("Serialized fault matrix is incomplete.")
+    matrix, case_by_id = _verify_provider_fault_matrix(
+        record, route, provider_id, deployment_id
+    )
 
     resolved_record = record.get("resolved_run_spec")
     dependency_records = record.get("support_dependencies")
@@ -1278,6 +1235,98 @@ def verify_provider_qualification(record: Mapping[str, object], /) -> None:
     if observed_case_ids != set(case_by_id) or len(observations) != len(case_by_id):
         raise ValueError("Fault observations do not cover every exact fault case.")
 
+    source, generated = _verify_provider_evidence_bindings(
+        record, context, resolved, dependencies, case_by_id, observation_by_id
+    )
+
+    gates = record.get("gates")
+    if not isinstance(gates, Sequence) or isinstance(gates, (str, bytes, bytearray)):
+        raise TypeError("Serialized gates must be a sequence.")
+    outcomes = []
+    gate_names = []
+    _verify_provider_gates(
+        gates,
+        context,
+        generated,
+        resolved,
+        source,
+        # ty: ignore[invalid-argument-type]
+        outcomes,
+        gate_names,
+    )
+    if tuple(gate_names) != GATES:
+        raise ValueError("Provider qualification must keep all four gates separate.")
+    expected_status = (
+        "failed"
+        if "failed" in outcomes
+        else "inconclusive"
+        if "inconclusive" in outcomes
+        else "passed"
+    )
+    if record.get("status") != expected_status:
+        raise ValueError("Provider qualification has an invalid aggregate status.")
+
+
+def _verify_provider_fault_matrix(
+    record: Mapping[str, object], route: str, provider_id: str, deployment_id: str
+) -> tuple[Mapping[str, object], dict[str, Mapping[str, object]]]:
+    matrix = record.get("fault_matrix")
+    if not isinstance(matrix, Mapping):
+        raise TypeError("Provider qualification fault_matrix must be a mapping.")
+    _verify_content_address(matrix, "matrix_id", "Fault matrix")
+    if (
+        matrix.get("route") != route
+        or matrix.get("provider_id") != provider_id
+        or matrix.get("deployment_id") != deployment_id
+        or matrix.get("binding_role") != _ROUTE_BINDING_ROLE[route]
+    ):
+        raise ValueError("Provider qualification and fault matrix identities differ.")
+    cases = matrix.get("cases")
+    if not isinstance(cases, Sequence) or isinstance(cases, (str, bytes, bytearray)):
+        raise TypeError("Serialized fault cases must be a sequence.")
+    boundary_ids = []
+    case_by_id: dict[str, Mapping[str, object]] = {}
+    for case in cases:
+        if not isinstance(case, Mapping):
+            raise TypeError("Serialized fault cases must be mappings.")
+        _verify_content_address(case, "case_id", "Fault case")
+        boundary = _identifier(case.get("boundary_id"), "fault boundary ID")
+        case_id = _identifier(case.get("case_id"), "fault case ID")
+        if case.get("gate") != boundary_gate(route, boundary):
+            raise ValueError("Serialized fault case has an incorrect evidence gate.")
+        expected_facts = case.get("expected_facts")
+        allowed_effects = case.get("allowed_effects")
+        if (
+            not isinstance(expected_facts, Mapping)
+            or not isinstance(allowed_effects, Sequence)
+            or isinstance(allowed_effects, (str, bytes, bytearray))
+        ):
+            raise TypeError("Serialized fault-case expectations are invalid.")
+        _identifier(case.get("stimulus_id"), "fault stimulus ID")
+        _json_object(expected_facts, "serialized expected facts")
+        _identifiers(
+            tuple(allowed_effects), "serialized allowed effect IDs", allow_empty=True
+        )
+        if case_id in case_by_id:
+            raise ValueError("Serialized fault matrix repeats a fault case ID.")
+        boundary_ids.append(boundary)
+        case_by_id[case_id] = case
+    expected_boundaries = required_boundaries(route)
+    if set(boundary_ids) != set(expected_boundaries) or len(boundary_ids) != len(
+        expected_boundaries
+    ):
+        raise ValueError("Serialized fault matrix is incomplete.")
+    return matrix, case_by_id
+
+
+def _verify_provider_evidence_bindings(
+    record: Mapping[str, object],
+    context: QualificationContext,
+    resolved: ResolvedRunSpec,
+    dependencies: tuple[SupportDependency, ...],
+    case_by_id: Mapping[str, Mapping[str, object]],
+    observation_by_id: Mapping[str, Mapping[str, object]],
+) -> tuple[tuple[QualificationEvidence, ...], tuple[QualificationEvidence, ...]]:
     source_records = record.get("source_evidence")
     generated_records = record.get("generated_evidence")
     if (
@@ -1349,33 +1398,7 @@ def verify_provider_qualification(record: Mapping[str, object], /) -> None:
         generated_by_case[case_id] = evidence
     if set(generated_by_case) != set(case_by_id):
         raise ValueError("Generated evidence does not cover every exact fault case.")
-
-    gates = record.get("gates")
-    if not isinstance(gates, Sequence) or isinstance(gates, (str, bytes, bytearray)):
-        raise TypeError("Serialized gates must be a sequence.")
-    outcomes = []
-    gate_names = []
-    _verify_provider_gates(
-        gates,
-        context,
-        generated,
-        resolved,
-        source,
-        # ty: ignore[invalid-argument-type]
-        outcomes,
-        gate_names,
-    )
-    if tuple(gate_names) != GATES:
-        raise ValueError("Provider qualification must keep all four gates separate.")
-    expected_status = (
-        "failed"
-        if "failed" in outcomes
-        else "inconclusive"
-        if "inconclusive" in outcomes
-        else "passed"
-    )
-    if record.get("status") != expected_status:
-        raise ValueError("Provider qualification has an invalid aggregate status.")
+    return source, generated
 
 
 def assemble_commercial_platform_candidate(

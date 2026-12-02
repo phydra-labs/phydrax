@@ -382,91 +382,14 @@ def _region_by_cell_id(
     }
 
 
-def tet_mesh_periodic_edit(
+def _periodic_quotient_cell_delta(
     source: CellMesh,
     target: CellMesh,
     edit: CellTopologyEdit,
-    operation_members: tuple[TetMeshPeriodicMember, ...] | None = None,
+    target_state: TetMeshPeriodicState,
     /,
-    *,
-    source_regions: ArrayLike | None = None,
-    target_regions: ArrayLike | None = None,
-    source_state: TetMeshPeriodicState | None = None,
-    target_state: TetMeshPeriodicState | None = None,
-) -> TetMeshPeriodicEdit:
-    """Build the periodic delta for one staged tetrahedral topology edit.
-
-    ``target`` must be the bound candidate returned by
-    :func:`stage_periodic_topology_edit`. Supplied ``operation_members`` are
-    checked against exact source winding and target ancestry; omission derives
-    that complete bank from the edit relations. A caller that already holds
-    ``tet_mesh_periodic_state(source, source_regions)`` or
-    ``tet_mesh_periodic_state(target, target_regions)`` passes it as
-    ``source_state``/``target_state`` instead of rebuilding it; each must be
-    bound to its endpoint's mesh and periodic topology.
-    """
-    _require_periodic_tetra_mesh(source)
-    _require_periodic_tetra_mesh(target)
-    if not isinstance(edit, CellTopologyEdit):
-        raise TypeError("edit must be a CellTopologyEdit.")
-    source_topology = source.periodic_topology
-    target_topology = target.periodic_topology
-    if source_topology is None or target_topology is None:
-        raise ValueError("Periodic edit endpoints require quotient descriptors.")
-    if identification_id(source_topology.cell) != identification_id(target_topology.cell):
-        raise ValueError(
-            "Periodic edit endpoints must retain the same exact identification."
-        )
-    _require_edit_target(source, target, edit)
-
-    for mesh, topology, state in (
-        (source, source_topology, source_state),
-        (target, target_topology, target_state),
-    ):
-        if state is not None and (
-            state.identity_map.source_mesh_id != mesh.mesh_id
-            or state.identity_map.periodic_topology_id != topology.periodic_topology_id
-        ):
-            raise ValueError(
-                "A supplied periodic state belongs to another mesh revision."
-            )
-    if source_state is None:
-        source_state = tet_mesh_periodic_state(source, source_regions)
-    target_regions = _target_regions_after_edit(
-        source, target, edit, source_regions, target_regions
-    )
-    if target_state is None:
-        target_state = tet_mesh_periodic_state(target, target_regions)
-    expected_members = _periodic_operation_member_records(
-        source, target, edit, source_state, target_state
-    )
-    if operation_members is not None:
-        if not isinstance(operation_members, tuple) or not all(
-            isinstance(member, TetMeshPeriodicMember) for member in operation_members
-        ):
-            raise TypeError(
-                "operation_members must be a tuple of TetMeshPeriodicMember values."
-            )
-        actual_by_id = {int(member.vertex_id): member for member in operation_members}
-        expected_by_id = {int(member.vertex_id): member for member in expected_members}
-        if len(actual_by_id) != len(operation_members) or set(actual_by_id) != set(
-            expected_by_id
-        ):
-            raise ValueError(
-                "Periodic operation members must exactly cover affected orbit members."
-            )
-        for identifier, expected in expected_by_id.items():
-            actual = actual_by_id[identifier]
-            if not np.array_equal(
-                np.asarray(actual.winding), np.asarray(expected.winding)
-            ) or not np.array_equal(
-                np.asarray(actual.representative_to_member),
-                np.asarray(expected.representative_to_member),
-            ):
-                raise ValueError(
-                    "Periodic operation member winding/isometry disagrees with source ancestry."
-                )
-
+) -> tuple[set[int], tuple[TetMeshPeriodicQuotientCell, ...]]:
+    """Resolve atomic cell-orbit removal and replacement from lifted lineage."""
     source_cell_map = periodic_entity_orbit_map(source, 3)
     target_cell_map = periodic_entity_orbit_map(target, 3)
     source_cell_ids = np.asarray(source_cell_map.lifted_entity_ids, dtype=np.int64)
@@ -559,6 +482,97 @@ def tet_mesh_periodic_edit(
         raise ValueError(
             "Periodic edit replacement cells must cover every affected target quotient cell."
         )
+    return removed_qcell_ids, replacement_quotient_cells
+
+
+def tet_mesh_periodic_edit(
+    source: CellMesh,
+    target: CellMesh,
+    edit: CellTopologyEdit,
+    operation_members: tuple[TetMeshPeriodicMember, ...] | None = None,
+    /,
+    *,
+    source_regions: ArrayLike | None = None,
+    target_regions: ArrayLike | None = None,
+    source_state: TetMeshPeriodicState | None = None,
+    target_state: TetMeshPeriodicState | None = None,
+) -> TetMeshPeriodicEdit:
+    """Build the periodic delta for one staged tetrahedral topology edit.
+
+    ``target`` must be the bound candidate returned by
+    :func:`stage_periodic_topology_edit`. Supplied ``operation_members`` are
+    checked against exact source winding and target ancestry; omission derives
+    that complete bank from the edit relations. A caller that already holds
+    ``tet_mesh_periodic_state(source, source_regions)`` or
+    ``tet_mesh_periodic_state(target, target_regions)`` passes it as
+    ``source_state``/``target_state`` instead of rebuilding it; each must be
+    bound to its endpoint's mesh and periodic topology.
+    """
+    _require_periodic_tetra_mesh(source)
+    _require_periodic_tetra_mesh(target)
+    if not isinstance(edit, CellTopologyEdit):
+        raise TypeError("edit must be a CellTopologyEdit.")
+    source_topology = source.periodic_topology
+    target_topology = target.periodic_topology
+    if source_topology is None or target_topology is None:
+        raise ValueError("Periodic edit endpoints require quotient descriptors.")
+    if identification_id(source_topology.cell) != identification_id(target_topology.cell):
+        raise ValueError(
+            "Periodic edit endpoints must retain the same exact identification."
+        )
+    _require_edit_target(source, target, edit)
+
+    for mesh, topology, state in (
+        (source, source_topology, source_state),
+        (target, target_topology, target_state),
+    ):
+        if state is not None and (
+            state.identity_map.source_mesh_id != mesh.mesh_id
+            or state.identity_map.periodic_topology_id != topology.periodic_topology_id
+        ):
+            raise ValueError(
+                "A supplied periodic state belongs to another mesh revision."
+            )
+    if source_state is None:
+        source_state = tet_mesh_periodic_state(source, source_regions)
+    target_regions = _target_regions_after_edit(
+        source, target, edit, source_regions, target_regions
+    )
+    if target_state is None:
+        target_state = tet_mesh_periodic_state(target, target_regions)
+    expected_members = _periodic_operation_member_records(
+        source, target, edit, source_state, target_state
+    )
+    if operation_members is not None:
+        if not isinstance(operation_members, tuple) or not all(
+            isinstance(member, TetMeshPeriodicMember) for member in operation_members
+        ):
+            raise TypeError(
+                "operation_members must be a tuple of TetMeshPeriodicMember values."
+            )
+        actual_by_id = {int(member.vertex_id): member for member in operation_members}
+        expected_by_id = {int(member.vertex_id): member for member in expected_members}
+        if len(actual_by_id) != len(operation_members) or set(actual_by_id) != set(
+            expected_by_id
+        ):
+            raise ValueError(
+                "Periodic operation members must exactly cover affected orbit members."
+            )
+        for identifier, expected in expected_by_id.items():
+            actual = actual_by_id[identifier]
+            if not np.array_equal(
+                np.asarray(actual.winding), np.asarray(expected.winding)
+            ) or not np.array_equal(
+                np.asarray(actual.representative_to_member),
+                np.asarray(expected.representative_to_member),
+            ):
+                raise ValueError(
+                    "Periodic operation member winding/isometry disagrees with source ancestry."
+                )
+
+    removed_qcell_ids, replacement_quotient_cells = _periodic_quotient_cell_delta(
+        source, target, edit, target_state
+    )
 
     source_orbit_members = {
         int(orbit.orbit_id): {int(member.vertex_id) for member in orbit.members}

@@ -137,10 +137,8 @@ def _case(case: str) -> Any:
     result = prepared_capacitance.solve()
     jax.block_until_ready(result.capacitance)
     solve_seconds = time.perf_counter() - started
-    statuses = [int(linear.status) for linear in result.linear_results]
-    residuals = [
-        float(linear.diagnostics.relative_residual) for linear in result.linear_results
-    ]
+    statuses = np.asarray(result.linear_result.status).tolist()
+    residuals = np.asarray(result.linear_result.diagnostics.relative_residual).tolist()
     sphere_faces = _sphere_face_count(case)
     sphere_relative_error = (
         abs(float(result.capacitance[0, 0]) - 4.0 * np.pi) / (4.0 * np.pi)

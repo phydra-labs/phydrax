@@ -454,6 +454,8 @@ class UMANormalization(StrictModule, ParameterOwner):
         )
         match self.kind:
             case "layer_norm":
+                if self.bias is None:
+                    raise RuntimeError("UMA layer_norm requires a scalar bias.")
                 outputs = []
                 for degree in range(lmax + 1):
                     feature = values[..., degree * degree : (degree + 1) ** 2, :]
@@ -463,12 +465,14 @@ class UMANormalization(StrictModule, ParameterOwner):
                     scale = jax.lax.rsqrt(norm + self.epsilon) * self.weight[degree]
                     feature = feature * scale
                     if degree == 0:
-                        assert self.bias is not None
                         feature = feature + self.bias
                     outputs.append(feature)
                 return jnp.concatenate(outputs, axis=-2)
             case "layer_norm_sh":
-                assert self.scalar_weight is not None and self.scalar_bias is not None
+                if self.scalar_weight is None or self.scalar_bias is None:
+                    raise RuntimeError(
+                        "UMA layer_norm_sh requires scalar affine parameters."
+                    )
                 scalar = values[..., :1, :]
                 mean = jnp.mean(scalar, axis=-1, keepdims=True)
                 centered = scalar - mean
@@ -486,7 +490,8 @@ class UMANormalization(StrictModule, ParameterOwner):
                 scale = jax.lax.rsqrt(norm + self.epsilon) * self.weight[expand[1:] - 1]
                 return jnp.concatenate([scalar, vectors * scale], axis=-2)
             case "rms_norm_sh":
-                assert self.bias is not None
+                if self.bias is None:
+                    raise RuntimeError("UMA rms_norm_sh requires a scalar bias.")
                 scalar = values[..., :1, :]
                 scalar = scalar - jnp.mean(scalar, axis=-1, keepdims=True)
                 feature = jnp.concatenate([scalar, values[..., 1:, :]], axis=-2)
@@ -694,7 +699,8 @@ class UMAEdgewise(StrictModule, ParameterOwner):
         if self.activation == "gate":
             hidden = gate_activation(gating, hidden, layout.m_major_degrees, layout.lmax)
         else:
-            assert self.grid is not None
+            if self.grid is None:
+                raise RuntimeError("UMA S2 edge activation requires its spherical grid.")
             hidden = separable_s2_activation(gating, hidden, self.grid, layout)
         output, _ = self.second(hidden, None, case)
         return wigner_inverse @ output

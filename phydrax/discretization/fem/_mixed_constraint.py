@@ -8,6 +8,7 @@ from math import isfinite
 from typing import Literal, TYPE_CHECKING, TypeAlias
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -23,9 +24,12 @@ from ...linalg import (
     BlockLinearOperator,
     BlockSpace,
     FunctionLinearOperator,
+    MaterializationPolicy,
+    materialize,
     saddle_point_operator,
     ScaledLinearOperator,
 )
+from ...linalg._dense_svd import economy_svd_workspace_bytes
 from ...typing import checked, parse
 from .._cell_geometry import CellGeometrySpec
 from .._cell_mesh import CellMesh
@@ -448,6 +452,7 @@ class MixedFiniteElementConstraintPlan(StrictModule, NonTrainableState):
         *,
         initial_state: tuple[ArrayLike, ArrayLike] | None = None,
         args: object = None,
+        materialization: MaterializationPolicy | None = None,
     ) -> PreparedMixedFiniteElementConstraint:
         from ...equations._finite_element_variational import (
             compile_finite_element_problem,
@@ -472,6 +477,9 @@ class MixedFiniteElementConstraintPlan(StrictModule, NonTrainableState):
             self,
             spaces,
             args=args,
+            materialization=MaterializationPolicy()
+            if materialization is None
+            else materialization,
         )
 
 
@@ -503,7 +511,11 @@ def mixed_inf_sup_diagnostic(
     pressure_dimension, displacement_dimension = constraint.shape
     if pressure_dimension < 1 or displacement_dimension < 1:
         raise ValueError("Mixed constraint matrices must be nonempty.")
-    left_vectors, singular_values, _ = np.linalg.svd(constraint, full_matrices=True)
+    # Keep the full *left* nullspace, never a displacement-square right frame
+    # when the displacement space is the larger one.
+    left_vectors, singular_values, _ = np.linalg.svd(
+        constraint, full_matrices=pressure_dimension > displacement_dimension
+    )
     largest = max(float(singular_values[0]) if singular_values.size else 0.0, 1.0)
     threshold = tolerance * largest
     numerical_rank = int(np.count_nonzero(singular_values > threshold))
@@ -526,13 +538,11 @@ def mixed_inf_sup_diagnostic(
         gauge_vector = gauge.diagnostic_vector(
             pressure_dimension, constraint.dtype
         ).reshape((1, pressure_dimension))
-        gauge_singular_values = np.linalg.svd(gauge_vector @ null_basis, compute_uv=False)
-        gauge_coupling = (
-            float(np.min(gauge_singular_values)) if gauge_singular_values.size else 0.0
-        )
+        gauge_coupling = float(np.linalg.norm(gauge_vector @ null_basis))
         gauge_resolves = nullity <= 1 and gauge_coupling > tolerance
-    plus_defect = float(np.max(np.abs(coupling - constraint.T), initial=0.0))
-    minus_defect = float(np.max(np.abs(coupling + constraint.T), initial=0.0))
+    adjoint = np.conj(constraint.T)
+    plus_defect = float(np.max(np.abs(coupling - adjoint), initial=0.0))
+    minus_defect = float(np.max(np.abs(coupling + adjoint), initial=0.0))
     sign = 1 if plus_defect <= minus_defect else -1
     adjoint_defect = min(plus_defect, minus_defect)
     adjoint_scale = max(
@@ -585,21 +595,6 @@ def _primalized_block(
     )
 
 
-def _dense_operator(operator: AbstractLinearOperator, /) -> np.ndarray:
-    columns = []
-    for index in range(operator.source.size):
-        coordinate = np.zeros(
-            (operator.source.size,),
-            dtype=operator.source.flatten(operator.source.zeros()).dtype,
-        )
-        coordinate[index] = 1.0
-        vector = operator.source.unflatten(jnp.asarray(coordinate))
-        columns.append(np.asarray(operator.target.flatten(operator.mv(vector))))
-    if not columns:
-        return np.empty((operator.target.size, 0))
-    return np.stack(columns, axis=1)
-
-
 def _prepare_compiled_mixed_constraint(
     problem: CompiledFiniteElementProblem,
     discretization: FiniteElementDiscretization,
@@ -609,6 +604,7 @@ def _prepare_compiled_mixed_constraint(
     /,
     *,
     args: object,
+    materialization: MaterializationPolicy,
 ) -> PreparedMixedFiniteElementConstraint:
     fields = problem.form.field_names
     if fields != (plan.displacement_field, plan.pressure_field):
@@ -640,8 +636,22 @@ def _prepare_compiled_mixed_constraint(
         raise ValueError(
             "Finite-bulk mixed pressure requires its physical compliance block."
         )
-    constraint_matrix = _dense_operator(raw_constraint)
-    coupling_matrix = _dense_operator(raw_coupling)
+    p, d = raw_constraint.target.size, raw_constraint.source.size
+    dtype = jnp.result_type(
+        *(
+            v.dtype
+            for v in jax.tree.leaves(
+                (raw_constraint.target.structure(), raw_coupling.target.structure())
+            )
+        )
+    )
+    materialization.require(2 * p * d, dtype)
+    workspace = economy_svd_workspace_bytes(p, d, dtype.itemsize) + dtype.itemsize * (
+        3 * p * d + (p * p if p > d else 0)
+    )
+    materialization.require_workspace(workspace)
+    constraint_matrix = np.asarray(materialize(raw_constraint, materialization))
+    coupling_matrix = np.asarray(materialize(raw_coupling, materialization))
     inf_sup = mixed_inf_sup_diagnostic(
         constraint_matrix,
         coupling_matrix,

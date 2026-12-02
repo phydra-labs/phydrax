@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-import hashlib
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Literal
@@ -14,7 +13,7 @@ import jax
 import numpy as np
 import optax
 
-from ..._fingerprint import canonical_fingerprint
+from ..._fingerprint import array_bytes_digest, canonical_fingerprint
 from ..._frozendict import frozendict
 from ..._model._structure import deserialize_model_leaf, serialize_model_leaf
 from ..._strict import StrictModule
@@ -173,12 +172,12 @@ def _field_content_fingerprint(family: LocalFieldFamily, /) -> str:
     for leaf in jax.tree_util.tree_leaves(family.fields):
         if not eqx.is_array(leaf):
             continue
-        array = np.ascontiguousarray(np.asarray(jax.device_get(leaf)))
+        array = np.atleast_1d(np.asarray(jax.device_get(leaf)))
         records.append(
             {
                 "shape": tuple(array.shape),
                 "dtype": array.dtype.str,
-                "sha256": hashlib.sha256(array.tobytes()).hexdigest(),
+                "sha256": array_bytes_digest(array),
             }
         )
     return canonical_fingerprint(

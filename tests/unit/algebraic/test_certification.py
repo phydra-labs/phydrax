@@ -24,7 +24,7 @@ def _square_root_system() -> Any:
     )
 
 
-def test_certification_scenario_1() -> None:
+def test_smale_certificate_accepts_regular_square_root() -> None:
     certificate = phx.algebraic.smale_alpha_certificate(
         _square_root_system(), jnp.asarray([jnp.sqrt(2.0)])
     )
@@ -32,6 +32,9 @@ def test_certification_scenario_1() -> None:
     assert certificate.approximate_root
     assert certificate.alpha_upper < 1.0e-10
     assert certificate.beta < 1.0e-10
+
+
+def test_krawczyk_image_is_inside_square_root_box() -> None:
     certificate = phx.algebraic.krawczyk_certificate(
         _square_root_system(),
         jnp.asarray([1.4142]),
@@ -41,6 +44,9 @@ def test_certification_scenario_1() -> None:
     assert certificate.unique_root
     assert certificate.image_lower[0] > certificate.center[0] - certificate.radius[0]
     assert certificate.image_upper[0] < certificate.center[0] + certificate.radius[0]
+
+
+def test_sturm_intervals_separate_signs_and_retain_multiplicity() -> None:
     square_roots = phx.algebraic.isolate_univariate_real_roots((-2, 0, 1))
     repeated = phx.algebraic.isolate_univariate_real_roots((1, -2, 1))
 
@@ -146,6 +152,84 @@ def test_binary64_stationary_polynomial_exact_root_contract() -> None:
     assert roots[1] == phx.algebraic.ExactRealRootInterval(Fraction(-1), Fraction(-1), 2)
     assert Fraction(-2, 43) < roots[2].lower < roots[2].upper < Fraction(-13, 280)
     assert roots[3] == phx.algebraic.ExactRealRootInterval(Fraction(1), Fraction(1), 2)
+
+
+@pytest.mark.parametrize("limit", ["operations", "entries", "bits"])
+def test_smale_expansion_refuses_insufficient_budget(limit: str) -> None:
+    system = _square_root_system()
+    resources = phx.linalg.ExactProofResources(
+        max_workspace_entries=1 if limit == "entries" else 131072,
+        max_bits=2 if limit == "bits" else 16384,
+    )
+    with pytest.raises(phx.linalg.ExactProofResourceError):
+        phx.algebraic.smale_alpha_certificate(
+            system,
+            np.array([1.25]),
+            resources=resources,
+            maximum_operations=1 if limit == "operations" else 10_000_000,
+        )
+
+
+def test_krawczyk_refuses_unrepresentable_receipt_precision() -> None:
+    system = phx.algebraic.SparsePolynomialSystem.from_coo(
+        ("x",), ("f",), (0, 0), ((0,), (1,)), np.array([-1.0, 3.0])
+    )
+    args = (system, np.array([1 / 3]), np.array([0.01]))
+    with phx.config.context(phx.config.NumericsConfig(enable_x64=False)):
+        with pytest.raises(TypeError, match="binary64"):
+            phx.algebraic.krawczyk_certificate(*args)
+    receipt = phx.algebraic.krawczyk_certificate(*args)
+    assert receipt.unique_root
+    assert (
+        Fraction(float(receipt.image_lower[0]))
+        <= Fraction(1, 3)
+        <= Fraction(float(receipt.image_upper[0]))
+    )
+
+
+def test_smale_refuses_lossy_integral_point() -> None:
+    with pytest.raises(ValueError, match="exactly representable"):
+        phx.algebraic.smale_alpha_certificate(
+            _square_root_system(), np.array([2**53 + 1])
+        )
+
+
+def test_smale_retains_exact_wide_integer_and_rejects_mixed_lossy_point() -> None:
+    big = 2**80
+    system = phx.algebraic.SparsePolynomialSystem.from_coo(
+        ("x",), ("f",), (0, 0), ((0,), (1,)), np.asarray([-float(big), 1.0])
+    )
+    receipt = phx.algebraic.smale_alpha_certificate(
+        system, np.asarray([big], dtype=np.object_)
+    )
+    assert receipt.approximate_root and int(receipt.point[0]) == big
+    with pytest.raises(ValueError, match="exactly representable"):
+        phx.algebraic.smale_alpha_certificate(system, [2**53 + 1, 0.5j])
+
+
+@pytest.mark.parametrize(
+    "point", [complex(0, 1), complex(0, -1)], ids=["positive-i", "negative-i"]
+)
+def test_smale_complex_roots_have_source_bound_receipts(point: complex) -> None:
+    system = phx.algebraic.SparsePolynomialSystem.from_coo(
+        ("x",), ("f",), (0, 0), ((0,), (2,)), np.ones(2)
+    )
+    receipt = phx.algebraic.smale_alpha_certificate(system, np.array([point]))
+    assert receipt.approximate_root
+    assert (
+        receipt.certificate_id
+        != phx.algebraic.smale_alpha_certificate(
+            system, np.array([-point])
+        ).certificate_id
+    )
+
+
+@pytest.mark.parametrize("point", [np.nan, np.inf])
+def test_smale_nonfinite_point_is_unproved(point: float) -> None:
+    receipt = phx.algebraic.smale_alpha_certificate(
+        _square_root_system(), np.array([point])
+    )
+    assert not receipt.approximate_root and np.isinf(float(receipt.alpha_upper))
 
 
 def test_krawczyk_dense_admission_and_identity(monkeypatch: pytest.MonkeyPatch) -> None:

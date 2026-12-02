@@ -257,10 +257,21 @@ class DiagonalGWPlan(StrictModule, NonTrainableState):
         )
 
     def evaluate(self, /) -> GWQuasiparticleResult:
+        method = Bisection()
+        termination = NonlinearTermination(
+            absolute_residual=self.residual_tolerance,
+            relative_residual=0.0,
+            maximum_steps=self.maximum_iterations,
+            maximum_evaluations=2 * self.maximum_iterations + 4,
+            maximum_linear_iterations=1,
+        )
         values = []
         factors = []
         residuals = []
         successful = []
+        # The provider consumes a Python state index, and scalar-root problems
+        # carry that state's static identity. Each energy therefore owns a
+        # separately budgeted native solve rather than a traced-index batch.
         for index in range(self.mean_field_energies.size):
             state_index = index
 
@@ -283,14 +294,8 @@ class DiagonalGWPlan(StrictModule, NonTrainableState):
                     ),
                     problem_id=f"supplied-gw:{self.plan_id}:{state_index}",
                 ),
-                method=Bisection(),
-                termination=NonlinearTermination(
-                    absolute_residual=self.residual_tolerance,
-                    relative_residual=0.0,
-                    maximum_steps=self.maximum_iterations,
-                    maximum_evaluations=2 * self.maximum_iterations + 4,
-                    maximum_linear_iterations=1,
-                ),
+                method=method,
+                termination=termination,
             )
             derivative = jax.grad(
                 lambda energy, state_index=state_index: jnp.real(

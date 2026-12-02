@@ -43,7 +43,7 @@ def _two_phase_case() -> Any:
     )
 
 
-def test_product_inspection_scenario_1() -> None:
+def test_two_phase_host_inspection_keeps_candidate_and_rollback_distinct() -> None:
     two_phase, candidate_state, accepted_state = _two_phase_case()
     rejected = phx.solver.FixedStepResult(
         candidate_state,
@@ -90,6 +90,9 @@ def test_product_inspection_scenario_1() -> None:
     assert not np.array_equal(
         candidate_fields["alpha"].values, accepted_fields["alpha"].values
     )
+
+
+def test_flip_host_inspection_preserves_capacity_masks_and_face_layouts() -> None:
     finite_volume, particles, active, compiled, state = _flip_case()
     result = compiled.step_detailed(state, jnp.asarray(1.0e-4))
 

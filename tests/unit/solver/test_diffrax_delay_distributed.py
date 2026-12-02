@@ -57,7 +57,7 @@ def _polynomial_problem(order: Any) -> Any:
     )
 
 
-def test_diffrax_delay_distributed_scenario_1() -> None:
+def test_gauss_legendre_distributed_delay_is_polynomially_exact() -> None:
     times = jnp.linspace(0.0, 0.4, 9)
     solution = phx.solver.solve_diffrax_delay(
         _polynomial_problem(2),
@@ -75,6 +75,9 @@ def test_diffrax_delay_distributed_scenario_1() -> None:
         rtol=2e-9,
         atol=2e-10,
     )
+
+
+def test_existing_fixed_interval_rule_materializes_without_parallel_rule_path() -> None:
     lower, upper = 0.25, 0.5
     term = phx.solver.DistributedDelay(
         "spread",
@@ -107,6 +110,9 @@ def test_diffrax_delay_distributed_scenario_1() -> None:
         jnp.stack(provenance["effective_lag_range"]),
         jnp.asarray([lower, upper]),
     )
+
+
+def test_distributed_delay_validates_rule_kernel_shape_and_lag_bounds() -> None:
     with pytest.raises(TypeError, match="kernel must be callable"):
         # ty: ignore[invalid-argument-type]
         phx.solver.DistributedDelay("bad", 1.0, (0.2, 0.4))

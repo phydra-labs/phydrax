@@ -37,7 +37,7 @@ def optics(
     )
 
 
-def test_column_radiation_scenario_1() -> None:
+def test_transparent_column_preserves_boundary_fluxes_and_surface_kirchhoff_law() -> None:
     plan = ColumnRadiationPlan(optics(), surface_albedo=0.3, surface_emissivity=0.7)
     result = eqx.filter_jit(plan.evaluate)(
         jnp.array([210.0, 280.0]),
@@ -59,6 +59,9 @@ def test_column_radiation_scenario_1() -> None:
     np.testing.assert_allclose(result.surface_heating, 280.0 + 80.0 - emitted)
     np.testing.assert_allclose(result.space_heating, -result.surface_heating)
     np.testing.assert_allclose(result.budget_residual, 0.0, atol=1e-12)
+
+
+def test_absorbing_slab_matches_independent_beer_and_lte_boundary_solution() -> None:
     sw_depth, lw_depth = 0.37, 0.82
     plan = ColumnRadiationPlan(
         optics(sw=(sw_depth, 0.0, 0.0, 0.0), lw=(lw_depth, 0.0, 0.0, 0.0)),
@@ -82,6 +85,9 @@ def test_column_radiation_scenario_1() -> None:
     net = sw_up + lw_up - sw_down - lw_down
     np.testing.assert_allclose(result.heating, net[1:] - net[:-1], atol=1e-11)
     np.testing.assert_allclose(result.budget_residual, 0.0, atol=1e-11)
+
+
+def test_scattering_slab_matches_independent_two_stream_fundamental_solution() -> None:
     absorption, scattering, g, albedo = 0.23, 1.4, 0.6, 0.31
     plan = ColumnRadiationPlan(
         optics(
@@ -114,7 +120,7 @@ def test_column_radiation_scenario_1() -> None:
     )
 
 
-def test_column_radiation_scenario_2() -> None:
+def test_conservative_scattering_thick_and_perfectly_reflecting_limits() -> None:
     scattering_depth = 1.0e20
     plan = ColumnRadiationPlan(
         optics(scatter=(scattering_depth, 0, 0, 0)),
@@ -155,6 +161,9 @@ def test_column_radiation_scenario_2() -> None:
         400.0 * scattering_depth / (1 + scattering_depth),
         rtol=2e-12,
     )
+
+
+def test_opaque_blackbody_and_isothermal_bath_are_distinct_limits() -> None:
     plan = ColumnRadiationPlan(optics(lw=(1000.0, 0, 0, 0)), surface_emissivity=1.0)
     # ty: ignore[invalid-argument-type]
     outgoing = plan.evaluate([250.0], [1.0], [0.0], [0.0], [0.0], 300.0, 0.0)
@@ -188,6 +197,9 @@ def test_column_radiation_scenario_2() -> None:
     np.testing.assert_allclose(equilibrium.heating, 0.0, atol=2e-11)
     np.testing.assert_allclose(equilibrium.surface_heating, 0.0, atol=2e-11)
     np.testing.assert_allclose(equilibrium.space_heating, 0.0, atol=2e-11)
+
+
+def test_composing_homogeneous_layers_preserves_both_band_solutions() -> None:
     plan = ColumnRadiationPlan(
         optics(
             sw=(0.04, 0.2, 0.3, 0.5),
@@ -238,7 +250,7 @@ def test_column_radiation_scenario_2() -> None:
     np.testing.assert_allclose(split.budget_residual, 0.0, atol=1e-10)
 
 
-def test_column_radiation_scenario_3() -> None:
+def test_water_cloud_and_solar_forcing_change_actual_band_transfers() -> None:
     plan = ColumnRadiationPlan(
         optics(
             lw=(0, 0.2, 1.0, 1.0), scatter=(0, 0, 20.0, 10.0), asymmetry=(0, 0, 0.8, 0.6)
@@ -273,6 +285,11 @@ def test_column_radiation_scenario_3() -> None:
         brighter.shortwave_upward_flux, 2 * cloud.shortwave_upward_flux
     )
     np.testing.assert_allclose(brighter.longwave_upward_flux, cloud.longwave_upward_flux)
+
+
+def test_invalid_batch_columns_are_rejected_atomically_without_poisoning_neighbors() -> (
+    None
+):
     plan = ColumnRadiationPlan(optics(sw=(0.1, 0, 0, 0), lw=(0.2, 0, 0, 0)))
     t = jnp.array([[[250.0, 280.0], [250.0, -1.0]], [[250.0, 280.0], [jnp.nan, 280.0]]])
     water = jnp.zeros((2, 2, 2)).at[1, 0, 0].set(2.0)
@@ -301,6 +318,9 @@ def test_column_radiation_scenario_3() -> None:
     rejected = invalid.evaluate([260.0], [1.0], [0.0], [0.0], [0.0], 300.0, 400.0)
     assert not rejected.successful
     np.testing.assert_array_equal(rejected.upward_flux, 0.0)
+
+
+def test_invalid_optical_data_and_layer_shapes_are_explicit_errors() -> None:
     with pytest.raises(ValueError, match="nonnegative"):
         optics(sw=(-1, 0, 0, 0))
     with pytest.raises(ValueError, match="asymmetry"):
@@ -327,6 +347,9 @@ def test_column_radiation_scenario_3() -> None:
             300.0,
             400.0,
         )
+
+
+def test_falling_precipitation_is_neither_dry_gas_nor_suspended_cloud_optics() -> None:
     plan = ColumnRadiationPlan(
         optics(sw=(0.03, 0.1, 0.2, 0.3), scatter=(0.01, 0, 3, 2), lw=(0.07, 0.3, 4, 2)),
     )

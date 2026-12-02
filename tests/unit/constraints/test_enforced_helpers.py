@@ -293,7 +293,7 @@ def test_enforce_blend_coord_separable_spacetime_runs() -> None:
     assert jnp.all(jnp.isfinite(out))
 
 
-def test_enforced_helpers_scenario_1() -> None:
+def test_fixed_start_helper_enforces_left_endpoint_only() -> None:
     time = TimeInterval(0.0, 2.0)
     component = time.component({"t": FixedStart()})
 
@@ -304,6 +304,9 @@ def test_enforced_helpers_scenario_1() -> None:
     out = jnp.asarray(u_enforced(batch).data).reshape((-1,))
     assert jnp.allclose(out[0], 0.0, atol=1e-10)
     assert float(out[1]) < 1.0
+
+
+def test_fixed_end_helper_enforces_right_endpoint_only() -> None:
     time = TimeInterval(0.0, 2.0)
     component = time.component({"t": FixedEnd()})
 
@@ -314,6 +317,11 @@ def test_enforced_helpers_scenario_1() -> None:
     out = jnp.asarray(u_enforced(batch).data).reshape((-1,))
     assert jnp.allclose(out[0], 0.0, atol=1e-10)
     assert float(out[1]) < 1.0
+
+
+def test_combined_endpoint_helper_resolves_declared_bounds_and_refuses_incompatible_value() -> (
+    None
+):
     time = TimeInterval(0.0, 2.0)
     component = time.component({"t": FixedStart()})
 

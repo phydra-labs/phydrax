@@ -10,7 +10,7 @@ def _transform(count: Any = 32) -> Any:
     return pl.IsotropicRadialTransformPlan(count, 8.0).prepare()
 
 
-def test_polymer_liquids_scenario_1() -> None:
+def test_isotropic_radial_transform_has_exact_declared_discrete_inverse() -> None:
     transform = _transform()
     values = jnp.exp(-(transform.radii**2))
     evidence = pl.radial_transform_evidence(transform, values, tolerance=1.0e-11)
@@ -20,6 +20,9 @@ def test_polymer_liquids_scenario_1() -> None:
     )
     assert float(transform.radii[0]) > 0.0
     assert float(transform.wave_numbers[0]) > 0.0
+
+
+def test_one_site_ideal_hnc_prism_is_exact_fixed_point() -> None:
     transform = _transform(16)
     # ty: ignore[invalid-argument-type]
     mixture = pl.SiteMixturePlan(("A",), [0.2])
@@ -43,6 +46,9 @@ def test_polymer_liquids_scenario_1() -> None:
     )
     np.testing.assert_allclose(result.evaluation.oz.structure_factor, 1.0, atol=1.0e-13)
     assert np.all(np.asarray(result.evaluation.oz.linear_status) == 0)
+
+
+def test_multisite_sequence_form_factors_retain_symmetry_and_psd() -> None:
     wave = _transform(12).wave_numbers
     for kind in ("gaussian-chain", "freely-jointed-chain", "gaussian-ring"):
         # ty: ignore[invalid-argument-type]

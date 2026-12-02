@@ -2117,6 +2117,176 @@ def _acceptance_failures(
     return failures
 
 
+def _prepare_cad_profile_source(
+    case: str, format_name: str, directory: Path, /
+) -> tuple[
+    phx.geometry.brep.BRepModel,
+    float,
+    dict[str, object],
+    dict[str, object] | None,
+    float,
+    float,
+]:
+    if case == "planar-box":
+        model, expected_volume, source_oracle, boolean_record = _box_case(
+            format_name, directory
+        )
+        maximum_deviation = 1.0e-8
+        source_size = 0.5 / _RESOLUTION
+    elif case.startswith("quadric-"):
+        model, expected_volume, source_oracle, boolean_record = _quadric_case(
+            format_name, directory
+        )
+        maximum_deviation = (0.5 * 1.0 / _RESOLUTION) ** 2 / (4.0 * 0.6)
+        source_size = 0.5 * 1.0 / _RESOLUTION
+    else:
+        model, expected_volume, source_oracle, boolean_record = _external_case(
+            case, format_name, directory
+        )
+        maximum_deviation = 4.0e-5
+        source_size = 6.0e-3 / _RESOLUTION
+    return (
+        model,
+        expected_volume,
+        source_oracle,
+        boolean_record,
+        maximum_deviation,
+        source_size,
+    )
+
+
+def _validate_cad_profile_source(
+    record: dict[str, object],
+    validation_failures: list[dict[str, str]],
+    model: phx.geometry.brep.BRepModel,
+    expected_volume: float,
+    source_oracle: dict[str, object],
+    boolean_record: dict[str, object] | None,
+    case: str,
+    format_name: str,
+    directory: Path,
+    advance: Callable[[str], None],
+    /,
+) -> None:
+    record["source_model"] = _topology_record(model)
+    try:
+        record["source_topology_oracle"] = _topology_oracle(model, case)
+    except Exception as error:
+        validation_failures.append(
+            {
+                "stage": "source_topology_oracle",
+                "type": type(error).__name__,
+                "detail": str(error),
+            }
+        )
+    record["boolean"] = boolean_record
+    record["source_oracle"] = source_oracle
+    stage = "exact_source_volume_oracle"
+    advance(stage)
+    try:
+        record["source_volume_query"] = _source_volume_oracle(
+            model, expected_volume, case
+        )
+    except Exception as error:
+        validation_failures.append(
+            {"stage": stage, "type": type(error).__name__, "detail": str(error)}
+        )
+    loops = _intersection_loop_oracles(source_oracle)
+    stage = "intersection_branch_topology_and_pcurve_oracle"
+    advance(stage)
+    try:
+        record["intersection_evidence"] = _intersection_evidence(model, loops)
+    except Exception as error:
+        validation_failures.append(
+            {"stage": stage, "type": type(error).__name__, "detail": str(error)}
+        )
+    if format_name == "step" and case == "external-routine":
+        stage = "direct_native_step_p1"
+        advance(stage)
+        try:
+            record["direct_native_p1"] = _direct_step_p1(
+                model, expected_volume, directory
+            )
+        except (RuntimeError, ValueError) as error:
+            validation_failures.append(
+                {
+                    "stage": stage,
+                    "type": type(error).__name__,
+                    "detail": str(error),
+                }
+            )
+
+
+def _run_cad_profile_meshes(
+    record: dict[str, object],
+    validation_failures: list[dict[str, str]],
+    model: phx.geometry.brep.BRepModel,
+    source_oracle: dict[str, object],
+    expected_volume: float,
+    source_size: float,
+    maximum_deviation: float,
+    case: str,
+    scales: tuple[int, ...],
+    advance: Callable[[str], None],
+    /,
+) -> None:
+    if case == "planar-box":
+        stage = "native_surface_mesh_and_fe_solve"
+        advance(stage)
+        surface = _surface_case(model, source_size)
+        record["mesh_runs"] = [
+            {
+                "scale": 1,
+                "requested_size_m": source_size,
+                "requested_maximum_deviation_m": maximum_deviation,
+                "surface": surface,
+                "fe_solve": surface["fe_solve"],
+            }
+        ]
+        validation_failures.extend(
+            {
+                **failure,
+                "stage": f"surface_mesh_{failure['stage']}",
+            }
+            for failure in _acceptance_failures(surface)
+        )
+    else:
+        runs = []
+        for scale in scales:
+            run_size = source_size / scale
+            run_deviation = maximum_deviation / (
+                scale**2 if case in ("external-routine", "external-combined") else 1.0
+            )
+            if case.startswith("quadric-"):
+                run_deviation = run_size**2 / (4.0 * 0.6)
+            stage = f"native_cad_volume_mesh_and_fe_solve_scale_{scale}"
+            advance(stage)
+            run = _volume_run(
+                model,
+                run_size,
+                run_deviation,
+                expected_volume,
+                _record_float(source_oracle, "manufactured_length_m"),
+                case,
+            )
+            runs.append(
+                {
+                    "scale": scale,
+                    "requested_size_m": run_size,
+                    "requested_maximum_deviation_m": run_deviation,
+                    **run,
+                }
+            )
+            validation_failures.extend(
+                {
+                    **failure,
+                    "stage": f"volume_scale_{scale}_{failure['stage']}",
+                }
+                for failure in _acceptance_failures(run)
+            )
+        record["mesh_runs"] = runs
+
+
 def _profile_record(
     profile_id: str,
     format_name: str,
@@ -2172,133 +2342,48 @@ def _profile_record(
         if checkpoint is not None:
             checkpoint({"profile_id": profile_id, "event": "phase-start", "phase": stage})
 
+    def advance_phase(name: str) -> None:
+        nonlocal stage
+        stage = name
+        report_phase()
+
     report_phase()
     validation_failures: list[dict[str, str]] = []
     try:
         with TemporaryDirectory(prefix="phydrax-native-cad-profile-") as temporary:
             directory = Path(temporary)
-            if case == "planar-box":
-                model, expected_volume, source_oracle, boolean_record = _box_case(
-                    format_name, directory
-                )
-                maximum_deviation = 1.0e-8
-                source_size = 0.5 / _RESOLUTION
-            elif case.startswith("quadric-"):
-                model, expected_volume, source_oracle, boolean_record = _quadric_case(
-                    format_name, directory
-                )
-                maximum_deviation = (0.5 * 1.0 / _RESOLUTION) ** 2 / (4.0 * 0.6)
-                source_size = 0.5 * 1.0 / _RESOLUTION
-            else:
-                model, expected_volume, source_oracle, boolean_record = _external_case(
-                    case, format_name, directory
-                )
-                maximum_deviation = 4.0e-5
-                source_size = 6.0e-3 / _RESOLUTION
-            record["source_model"] = _topology_record(model)
-            try:
-                record["source_topology_oracle"] = _topology_oracle(model, case)
-            except Exception as error:
-                validation_failures.append(
-                    {
-                        "stage": "source_topology_oracle",
-                        "type": type(error).__name__,
-                        "detail": str(error),
-                    }
-                )
-            record["boolean"] = boolean_record
-            record["source_oracle"] = source_oracle
-            stage = "exact_source_volume_oracle"
-            report_phase()
-            try:
-                record["source_volume_query"] = _source_volume_oracle(
-                    model, expected_volume, case
-                )
-            except Exception as error:
-                validation_failures.append(
-                    {"stage": stage, "type": type(error).__name__, "detail": str(error)}
-                )
-            loops = _intersection_loop_oracles(source_oracle)
-            stage = "intersection_branch_topology_and_pcurve_oracle"
-            report_phase()
-            try:
-                record["intersection_evidence"] = _intersection_evidence(model, loops)
-            except Exception as error:
-                validation_failures.append(
-                    {"stage": stage, "type": type(error).__name__, "detail": str(error)}
-                )
-            if format_name == "step" and case == "external-routine":
-                stage = "direct_native_step_p1"
-                report_phase()
-                try:
-                    record["direct_native_p1"] = _direct_step_p1(
-                        model, expected_volume, directory
-                    )
-                except (RuntimeError, ValueError) as error:
-                    validation_failures.append(
-                        {
-                            "stage": stage,
-                            "type": type(error).__name__,
-                            "detail": str(error),
-                        }
-                    )
-            if case == "planar-box":
-                stage = "native_surface_mesh_and_fe_solve"
-                report_phase()
-                surface = _surface_case(model, source_size)
-                record["mesh_runs"] = [
-                    {
-                        "scale": 1,
-                        "requested_size_m": source_size,
-                        "requested_maximum_deviation_m": maximum_deviation,
-                        "surface": surface,
-                        "fe_solve": surface["fe_solve"],
-                    }
-                ]
-                validation_failures.extend(
-                    {
-                        **failure,
-                        "stage": f"surface_mesh_{failure['stage']}",
-                    }
-                    for failure in _acceptance_failures(surface)
-                )
-            else:
-                runs = []
-                for scale in scales:
-                    run_size = source_size / scale
-                    run_deviation = maximum_deviation / (
-                        scale**2
-                        if case in ("external-routine", "external-combined")
-                        else 1.0
-                    )
-                    if case.startswith("quadric-"):
-                        run_deviation = run_size**2 / (4.0 * 0.6)
-                    stage = f"native_cad_volume_mesh_and_fe_solve_scale_{scale}"
-                    report_phase()
-                    run = _volume_run(
-                        model,
-                        run_size,
-                        run_deviation,
-                        expected_volume,
-                        _record_float(source_oracle, "manufactured_length_m"),
-                        case,
-                    )
-                    runs.append(
-                        {
-                            "scale": scale,
-                            "requested_size_m": run_size,
-                            "requested_maximum_deviation_m": run_deviation,
-                            **run,
-                        }
-                    )
-                    validation_failures.extend(
-                        {
-                            **failure,
-                            "stage": f"volume_scale_{scale}_{failure['stage']}",
-                        }
-                        for failure in _acceptance_failures(run)
-                    )
-                record["mesh_runs"] = runs
+            (
+                model,
+                expected_volume,
+                source_oracle,
+                boolean_record,
+                maximum_deviation,
+                source_size,
+            ) = _prepare_cad_profile_source(case, format_name, directory)
+            _validate_cad_profile_source(
+                record,
+                validation_failures,
+                model,
+                expected_volume,
+                source_oracle,
+                boolean_record,
+                case,
+                format_name,
+                directory,
+                advance_phase,
+            )
+            _run_cad_profile_meshes(
+                record,
+                validation_failures,
+                model,
+                source_oracle,
+                expected_volume,
+                source_size,
+                maximum_deviation,
+                case,
+                scales,
+                advance_phase,
+            )
         record["validation_failures"] = validation_failures
         record["status"] = "passed" if not validation_failures else "failed"
         record["case_contract_completion"] = (

@@ -11,7 +11,7 @@ import pytest
 import phydrax as phx
 
 
-def test_precision_scenario_1() -> None:
+def test_spatial_noise_separates_basis_runtime_and_certification_precision() -> None:
     precision = phx.stochastic.SpatialNoisePrecisionPolicy(
         construction_dtype="float64",
         basis_storage_dtype="float32",
@@ -35,6 +35,9 @@ def test_precision_scenario_1() -> None:
     assert basis.quadrature_weights.dtype == jnp.float64
     assert basis.diffusion.dtype == jnp.float32
     assert basis.precision_evidence.evidence_id
+
+
+def test_spatial_noise_factory_uses_construction_then_storage_precision() -> None:
     precision = phx.stochastic.SpatialNoisePrecisionPolicy(
         construction_dtype="float64",
         basis_storage_dtype="float32",
@@ -54,6 +57,9 @@ def test_precision_scenario_1() -> None:
     assert basis.diffusion.dtype == jnp.float32
     assert basis.approximation is not None
     assert basis.approximation.method == "dense_eigh"
+
+
+def test_nested_noise_requires_a_passing_projection_witness() -> None:
     base = _level(0)
     with pytest.raises(ValueError, match="passing projection witness"):
         phx.stochastic.StochasticCouplingPlan(
@@ -73,6 +79,9 @@ def test_precision_scenario_1() -> None:
     )
     assert hierarchy.coupled
     assert hierarchy.level(1).noise_witness is witness
+
+
+def test_semidiscrete_spde_composes_spatial_and_noise_precision_evidence() -> None:
     fd_precision = phx.discretization.FDExecutionPrecisionPolicy(
         coefficient_dtype="float32",
         field_dtype="float32",

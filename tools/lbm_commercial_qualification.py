@@ -20,6 +20,7 @@ from phydrax.discretization.lattice_boltzmann._commercial_qualification import (
     c2_binary_interface_profiles,
     c3_passive_transport_profiles,
     conjugate_thermal_qualification_profile,
+    LatticeBoltzmannCommercialEvidence,
     LatticeBoltzmannDeploymentRecord,
     LatticeBoltzmannQualificationProfile,
 )
@@ -27,7 +28,9 @@ from phydrax.discretization.lattice_boltzmann._conjugate_thermal import (
     ConjugateThermalPlan,
 )
 from phydrax.discretization.lattice_boltzmann._operating_envelope import (
+    LatticeBoltzmannEnvelopeAdmission,
     LatticeBoltzmannOperatingPoint,
+    LatticeBoltzmannResourceEstimate,
 )
 from phydrax.lifecycle._resolved_run import ResolvedRunSpec
 from phydrax.qualification._evidence import QualificationEvidence, SupportDependency
@@ -156,21 +159,26 @@ def _point_record(point: LatticeBoltzmannOperatingPoint, /) -> dict[str, float]:
     }
 
 
-def build_lbm_candidate(
+def _admit_lbm_candidate(
     profile: LatticeBoltzmannQualificationProfile,
     point: LatticeBoltzmannOperatingPoint,
     deployment: LatticeBoltzmannDeploymentRecord,
     run_spec: ResolvedRunSpec,
     evidence: Sequence[QualificationEvidence],
-    /,
-    *,
     at_time: int,
     resource_counts: Mapping[str, int],
-    satisfied_dependencies: Sequence[SupportDependency] = (),
-    reference_manifests: Sequence[ReferenceArtifactManifest] = (),
-) -> dict[str, object]:
-    """Evaluate C0--C3/CHT gates and retain every refusal in an unsigned record."""
-
+    satisfied_dependencies: Sequence[SupportDependency],
+    reference_manifests: Sequence[ReferenceArtifactManifest],
+    /,
+) -> tuple[
+    LatticeBoltzmannResourceEstimate,
+    LatticeBoltzmannEnvelopeAdmission,
+    LatticeBoltzmannCommercialEvidence,
+    tuple[SupportDependency, ...],
+    tuple[ReferenceArtifactManifest, ...],
+    dict[str, tuple[QualificationEvidence, ...]],
+    dict[str, tuple[str, ...]],
+]:
     if not isinstance(profile, LatticeBoltzmannQualificationProfile):
         raise TypeError("profile must be a LatticeBoltzmannQualificationProfile.")
     if not isinstance(point, LatticeBoltzmannOperatingPoint):
@@ -229,6 +237,30 @@ def build_lbm_candidate(
         )
         for name, values in grouped.items()
     }
+    return (
+        estimate,
+        admission,
+        commercial,
+        satisfied,
+        references,
+        grouped,
+        subject_failures,
+    )
+
+
+def _lbm_candidate_gates(
+    profile: LatticeBoltzmannQualificationProfile,
+    run_spec: ResolvedRunSpec,
+    estimate: LatticeBoltzmannResourceEstimate,
+    admission: LatticeBoltzmannEnvelopeAdmission,
+    commercial: LatticeBoltzmannCommercialEvidence,
+    satisfied: tuple[SupportDependency, ...],
+    references: tuple[ReferenceArtifactManifest, ...],
+    grouped: Mapping[str, tuple[QualificationEvidence, ...]],
+    subject_failures: Mapping[str, tuple[str, ...]],
+    at_time: int,
+    /,
+) -> tuple[dict[str, dict[str, object]], tuple[SupportDependency, ...], str]:
     gap_by_predicate = {
         predicate: (outcome, reasons)
         for predicate, outcome, reasons in commercial.coverage.gaps
@@ -334,6 +366,49 @@ def build_lbm_candidate(
         else "inconclusive"
         if "inconclusive" in outcomes
         else "passed"
+    )
+    return gates, run_dependencies, status
+
+
+def build_lbm_candidate(
+    profile: LatticeBoltzmannQualificationProfile,
+    point: LatticeBoltzmannOperatingPoint,
+    deployment: LatticeBoltzmannDeploymentRecord,
+    run_spec: ResolvedRunSpec,
+    evidence: Sequence[QualificationEvidence],
+    /,
+    *,
+    at_time: int,
+    resource_counts: Mapping[str, int],
+    satisfied_dependencies: Sequence[SupportDependency] = (),
+    reference_manifests: Sequence[ReferenceArtifactManifest] = (),
+) -> dict[str, object]:
+    """Evaluate C0--C3/CHT gates and retain every refusal in an unsigned record."""
+
+    estimate, admission, commercial, satisfied, references, grouped, subject_failures = (
+        _admit_lbm_candidate(
+            profile,
+            point,
+            deployment,
+            run_spec,
+            evidence,
+            at_time,
+            resource_counts,
+            satisfied_dependencies,
+            reference_manifests,
+        )
+    )
+    gates, run_dependencies, status = _lbm_candidate_gates(
+        profile,
+        run_spec,
+        estimate,
+        admission,
+        commercial,
+        satisfied,
+        references,
+        grouped,
+        subject_failures,
+        at_time,
     )
     core = {
         "kind": "lattice-boltzmann-commercial-qualification-candidate",

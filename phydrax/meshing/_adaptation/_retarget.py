@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 from collections import Counter
+from collections.abc import Callable
 from fractions import Fraction
 from math import lcm
 from typing import (
@@ -19,8 +20,10 @@ from typing import (
 import numpy as np
 
 from ...discretization import (
+    CellBlock,
     CellGeometrySpec,
     CellMesh,
+    PolyhedralBlock,
 )
 from ...discretization._adaptive_simplex import bisection_label_tables
 from ...discretization._cell_geometry import (
@@ -518,6 +521,86 @@ def _available_reference_maps(
     return tuple(result)
 
 
+def _propagate_bisection_reference_vertices(
+    coarse_id: int,
+    reference_by_vertex: dict[int, tuple[Fraction, ...]],
+    dimension: int,
+    subsets: tuple[tuple[int, ...], ...],
+    records: dict[int, int],
+    record_parent_tags: np.ndarray,
+    record_parent_vertices: np.ndarray,
+    record_midpoints: np.ndarray,
+    record_children: np.ndarray,
+    subdivisions: dict[int, int],
+    subdivision_rows: np.ndarray,
+    subdivision_vertices: np.ndarray,
+    subdivision_children: np.ndarray,
+    /,
+) -> None:
+    """Traverse retained parents and compose exact subdivision/bisection locations."""
+    parent_queue = [coarse_id]
+    visited: set[int] = set()
+    while parent_queue:
+        parent_id = parent_queue.pop()
+        if parent_id in visited:
+            continue
+        visited.add(parent_id)
+        row = records.get(parent_id)
+        if row is None:
+            row = subdivisions.get(parent_id)
+            if row is None:
+                continue
+            parent_corners: list[tuple[Fraction, ...]] = []
+            for vertex in subdivision_rows[row]:
+                corner = reference_by_vertex.get(int(vertex))
+                if corner is None:
+                    raise ValueError("Subdivision corner lacks exact parent coordinates.")
+                parent_corners.append(corner)
+            for subset, created in zip(subsets, subdivision_vertices[row], strict=True):
+                share = Fraction(1, len(subset))
+                created_reference = tuple(
+                    share * sum(values, Fraction(0))
+                    for values in zip(
+                        *(parent_corners[position] for position in subset),
+                        strict=True,
+                    )
+                )
+                previous = reference_by_vertex.get(int(created))
+                if previous is not None and previous != created_reference:
+                    raise ValueError(
+                        "Bisection hierarchy assigns one vertex two exact parent "
+                        "locations."
+                    )
+                reference_by_vertex[int(created)] = created_reference
+            parent_queue.extend(int(value) for value in subdivision_children[row])
+            continue
+        tag = int(record_parent_tags[row])
+        vertices = record_parent_vertices[row]
+        positions = bisection_label_tables(dimension).position
+        if not 1 <= tag < positions.size:
+            raise ValueError("Bisection parent tag is outside the label tables.")
+        first = int(vertices[0])
+        second = int(vertices[positions[tag]])
+        first_reference = reference_by_vertex.get(first)
+        second_reference = reference_by_vertex.get(second)
+        if first_reference is None or second_reference is None:
+            raise ValueError(
+                "Bisection midpoint endpoint lacks exact parent coordinates."
+            )
+        midpoint = int(record_midpoints[row])
+        midpoint_reference = tuple(
+            (left + right) / 2
+            for left, right in zip(first_reference, second_reference, strict=True)
+        )
+        previous = reference_by_vertex.get(midpoint)
+        if previous is not None and previous != midpoint_reference:
+            raise ValueError(
+                "Bisection hierarchy assigns one vertex two exact parent locations."
+            )
+        reference_by_vertex[midpoint] = midpoint_reference
+        parent_queue.extend(int(value) for value in record_children[row])
+
+
 def _bisection_coarsening_witness(
     source: CellMesh,
     target: CellMesh,
@@ -617,71 +700,21 @@ def _bisection_coarsening_witness(
             int(vertex): tuple(Fraction(float(value)) for value in reference)
             for vertex, reference in zip(root_vertices, topology.vertices, strict=True)
         }
-        parent_queue = [coarse_id]
-        visited: set[int] = set()
-        while parent_queue:
-            parent_id = parent_queue.pop()
-            if parent_id in visited:
-                continue
-            visited.add(parent_id)
-            row = records.get(parent_id)
-            if row is None:
-                row = subdivisions.get(parent_id)
-                if row is None:
-                    continue
-                parent_corners: list[tuple[Fraction, ...]] = []
-                for vertex in subdivision_rows[row]:
-                    corner = reference_by_vertex.get(int(vertex))
-                    if corner is None:
-                        raise ValueError(
-                            "Subdivision corner lacks exact parent coordinates."
-                        )
-                    parent_corners.append(corner)
-                for subset, created in zip(
-                    subsets, subdivision_vertices[row], strict=True
-                ):
-                    share = Fraction(1, len(subset))
-                    created_reference = tuple(
-                        share * sum(values, Fraction(0))
-                        for values in zip(
-                            *(parent_corners[position] for position in subset),
-                            strict=True,
-                        )
-                    )
-                    previous = reference_by_vertex.get(int(created))
-                    if previous is not None and previous != created_reference:
-                        raise ValueError(
-                            "Bisection hierarchy assigns one vertex two exact parent "
-                            "locations."
-                        )
-                    reference_by_vertex[int(created)] = created_reference
-                parent_queue.extend(int(value) for value in subdivision_children[row])
-                continue
-            tag = int(record_parent_tags[row])
-            vertices = record_parent_vertices[row]
-            positions = bisection_label_tables(source.topological_dimension).position
-            if not 1 <= tag < positions.size:
-                raise ValueError("Bisection parent tag is outside the label tables.")
-            first = int(vertices[0])
-            second = int(vertices[positions[tag]])
-            first_reference = reference_by_vertex.get(first)
-            second_reference = reference_by_vertex.get(second)
-            if first_reference is None or second_reference is None:
-                raise ValueError(
-                    "Bisection midpoint endpoint lacks exact parent coordinates."
-                )
-            midpoint = int(record_midpoints[row])
-            midpoint_reference = tuple(
-                (left + right) / 2
-                for left, right in zip(first_reference, second_reference, strict=True)
-            )
-            previous = reference_by_vertex.get(midpoint)
-            if previous is not None and previous != midpoint_reference:
-                raise ValueError(
-                    "Bisection hierarchy assigns one vertex two exact parent locations."
-                )
-            reference_by_vertex[midpoint] = midpoint_reference
-            parent_queue.extend(int(value) for value in record_children[row])
+        _propagate_bisection_reference_vertices(
+            coarse_id,
+            reference_by_vertex,
+            source.topological_dimension,
+            subsets,
+            records,
+            record_parent_tags,
+            record_parent_vertices,
+            record_midpoints,
+            record_children,
+            subdivisions,
+            subdivision_rows,
+            subdivision_vertices,
+            subdivision_children,
+        )
         for fine_id, parent_id in fine_to_coarse.items():
             if parent_id != coarse_id:
                 continue
@@ -1257,6 +1290,355 @@ def _only_nonnested_replacements(
     )
 
 
+class _RestrictedBlockGeometry(NamedTuple):
+    element: PerCellRestrictedCellGeometryElement
+    route: np.ndarray
+    parents: np.ndarray
+    parent_vertices: np.ndarray
+    parent_map: ReferenceCellMapWitnesses
+    source_block: str | None
+
+
+def _seal_exact_restricted_block(
+    target_block: CellBlock | PolyhedralBlock,
+    identifiers: np.ndarray,
+    block_roots: list[ScalarCoordinateElement],
+    charts: list[tuple[ExpressionInput, ...]],
+    routes: list[np.ndarray],
+    parent_ids: list[int],
+    parent_vertices: list[np.ndarray],
+    parent_blocks: list[str | None],
+    parent_kinds: set[str],
+    exact_cells: list[tuple[tuple[Fraction, ...], ...]],
+    restricted_source: bool,
+    /,
+) -> _RestrictedBlockGeometry:
+    """Bind one matching scalar root and the exact parent chart bank for its block."""
+    if len({root.element_id for root in block_roots}) != 1:
+        raise ValueError("One target block cannot mix unrelated source coordinate roots.")
+    if len(parent_kinds) != 1:
+        raise ValueError("One target block cannot mix source reference-cell kinds.")
+    root = block_roots[0]
+    route_array = np.asarray(routes, dtype=np.int32)
+    if route_array.shape[1] != root.local_dof_count:
+        raise ValueError("Exact source restriction changed the coordinate basis width.")
+    element = PerCellRestrictedCellGeometryElement(
+        root,
+        target_block.cell_kind,
+        identifiers,
+        parent_ids,
+        tuple(charts),
+    )
+    parents = np.asarray(parent_ids, dtype=np.int64)
+    parent_width = max(len(value) for value in parent_vertices)
+    padded = np.full((len(parent_vertices), parent_width), -1, dtype=np.int64)
+    for row, values in enumerate(parent_vertices):
+        padded[row, : len(values)] = values
+    exact_values = tuple(exact_cells)
+    parent_map = ReferenceCellMapWitnesses(
+        np.arange(identifiers.size, dtype=np.int64),
+        np.asarray(parent_ids, dtype=np.int64),
+        target_block.cell_kind,
+        next(iter(parent_kinds)),
+        np.fromiter(
+            (float(value) for cell in exact_values for point in cell for value in point),
+            dtype=np.float64,
+            count=len(exact_values) * len(exact_values[0]) * len(exact_values[0][0]),
+        ).reshape(len(exact_values), len(exact_values[0]), len(exact_values[0][0])),
+        exact_values,
+        freeze_reference_chart_arguments(charts) if restricted_source else None,
+    )
+    return _RestrictedBlockGeometry(
+        element, route_array, parents, padded, parent_map, parent_blocks[0]
+    )
+
+
+def _restrict_target_block_geometry(
+    source: CellMeshingResult,
+    target_block: CellBlock | PolyhedralBlock,
+    target_vertex_ids: np.ndarray,
+    roots: dict[int, _RootParent] | None,
+    coarse: dict[int, _CoarsenedChart],
+    coarse_corners: dict[int, tuple[tuple[Any, ...], ...]],
+    records: dict[
+        int, tuple[ReferenceCellMapWitnesses, int, tuple[tuple[Fraction, ...], ...]]
+    ],
+    source_cell_rows: dict[int, tuple[int, int]],
+    source_elements: tuple[Any, ...],
+    source_vertex_ids: np.ndarray,
+    source_cells: tuple[np.ndarray, ...],
+    source_route_tables: tuple[np.ndarray, ...],
+    witness_source_ids: dict[int, list[int]],
+    source_chains: dict[int, tuple[ScalarCoordinateElement, tuple[Any, ...], bool]],
+    exact_vertex_coordinates: dict[int, tuple[Any, ...]],
+    /,
+) -> _RestrictedBlockGeometry:
+    """Compose retained root charts and reconcile exact images at shared corners."""
+    identifiers = np.asarray(target_block.global_ids, dtype=np.int64)
+    target_cells = np.asarray(target_block.vertices, dtype=np.int64)
+    target_cell_vertices = target_vertex_ids[target_cells].tolist()
+    target_corners = _fraction_reference_corners(target_block.cell_kind)
+    chart_basis = _reference_chart_basis(target_block.cell_kind)
+    block_roots: list[ScalarCoordinateElement] = []
+    charts: list[tuple[ExpressionInput, ...]] = []
+    parent_ids: list[int] = []
+    parent_vertices: list[np.ndarray] = []
+    parent_blocks: list[str | None] = []
+    routes = []
+    exact_cells = []
+    parent_kinds = set()
+    reference_charts: dict[
+        tuple[tuple[Fraction, ...], ...], tuple[ExpressionInput, ...]
+    ] = {}
+    # Exact source images of target corners, evaluated for the whole block
+    # at once: each evaluation resolves the source map over every cell. A
+    # corner shared by children of one parent at one exact point is
+    # evaluated once.
+    corner_images: dict[int, tuple[tuple[Any, ...], ...]] = {}
+    pending_rows: list[tuple[int, list[int]]] = []
+    pending_sources: list[int] = []
+    pending_points: list[tuple[tuple[Fraction, ...], ...]] = []
+    pending_keys: dict[tuple[int, int], tuple[int, tuple[Fraction, ...]]] = {}
+    for row, target_id in enumerate(identifiers.tolist()):
+        restored = coarse.get(int(target_id))
+        if restored is not None:
+            block_roots.append(restored.root)
+            charts.append(restored.arguments)
+            routes.append(restored.route)
+            parent_ids.append(restored.parent.cell_id)
+            parent_vertices.append(restored.parent.vertex_ids)
+            parent_blocks.append(restored.parent.block_name)
+            parent_kinds.add(restored.root_kind)
+            exact_cells.append(restored.exact_points)
+            corner_images[row] = coarse_corners[int(target_id)]
+        else:
+            witness, map_row, exact_points = records[int(target_id)]
+            source_id = witness_source_ids[id(witness)][map_row]
+            owner = source_cell_rows.get(source_id)
+            if owner is None:
+                raise ValueError("A reference map names an absent source cell.")
+            source_block_index, source_row = owner
+            source_block = source.mesh.blocks[source_block_index]
+            chain = source_chains.get(source_id)
+            if chain is None:
+                source_element = source_elements[source_block_index]
+                if not isinstance(source_element, ScalarCoordinateElement):
+                    raise ValueError(
+                        "Source coordinate map has no exact scalar ancestry."
+                    )
+                chain_root, chain_arguments = coordinate_reference_chain(
+                    source_element, cell_row=source_row
+                )
+                chain = (
+                    chain_root,
+                    chain_arguments,
+                    chain_arguments == axes(len(chain_arguments)),
+                )
+                source_chains[source_id] = chain
+            root, source_chart, identity_chart = chain
+            chart = reference_charts.get(exact_points)
+            if chart is None:
+                chart = _reference_chart_from_basis(chart_basis, exact_points)
+                reference_charts[exact_points] = chart
+            composed = (
+                chart
+                if identity_chart and all(type(value) is dict for value in chart)
+                else tuple(compose_expression(value, chart) for value in source_chart)
+            )
+            block_roots.append(root)
+            charts.append(composed)
+            routes.append(source_route_tables[source_block_index][source_row])
+            if roots is None:
+                # The source is the root: ancestry is the target→source map itself.
+                parent_ids.append(source_id)
+                parent_vertices.append(
+                    source_vertex_ids[source_cells[source_block_index][source_row]]
+                )
+                parent_blocks.append(source_block.name)
+                parent_kinds.add(witness.source_cell_kind)
+                exact_cells.append(exact_points)
+            else:
+                # A restricted source composes its root chart, so ancestry stays
+                # bound to the retained root instead of the intermediate mesh.
+                parent = roots[source_id]
+                parent_ids.append(parent.cell_id)
+                parent_vertices.append(parent.vertex_ids)
+                parent_blocks.append(parent.block_name)
+                parent_kinds.add(root.cell_kind)
+                root_points = tuple(
+                    evaluate_reference_chart_arguments(
+                        target_block.cell_kind, composed, point
+                    )
+                    for point in target_corners
+                )
+                if any(
+                    not isinstance(value, Fraction)
+                    for point in root_points
+                    for value in point
+                ):
+                    raise ValueError(
+                        "Composed root-chart corners must be exact rationals."
+                    )
+                exact_cells.append(
+                    tuple(
+                        tuple(value for value in point if isinstance(value, Fraction))
+                        for point in root_points
+                    )
+                )
+            slots = []
+            for vertex_id, point in zip(
+                target_cell_vertices[row], exact_points, strict=True
+            ):
+                known = pending_keys.get((source_id, vertex_id))
+                if known is not None and known[1] == point:
+                    slots.append(known[0])
+                    continue
+                slots.append(len(pending_points))
+                pending_keys[source_id, vertex_id] = (len(pending_points), point)
+                pending_sources.append(source_id)
+                pending_points.append((point,))
+            pending_rows.append((row, slots))
+    if pending_rows:
+        images = source.geometry.evaluate_exact(
+            source.mesh,
+            np.asarray(pending_sources, dtype=np.int64),
+            tuple(pending_points),
+        )
+        corner_images.update(
+            (row, tuple(images[slot][0] for slot in slots)) for row, slots in pending_rows
+        )
+        del images
+    del pending_rows, pending_sources, pending_points, pending_keys
+    for row in range(identifiers.size):
+        for vertex_id, coordinate in zip(
+            target_cell_vertices[row],
+            corner_images[row],
+            strict=True,
+        ):
+            previous = exact_vertex_coordinates.get(int(vertex_id))
+            if previous is not None and previous != tuple(coordinate):
+                raise ValueError(
+                    "Adjacent exact source restrictions disagree at a shared target vertex."
+                )
+            exact_vertex_coordinates[int(vertex_id)] = tuple(coordinate)
+    del corner_images, target_cell_vertices
+    return _seal_exact_restricted_block(
+        target_block,
+        identifiers,
+        block_roots,
+        charts,
+        routes,
+        parent_ids,
+        parent_vertices,
+        parent_blocks,
+        parent_kinds,
+        exact_cells,
+        roots is not None,
+    )
+
+
+def _publish_exact_restricted_target_geometry(
+    source: CellMeshingResult,
+    target: CellMesh,
+    reference_maps: tuple[ReferenceCellMapWitnesses, ...],
+    target_vertex_ids: np.ndarray,
+    exact_vertex_coordinates: dict[int, tuple[Any, ...]],
+    target_elements: dict[str, Any],
+    target_routes: dict[str, np.ndarray],
+    target_parents: dict[str, np.ndarray],
+    target_parent_vertices: dict[str, np.ndarray],
+    target_parent_maps: dict[str, ReferenceCellMapWitnesses],
+    target_source_blocks: dict[str, str | None],
+    /,
+) -> tuple[
+    CellMesh,
+    CellGeometrySpec,
+    tuple[ReferenceCellMapWitnesses, ...],
+    tuple[tuple[Any, ...], ...] | None,
+]:
+    """Publish exact target vertices and retain the original carrier or quotient chart."""
+    if set(exact_vertex_coordinates) != set(int(value) for value in target_vertex_ids):
+        raise ValueError("Exact target maps do not cover every target coordinate vertex.")
+    target_coordinates = np.asarray(
+        [
+            [float(value) for value in exact_vertex_coordinates[int(identifier)]]
+            for identifier in target_vertex_ids
+        ],
+        dtype=np.float64,
+    )
+    if not np.array_equal(target_coordinates, np.asarray(target.coordinates)):
+        target = CellMesh(
+            target_coordinates,
+            target.blocks,
+            vertex_global_ids=target.vertex_global_ids,
+            entity_global_ids={
+                dimension: np.asarray(
+                    target.entity_set(dimension).entity_ids, dtype=np.int64
+                )
+                for dimension in range(target.topological_dimension + 1)
+            },
+            numeric_version=target.numeric_version,
+            periodic_topology=target.periodic_topology,
+        )
+    if source.mesh.periodic_topology is not None and _piecewise_linear_geometry(
+        source.mesh, source.geometry
+    ):
+        exact_rows = tuple(
+            exact_vertex_coordinates[int(identifier)] for identifier in target_vertex_ids
+        )
+        return target, CellGeometrySpec.affine(target), reference_maps, exact_rows
+    named_source_blocks = (
+        None
+        if any(name is None for name in target_source_blocks.values())
+        else {name: str(value) for name, value in target_source_blocks.items()}
+    )
+    ancestry = source.geometry.restriction_source
+    if ancestry is None:
+        restriction = CellGeometryRestrictionSource(
+            cell_geometry_id(source.geometry),
+            source.mesh.topology_id,
+            target_parents,
+            target_parent_vertices,
+            block_source_blocks=named_source_blocks,
+            block_parent_reference_maps=target_parent_maps,
+        )
+    else:
+        restriction = CellGeometryRestrictionSource(
+            ancestry.source_geometry_id,
+            ancestry.source_topology_id,
+            target_parents,
+            target_parent_vertices,
+            block_source_blocks=named_source_blocks,
+            carrier_publication=ancestry.carrier_publication,
+            block_parent_reference_maps=target_parent_maps,
+            carrier_geometry=ancestry.carrier_geometry,
+        )
+    # The target routes index the source coordinate rows, so an exact source bank
+    # (e.g. a curved map's exact edge midpoints) restricts row for row.
+    bank = source.geometry.exact_coordinate_bank
+    source_map = None
+    if bank is not None:
+        from .._curving import _exact_coordinate_bank_source_map
+
+        source_map = _exact_coordinate_bank_source_map(
+            target,
+            target.mesh_id,
+            target.numeric_version,
+            ("adaptation-restriction", str(source.geometry.source_map_id)),
+            bank,
+            np.asarray(source.geometry.coordinates, dtype=np.float64),
+        )
+    geometry = CellGeometrySpec(
+        target_elements,
+        target_routes,
+        source.geometry.coordinates,
+        source_map=source_map,
+        source_mesh=None if source_map is None else target,
+        restriction_source=restriction,
+    )
+    return target, geometry, reference_maps, None
+
+
 def _restricted_target_geometry(
     source: CellMeshingResult,
     target: CellMesh,
@@ -1420,281 +1802,42 @@ def _restricted_target_geometry(
     target_source_blocks: dict[str, str | None] = {}
     exact_vertex_coordinates: dict[int, tuple[Any, ...]] = {}
     for target_block in target.blocks:
-        identifiers = np.asarray(target_block.global_ids, dtype=np.int64)
-        target_cells = np.asarray(target_block.vertices, dtype=np.int64)
-        target_cell_vertices = target_vertex_ids[target_cells].tolist()
-        target_corners = _fraction_reference_corners(target_block.cell_kind)
-        chart_basis = _reference_chart_basis(target_block.cell_kind)
-        block_roots: list[ScalarCoordinateElement] = []
-        charts: list[tuple[ExpressionInput, ...]] = []
-        parent_ids: list[int] = []
-        parent_vertices: list[np.ndarray] = []
-        parent_blocks: list[str | None] = []
-        routes = []
-        exact_cells = []
-        parent_kinds = set()
-        reference_charts: dict[
-            tuple[tuple[Fraction, ...], ...], tuple[ExpressionInput, ...]
-        ] = {}
-        # Exact source images of target corners, evaluated for the whole block
-        # at once: each evaluation resolves the source map over every cell. A
-        # corner shared by children of one parent at one exact point is
-        # evaluated once.
-        corner_images: dict[int, tuple[tuple[Any, ...], ...]] = {}
-        pending_rows: list[tuple[int, list[int]]] = []
-        pending_sources: list[int] = []
-        pending_points: list[tuple[tuple[Fraction, ...], ...]] = []
-        pending_keys: dict[tuple[int, int], tuple[int, tuple[Fraction, ...]]] = {}
-        for row, target_id in enumerate(identifiers.tolist()):
-            restored = coarse.get(int(target_id))
-            if restored is not None:
-                block_roots.append(restored.root)
-                charts.append(restored.arguments)
-                routes.append(restored.route)
-                parent_ids.append(restored.parent.cell_id)
-                parent_vertices.append(restored.parent.vertex_ids)
-                parent_blocks.append(restored.parent.block_name)
-                parent_kinds.add(restored.root_kind)
-                exact_cells.append(restored.exact_points)
-                corner_images[row] = coarse_corners[int(target_id)]
-            else:
-                witness, map_row, exact_points = records[int(target_id)]
-                source_id = witness_source_ids[id(witness)][map_row]
-                owner = source_cell_rows.get(source_id)
-                if owner is None:
-                    raise ValueError("A reference map names an absent source cell.")
-                source_block_index, source_row = owner
-                source_block = source.mesh.blocks[source_block_index]
-                chain = source_chains.get(source_id)
-                if chain is None:
-                    source_element = source_elements[source_block_index]
-                    if not isinstance(source_element, ScalarCoordinateElement):
-                        raise ValueError(
-                            "Source coordinate map has no exact scalar ancestry."
-                        )
-                    chain_root, chain_arguments = coordinate_reference_chain(
-                        source_element, cell_row=source_row
-                    )
-                    chain = (
-                        chain_root,
-                        chain_arguments,
-                        chain_arguments == axes(len(chain_arguments)),
-                    )
-                    source_chains[source_id] = chain
-                root, source_chart, identity_chart = chain
-                chart = reference_charts.get(exact_points)
-                if chart is None:
-                    chart = _reference_chart_from_basis(chart_basis, exact_points)
-                    reference_charts[exact_points] = chart
-                composed = (
-                    chart
-                    if identity_chart and all(type(value) is dict for value in chart)
-                    else tuple(compose_expression(value, chart) for value in source_chart)
-                )
-                block_roots.append(root)
-                charts.append(composed)
-                routes.append(source_route_tables[source_block_index][source_row])
-                if roots is None:
-                    # The source is the root: ancestry is the target→source map itself.
-                    parent_ids.append(source_id)
-                    parent_vertices.append(
-                        source_vertex_ids[source_cells[source_block_index][source_row]]
-                    )
-                    parent_blocks.append(source_block.name)
-                    parent_kinds.add(witness.source_cell_kind)
-                    exact_cells.append(exact_points)
-                else:
-                    # A restricted source composes its root chart, so ancestry stays
-                    # bound to the retained root instead of the intermediate mesh.
-                    parent = roots[source_id]
-                    parent_ids.append(parent.cell_id)
-                    parent_vertices.append(parent.vertex_ids)
-                    parent_blocks.append(parent.block_name)
-                    parent_kinds.add(root.cell_kind)
-                    root_points = tuple(
-                        evaluate_reference_chart_arguments(
-                            target_block.cell_kind, composed, point
-                        )
-                        for point in target_corners
-                    )
-                    if any(
-                        not isinstance(value, Fraction)
-                        for point in root_points
-                        for value in point
-                    ):
-                        raise ValueError(
-                            "Composed root-chart corners must be exact rationals."
-                        )
-                    exact_cells.append(
-                        tuple(
-                            tuple(value for value in point if isinstance(value, Fraction))
-                            for point in root_points
-                        )
-                    )
-                slots = []
-                for vertex_id, point in zip(
-                    target_cell_vertices[row], exact_points, strict=True
-                ):
-                    known = pending_keys.get((source_id, vertex_id))
-                    if known is not None and known[1] == point:
-                        slots.append(known[0])
-                        continue
-                    slots.append(len(pending_points))
-                    pending_keys[source_id, vertex_id] = (len(pending_points), point)
-                    pending_sources.append(source_id)
-                    pending_points.append((point,))
-                pending_rows.append((row, slots))
-        if pending_rows:
-            images = source.geometry.evaluate_exact(
-                source.mesh,
-                np.asarray(pending_sources, dtype=np.int64),
-                tuple(pending_points),
-            )
-            corner_images.update(
-                (row, tuple(images[slot][0] for slot in slots))
-                for row, slots in pending_rows
-            )
-            del images
-        del pending_rows, pending_sources, pending_points, pending_keys
-        for row in range(identifiers.size):
-            for vertex_id, coordinate in zip(
-                target_cell_vertices[row],
-                corner_images[row],
-                strict=True,
-            ):
-                previous = exact_vertex_coordinates.get(int(vertex_id))
-                if previous is not None and previous != tuple(coordinate):
-                    raise ValueError(
-                        "Adjacent exact source restrictions disagree at a shared target vertex."
-                    )
-                exact_vertex_coordinates[int(vertex_id)] = tuple(coordinate)
-        del corner_images, target_cell_vertices
-        if len({root.element_id for root in block_roots}) != 1:
-            raise ValueError(
-                "One target block cannot mix unrelated source coordinate roots."
-            )
-        if len(parent_kinds) != 1:
-            raise ValueError("One target block cannot mix source reference-cell kinds.")
-        root = block_roots[0]
-        route_array = np.asarray(routes, dtype=np.int32)
-        if route_array.shape[1] != root.local_dof_count:
-            raise ValueError(
-                "Exact source restriction changed the coordinate basis width."
-            )
-        target_elements[target_block.name] = PerCellRestrictedCellGeometryElement(
-            root,
-            target_block.cell_kind,
-            identifiers,
-            parent_ids,
-            tuple(charts),
+        block_geometry = _restrict_target_block_geometry(
+            source,
+            target_block,
+            target_vertex_ids,
+            roots,
+            coarse,
+            coarse_corners,
+            records,
+            source_cell_rows,
+            source_elements,
+            source_vertex_ids,
+            source_cells,
+            source_route_tables,
+            witness_source_ids,
+            source_chains,
+            exact_vertex_coordinates,
         )
-        target_routes[target_block.name] = route_array
-        target_parents[target_block.name] = np.asarray(parent_ids, dtype=np.int64)
-        parent_width = max(len(value) for value in parent_vertices)
-        padded = np.full((len(parent_vertices), parent_width), -1, dtype=np.int64)
-        for row, values in enumerate(parent_vertices):
-            padded[row, : len(values)] = values
-        target_parent_vertices[target_block.name] = padded
-        target_source_blocks[target_block.name] = parent_blocks[0]
-        exact_values = tuple(exact_cells)
-        target_parent_maps[target_block.name] = ReferenceCellMapWitnesses(
-            np.arange(identifiers.size, dtype=np.int64),
-            np.asarray(parent_ids, dtype=np.int64),
-            target_block.cell_kind,
-            next(iter(parent_kinds)),
-            np.fromiter(
-                (
-                    float(value)
-                    for cell in exact_values
-                    for point in cell
-                    for value in point
-                ),
-                dtype=np.float64,
-                count=len(exact_values) * len(exact_values[0]) * len(exact_values[0][0]),
-            ).reshape(len(exact_values), len(exact_values[0]), len(exact_values[0][0])),
-            exact_values,
-            None if roots is None else freeze_reference_chart_arguments(charts),
-        )
-    if set(exact_vertex_coordinates) != set(int(value) for value in target_vertex_ids):
-        raise ValueError("Exact target maps do not cover every target coordinate vertex.")
-    target_coordinates = np.asarray(
-        [
-            [float(value) for value in exact_vertex_coordinates[int(identifier)]]
-            for identifier in target_vertex_ids
-        ],
-        dtype=np.float64,
-    )
-    if not np.array_equal(target_coordinates, np.asarray(target.coordinates)):
-        target = CellMesh(
-            target_coordinates,
-            target.blocks,
-            vertex_global_ids=target.vertex_global_ids,
-            entity_global_ids={
-                dimension: np.asarray(
-                    target.entity_set(dimension).entity_ids, dtype=np.int64
-                )
-                for dimension in range(target.topological_dimension + 1)
-            },
-            numeric_version=target.numeric_version,
-            periodic_topology=target.periodic_topology,
-        )
-    if source.mesh.periodic_topology is not None and _piecewise_linear_geometry(
-        source.mesh, source.geometry
-    ):
-        exact_rows = tuple(
-            exact_vertex_coordinates[int(identifier)] for identifier in target_vertex_ids
-        )
-        return target, CellGeometrySpec.affine(target), reference_maps, exact_rows
-    named_source_blocks = (
-        None
-        if any(name is None for name in target_source_blocks.values())
-        else {name: str(value) for name, value in target_source_blocks.items()}
-    )
-    ancestry = source.geometry.restriction_source
-    if ancestry is None:
-        restriction = CellGeometryRestrictionSource(
-            cell_geometry_id(source.geometry),
-            source.mesh.topology_id,
-            target_parents,
-            target_parent_vertices,
-            block_source_blocks=named_source_blocks,
-            block_parent_reference_maps=target_parent_maps,
-        )
-    else:
-        restriction = CellGeometryRestrictionSource(
-            ancestry.source_geometry_id,
-            ancestry.source_topology_id,
-            target_parents,
-            target_parent_vertices,
-            block_source_blocks=named_source_blocks,
-            carrier_publication=ancestry.carrier_publication,
-            block_parent_reference_maps=target_parent_maps,
-            carrier_geometry=ancestry.carrier_geometry,
-        )
-    # The target routes index the source coordinate rows, so an exact source bank
-    # (e.g. a curved map's exact edge midpoints) restricts row for row.
-    bank = source.geometry.exact_coordinate_bank
-    source_map = None
-    if bank is not None:
-        from .._curving import _exact_coordinate_bank_source_map
-
-        source_map = _exact_coordinate_bank_source_map(
-            target,
-            target.mesh_id,
-            target.numeric_version,
-            ("adaptation-restriction", str(source.geometry.source_map_id)),
-            bank,
-            np.asarray(source.geometry.coordinates, dtype=np.float64),
-        )
-    geometry = CellGeometrySpec(
+        target_elements[target_block.name] = block_geometry.element
+        target_routes[target_block.name] = block_geometry.route
+        target_parents[target_block.name] = block_geometry.parents
+        target_parent_vertices[target_block.name] = block_geometry.parent_vertices
+        target_parent_maps[target_block.name] = block_geometry.parent_map
+        target_source_blocks[target_block.name] = block_geometry.source_block
+    return _publish_exact_restricted_target_geometry(
+        source,
+        target,
+        reference_maps,
+        target_vertex_ids,
+        exact_vertex_coordinates,
         target_elements,
         target_routes,
-        source.geometry.coordinates,
-        source_map=source_map,
-        source_mesh=None if source_map is None else target,
-        restriction_source=restriction,
+        target_parents,
+        target_parent_vertices,
+        target_parent_maps,
+        target_source_blocks,
     )
-    return target, geometry, reference_maps, None
 
 
 def _transition_geometry_record(
@@ -1755,6 +1898,142 @@ def _transition_geometry_record(
         coarsening=coarsening,
         coarsening_partition=coarsening_partition,
     )
+
+
+def _refined_surface_chart_corners(
+    source_kind: str,
+    witness: SurfaceChartWitness,
+    parent: int,
+    exact_points: tuple[tuple[Fraction, ...], ...],
+    /,
+) -> tuple[tuple[Fraction, ...], ...]:
+    """Compose one rational source chart through the admitted child reference map."""
+    basis = coordinate_source_basis(lagrange_element(source_kind, 1))
+    source_chart = _exact_chart_from_tokens(witness.chart_rational_tokens, parent)
+    chart_expressions = linear_combinations(
+        basis,
+        tuple(tuple(point[axis] for point in source_chart) for axis in range(2)),
+    )
+    corner_values = tuple(
+        tuple(evaluate_expression(value, point) for value in chart_expressions)
+        for point in exact_points
+    )
+    chart = tuple(
+        tuple(value for value in point if isinstance(value, Fraction))
+        for point in corner_values
+    )
+    if chart != corner_values:
+        raise ValueError("A refined surface chart left the rational source chart.")
+    return chart
+
+
+def _coarsened_surface_chart_row(
+    source: CellMeshingResult,
+    witness: SurfaceChartWitness,
+    cell_id: int,
+    cell_kind: str,
+    target_vertex_ids: np.ndarray,
+    target_cell_vertices: np.ndarray,
+    parents: list[int] | tuple[()],
+    exact_coarsening: dict[int, tuple[int, tuple[tuple[Fraction, ...], ...]]],
+    source_rows: dict[int, tuple[int, int]],
+    witness_rows: dict[int, int],
+    source_patches: np.ndarray,
+    source_roots: np.ndarray,
+    source_vertex_ids: np.ndarray,
+    /,
+) -> tuple[
+    tuple[tuple[Fraction, ...], ...],
+    int,
+    int,
+    SurfaceRootMeshCellBinding | None,
+    tuple[int, ...],
+    str,
+    tuple[str, ...],
+]:
+    """Require one source chart occurrence and exact child restrictions of its parent."""
+    if not parents:
+        raise ValueError(f"Target surface cell {cell_id} has unknown chart lineage.")
+    nested_parents = {
+        fine for fine, (coarse, _) in exact_coarsening.items() if coarse == cell_id
+    }
+    if len(set(parents)) != len(parents) or set(parents) != nested_parents:
+        raise ValueError(
+            "Coarsened surface chart lacks complete exact reference ancestry."
+        )
+    rows = [witness_rows.get(parent) for parent in parents]
+    if any(value is None for value in rows):
+        raise ValueError("A coarsened surface cell lost source chart ancestry.")
+    parent_rows = [value for value in rows if value is not None]
+    # Root-mesh bindings name each child cell itself; only their
+    # presence is family identity, and the parent rebinds below.
+    identities = {
+        (
+            int(source_patches[parent]),
+            int(source_roots[parent]),
+            witness.source_piece_ids[parent],
+            witness.geometry_entity_ids[parent],
+            witness.occurrence_paths[parent],
+            witness.root_mesh_cell_bindings[parent] is None,
+        )
+        for parent in parent_rows
+    }
+    if len(identities) != 1:
+        raise ValueError(
+            "Coarsening crosses distinct source chart pieces or occurrences."
+        )
+    patch, root, piece, entity, occurrence, unbound = next(iter(identities))
+    root_mesh_binding = (
+        None if unbound else witness.root_mesh_cell_bindings[parent_rows[0]]
+    )
+    vertex_chart: dict[int, tuple[Fraction, ...]] = {}
+    for parent, parent_row in zip(parents, parent_rows, strict=True):
+        source_block_index, source_row = source_rows[parent]
+        source_block = source.mesh.blocks[source_block_index]
+        source_vertices = source_vertex_ids[
+            np.asarray(source_block.vertices[source_row], dtype=np.int64)
+        ]
+        for vertex_id, value in zip(
+            source_vertices.tolist(),
+            _exact_chart_from_tokens(witness.chart_rational_tokens, parent_row),
+            strict=True,
+        ):
+            previous = vertex_chart.get(int(vertex_id))
+            if previous is not None and previous != value:
+                raise ValueError(
+                    "Neighboring source chart cells disagree at a shared vertex."
+                )
+            vertex_chart[int(vertex_id)] = value
+    target_vertices = target_vertex_ids[target_cell_vertices]
+    try:
+        chart = tuple(vertex_chart[int(value)] for value in target_vertices)
+    except KeyError as error:
+        raise ValueError(
+            "A coarsened chart corner has no exact source vertex ancestry."
+        ) from error
+    parent_chart = _reference_chart_expressions(cell_kind, chart)
+    for parent in parents:
+        _, child_to_parent = exact_coarsening[parent]
+        child_map = _reference_chart_expressions(cell_kind, child_to_parent)
+        child_chart = tuple(
+            compose_expression(value, child_map) for value in parent_chart
+        )
+        parent_row = witness_rows[parent]
+        for local_point, observed in zip(
+            reference_cell_topology(cell_kind).vertices,
+            _exact_chart_from_tokens(witness.chart_rational_tokens, parent_row),
+            strict=True,
+        ):
+            exact_local_point = tuple(Fraction(float(value)) for value in local_point)
+            predicted = tuple(
+                evaluate_expression(value, exact_local_point) for value in child_chart
+            )
+            if predicted != observed:
+                raise ValueError(
+                    "Coarsened surface chart is not an exact restriction "
+                    "of its source children."
+                )
+    return chart, patch, root, root_mesh_binding, piece, entity, occurrence
 
 
 def _retarget_surface_chart_witness(
@@ -1853,32 +2132,11 @@ def _retarget_surface_chart_witness(
                     raise ValueError(
                         "A target surface cell lacks witnessed source chart ancestry."
                     )
-                source_block_index, source_row = source_rows[source_id]
+                source_block_index, _ = source_rows[source_id]
                 source_kind = source.mesh.blocks[source_block_index].cell_kind
-                basis = coordinate_source_basis(lagrange_element(source_kind, 1))
-                source_chart = _exact_chart_from_tokens(
-                    witness.chart_rational_tokens, parent
+                chart = _refined_surface_chart_corners(
+                    source_kind, witness, parent, exact_points
                 )
-                chart_expressions = linear_combinations(
-                    basis,
-                    tuple(
-                        tuple(point[axis] for point in source_chart) for axis in range(2)
-                    ),
-                )
-                corner_values = tuple(
-                    tuple(
-                        evaluate_expression(value, point) for value in chart_expressions
-                    )
-                    for point in exact_points
-                )
-                chart = tuple(
-                    tuple(value for value in point if isinstance(value, Fraction))
-                    for point in corner_values
-                )
-                if chart != corner_values:
-                    raise ValueError(
-                        "A refined surface chart left the rational source chart."
-                    )
                 patch = int(source_patches[parent])
                 root = int(source_roots[parent])
                 root_mesh_binding = witness.root_mesh_cell_bindings[parent]
@@ -1899,103 +2157,23 @@ def _retarget_surface_chart_witness(
                 entity = witness.geometry_entity_ids[parent]
                 occurrence = witness.occurrence_paths[parent]
             else:
-                parents = coarsened.get(cell_id, ())
-                if not parents:
-                    raise ValueError(
-                        f"Target surface cell {cell_id} has unknown chart lineage."
+                chart, patch, root, root_mesh_binding, piece, entity, occurrence = (
+                    _coarsened_surface_chart_row(
+                        source,
+                        witness,
+                        cell_id,
+                        block.cell_kind,
+                        target_vertex_ids,
+                        cell_vertices[row],
+                        coarsened.get(cell_id, ()),
+                        exact_coarsening,
+                        source_rows,
+                        witness_rows,
+                        source_patches,
+                        source_roots,
+                        source_vertex_ids,
                     )
-                nested_parents = {
-                    fine
-                    for fine, (coarse, _) in exact_coarsening.items()
-                    if coarse == cell_id
-                }
-                if len(set(parents)) != len(parents) or set(parents) != nested_parents:
-                    raise ValueError(
-                        "Coarsened surface chart lacks complete exact reference ancestry."
-                    )
-                rows = [witness_rows.get(parent) for parent in parents]
-                if any(value is None for value in rows):
-                    raise ValueError(
-                        "A coarsened surface cell lost source chart ancestry."
-                    )
-                parent_rows = [value for value in rows if value is not None]
-                # Root-mesh bindings name each child cell itself; only their
-                # presence is family identity, and the parent rebinds below.
-                identities = {
-                    (
-                        int(source_patches[parent]),
-                        int(source_roots[parent]),
-                        witness.source_piece_ids[parent],
-                        witness.geometry_entity_ids[parent],
-                        witness.occurrence_paths[parent],
-                        witness.root_mesh_cell_bindings[parent] is None,
-                    )
-                    for parent in parent_rows
-                }
-                if len(identities) != 1:
-                    raise ValueError(
-                        "Coarsening crosses distinct source chart pieces or occurrences."
-                    )
-                patch, root, piece, entity, occurrence, unbound = next(iter(identities))
-                root_mesh_binding = (
-                    None if unbound else witness.root_mesh_cell_bindings[parent_rows[0]]
                 )
-                vertex_chart: dict[int, tuple[Fraction, ...]] = {}
-                for parent, parent_row in zip(parents, parent_rows, strict=True):
-                    source_block_index, source_row = source_rows[parent]
-                    source_block = source.mesh.blocks[source_block_index]
-                    source_vertices = source_vertex_ids[
-                        np.asarray(source_block.vertices[source_row], dtype=np.int64)
-                    ]
-                    for vertex_id, value in zip(
-                        source_vertices.tolist(),
-                        _exact_chart_from_tokens(
-                            witness.chart_rational_tokens, parent_row
-                        ),
-                        strict=True,
-                    ):
-                        previous = vertex_chart.get(int(vertex_id))
-                        if previous is not None and previous != value:
-                            raise ValueError(
-                                "Neighboring source chart cells disagree at a shared vertex."
-                            )
-                        vertex_chart[int(vertex_id)] = value
-                target_vertices = target_vertex_ids[cell_vertices[row]]
-                try:
-                    chart = tuple(vertex_chart[int(value)] for value in target_vertices)
-                except KeyError as error:
-                    raise ValueError(
-                        "A coarsened chart corner has no exact source vertex ancestry."
-                    ) from error
-                parent_chart = _reference_chart_expressions(block.cell_kind, chart)
-                for parent in parents:
-                    _, child_to_parent = exact_coarsening[parent]
-                    child_map = _reference_chart_expressions(
-                        block.cell_kind, child_to_parent
-                    )
-                    child_chart = tuple(
-                        compose_expression(value, child_map) for value in parent_chart
-                    )
-                    parent_row = witness_rows[parent]
-                    for local_point, observed in zip(
-                        reference_cell_topology(block.cell_kind).vertices,
-                        _exact_chart_from_tokens(
-                            witness.chart_rational_tokens, parent_row
-                        ),
-                        strict=True,
-                    ):
-                        exact_local_point = tuple(
-                            Fraction(float(value)) for value in local_point
-                        )
-                        predicted = tuple(
-                            evaluate_expression(value, exact_local_point)
-                            for value in child_chart
-                        )
-                        if predicted != observed:
-                            raise ValueError(
-                                "Coarsened surface chart is not an exact restriction "
-                                "of its source children."
-                            )
             target_ids.append(cell_id)
             patches.append(patch)
             charts.append(chart)
@@ -3920,6 +4098,89 @@ def _retarget_coverage_witness(
     )
 
 
+def _renew_scoped_transition_fidelity(
+    original: MeshCertificationInputs,
+    source: CellMeshingResult,
+    target: CellMesh,
+    geometry: CellGeometrySpec,
+    lineage: MeshLineage,
+    renew_image: Callable[[SourceBoundaryQuery], SourceBoundaryFaceImageWitness],
+    renewed_tokens: list[ValidatedSourceFidelityWitness],
+    /,
+    *,
+    fidelity: SourceFidelityWitness | None,
+    reuse_primary_witness: bool,
+    reference_maps: tuple[ReferenceCellMapWitnesses, ...],
+    coarsening: NestedReferenceWitnesses | None,
+    mixed_coarsening_maps: tuple[MixedCoarseningMap, ...],
+    vertex_stencil: VertexInterpolationStencil | None,
+    computed_root: ComputedLayerCoreRoot | None,
+) -> tuple[ScopedFidelityInput, ...]:
+    """Renew retained scoped claims without changing the source query or token order."""
+    from ...geometry._mapped_reference_boundary import MappedReferenceBoundarySource
+    from .._layer_core_facet_authority import (
+        issue_mapped_core_facet_witness,
+        MappedCoreFacetAuthority,
+    )
+    from ..providers._native_sources import NativeLayerCoreSource
+
+    scoped_rows: list[ScopedFidelityInput] = []
+    for query, witness, tolerance in original.scoped_fidelity:
+        if (
+            witness is original.fidelity_witness
+            and query is original.source
+            and fidelity is not None
+            and reuse_primary_witness
+        ):
+            scoped_rows.append((query, fidelity, tolerance))
+        elif isinstance(witness, SourceBoundaryFaceImageWitness):
+            scoped_rows.append((query, renew_image(query), tolerance))
+        elif isinstance(query, MappedReferenceBoundarySource) and isinstance(
+            query.authority, MappedCoreFacetAuthority
+        ):
+            feature_source = original.feature_source
+            if type(feature_source) is not NativeLayerCoreSource:
+                raise ValueError(
+                    "Internal core chart renewal requires its actual source owner."
+                )
+            renewed = issue_mapped_core_facet_witness(
+                feature_source,
+                target,
+                geometry,
+                original.layer_core_root_geometry,
+                query=query,
+                computed_root=computed_root,
+            )
+            if renewed is None:
+                raise ValueError(
+                    "Internal core chart renewal lost its authored facet scope."
+                )
+            renewed_query, renewed_witness, token = renewed
+            if renewed_query is not query:
+                raise ValueError("Internal core chart renewal changed its source query.")
+            scoped_rows.append((query, renewed_witness, tolerance))
+            renewed_tokens.append(token)
+        else:
+            scoped_rows.append(
+                (
+                    query,
+                    _retarget_fidelity_witness(
+                        source,
+                        target,
+                        geometry,
+                        lineage,
+                        witness,
+                        reference_maps=reference_maps,
+                        coarsening=coarsening,
+                        mixed_coarsening_maps=mixed_coarsening_maps,
+                        vertex_stencil=vertex_stencil,
+                    ),
+                    tolerance,
+                )
+            )
+    return tuple(scoped_rows)
+
+
 def _renew_transition_certification_inputs(
     source: CellMeshingResult,
     target: CellMesh,
@@ -4063,69 +4324,25 @@ def _renew_transition_certification_inputs(
         raise ValueError(
             "Polyhedral coverage renewal cannot add an undeclared source claim."
         )
-    from ...geometry._mapped_reference_boundary import MappedReferenceBoundarySource
-    from .._layer_core_facet_authority import (
-        issue_mapped_core_facet_witness,
-        MappedCoreFacetAuthority,
-    )
-    from ..providers._native_sources import NativeLayerCoreSource
-
-    scoped_rows: list[ScopedFidelityInput] = []
-    for query, witness, tolerance in original.scoped_fidelity:
-        if (
-            witness is original.fidelity_witness
-            and query is original.source
-            and fidelity is not None
-            and coverage_renewal is None
+    scoped = _renew_scoped_transition_fidelity(
+        original,
+        source,
+        target,
+        geometry,
+        lineage,
+        renew_image,
+        renewed_tokens,
+        fidelity=fidelity,
+        reuse_primary_witness=(
+            coverage_renewal is None
             and (fidelity_witness_override is None or renew_scoped_from_override)
-        ):
-            scoped_rows.append((query, fidelity, tolerance))
-        elif isinstance(witness, SourceBoundaryFaceImageWitness):
-            scoped_rows.append((query, renew_image(query), tolerance))
-        elif isinstance(query, MappedReferenceBoundarySource) and isinstance(
-            query.authority, MappedCoreFacetAuthority
-        ):
-            feature_source = original.feature_source
-            if type(feature_source) is not NativeLayerCoreSource:
-                raise ValueError(
-                    "Internal core chart renewal requires its actual source owner."
-                )
-            renewed = issue_mapped_core_facet_witness(
-                feature_source,
-                target,
-                geometry,
-                original.layer_core_root_geometry,
-                query=query,
-                computed_root=computed_root,
-            )
-            if renewed is None:
-                raise ValueError(
-                    "Internal core chart renewal lost its authored facet scope."
-                )
-            renewed_query, renewed_witness, token = renewed
-            if renewed_query is not query:
-                raise ValueError("Internal core chart renewal changed its source query.")
-            scoped_rows.append((query, renewed_witness, tolerance))
-            renewed_tokens.append(token)
-        else:
-            scoped_rows.append(
-                (
-                    query,
-                    _retarget_fidelity_witness(
-                        source,
-                        target,
-                        geometry,
-                        lineage,
-                        witness,
-                        reference_maps=reference_maps,
-                        coarsening=coarsening,
-                        mixed_coarsening_maps=mixed_coarsening_maps,
-                        vertex_stencil=vertex_stencil,
-                    ),
-                    tolerance,
-                )
-            )
-    scoped = tuple(scoped_rows)
+        ),
+        reference_maps=reference_maps,
+        coarsening=coarsening,
+        mixed_coarsening_maps=mixed_coarsening_maps,
+        vertex_stencil=vertex_stencil,
+        computed_root=computed_root,
+    )
     validated = validate_fidelity_witnesses(
         target,
         geometry,

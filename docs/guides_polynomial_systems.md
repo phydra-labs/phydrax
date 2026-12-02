@@ -156,6 +156,9 @@ gamma bound for a regular square polynomial system. Passing the alpha threshold
 certifies the supplied point as an approximate root of one Newton basin.
 `krawczyk_certificate` uses exact polynomial interval evaluation of the Jacobian
 to certify one unique real root inside an axis-aligned box.
+Both proof APIs require x64 so outward-rounded binary64 bounds remain enclosures
+in the returned arrays. Smale points must be losslessly representable in binary64
+(real or complex); integral coordinates are checked before conversion.
 
 `isolate_univariate_real_roots` uses exact rational Sturm isolation and preserves
 multiplicity. Rational roots are returned as singleton intervals; irrational

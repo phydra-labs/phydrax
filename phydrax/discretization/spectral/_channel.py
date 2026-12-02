@@ -26,6 +26,7 @@ from ...linalg._local_blocks import (
     solve_local_blocks,
 )
 from ...typing import checked, parse
+from ._basis import PreparedSpectralAxis
 from ._channel_ultraspherical import (
     prepare_ultraspherical_channel,
     PreparedUltrasphericalChannel,
@@ -226,6 +227,103 @@ class ChannelStokesSolveResult(StrictModule):
         return ~self.diagnostics.failed
 
 
+def _prepare_dense_channel_factors(
+    plan: ChannelStokesPlan,
+    synthesis: Array,
+    derivative: Array,
+    shift_: Array,
+    real_dtype: DTypeLike,
+    mode_count: int,
+    kx: Array,
+    kz: Array,
+    wall_axis: PreparedSpectralAxis,
+    z_axis: PreparedSpectralAxis,
+    horizontal_scale: Array,
+    /,
+) -> tuple[
+    Array, LocalBlockFactorization, Array | None, LocalBlockFactorization | None, int, int
+]:
+    dense_batch_size = kx.size * kz.size
+    dense_block_size = 4 * mode_count
+    dense_dtype = np.dtype(jnp.result_type(synthesis.dtype, 1j))
+    dense_real_dtype = np.dtype(real_dtype)
+    factor_bytes_preflight = dense_batch_size * (
+        dense_block_size * dense_block_size * dense_dtype.itemsize
+        + dense_block_size * np.dtype(np.int32).itemsize
+        + dense_block_size * dense_real_dtype.itemsize
+        + np.dtype(np.bool_).itemsize
+    )
+    if plan.mean_constraint.kind == "bulk_flux":
+        bulk_size = dense_block_size + 2
+        factor_bytes_preflight += (
+            bulk_size * bulk_size * dense_dtype.itemsize
+            + bulk_size * np.dtype(np.int32).itemsize
+            + bulk_size * dense_real_dtype.itemsize
+            + np.dtype(np.bool_).itemsize
+        )
+    if factor_bytes_preflight > plan.maximum_factor_bytes:
+        raise ValueError(
+            f"Channel Stokes factors require at least {factor_bytes_preflight} "
+            f"bytes, exceeding maximum_factor_bytes={plan.maximum_factor_bytes}."
+        )
+    matrices = []
+    zero_mode_index = -1
+    for ix, kx_value in enumerate(np.asarray(kx)):
+        for iz, kz_value in enumerate(np.asarray(kz)):
+            matrix = _channel_mode_matrix(
+                synthesis,
+                derivative,
+                shift_,
+                plan.viscosity,
+                jnp.asarray(kx_value, dtype=real_dtype),
+                jnp.asarray(kz_value, dtype=real_dtype),
+                wall_axis.quadrature_weights,
+                zero_mode=(kx_value == 0.0 and kz_value == 0.0),
+                tangential_boundary=plan.tangential_boundary,
+            )
+            if kx_value == 0.0 and kz_value == 0.0:
+                zero_mode_index = ix * z_axis.mode_count + iz
+            matrices.append(matrix)
+    if zero_mode_index < 0:
+        raise RuntimeError("Channel Fourier layout is missing its zero mode.")
+    blocks = jnp.stack(tuple(matrices))
+    bulk_block = None
+    bulk_factorization = None
+    if plan.mean_constraint.kind == "bulk_flux":
+        bulk_block = _bulk_flux_block(
+            blocks[zero_mode_index],
+            synthesis,
+            wall_axis.quadrature_weights,
+            wall_axis.length,
+            horizontal_scale,
+        )
+    if bulk_block is not None:
+        bulk_factorization = prepare_local_block_factorization(bulk_block[None, ...])
+    factorization = prepare_local_block_factorization(blocks)
+    factor_arrays = (
+        factorization.factors,
+        factorization.pivots,
+        factorization.metric_sqrt,
+        factorization.failed_blocks,
+    )
+    if bulk_factorization is not None:
+        factor_arrays = factor_arrays + (
+            bulk_factorization.factors,
+            bulk_factorization.pivots,
+            bulk_factorization.metric_sqrt,
+            bulk_factorization.failed_blocks,
+        )
+    factor_bytes = sum(array.nbytes for array in factor_arrays)
+    return (
+        blocks,
+        factorization,
+        bulk_block,
+        bulk_factorization,
+        zero_mode_index,
+        factor_bytes,
+    )
+
+
 class PreparedChannelStokesSolver(StrictModule, NonTrainableState):
     """Prepared fixed-band ultraspherical or explicit dense-reference solver."""
 
@@ -361,77 +459,26 @@ class PreparedChannelStokesSolver(StrictModule, NonTrainableState):
             )
             self.prepared_id = identifier
             return
-        dense_batch_size = kx.size * kz.size
-        dense_block_size = 4 * mode_count
-        dense_dtype = np.dtype(jnp.result_type(synthesis.dtype, 1j))
-        dense_real_dtype = np.dtype(real_dtype)
-        factor_bytes_preflight = dense_batch_size * (
-            dense_block_size * dense_block_size * dense_dtype.itemsize
-            + dense_block_size * np.dtype(np.int32).itemsize
-            + dense_block_size * dense_real_dtype.itemsize
-            + np.dtype(np.bool_).itemsize
+        (
+            blocks,
+            factorization,
+            bulk_block,
+            bulk_factorization,
+            zero_mode_index,
+            factor_bytes,
+        ) = _prepare_dense_channel_factors(
+            plan,
+            synthesis,
+            derivative,
+            shift_,
+            real_dtype,
+            mode_count,
+            kx,
+            kz,
+            wall_axis,
+            z_axis,
+            horizontal_scale,
         )
-        if plan.mean_constraint.kind == "bulk_flux":
-            bulk_size = dense_block_size + 2
-            factor_bytes_preflight += (
-                bulk_size * bulk_size * dense_dtype.itemsize
-                + bulk_size * np.dtype(np.int32).itemsize
-                + bulk_size * dense_real_dtype.itemsize
-                + np.dtype(np.bool_).itemsize
-            )
-        if factor_bytes_preflight > plan.maximum_factor_bytes:
-            raise ValueError(
-                f"Channel Stokes factors require at least {factor_bytes_preflight} "
-                f"bytes, exceeding maximum_factor_bytes={plan.maximum_factor_bytes}."
-            )
-        matrices = []
-        zero_mode_index = -1
-        for ix, kx_value in enumerate(np.asarray(kx)):
-            for iz, kz_value in enumerate(np.asarray(kz)):
-                matrix = _channel_mode_matrix(
-                    synthesis,
-                    derivative,
-                    shift_,
-                    plan.viscosity,
-                    jnp.asarray(kx_value, dtype=real_dtype),
-                    jnp.asarray(kz_value, dtype=real_dtype),
-                    wall_axis.quadrature_weights,
-                    zero_mode=(kx_value == 0.0 and kz_value == 0.0),
-                    tangential_boundary=plan.tangential_boundary,
-                )
-                if kx_value == 0.0 and kz_value == 0.0:
-                    zero_mode_index = ix * z_axis.mode_count + iz
-                matrices.append(matrix)
-        if zero_mode_index < 0:
-            raise RuntimeError("Channel Fourier layout is missing its zero mode.")
-        blocks = jnp.stack(tuple(matrices))
-        bulk_block = None
-        bulk_factorization = None
-        if plan.mean_constraint.kind == "bulk_flux":
-            bulk_block = _bulk_flux_block(
-                blocks[zero_mode_index],
-                synthesis,
-                wall_axis.quadrature_weights,
-                wall_axis.length,
-                horizontal_scale,
-            )
-        if bulk_block is not None:
-            bulk_factorization = prepare_local_block_factorization(bulk_block[None, ...])
-        factorization = prepare_local_block_factorization(blocks)
-        factor_arrays = (
-            factorization.factors,
-            factorization.pivots,
-            factorization.metric_sqrt,
-            factorization.failed_blocks,
-        )
-        if bulk_factorization is not None:
-            factor_arrays = factor_arrays + (
-                bulk_factorization.factors,
-                bulk_factorization.pivots,
-                bulk_factorization.metric_sqrt,
-                bulk_factorization.failed_blocks,
-            )
-        factor_bytes = sum(array.nbytes for array in factor_arrays)
         admissible = (~x_axis.modes.nyquist_mask)[:, None] & (~z_axis.modes.nyquist_mask)[
             None, :
         ]

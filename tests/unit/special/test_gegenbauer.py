@@ -7,7 +7,7 @@ from scipy import special
 import phydrax as phx
 
 
-def test_gegenbauer_scenario_1() -> None:
+def test_gegenbauer_matches_scipy_and_complex_reference() -> None:
     for degree in (0, 1, 2, 5, 12):
         alpha = np.asarray([0.2, 0.5, 1.0, 2.75])[:, None]
         points = np.linspace(-1.3, 1.3, 17)[None, :]
@@ -25,6 +25,9 @@ def test_gegenbauer_scenario_1() -> None:
 
         assert np.iscomplexobj(actual)
         np.testing.assert_allclose(actual, expected, rtol=4e-12, atol=4e-13)
+
+
+def test_gegenbauer_recurrence_and_legendre_specialization() -> None:
     alpha = jnp.asarray([0.1, 0.7, 2.0])[:, None]
     points = jnp.linspace(-0.9, 0.9, 11)[None, :]
     degree = 9
@@ -67,6 +70,8 @@ def test_gegenbauer_scenario_1() -> None:
     with pytest.raises(TypeError, match="real alpha"):
         phx.special.gegenbauer_c(2, 0.7 + 0.1j, 0.2)
 
+
+def test_gegenbauer_invalid_and_degenerate_parameters_have_explicit_limits() -> None:
     alpha = jnp.asarray([-0.5000001, -0.5, jnp.nan, jnp.inf, -jnp.inf])
     assert jnp.all(jnp.isnan(phx.special.gegenbauer_c(3, alpha, 0.2)))
     assert jnp.all(jnp.isnan(phx.special.gegenbauer_vander(alpha, 0.2, 3)))
@@ -111,7 +116,7 @@ def test_gegenbauer_scenario_1() -> None:
     np.testing.assert_allclose(reverse, -1.0, rtol=0.0, atol=2.0e-20)
 
 
-def test_gegenbauer_scenario_2() -> None:
+def test_argument_and_parameter_autodiff_match_polynomial_identities() -> None:
     degree = 8
     alpha = jnp.asarray(0.73)
     point = jnp.asarray(0.21)
@@ -132,6 +137,9 @@ def test_gegenbauer_scenario_2() -> None:
         rtol=3e-12,
         atol=3e-13,
     )
+
+
+def test_vandermonde_is_modes_last_after_broadcasting() -> None:
     alpha = jnp.asarray([0.25, 0.75])[:, None, None]
     points = jnp.asarray([[-0.8, -0.1, 0.4], [0.2, 0.6, 1.1], [-0.7, 0.0, 0.9]])[
         None, :, :
@@ -145,6 +153,9 @@ def test_gegenbauer_scenario_2() -> None:
 
     assert values.shape == (2, 3, 3, degree + 1)
     assert jnp.allclose(values, expected, rtol=2e-12, atol=2e-13)
+
+
+def test_low_precision_inputs_widen_without_narrowing_complex_values() -> None:
     real = phx.special.gegenbauer_c(
         4,
         jnp.asarray(0.7, dtype=jnp.float16),

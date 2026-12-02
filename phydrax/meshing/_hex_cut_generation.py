@@ -10,7 +10,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from itertools import combinations, product
-from typing import Any, cast, final
+from typing import Any, cast, final, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -73,6 +73,10 @@ from ._hex_cut_preparation import (
 from ._hex_generation import _compose_restricted_dual_chart
 from ._hex_schedule import NativeHexGridSchedule
 from ._plc_source import PiecewiseLinearComplex
+
+
+if TYPE_CHECKING:
+    from ..optim import MinimizationResult
 
 
 type Point3 = tuple[Fraction, Fraction, Fraction]
@@ -2016,32 +2020,14 @@ def _commit_root_weights(
     node_bank.coordinates[:] = [_root_point(row, root_vertices) for row in weights]
 
 
-def _relocate_cut_nodes_in_root_coordinates(
+def _prove_affine_cut_relocation_roots(
     source_mesh: CellMesh,
     source_cells: np.ndarray,
     source_expressions: tuple[tuple[Expression, Expression, Expression], ...],
     node_bank: _CutNodeBank,
-    hexes: list[list[int]],
-    parents: list[int],
-    schedule: NativeHexGridSchedule,
-    stored_vertices: Sequence[ExactPoint3] | None,
     /,
-) -> tuple[bool, str]:
-    """Relocate cut nodes in exact affine root-image space when the exact trigger fires.
-
-    Nodes remain convex combinations of their authored source-vertex support;
-    the caller still rebuilds the exact charts and certifies final geometry.
-    Generation proposes the weights with the optimizer. Restore passes the
-    stored node images instead: their exact weights must pass the same exact
-    admission, so restore never replays the optimizer.
-    """
-    if (
-        not len(source_cells)
-        or len(source_expressions) != len(source_cells)
-        or len(parents) != len(hexes)
-        or any(len(cell) != 4 for cell in source_cells)
-    ):
-        return False, "source_cell_shape"
+) -> tuple[dict[int, Point3] | None, str]:
+    """Require exact affine scalar roots and reproduce every original support point."""
 
     def is_affine_exact(expression: Expression, /) -> bool:
         if isinstance(expression, RationalPolynomial):
@@ -2069,13 +2055,13 @@ def _relocate_cut_nodes_in_root_coordinates(
         for cell_expressions in source_expressions
         for expression in cell_expressions
     ):
-        return False, "source_chart_not_affine"
+        return None, "source_chart_not_affine"
 
     root_vertices: dict[int, Point3] = {}
     parent_row = 0
     for block in source_mesh.blocks:
         if block.cell_kind not in ("tetrahedron", "simplex:3"):
-            return False, "unsupported_source_cell_kind"
+            return None, "unsupported_source_cell_kind"
         reference_vertices = reference_cell_topology(block.cell_kind).vertices
         for cell_row in range(block.cell_count):
             cell_expressions = source_expressions[parent_row]
@@ -2091,19 +2077,19 @@ def _relocate_cut_nodes_in_root_coordinates(
                 if len(image) != 3 or not all(
                     isinstance(value, Fraction) for value in image
                 ):
-                    return False, "nonrational_source_vertex_image"
+                    return None, "nonrational_source_vertex_image"
                 exact_image = cast(Point3, image)
                 previous = root_vertices.get(source_row)
                 if previous is not None and previous != exact_image:
-                    return False, "inconsistent_shared_source_vertex_image"
+                    return None, "inconsistent_shared_source_vertex_image"
                 root_vertices[source_row] = exact_image
             parent_row += 1
     if parent_row != len(source_cells) or not root_vertices:
-        return False, "incomplete_source_root_vertex_bank"
+        return None, "incomplete_source_root_vertex_bank"
 
     for node_row, weights in enumerate(node_bank.weights):
         if any(vertex not in root_vertices for vertex, _ in weights):
-            return False, "node_support_outside_root_vertex_bank"
+            return None, "node_support_outside_root_vertex_bank"
         exact_image = tuple(
             sum(
                 (weight * root_vertices[vertex][axis] for vertex, weight in weights),
@@ -2112,66 +2098,23 @@ def _relocate_cut_nodes_in_root_coordinates(
             for axis in range(3)
         )
         if exact_image != node_bank.coordinates[node_row]:
-            return False, "node_exact_source_image_mismatch"
-    cells = np.asarray(hexes, dtype=np.int64)
-    root_coordinates = np.asarray(
-        [
-            [
-                float(
-                    sum(
-                        (
-                            weight * root_vertices[vertex][axis]
-                            for vertex, weight in weights
-                        ),
-                        Fraction(0),
-                    )
-                )
-                for axis in range(3)
-            ]
-            for weights in node_bank.weights
-        ],
-        dtype=np.float64,
-    )
-    cell_ids = np.arange(cells.shape[0], dtype=np.int64)
-    vertex_ids = np.arange(root_coordinates.shape[0], dtype=np.int64)
-    root_mesh = CellMesh(
-        root_coordinates,
-        (
-            CellBlock(
-                "cut-quality",
-                "hexahedron",
-                cells,
-                global_ids=cell_ids,
-            ),
-        ),
-        vertex_global_ids=vertex_ids,
-        numeric_version=source_mesh.numeric_version,
-    )
-    root_invalid, root_failed = _exact_cut_cell_failures(
-        root_coordinates, cells, schedule
-    )
-    if np.any(root_invalid):
-        return False, "invalid_root_mesh_before_relocation"
-    import jax
-    import jax.numpy as jnp
+            return None, "node_exact_source_image_mismatch"
+    return root_vertices, ""
 
-    import phydrax.ein as ein
 
-    from ..optim import Bounds, minimize, OptimizationTermination, ProjectedLBFGS
-
-    fixed = np.asarray(
-        [len(weights) == 1 for weights in node_bank.weights],
-        dtype=np.bool_,
-    )
-    if bool(np.all(fixed)):
-        return False, "no_movable_root_supports"
-    charts_nonzero, charts_deficient = _cut_chart_margin_state(
-        node_bank.weights, cells, parents, source_cells
-    )
-    if not charts_nonzero:
-        return False, "degenerate_initial_source_chart"
-    if not (np.any(root_failed) or charts_deficient):
-        return False, "quality_and_source_chart_bernstein_positive"
+def _prepare_cut_relocation_support(
+    root_coordinates: np.ndarray,
+    source_cells: np.ndarray,
+    root_vertices: dict[int, Point3],
+    node_bank: _CutNodeBank,
+    cells: np.ndarray,
+    parents: list[int],
+    /,
+) -> tuple[
+    tuple[np.ndarray, np.ndarray, np.ndarray, list[int], list[int], list[float]] | None,
+    str,
+]:
+    """Prepare actual source and chart supports with lossless owned convex-family coordinates."""
     support_points = np.zeros((root_coordinates.shape[0], 4, 3), dtype=np.float64)
     support_mask = np.zeros((root_coordinates.shape[0], 4), dtype=np.bool_)
     reference_vertices = tuple(
@@ -2185,11 +2128,11 @@ def _relocate_cut_nodes_in_root_coordinates(
         for local_cell_vertex, node_row in enumerate(cell.tolist()):
             weights = node_bank.weights[int(node_row)]
             if len(weights) > 4:
-                return False, "invalid_parent_reference_support_arity"
+                return None, "invalid_parent_reference_support_arity"
             for local_support, (source_vertex, _) in enumerate(weights):
                 source_local = local_by_vertex.get(source_vertex)
                 if source_local is None:
-                    return False, "node_support_outside_parent_tetrahedron"
+                    return None, "node_support_outside_parent_tetrahedron"
                 chart_support_points[output_row, local_cell_vertex, local_support] = (
                     tuple(float(value) for value in reference_vertices[source_local])
                 )
@@ -2198,10 +2141,10 @@ def _relocate_cut_nodes_in_root_coordinates(
     initial_parameters: list[float] = []
     for node_row, weights in enumerate(node_bank.weights):
         if not weights or len(weights) > 4:
-            return False, "invalid_source_support_arity"
+            return None, "invalid_source_support_arity"
         reference_weight = weights[0][1]
         if reference_weight <= 0:
-            return False, "invalid_source_support_weights"
+            return None, "invalid_source_support_weights"
         for local, (vertex, weight) in enumerate(weights):
             support_points[node_row, local] = tuple(
                 float(value) for value in root_vertices[vertex]
@@ -2210,25 +2153,42 @@ def _relocate_cut_nodes_in_root_coordinates(
             if local:
                 ratio = float(weight / reference_weight)
                 if not np.isfinite(ratio) or ratio <= 0.0:
-                    return False, "invalid_source_support_logit"
+                    return None, "invalid_source_support_logit"
                 parameter_rows.append(node_row)
                 parameter_columns.append(local)
                 initial_parameters.append(float(np.log(ratio)))
     if not initial_parameters:
-        return False, "no_variable_source_support_weights"
-    if stored_vertices is not None:
-        stored = _stored_root_weights(node_bank, root_vertices, stored_vertices)
-        if stored == node_bank.weights:
-            return False, "stored_unrelocated_nodes"
-        failure = _relocated_weights_failure(
-            stored, root_vertices, cells, parents, source_cells, schedule
-        )
-        if failure is not None:
-            raise ValueError(
-                f"Stored relocated cut nodes fail the exact admission: {failure}."
-            )
-        _commit_root_weights(node_bank, stored, root_vertices)
-        return True, "stored_relocation"
+        return None, "no_variable_source_support_weights"
+    return (
+        support_points,
+        support_mask,
+        chart_support_points,
+        parameter_rows,
+        parameter_columns,
+        initial_parameters,
+    ), ""
+
+
+def _propose_cut_root_support_probabilities(
+    support_points: np.ndarray,
+    support_mask: np.ndarray,
+    chart_support_points: np.ndarray,
+    parameter_rows: list[int],
+    parameter_columns: list[int],
+    initial_parameters: list[float],
+    root_coordinates: np.ndarray,
+    cells: np.ndarray,
+    root_mesh: CellMesh,
+    schedule: NativeHexGridSchedule,
+    /,
+) -> tuple[tuple[np.ndarray, MinimizationResult] | None, str]:
+    """Use the original bounded softmax quality objective only to propose root support weights."""
+    import jax
+    import jax.numpy as jnp
+
+    import phydrax.ein as ein
+
+    from ..optim import Bounds, minimize, OptimizationTermination, ProjectedLBFGS
 
     support_points_jax = jnp.asarray(support_points, dtype=jnp.float64)
     support_mask_jax = jnp.asarray(support_mask, dtype=jnp.bool_)
@@ -2331,7 +2291,7 @@ def _relocate_cut_nodes_in_root_coordinates(
 
     initial_objective = float(np.asarray(quality_deficit(initial_parameters_jax)))
     if not np.isfinite(initial_objective) or initial_objective <= 0.0:
-        return False, "unscalable_initial_quality_deficit"
+        return None, "unscalable_initial_quality_deficit"
     objective_scale = jnp.asarray(initial_objective, dtype=jnp.float64)
 
     def root_support_energy(parameters: Any, _args: Any, /) -> Any:
@@ -2349,7 +2309,7 @@ def _relocate_cut_nodes_in_root_coordinates(
     if optimized_parameters.shape != (len(initial_parameters),) or not np.all(
         np.isfinite(optimized_parameters)
     ):
-        return False, "invalid_root_support_optimizer_parameters"
+        return None, "invalid_root_support_optimizer_parameters"
     logits = np.zeros((root_coordinates.shape[0], 4), dtype=np.float64)
     logits[np.asarray(parameter_rows), np.asarray(parameter_columns)] = (
         optimized_parameters
@@ -2359,6 +2319,118 @@ def _relocate_cut_nodes_in_root_coordinates(
         jax.nn.softmax(jnp.asarray(logits, dtype=jnp.float64), axis=1),
         dtype=np.float64,
     )
+    return (probabilities, minimization), ""
+
+
+def _relocate_cut_nodes_in_root_coordinates(
+    source_mesh: CellMesh,
+    source_cells: np.ndarray,
+    source_expressions: tuple[tuple[Expression, Expression, Expression], ...],
+    node_bank: _CutNodeBank,
+    hexes: list[list[int]],
+    parents: list[int],
+    schedule: NativeHexGridSchedule,
+    stored_vertices: Sequence[ExactPoint3] | None,
+    /,
+) -> tuple[bool, str]:
+    """Relocate cut nodes in exact affine root-image space when the exact trigger fires.
+
+    Nodes remain convex combinations of their authored source-vertex support;
+    the caller still rebuilds the exact charts and certifies final geometry.
+    Generation proposes the weights with the optimizer. Restore passes the
+    stored node images instead: their exact weights must pass the same exact
+    admission, so restore never replays the optimizer.
+    """
+    if (
+        not len(source_cells)
+        or len(source_expressions) != len(source_cells)
+        or len(parents) != len(hexes)
+        or any(len(cell) != 4 for cell in source_cells)
+    ):
+        return False, "source_cell_shape"
+
+    root_vertices, refusal = _prove_affine_cut_relocation_roots(
+        source_mesh, source_cells, source_expressions, node_bank
+    )
+    if root_vertices is None:
+        return False, refusal
+    cells = np.asarray(hexes, dtype=np.int64)
+    root_coordinates = np.asarray(
+        [
+            [
+                float(
+                    sum(
+                        (
+                            weight * root_vertices[vertex][axis]
+                            for vertex, weight in weights
+                        ),
+                        Fraction(0),
+                    )
+                )
+                for axis in range(3)
+            ]
+            for weights in node_bank.weights
+        ],
+        dtype=np.float64,
+    )
+    cell_ids = np.arange(cells.shape[0], dtype=np.int64)
+    vertex_ids = np.arange(root_coordinates.shape[0], dtype=np.int64)
+    root_mesh = CellMesh(
+        root_coordinates,
+        (
+            CellBlock(
+                "cut-quality",
+                "hexahedron",
+                cells,
+                global_ids=cell_ids,
+            ),
+        ),
+        vertex_global_ids=vertex_ids,
+        numeric_version=source_mesh.numeric_version,
+    )
+    root_invalid, root_failed = _exact_cut_cell_failures(
+        root_coordinates, cells, schedule
+    )
+    if np.any(root_invalid):
+        return False, "invalid_root_mesh_before_relocation"
+    fixed = np.asarray(
+        [len(weights) == 1 for weights in node_bank.weights],
+        dtype=np.bool_,
+    )
+    if bool(np.all(fixed)):
+        return False, "no_movable_root_supports"
+    charts_nonzero, charts_deficient = _cut_chart_margin_state(
+        node_bank.weights, cells, parents, source_cells
+    )
+    if not charts_nonzero:
+        return False, "degenerate_initial_source_chart"
+    if not (np.any(root_failed) or charts_deficient):
+        return False, "quality_and_source_chart_bernstein_positive"
+    support, refusal = _prepare_cut_relocation_support(
+        root_coordinates, source_cells, root_vertices, node_bank, cells, parents
+    )
+    if support is None:
+        return False, refusal
+    if stored_vertices is not None:
+        stored = _stored_root_weights(node_bank, root_vertices, stored_vertices)
+        if stored == node_bank.weights:
+            return False, "stored_unrelocated_nodes"
+        failure = _relocated_weights_failure(
+            stored, root_vertices, cells, parents, source_cells, schedule
+        )
+        if failure is not None:
+            raise ValueError(
+                f"Stored relocated cut nodes fail the exact admission: {failure}."
+            )
+        _commit_root_weights(node_bank, stored, root_vertices)
+        return True, "stored_relocation"
+
+    proposal, refusal = _propose_cut_root_support_probabilities(
+        *support, root_coordinates, cells, root_mesh, schedule
+    )
+    if proposal is None:
+        return False, refusal
+    probabilities, minimization = proposal
     updated_weights: list[Weights] = []
     for node_row, source_weights in enumerate(node_bank.weights):
         exact_probabilities = tuple(
@@ -2399,58 +2471,13 @@ def _relocate_cut_nodes_in_root_coordinates(
     return True, "relocated"
 
 
-def _compose_cut_hex_geometry(
-    source: PiecewiseLinearComplex,
-    source_mesh: CellMesh,
-    source_geometry: CellGeometrySpec,
-    source_regions: np.ndarray,
-    source_validity: CellValidityCertificate,
-    plan: BalancedCutGridPlan,
-    schedule: NativeHexGridSchedule,
+def _evaluate_exact_cut_coordinate_nodes(
     node_bank: _CutNodeBank,
-    hexes: list[list[int]],
-    parents: list[int],
-    stored_vertices: Sequence[ExactPoint3] | None,
+    source_cells: np.ndarray,
+    source_expressions: tuple[tuple[Expression, Expression, Expression], ...],
     /,
-) -> tuple[
-    CellMesh,
-    CellGeometrySpec,
-    CellValidityCertificate,
-    GlobalEmbeddingCertificate,
-    _CutCoordinateMap,
-    tuple[tuple[Fraction, Fraction], ...],
-    tuple[Fraction, ...],
-    str,
-]:
-    source_cells = np.concatenate(
-        [np.asarray(block.vertices, dtype=np.int64) for block in source_mesh.blocks]
-    )
-    source_cell_ids = np.concatenate(
-        [np.asarray(block.global_ids, dtype=np.int64) for block in source_mesh.blocks]
-    )
-    source_vertex_ids = np.asarray(source_mesh.vertex_global_ids, dtype=np.int64)
-    source_expressions = _validate_cut_source_charts(
-        source_mesh,
-        source_geometry,
-        plan,
-        source_cells,
-        tuple(
-            _fraction_point3(point)
-            for point in np.asarray(source_mesh.coordinates, dtype=np.float64)
-        ),
-        source_cell_ids,
-    )
-    _, relocation_status = _relocate_cut_nodes_in_root_coordinates(
-        source_mesh,
-        source_cells,
-        source_expressions,
-        node_bank,
-        hexes,
-        parents,
-        schedule,
-        stored_vertices,
-    )
-
+) -> tuple[list[ExactPoint3], np.ndarray]:
+    """Evaluate each cut node in all admitted parent charts and prove shared exact equality."""
     exact_vertices: list[ExactPoint3] = []
     coordinates = np.empty((len(node_bank.weights), 3), dtype=np.float64)
     for node_row, weights in enumerate(node_bank.weights):
@@ -2488,7 +2515,28 @@ def _compose_cut_hex_geometry(
         if not np.all(np.isfinite(rounded)):
             raise ValueError("Exact curved cut coordinates must remain finite.")
         coordinates[node_row] = rounded
+    return exact_vertices, coordinates
 
+
+def _prove_cut_root_cell_charts(
+    source_geometry: CellGeometrySpec,
+    source_mesh: CellMesh,
+    source_cell_ids: np.ndarray,
+    source_cells: np.ndarray,
+    node_bank: _CutNodeBank,
+    hexes: list[list[int]],
+    parents: list[int],
+    /,
+) -> tuple[
+    ScalarCoordinateElement,
+    list[int],
+    list[tuple[int, ...]],
+    list[tuple[Expression, Expression, Expression]],
+    list[tuple[Expression, Expression, Expression]],
+    list[tuple[Fraction, Fraction]],
+    list[Fraction],
+]:
+    """Compose parent/root maps and prove positive exact reference volume partition before publication."""
     source_elements, source_routes, _ = source_geometry.resolve(source_mesh)
     if len(source_elements) != 1:
         raise ValueError(
@@ -2577,6 +2625,135 @@ def _compose_cut_hex_geometry(
                 f"Exact curved cut charts cover source cell ID "
                 f"{int(source_cell_ids[parent])} with reference volume {volume}, not 1/6."
             )
+    return (
+        root_element,
+        root_cell_ids,
+        root_routes,
+        charts,
+        parent_charts,
+        chart_bounds,
+        source_reference_coverage,
+    )
+
+
+def _cut_fill_reference_witness(
+    source_mesh: CellMesh,
+    source_parent_ids: np.ndarray,
+    parent_charts: list[tuple[Expression, Expression, Expression]],
+    /,
+) -> ReferenceCellMapWitnesses | None:
+    """Bind fill-relative rational chart corners before composing the root witness."""
+    # Witness charts stay relative to the retained fill tetrahedron: a curved
+    # root composes through the exact affine fill-in-root restriction, so the
+    # forward reference chain reuses the fill mesh's global embedding proof
+    # instead of per-hex curved injectivity proofs.
+    reference_map: ReferenceCellMapWitnesses | None = None
+    parent_kinds = {str(block.cell_kind) for block in source_mesh.blocks}
+    if len(parent_kinds) == 1:
+        hexahedron_reference_vertices = tuple(
+            tuple(Fraction.from_float(float(value)) for value in point)
+            for point in np.asarray(
+                reference_cell_topology("hexahedron").vertices,
+                dtype=np.float64,
+            )
+        )
+        exact_source_reference_vertices = tuple(
+            tuple(
+                tuple(
+                    _require_fraction(
+                        evaluate_expression(expression, point),
+                        "Cut fill-reference corners must remain rational.",
+                    )
+                    for expression in chart
+                )
+                for point in hexahedron_reference_vertices
+            )
+            for chart in parent_charts
+        )
+        reference_map = ReferenceCellMapWitnesses(
+            np.arange(len(parent_charts), dtype=np.int64),
+            source_parent_ids,
+            "hexahedron",
+            next(iter(parent_kinds)),
+            np.asarray(exact_source_reference_vertices, dtype=np.float64),
+            exact_source_reference_vertices,
+            tuple(parent_charts),
+        )
+    return reference_map
+
+
+def _compose_cut_hex_geometry(
+    source: PiecewiseLinearComplex,
+    source_mesh: CellMesh,
+    source_geometry: CellGeometrySpec,
+    source_regions: np.ndarray,
+    source_validity: CellValidityCertificate,
+    plan: BalancedCutGridPlan,
+    schedule: NativeHexGridSchedule,
+    node_bank: _CutNodeBank,
+    hexes: list[list[int]],
+    parents: list[int],
+    stored_vertices: Sequence[ExactPoint3] | None,
+    /,
+) -> tuple[
+    CellMesh,
+    CellGeometrySpec,
+    CellValidityCertificate,
+    GlobalEmbeddingCertificate,
+    _CutCoordinateMap,
+    tuple[tuple[Fraction, Fraction], ...],
+    tuple[Fraction, ...],
+    str,
+]:
+    source_cells = np.concatenate(
+        [np.asarray(block.vertices, dtype=np.int64) for block in source_mesh.blocks]
+    )
+    source_cell_ids = np.concatenate(
+        [np.asarray(block.global_ids, dtype=np.int64) for block in source_mesh.blocks]
+    )
+    source_vertex_ids = np.asarray(source_mesh.vertex_global_ids, dtype=np.int64)
+    source_expressions = _validate_cut_source_charts(
+        source_mesh,
+        source_geometry,
+        plan,
+        source_cells,
+        tuple(
+            _fraction_point3(point)
+            for point in np.asarray(source_mesh.coordinates, dtype=np.float64)
+        ),
+        source_cell_ids,
+    )
+    _, relocation_status = _relocate_cut_nodes_in_root_coordinates(
+        source_mesh,
+        source_cells,
+        source_expressions,
+        node_bank,
+        hexes,
+        parents,
+        schedule,
+        stored_vertices,
+    )
+
+    exact_vertices, coordinates = _evaluate_exact_cut_coordinate_nodes(
+        node_bank, source_cells, source_expressions
+    )
+    (
+        root_element,
+        root_cell_ids,
+        root_routes,
+        charts,
+        parent_charts,
+        chart_bounds,
+        source_reference_coverage,
+    ) = _prove_cut_root_cell_charts(
+        source_geometry,
+        source_mesh,
+        source_cell_ids,
+        source_cells,
+        node_bank,
+        hexes,
+        parents,
+    )
 
     mesh = CellMesh(
         coordinates,
@@ -2614,42 +2791,9 @@ def _compose_cut_hex_geometry(
         [source_vertex_ids[source_cells[int(parent)]] for parent in parents],
         dtype=np.int64,
     )
-    # Witness charts stay relative to the retained fill tetrahedron: a curved
-    # root composes through the exact affine fill-in-root restriction, so the
-    # forward reference chain reuses the fill mesh's global embedding proof
-    # instead of per-hex curved injectivity proofs.
-    reference_map: ReferenceCellMapWitnesses | None = None
-    parent_kinds = {str(block.cell_kind) for block in source_mesh.blocks}
-    if len(parent_kinds) == 1:
-        hexahedron_reference_vertices = tuple(
-            tuple(Fraction.from_float(float(value)) for value in point)
-            for point in np.asarray(
-                reference_cell_topology("hexahedron").vertices,
-                dtype=np.float64,
-            )
-        )
-        exact_source_reference_vertices = tuple(
-            tuple(
-                tuple(
-                    _require_fraction(
-                        evaluate_expression(expression, point),
-                        "Cut fill-reference corners must remain rational.",
-                    )
-                    for expression in chart
-                )
-                for point in hexahedron_reference_vertices
-            )
-            for chart in parent_charts
-        )
-        reference_map = ReferenceCellMapWitnesses(
-            np.arange(len(parent_charts), dtype=np.int64),
-            source_parent_ids,
-            "hexahedron",
-            next(iter(parent_kinds)),
-            np.asarray(exact_source_reference_vertices, dtype=np.float64),
-            exact_source_reference_vertices,
-            tuple(parent_charts),
-        )
+    reference_map = _cut_fill_reference_witness(
+        source_mesh, source_parent_ids, parent_charts
+    )
     restriction = CellGeometryRestrictionSource(
         cell_geometry_id(source_geometry),
         source_mesh.topology_id,
@@ -3107,21 +3251,25 @@ def generate_balanced_cut_hexes(
     )
 
 
-def _generate_balanced_cut_hexes(
+def _require_balanced_cut_source_fill(
     source: PiecewiseLinearComplex,
     source_mesh: CellMesh,
     cell_regions: ConvertibleToArray,
     plan: BalancedCutGridPlan,
     schedule: NativeHexGridSchedule,
     source_geometry: CellGeometrySpec | None,
-    stored_vertices: Sequence[ExactPoint3] | None,
     /,
-) -> BalancedCutHexConstruction:
-    """Generate, or with ``stored_vertices`` restore, one balanced cut-hex construction.
-
-    Restore adopts the stored node images as relocation evidence after the exact
-    trigger fires instead of replaying the optimizer.
-    """
+) -> tuple[
+    CellGeometrySpec,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    CellValidityCertificate,
+    np.ndarray,
+    np.ndarray,
+    tuple[Point3, ...],
+]:
+    """Admit the actual conforming positive source fill, region bank, global embedding and exact charts."""
     if not isinstance(source, PiecewiseLinearComplex) or not isinstance(
         source_mesh, CellMesh
     ):
@@ -3187,16 +3335,32 @@ def _generate_balanced_cut_hexes(
         exact_points,
         source_cell_ids,
     )
-    edge_ids = np.asarray(source_mesh.entity_set(1).entity_ids, dtype=np.int64)
-    face_ids = np.asarray(source_mesh.entity_set(2).entity_ids, dtype=np.int64)
-    edge_lookup: dict[tuple[int, int], int] = {
-        _edge_key(int(edge[0]), int(edge[1])): row
-        for row, edge in enumerate(edges.tolist())
-    }
-    face_lookup: dict[tuple[int, int, int], int] = {
-        _face_key3((int(face[0]), int(face[1]), int(face[2]))): row
-        for row, face in enumerate(faces.tolist())
-    }
+    return (
+        source_geometry,
+        source_cells,
+        source_cell_ids,
+        region_rows,
+        source_validity,
+        edges,
+        faces,
+        exact_points,
+    )
+
+
+def _clip_and_prove_balanced_source_coverage(
+    source_mesh: CellMesh,
+    source_cells: np.ndarray,
+    source_cell_ids: np.ndarray,
+    faces: np.ndarray,
+    face_ids: np.ndarray,
+    face_lookup: dict[tuple[int, int, int], int],
+    edge_lookup: dict[tuple[int, int], int],
+    edge_ids: np.ndarray,
+    exact_points: tuple[Point3, ...],
+    plan: BalancedCutGridPlan,
+    /,
+) -> tuple[_ClippedPolyhedron, ...]:
+    """Clip selected exact chart cells and require exact tetrahedral six-volume coverage."""
     source_face_row = face_lookup
     source_cell_rows = sorted(
         range(source_cells.shape[0]), key=lambda row: int(source_cell_ids[row])
@@ -3294,8 +3458,27 @@ def _generate_balanced_cut_hexes(
                 f"{int(source_cell_ids[cell_row])}: clipped six-volume {covered} "
                 f"does not equal source six-volume {expected}."
             )
+    return tuple(clipped)
 
-    source_clipped_polyhedra = tuple(clipped)
+
+def _stage_balanced_cut_dual_topology(
+    source_clipped_polyhedra: tuple[_ClippedPolyhedron, ...],
+    source_mesh: CellMesh,
+    source_cell_ids: np.ndarray,
+    region_rows: np.ndarray,
+    plan: BalancedCutGridPlan,
+    schedule: NativeHexGridSchedule,
+    /,
+) -> tuple[
+    _CutNodeBank,
+    list[list[int]],
+    list[int],
+    list[int],
+    list[tuple[int, int, int]],
+    list[int],
+    bool,
+]:
+    """Choose the valid exact polyhedron dual or the explicitly authorized tetrahedral template."""
     used_tetrahedral_template = not _cut_polyhedra_are_trivalent(source_clipped_polyhedra)
     node_bank = _CutNodeBank(source_mesh)
     dual_polyhedra = (
@@ -3355,6 +3538,82 @@ def _generate_balanced_cut_hexes(
                 raise ValueError(
                     "Exact tetrahedral-template dualization produced no hexahedral cells."
                 )
+    return (
+        node_bank,
+        hexes,
+        output_regions,
+        parents,
+        integer_cells,
+        integer_blocks,
+        used_tetrahedral_template,
+    )
+
+
+def _generate_balanced_cut_hexes(
+    source: PiecewiseLinearComplex,
+    source_mesh: CellMesh,
+    cell_regions: ConvertibleToArray,
+    plan: BalancedCutGridPlan,
+    schedule: NativeHexGridSchedule,
+    source_geometry: CellGeometrySpec | None,
+    stored_vertices: Sequence[ExactPoint3] | None,
+    /,
+) -> BalancedCutHexConstruction:
+    """Generate, or with ``stored_vertices`` restore, one balanced cut-hex construction.
+
+    Restore adopts the stored node images as relocation evidence after the exact
+    trigger fires instead of replaying the optimizer.
+    """
+    (
+        source_geometry,
+        source_cells,
+        source_cell_ids,
+        region_rows,
+        source_validity,
+        edges,
+        faces,
+        exact_points,
+    ) = _require_balanced_cut_source_fill(
+        source, source_mesh, cell_regions, plan, schedule, source_geometry
+    )
+    edge_ids = np.asarray(source_mesh.entity_set(1).entity_ids, dtype=np.int64)
+    face_ids = np.asarray(source_mesh.entity_set(2).entity_ids, dtype=np.int64)
+    edge_lookup: dict[tuple[int, int], int] = {
+        _edge_key(int(edge[0]), int(edge[1])): row
+        for row, edge in enumerate(edges.tolist())
+    }
+    face_lookup: dict[tuple[int, int, int], int] = {
+        _face_key3((int(face[0]), int(face[1]), int(face[2]))): row
+        for row, face in enumerate(faces.tolist())
+    }
+    source_clipped_polyhedra = _clip_and_prove_balanced_source_coverage(
+        source_mesh,
+        source_cells,
+        source_cell_ids,
+        faces,
+        face_ids,
+        face_lookup,
+        edge_lookup,
+        edge_ids,
+        exact_points,
+        plan,
+    )
+    (
+        node_bank,
+        hexes,
+        output_regions,
+        parents,
+        integer_cells,
+        integer_blocks,
+        used_tetrahedral_template,
+    ) = _stage_balanced_cut_dual_topology(
+        source_clipped_polyhedra,
+        source_mesh,
+        source_cell_ids,
+        region_rows,
+        plan,
+        schedule,
+    )
     (
         mesh,
         geometry,

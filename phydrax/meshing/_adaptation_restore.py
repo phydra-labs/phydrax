@@ -49,11 +49,17 @@ from ._tetra_metric import TetraMetricEvidence, TetraMetricStatus
 if TYPE_CHECKING:
     from ..discretization._cell_geometry_transition_types import CellGeometryTransition
     from ..discretization._cell_mesh import CellMesh
+    from ..discretization.fem import (
+        FiniteElementHPEpoch,
+        FiniteElementHPRefinementResult,
+        FiniteElementTopologyTransfer,
+    )
     from ._adaptation import (
         MarkedMeshAdaptation,
         MeshAdaptationPolicy,
         MeshAdaptationResult,
         MeshAdaptationStatus,
+        PreparedMeshAdaptation,
     )
     from ._layer_core_root_geometry import ComputedLayerCoreRoot
     from ._lineage import MeshTransitionKind
@@ -222,63 +228,22 @@ def _evidence(
     )
 
 
-def restore_mixed_adaptation_result(
+def _replay_mixed_preparation(
     raw: MeshAdaptationResult,
-    /,
-    *,
     source: CellMeshingResult,
     target: CellMeshingResult,
     policy: MeshAdaptationPolicy,
     request: MarkedMeshAdaptation,
-    geometry_transition: CellGeometryTransition,
-    hierarchy: MixedAdaptationHierarchy,
-    expected_result_id: str,
-    computed_layer_root: ComputedLayerCoreRoot | None = None,
-) -> MeshAdaptationResult:
-    """Reconstruct actual retained owners and reprove their mathematical relations."""
+    computed_layer_root: ComputedLayerCoreRoot | None,
+    /,
+) -> tuple[MeshAdaptationPolicy, MarkedMeshAdaptation, PreparedMeshAdaptation]:
+    """Replay the mixed policy, hierarchy, lock and layer controls before proof."""
     from ._adaptation import (
-        _compliance,
-        _RouteOutcome,
         MarkedMeshAdaptation,
         MeshAdaptationPolicy,
-        MeshAdaptationResult,
-        MeshAdaptationRoute,
-        MeshAdaptationStatus,
         prepare_mesh_adaptation,
-        SourceBoundaryChartWitness,
-        SourceBoundaryFaceImageWitness,
-        transfer_cell_markers,
     )
-    from ._model_codec import _register_model_archive_types, _same_model_content
 
-    _register_model_archive_types()
-
-    if not isinstance(raw, MeshAdaptationResult) or not isinstance(
-        request, MarkedMeshAdaptation
-    ):
-        raise TypeError(
-            "Mixed restoration requires the retained result and marked request."
-        )
-    if (
-        not isinstance(expected_result_id, str)
-        or not expected_result_id
-        or raw.result_id != expected_result_id
-    ):
-        raise ValueError(
-            "Mixed restoration requires the trusted expected result identity."
-        )
-    if (
-        policy.route is not MeshAdaptationRoute.NATIVE_MIXED
-        or raw.route is not policy.route
-    ):
-        raise ValueError("Stored result is not a native mixed adaptation.")
-    if (
-        raw.source.result_id != source.result_id
-        or raw.target.result_id != target.result_id
-        or not _same_model_content(raw.source, source)
-        or not _same_model_content(raw.target, target)
-    ):
-        raise ValueError("Stored mixed result names different accepted endpoints.")
     policy_copy = MeshAdaptationPolicy(
         policy.route,
         protected_scopes=policy.protected_scopes,
@@ -354,44 +319,31 @@ def restore_mixed_adaptation_result(
         raise ValueError(
             "Stored mixed request was prepared under different source authority."
         )
-    restored_hierarchy = _hierarchy(hierarchy)
-    if (
-        restored_hierarchy is None
-        or not isinstance(raw.hierarchy, MixedAdaptationHierarchy)
-        or raw.hierarchy.hierarchy_id != restored_hierarchy.hierarchy_id
-        or not _same_model_content(raw.hierarchy, restored_hierarchy)
-    ):
-        raise ValueError("Stored mixed result hierarchy differs from supplied hierarchy.")
-    if raw.lineage is None or raw.stencil is None or raw.transition is None:
-        raise ValueError("Stored accepted mixed transition lacks lineage or stencil.")
-    lineage = _lineage(raw.lineage)
-    stencil = _stencil(raw.stencil)
-    if (
-        raw.transition.vertex_stencil is None
-        or raw.transition.lineage.lineage_id != lineage.lineage_id
-        or raw.transition.vertex_stencil.stencil_id != stencil.stencil_id
-        or not _same_model_content(raw.transition.lineage, lineage)
-        or not _same_model_content(raw.transition.vertex_stencil, stencil)
-        or raw.transition.geometry_transition is None
-        or not _same_model_content(
-            raw.transition.geometry_transition, geometry_transition
-        )
-    ):
-        raise ValueError("Stored mixed transition has inconsistent lineage or stencil.")
-    cell_transfer = validate_mixed_restoration(
-        source=source,
-        target=target,
-        geometry_transition=geometry_transition,
-        hierarchy=restored_hierarchy,
-        request=request_copy,
-        lineage=lineage,
-        stencil=stencil,
-        constraints=prepared.constraints,
+    return policy_copy, request_copy, prepared
+
+
+def _require_restored_mixed_organization(
+    source: CellMeshingResult,
+    target: CellMeshingResult,
+    policy: MeshAdaptationPolicy,
+    lineage: MeshLineage,
+    stencil: VertexInterpolationStencil,
+    geometry_transition: CellGeometryTransition,
+    computed_layer_root: ComputedLayerCoreRoot | None,
+    /,
+) -> None:
+    """Replay source-owned material markers and geometry association semantics."""
+    from ._adaptation import (
+        SourceBoundaryChartWitness,
+        SourceBoundaryFaceImageWitness,
+        transfer_cell_markers,
     )
+    from ._model_codec import _same_model_content
+
     markers = transfer_cell_markers(source.mesh, source.attributes, lineage, target.mesh)
     if not _same_model_content(markers, target.attributes):
         raise ValueError("Mixed target material markers differ from source lineage.")
-    association_transfer = policy_copy.association_transfer
+    association_transfer = policy.association_transfer
     if association_transfer is not None and source.associations:
         from ._layer_core_association_transfer import _semantic_rows
 
@@ -451,12 +403,26 @@ def restore_mixed_adaptation_result(
         raise ValueError(
             "Mixed target has associations without source transfer authority."
         )
-    if raw.cell_content_transfer is None or not _same_model_content(
-        cell_transfer, raw.cell_content_transfer
-    ):
-        raise ValueError(
-            "Stored mixed cell-content action differs from its exact partition."
-        )
+
+
+def _replay_mixed_transition(
+    raw: MeshAdaptationResult,
+    source: CellMeshingResult,
+    target: CellMeshingResult,
+    geometry_transition: CellGeometryTransition,
+    stored: CellMeshTransition,
+    request_copy: MarkedMeshAdaptation,
+    restored_hierarchy: MixedAdaptationHierarchy,
+    lineage: MeshLineage,
+    stencil: VertexInterpolationStencil,
+    /,
+) -> tuple[
+    MixedAdaptationEvidence, CellMeshTransition, FiniteElementTopologyTransfer | None
+]:
+    """Rebuild transition kind, exact stencil action and published status evidence."""
+    from ._adaptation import MeshAdaptationStatus
+    from ._model_codec import _same_model_content
+
     if not isinstance(raw.evidence, MixedAdaptationEvidence):
         raise TypeError("Stored mixed adaptation lacks its evidence.")
     evidence = _evidence(raw.evidence, request_copy, restored_hierarchy, lineage)
@@ -483,15 +449,12 @@ def restore_mixed_adaptation_result(
     )
     if (
         not (has_refinement or has_coarsening)
-        or raw.transition.transition_kind is not expected_kind
+        or stored.transition_kind is not expected_kind
     ):
         raise ValueError(
             "Stored mixed transition kind differs from its exact cell lineage."
         )
-    if (
-        raw.transition.volume_material_chain is not None
-        or raw.transition.material_reference is not None
-    ):
+    if stored.volume_material_chain is not None or stored.material_reference is not None:
         raise ValueError(
             "Mixed restoration requires independently reconstructed material transition authority."
         )
@@ -500,11 +463,11 @@ def restore_mixed_adaptation_result(
         source.mesh.topology_id,
         target,
         lineage,
-        raw.transition.transition_kind,
+        stored.transition_kind,
         vertex_stencil=stencil,
         geometry_transition=geometry_transition,
     )
-    if transition.transition_id != raw.transition.transition_id:
+    if transition.transition_id != stored.transition_id:
         raise ValueError("Stored mixed transition identity changed.")
     transfer = None
     if stencil.preserves_constants and np.all(np.any(np.asarray(stencil.valid), axis=1)):
@@ -528,6 +491,123 @@ def restore_mixed_adaptation_result(
         transfer is not None and not _same_model_content(transfer, raw.transfer)
     ):
         raise ValueError("Stored finite-element transfer differs from its exact stencil.")
+    return evidence, transition, transfer
+
+
+def restore_mixed_adaptation_result(
+    raw: MeshAdaptationResult,
+    /,
+    *,
+    source: CellMeshingResult,
+    target: CellMeshingResult,
+    policy: MeshAdaptationPolicy,
+    request: MarkedMeshAdaptation,
+    geometry_transition: CellGeometryTransition,
+    hierarchy: MixedAdaptationHierarchy,
+    expected_result_id: str,
+    computed_layer_root: ComputedLayerCoreRoot | None = None,
+) -> MeshAdaptationResult:
+    """Reconstruct actual retained owners and reprove their mathematical relations."""
+    from ._adaptation import (
+        _compliance,
+        _RouteOutcome,
+        MarkedMeshAdaptation,
+        MeshAdaptationResult,
+        MeshAdaptationRoute,
+    )
+    from ._model_codec import _register_model_archive_types, _same_model_content
+
+    _register_model_archive_types()
+
+    if not isinstance(raw, MeshAdaptationResult) or not isinstance(
+        request, MarkedMeshAdaptation
+    ):
+        raise TypeError(
+            "Mixed restoration requires the retained result and marked request."
+        )
+    if (
+        not isinstance(expected_result_id, str)
+        or not expected_result_id
+        or raw.result_id != expected_result_id
+    ):
+        raise ValueError(
+            "Mixed restoration requires the trusted expected result identity."
+        )
+    if (
+        policy.route is not MeshAdaptationRoute.NATIVE_MIXED
+        or raw.route is not policy.route
+    ):
+        raise ValueError("Stored result is not a native mixed adaptation.")
+    if (
+        raw.source.result_id != source.result_id
+        or raw.target.result_id != target.result_id
+        or not _same_model_content(raw.source, source)
+        or not _same_model_content(raw.target, target)
+    ):
+        raise ValueError("Stored mixed result names different accepted endpoints.")
+    policy_copy, request_copy, prepared = _replay_mixed_preparation(
+        raw, source, target, policy, request, computed_layer_root
+    )
+    restored_hierarchy = _hierarchy(hierarchy)
+    if (
+        restored_hierarchy is None
+        or not isinstance(raw.hierarchy, MixedAdaptationHierarchy)
+        or raw.hierarchy.hierarchy_id != restored_hierarchy.hierarchy_id
+        or not _same_model_content(raw.hierarchy, restored_hierarchy)
+    ):
+        raise ValueError("Stored mixed result hierarchy differs from supplied hierarchy.")
+    if raw.lineage is None or raw.stencil is None or raw.transition is None:
+        raise ValueError("Stored accepted mixed transition lacks lineage or stencil.")
+    lineage = _lineage(raw.lineage)
+    stencil = _stencil(raw.stencil)
+    if (
+        raw.transition.vertex_stencil is None
+        or raw.transition.lineage.lineage_id != lineage.lineage_id
+        or raw.transition.vertex_stencil.stencil_id != stencil.stencil_id
+        or not _same_model_content(raw.transition.lineage, lineage)
+        or not _same_model_content(raw.transition.vertex_stencil, stencil)
+        or raw.transition.geometry_transition is None
+        or not _same_model_content(
+            raw.transition.geometry_transition, geometry_transition
+        )
+    ):
+        raise ValueError("Stored mixed transition has inconsistent lineage or stencil.")
+    cell_transfer = validate_mixed_restoration(
+        source=source,
+        target=target,
+        geometry_transition=geometry_transition,
+        hierarchy=restored_hierarchy,
+        request=request_copy,
+        lineage=lineage,
+        stencil=stencil,
+        constraints=prepared.constraints,
+    )
+    _require_restored_mixed_organization(
+        source,
+        target,
+        policy_copy,
+        lineage,
+        stencil,
+        geometry_transition,
+        computed_layer_root,
+    )
+    if raw.cell_content_transfer is None or not _same_model_content(
+        cell_transfer, raw.cell_content_transfer
+    ):
+        raise ValueError(
+            "Stored mixed cell-content action differs from its exact partition."
+        )
+    evidence, transition, transfer = _replay_mixed_transition(
+        raw,
+        source,
+        target,
+        geometry_transition,
+        raw.transition,
+        request_copy,
+        restored_hierarchy,
+        lineage,
+        stencil,
+    )
     if (
         raw.metric is not None
         or raw.conservative_remap is not None
@@ -1347,15 +1427,66 @@ def _restored_material_transition(
     return VolumeMaterialChain.revalidate(chain, maps), None
 
 
-def _restore_hp_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptationResult:
-    """Replay the retained source forest and marked request before accepting an HP result."""
+def _replay_hp_refinement(
+    source_epoch: FiniteElementHPEpoch,
+    request: MarkedMeshAdaptation,
+    /,
+) -> tuple[
+    FiniteElementHPRefinementResult | None,
+    MeshAdaptationStatus,
+    MeshTransitionKind | None,
+]:
+    """Replay balanced refinement or complete sibling coarsening from the marked forest."""
     from ..discretization.fem import (
         balanced_hp_refinement_ids,
         coarsen_tensor_hp_cells,
         refine_tensor_hp_cells,
     )
+    from ._adaptation import _complete_hp_parents, MeshAdaptationStatus
+    from ._lineage import MeshTransitionKind
+
+    refine = np.asarray(request.refine_cell_ids, dtype=np.int64)
+    coarsen = np.asarray(request.coarsen_cell_ids, dtype=np.int64)
+    if refine.size and coarsen.size:
+        raise ValueError("Stored HP request mixes refinement and coarsening.")
+    if refine.size:
+        closed, _ = balanced_hp_refinement_ids(
+            source_epoch.topology, source_epoch.interfaces, refine
+        )
+        refinement = refine_tensor_hp_cells(
+            source_epoch.topology, source_epoch.geometry, closed
+        )
+        status, kind = MeshAdaptationStatus.COMPLETE, MeshTransitionKind.REFINE
+    else:
+        parents = _complete_hp_parents(source_epoch, coarsen)
+        refinement = (
+            coarsen_tensor_hp_cells(source_epoch.topology, source_epoch.geometry, parents)
+            if parents.size
+            else None
+        )
+        if refinement is None:
+            status = (
+                MeshAdaptationStatus.PARTIAL
+                if coarsen.size
+                else MeshAdaptationStatus.UNCHANGED
+            )
+            kind = None
+        else:
+            covered = np.asarray(refinement.lineage.source_slots)[
+                np.asarray(refinement.lineage.relation_mask("coarsening"), dtype=np.bool_)
+            ]
+            status = (
+                MeshAdaptationStatus.PARTIAL
+                if covered.size != coarsen.size
+                else MeshAdaptationStatus.COMPLETE
+            )
+            kind = MeshTransitionKind.COARSEN
+    return refinement, status, kind
+
+
+def _restore_hp_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptationResult:
+    """Replay the retained source forest and marked request before accepting an HP result."""
     from ._adaptation import (
-        _complete_hp_parents,
         _compliance,
         _prepare_hp_adaptation_epoch,
         _require_hp_source_binding,
@@ -1364,10 +1495,8 @@ def _restore_hp_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptatio
         HPAdaptationEvidence,
         MarkedMeshAdaptation,
         MeshAdaptationResult,
-        MeshAdaptationStatus,
         project_hp_lineage,
     )
-    from ._lineage import MeshTransitionKind
     from ._model_codec import _same_model_content, restore_model_archive_value
     from ._periodic import PeriodicRefinementEdgeLock
     from ._result import CellMeshingResult
@@ -1419,42 +1548,7 @@ def _restore_hp_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptatio
         raise ValueError(
             "Stored HP adaptation has inconsistent source or foreign evidence."
         )
-    refine = np.asarray(request.refine_cell_ids, dtype=np.int64)
-    coarsen = np.asarray(request.coarsen_cell_ids, dtype=np.int64)
-    if refine.size and coarsen.size:
-        raise ValueError("Stored HP request mixes refinement and coarsening.")
-    if refine.size:
-        closed, _ = balanced_hp_refinement_ids(
-            source_epoch.topology, source_epoch.interfaces, refine
-        )
-        refinement = refine_tensor_hp_cells(
-            source_epoch.topology, source_epoch.geometry, closed
-        )
-        status, kind = MeshAdaptationStatus.COMPLETE, MeshTransitionKind.REFINE
-    else:
-        parents = _complete_hp_parents(source_epoch, coarsen)
-        refinement = (
-            coarsen_tensor_hp_cells(source_epoch.topology, source_epoch.geometry, parents)
-            if parents.size
-            else None
-        )
-        if refinement is None:
-            status = (
-                MeshAdaptationStatus.PARTIAL
-                if coarsen.size
-                else MeshAdaptationStatus.UNCHANGED
-            )
-            kind = None
-        else:
-            covered = np.asarray(refinement.lineage.source_slots)[
-                np.asarray(refinement.lineage.relation_mask("coarsening"), dtype=np.bool_)
-            ]
-            status = (
-                MeshAdaptationStatus.PARTIAL
-                if covered.size != coarsen.size
-                else MeshAdaptationStatus.COMPLETE
-            )
-            kind = MeshTransitionKind.COARSEN
+    refinement, status, kind = _replay_hp_refinement(source_epoch, request)
     if (refinement is None) != (stored_evidence.refinement is None) or (
         refinement is not None
         and not _same_model_content(refinement, stored_evidence.refinement)
@@ -1556,152 +1650,123 @@ def _restore_hp_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptatio
     return rebuilt
 
 
-def restore_route_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptationResult:
-    """Restore one native or device bisection or metric adaptation from its fields.
-
-    Both endpoints are recertified. Lineage, stencil, geometry and mesh
-    transition, P1 transfer, target metric, hierarchy, and compliance are rebuilt
-    by their owners and bound to the endpoints. Change, status, and transition
-    kind are decided exactly from the evidence counts and status. Floating-point
-    evidence is hashed as stored. The request and policy are not retained, so
-    the prepared identity is hashed as stored and bound by the result identity.
-    """
+def _restore_changed_route_transition(
+    raw: MeshAdaptationResult,
+    source: CellMeshingResult,
+    evidence: _RouteEvidence,
+    kind: MeshTransitionKind,
+    conservative: bool,
+    /,
+) -> tuple[
+    CellMeshingResult,
+    CellMeshTransition,
+    MeshLineage,
+    VertexInterpolationStencil,
+    FiniteElementTopologyTransfer | None,
+]:
+    """Restore the changed endpoint, exact transition, and its P1 transfer."""
     from ..discretization._cell_geometry_transition_types import CellGeometryTransition
-    from ._adaptation import (
-        _compliance,
-        _native_vertex_transfer,
-        _RouteOutcome,
-        _StoredAdaptationBinding,
-        MeshAdaptationResult,
-    )
-    from ._model_codec import (
-        _register_model_archive_types,
-        _same_model_content,
-        restore_model_archive_value,
-    )
+    from ._adaptation import _native_vertex_transfer
+    from ._model_codec import _same_model_content, restore_model_archive_value
     from ._result import CellMeshingResult
 
-    _register_model_archive_types()
-    if type(raw) is not MeshAdaptationResult:
-        raise TypeError("Route restoration requires a stored MeshAdaptationResult.")
-    route = raw.route
-    if route.value == "hp":
-        return _restore_hp_adaptation_result(raw)
-    if route.value not in _ROUTE_EVIDENCE:
-        raise ValueError(
-            f"Stored {route.value} adaptation has no canonical restore owner."
-        )
-    if not isinstance(raw.prepared_id, str) or not raw.prepared_id:
-        raise ValueError("Stored adaptation lost its prepared identity.")
-    if raw.elapsed_seconds is not None:
-        raise ValueError("Model archives do not persist adaptation wall time.")
-    if raw.cell_content_transfer is not None or (
-        raw.surface_chart_witness is not None
-        and type(raw.evidence) is not SurfaceMetricOutcome
+    target = CellMeshingResult.from_stored_fields(raw.target)
+    stored = raw.transition
+    if raw.lineage is None or stored is None:
+        raise ValueError("Stored adaptation transition lacks its lineage.")
+    if raw.stencil is None:
+        raise ValueError("Stored adaptation transition lacks its stencil.")
+    lineage = _lineage(raw.lineage)
+    _require_endpoint_lineage(source.mesh, lineage, target.mesh)
+    stencil = _stencil(raw.stencil)
+    if (
+        stencil.source_entity_set_id != source.mesh.entity_set(0).entity_set_id
+        or stencil.target_entity_set_id != target.mesh.entity_set(0).entity_set_id
+        or stored.vertex_stencil is None
+        or not _same_model_content(stored.vertex_stencil, stencil)
+        or not _same_model_content(stored.lineage, lineage)
     ):
-        raise ValueError("Stored adaptation retains evidence foreign to its route.")
-    evidence = _route_evidence(raw.evidence, route.value)
-    changed, status, kind, conservative = _route_decision(evidence)
-    if raw.status is not status:
-        raise ValueError("Stored adaptation status differs from its exact evidence.")
-    source = CellMeshingResult.from_stored_fields(raw.source)
-    transition = lineage = stencil = transfer = metric = remap = None
-    if not changed:
+        raise ValueError("Stored adaptation transition has inconsistent lineage.")
+    geometry_transition = None
+    if stored.geometry_transition is not None:
+        geometry_transition = restore_model_archive_value(stored.geometry_transition)
         if (
-            raw.target.result_id != raw.source.result_id
-            or not _same_model_content(raw.target, raw.source)
-            or raw.transition is not None
-            or raw.lineage is not None
-            or raw.stencil is not None
-            or raw.transfer is not None
-            or raw.metric is not None
-            or raw.surface_chart_witness is not None
-            or raw.conservative_remap is not None
+            type(geometry_transition) is not CellGeometryTransition
+            or not _same_model_content(geometry_transition.source_mesh, source.mesh)
+            or not _same_model_content(
+                geometry_transition.source_geometry, source.geometry
+            )
+            or not _same_model_content(geometry_transition.target_mesh, target.mesh)
+            or not _same_model_content(
+                geometry_transition.target_geometry, target.geometry
+            )
         ):
             raise ValueError(
-                "A source-preserving adaptation retains no transition, transfer, or metric."
+                "Stored geometry transition does not bind the adaptation endpoints."
             )
-        target = source
-    else:
-        target = CellMeshingResult.from_stored_fields(raw.target)
-        stored = raw.transition
-        if raw.lineage is None or stored is None:
-            raise ValueError("Stored adaptation transition lacks its lineage.")
-        if raw.stencil is None:
-            raise ValueError("Stored adaptation transition lacks its stencil.")
-        lineage = _lineage(raw.lineage)
-        _require_endpoint_lineage(source.mesh, lineage, target.mesh)
-        stencil = _stencil(raw.stencil)
-        if (
-            stencil.source_entity_set_id != source.mesh.entity_set(0).entity_set_id
-            or stencil.target_entity_set_id != target.mesh.entity_set(0).entity_set_id
-            or stored.vertex_stencil is None
-            or not _same_model_content(stored.vertex_stencil, stencil)
-            or not _same_model_content(stored.lineage, lineage)
-        ):
-            raise ValueError("Stored adaptation transition has inconsistent lineage.")
-        geometry_transition = None
-        if stored.geometry_transition is not None:
-            geometry_transition = restore_model_archive_value(stored.geometry_transition)
-            if (
-                type(geometry_transition) is not CellGeometryTransition
-                or not _same_model_content(geometry_transition.source_mesh, source.mesh)
-                or not _same_model_content(
-                    geometry_transition.source_geometry, source.geometry
-                )
-                or not _same_model_content(geometry_transition.target_mesh, target.mesh)
-                or not _same_model_content(
-                    geometry_transition.target_geometry, target.geometry
-                )
-            ):
-                raise ValueError(
-                    "Stored geometry transition does not bind the adaptation endpoints."
-                )
-        material_chain = material_reference = None
-        if (
-            stored.volume_material_chain is not None
-            or stored.material_reference is not None
-        ):
-            material_chain, material_reference = _restored_material_transition(
-                stored, source, target, geometry_transition
-            )
-        transition = CellMeshTransition(
-            source.mesh.mesh_id,
-            source.mesh.topology_id,
-            target,
-            lineage,
-            kind,
-            vertex_stencil=stencil,
-            geometry_transition=geometry_transition,
-            volume_material_chain=material_chain,
-            material_reference=material_reference,
+    material_chain = material_reference = None
+    if stored.volume_material_chain is not None or stored.material_reference is not None:
+        material_chain, material_reference = _restored_material_transition(
+            stored, source, target, geometry_transition
         )
-        if transition.transition_id != stored.transition_id:
-            raise ValueError("Stored adaptation transition identity changed.")
-        # Republished polyhedral regeneration and exact surface projections bind
-        # only constant-preserving transfer; other native routes claim linear
-        # preservation.
-        linear_transfer = not (
-            type(evidence) is PolyhedralAdaptationEvidence
-            and evidence.operation is PolyhedralAdaptationOperation.REGENERATE
-            and bool(source.attributes or source.associations)
-        ) and not (
-            type(evidence) is SurfaceMetricOutcome
-            and evidence.geometry.relation
-            is SurfaceMetricGeometryRelation.EXACT_PROJECTION
-        )
-        transfer = _native_vertex_transfer(
-            source.mesh,
-            target.mesh,
-            lineage,
-            stencil,
-            conservative=conservative,
-            linear_transfer=linear_transfer,
-        )
-        if (transfer is None) != (raw.transfer is None) or (
-            transfer is not None and not _same_model_content(transfer, raw.transfer)
-        ):
-            raise ValueError("Stored adaptation transfer differs from its exact stencil.")
+    transition = CellMeshTransition(
+        source.mesh.mesh_id,
+        source.mesh.topology_id,
+        target,
+        lineage,
+        kind,
+        vertex_stencil=stencil,
+        geometry_transition=geometry_transition,
+        volume_material_chain=material_chain,
+        material_reference=material_reference,
+    )
+    if transition.transition_id != stored.transition_id:
+        raise ValueError("Stored adaptation transition identity changed.")
+    # Republished polyhedral regeneration and exact surface projections bind
+    # only constant-preserving transfer; other native routes claim linear
+    # preservation.
+    linear_transfer = not (
+        type(evidence) is PolyhedralAdaptationEvidence
+        and evidence.operation is PolyhedralAdaptationOperation.REGENERATE
+        and bool(source.attributes or source.associations)
+    ) and not (
+        type(evidence) is SurfaceMetricOutcome
+        and evidence.geometry.relation is SurfaceMetricGeometryRelation.EXACT_PROJECTION
+    )
+    transfer = _native_vertex_transfer(
+        source.mesh,
+        target.mesh,
+        lineage,
+        stencil,
+        conservative=conservative,
+        linear_transfer=linear_transfer,
+    )
+    if (transfer is None) != (raw.transfer is None) or (
+        transfer is not None and not _same_model_content(transfer, raw.transfer)
+    ):
+        raise ValueError("Stored adaptation transfer differs from its exact stencil.")
+    return target, transition, lineage, stencil, transfer
+
+
+def _restore_adaptation_route_evidence(
+    raw: MeshAdaptationResult,
+    source: CellMeshingResult,
+    target: CellMeshingResult,
+    lineage: MeshLineage | None,
+    evidence: _RouteEvidence,
+    changed: bool,
+    /,
+) -> tuple[
+    _RouteEvidence,
+    BisectionHierarchy | PolyhedralAdaptationHierarchy | None,
+    MeshMetricField | None,
+    Any,
+    Any,
+]:
+    """Rebuild exactly the metric, hierarchy, remap or chart witness for the route."""
+    from ._model_codec import _same_model_content
+
+    metric = remap = None
     surface_chart_witness = None
     if type(evidence) is BisectionEvidence:
         if type(raw.hierarchy) is not BisectionHierarchy or raw.metric is not None:
@@ -1771,6 +1836,78 @@ def restore_route_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptat
         hierarchy = None
         if raw.metric is not None:
             metric = _target_metric(raw.metric, target.mesh)
+    return evidence, hierarchy, metric, remap, surface_chart_witness
+
+
+def restore_route_adaptation_result(raw: MeshAdaptationResult, /) -> MeshAdaptationResult:
+    """Restore one native or device bisection or metric adaptation from its fields.
+
+    Both endpoints are recertified. Lineage, stencil, geometry and mesh
+    transition, P1 transfer, target metric, hierarchy, and compliance are rebuilt
+    by their owners and bound to the endpoints. Change, status, and transition
+    kind are decided exactly from the evidence counts and status. Floating-point
+    evidence is hashed as stored. The request and policy are not retained, so
+    the prepared identity is hashed as stored and bound by the result identity.
+    """
+    from ._adaptation import (
+        _compliance,
+        _RouteOutcome,
+        _StoredAdaptationBinding,
+        MeshAdaptationResult,
+    )
+    from ._model_codec import _register_model_archive_types, _same_model_content
+    from ._result import CellMeshingResult
+
+    _register_model_archive_types()
+    if type(raw) is not MeshAdaptationResult:
+        raise TypeError("Route restoration requires a stored MeshAdaptationResult.")
+    route = raw.route
+    if route.value == "hp":
+        return _restore_hp_adaptation_result(raw)
+    if route.value not in _ROUTE_EVIDENCE:
+        raise ValueError(
+            f"Stored {route.value} adaptation has no canonical restore owner."
+        )
+    if not isinstance(raw.prepared_id, str) or not raw.prepared_id:
+        raise ValueError("Stored adaptation lost its prepared identity.")
+    if raw.elapsed_seconds is not None:
+        raise ValueError("Model archives do not persist adaptation wall time.")
+    if raw.cell_content_transfer is not None or (
+        raw.surface_chart_witness is not None
+        and type(raw.evidence) is not SurfaceMetricOutcome
+    ):
+        raise ValueError("Stored adaptation retains evidence foreign to its route.")
+    evidence = _route_evidence(raw.evidence, route.value)
+    changed, status, kind, conservative = _route_decision(evidence)
+    if raw.status is not status:
+        raise ValueError("Stored adaptation status differs from its exact evidence.")
+    source = CellMeshingResult.from_stored_fields(raw.source)
+    transition = lineage = stencil = transfer = None
+    if not changed:
+        if (
+            raw.target.result_id != raw.source.result_id
+            or not _same_model_content(raw.target, raw.source)
+            or raw.transition is not None
+            or raw.lineage is not None
+            or raw.stencil is not None
+            or raw.transfer is not None
+            or raw.metric is not None
+            or raw.surface_chart_witness is not None
+            or raw.conservative_remap is not None
+        ):
+            raise ValueError(
+                "A source-preserving adaptation retains no transition, transfer, or metric."
+            )
+        target = source
+    else:
+        target, transition, lineage, stencil, transfer = (
+            _restore_changed_route_transition(raw, source, evidence, kind, conservative)
+        )
+    evidence, hierarchy, metric, remap, surface_chart_witness = (
+        _restore_adaptation_route_evidence(
+            raw, source, target, lineage, evidence, changed
+        )
+    )
     distribution = None
     if raw.distribution is not None:
         if lineage is None:

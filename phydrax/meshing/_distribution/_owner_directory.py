@@ -489,6 +489,317 @@ def _owner_directory_lookup(
     return local_owners
 
 
+def _owner_directory_authority_id(
+    directory_id: str, source_authority_id: str | None, /
+) -> str:
+    return canonical_fingerprint(
+        {
+            "kind": "sharded-owner-directory-authority",
+            "directory": directory_id,
+            "source_authority": source_authority_id,
+        }
+    )
+
+
+def _require_directory_shard_rebinding(
+    previous: ShardedOwnerDirectoryWitness,
+    execution_group: ExecutionGroup,
+    rank_: int,
+    parts: int,
+    manifest: str,
+    entry_id: str,
+    axis: str,
+    /,
+    *,
+    source_map_id_value: str | None,
+    source_context_id_value: str | None,
+    authority_id_value: str | None,
+    source_point_ids: ArrayLike,
+    source_owner_ranks: ArrayLike,
+    source_owned: ArrayLike,
+    cell_ids: ArrayLike,
+    cell_owner_ranks: ArrayLike,
+    vertex_ids: ArrayLike,
+    vertex_owner_ranks: ArrayLike,
+) -> str:
+    """Revalidate the exact local reuse operands and agree on the new authority ID."""
+    local_error = None
+    if type(previous) is not ShardedOwnerDirectoryWitness:
+        local_error = "Authority rebinding requires a canonical owner witness."
+    elif (
+        previous.group_id != execution_group.spec.group_id
+        or previous.rank != rank_
+        or previous.part_count != parts
+        or previous.source_manifest_id != manifest
+        or previous.directory_entry_id != entry_id
+        or previous.local_source_map_id != source_map_id_value
+        or previous.local_source_context_id != source_context_id_value
+        or (
+            previous.source_authority_id is not None
+            and previous.source_authority_id != authority_id_value
+        )
+    ):
+        local_error = (
+            "Authority rebinding changed the accepted group, shard, or source binding."
+        )
+    if local_error is None:
+        try:
+            previous._require_stored()
+        except Exception as error:
+            local_error = str(error)
+    if local_error is None and (
+        not np.array_equal(
+            np.asarray(source_point_ids, dtype=np.int64),
+            np.asarray(previous.local_source_point_ids, dtype=np.int64),
+        )
+        or not np.array_equal(
+            np.asarray(source_owner_ranks, dtype=np.int32),
+            np.asarray(previous.local_source_owner_ranks, dtype=np.int32),
+        )
+        or not np.array_equal(
+            np.asarray(source_owned, dtype=np.bool_),
+            np.asarray(previous.local_source_owned, dtype=np.bool_),
+        )
+        or not np.array_equal(
+            np.asarray(cell_ids, dtype=np.int64),
+            np.asarray(previous.local_cell_ids, dtype=np.int64),
+        )
+        or not np.array_equal(
+            np.asarray(cell_owner_ranks, dtype=np.int32),
+            np.asarray(previous.local_cell_owner_ranks, dtype=np.int32),
+        )
+        or not np.array_equal(
+            np.asarray(vertex_ids, dtype=np.int64),
+            np.asarray(previous.local_vertex_ids, dtype=np.int64),
+        )
+        or not np.array_equal(
+            np.asarray(vertex_owner_ranks, dtype=np.int32),
+            np.asarray(previous.local_vertex_owner_ranks, dtype=np.int32),
+        )
+    ):
+        local_error = "Authority rebinding changed an accepted owner-local shard."
+    _owner_group_fail_if_any(
+        local_error, execution_group, axis, "owner-directory shard reuse"
+    )
+    authority_id = _owner_directory_authority_id(
+        previous.directory_id, authority_id_value
+    )
+    authority_records = _owner_group_allgather(
+        np.frombuffer(bytes.fromhex(authority_id), dtype=np.uint8),
+        execution_group,
+        axis,
+    )
+    local_error = (
+        None
+        if all(
+            np.asarray(record, dtype=np.uint8).tobytes().hex() == authority_id
+            for record in authority_records
+        )
+        else "Owner-directory ranks supplied different source authorities."
+    )
+    _owner_group_fail_if_any(
+        local_error, execution_group, axis, "owner-directory authority identity"
+    )
+    return authority_id
+
+
+def _admit_owner_directory_banks(
+    source_point_ids: ArrayLike,
+    source_owner_ranks: ArrayLike,
+    source_owned: ArrayLike,
+    cell_ids: ArrayLike,
+    cell_owner_ranks: ArrayLike,
+    vertex_ids: ArrayLike,
+    vertex_owner_ranks: ArrayLike,
+    rank_: int,
+    parts: int,
+    execution_group: ExecutionGroup,
+    axis: str,
+    /,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Admit source point, cell and vertex ID/owner rows on every rank."""
+    local_error = None
+
+    def normalize_bank(
+        name: str, identifiers: ArrayLike, owners: ArrayLike
+    ) -> tuple[np.ndarray, np.ndarray]:
+        raw_ids = np.asarray(identifiers)
+        raw_owners = np.asarray(owners)
+        if (
+            raw_ids.ndim != 1
+            or raw_ids.dtype.kind not in "iu"
+            or raw_owners.shape != raw_ids.shape
+            or raw_owners.dtype.kind not in "iu"
+            or np.any(raw_ids < 0)
+            or (
+                raw_ids.dtype.kind == "u"
+                and raw_ids.size
+                and int(np.max(raw_ids)) > np.iinfo(np.int64).max
+            )
+            or np.any(raw_owners < 0)
+            or np.any(raw_owners >= parts)
+            or np.unique(raw_ids).size != raw_ids.size
+        ):
+            raise ValueError(f"{name} IDs/owners are malformed or duplicated.")
+        return (
+            raw_ids.astype(np.int64, copy=False),
+            raw_owners.astype(np.int32, copy=False),
+        )
+
+    try:
+        source_ids, source_owners = normalize_bank(
+            "Source point", source_point_ids, source_owner_ranks
+        )
+        source_owned = np.asarray(source_owned)
+        if (
+            source_owned.shape != source_ids.shape
+            or source_owned.dtype != np.bool_
+            or not np.array_equal(source_owned, source_owners == rank_)
+        ):
+            raise ValueError("Source point ownership flags disagree with rank.")
+        cells, cell_owners = normalize_bank("Cell", cell_ids, cell_owner_ranks)
+        vertices, vertex_owners = normalize_bank("Vertex", vertex_ids, vertex_owner_ranks)
+    except Exception as error:
+        local_error = str(error)
+        source_ids = np.zeros((0,), dtype=np.int64)
+        source_owners = np.zeros((0,), dtype=np.int32)
+        source_owned = np.zeros((0,), dtype=np.bool_)
+        cells = np.zeros((0,), dtype=np.int64)
+        cell_owners = np.zeros((0,), dtype=np.int32)
+        vertices = np.zeros((0,), dtype=np.int64)
+        vertex_owners = np.zeros((0,), dtype=np.int32)
+    _owner_group_fail_if_any(
+        local_error, execution_group, axis, "owner directory local input"
+    )
+    if local_error is not None:
+        raise ValueError(local_error)
+    return (
+        source_ids,
+        source_owners,
+        source_owned,
+        cells,
+        cell_owners,
+        vertices,
+        vertex_owners,
+    )
+
+
+_OwnerDirectoryShard = tuple[
+    np.ndarray, np.ndarray, str, int, tuple[tuple[int, str, int, str], ...]
+]
+
+
+def _build_verified_owner_shards(
+    source_ids: np.ndarray,
+    source_owners: np.ndarray,
+    source_owned: np.ndarray,
+    cells: np.ndarray,
+    cell_owners: np.ndarray,
+    vertices: np.ndarray,
+    vertex_owners: np.ndarray,
+    rank_: int,
+    parts: int,
+    execution_group: ExecutionGroup,
+    axis: str,
+    manifest: str,
+    entry_id: str,
+    source_map_id_value: str | None,
+    source_context_id_value: str | None,
+    /,
+) -> tuple[_OwnerDirectoryShard, _OwnerDirectoryShard, _OwnerDirectoryShard]:
+    """Build each namespace shard and prove that resident IDs resolve to their owners."""
+    manifest_record = np.frombuffer(
+        bytes.fromhex(
+            canonical_fingerprint(
+                {
+                    "source_manifest": manifest,
+                    "directory_entry": entry_id,
+                    "group": execution_group.spec.group_id,
+                    "parts": parts,
+                }
+            )
+        ),
+        dtype=np.uint8,
+    )
+    manifest_records = _owner_group_allgather(manifest_record, execution_group, axis)
+    if np.any(manifest_records != manifest_records[0]):
+        raise ValueError("Owner ranks supplied different source/directory identities.")
+
+    source_shard = _build_sharded_owner_directory(
+        source_ids[source_owned],
+        rank_,
+        parts,
+        execution_group,
+        axis,
+        manifest,
+        "source-points",
+        owner_evidence=(source_map_id_value, source_context_id_value),
+    )
+    cell_shard = _build_sharded_owner_directory(
+        cells[cell_owners == rank_],
+        rank_,
+        parts,
+        execution_group,
+        axis,
+        manifest,
+        "mesh-cells",
+    )
+    vertex_shard = _build_sharded_owner_directory(
+        vertices[vertex_owners == rank_],
+        rank_,
+        parts,
+        execution_group,
+        axis,
+        manifest,
+        "mesh-vertices",
+    )
+    for kind, local_ids, local_owners, directory_ids, directory_owners in (
+        (
+            "source-points",
+            source_ids,
+            source_owners,
+            source_shard[0],
+            source_shard[1],
+        ),
+        (
+            "mesh-cells",
+            cells,
+            cell_owners,
+            cell_shard[0],
+            cell_shard[1],
+        ),
+        (
+            "mesh-vertices",
+            vertices,
+            vertex_owners,
+            vertex_shard[0],
+            vertex_shard[1],
+        ),
+    ):
+        resolved = _owner_directory_lookup(
+            local_ids,
+            directory_ids,
+            directory_owners,
+            rank_,
+            parts,
+            execution_group,
+            axis,
+            kind,
+            expected_owner_ranks=(local_owners if kind == "mesh-vertices" else None),
+        )
+        local_error = (
+            None
+            if np.array_equal(resolved, local_owners)
+            else f"{kind} owner ranks disagree with the sharded directory."
+        )
+        _owner_group_fail_if_any(
+            local_error, execution_group, axis, f"{kind} owner lookup"
+        )
+    return source_shard, cell_shard, vertex_shard
+
+
 @final
 class ShardedOwnerDirectoryWitness(StrictModule, NonTrainableState):
     """Hash-sharded owner directories for one accepted local mesh result.
@@ -598,84 +909,24 @@ class ShardedOwnerDirectoryWitness(StrictModule, NonTrainableState):
         axis = axis_name.strip()
         if _validated_shards is not None:
             previous = _validated_shards
-            local_error = None
-            if type(previous) is not ShardedOwnerDirectoryWitness:
-                local_error = "Authority rebinding requires a canonical owner witness."
-            elif (
-                previous.group_id != execution_group.spec.group_id
-                or previous.rank != rank_
-                or previous.part_count != parts
-                or previous.source_manifest_id != manifest
-                or previous.directory_entry_id != entry_id
-                or previous.local_source_map_id != source_map_id_value
-                or previous.local_source_context_id != source_context_id_value
-                or (
-                    previous.source_authority_id is not None
-                    and previous.source_authority_id != authority_id_value
-                )
-            ):
-                local_error = "Authority rebinding changed the accepted group, shard, or source binding."
-            if local_error is None:
-                try:
-                    previous._require_stored()
-                except Exception as error:
-                    local_error = str(error)
-            if local_error is None and (
-                not np.array_equal(
-                    np.asarray(source_point_ids, dtype=np.int64),
-                    np.asarray(previous.local_source_point_ids, dtype=np.int64),
-                )
-                or not np.array_equal(
-                    np.asarray(source_owner_ranks, dtype=np.int32),
-                    np.asarray(previous.local_source_owner_ranks, dtype=np.int32),
-                )
-                or not np.array_equal(
-                    np.asarray(source_owned, dtype=np.bool_),
-                    np.asarray(previous.local_source_owned, dtype=np.bool_),
-                )
-                or not np.array_equal(
-                    np.asarray(cell_ids, dtype=np.int64),
-                    np.asarray(previous.local_cell_ids, dtype=np.int64),
-                )
-                or not np.array_equal(
-                    np.asarray(cell_owner_ranks, dtype=np.int32),
-                    np.asarray(previous.local_cell_owner_ranks, dtype=np.int32),
-                )
-                or not np.array_equal(
-                    np.asarray(vertex_ids, dtype=np.int64),
-                    np.asarray(previous.local_vertex_ids, dtype=np.int64),
-                )
-                or not np.array_equal(
-                    np.asarray(vertex_owner_ranks, dtype=np.int32),
-                    np.asarray(previous.local_vertex_owner_ranks, dtype=np.int32),
-                )
-            ):
-                local_error = "Authority rebinding changed an accepted owner-local shard."
-            _owner_group_fail_if_any(
-                local_error, execution_group, axis, "owner-directory shard reuse"
-            )
-            authority_id = canonical_fingerprint(
-                {
-                    "kind": "sharded-owner-directory-authority",
-                    "directory": previous.directory_id,
-                    "source_authority": authority_id_value,
-                }
-            )
-            authority_records = _owner_group_allgather(
-                np.frombuffer(bytes.fromhex(authority_id), dtype=np.uint8),
+            authority_id = _require_directory_shard_rebinding(
+                previous,
                 execution_group,
+                rank_,
+                parts,
+                manifest,
+                entry_id,
                 axis,
-            )
-            local_error = (
-                None
-                if all(
-                    np.asarray(record, dtype=np.uint8).tobytes().hex() == authority_id
-                    for record in authority_records
-                )
-                else "Owner-directory ranks supplied different source authorities."
-            )
-            _owner_group_fail_if_any(
-                local_error, execution_group, axis, "owner-directory authority identity"
+                source_map_id_value=source_map_id_value,
+                source_context_id_value=source_context_id_value,
+                authority_id_value=authority_id_value,
+                source_point_ids=source_point_ids,
+                source_owner_ranks=source_owner_ranks,
+                source_owned=source_owned,
+                cell_ids=cell_ids,
+                cell_owner_ranks=cell_owner_ranks,
+                vertex_ids=vertex_ids,
+                vertex_owner_ranks=vertex_owner_ranks,
             )
             self.source_manifest_id = previous.source_manifest_id
             self.directory_entry_id = previous.directory_entry_id
@@ -707,110 +958,43 @@ class ShardedOwnerDirectoryWitness(StrictModule, NonTrainableState):
             self.directory_id = previous.directory_id
             self.authority_id = authority_id
             return
-        local_error = None
-
-        def normalize_bank(
-            name: str, identifiers: ArrayLike, owners: ArrayLike
-        ) -> tuple[np.ndarray, np.ndarray]:
-            raw_ids = np.asarray(identifiers)
-            raw_owners = np.asarray(owners)
-            if (
-                raw_ids.ndim != 1
-                or raw_ids.dtype.kind not in "iu"
-                or raw_owners.shape != raw_ids.shape
-                or raw_owners.dtype.kind not in "iu"
-                or np.any(raw_ids < 0)
-                or (
-                    raw_ids.dtype.kind == "u"
-                    and raw_ids.size
-                    and int(np.max(raw_ids)) > np.iinfo(np.int64).max
-                )
-                or np.any(raw_owners < 0)
-                or np.any(raw_owners >= parts)
-                or np.unique(raw_ids).size != raw_ids.size
-            ):
-                raise ValueError(f"{name} IDs/owners are malformed or duplicated.")
-            return (
-                raw_ids.astype(np.int64, copy=False),
-                raw_owners.astype(np.int32, copy=False),
-            )
-
-        try:
-            source_ids, source_owners = normalize_bank(
-                "Source point", source_point_ids, source_owner_ranks
-            )
-            source_owned = np.asarray(source_owned)
-            if (
-                source_owned.shape != source_ids.shape
-                or source_owned.dtype != np.bool_
-                or not np.array_equal(source_owned, source_owners == rank_)
-            ):
-                raise ValueError("Source point ownership flags disagree with rank.")
-            cells, cell_owners = normalize_bank("Cell", cell_ids, cell_owner_ranks)
-            vertices, vertex_owners = normalize_bank(
-                "Vertex", vertex_ids, vertex_owner_ranks
-            )
-        except Exception as error:
-            local_error = str(error)
-            source_ids = np.zeros((0,), dtype=np.int64)
-            source_owners = np.zeros((0,), dtype=np.int32)
-            source_owned = np.zeros((0,), dtype=np.bool_)
-            cells = np.zeros((0,), dtype=np.int64)
-            cell_owners = np.zeros((0,), dtype=np.int32)
-            vertices = np.zeros((0,), dtype=np.int64)
-            vertex_owners = np.zeros((0,), dtype=np.int32)
-        _owner_group_fail_if_any(
-            local_error, execution_group, axis, "owner directory local input"
+        (
+            source_ids,
+            source_owners,
+            source_owned,
+            cells,
+            cell_owners,
+            vertices,
+            vertex_owners,
+        ) = _admit_owner_directory_banks(
+            source_point_ids,
+            source_owner_ranks,
+            source_owned,
+            cell_ids,
+            cell_owner_ranks,
+            vertex_ids,
+            vertex_owner_ranks,
+            rank_,
+            parts,
+            execution_group,
+            axis,
         )
-        if local_error is not None:
-            raise ValueError(local_error)
-
-        manifest_record = np.frombuffer(
-            bytes.fromhex(
-                canonical_fingerprint(
-                    {
-                        "source_manifest": manifest,
-                        "directory_entry": entry_id,
-                        "group": execution_group.spec.group_id,
-                        "parts": parts,
-                    }
-                )
-            ),
-            dtype=np.uint8,
-        )
-        manifest_records = _owner_group_allgather(manifest_record, execution_group, axis)
-        if np.any(manifest_records != manifest_records[0]):
-            raise ValueError(
-                "Owner ranks supplied different source/directory identities."
-            )
-
-        source_shard = _build_sharded_owner_directory(
-            source_ids[source_owned],
+        source_shard, cell_shard, vertex_shard = _build_verified_owner_shards(
+            source_ids,
+            source_owners,
+            source_owned,
+            cells,
+            cell_owners,
+            vertices,
+            vertex_owners,
             rank_,
             parts,
             execution_group,
             axis,
             manifest,
-            "source-points",
-            owner_evidence=(source_map_id_value, source_context_id_value),
-        )
-        cell_shard = _build_sharded_owner_directory(
-            cells[cell_owners == rank_],
-            rank_,
-            parts,
-            execution_group,
-            axis,
-            manifest,
-            "mesh-cells",
-        )
-        vertex_shard = _build_sharded_owner_directory(
-            vertices[vertex_owners == rank_],
-            rank_,
-            parts,
-            execution_group,
-            axis,
-            manifest,
-            "mesh-vertices",
+            entry_id,
+            source_map_id_value,
+            source_context_id_value,
         )
         (
             source_directory_ids,
@@ -833,48 +1017,6 @@ class ShardedOwnerDirectoryWitness(StrictModule, NonTrainableState):
             _,
             vertex_shard_records,
         ) = vertex_shard
-        for kind, local_ids, local_owners, directory_ids, directory_owners in (
-            (
-                "source-points",
-                source_ids,
-                source_owners,
-                source_directory_ids,
-                source_directory_owners,
-            ),
-            (
-                "mesh-cells",
-                cells,
-                cell_owners,
-                cell_directory_ids,
-                cell_directory_owners,
-            ),
-            (
-                "mesh-vertices",
-                vertices,
-                vertex_owners,
-                vertex_directory_ids,
-                vertex_directory_owners,
-            ),
-        ):
-            resolved = _owner_directory_lookup(
-                local_ids,
-                directory_ids,
-                directory_owners,
-                rank_,
-                parts,
-                execution_group,
-                axis,
-                kind,
-                expected_owner_ranks=(local_owners if kind == "mesh-vertices" else None),
-            )
-            local_error = (
-                None
-                if np.array_equal(resolved, local_owners)
-                else f"{kind} owner ranks disagree with the sharded directory."
-            )
-            _owner_group_fail_if_any(
-                local_error, execution_group, axis, f"{kind} owner lookup"
-            )
 
         directory_id = canonical_fingerprint(
             {
@@ -887,13 +1029,7 @@ class ShardedOwnerDirectoryWitness(StrictModule, NonTrainableState):
                 "vertices": vertex_directory_id,
             }
         )
-        authority_id = canonical_fingerprint(
-            {
-                "kind": "sharded-owner-directory-authority",
-                "directory": directory_id,
-                "source_authority": authority_id_value,
-            }
-        )
+        authority_id = _owner_directory_authority_id(directory_id, authority_id_value)
         self.source_manifest_id = manifest
         self.directory_entry_id = entry_id
         self.source_authority_id = authority_id_value

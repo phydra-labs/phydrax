@@ -574,7 +574,8 @@ class TrainingController:
         if session is not None and not isinstance(session, IterationSession):
             raise TypeError("session must be IterationSession or None.")
         progress_ = TrainingProgress() if progress is None else progress
-        if progress_.iteration_session_id is not None:
+        session_state = progress_.iteration_session_state
+        if session_state is not None:
             if session is None:
                 raise ValueError(
                     "Continuation progress requires its persisted iteration session."
@@ -586,8 +587,6 @@ class TrainingController:
                 raise ValueError(
                     "Iteration session or control identity changed across continuation."
                 )
-            session_state = progress_.iteration_session_state
-            assert session_state is not None
             session.restore(session_state)
         elif session is not None:
             if session.cursor != 0 or session.stop_requested:

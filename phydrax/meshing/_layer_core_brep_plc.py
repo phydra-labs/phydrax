@@ -46,6 +46,80 @@ class BrepLayerCorePlcRows:
     cap_count: int
 
 
+def _require_unsplit_fixed_cap_edges(
+    remaining: tuple[tuple[int, tuple[_Point, _Point, _Point]], ...],
+    cap_edges: tuple[tuple[_Point, _Point], ...],
+    /,
+) -> None:
+    """Refuse every arrangement point strictly inside an existing fixed cap edge."""
+    for _, triangle in remaining:
+        for point in triangle:
+            for first, last in cap_edges:
+                direction = tuple(last[axis] - first[axis] for axis in range(3))
+                axis = next((axis for axis, value in enumerate(direction) if value), None)
+                if axis is None:
+                    raise ValueError("A fixed cap edge is degenerate.")
+                parameter = (point[axis] - first[axis]) / direction[axis]
+                if 0 < parameter < 1 and all(
+                    point[index] == first[index] + parameter * direction[index]
+                    for index in range(3)
+                ):
+                    raise ValueError("A remaining face would split a fixed cap edge.")
+
+
+def _reprove_remaining_brep_patch_orientations(
+    domain: MeshingDomain,
+    source: tuple[tuple[tuple[Fraction, ...], ...], ...],
+    source_charts: tuple[tuple[int, tuple[tuple[Fraction, Fraction], ...]], ...],
+    remaining: tuple[tuple[int, tuple[_Point, _Point, _Point]], ...],
+    wall_rows: tuple[tuple[int, tuple[int, ...]], ...],
+    /,
+) -> tuple[list[tuple[int, tuple[_Point, _Point, _Point]]], list[set[int]]]:
+    """Preserve actual solid orientation and independent exact overlap ownership of remaining triangles."""
+    region_sign: dict[int, int] = {}
+    for patch, sign in domain.regions[0].boundary:
+        if patch in region_sign or sign not in (-1, 1):
+            raise ValueError("The source solid has ambiguous patch incidence.")
+        region_sign[patch] = int(sign)
+    orientation_by_patch: dict[int, int] = {}
+    for triangle, (patch, chart) in zip(source, source_charts, strict=True):
+        area = signed_area2(chart)
+        if not area or patch not in region_sign:
+            raise ValueError("The source chart has no oriented solid incidence.")
+        orientation = (
+            plane_orientation(triangle)
+            * (1 if area > 0 else -1)
+            * int(domain.patches[patch].orientation)
+            * region_sign[patch]
+        )
+        if patch in orientation_by_patch and orientation_by_patch[patch] != orientation:
+            raise ValueError("A source patch has inconsistent exact orientation.")
+        orientation_by_patch[patch] = orientation
+    oriented = []
+    for patch, triangle in remaining:
+        if patch not in orientation_by_patch:
+            raise ValueError("A remaining face has no proved source orientation.")
+        if plane_orientation(triangle) != orientation_by_patch[patch]:
+            triangle = (triangle[0], triangle[2], triangle[1])
+        oriented.append((patch, triangle))
+    overlap = (
+        exact_coplanar_triangle_partitions(
+            source,
+            tuple(triangle for _, triangle in oriented),
+            require_source=False,
+            require_target=True,
+        )
+        if oriented
+        else ()
+    )
+    owners: list[set[int]] = [set() for _ in oriented]
+    for piece in overlap:
+        if source_charts[piece.source_row][0] != oriented[piece.target_row][0]:
+            raise ValueError("A remaining face overlaps a different source patch.")
+        owners[piece.target_row].add(wall_rows[piece.source_row][0])
+    return oriented, owners
+
+
 def remaining_brep_core_plc_rows(
     domain: MeshingDomain,
     charts: SurfaceSourceCharts,
@@ -150,19 +224,7 @@ def remaining_brep_core_plc_rows(
     source_charts = footprints.strata.charts
     if len(source) != len(wall_rows) or len(source_charts) != len(wall_rows):
         raise ValueError("The proved atlas does not match the actual wall cells.")
-    for _, triangle in remaining:
-        for point in triangle:
-            for first, last in cap_edges:
-                direction = tuple(last[axis] - first[axis] for axis in range(3))
-                axis = next((axis for axis, value in enumerate(direction) if value), None)
-                if axis is None:
-                    raise ValueError("A fixed cap edge is degenerate.")
-                parameter = (point[axis] - first[axis]) / direction[axis]
-                if 0 < parameter < 1 and all(
-                    point[index] == first[index] + parameter * direction[index]
-                    for index in range(3)
-                ):
-                    raise ValueError("A remaining face would split a fixed cap edge.")
+    _require_unsplit_fixed_cap_edges(remaining, cap_edges)
     for (cell, rows), triangle, (patch, _) in zip(
         wall_rows, source, source_charts, strict=True
     ):
@@ -173,47 +235,9 @@ def remaining_brep_core_plc_rows(
             raise ValueError(
                 "The proved atlas changed its source wall-cell geometry or patch."
             )
-    region_sign: dict[int, int] = {}
-    for patch, sign in domain.regions[0].boundary:
-        if patch in region_sign or sign not in (-1, 1):
-            raise ValueError("The source solid has ambiguous patch incidence.")
-        region_sign[patch] = int(sign)
-    orientation_by_patch: dict[int, int] = {}
-    for triangle, (patch, chart) in zip(source, source_charts, strict=True):
-        area = signed_area2(chart)
-        if not area or patch not in region_sign:
-            raise ValueError("The source chart has no oriented solid incidence.")
-        orientation = (
-            plane_orientation(triangle)
-            * (1 if area > 0 else -1)
-            * int(domain.patches[patch].orientation)
-            * region_sign[patch]
-        )
-        if patch in orientation_by_patch and orientation_by_patch[patch] != orientation:
-            raise ValueError("A source patch has inconsistent exact orientation.")
-        orientation_by_patch[patch] = orientation
-    oriented = []
-    for patch, triangle in remaining:
-        if patch not in orientation_by_patch:
-            raise ValueError("A remaining face has no proved source orientation.")
-        if plane_orientation(triangle) != orientation_by_patch[patch]:
-            triangle = (triangle[0], triangle[2], triangle[1])
-        oriented.append((patch, triangle))
-    overlap = (
-        exact_coplanar_triangle_partitions(
-            source,
-            tuple(triangle for _, triangle in oriented),
-            require_source=False,
-            require_target=True,
-        )
-        if oriented
-        else ()
+    oriented, owners = _reprove_remaining_brep_patch_orientations(
+        domain, source, source_charts, remaining, wall_rows
     )
-    owners: list[set[int]] = [set() for _ in oriented]
-    for piece in overlap:
-        if source_charts[piece.source_row][0] != oriented[piece.target_row][0]:
-            raise ValueError("A remaining face overlaps a different source patch.")
-        owners[piece.target_row].add(wall_rows[piece.source_row][0])
     polygons = list(cap_rows)
     for _, triangle in oriented:
         rows = []

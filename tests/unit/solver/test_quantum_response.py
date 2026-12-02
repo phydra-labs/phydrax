@@ -117,7 +117,7 @@ def _shifted_policy() -> Any:
     )
 
 
-def test_quantum_response_scenario_1() -> None:
+def test_zero_temperature_shifted_response_has_exact_moments_and_positive_line() -> None:
     source, target, probe = _response_case()
     frequencies = jnp.asarray((-1.0, 0.0, 1.0, 2.0, 3.0))
     eta = 0.2
@@ -143,6 +143,9 @@ def test_quantum_response_scenario_1() -> None:
     np.testing.assert_allclose(result.evidence.moments, (1.0, 1.0, 1.0))
     assert bool(result.evidence.nonnegative)
     assert bool(result.evidence.valid)
+
+
+def test_finite_temperature_response_records_source_target_kms_and_positivity() -> None:
     source, target, probe = _response_case()
     plan = FiniteTemperatureResponsePlan(
         # ty: ignore[invalid-argument-type]
@@ -173,6 +176,11 @@ def test_quantum_response_scenario_1() -> None:
     assert bool(result.evidence.positivity_satisfied)
     assert bool(result.evidence.kms_satisfied)
     assert bool(result.evidence.valid)
+
+
+def test_response_plans_refuse_missing_resources_uncovered_or_asymmetric_windows() -> (
+    None
+):
     with pytest.raises(ValueError, match="explicit shifted-solve"):
         ZeroTemperatureResponsePlan(
             # ty: ignore[invalid-argument-type]

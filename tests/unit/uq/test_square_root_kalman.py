@@ -169,7 +169,7 @@ def _assert_filter_equivalent(
     assert jnp.array_equal(square_root.status, covariance.status)
 
 
-def test_square_root_kalman_scenario_1() -> None:
+def test_regular_filter_and_rts_match_covariance_form_with_provenance() -> None:
     problem = _problem()
     covariance = phx.uq.kalman_filter(
         problem,
@@ -206,6 +206,9 @@ def test_square_root_kalman_scenario_1() -> None:
     assert square_root.covariance_regularization == 0.03
     assert square_root_smoother.covariance_form == "square_root"
     assert square_root_smoother.execution_method == "sequential"
+
+
+def test_square_root_smoother_starts_each_case_at_its_last_active_step() -> None:
     step_valid = jnp.asarray(
         [[True, True, True, True], [True, True, True, False]],
         dtype=jnp.bool_,
@@ -230,6 +233,9 @@ def test_square_root_kalman_scenario_1() -> None:
         expected.means[step_valid],
         atol=3e-5,
     )
+
+
+def test_square_root_smoother_propagates_factor_diagnostics_backward() -> None:
     result = phx.uq.kalman_filter(
         _problem(),
         method="sequential",
@@ -292,6 +298,9 @@ def test_square_root_kalman_scenario_1() -> None:
         jnp.asarray([False, False, True, True]),
     )
     assert jnp.all(jnp.isfinite(proposal_smoother.covariances))
+
+
+def test_square_root_smoother_rejects_nonfinite_proposed_moments() -> None:
     result = phx.uq.kalman_filter(
         _problem(),
         method="sequential",
@@ -317,6 +326,9 @@ def test_square_root_kalman_scenario_1() -> None:
     )
     assert jnp.all(jnp.isfinite(smoother.means))
     assert jnp.all(jnp.isfinite(smoother.covariances))
+
+
+def test_singular_psd_state_covariance_is_preserved_through_filter_and_smoother() -> None:
     problem = _problem(
         prior_covariance=jnp.asarray([[1.0, 0.0], [0.0, 0.0]]),
         process_covariance=jnp.asarray([[0.1, 0.0], [0.0, 0.0]]),
@@ -343,7 +355,7 @@ def test_square_root_kalman_scenario_1() -> None:
     assert jnp.all(jnp.linalg.eigvalsh(square_root.filtered_covariances) >= -1e-6)
 
 
-def test_square_root_kalman_scenario_2() -> None:
+def test_zero_observation_noise_matches_exact_covariance_update() -> None:
     problem = _scalar_problem(observation_variance=0.0)
     covariance = phx.uq.kalman_filter(
         problem, method="sequential", covariance_form="covariance"
@@ -354,6 +366,9 @@ def test_square_root_kalman_scenario_2() -> None:
     _assert_filter_equivalent(covariance, square_root, atol=2e-6)
     assert jnp.allclose(square_root.filtered_covariances, 0.0, atol=2e-6)
     assert jnp.all(square_root.status == phx.uq.KALMAN_SUCCESS)
+
+
+def test_missing_batched_and_padded_cases_match_without_hidden_updates() -> None:
     mask = jnp.asarray(
         [
             [[True, True], [True, False], [False, False], [True, True]],
@@ -385,6 +400,9 @@ def test_square_root_kalman_scenario_2() -> None:
     assert jnp.allclose(
         square_root.filtered_means[1, 3], square_root.filtered_means[1, 2]
     )
+
+
+def test_qr_factor_algebra_uses_conjugate_transposes_for_complex_values() -> None:
     filtered = phx.uq.GaussianFactor(
         jnp.asarray([[1.0 + 0.0j, 0.0j], [0.1j, 0.7 + 0.0j]])
     )

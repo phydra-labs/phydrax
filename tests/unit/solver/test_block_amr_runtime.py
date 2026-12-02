@@ -207,7 +207,7 @@ def _runtime(
     return plan.prepare(topology)
 
 
-def test_block_amr_runtime_scenario_1() -> None:
+def test_one_level_schedule_degenerates_to_one_exact_ssprk_interval() -> None:
     prepared = _prepared(1)
     topology = _topology(prepared)
     schedule = AMRTimeSchedulePlan(prepared)
@@ -226,6 +226,9 @@ def test_block_amr_runtime_scenario_1() -> None:
     np.testing.assert_allclose(result.stage_times[0], (1.25, 1.45, 1.35))
     np.testing.assert_allclose(result.runtime_state.time, 1.45)
     np.testing.assert_allclose(result.accepted_step_size, 0.2)
+
+
+def test_three_level_subcycling_uses_exact_stage_times_and_deepest_first_sync() -> None:
     prepared = _prepared(3)
     topology = _topology(prepared)
     runtime = _runtime(prepared, topology)
@@ -274,6 +277,9 @@ def test_block_amr_runtime_scenario_1() -> None:
         outside_source = np.asarray(ledger.source_integral).copy()
         outside_source[begin:end] = 0.0
         np.testing.assert_array_equal(outside_source, 0.0)
+
+
+def test_no_subcycling_retains_fillpatch_and_deepest_first_synchronization() -> None:
     prepared = _prepared(3)
     topology = _topology(prepared)
     schedule = AMRTimeSchedulePlan(prepared, subcycling=False)
@@ -334,7 +340,7 @@ def test_coarse_old_new_endpoints_drive_fine_stage_temporal_interpolation() -> N
         )
 
 
-def test_block_amr_runtime_scenario_2() -> None:
+def test_accepted_ledgers_are_contiguous_and_consumed_without_an_extra_dt() -> None:
     prepared = _prepared(3)
     topology = _topology(prepared)
     runtime = _runtime(
@@ -365,6 +371,9 @@ def test_block_amr_runtime_scenario_2() -> None:
     ):
         assert ledger.end_time - ledger.start_time == register.accumulated_time
         assert register.owner_id == runtime.conservation.plan_id
+
+
+def test_prepared_runtime_refuses_stale_epoch_and_route_artifacts() -> None:
     prepared = _prepared(2)
     topology = _topology(prepared)
     runtime = _runtime(prepared, topology)

@@ -343,12 +343,7 @@ def _remap_linear(points: np.ndarray, /) -> np.ndarray:
     return 0.5 + 2.0 * points[..., 0] - 3.0 * points[..., 1]
 
 
-def qualify_remap_p1() -> dict[str, object]:
-    if not meshcore_available():
-        return _missing_dependency("phydrax-meshcore", _MESHCORE_DETAIL)
-    pass  # Source fixture helpers are owned by this scenario package.
-
-    discretization = phx.discretization
+def _prepare_finite_volume_remap(discretization: Any, /) -> tuple[Any, ...]:
     contract = _contract()
     points, quadrilaterals = _unit_lattice_cells(6, 2)
     triangles = _jittered_unit_square_triangles(5, 3)
@@ -357,7 +352,7 @@ def qualify_remap_p1() -> dict[str, object]:
             points, quadrilaterals=quadrilaterals
         ).prepare()
     )
-    target, target_record = _measured(
+    target, _target_record = _measured(
         lambda: discretization.UnstructuredFiniteVolumePlan(
             np.asarray(triangles.coordinates),
             triangles=np.asarray(triangles.blocks[0].vertices),
@@ -369,9 +364,7 @@ def qualify_remap_p1() -> dict[str, object]:
     target_result = phx.meshing.certify_cell_mesh(target.mesh, contract)
     prepared, refinement_record = _measured(
         lambda: discretization.prepare_unstructured_conservative_remap(
-            # ty: ignore[invalid-argument-type]
             source,
-            # ty: ignore[invalid-argument-type]
             target,
             provenance="qualification-remap-p1",
         )
@@ -386,7 +379,6 @@ def qualify_remap_p1() -> dict[str, object]:
             prepared.plan,
             # ty: ignore[unresolved-attribute]
             prepared.refinement,
-            # ty: ignore[invalid-argument-type]
             source,
         )
     )
@@ -396,20 +388,34 @@ def qualify_remap_p1() -> dict[str, object]:
             prepared.plan,
             # ty: ignore[unresolved-attribute]
             prepared.refinement,
-            # ty: ignore[invalid-argument-type]
             source,
             limiter=discretization.UnstructuredRemapLimiter.NONE,
         )
     )
-    # ty: ignore[unresolved-attribute]
+    return (
+        source,
+        source_record,
+        target,
+        source_result,
+        target_result,
+        prepared,
+        refinement_record,
+        limited_plan,
+        limited_record,
+        unlimited_plan,
+        unlimited_record,
+    )
+
+
+def _qualify_finite_volume_remap(
+    source: Any, target: Any, prepared: Any, limited_plan: Any, unlimited_plan: Any, /
+) -> tuple[dict[str, Any], Any, Any]:
     source_volumes = np.asarray(source.cell_volumes, dtype=np.float64)
-    # ty: ignore[unresolved-attribute]
     target_volumes = np.asarray(target.cell_volumes, dtype=np.float64)
     smooth = jnp.asarray(_remap_cell_averages(source, _remap_field))
     smooth_exact = _remap_cell_averages(target, _remap_field)
     linear = jnp.asarray(_remap_cell_averages(source, _remap_linear))
     linear_exact = _remap_cell_averages(target, _remap_linear)
-    # ty: ignore[unresolved-attribute]
     centers = np.asarray(source.cell_centers)
     step = jnp.asarray(np.where(centers[:, 0] + 0.3 * centers[:, 1] > 0.55, 2.0, -1.0))
     constant = jnp.ones_like(smooth)
@@ -429,7 +435,6 @@ def qualify_remap_p1() -> dict[str, object]:
     p0, p0_record = _measured(
         lambda: jax.block_until_ready(
             {
-                # ty: ignore[unresolved-attribute]
                 name: prepared.plan.apply(values)
                 for name, values in (
                     ("constant", constant),
@@ -443,7 +448,6 @@ def qualify_remap_p1() -> dict[str, object]:
     p1, p1_record = _measured(
         lambda: jax.block_until_ready(
             {
-                # ty: ignore[unresolved-attribute]
                 name: limited_plan.apply(values)
                 for name, values in (
                     ("constant", constant),
@@ -454,9 +458,8 @@ def qualify_remap_p1() -> dict[str, object]:
             }
         )
     )
-    # ty: ignore[unresolved-attribute]
     unlimited_linear = unlimited_plan.apply(linear)
-    # ty: ignore[not-subscriptable, unresolved-attribute]
+    # ty: ignore[not-subscriptable]
     p0_defect = prepared.plan.conservation_defect(smooth, p0["smooth"])
     fv = {
         "p0": {
@@ -503,10 +506,8 @@ def qualify_remap_p1() -> dict[str, object]:
             "step_limited_cells": int(p1["step"].limited_count),
             # ty: ignore[not-subscriptable]
             "step_minimum_limiter_factor": float(p1["step"].minimum_limiter_factor),
-            # ty: ignore[unresolved-attribute]
             "gradient_minimum_rank": int(np.min(np.asarray(limited_plan.gradient_rank))),
             "gradient_maximum_condition": float(
-                # ty: ignore[unresolved-attribute]
                 np.max(np.asarray(limited_plan.gradient_condition))
             ),
         },
@@ -538,7 +539,10 @@ def qualify_remap_p1() -> dict[str, object]:
         >= fv["p0"]["smooth_relative_l1_error"]
     ):
         raise RuntimeError(f"Finite-volume remap qualification failed: {fv}.")
+    return fv, p0_record, p1_record
 
+
+def _qualify_remap_l2_projection(discretization: Any, /) -> tuple[Any, ...]:
     # FEM L2 projection of a continuous P1 field between jittered triangle meshes.
     fem_source_mesh = _jittered_unit_square_triangles(7, 1)
     fem_target_mesh = _jittered_unit_square_triangles(5, 2)
@@ -569,9 +573,7 @@ def qualify_remap_p1() -> dict[str, object]:
     transfer, transfer_record = _measured(
         lambda: discretization.prepare_l2_projection_transfer(
             fem_source,
-            # ty: ignore[invalid-argument-type]
             prepared_target,
-            # ty: ignore[invalid-argument-type]
             fem_refinement,
             field_name="u",
         )
@@ -648,16 +650,67 @@ def qualify_remap_p1() -> dict[str, object]:
         > 1.0e-10
     ):
         raise RuntimeError(f"L2 projection qualification failed: {fem}.")
-    # ty: ignore[unresolved-attribute]
+    return (
+        fem,
+        fem_source_mesh,
+        fem_target_mesh,
+        fem_source,
+        fem_target,
+        source_dofs,
+        target_dofs,
+        fem_refinement,
+        fem_refinement_record,
+        target_record,
+        transfer,
+        transfer_record,
+        projection_record,
+    )
+
+
+def qualify_remap_p1() -> dict[str, object]:
+    if not meshcore_available():
+        return _missing_dependency("phydrax-meshcore", _MESHCORE_DETAIL)
+
+    discretization = phx.discretization
+    (
+        source,
+        source_record,
+        target,
+        source_result,
+        target_result,
+        prepared,
+        refinement_record,
+        limited_plan,
+        limited_record,
+        unlimited_plan,
+        unlimited_record,
+    ) = _prepare_finite_volume_remap(discretization)
+    fv, p0_record, p1_record = _qualify_finite_volume_remap(
+        source, target, prepared, limited_plan, unlimited_plan
+    )
+
+    (
+        fem,
+        fem_source_mesh,
+        fem_target_mesh,
+        fem_source,
+        fem_target,
+        source_dofs,
+        target_dofs,
+        fem_refinement,
+        fem_refinement_record,
+        target_record,
+        transfer,
+        transfer_record,
+        projection_record,
+    ) = _qualify_remap_l2_projection(discretization)
     evidence = prepared.evidence
     return {
         "status": "passed",
         "source": {
             "finite_volume": {
                 **_result_identity(source_result),
-                # ty: ignore[unresolved-attribute]
                 "prepared_id": source.prepared_id,
-                # ty: ignore[unresolved-attribute]
                 "geometry_id": source.geometry_id,
             },
             "finite_element": {
@@ -670,9 +723,7 @@ def qualify_remap_p1() -> dict[str, object]:
         "target": {
             "finite_volume": {
                 **_result_identity(target_result),
-                # ty: ignore[unresolved-attribute]
                 "prepared_id": target.prepared_id,
-                # ty: ignore[unresolved-attribute]
                 "geometry_id": target.geometry_id,
             },
             "finite_element": {
@@ -683,19 +734,12 @@ def qualify_remap_p1() -> dict[str, object]:
             },
         },
         "identities": {
-            # ty: ignore[unresolved-attribute]
             "refinement_id": prepared.refinement.refinement_id,
-            # ty: ignore[unresolved-attribute]
             "remap_id": prepared.remap_id,
-            # ty: ignore[unresolved-attribute]
             "p0_plan_id": prepared.plan.plan_id,
-            # ty: ignore[unresolved-attribute]
             "limited_p1_plan_id": limited_plan.plan_id,
-            # ty: ignore[unresolved-attribute]
             "unlimited_p1_plan_id": unlimited_plan.plan_id,
-            # ty: ignore[unresolved-attribute]
             "l2_refinement_id": fem_refinement.refinement_id,
-            # ty: ignore[unresolved-attribute]
             "l2_transfer_id": transfer.transfer_id,
         },
         "runtime": _runtime_identity(),
@@ -708,7 +752,6 @@ def qualify_remap_p1() -> dict[str, object]:
             "coverage": {
                 "maximum_relative_source_defect": evidence.maximum_relative_source_defect,
                 "maximum_relative_target_defect": evidence.maximum_relative_target_defect,
-                # ty: ignore[unresolved-attribute]
                 "entries": prepared.refinement.entry_count,
             },
         },

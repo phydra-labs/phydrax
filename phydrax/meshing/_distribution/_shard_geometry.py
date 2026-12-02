@@ -492,6 +492,543 @@ def _padded_rows(rows: tuple[Array, ...], /) -> np.ndarray:
     )
 
 
+def _require_shard_record_authority(
+    distribution: MeshDistribution,
+    rank: int,
+    part_authority: CompositionEntry,
+    accepted_composition: Composition,
+    owner_directory_witness: ShardedOwnerDirectoryWitness,
+    acceptance_receipt: CompositionRebindReceipt | None,
+    include_halo: bool,
+    /,
+) -> tuple[int, CellMeshingResult]:
+    """Require an accepted part and its exact owner directory before reading geometry."""
+    from ...lifecycle import Composition, CompositionEntry, CompositionRebindReceipt
+
+    if not isinstance(part_authority, CompositionEntry) or not isinstance(
+        accepted_composition, Composition
+    ):
+        raise TypeError(
+            "Owner-local source binding requires a CompositionEntry in its accepted Composition."
+        )
+    if acceptance_receipt is not None and not isinstance(
+        acceptance_receipt, CompositionRebindReceipt
+    ):
+        raise TypeError("acceptance_receipt must be CompositionRebindReceipt or None.")
+    if acceptance_receipt is not None and (
+        not acceptance_receipt.published
+        or not acceptance_receipt.boundary_accepted
+        or acceptance_receipt.composition.composition_id
+        != accepted_composition.composition_id
+    ):
+        raise ValueError("Owner-local source binding is not an accepted boundary.")
+    if (
+        accepted_composition.entry(part_authority.entry_id).record_id
+        != part_authority.record_id
+    ):
+        raise ValueError("Part authority is not the accepted composition entry.")
+    if not isinstance(distribution.part.carrier, CellMeshingResult):
+        raise TypeError(
+            "Owner-local geometry conversion requires a CellMeshingResult carrier."
+        )
+    if not isinstance(include_halo, bool):
+        raise TypeError("include_halo must be a bool.")
+    rank_ = operator.index(rank)
+    if not 0 <= rank_ < distribution.partition.part_count:
+        raise ValueError("Distribution rank is out of range.")
+    if (
+        not isinstance(owner_directory_witness, ShardedOwnerDirectoryWitness)
+        or owner_directory_witness.rank != rank_
+        or owner_directory_witness.source_authority_id != part_authority.record_id
+    ):
+        raise ValueError("Owner directory witness is not bound to this accepted part.")
+    directory_entry = accepted_composition.entry(
+        owner_directory_witness.directory_entry_id
+    )
+    if (
+        directory_entry.value is not owner_directory_witness
+        or directory_entry.structure_id != owner_directory_witness.directory_id
+        or not any(
+            dependency.entry_id == owner_directory_witness.directory_entry_id
+            and dependency.facet == "structure"
+            and dependency.bound_id == owner_directory_witness.directory_id
+            for dependency in part_authority.dependencies
+        )
+    ):
+        raise ValueError("Accepted part authority does not bind its directory witness.")
+    return rank_, distribution.part.carrier
+
+
+def _bind_shard_record_source(
+    part: MeshPart,
+    result: CellMeshingResult,
+    part_authority: CompositionEntry,
+    accepted_composition: Composition,
+    owner_directory_witness: ShardedOwnerDirectoryWitness,
+    source_id: str | None,
+    source_revision: str | None,
+    /,
+) -> tuple[str, str, str, str, str | None, str | None]:
+    """Bind source revision, coordinate map and artifact dependencies to the part."""
+    for name, value in (
+        ("source_id", source_id),
+        ("source_revision", source_revision),
+    ):
+        if value is not None and not isinstance(value, str):
+            raise TypeError(f"{name} must be a string when supplied.")
+    source_id = None if source_id is None else source_id.strip()
+    source_revision = None if source_revision is None else source_revision.strip()
+
+    from ..providers._native_periodic import NativePeriodicSource
+
+    authority_value = part_authority.value
+    mesh = result.mesh
+    geometry = result.geometry
+    source_map = geometry.source_map
+    source_map_id = geometry.source_map_id
+    if source_map is None:
+        if isinstance(authority_value, NativePeriodicSource):
+            map_source_id = authority_value.source_id
+            map_source_revision = authority_value.source_revision
+            if (source_id is not None and source_id != map_source_id) or (
+                source_revision is not None and source_revision != map_source_revision
+            ):
+                raise ValueError("Native periodic source identity changed.")
+            source_id, source_revision = map_source_id, map_source_revision
+        else:
+            source_id = part.name if source_id is None else source_id
+            source_revision = part.part_id if source_revision is None else source_revision
+    else:
+        if not isinstance(source_map, CellGeometryCoordinateMap):
+            raise TypeError(
+                "Result source map does not satisfy its typed identity contract."
+            )
+        map_source_id, map_source_revision = (
+            source_map.source_id,
+            source_map.source_revision,
+        )
+        if (
+            source_map.source_map_id != source_map_id
+            or (source_id is not None and source_id != map_source_id)
+            or (source_revision is not None and source_revision != map_source_revision)
+        ):
+            raise ValueError("Cell geometry source-map identity changed.")
+        source_id, source_revision = map_source_id, map_source_revision
+    if not source_id or not source_revision:
+        raise ValueError("Owner-local geometry requires exact source identities.")
+    source_geometry_id = cell_geometry_id(geometry)
+    if (
+        part_authority.revision_id != part.part_id
+        or part_authority.structure_id != mesh.topology_id
+        or part_authority.semantics_id != source_geometry_id
+    ):
+        raise ValueError(
+            "Accepted part authority does not bind this mesh and exact geometry revision."
+        )
+    bound_entries = tuple(
+        (dependency, accepted_composition.entry(dependency.entry_id))
+        for dependency in part_authority.dependencies
+    )
+    source_mesh_dependencies = tuple(
+        (dependency, entry)
+        for dependency, entry in bound_entries
+        if dependency.facet == "structure"
+        and dependency.entry_id != owner_directory_witness.directory_entry_id
+    )
+    source_mesh_ids = {entry.structure_id for _, entry in source_mesh_dependencies}
+    if len(source_mesh_ids) != 1:
+        raise ValueError(
+            "Accepted part authority must bind exactly one source artifact structure."
+        )
+    source_mesh_id = next(iter(source_mesh_ids))
+    if not any(
+        dependency.facet == "revision" and entry.revision_id == source_revision
+        for dependency, entry in bound_entries
+    ) or (
+        source_map_id is not None
+        and not any(
+            dependency.facet == "semantics" and entry.semantics_id == source_map_id
+            for dependency, entry in bound_entries
+        )
+    ):
+        raise ValueError(
+            "Accepted part authority lacks source revision/map dependencies."
+        )
+    from ...discretization._exact_power_geometry import (
+        ExactPowerCellGeometrySource,
+    )
+
+    if isinstance(source_map, ExactPowerCellGeometrySource):
+        context = source_map.periodic_source_context
+        source_context_id = None if context is None else context.context_id
+    elif isinstance(authority_value, NativePeriodicSource):
+        source_context_id = authority_value.binding_id
+    else:
+        source_context_id = None
+    if (
+        source_map_id != owner_directory_witness.local_source_map_id
+        or source_context_id != owner_directory_witness.local_source_context_id
+    ):
+        raise ValueError(
+            "Owner directory witness does not bind the exact local map/context shard."
+        )
+    return (
+        source_id,
+        source_revision,
+        source_mesh_id,
+        source_geometry_id,
+        source_map_id,
+        source_context_id,
+    )
+
+
+def _compact_shard_incidence(
+    mesh: CellMesh,
+    cell_rows: np.ndarray,
+    cell_ids: np.ndarray,
+    vertex_rows: np.ndarray,
+    /,
+) -> tuple[
+    dict[int, str],
+    dict[int, np.ndarray],
+    dict[int, np.ndarray],
+    dict[int, np.ndarray],
+]:
+    """Close selected cells over active incident entities in canonical local order."""
+    topological_dimension = mesh.topological_dimension
+    entity_vertices = _entity_vertex_rows(mesh)
+    if len(entity_vertices) != topological_dimension + 1:
+        raise ValueError("Cell mesh entity vertex rows omit a topology dimension.")
+    selected_entity_rows: list[np.ndarray | None] = [
+        None for _ in range(topological_dimension + 1)
+    ]
+    selected_entity_rows[topological_dimension] = cell_rows
+    for degree in range(topological_dimension, 0, -1):
+        incidence = mesh.topology.incidences[degree - 1].relation
+        source_rows = np.asarray(incidence.source_indices, dtype=np.int64)
+        target_rows = np.asarray(incidence.target_indices, dtype=np.int64)
+        valid_routes = np.asarray(incidence.valid, dtype=np.bool_)
+        parent_rows = selected_entity_rows[degree]
+        if parent_rows is None:
+            raise RuntimeError("Local entity closure lost its parent rows.")
+        selected_entity_rows[degree - 1] = np.unique(
+            source_rows[
+                valid_routes & np.isin(target_rows, parent_rows, assume_unique=False)
+            ]
+        )
+
+    entity_set_ids: dict[int, str] = {}
+    local_entity_ids: dict[int, np.ndarray] = {}
+    entity_vertex_offsets: dict[int, np.ndarray] = {}
+    entity_vertex_values: dict[int, np.ndarray] = {}
+    for degree, rows_at_degree in enumerate(selected_entity_rows):
+        if rows_at_degree is None:
+            raise RuntimeError("Local entity closure omitted a topology degree.")
+        entity_set = mesh.entity_set(degree)
+        global_entity_ids = np.asarray(entity_set.entity_ids, dtype=np.int64)
+        active = np.asarray(entity_set.active_mask, dtype=np.bool_)
+        if np.any(~active[rows_at_degree]):
+            raise ValueError("Local cell closure references an inactive entity.")
+        if degree == 0:
+            ordered_rows = vertex_rows
+            if not np.array_equal(np.sort(rows_at_degree), vertex_rows):
+                raise ValueError(
+                    "Local vertex closure differs from compact cell vertices."
+                )
+        elif degree == topological_dimension:
+            ordered_rows = cell_rows
+            if not np.array_equal(global_entity_ids[ordered_rows], cell_ids):
+                raise ValueError("Local cell entity IDs differ from selected cell IDs.")
+        else:
+            intermediate_ids = global_entity_ids[rows_at_degree]
+            ordered_rows = rows_at_degree[np.argsort(intermediate_ids, kind="stable")]
+        local_entity_ids[degree] = global_entity_ids[ordered_rows]
+        entity_set_ids[degree] = entity_set.entity_set_id
+        offsets = np.zeros((ordered_rows.size + 1,), dtype=np.int64)
+        values: list[np.ndarray] = []
+        for local_row, entity_row in enumerate(ordered_rows):
+            vertex_route = np.asarray(
+                entity_vertices[degree][int(entity_row)], dtype=np.int64
+            )
+            local_route = np.searchsorted(vertex_rows, vertex_route)
+            if np.any(local_route >= vertex_rows.size) or not np.array_equal(
+                vertex_rows[local_route], vertex_route
+            ):
+                raise ValueError("Local entity incidence escapes compact vertex rows.")
+            values.append(local_route.astype(np.int32, copy=False))
+            offsets[local_row + 1] = offsets[local_row] + local_route.size
+        entity_vertex_offsets[degree] = offsets
+        entity_vertex_values[degree] = (
+            np.concatenate(values).astype(np.int32, copy=False)
+            if values
+            else np.zeros((0,), dtype=np.int32)
+        )
+    return entity_set_ids, local_entity_ids, entity_vertex_offsets, entity_vertex_values
+
+
+def _shard_quotient_rows(
+    mesh: CellMesh,
+    cell_rows: np.ndarray,
+    cell_ids: np.ndarray,
+    vertex_rows: np.ndarray,
+    vertex_ids: np.ndarray,
+    /,
+) -> tuple[
+    PeriodicCell | None,
+    str | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray | None,
+]:
+    """Derive exact quotient IDs and winding/key banks for the selected entities."""
+    topological_dimension = mesh.topological_dimension
+    periodic = mesh.periodic_topology
+    periodic_cell: PeriodicCell | None = None
+    if periodic is not None:
+        if not isinstance(periodic.cell, PeriodicCell):
+            raise TypeError("Owner-local periodic conversion requires PeriodicCell.")
+        periodic_cell = periodic.cell
+    periodic_topology_id = None if periodic is None else periodic.periodic_topology_id
+    if periodic is None:
+        periodic_cell_ids = None
+        vertex_representative_ids = None
+        vertex_windings = None
+        cell_windings = None
+        vertex_source_ids = vertex_ids
+        vertex_absolute_windings = np.zeros((vertex_ids.size, 0), dtype=np.int64)
+        cell_key_offsets = np.arange(cell_ids.size + 1, dtype=np.int64)
+        cell_key_source_ids = cell_ids.copy()
+        cell_key_relative_windings = np.empty((cell_ids.size, 0), dtype=np.int64)
+        vertex_shifts = None
+    else:
+        degree = topological_dimension
+        lifted_start, lifted_stop = map(
+            int, np.asarray(periodic.lifted_offsets)[degree : degree + 2]
+        )
+        quotient_start = int(np.asarray(periodic.quotient_offsets)[degree])
+        quotient_cell_rows = (
+            np.asarray(periodic.orbit_indices, dtype=np.int64)[lifted_start:lifted_stop]
+            - quotient_start
+        )
+        quotient_ids = np.asarray(
+            periodic.quotient.entity_sets[degree].entity_ids, dtype=np.int64
+        )
+        periodic_cell_ids = quotient_ids[quotient_cell_rows[cell_rows]]
+        cell_windings = np.asarray(periodic.orbit_shifts, dtype=np.int64)[
+            lifted_start:lifted_stop
+        ][cell_rows]
+        vertex_representatives = np.asarray(
+            periodic.vertex_representatives, dtype=np.int64
+        )
+        vertex_shifts = np.asarray(periodic.vertex_shifts, dtype=np.int64)
+        vertex_representative_ids = np.asarray(mesh.vertex_global_ids)[
+            vertex_representatives[vertex_rows]
+        ]
+        vertex_windings = vertex_shifts[vertex_rows]
+        vertex_source_ids = vertex_representative_ids
+        vertex_absolute_windings = vertex_windings
+        key_offsets = np.asarray(periodic.entity_key_offsets, dtype=np.int64)
+        key_values = np.asarray(periodic.entity_key_values, dtype=np.int64)
+        periodic_orders = identification_orders(periodic.cell)
+        stride = periodic_orders.size + 1
+        cell_key_rows = []
+        for cell_row in cell_rows:
+            key_row = quotient_start + int(quotient_cell_rows[int(cell_row)])
+            start, stop = map(int, key_offsets[key_row : key_row + 2])
+            key = key_values[start:stop]
+            if key.size % stride:
+                raise ValueError("Periodic quotient cell key has malformed vertex rows.")
+            cell_key_rows.append(key.reshape((-1, stride)))
+        cell_key_offsets = np.zeros((cell_ids.size + 1,), dtype=np.int64)
+        np.cumsum([row.shape[0] for row in cell_key_rows], out=cell_key_offsets[1:])
+        flattened_keys = (
+            np.concatenate(cell_key_rows, axis=0)
+            if cell_key_rows
+            else np.zeros((0, stride), dtype=np.int64)
+        )
+        cell_key_source_ids = flattened_keys[:, 0]
+        cell_key_relative_windings = flattened_keys[:, 1:]
+    return (
+        periodic_cell,
+        periodic_topology_id,
+        periodic_cell_ids,
+        vertex_representative_ids,
+        vertex_windings,
+        cell_windings,
+        vertex_source_ids,
+        vertex_absolute_windings,
+        cell_key_offsets,
+        cell_key_source_ids,
+        cell_key_relative_windings,
+        vertex_shifts,
+    )
+
+
+def _add_shard_polyhedral_incidence(
+    mesh: CellMesh,
+    block_ids: np.ndarray,
+    vertex_rows: np.ndarray,
+    local_block: dict[str, Any],
+    /,
+) -> None:
+    """Repack selected cells' signed face incidence without changing face identity."""
+    connectivity = mesh.connectivity
+    if not isinstance(connectivity, PolyhedralConnectivity):
+        raise TypeError("Polyhedron blocks require packed face incidence.")
+    connectivity_cell_ids = np.asarray(connectivity.cell_global_ids, dtype=np.int64)
+    connectivity_row_by_id = {
+        int(identifier): row for row, identifier in enumerate(connectivity_cell_ids)
+    }
+    selected_connectivity_rows = np.asarray(
+        [connectivity_row_by_id[int(identifier)] for identifier in block_ids],
+        dtype=np.int64,
+    )
+    cell_face_offsets_source = np.asarray(connectivity.cell_face_offsets, dtype=np.int64)
+    cell_face_values_source = np.asarray(connectivity.cell_face_values, dtype=np.int64)
+    cell_face_signs_source = np.asarray(connectivity.cell_face_sign_values, dtype=np.int8)
+    selected_faces = []
+    selected_signs = []
+    for connectivity_row in selected_connectivity_rows:
+        start, stop = map(
+            int,
+            cell_face_offsets_source[connectivity_row : connectivity_row + 2],
+        )
+        selected_faces.append(cell_face_values_source[start:stop])
+        selected_signs.append(cell_face_signs_source[start:stop])
+    face_rows = (
+        np.unique(np.concatenate(selected_faces))
+        if selected_faces
+        else np.zeros((0,), dtype=np.int64)
+    )
+    face_ids_source = np.asarray(connectivity.face_global_ids, dtype=np.int64)
+    face_rows = face_rows[np.argsort(face_ids_source[face_rows], kind="stable")]
+    face_row_to_local = {
+        int(face_row): local_face for local_face, face_row in enumerate(face_rows)
+    }
+    local_cell_face_offsets = np.zeros((len(selected_faces) + 1,), dtype=np.int64)
+    local_cell_face_values: list[int] = []
+    local_cell_face_signs: list[int] = []
+    for cell, (faces, signs) in enumerate(
+        zip(selected_faces, selected_signs, strict=True)
+    ):
+        local_cell_face_values.extend(face_row_to_local[int(face)] for face in faces)
+        local_cell_face_signs.extend(int(value) for value in signs)
+        local_cell_face_offsets[cell + 1] = len(local_cell_face_values)
+    face_vertex_offsets_source = np.asarray(
+        connectivity.face_vertex_offsets, dtype=np.int64
+    )
+    face_vertex_values_source = np.asarray(
+        connectivity.face_vertex_values, dtype=np.int64
+    )
+    local_face_vertex_offsets = np.zeros((face_rows.size + 1,), dtype=np.int64)
+    local_face_vertex_values: list[int] = []
+    for local_face, face_row in enumerate(face_rows):
+        start, stop = map(int, face_vertex_offsets_source[face_row : face_row + 2])
+        global_vertices = face_vertex_values_source[start:stop]
+        local_vertices = np.searchsorted(vertex_rows, global_vertices)
+        if np.any(local_vertices >= vertex_rows.size) or not np.array_equal(
+            vertex_rows[local_vertices], global_vertices
+        ):
+            raise ValueError("Polyhedron face escapes local vertex rows.")
+        local_face_vertex_values.extend(int(value) for value in local_vertices)
+        local_face_vertex_offsets[local_face + 1] = len(local_face_vertex_values)
+    local_block.update(
+        {
+            "face_ids": face_ids_source[face_rows],
+            "cell_face_offsets": local_cell_face_offsets,
+            "cell_face_values": np.asarray(local_cell_face_values, dtype=np.int64),
+            "cell_face_signs": np.asarray(local_cell_face_signs, dtype=np.int8),
+            "face_vertex_offsets": local_face_vertex_offsets,
+            "face_vertex_values": np.asarray(local_face_vertex_values, dtype=np.int32),
+        }
+    )
+
+
+def _shard_cell_block_records(
+    result: CellMeshingResult,
+    selected: _LocalCellGeometry,
+    block_offsets: np.ndarray,
+    block_index_by_name: dict[str, int],
+    cell_measures_all: np.ndarray,
+    vertex_rows: np.ndarray,
+    vertex_windings: np.ndarray | None,
+    vertex_shifts: np.ndarray | None,
+    /,
+) -> list[dict[str, Any]]:
+    """Retain block-specific geometry rows, periodic lifts and packed polyhedra."""
+    mesh, geometry = result.mesh, result.geometry
+    restriction = geometry.restriction_source
+    periodic = mesh.periodic_topology
+    elements, _, _ = geometry.resolve(mesh)
+    local_blocks: list[dict[str, Any]] = []
+    for block_record in selected["blocks"]:
+        block_index = block_index_by_name[str(block_record["name"])]
+        block = mesh.blocks[block_index]
+        local_rows = np.asarray(block_record["cell_rows"], dtype=np.int64)
+        block_ids = np.asarray(block_record["cell_ids"], dtype=np.int64)
+        global_rows = int(block_offsets[block_index]) + local_rows
+        element = elements[block_index]
+        chart_arguments = None
+        if isinstance(element, PerCellRestrictedCellGeometryElement):
+            source_cell_ids = np.asarray(element.source_cell_ids, dtype=np.int64)[
+                local_rows
+            ]
+            chart_arguments = tuple(
+                element.chart_arguments(int(row)) for row in local_rows
+            )
+            element = PerCellRestrictedCellGeometryElement(
+                element.source_element,
+                element.cell_kind,
+                block_ids,
+                source_cell_ids,
+                chart_arguments,
+            )
+            element_rows = np.arange(block_ids.size, dtype=np.int32)
+        elif restriction is not None:
+            source_index = restriction.block_names.index(block.name)
+            source_cell_ids = np.asarray(
+                restriction.parent_cell_ids[source_index], dtype=np.int64
+            )[local_rows]
+            element_rows = local_rows.astype(np.int32, copy=False)
+        else:
+            source_cell_ids = np.array(block_ids, dtype=np.int64, copy=True)
+            element_rows = local_rows.astype(np.int32, copy=False)
+        local_block = {
+            **block_record,
+            "element": element,
+            "element_rows": element_rows,
+            "source_cell_ids": source_cell_ids,
+            "cell_measures": cell_measures_all[global_rows],
+            "chart_arguments": chart_arguments,
+            "cell_vertex_shifts": None,
+        }
+        if periodic is not None:
+            if vertex_windings is None or vertex_shifts is None:
+                raise ValueError("Periodic local cell shifts are missing.")
+            local_vertices = np.asarray(block.vertices, dtype=np.int64)[local_rows]
+            local_valid = np.asarray(block.vertex_valid, dtype=np.bool_)[local_rows]
+            shifts = np.zeros(
+                (local_rows.size, block.arity, vertex_windings.shape[1]),
+                dtype=np.int64,
+            )
+            for local_row in range(local_rows.size):
+                active_vertices = local_vertices[local_row, local_valid[local_row]]
+                absolute = vertex_shifts[active_vertices]
+                shifts[local_row, local_valid[local_row]] = absolute
+            local_block["cell_vertex_shifts"] = shifts
+        if block.cell_kind == "polyhedron":
+            _add_shard_polyhedral_incidence(mesh, block_ids, vertex_rows, local_block)
+        local_blocks.append(local_block)
+    return local_blocks
+
+
 @final
 class MeshDistribution(StrictModule, NonTrainableState):
     """Revision-bound native ownership and halo residency, independent of a solver.
@@ -942,172 +1479,32 @@ class MeshDistribution(StrictModule, NonTrainableState):
         ``MeshPart``. Owner-local native generation supplies local mesh shards
         directly and never calls this whole-result conversion.
         """
-        from ...lifecycle import Composition, CompositionEntry, CompositionRebindReceipt
-
-        if not isinstance(part_authority, CompositionEntry) or not isinstance(
-            accepted_composition, Composition
-        ):
-            raise TypeError(
-                "Owner-local source binding requires a CompositionEntry in its accepted Composition."
-            )
-        if acceptance_receipt is not None and not isinstance(
-            acceptance_receipt, CompositionRebindReceipt
-        ):
-            raise TypeError(
-                "acceptance_receipt must be CompositionRebindReceipt or None."
-            )
-        if acceptance_receipt is not None and (
-            not acceptance_receipt.published
-            or not acceptance_receipt.boundary_accepted
-            or acceptance_receipt.composition.composition_id
-            != accepted_composition.composition_id
-        ):
-            raise ValueError("Owner-local source binding is not an accepted boundary.")
-        if (
-            accepted_composition.entry(part_authority.entry_id).record_id
-            != part_authority.record_id
-        ):
-            raise ValueError("Part authority is not the accepted composition entry.")
-        if not isinstance(self.part.carrier, CellMeshingResult):
-            raise TypeError(
-                "Owner-local geometry conversion requires a CellMeshingResult carrier."
-            )
-        if not isinstance(include_halo, bool):
-            raise TypeError("include_halo must be a bool.")
-        rank_ = operator.index(rank)
-        if not 0 <= rank_ < self.partition.part_count:
-            raise ValueError("Distribution rank is out of range.")
-        if (
-            not isinstance(owner_directory_witness, ShardedOwnerDirectoryWitness)
-            or owner_directory_witness.rank != rank_
-            or owner_directory_witness.source_authority_id != part_authority.record_id
-        ):
-            raise ValueError(
-                "Owner directory witness is not bound to this accepted part."
-            )
-        directory_entry = accepted_composition.entry(
-            owner_directory_witness.directory_entry_id
+        rank_, result = _require_shard_record_authority(
+            self,
+            rank,
+            part_authority,
+            accepted_composition,
+            owner_directory_witness,
+            acceptance_receipt,
+            include_halo,
         )
-        if (
-            directory_entry.value is not owner_directory_witness
-            or directory_entry.structure_id != owner_directory_witness.directory_id
-            or not any(
-                dependency.entry_id == owner_directory_witness.directory_entry_id
-                and dependency.facet == "structure"
-                and dependency.bound_id == owner_directory_witness.directory_id
-                for dependency in part_authority.dependencies
-            )
-        ):
-            raise ValueError(
-                "Accepted part authority does not bind its directory witness."
-            )
-        for name, value in (
-            ("source_id", source_id),
-            ("source_revision", source_revision),
-        ):
-            if value is not None and not isinstance(value, str):
-                raise TypeError(f"{name} must be a string when supplied.")
-        source_id = None if source_id is None else source_id.strip()
-        source_revision = None if source_revision is None else source_revision.strip()
-
-        from ..providers._native_periodic import NativePeriodicSource
-
-        authority_value = part_authority.value
-        result = self.part.carrier
-        mesh = result.mesh
-        geometry = result.geometry
-        source_map = geometry.source_map
-        source_map_id = geometry.source_map_id
-        if source_map is None:
-            if isinstance(authority_value, NativePeriodicSource):
-                map_source_id = authority_value.source_id
-                map_source_revision = authority_value.source_revision
-                if (source_id is not None and source_id != map_source_id) or (
-                    source_revision is not None and source_revision != map_source_revision
-                ):
-                    raise ValueError("Native periodic source identity changed.")
-                source_id, source_revision = map_source_id, map_source_revision
-            else:
-                source_id = self.part.name if source_id is None else source_id
-                source_revision = (
-                    self.part.part_id if source_revision is None else source_revision
-                )
-        else:
-            if not isinstance(source_map, CellGeometryCoordinateMap):
-                raise TypeError(
-                    "Result source map does not satisfy its typed identity contract."
-                )
-            map_source_id, map_source_revision = (
-                source_map.source_id,
-                source_map.source_revision,
-            )
-            if (
-                source_map.source_map_id != source_map_id
-                or (source_id is not None and source_id != map_source_id)
-                or (
-                    source_revision is not None and source_revision != map_source_revision
-                )
-            ):
-                raise ValueError("Cell geometry source-map identity changed.")
-            source_id, source_revision = map_source_id, map_source_revision
-        if not source_id or not source_revision:
-            raise ValueError("Owner-local geometry requires exact source identities.")
-        source_geometry_id = cell_geometry_id(geometry)
-        if (
-            part_authority.revision_id != self.part.part_id
-            or part_authority.structure_id != mesh.topology_id
-            or part_authority.semantics_id != source_geometry_id
-        ):
-            raise ValueError(
-                "Accepted part authority does not bind this mesh and exact geometry revision."
-            )
-        bound_entries = tuple(
-            (dependency, accepted_composition.entry(dependency.entry_id))
-            for dependency in part_authority.dependencies
+        (
+            source_id,
+            source_revision,
+            source_mesh_id,
+            source_geometry_id,
+            source_map_id,
+            source_context_id,
+        ) = _bind_shard_record_source(
+            self.part,
+            result,
+            part_authority,
+            accepted_composition,
+            owner_directory_witness,
+            source_id,
+            source_revision,
         )
-        source_mesh_dependencies = tuple(
-            (dependency, entry)
-            for dependency, entry in bound_entries
-            if dependency.facet == "structure"
-            and dependency.entry_id != owner_directory_witness.directory_entry_id
-        )
-        source_mesh_ids = {entry.structure_id for _, entry in source_mesh_dependencies}
-        if len(source_mesh_ids) != 1:
-            raise ValueError(
-                "Accepted part authority must bind exactly one source artifact structure."
-            )
-        source_mesh_id = next(iter(source_mesh_ids))
-        if not any(
-            dependency.facet == "revision" and entry.revision_id == source_revision
-            for dependency, entry in bound_entries
-        ) or (
-            source_map_id is not None
-            and not any(
-                dependency.facet == "semantics" and entry.semantics_id == source_map_id
-                for dependency, entry in bound_entries
-            )
-        ):
-            raise ValueError(
-                "Accepted part authority lacks source revision/map dependencies."
-            )
-        from ...discretization._exact_power_geometry import (
-            ExactPowerCellGeometrySource,
-        )
-
-        if isinstance(source_map, ExactPowerCellGeometrySource):
-            context = source_map.periodic_source_context
-            source_context_id = None if context is None else context.context_id
-        elif isinstance(authority_value, NativePeriodicSource):
-            source_context_id = authority_value.binding_id
-        else:
-            source_context_id = None
-        if (
-            source_map_id != owner_directory_witness.local_source_map_id
-            or source_context_id != owner_directory_witness.local_source_context_id
-        ):
-            raise ValueError(
-                "Owner directory witness does not bind the exact local map/context shard."
-            )
+        mesh, geometry = result.mesh, result.geometry
 
         selected = self.local_cell_geometry(rank_, include_halo=include_halo)
         cell_rows = np.asarray(selected["cell_rows"], dtype=np.int64)
@@ -1167,77 +1564,9 @@ class MeshDistribution(StrictModule, NonTrainableState):
         )
 
         topological_dimension = mesh.topological_dimension
-        entity_vertices = _entity_vertex_rows(mesh)
-        if len(entity_vertices) != topological_dimension + 1:
-            raise ValueError("Cell mesh entity vertex rows omit a topology dimension.")
-        selected_entity_rows: list[np.ndarray | None] = [
-            None for _ in range(topological_dimension + 1)
-        ]
-        selected_entity_rows[topological_dimension] = cell_rows
-        for degree in range(topological_dimension, 0, -1):
-            incidence = mesh.topology.incidences[degree - 1].relation
-            source_rows = np.asarray(incidence.source_indices, dtype=np.int64)
-            target_rows = np.asarray(incidence.target_indices, dtype=np.int64)
-            valid_routes = np.asarray(incidence.valid, dtype=np.bool_)
-            parent_rows = selected_entity_rows[degree]
-            if parent_rows is None:
-                raise RuntimeError("Local entity closure lost its parent rows.")
-            selected_entity_rows[degree - 1] = np.unique(
-                source_rows[
-                    valid_routes & np.isin(target_rows, parent_rows, assume_unique=False)
-                ]
-            )
-
-        entity_set_ids: dict[int, str] = {}
-        local_entity_ids: dict[int, np.ndarray] = {}
-        entity_vertex_offsets: dict[int, np.ndarray] = {}
-        entity_vertex_values: dict[int, np.ndarray] = {}
-        for degree, rows_at_degree in enumerate(selected_entity_rows):
-            if rows_at_degree is None:
-                raise RuntimeError("Local entity closure omitted a topology degree.")
-            entity_set = mesh.entity_set(degree)
-            global_entity_ids = np.asarray(entity_set.entity_ids, dtype=np.int64)
-            active = np.asarray(entity_set.active_mask, dtype=np.bool_)
-            if np.any(~active[rows_at_degree]):
-                raise ValueError("Local cell closure references an inactive entity.")
-            if degree == 0:
-                ordered_rows = vertex_rows
-                if not np.array_equal(np.sort(rows_at_degree), vertex_rows):
-                    raise ValueError(
-                        "Local vertex closure differs from compact cell vertices."
-                    )
-            elif degree == topological_dimension:
-                ordered_rows = cell_rows
-                if not np.array_equal(global_entity_ids[ordered_rows], cell_ids):
-                    raise ValueError(
-                        "Local cell entity IDs differ from selected cell IDs."
-                    )
-            else:
-                intermediate_ids = global_entity_ids[rows_at_degree]
-                ordered_rows = rows_at_degree[np.argsort(intermediate_ids, kind="stable")]
-            local_entity_ids[degree] = global_entity_ids[ordered_rows]
-            entity_set_ids[degree] = entity_set.entity_set_id
-            offsets = np.zeros((ordered_rows.size + 1,), dtype=np.int64)
-            values: list[np.ndarray] = []
-            for local_row, entity_row in enumerate(ordered_rows):
-                vertex_route = np.asarray(
-                    entity_vertices[degree][int(entity_row)], dtype=np.int64
-                )
-                local_route = np.searchsorted(vertex_rows, vertex_route)
-                if np.any(local_route >= vertex_rows.size) or not np.array_equal(
-                    vertex_rows[local_route], vertex_route
-                ):
-                    raise ValueError(
-                        "Local entity incidence escapes compact vertex rows."
-                    )
-                values.append(local_route.astype(np.int32, copy=False))
-                offsets[local_row + 1] = offsets[local_row] + local_route.size
-            entity_vertex_offsets[degree] = offsets
-            entity_vertex_values[degree] = (
-                np.concatenate(values).astype(np.int32, copy=False)
-                if values
-                else np.zeros((0,), dtype=np.int32)
-            )
+        entity_set_ids, local_entity_ids, entity_vertex_offsets, entity_vertex_values = (
+            _compact_shard_incidence(mesh, cell_rows, cell_ids, vertex_rows)
+        )
 
         block_counts = np.asarray(
             [block.cell_count for block in mesh.blocks], dtype=np.int64
@@ -1248,239 +1577,31 @@ class MeshDistribution(StrictModule, NonTrainableState):
         block_index_by_name = {
             block.name: index for index, block in enumerate(mesh.blocks)
         }
-        restriction = geometry.restriction_source
-        periodic = mesh.periodic_topology
-        periodic_cell: PeriodicCell | None = None
-        if periodic is not None:
-            if not isinstance(periodic.cell, PeriodicCell):
-                raise TypeError("Owner-local periodic conversion requires PeriodicCell.")
-            periodic_cell = periodic.cell
-        periodic_topology_id = None if periodic is None else periodic.periodic_topology_id
-        if periodic is None:
-            periodic_cell_ids = None
-            vertex_representative_ids = None
-            vertex_windings = None
-            cell_windings = None
-            vertex_source_ids = vertex_ids
-            vertex_absolute_windings = np.zeros((vertex_ids.size, 0), dtype=np.int64)
-            cell_key_offsets = np.arange(cell_ids.size + 1, dtype=np.int64)
-            cell_key_source_ids = cell_ids.copy()
-            cell_key_relative_windings = np.empty((cell_ids.size, 0), dtype=np.int64)
-            cell_key_rows = None
-            vertex_shifts = None
-            periodic_orders = None
-        else:
-            degree = topological_dimension
-            lifted_start, lifted_stop = map(
-                int, np.asarray(periodic.lifted_offsets)[degree : degree + 2]
-            )
-            quotient_start = int(np.asarray(periodic.quotient_offsets)[degree])
-            quotient_cell_rows = (
-                np.asarray(periodic.orbit_indices, dtype=np.int64)[
-                    lifted_start:lifted_stop
-                ]
-                - quotient_start
-            )
-            quotient_ids = np.asarray(
-                periodic.quotient.entity_sets[degree].entity_ids, dtype=np.int64
-            )
-            periodic_cell_ids = quotient_ids[quotient_cell_rows[cell_rows]]
-            cell_windings = np.asarray(periodic.orbit_shifts, dtype=np.int64)[
-                lifted_start:lifted_stop
-            ][cell_rows]
-            vertex_representatives = np.asarray(
-                periodic.vertex_representatives, dtype=np.int64
-            )
-            vertex_shifts = np.asarray(periodic.vertex_shifts, dtype=np.int64)
-            vertex_representative_ids = np.asarray(mesh.vertex_global_ids)[
-                vertex_representatives[vertex_rows]
-            ]
-            vertex_windings = vertex_shifts[vertex_rows]
-            vertex_source_ids = vertex_representative_ids
-            vertex_absolute_windings = vertex_windings
-            key_offsets = np.asarray(periodic.entity_key_offsets, dtype=np.int64)
-            key_values = np.asarray(periodic.entity_key_values, dtype=np.int64)
-            periodic_orders = identification_orders(periodic.cell)
-            stride = periodic_orders.size + 1
-            cell_key_rows = []
-            for cell_row in cell_rows:
-                key_row = quotient_start + int(quotient_cell_rows[int(cell_row)])
-                start, stop = map(int, key_offsets[key_row : key_row + 2])
-                key = key_values[start:stop]
-                if key.size % stride:
-                    raise ValueError(
-                        "Periodic quotient cell key has malformed vertex rows."
-                    )
-                cell_key_rows.append(key.reshape((-1, stride)))
-            cell_key_offsets = np.zeros((cell_ids.size + 1,), dtype=np.int64)
-            np.cumsum([row.shape[0] for row in cell_key_rows], out=cell_key_offsets[1:])
-            flattened_keys = (
-                np.concatenate(cell_key_rows, axis=0)
-                if cell_key_rows
-                else np.zeros((0, stride), dtype=np.int64)
-            )
-            cell_key_source_ids = flattened_keys[:, 0]
-            cell_key_relative_windings = flattened_keys[:, 1:]
+        (
+            periodic_cell,
+            periodic_topology_id,
+            periodic_cell_ids,
+            vertex_representative_ids,
+            vertex_windings,
+            cell_windings,
+            vertex_source_ids,
+            vertex_absolute_windings,
+            cell_key_offsets,
+            cell_key_source_ids,
+            cell_key_relative_windings,
+            vertex_shifts,
+        ) = _shard_quotient_rows(mesh, cell_rows, cell_ids, vertex_rows, vertex_ids)
 
-        elements, _, _ = geometry.resolve(mesh)
-        local_blocks: list[dict[str, Any]] = []
-        for block_record in selected["blocks"]:
-            block_index = block_index_by_name[str(block_record["name"])]
-            block = mesh.blocks[block_index]
-            local_rows = np.asarray(block_record["cell_rows"], dtype=np.int64)
-            block_ids = np.asarray(block_record["cell_ids"], dtype=np.int64)
-            global_rows = int(block_offsets[block_index]) + local_rows
-            element = elements[block_index]
-            chart_arguments = None
-            if isinstance(element, PerCellRestrictedCellGeometryElement):
-                source_cell_ids = np.asarray(element.source_cell_ids, dtype=np.int64)[
-                    local_rows
-                ]
-                chart_arguments = tuple(
-                    element.chart_arguments(int(row)) for row in local_rows
-                )
-                element = PerCellRestrictedCellGeometryElement(
-                    element.source_element,
-                    element.cell_kind,
-                    block_ids,
-                    source_cell_ids,
-                    chart_arguments,
-                )
-                element_rows = np.arange(block_ids.size, dtype=np.int32)
-            elif restriction is not None:
-                source_index = restriction.block_names.index(block.name)
-                source_cell_ids = np.asarray(
-                    restriction.parent_cell_ids[source_index], dtype=np.int64
-                )[local_rows]
-                element_rows = local_rows.astype(np.int32, copy=False)
-            else:
-                source_cell_ids = np.array(block_ids, dtype=np.int64, copy=True)
-                element_rows = local_rows.astype(np.int32, copy=False)
-            local_block = {
-                **block_record,
-                "element": element,
-                "element_rows": element_rows,
-                "source_cell_ids": source_cell_ids,
-                "cell_measures": cell_measures_all[global_rows],
-                "chart_arguments": chart_arguments,
-                "cell_vertex_shifts": None,
-            }
-            if periodic is not None:
-                if vertex_windings is None or vertex_shifts is None:
-                    raise ValueError("Periodic local cell shifts are missing.")
-                local_vertices = np.asarray(block.vertices, dtype=np.int64)[local_rows]
-                local_valid = np.asarray(block.vertex_valid, dtype=np.bool_)[local_rows]
-                shifts = np.zeros(
-                    (local_rows.size, block.arity, vertex_windings.shape[1]),
-                    dtype=np.int64,
-                )
-                for local_row in range(local_rows.size):
-                    active_vertices = local_vertices[local_row, local_valid[local_row]]
-                    absolute = vertex_shifts[active_vertices]
-                    shifts[local_row, local_valid[local_row]] = absolute
-                local_block["cell_vertex_shifts"] = shifts
-            if block.cell_kind == "polyhedron":
-                connectivity = mesh.connectivity
-                if not isinstance(connectivity, PolyhedralConnectivity):
-                    raise TypeError("Polyhedron blocks require packed face incidence.")
-                connectivity_cell_ids = np.asarray(
-                    connectivity.cell_global_ids, dtype=np.int64
-                )
-                connectivity_row_by_id = {
-                    int(identifier): row
-                    for row, identifier in enumerate(connectivity_cell_ids)
-                }
-                selected_connectivity_rows = np.asarray(
-                    [connectivity_row_by_id[int(identifier)] for identifier in block_ids],
-                    dtype=np.int64,
-                )
-                cell_face_offsets_source = np.asarray(
-                    connectivity.cell_face_offsets, dtype=np.int64
-                )
-                cell_face_values_source = np.asarray(
-                    connectivity.cell_face_values, dtype=np.int64
-                )
-                cell_face_signs_source = np.asarray(
-                    connectivity.cell_face_sign_values, dtype=np.int8
-                )
-                selected_faces = []
-                selected_signs = []
-                for connectivity_row in selected_connectivity_rows:
-                    start, stop = map(
-                        int,
-                        cell_face_offsets_source[connectivity_row : connectivity_row + 2],
-                    )
-                    selected_faces.append(cell_face_values_source[start:stop])
-                    selected_signs.append(cell_face_signs_source[start:stop])
-                face_rows = (
-                    np.unique(np.concatenate(selected_faces))
-                    if selected_faces
-                    else np.zeros((0,), dtype=np.int64)
-                )
-                face_ids_source = np.asarray(connectivity.face_global_ids, dtype=np.int64)
-                face_rows = face_rows[
-                    np.argsort(face_ids_source[face_rows], kind="stable")
-                ]
-                face_row_to_local = {
-                    int(face_row): local_face
-                    for local_face, face_row in enumerate(face_rows)
-                }
-                local_cell_face_offsets = np.zeros(
-                    (len(selected_faces) + 1,), dtype=np.int64
-                )
-                local_cell_face_values: list[int] = []
-                local_cell_face_signs: list[int] = []
-                for cell, (faces, signs) in enumerate(
-                    zip(selected_faces, selected_signs, strict=True)
-                ):
-                    local_cell_face_values.extend(
-                        face_row_to_local[int(face)] for face in faces
-                    )
-                    local_cell_face_signs.extend(int(value) for value in signs)
-                    local_cell_face_offsets[cell + 1] = len(local_cell_face_values)
-                face_vertex_offsets_source = np.asarray(
-                    connectivity.face_vertex_offsets, dtype=np.int64
-                )
-                face_vertex_values_source = np.asarray(
-                    connectivity.face_vertex_values, dtype=np.int64
-                )
-                local_face_vertex_offsets = np.zeros(
-                    (face_rows.size + 1,), dtype=np.int64
-                )
-                local_face_vertex_values: list[int] = []
-                for local_face, face_row in enumerate(face_rows):
-                    start, stop = map(
-                        int, face_vertex_offsets_source[face_row : face_row + 2]
-                    )
-                    global_vertices = face_vertex_values_source[start:stop]
-                    local_vertices = np.searchsorted(vertex_rows, global_vertices)
-                    if np.any(local_vertices >= vertex_rows.size) or not np.array_equal(
-                        vertex_rows[local_vertices], global_vertices
-                    ):
-                        raise ValueError("Polyhedron face escapes local vertex rows.")
-                    local_face_vertex_values.extend(
-                        int(value) for value in local_vertices
-                    )
-                    local_face_vertex_offsets[local_face + 1] = len(
-                        local_face_vertex_values
-                    )
-                local_block.update(
-                    {
-                        "face_ids": face_ids_source[face_rows],
-                        "cell_face_offsets": local_cell_face_offsets,
-                        "cell_face_values": np.asarray(
-                            local_cell_face_values, dtype=np.int64
-                        ),
-                        "cell_face_signs": np.asarray(
-                            local_cell_face_signs, dtype=np.int8
-                        ),
-                        "face_vertex_offsets": local_face_vertex_offsets,
-                        "face_vertex_values": np.asarray(
-                            local_face_vertex_values, dtype=np.int32
-                        ),
-                    }
-                )
-            local_blocks.append(local_block)
+        local_blocks = _shard_cell_block_records(
+            result,
+            selected,
+            block_offsets,
+            block_index_by_name,
+            cell_measures_all,
+            vertex_rows,
+            vertex_windings,
+            vertex_shifts,
+        )
 
         return {
             "part_name": self.part.name,

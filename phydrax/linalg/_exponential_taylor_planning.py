@@ -17,6 +17,7 @@ from jax import Array
 
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
+from ..typing import parse, PRNGKey
 from ._assembly import assemble_diagonal
 from ._operators import (
     AbstractLinearOperator,
@@ -349,7 +350,7 @@ def _stored_norm_one(operator: AbstractLinearOperator, /) -> Array:
 def _estimated_power_norm_one(
     operator: AbstractLinearOperator,
     plan: TaylorExponentialPlan,
-    key: Array,
+    key: PRNGKey,
     power: int,
     /,
 ) -> Array:
@@ -406,7 +407,7 @@ def _estimated_power_norm_one(
 def _prepare(
     operator: AbstractLinearOperator,
     plan: TaylorExponentialPlan,
-    key: Array | None,
+    key: PRNGKey | None,
     numeric_version: Array,
     prepared_id: str,
     /,
@@ -415,17 +416,9 @@ def _prepare(
         raise ValueError(
             "Estimated Taylor norm planning requires an explicit JAX PRNG key."
         )
-    if key is None:
-        selected_key = None
-    else:
-        selected_key = jnp.asarray(key)
-        typed_key = jax.dtypes.issubdtype(selected_key.dtype, jax.dtypes.prng_key)
-        legacy_key = selected_key.shape == (2,) and selected_key.dtype == jnp.uint32
-        if not ((typed_key and selected_key.shape == ()) or legacy_key):
-            raise TypeError("key must be a typed JAX PRNG key or legacy uint32[2] key.")
+    selected_key = None if key is None else parse(key, PRNGKey, "key")
     if plan.feasible:
-        if plan.norm_source == "estimated-block-1-norm":
-            assert selected_key is not None
+        if plan.norm_source == "estimated-block-1-norm" and selected_key is not None:
             powers = jnp.stack(
                 tuple(
                     _estimated_power_norm_one(operator, plan, selected_key, power)
@@ -468,7 +461,7 @@ def prepare_taylor_exponential_action(
     policy_or_plan: TaylorExponentialPolicy | TaylorExponentialPlan | None = None,
     /,
     *,
-    key: Array | None = None,
+    key: PRNGKey | None = None,
 ) -> PreparedTaylorExponentialAction:
     """Bind one operator and its finite-work norm evidence, without an RHS."""
     plan = (
@@ -492,7 +485,7 @@ def refresh_taylor_exponential_action(
     operator: AbstractLinearOperator,
     /,
     *,
-    key: Array | None = None,
+    key: PRNGKey | None = None,
 ) -> PreparedTaylorExponentialAction:
     """Rebind numerical operator coefficients while retaining structural identity."""
     if not isinstance(prepared, PreparedTaylorExponentialAction):

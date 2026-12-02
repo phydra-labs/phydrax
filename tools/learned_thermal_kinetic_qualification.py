@@ -16,12 +16,17 @@ from benchmarks._io import write_json_atomic
 from phydrax import config as pxconfig
 from phydrax._fingerprint import canonical_fingerprint
 from phydrax.discretization.discrete_velocity._learned_thermal_research import (
+    ExtendedParticleEquilibriumResult,
     IntegerVelocityFrameShiftPlan,
+    IntegerVelocityFrameShiftResult,
+    LearnedThermalEnergyResult,
     LearnedThermalResearchStatus,
     MatchedThermalCrossRelaxationPlan,
     PositiveLearnedThermalEnergyPlan,
     PressureExtendedParticleEquilibriumPlan,
+    ThermalCrossRelaxationResult,
     ThermalFrameMoments,
+    ThermalQuasiEquilibriumResult,
 )
 from phydrax.discretization.discrete_velocity._quadrature import (
     CertifiedDiscreteVelocityQuadrature,
@@ -124,20 +129,14 @@ def _frame_roundtrip_residual(
     )
 
 
-def _qualification() -> dict[str, Any]:
-    quadrature = _d2q9_quadrature()
-    particle_plan = PressureExtendedParticleEquilibriumPlan(quadrature)
-    thermal_plan = MatchedThermalCrossRelaxationPlan(quadrature)
-
-    density = jnp.asarray((1.20, 0.85, 1.05, 0.95), dtype=jnp.float64)
-    velocity = jnp.asarray(
-        ((0.060, -0.030), (-0.040, 0.050), (0.075, 0.025), (-0.055, -0.035)),
-        dtype=jnp.float64,
-    )
-    pressure = jnp.asarray((0.54, 0.36, 0.42, 0.48), dtype=jnp.float64)
-    temperature = pressure / density
-    total_energy = jnp.asarray((2.20, 2.65, 3.10, 2.45), dtype=jnp.float64)
-
+def _particle_moment_witness(
+    quadrature: CertifiedDiscreteVelocityQuadrature,
+    particle_plan: PressureExtendedParticleEquilibriumPlan,
+    density: jax.Array,
+    velocity: jax.Array,
+    pressure: jax.Array,
+    /,
+) -> tuple[ExtendedParticleEquilibriumResult, float]:
     particle = particle_plan.evaluate(density, velocity, pressure)
     independently_recovered_density = jnp.sum(particle.populations, axis=-1)
     independently_recovered_momentum = jnp.einsum(
@@ -158,7 +157,23 @@ def _qualification() -> dict[str, Any]:
         independently_recovered_stress - target_stress,
         particle.evidence.maximum_absolute_moment_residual,
     )
+    return particle, particle_moment_residual
 
+
+def _learned_energy_witness(
+    quadrature: CertifiedDiscreteVelocityQuadrature, total_energy: jax.Array, /
+) -> tuple[
+    PositiveLearnedThermalEnergyPlan,
+    LearnedThermalEnergyResult,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    float,
+    float,
+    bool,
+]:
     statistics = _thermal_statistics(quadrature)
     natural_parameters = jnp.asarray(
         (0.20, 0.11, -0.07, -0.06, 0.025, 0.018, -0.012, 0.009, -0.015),
@@ -214,7 +229,44 @@ def _qualification() -> dict[str, Any]:
         & jnp.all(jnp.isfinite(parameter_gradient))
         & jnp.isfinite(native_energy_gradient)
     )
+    return (
+        energy_plan,
+        learned_energy,
+        statistics,
+        natural_parameters,
+        independent_energy_residual,
+        sufficient_moment_residual,
+        native_energy_gradient,
+        statistic_gradient_norm,
+        parameter_gradient_norm,
+        gradients_finite,
+    )
 
+
+def _thermal_collision_witness(
+    quadrature: CertifiedDiscreteVelocityQuadrature,
+    thermal_plan: MatchedThermalCrossRelaxationPlan,
+    particle: ExtendedParticleEquilibriumResult,
+    learned_energy: LearnedThermalEnergyResult,
+    velocity: jax.Array,
+    temperature: jax.Array,
+    total_energy: jax.Array,
+    /,
+) -> tuple[
+    ThermalQuasiEquilibriumResult,
+    ThermalQuasiEquilibriumResult,
+    ThermalCrossRelaxationResult,
+    float,
+    float,
+    jax.Array,
+    jax.Array,
+    float,
+    jax.Array,
+    jax.Array,
+    float,
+    float,
+    float,
+]:
     zero_quasi = thermal_plan.quasi_equilibrium(
         learned_energy.populations,
         particle.populations,
@@ -274,7 +326,35 @@ def _qualification() -> dict[str, Any]:
     unit_prandtl_cross_increment = float(
         jnp.max(jnp.abs(cross_relaxation.cross_relaxation_increment[-1]))
     )
+    return (
+        zero_quasi,
+        corrected_quasi,
+        cross_relaxation,
+        zero_correction_norm,
+        zero_stress_defect_norm,
+        corrected_stress_defect_norms,
+        corrected_correction_norms,
+        quasi_energy_residual,
+        particle_relaxation_time,
+        prescribed_prandtl,
+        cross_energy_residual,
+        effective_prandtl_residual,
+        unit_prandtl_cross_increment,
+    )
 
+
+def _thermal_frame_witness(
+    quadrature: CertifiedDiscreteVelocityQuadrature,
+    particle: ExtendedParticleEquilibriumResult,
+    learned_energy: LearnedThermalEnergyResult,
+    /,
+) -> tuple[
+    IntegerVelocityFrameShiftPlan,
+    jax.Array,
+    IntegerVelocityFrameShiftResult,
+    float,
+    float,
+]:
     frame_shift = jnp.asarray((1.0, -1.0), dtype=jnp.float64)
     frame_plan = IntegerVelocityFrameShiftPlan(quadrature, frame_shift)
     frame = frame_plan.forward(particle.populations, learned_energy.populations)
@@ -305,7 +385,27 @@ def _qualification() -> dict[str, Any]:
     )
     frame_roundtrip = frame_plan.inverse(shifted_moments)
     frame_roundtrip_residual = _frame_roundtrip_residual(source_moments, frame_roundtrip)
+    return (
+        frame_plan,
+        frame_shift,
+        frame,
+        frame_identity_residual,
+        frame_roundtrip_residual,
+    )
 
+
+def _thermal_refusal_witness(
+    quadrature: CertifiedDiscreteVelocityQuadrature,
+    particle_plan: PressureExtendedParticleEquilibriumPlan,
+    thermal_plan: MatchedThermalCrossRelaxationPlan,
+    frame_plan: IntegerVelocityFrameShiftPlan,
+    particle: ExtendedParticleEquilibriumResult,
+    learned_energy: LearnedThermalEnergyResult,
+    statistics: jax.Array,
+    natural_parameters: jax.Array,
+    velocity: jax.Array,
+    /,
+) -> dict[str, Any]:
     outside_particle = particle_plan.evaluate(
         jnp.asarray(1.0, dtype=jnp.float64),
         jnp.zeros((2,), dtype=jnp.float64),
@@ -395,96 +495,19 @@ def _qualification() -> dict[str, Any]:
             non_d2q9_cross_relaxation_refused
         ),
     }
+    return refusals
 
-    gates = {
-        "pressure_extended_particle_mass_momentum_stress": bool(
-            _all_successful(particle.status)
-            and bool(jnp.all(particle.populations > 0.0))
-            and particle_moment_residual <= THRESHOLDS["maximum_moment_residual"]
-        ),
-        "richer_positive_learned_energy_exact_native_moment": bool(
-            statistics.shape[-1] == 9
-            and _all_successful(learned_energy.status)
-            and bool(jnp.all(learned_energy.populations > 0.0))
-            and _maximum_absolute(
-                independent_energy_residual,
-                learned_energy.evidence.total_energy_residual,
-                sufficient_moment_residual,
-            )
-            <= THRESHOLDS["maximum_native_energy_residual"]
-        ),
-        "learned_energy_gradients_are_real_and_nontrivial": bool(
-            gradients_finite
-            and statistic_gradient_norm >= THRESHOLDS["minimum_gradient_norm"]
-            and parameter_gradient_norm >= THRESHOLDS["minimum_gradient_norm"]
-            and abs(float(native_energy_gradient) - 1.0)
-            <= THRESHOLDS["maximum_gradient_energy_identity_residual"]
-        ),
-        "g_star_zero_stress_limit": bool(
-            _all_successful(zero_quasi.status)
-            and zero_stress_defect_norm == 0.0
-            and zero_correction_norm == 0.0
-            and bool(jnp.array_equal(zero_quasi.populations, learned_energy.populations))
-        ),
-        "g_star_nonzero_stress_correction_conserves_native_energy": bool(
-            _all_successful(corrected_quasi.status)
-            and bool(
-                jnp.all(
-                    corrected_stress_defect_norms >= THRESHOLDS["minimum_gradient_norm"]
-                )
-            )
-            and bool(
-                jnp.all(corrected_correction_norms >= THRESHOLDS["minimum_gradient_norm"])
-            )
-            and quasi_energy_residual <= THRESHOLDS["maximum_quasi_energy_residual"]
-        ),
-        "independently_prescribed_prandtl_cross_relaxation": bool(
-            _all_successful(cross_relaxation.status)
-            and len(set(_vector(prescribed_prandtl))) == prescribed_prandtl.size
-            and bool(jnp.any(prescribed_prandtl != 1.0))
-            and effective_prandtl_residual
-            <= THRESHOLDS["maximum_effective_prandtl_residual"]
-            and unit_prandtl_cross_increment
-            <= THRESHOLDS["maximum_native_energy_residual"]
-        ),
-        "cross_relaxation_conserves_native_energy": bool(
-            cross_energy_residual
-            <= THRESHOLDS["maximum_cross_relaxation_energy_residual"]
-            and bool(jnp.all(cross_relaxation.populations > 0.0))
-        ),
-        "integer_frame_shift_moment_transformation": bool(
-            _all_successful(frame.status)
-            and bool(jnp.all(frame.evidence.admissibility.admissible))
-            and frame_identity_residual <= THRESHOLDS["maximum_frame_identity_residual"]
-        ),
-        "integer_frame_shift_roundtrip": bool(
-            frame_roundtrip_residual <= THRESHOLDS["maximum_frame_roundtrip_residual"]
-        ),
-        "outside_support_and_off_lattice_misuse_refused": bool(
-            refusals["pressure_outside_support"]["status"]
-            == refusals["pressure_outside_support"]["expected_status"]
-            and refusals["pressure_outside_support"]["populations_exactly_zero"]
-            and refusals["learned_energy_outside_support"]["status"]
-            == refusals["learned_energy_outside_support"]["expected_status"]
-            and refusals["learned_energy_outside_support"]["populations_exactly_zero"]
-            and refusals["quasi_equilibrium_outside_temperature_support"]["status"]
-            == refusals["quasi_equilibrium_outside_temperature_support"][
-                "expected_status"
-            ]
-            and refusals["quasi_equilibrium_outside_temperature_support"][
-                "populations_exactly_zero"
-            ]
-            and refusals["frame_outside_convex_support"]["status"]
-            == refusals["frame_outside_convex_support"]["expected_status"]
-            and not refusals["frame_outside_convex_support"]["admissible"]
-            and fractional_shift_refused
-            and off_lattice_frame_refused
-            and non_d2q9_particle_refused
-            and non_d2q9_cross_relaxation_refused
-        ),
-    }
 
-    report: dict[str, Any] = {
+def _thermal_report_header(
+    density: jax.Array,
+    quadrature: CertifiedDiscreteVelocityQuadrature,
+    particle_plan: PressureExtendedParticleEquilibriumPlan,
+    energy_plan: PositiveLearnedThermalEnergyPlan,
+    thermal_plan: MatchedThermalCrossRelaxationPlan,
+    frame_plan: IntegerVelocityFrameShiftPlan,
+    /,
+) -> dict[str, Any]:
+    return {
         "tool": "learned_thermal_kinetic_qualification",
         "qualification": "deterministic isolated learned-thermal kinetic ingredients",
         "scope": {
@@ -545,6 +568,239 @@ def _qualification() -> dict[str, Any]:
             "frame_shift_plan": frame_plan.plan_id,
         },
         "thresholds": THRESHOLDS,
+    }
+
+
+def _thermal_collision_gates(
+    learned_energy: LearnedThermalEnergyResult,
+    zero_quasi: ThermalQuasiEquilibriumResult,
+    corrected_quasi: ThermalQuasiEquilibriumResult,
+    cross_relaxation: ThermalCrossRelaxationResult,
+    zero_stress_defect_norm: float,
+    zero_correction_norm: float,
+    corrected_stress_defect_norms: jax.Array,
+    corrected_correction_norms: jax.Array,
+    quasi_energy_residual: float,
+    prescribed_prandtl: jax.Array,
+    effective_prandtl_residual: float,
+    unit_prandtl_cross_increment: float,
+    cross_energy_residual: float,
+    /,
+) -> dict[str, bool]:
+    return {
+        "g_star_zero_stress_limit": bool(
+            _all_successful(zero_quasi.status)
+            and zero_stress_defect_norm == 0.0
+            and zero_correction_norm == 0.0
+            and bool(jnp.array_equal(zero_quasi.populations, learned_energy.populations))
+        ),
+        "g_star_nonzero_stress_correction_conserves_native_energy": bool(
+            _all_successful(corrected_quasi.status)
+            and bool(
+                jnp.all(
+                    corrected_stress_defect_norms >= THRESHOLDS["minimum_gradient_norm"]
+                )
+            )
+            and bool(
+                jnp.all(corrected_correction_norms >= THRESHOLDS["minimum_gradient_norm"])
+            )
+            and quasi_energy_residual <= THRESHOLDS["maximum_quasi_energy_residual"]
+        ),
+        "independently_prescribed_prandtl_cross_relaxation": bool(
+            _all_successful(cross_relaxation.status)
+            and len(set(_vector(prescribed_prandtl))) == prescribed_prandtl.size
+            and bool(jnp.any(prescribed_prandtl != 1.0))
+            and effective_prandtl_residual
+            <= THRESHOLDS["maximum_effective_prandtl_residual"]
+            and unit_prandtl_cross_increment
+            <= THRESHOLDS["maximum_native_energy_residual"]
+        ),
+        "cross_relaxation_conserves_native_energy": bool(
+            cross_energy_residual
+            <= THRESHOLDS["maximum_cross_relaxation_energy_residual"]
+            and bool(jnp.all(cross_relaxation.populations > 0.0))
+        ),
+    }
+
+
+def _thermal_refusals_pass(refusals: dict[str, Any], /) -> bool:
+    return bool(
+        refusals["pressure_outside_support"]["status"]
+        == refusals["pressure_outside_support"]["expected_status"]
+        and refusals["pressure_outside_support"]["populations_exactly_zero"]
+        and refusals["learned_energy_outside_support"]["status"]
+        == refusals["learned_energy_outside_support"]["expected_status"]
+        and refusals["learned_energy_outside_support"]["populations_exactly_zero"]
+        and refusals["quasi_equilibrium_outside_temperature_support"]["status"]
+        == refusals["quasi_equilibrium_outside_temperature_support"]["expected_status"]
+        and refusals["quasi_equilibrium_outside_temperature_support"][
+            "populations_exactly_zero"
+        ]
+        and refusals["frame_outside_convex_support"]["status"]
+        == refusals["frame_outside_convex_support"]["expected_status"]
+        and not refusals["frame_outside_convex_support"]["admissible"]
+        and refusals["fractional_frame_shift_rejected_at_construction"]
+        and refusals["off_lattice_frame_rule_rejected_at_construction"]
+        and refusals["non_d2q9_particle_rule_rejected_at_construction"]
+        and refusals["non_d2q9_cross_relaxation_rule_rejected_at_construction"]
+    )
+
+
+def _thermal_frame_record(
+    frame: IntegerVelocityFrameShiftResult,
+    frame_shift: jax.Array,
+    frame_identity_residual: float,
+    frame_roundtrip_residual: float,
+    /,
+) -> dict[str, Any]:
+    return {
+        "shift": _vector(frame_shift),
+        "all_successful": _all_successful(frame.status),
+        "all_relative_velocities_inside_support": bool(
+            jnp.all(frame.evidence.admissibility.admissible)
+        ),
+        "minimum_interior_margin": float(
+            jnp.min(frame.evidence.admissibility.interior_margin)
+        ),
+        "maximum_forward_identity_residual": frame_identity_residual,
+        "maximum_inverse_roundtrip_residual": frame_roundtrip_residual,
+    }
+
+
+def _thermal_frame_gates(
+    frame: IntegerVelocityFrameShiftResult,
+    frame_identity_residual: float,
+    frame_roundtrip_residual: float,
+    /,
+) -> dict[str, bool]:
+    return {
+        "integer_frame_shift_moment_transformation": bool(
+            _all_successful(frame.status)
+            and bool(jnp.all(frame.evidence.admissibility.admissible))
+            and frame_identity_residual <= THRESHOLDS["maximum_frame_identity_residual"]
+        ),
+        "integer_frame_shift_roundtrip": bool(
+            frame_roundtrip_residual <= THRESHOLDS["maximum_frame_roundtrip_residual"]
+        ),
+    }
+
+
+def _qualification() -> dict[str, Any]:
+    quadrature = _d2q9_quadrature()
+    particle_plan = PressureExtendedParticleEquilibriumPlan(quadrature)
+    thermal_plan = MatchedThermalCrossRelaxationPlan(quadrature)
+
+    density = jnp.asarray((1.20, 0.85, 1.05, 0.95), dtype=jnp.float64)
+    velocity = jnp.asarray(
+        ((0.060, -0.030), (-0.040, 0.050), (0.075, 0.025), (-0.055, -0.035)),
+        dtype=jnp.float64,
+    )
+    pressure = jnp.asarray((0.54, 0.36, 0.42, 0.48), dtype=jnp.float64)
+    temperature = pressure / density
+    total_energy = jnp.asarray((2.20, 2.65, 3.10, 2.45), dtype=jnp.float64)
+
+    particle, particle_moment_residual = _particle_moment_witness(
+        quadrature, particle_plan, density, velocity, pressure
+    )
+    (
+        energy_plan,
+        learned_energy,
+        statistics,
+        natural_parameters,
+        independent_energy_residual,
+        sufficient_moment_residual,
+        native_energy_gradient,
+        statistic_gradient_norm,
+        parameter_gradient_norm,
+        gradients_finite,
+    ) = _learned_energy_witness(quadrature, total_energy)
+    (
+        zero_quasi,
+        corrected_quasi,
+        cross_relaxation,
+        zero_correction_norm,
+        zero_stress_defect_norm,
+        corrected_stress_defect_norms,
+        corrected_correction_norms,
+        quasi_energy_residual,
+        particle_relaxation_time,
+        prescribed_prandtl,
+        cross_energy_residual,
+        effective_prandtl_residual,
+        unit_prandtl_cross_increment,
+    ) = _thermal_collision_witness(
+        quadrature,
+        thermal_plan,
+        particle,
+        learned_energy,
+        velocity,
+        temperature,
+        total_energy,
+    )
+    frame_plan, frame_shift, frame, frame_identity_residual, frame_roundtrip_residual = (
+        _thermal_frame_witness(quadrature, particle, learned_energy)
+    )
+    refusals = _thermal_refusal_witness(
+        quadrature,
+        particle_plan,
+        thermal_plan,
+        frame_plan,
+        particle,
+        learned_energy,
+        statistics,
+        natural_parameters,
+        velocity,
+    )
+
+    gates = {
+        "pressure_extended_particle_mass_momentum_stress": bool(
+            _all_successful(particle.status)
+            and bool(jnp.all(particle.populations > 0.0))
+            and particle_moment_residual <= THRESHOLDS["maximum_moment_residual"]
+        ),
+        "richer_positive_learned_energy_exact_native_moment": bool(
+            statistics.shape[-1] == 9
+            and _all_successful(learned_energy.status)
+            and bool(jnp.all(learned_energy.populations > 0.0))
+            and _maximum_absolute(
+                independent_energy_residual,
+                learned_energy.evidence.total_energy_residual,
+                sufficient_moment_residual,
+            )
+            <= THRESHOLDS["maximum_native_energy_residual"]
+        ),
+        "learned_energy_gradients_are_real_and_nontrivial": bool(
+            gradients_finite
+            and statistic_gradient_norm >= THRESHOLDS["minimum_gradient_norm"]
+            and parameter_gradient_norm >= THRESHOLDS["minimum_gradient_norm"]
+            and abs(float(native_energy_gradient) - 1.0)
+            <= THRESHOLDS["maximum_gradient_energy_identity_residual"]
+        ),
+        **_thermal_collision_gates(
+            learned_energy,
+            zero_quasi,
+            corrected_quasi,
+            cross_relaxation,
+            zero_stress_defect_norm,
+            zero_correction_norm,
+            corrected_stress_defect_norms,
+            corrected_correction_norms,
+            quasi_energy_residual,
+            prescribed_prandtl,
+            effective_prandtl_residual,
+            unit_prandtl_cross_increment,
+            cross_energy_residual,
+        ),
+        **_thermal_frame_gates(frame, frame_identity_residual, frame_roundtrip_residual),
+        "outside_support_and_off_lattice_misuse_refused": _thermal_refusals_pass(
+            refusals
+        ),
+    }
+
+    report: dict[str, Any] = {
+        **_thermal_report_header(
+            density, quadrature, particle_plan, energy_plan, thermal_plan, frame_plan
+        ),
         "states": {
             "density": _vector(density),
             "velocity": _matrix(velocity),
@@ -612,18 +868,9 @@ def _qualification() -> dict[str, Any]:
             ),
             "minimum_population": float(jnp.min(cross_relaxation.populations)),
         },
-        "integer_frame_shift": {
-            "shift": _vector(frame_shift),
-            "all_successful": _all_successful(frame.status),
-            "all_relative_velocities_inside_support": bool(
-                jnp.all(frame.evidence.admissibility.admissible)
-            ),
-            "minimum_interior_margin": float(
-                jnp.min(frame.evidence.admissibility.interior_margin)
-            ),
-            "maximum_forward_identity_residual": frame_identity_residual,
-            "maximum_inverse_roundtrip_residual": frame_roundtrip_residual,
-        },
+        "integer_frame_shift": _thermal_frame_record(
+            frame, frame_shift, frame_identity_residual, frame_roundtrip_residual
+        ),
         "refusals": refusals,
         "gates": gates,
     }

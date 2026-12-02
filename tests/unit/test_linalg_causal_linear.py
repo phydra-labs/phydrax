@@ -53,26 +53,29 @@ def _problem(dtype: Any = jnp.float64) -> Any:
     return transitions, residuals
 
 
-def test_linalg_causal_linear_scenario_1() -> None:
-    for damping in (0.0, 0.3):
-        transitions, residuals = _problem()
-        operator = _dense_operator(transitions)
-        expected = jnp.linalg.solve(
-            operator.T @ operator + damping * jnp.eye(operator.shape[1]),
-            -operator.T @ residuals.reshape((-1,)),
-        ).reshape(residuals.shape)
+@pytest.mark.parametrize("damping", (0.0, 0.3))
+def test_causal_least_squares_matches_dense_normal_equations(damping: Any) -> None:
+    transitions, residuals = _problem()
+    operator = _dense_operator(transitions)
+    expected = jnp.linalg.solve(
+        operator.T @ operator + damping * jnp.eye(operator.shape[1]),
+        -operator.T @ residuals.reshape((-1,)),
+    ).reshape(residuals.shape)
 
-        actual = jax.jit(solve_causal_least_squares)(
-            transitions,
-            residuals,
-            jnp.asarray(damping),
-        )
+    actual = jax.jit(solve_causal_least_squares)(
+        transitions,
+        residuals,
+        jnp.asarray(damping),
+    )
 
-        assert jnp.allclose(actual, expected, atol=1e-11, rtol=1e-11)
-        assert jnp.allclose(
-            causal_linearized_residual(transitions, residuals, actual).reshape((-1,)),
-            residuals.reshape((-1,)) + operator @ actual.reshape((-1,)),
-        )
+    assert jnp.allclose(actual, expected, atol=1e-11, rtol=1e-11)
+    assert jnp.allclose(
+        causal_linearized_residual(transitions, residuals, actual).reshape((-1,)),
+        residuals.reshape((-1,)) + operator @ actual.reshape((-1,)),
+    )
+
+
+def test_causal_linear_solves_have_correct_reverse_derivatives() -> None:
     transitions, right = _problem()
     operator = _dense_operator(transitions)
     weights = jnp.arange(right.size, dtype=right.dtype).reshape(right.shape)
@@ -83,6 +86,9 @@ def test_linalg_causal_linear_scenario_1() -> None:
     expected = jnp.linalg.solve(operator.T, weights.reshape((-1,))).reshape(right.shape)
 
     assert jnp.allclose(gradient, expected)
+
+
+def test_causal_linear_contract_rejects_invalid_shapes_and_damping() -> None:
     transitions, residuals = _problem()
     with pytest.raises(ValueError, match="transitions"):
         associative_affine_solve(transitions[:, 0], residuals)
@@ -90,6 +96,9 @@ def test_linalg_causal_linear_scenario_1() -> None:
         associative_affine_solve(transitions, residuals[:, :1])
     with pytest.raises(Exception, match="nonnegative"):
         solve_causal_least_squares(transitions, residuals, jnp.asarray(-1.0))
+
+
+def test_affine_and_transpose_scans_match_dense_triangular_solves() -> None:
     transitions, right = _problem()
     operator = _dense_operator(transitions)
 
@@ -104,6 +113,9 @@ def test_linalg_causal_linear_scenario_1() -> None:
         transpose.reshape((-1,)),
         jnp.linalg.solve(operator.T, right.reshape((-1,))),
     )
+
+
+def test_gaussian_scan_combination_fails_closed_on_singular_system() -> None:
     left = GaussianFilterElement(
         jnp.asarray([[1.0]]),
         jnp.asarray([0.0]),

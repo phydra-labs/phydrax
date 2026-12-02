@@ -79,7 +79,7 @@ def _velocity(state: Any) -> Any:
     )
 
 
-def test_cosmology_sidm_frequent_scenario_1() -> None:
+def test_pair_owned_drag_diffusion_is_momentum_energy_and_psd_conservative() -> None:
     plan, state = _case()
     dt = _step_for_drag(plan, state, 0.02)
     result = plan.apply(state, jr.key(5), 11, dt)
@@ -96,6 +96,11 @@ def test_cosmology_sidm_frequent_scenario_1() -> None:
     covariance = result.diagnostics.pair_diffusion_covariance
     eigenvalues = jnp.linalg.eigvalsh(covariance)
     assert bool(jnp.all(eigenvalues >= -2.0e-14))
+
+
+def test_frequent_schedule_covers_every_supported_edge_once_with_aggregate_bound() -> (
+    None
+):
     particles = phx.discretization.ParticleSetPlan(
         jnp.asarray((3, 1, 2)), jnp.ones((3,)), ambient_dimension=3
     ).prepare()
@@ -145,6 +150,9 @@ def test_cosmology_sidm_frequent_scenario_1() -> None:
             <= plan.maximum_drag_fraction_per_step
         )
     )
+
+
+def test_frequent_profile_refuses_invalid_timestep_without_switching_regime() -> None:
     plan, state = _case(maximum_drag=0.05)
     dt = _step_for_drag(plan, state, 0.5)
     result = plan.apply(state, jr.key(4), 3, dt)
@@ -157,6 +165,9 @@ def test_cosmology_sidm_frequent_scenario_1() -> None:
         strict=True,
     ):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_frequent_profile_refuses_unequal_packet_weights_without_partial_update() -> None:
     plan, state = _case(weights=(2.0, 1.0))
     result = plan.apply(state, jr.key(19), 2, 1.0e-3)
 
@@ -168,6 +179,9 @@ def test_cosmology_sidm_frequent_scenario_1() -> None:
         strict=True,
     ):
         np.testing.assert_array_equal(actual, expected)
+
+
+def test_frequent_profile_refuses_nonidentical_species_kernel() -> None:
     particles = phx.discretization.ParticleSetPlan(
         jnp.asarray((1, 2)), jnp.ones((2,)), ambient_dimension=3
     ).prepare()
@@ -188,6 +202,11 @@ def test_cosmology_sidm_frequent_scenario_1() -> None:
             split,
             smoothing_length_comoving=0.5,
         )
+
+
+def test_frequent_profile_refuses_azimuth_dependent_kernel_without_tensor_moments() -> (
+    None
+):
     plan, _ = _case()
     anisotropic_split = eqx.tree_at(
         lambda value: value.kernel.azimuths,
@@ -202,6 +221,9 @@ def test_cosmology_sidm_frequent_scenario_1() -> None:
             anisotropic_split,
             smoothing_length_comoving=plan.smoothing_length_comoving,
         )
+
+
+def test_split_angle_sweep_reconstructs_full_kernel_without_gap_or_overlap() -> None:
     species = DarkSectorSpeciesPlan("chi", 1.0)
     kernel = TwoBodyDifferentialKernelPlan.constant_isotropic(species, 0.2)
     small_transfer = []

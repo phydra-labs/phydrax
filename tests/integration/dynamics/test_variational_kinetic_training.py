@@ -46,7 +46,7 @@ def _data(steps: Any = 300) -> Any:
     )
 
 
-def test_variational_kinetic_training_scenario_1() -> None:
+def test_variational_training_selects_executable_canonical_coordinate() -> None:
     data = _data()
     policy = phx.dynamics.identification.VariationalKineticTrainingPolicy(
         maximum_steps=4,
@@ -74,6 +74,9 @@ def test_variational_kinetic_training_scenario_1() -> None:
         jnp.asarray([0.4, -0.2])
     )
     assert jnp.all(jnp.isfinite(gradient))
+
+
+def test_training_capacity_and_shape_fail_closed() -> None:
     data = _data(20)
     policy = phx.dynamics.identification.VariationalKineticTrainingPolicy(
         maximum_steps=0, maximum_transitions=5
@@ -88,6 +91,9 @@ def test_variational_kinetic_training_scenario_1() -> None:
             policy=policy,
             n_modes=1,
         )
+
+
+def test_unsuccessful_score_commits_no_update_and_stops_infeasible() -> None:
     data = _data(40)
     encoder = _UnsupportedEncoder()
     policy = phx.dynamics.identification.VariationalKineticTrainingPolicy(

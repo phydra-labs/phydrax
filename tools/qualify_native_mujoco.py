@@ -941,53 +941,16 @@ def _model_manifest_summary(adaptation: RobotAdaptation, /) -> dict[str, object]
     }
 
 
-def _contact_physics(
-    mujoco: Any,
-    model: Any,
-    adaptation: RobotAdaptation,
-    prepared: PreparedNativeRobotModel,
-    samples: Sequence[tuple[np.ndarray, ...]],
-    tolerance: Mapping[str, float],
-    config: Mapping[str, Any] | None,
+def _native_contact_step_checks(
+    articulation: Any,
+    collision: Any,
+    gravity: jax.Array,
+    limits: Mapping[str, Any],
+    reset_ok: bool,
+    results: Sequence[Any],
     /,
-) -> dict[str, object]:
-    """Different laws: geometry identity plus native step invariants and rest.
-
-    The native plant is executed under its own inelastic hard-contact law and
-    checked against physical invariants (non-penetration, energy ledger,
-    non-positive contact work, rest, time-step refinement and search-backend
-    parity); MuJoCo is simulated under its soft law and checked only against
-    its own rest invariant. Trajectories and forces are never compared.
-    """
-
-    evidence = adaptation.evidence
-    assert isinstance(evidence, MujocoModelEvidence)
-    collision = prepared.model.collision
-    if collision is None:
-        return _not_evaluated("the model lowers no native contact geometry")
-    law = {
-        "native": collision.contact_law,
-        "provider": "mujoco regularized soft contact",
-    }
-    geometry = _contact_geometry(mujoco, model, evidence, prepared, samples, tolerance)
-    if config is None:
-        record = _not_evaluated(
-            "the fixture declares no native contact rollout; geometry alone is "
-            "not a contact-physics pass"
-        )
-        record.update({"geometry_prerequisite": _tier(geometry), "law": law})
-        return record
-    limits = config["tolerances"]
-    articulation = prepared.articulation
-    gravity = jnp.asarray(evidence.gravity)
-    plant, reset_ok, results = _native_rollout(
-        prepared,
-        evidence,
-        config,
-        config["search_backend"],
-        float(config["step_duration_s"]),
-        int(config["steps"]),
-    )
+) -> tuple[list[dict[str, object]], Any, float]:
+    """Reduce native contact, work/energy and rest witnesses in step order."""
     checks: list[dict[str, object]] = [_check("native-reset-admissible", reset_ok)]
     previous_energy: float | None = None
     contact_seen = 0.0
@@ -1071,6 +1034,93 @@ def _contact_physics(
             final_gap_m=final_gap,
         )
     )
+    return checks, final, final_gap
+
+
+def _provider_contact_rest(
+    mujoco: Any,
+    model: Any,
+    evidence: MujocoModelEvidence,
+    collision: Any,
+    limits: Mapping[str, Any],
+    /,
+) -> tuple[float, dict[str, object]]:
+    """Run MuJoCo's own soft-contact rest check without comparing trajectories."""
+    data = mujoco.MjData(model)
+    mujoco.mj_resetData(model, data)
+    settle_steps = int(round(limits["provider_settle_s"] / float(model.opt.timestep)))
+    for _ in range(settle_steps):
+        mujoco.mj_step(model, data)
+    geom_id = {geom.native_name: geom.mujoco_geom_id for geom in evidence.geoms}
+    provider_gaps = [
+        float(
+            mujoco.mj_geomDistance(
+                model, data, geom_id[plane], geom_id[primitive], 10.0, None
+            )
+        )
+        for plane in collision.plane_names.names
+        for primitive in collision.names.names
+    ]
+    provider_gap = min(provider_gaps)
+    return provider_gap, _check(
+        "provider-own-law-rest",
+        abs(provider_gap) <= limits["provider_rest_gap_m"]
+        and float(np.max(np.abs(data.qvel), initial=0.0))
+        <= limits["provider_rest_speed_m_per_s"],
+        provider_rest_gap_m=provider_gap,
+    )
+
+
+def _contact_physics(
+    mujoco: Any,
+    model: Any,
+    adaptation: RobotAdaptation,
+    prepared: PreparedNativeRobotModel,
+    samples: Sequence[tuple[np.ndarray, ...]],
+    tolerance: Mapping[str, float],
+    config: Mapping[str, Any] | None,
+    /,
+) -> dict[str, object]:
+    """Different laws: geometry identity plus native step invariants and rest.
+
+    The native plant is executed under its own inelastic hard-contact law and
+    checked against physical invariants (non-penetration, energy ledger,
+    non-positive contact work, rest, time-step refinement and search-backend
+    parity); MuJoCo is simulated under its soft law and checked only against
+    its own rest invariant. Trajectories and forces are never compared.
+    """
+
+    evidence = adaptation.evidence
+    assert isinstance(evidence, MujocoModelEvidence)
+    collision = prepared.model.collision
+    if collision is None:
+        return _not_evaluated("the model lowers no native contact geometry")
+    law = {
+        "native": collision.contact_law,
+        "provider": "mujoco regularized soft contact",
+    }
+    geometry = _contact_geometry(mujoco, model, evidence, prepared, samples, tolerance)
+    if config is None:
+        record = _not_evaluated(
+            "the fixture declares no native contact rollout; geometry alone is "
+            "not a contact-physics pass"
+        )
+        record.update({"geometry_prerequisite": _tier(geometry), "law": law})
+        return record
+    limits = config["tolerances"]
+    articulation = prepared.articulation
+    gravity = jnp.asarray(evidence.gravity)
+    plant, reset_ok, results = _native_rollout(
+        prepared,
+        evidence,
+        config,
+        config["search_backend"],
+        float(config["step_duration_s"]),
+        int(config["steps"]),
+    )
+    checks, final, final_gap = _native_contact_step_checks(
+        articulation, collision, gravity, limits, reset_ok, results
+    )
     _, refined_ok, refined = _native_rollout(
         prepared,
         evidence,
@@ -1123,31 +1173,10 @@ def _contact_physics(
             reference_ok and all(bool(np.asarray(item.successful)) for item in reference),
         )
     )
-    data = mujoco.MjData(model)
-    mujoco.mj_resetData(model, data)
-    settle_steps = int(round(limits["provider_settle_s"] / float(model.opt.timestep)))
-    for _ in range(settle_steps):
-        mujoco.mj_step(model, data)
-    geom_id = {geom.native_name: geom.mujoco_geom_id for geom in evidence.geoms}
-    provider_gaps = [
-        float(
-            mujoco.mj_geomDistance(
-                model, data, geom_id[plane], geom_id[primitive], 10.0, None
-            )
-        )
-        for plane in collision.plane_names.names
-        for primitive in collision.names.names
-    ]
-    provider_gap = min(provider_gaps)
-    checks.append(
-        _check(
-            "provider-own-law-rest",
-            abs(provider_gap) <= limits["provider_rest_gap_m"]
-            and float(np.max(np.abs(data.qvel), initial=0.0))
-            <= limits["provider_rest_speed_m_per_s"],
-            provider_rest_gap_m=provider_gap,
-        )
+    provider_gap, provider_rest = _provider_contact_rest(
+        mujoco, model, evidence, collision, limits
     )
+    checks.append(provider_rest)
     initial_health = diagnose_initial_model_health(plant)
     radii = _array(collision.radii)
     half_extent = float(np.min(radii)) if radii.size > 0 else None

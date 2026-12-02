@@ -72,7 +72,9 @@ def randomized_pivoted_cholesky(
         raise ValueError("Cannot select more inducing points than source points.")
     rows_valid = jnp.all(jnp.isfinite(values), axis=tuple(range(1, values.ndim)))
     input_valid = jnp.all(rows_valid)
-    safe_points = jnp.nan_to_num(values)
+    safe_points = jnp.where(
+        rows_valid.reshape((-1,) + (1,) * (values.ndim - 1)), values, 0.0
+    )
     diagonal = method.kernel.diagonal(safe_points)
     diagonal = jnp.where(rows_valid, jnp.maximum(diagonal, 0.0), 0.0)
     initial_trace = jnp.sum(diagonal)

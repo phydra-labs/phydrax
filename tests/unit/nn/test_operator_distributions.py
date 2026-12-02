@@ -32,7 +32,7 @@ def _batch(*, cases: Any = 2, size: Any = 6, masked: Any = False) -> Any:
     )
 
 
-def test_operator_distributions_scenario_1() -> None:
+def test_gaussian_distribution_matches_dense_log_density_and_masks_samples() -> None:
     batch = _batch(masked=True)
     query = batch.require_single_query()
     mean = jnp.arange(12, dtype="float64").reshape((2, 6)) / 10.0
@@ -78,6 +78,11 @@ def test_operator_distributions_scenario_1() -> None:
     assert jnp.array_equal(distribution.marginal_variance()[:, -1], jnp.zeros((2,)))
     with pytest.raises(ValueError, match="target must have shape"):
         distribution.log_prob(target[:, :-1])
+
+
+def test_gaussian_operator_parameter_contract_distinguishes_fixed_and_learned_scale() -> (
+    None
+):
     fixed_base = phx.nn.operator.architectures.FNO(
         n_modes=(2,),
         in_channels="scalar",
@@ -113,6 +118,11 @@ def test_operator_distributions_scenario_1() -> None:
             scale_mode="fixed",
             fixed_scale=float("nan"),
         )
+
+
+def test_fixed_scale_gaussian_operator_has_coherent_process_distribution_and_gradient() -> (
+    None
+):
     batch = _batch()
     base = phx.nn.operator.architectures.FNO(
         n_modes=(2,),

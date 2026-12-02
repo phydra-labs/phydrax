@@ -55,7 +55,7 @@ def _static_game(
     )
 
 
-def test_games_hjbi_reference_scenario_1() -> None:
+def test_declared_minmax_orders_and_all_four_action_selectors_are_independent() -> None:
     canonical = solve_discrete_hjbi_reference(
         _static_game(
             lower_order="max_min",
@@ -94,6 +94,9 @@ def test_games_hjbi_reference_scenario_1() -> None:
     assert not bool(mutated.evidence.canonical_saddle_action_orders)
     assert not bool(mutated.saddle)
     assert mutated.status_label == "NONCANONICAL_SADDLE_ACTION_ORDERS"
+
+
+def test_identical_action_orders_cannot_turn_a_non_isaacs_game_into_a_saddle() -> None:
     for identical_order in ("max_min", "min_max"):
         result = solve_discrete_hjbi_reference(
             _static_game(
@@ -118,6 +121,9 @@ def test_games_hjbi_reference_scenario_1() -> None:
             DiscreteHJBIStatus.NONCANONICAL_SADDLE_ACTION_ORDERS
         )
         assert result.status_label == "NONCANONICAL_SADDLE_ACTION_ORDERS"
+
+
+def test_non_isaacs_game_reports_gap_and_never_receives_saddle_label() -> None:
     result = solve_discrete_hjbi_reference(
         _static_game(
             lower_order="max_min",
@@ -137,7 +143,9 @@ def test_games_hjbi_reference_scenario_1() -> None:
     assert "SADDLE" not in result.status_label
 
 
-def test_games_hjbi_reference_scenario_2() -> None:
+def test_discrete_saddle_label_requires_operator_boundary_refinement_and_gap_gates() -> (
+    None
+):
     problem = _static_game(
         lower_order="max_min",
         upper_order="min_max",
@@ -169,6 +177,9 @@ def test_games_hjbi_reference_scenario_2() -> None:
     assert result.status_label == "SUCCESS_DISCRETE_SADDLE_REFERENCE"
     assert int(result.status) == int(DiscreteHJBIStatus.SUCCESS_DISCRETE_SADDLE_REFERENCE)
     assert result.evidence.scope == "declared-bounded-grid-discrete-residuals-only"
+
+
+def test_single_action_positive_diffusion_reduces_to_scalar_heat_solution() -> None:
     sigma = 0.2
     terminal_time = 0.1
     grid = BoundedUniformGrid1D(-1.0, 1.0, 21)
@@ -197,6 +208,9 @@ def test_games_hjbi_reference_scenario_2() -> None:
     np.testing.assert_allclose(result.lower_values, expected, rtol=2e-6, atol=2e-6)
     np.testing.assert_allclose(result.upper_values, expected, rtol=2e-6, atol=2e-6)
     assert bool(result.saddle)
+
+
+def test_refinement_failure_prevents_saddle_even_when_isaacs_gap_is_zero() -> None:
     grid = BoundedUniformGrid1D(-1.0, 1.0, 7)
     time_grid = TimeGrid(jnp.linspace(0.0, 0.1, 5), time_id="hjbi-refinement")
     terminal = np.asarray(grid.points) ** 4
@@ -261,7 +275,7 @@ def test_invalid_action_order_is_rejected_before_coefficient_callbacks_execute()
     assert calls == []
 
 
-def test_games_hjbi_reference_scenario_3() -> None:
+def test_corrected_scalar_lq_hjbi_formula_accepts_well_posed_gamma_cases() -> None:
     time_grid = TimeGrid(jnp.asarray([0.0, 0.1, 0.2]), time_id="scalar-lq-hjbi")
 
     for gamma in (2.0, 1.0, 0.8):
@@ -287,6 +301,9 @@ def test_games_hjbi_reference_scenario_3() -> None:
         scalar_lq_hjbi_solution(time_grid, terminal_weight=1.0, gamma=1.0).denominator,
         1.0,
     )
+
+
+def test_scalar_lq_hjbi_rejects_nonpositive_gamma_and_singular_riccati_horizon() -> None:
     short_grid = TimeGrid(jnp.asarray([0.0, 0.2]), time_id="gamma-gate")
     with pytest.raises(ValueError, match="strictly positive"):
         scalar_lq_hjbi_solution(short_grid, terminal_weight=1.0, gamma=0.0)

@@ -3670,10 +3670,6 @@ def advance_owner_local_mesh_motion(
     target_view: Any = None
     local_error = None
     try:
-        if motion is None:
-            support_lower_target, support_upper_target = support_lower, support_upper
-        else:
-            support_lower_target, support_upper_target = support_lower, support_upper
         target_view = _owner_local_motion_view(
             source,
             target_coordinates,
@@ -3683,8 +3679,8 @@ def advance_owner_local_mesh_motion(
             candidate_revision_id,
             periodic_margin,
             periodic_shell_certificate,
-            support_lower_target,
-            support_upper_target,
+            support_lower,
+            support_upper,
             periodic_target=periodic_target,
             periodic_specification=periodic_specification,
             execution_group=execution_group,

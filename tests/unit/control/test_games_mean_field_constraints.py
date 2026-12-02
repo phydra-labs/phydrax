@@ -370,7 +370,7 @@ def _plan(maximum_iterations: Any = 2, *, damping: Any = 1.0) -> Any:
     )
 
 
-def test_games_mean_field_constraints_scenario_1() -> None:
+def test_constrained_outer_damping_uses_exact_law_mixture_callback() -> None:
     initial = _law(-1.0, "damped-initial", "damped-input-paths")
     problem = _problem(
         initial,
@@ -396,6 +396,9 @@ def test_games_mean_field_constraints_scenario_1() -> None:
         jnp.sort(result.flow.particles.reshape((-1,))),
         [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0],
     )
+
+
+def test_unconstrained_reduction_preserves_current_fixed_point_evidence() -> None:
     initial = _law(0.0, "unconstrained-initial", "unconstrained-input-paths")
     problem = _problem(
         initial,
@@ -421,6 +424,9 @@ def test_games_mean_field_constraints_scenario_1() -> None:
     assert result.induced_source_path_ids[0] == (
         "new-forward-paths:unconstrained-initial"
     )
+
+
+def test_individual_constraint_requires_feasibility_and_original_kkt_evidence() -> None:
     initial = _law(0.0, "individual-initial", "individual-input-paths")
     local = _block(
         "alpha-action-limit",
@@ -460,7 +466,7 @@ def test_games_mean_field_constraints_scenario_1() -> None:
     np.testing.assert_allclose(nonstationary_result.final_stationarity_residual, 0.25)
 
 
-def test_games_mean_field_constraints_scenario_2() -> None:
+def test_aggregate_capacity_distinguishes_generic_population_multipliers() -> None:
     initial = _law(0.0, "generic-initial", "generic-input-paths")
     capacity = _block(
         "population-capacity",
@@ -488,6 +494,9 @@ def test_games_mean_field_constraints_scenario_2() -> None:
     np.testing.assert_allclose(result.population_multipliers[0], [0.25])
     np.testing.assert_allclose(result.population_multipliers[1], [0.75])
     assert result.common_multipliers.shape == (0,)
+
+
+def test_aggregate_capacity_variational_mode_has_one_declared_common_multiplier() -> None:
     initial = _law(0.0, "variational-initial", "variational-input-paths")
     capacity = _block(
         "population-capacity",
@@ -511,6 +520,9 @@ def test_games_mean_field_constraints_scenario_2() -> None:
     np.testing.assert_allclose(result.common_multipliers, [0.5])
     assert result.population_multipliers[0].shape == (0,)
     assert result.population_multipliers[1].shape == (0,)
+
+
+def test_aggregate_derivative_evidence_rejects_wrong_price_vector() -> None:
     initial = _law(0.0, "wrong-price-initial", "wrong-price-paths")
     capacity = _block(
         "population-capacity",
@@ -536,6 +548,9 @@ def test_games_mean_field_constraints_scenario_2() -> None:
         == ConstrainedMeanFieldGameStatus.INVALID_AGGREGATE_DERIVATIVE_EVIDENCE
     )
     assert not result.valid
+
+
+def test_aggregate_dual_and_complementarity_failures_are_separate() -> None:
     for aggregate_residual, multipliers, expected_status in [
         (
             -1.0,
@@ -569,6 +584,9 @@ def test_games_mean_field_constraints_scenario_2() -> None:
         assert result.population_feasibility_history[0]
         assert result.status == expected_status
         assert not result.kkt_validity_history[0]
+
+
+def test_positive_aggregate_prices_require_complete_stationarity() -> None:
     initial = _law(0.0, "nonstationary-price-initial", "nonstationary-price-paths")
     capacity = _block(
         "population-capacity",
@@ -590,6 +608,9 @@ def test_games_mean_field_constraints_scenario_2() -> None:
     assert result.status == ConstrainedMeanFieldGameStatus.INDIVIDUAL_KKT_FAILURE
     np.testing.assert_allclose(result.final_stationarity_residual, 1.0)
     assert not result.kkt_validity_history[0]
+
+
+def test_binding_aggregate_price_is_added_to_original_stationarity() -> None:
     initial = _law(0.0, "binding-price-initial", "binding-price-paths")
     capacity = _block(
         "population-capacity",
@@ -624,7 +645,7 @@ def test_games_mean_field_constraints_scenario_2() -> None:
     )
 
 
-def test_games_mean_field_constraints_scenario_3() -> None:
+def test_generic_aggregate_problem_rejects_a_common_multiplier_claim() -> None:
     initial = _law(0.0, "wrong-common-initial", "wrong-common-input-paths")
     capacity = _block(
         "population-capacity",
@@ -647,6 +668,9 @@ def test_games_mean_field_constraints_scenario_3() -> None:
             multiplier_ids=("lambda-common-capacity",),
             multiplier_layout=wrong_layout,
         )
+
+
+def test_law_consistent_but_population_infeasible_candidate_is_rejected() -> None:
     initial = _law(0.0, "infeasible-initial", "infeasible-input-paths")
     capacity = _block(
         "population-capacity",
@@ -670,6 +694,9 @@ def test_games_mean_field_constraints_scenario_3() -> None:
     assert result.status == ConstrainedMeanFieldGameStatus.POPULATION_INFEASIBLE
     np.testing.assert_allclose(result.final_population_primal_violation, 0.2)
     assert not result.valid
+
+
+def test_population_feasible_but_law_inconsistent_candidate_is_rejected() -> None:
     initial = _law(0.0, "law-mismatch-initial", "law-mismatch-input-paths")
     capacity = _block(
         "population-capacity",
@@ -696,7 +723,7 @@ def test_games_mean_field_constraints_scenario_3() -> None:
     assert not result.valid
 
 
-def test_games_mean_field_constraints_scenario_4() -> None:
+def test_low_effective_sample_size_fails_before_constraint_acceptance() -> None:
     initial = _law(0.0, "low-ess-initial", "low-ess-input-paths")
     capacity = _block(
         "population-capacity",
@@ -719,6 +746,9 @@ def test_games_mean_field_constraints_scenario_4() -> None:
     np.testing.assert_allclose(result.induced_effective_sample_size_history[0], 1.0)
     assert not result.individual_evidence_validity_history[0]
     assert not result.valid
+
+
+def test_candidate_label_retains_sampling_scope_and_separates_stronger_claims() -> None:
     initial = _law(0.0, "claim-initial", "claim-input-paths")
     capacity = _block(
         "population-capacity",

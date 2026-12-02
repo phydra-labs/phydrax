@@ -44,7 +44,7 @@ def _configurations() -> Any:
     return jnp.asarray([[-1, -1], [-1, 1], [1, -1], [1, 1]], dtype=jnp.int32)
 
 
-def test_quantum_discrete_scenario_1() -> None:
+def test_connected_local_estimator_matches_dense_complex_hamiltonian() -> None:
     configurations = _configurations()
     amplitudes = jnp.asarray([1.0 + 0.0j, 0.7 + 0.2j, -0.3 + 0.9j, 1.2 - 0.4j])
     model = _TableAmplitude(
@@ -73,6 +73,9 @@ def test_quantum_discrete_scenario_1() -> None:
     assert jnp.all(local.valid)
     assert jnp.array_equal(local.work_count, jnp.full((4,), 2))
     assert jnp.allclose(local.value, expected)
+
+
+def test_zero_current_amplitude_invalidates_local_estimator() -> None:
     configurations = _configurations()
     model = _TableAmplitude(
         jnp.asarray([-jnp.inf, 0.0, 0.0, 0.0]),

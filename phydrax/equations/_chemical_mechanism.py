@@ -406,10 +406,12 @@ class PreparedChemicalMechanism(StrictModule):
         for phase_id in phase_ids:
             phase = self.schema.phase_specs[phase_id]
             if phase.kind is ChemicalPhaseKind.GAS:
-                assert phase.standard_pressure is not None
-                standard = phase.standard_pressure / (
-                    UNIVERSAL_GAS_CONSTANT * temperature
-                )
+                pressure = phase.standard_pressure
+                if pressure is None:
+                    raise RuntimeError(
+                        "A prepared gas phase is missing its standard pressure."
+                    )
+                standard = pressure / (UNIVERSAL_GAS_CONSTANT * temperature)
             else:
                 standard = jnp.full_like(
                     temperature,

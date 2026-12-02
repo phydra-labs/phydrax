@@ -138,6 +138,87 @@ class FeatureNormPotential(_AbstractBaseModel):
         )
 
 
+def _prepare_hamiltonian_structure(
+    dimension: int,
+    interconnection_model: AbstractArrayModel | None,
+    dissipation_model: AbstractArrayModel | None,
+    dissipative: bool,
+    dissipation_structure: DissipationStructure,
+    minimum: float,
+    damping: float,
+    scale: float,
+    interconnection_key: PRNGKey,
+    /,
+) -> tuple[
+    AbstractArrayModel | None,
+    TransformedParameter | None,
+    AbstractArrayModel | None,
+    TransformedParameter | None,
+    _ResolvedDissipationStructure,
+]:
+    skew_size = dimension * (dimension - 1) // 2
+    if interconnection_model is not None:
+        if skew_size == 0:
+            raise ValueError("A one-dimensional interconnection is identically zero.")
+        resolved_interconnection_model = _validated_model(
+            interconnection_model,
+            state_size=dimension,
+            output_shape=(skew_size,),
+            name="interconnection_model",
+        )
+        interconnection = None
+    else:
+        full_interconnection = scale * jr.normal(
+            interconnection_key, (dimension, dimension)
+        )
+        skew_interconnection = 0.5 * (full_interconnection - full_interconnection.T)
+        row, column = jnp.tril_indices(dimension, k=-1)
+        interconnection = TransformedParameter(
+            skew_interconnection[row, column],
+            PackedSkewSymmetricTransform(),
+        )
+        resolved_interconnection_model = None
+
+    factor_size = dimension * (dimension + 1) // 2
+    resolved_structure: _ResolvedDissipationStructure = (
+        dissipation_structure if dissipative else "none"
+    )
+    if dissipation_model is not None:
+        resolved_dissipation_model = _validated_model(
+            dissipation_model,
+            state_size=dimension,
+            output_shape=(factor_size,),
+            name="dissipation_model",
+        )
+        dissipation = None
+    elif dissipative:
+        row, column = jnp.tril_indices(dimension)
+        if dissipation_structure == "positive_definite":
+            factor_diagonal = math.sqrt(damping) - minimum
+            raw_diagonal = _inverse_softplus(factor_diagonal)
+            transform = PositiveDefiniteTransform(minimum)
+        else:
+            raw_diagonal = math.sqrt(damping)
+            transform = PositiveSemidefiniteTransform()
+        raw_dissipation = jnp.where(
+            row == column,
+            jnp.asarray(raw_diagonal),
+            jnp.zeros_like(row, dtype=jnp.float64),
+        )
+        dissipation = TransformedParameter(raw_dissipation, transform)
+        resolved_dissipation_model = None
+    else:
+        dissipation = None
+        resolved_dissipation_model = None
+    return (
+        resolved_interconnection_model,
+        interconnection,
+        resolved_dissipation_model,
+        dissipation,
+        resolved_structure,
+    )
+
+
 class PortHamiltonianVectorField(_AbstractStructuredInputModel):
     r"""State-dependent energy-based vector field.
 
@@ -231,62 +312,24 @@ class PortHamiltonianVectorField(_AbstractStructuredInputModel):
             )
         self.energy = resolved_energy
 
-        skew_size = dimension * (dimension - 1) // 2
-        if interconnection_model is not None:
-            if skew_size == 0:
-                raise ValueError("A one-dimensional interconnection is identically zero.")
-            self.interconnection_model = _validated_model(
-                interconnection_model,
-                state_size=dimension,
-                output_shape=(skew_size,),
-                name="interconnection_model",
-            )
-            self.interconnection = None
-        else:
-            full_interconnection = scale * jr.normal(
-                interconnection_key, (dimension, dimension)
-            )
-            skew_interconnection = 0.5 * (full_interconnection - full_interconnection.T)
-            row, column = jnp.tril_indices(dimension, k=-1)
-            self.interconnection = TransformedParameter(
-                skew_interconnection[row, column],
-                PackedSkewSymmetricTransform(),
-            )
-            self.interconnection_model = None
-
-        factor_size = dimension * (dimension + 1) // 2
-        resolved_structure: _ResolvedDissipationStructure = (
-            dissipation_structure if dissipative else "none"
+        (
+            self.interconnection_model,
+            self.interconnection,
+            self.dissipation_model,
+            self.dissipation,
+            self.dissipation_structure,
+        ) = _prepare_hamiltonian_structure(
+            dimension,
+            interconnection_model,
+            dissipation_model,
+            dissipative,
+            dissipation_structure,
+            minimum,
+            damping,
+            scale,
+            interconnection_key,
         )
-        self.dissipation_structure = resolved_structure
         self.minimum_dissipation_factor = minimum
-        if dissipation_model is not None:
-            self.dissipation_model = _validated_model(
-                dissipation_model,
-                state_size=dimension,
-                output_shape=(factor_size,),
-                name="dissipation_model",
-            )
-            self.dissipation = None
-        elif dissipative:
-            row, column = jnp.tril_indices(dimension)
-            if dissipation_structure == "positive_definite":
-                factor_diagonal = math.sqrt(damping) - minimum
-                raw_diagonal = _inverse_softplus(factor_diagonal)
-                transform = PositiveDefiniteTransform(minimum)
-            else:
-                raw_diagonal = math.sqrt(damping)
-                transform = PositiveSemidefiniteTransform()
-            raw_dissipation = jnp.where(
-                row == column,
-                jnp.asarray(raw_diagonal),
-                jnp.zeros_like(row, dtype=jnp.float64),
-            )
-            self.dissipation = TransformedParameter(raw_dissipation, transform)
-            self.dissipation_model = None
-        else:
-            self.dissipation = None
-            self.dissipation_model = None
 
         self.forcing_model = (
             None

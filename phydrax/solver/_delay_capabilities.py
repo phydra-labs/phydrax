@@ -687,7 +687,7 @@ class DelayPrimalTape(StrictModule, NonTrainableState):
             jnp.asarray(jnp.inf, dtype=self.times.dtype),
         )
         index = jnp.clip(
-            jnp.searchsorted(search_times, query, side="right") - 1,
+            jnp.searchsorted(search_times, query, side="right").astype(count.dtype) - 1,
             0,
             jnp.maximum(count - 2, 0),
         )
@@ -775,7 +775,7 @@ def backsolve_delay_adjoint(
         return jnp.full_like(cotangent, jnp.nan), failed_args_gradient, evidence
 
     active_count = jnp.sum(tape.active.astype(jnp.int32))
-    expected_active = jnp.arange(capacity, dtype=jnp.int32) < active_count
+    expected_active = jnp.arange(capacity, dtype=active_count.dtype) < active_count
     active_prefix_valid = (active_count > 0) & jnp.all(tape.active == expected_active)
     active_state_mask = tape.active.reshape((capacity,) + (1,) * (tape.states.ndim - 1))
     active_primals_finite = jnp.all(
@@ -786,7 +786,9 @@ def backsolve_delay_adjoint(
         tape.times,
         jnp.asarray(jnp.inf, dtype=tape.times.dtype),
     )
-    solve_start_index = jnp.searchsorted(search_times, tape.solve_start_time, side="left")
+    solve_start_index = jnp.searchsorted(
+        search_times, tape.solve_start_time, side="left"
+    ).astype(active_count.dtype)
     safe_solve_start_index = jnp.minimum(solve_start_index, capacity - 1)
     solve_boundary_covered = (solve_start_index < active_count) & (
         tape.times[safe_solve_start_index] == tape.solve_start_time
@@ -837,9 +839,11 @@ def backsolve_delay_adjoint(
                     args_gradient_,
                     parameter_action,
                 )
-            advanced = jnp.zeros_like(state)
-            advanced_valid = delayed_covered
-            for delay_index in range(delays_.size):
+
+            def accumulate_delay(
+                delay_index: Array, carry: tuple[Array, Array]
+            ) -> tuple[Array, Array]:
+                advanced, advanced_valid = carry
                 future_time = time + delays_[delay_index]
                 in_domain = future_time <= terminal_time
                 bounded_future_time = jnp.minimum(future_time, terminal_time)
@@ -848,7 +852,10 @@ def backsolve_delay_adjoint(
                 future_delayed_covered = jnp.all(tape.covers(future_delayed_times))
                 future_delayed = jax.vmap(tape.evaluate)(future_delayed_times)
                 future_index = jnp.clip(
-                    jnp.searchsorted(search_times, bounded_future_time, side="right") - 1,
+                    jnp.searchsorted(
+                        search_times, bounded_future_time, side="right"
+                    ).astype(active_count.dtype)
+                    - 1,
                     jnp.minimum(index + 1, active_count - 2),
                     active_count - 2,
                 )
@@ -863,10 +870,18 @@ def backsolve_delay_adjoint(
                     future_delayed,
                 )
                 delayed_action = delayed_pullback(future_adjoint)[0][delay_index]
-                advanced = advanced + jnp.where(in_domain, delayed_action, 0)
-                advanced_valid = advanced_valid & (
-                    (~in_domain) | ((future_time >= time) & future_delayed_covered)
+                return (
+                    advanced + jnp.where(in_domain, delayed_action, 0),
+                    advanced_valid
+                    & ((~in_domain) | ((future_time >= time) & future_delayed_covered)),
                 )
+
+            advanced, advanced_valid = jax.lax.fori_loop(
+                0,
+                delays_.size,
+                accumulate_delay,
+                (jnp.zeros_like(state), delayed_covered),
+            )
             derivative = state_action + advanced
             value = future_lambda + dt * derivative + impulses[index]
             valid = advanced_valid & jnp.all(jnp.isfinite(value)) & (dt > 0)

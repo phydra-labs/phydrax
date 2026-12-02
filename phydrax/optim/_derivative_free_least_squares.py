@@ -488,7 +488,7 @@ class FiniteDifferenceGaussNewton(AbstractLeastSquaresMethod):
             residual, _ = problem.value(candidate, args)
             return residual
 
-        run, _, _, _ = _run_least_squares_iterations(
+        run, _ = _run_least_squares_iterations(
             self,
             residual_function,
             parameters,

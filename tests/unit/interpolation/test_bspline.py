@@ -62,7 +62,7 @@ def _dense_basis(
     return apply_gather_stencil(jnp.eye(control_count), stencil).values, stencil
 
 
-def test_bspline_scenario_1() -> None:
+def test_bspline_basis_and_derivative_match_scipy_reference() -> None:
     for degree in range(6):
         control_count = degree + 5
         knots = _open_knots(degree, control_count)
@@ -125,6 +125,9 @@ def test_bspline_scenario_1() -> None:
             rel=2e-12,
             abs=2e-12,
         )
+
+
+def test_tensor_bspline_jet_reproduces_single_axis_stencil() -> None:
     knots = jnp.asarray([0.0, 0.0, 1.0, 1.0])
     stencil = bspline_jet_stencil(
         knots,
@@ -139,6 +142,9 @@ def test_bspline_scenario_1() -> None:
             # ty: ignore[invalid-argument-type]
             multi_indices=((0,), (0.5,)),
         )
+
+
+def test_tensor_bspline_jet_tabs_use_ordered_derivative_components() -> None:
     knots = jnp.asarray([0.0, 0.0, 1.0, 1.0])
     stencils = tuple(
         bspline_jet_stencil(

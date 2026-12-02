@@ -671,7 +671,8 @@ class PreparedReducedRodDynamics(StrictModule, NonTrainableState):
                 ),
             )
             endomorphism = self._mass_endomorphism_operator(operator)
-            assert isinstance(endomorphism, DenseLinearOperator)
+            if not isinstance(endomorphism, DenseLinearOperator):
+                raise RuntimeError("Dense reduced mass lost its dense endomorphism.")
             matrix = endomorphism.matrix
             symmetric_part = 0.5 * (matrix + matrix.T)
             eigenvalues = jnp.linalg.eigvalsh(symmetric_part)

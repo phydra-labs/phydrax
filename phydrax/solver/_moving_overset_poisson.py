@@ -694,65 +694,21 @@ def _owned_cell_submesh(
     )
 
 
-def _owner_local_poisson_part(
-    part_name: str,
-    source_view: OwnerLocalCellGeometry,
+def _assemble_owner_local_poisson_rows(
     target_view: OwnerLocalCellGeometry,
-    source_discretization: FiniteElementDiscretization,
     target_discretization: FiniteElementDiscretization,
-    source_coefficients: Array,
-    receptor_ids: np.ndarray,
-    receptor_values: np.ndarray,
-    conservative_remap: PreparedOwnerLocalConservativeRemap,
+    execution_group: ExecutionGroup,
     field_name: str,
     fields: tuple[Any, ...],
-    execution_group: ExecutionGroup,
+    rows_by_vertex: Mapping[int, int],
+    row_count: int,
+    receptor_ids: np.ndarray,
+    receptor_values: np.ndarray,
     /,
-    *,
-    axis_name: str,
-    solve_tolerance: float,
-    flux_tolerance: float,
-) -> MovingOversetPoissonPart:
-    """Solve one sharded P1 Poisson part over owned rows and their face halo.
-
-    Each owner assembles only its owned cells; ghost rows are refreshed from
-    their owners and assembled contributions are reduced into owner rows by
-    sparse owner-pair routes, so the distributed PCG never gathers the mesh.
-    """
-    field_index = target_discretization._field_index(field_name)
-    target_dof_map = target_discretization.dof_maps[field_index]
-    source_dof_map = source_discretization.dof_maps[
-        source_discretization._field_index(field_name)
-    ]
-    if (
-        source_dof_map.dof_map_id != target_dof_map.dof_map_id
-        or source_coefficients.shape != (source_dof_map.global_dof_count,)
-    ):
-        raise ValueError(
-            f"Moving Poisson part {part_name!r} must retain its canonical P1 DOF layout."
-        )
-    rank = target_view.owner_rank
-    devices = execution_group.devices
-    rows_by_vertex = _vertex_dof_rows(target_discretization, field_index)
-    row_count = target_dof_map.global_dof_count
-    row_ids = np.empty((row_count,), dtype=np.int64)
-    for identifier, row in rows_by_vertex.items():
-        row_ids[row] = identifier
-    owner_by_vertex = {
-        int(identifier): int(owner)
-        for identifier, owner in zip(
-            np.asarray(target_view.vertex_ids, dtype=np.int64).tolist(),
-            np.asarray(target_view.vertex_owner_ranks, dtype=np.int32).tolist(),
-            strict=True,
-        )
-    }
-    row_owners = np.asarray(
-        [owner_by_vertex[int(identifier)] for identifier in row_ids], dtype=np.int32
-    )
-    routes = _owner_local_row_routes(
-        row_ids, row_owners, rank, execution_group, f"{axis_name}_rows"
-    )
-
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]:
+    """Assemble owned cells and physical/receptor row data before padding the PCG lanes."""
     # Owned-cell assembly: every global cell contributes exactly once.
     target_mesh = target_discretization.mesh
     submesh = _owned_cell_submesh(target_view, target_mesh, execution_group)
@@ -820,6 +776,95 @@ def _owner_local_poisson_part(
             )
         receptor_flags[row] += 1.0
         receptor_sums[row] += float(value)
+    return (
+        coo_rows,
+        coo_cols,
+        coo_values,
+        zero_residual,
+        boundary_flags,
+        receptor_flags,
+        receptor_sums,
+    )
+
+
+def _owner_local_poisson_part(
+    part_name: str,
+    source_view: OwnerLocalCellGeometry,
+    target_view: OwnerLocalCellGeometry,
+    source_discretization: FiniteElementDiscretization,
+    target_discretization: FiniteElementDiscretization,
+    source_coefficients: Array,
+    receptor_ids: np.ndarray,
+    receptor_values: np.ndarray,
+    conservative_remap: PreparedOwnerLocalConservativeRemap,
+    field_name: str,
+    fields: tuple[Any, ...],
+    execution_group: ExecutionGroup,
+    /,
+    *,
+    axis_name: str,
+    solve_tolerance: float,
+    flux_tolerance: float,
+) -> MovingOversetPoissonPart:
+    """Solve one sharded P1 Poisson part over owned rows and their face halo.
+
+    Each owner assembles only its owned cells; ghost rows are refreshed from
+    their owners and assembled contributions are reduced into owner rows by
+    sparse owner-pair routes, so the distributed PCG never gathers the mesh.
+    """
+    field_index = target_discretization._field_index(field_name)
+    target_dof_map = target_discretization.dof_maps[field_index]
+    source_dof_map = source_discretization.dof_maps[
+        source_discretization._field_index(field_name)
+    ]
+    if (
+        source_dof_map.dof_map_id != target_dof_map.dof_map_id
+        or source_coefficients.shape != (source_dof_map.global_dof_count,)
+    ):
+        raise ValueError(
+            f"Moving Poisson part {part_name!r} must retain its canonical P1 DOF layout."
+        )
+    rank = target_view.owner_rank
+    devices = execution_group.devices
+    rows_by_vertex = _vertex_dof_rows(target_discretization, field_index)
+    row_count = target_dof_map.global_dof_count
+    row_ids = np.empty((row_count,), dtype=np.int64)
+    for identifier, row in rows_by_vertex.items():
+        row_ids[row] = identifier
+    owner_by_vertex = {
+        int(identifier): int(owner)
+        for identifier, owner in zip(
+            np.asarray(target_view.vertex_ids, dtype=np.int64).tolist(),
+            np.asarray(target_view.vertex_owner_ranks, dtype=np.int32).tolist(),
+            strict=True,
+        )
+    }
+    row_owners = np.asarray(
+        [owner_by_vertex[int(identifier)] for identifier in row_ids], dtype=np.int32
+    )
+    routes = _owner_local_row_routes(
+        row_ids, row_owners, rank, execution_group, f"{axis_name}_rows"
+    )
+
+    (
+        coo_rows,
+        coo_cols,
+        coo_values,
+        zero_residual,
+        boundary_flags,
+        receptor_flags,
+        receptor_sums,
+    ) = _assemble_owner_local_poisson_rows(
+        target_view,
+        target_discretization,
+        execution_group,
+        field_name,
+        fields,
+        rows_by_vertex,
+        row_count,
+        receptor_ids,
+        receptor_values,
+    )
 
     capacity_rows = _owner_local_all_gather_rows(
         np.asarray(((row_count, coo_values.size),), dtype=np.int64),
@@ -1065,6 +1110,76 @@ def _owner_local_fe_carrier(
         np.asarray(view.coordinates).shape[1],
     )
     return CellMesh.empty_local(authority), None
+
+
+def _stage_moving_poisson_state_transports(
+    candidate: OversetConnectivity,
+    part_evidence: Sequence[MovingOversetPoissonPart],
+    field_entries: Mapping[str, CompositionEntry],
+    state_entries: Mapping[str, CompositionEntry],
+    field_name: str,
+    /,
+    *,
+    reanalysis_id: str | None = None,
+) -> tuple[list[CompositionEntry], list[CompositionTransport]]:
+    """Stage only bound FE revisions and the matching accepted state transport."""
+    target_part_entries = {
+        entry.entry_id: entry for entry in candidate.composition_entries()
+    }
+    new_fe_entries: list[CompositionEntry] = []
+    state_transports: list[CompositionTransport] = []
+    for part in part_evidence:
+        name = part.part_name
+        old_fe = field_entries[name]
+        old_state = state_entries[name]
+        target_part_entry = target_part_entries[f"overset:part:{name}"]
+        dof_map = part.discretization.dof_maps[
+            part.discretization._field_index(field_name)
+        ]
+        new_fe = CompositionEntry(
+            part.discretization,
+            entry_id=old_fe.entry_id,
+            role=old_fe.role,
+            owner_id=old_fe.owner_id,
+            structure_id=dof_map.dof_map_id,
+            revision_id=part.discretization.prepared_id,
+            semantics_id=old_fe.semantics_id,
+            dependencies=(target_part_entry.binding("revision"),),
+        )
+        state_revision = canonical_fingerprint(
+            {
+                "kind": "moving-overset-poisson-state",
+                "update": candidate.connectivity_id,
+                "part": name,
+                "coefficients": array_tree_fingerprint(part.coefficients),
+            }
+        )
+        new_state = CompositionEntry(
+            part.coefficients,
+            entry_id=old_state.entry_id,
+            role=old_state.role,
+            owner_id=old_state.owner_id,
+            structure_id=dof_map.dof_map_id,
+            revision_id=state_revision,
+            semantics_id=old_state.semantics_id,
+            dependencies=(new_fe.binding("revision"),),
+        )
+        new_fe_entries.append(new_fe)
+        state_transports.append(
+            CompositionTransport(
+                "physical-remap",
+                (old_state.entry_id,),
+                (new_state,),
+                source_structure_ids=(old_state.structure_id,),
+                route_id=(
+                    f"moving-overset-poisson:{name}"
+                    if reanalysis_id is None
+                    else f"moving-overset-poisson-reanalysis:{reanalysis_id}:{name}"
+                ),
+                successful=jnp.asarray(part.accepted, dtype=jnp.bool_),
+            )
+        )
+    return new_fe_entries, state_transports
 
 
 def _prepare_owner_local_moving_poisson_update(
@@ -1323,58 +1438,9 @@ def _prepare_owner_local_moving_poisson_update(
             )
         )
 
-    target_part_entries = {
-        entry.entry_id: entry for entry in candidate.composition_entries()
-    }
-    new_fe_entries: list[CompositionEntry] = []
-    state_transports: list[CompositionTransport] = []
-    for part in part_evidence:
-        name = part.part_name
-        old_fe = field_entries[name]
-        old_state = state_entries[name]
-        target_part_entry = target_part_entries[f"overset:part:{name}"]
-        dof_map = part.discretization.dof_maps[
-            part.discretization._field_index(field_name)
-        ]
-        new_fe = CompositionEntry(
-            part.discretization,
-            entry_id=old_fe.entry_id,
-            role=old_fe.role,
-            owner_id=old_fe.owner_id,
-            structure_id=dof_map.dof_map_id,
-            revision_id=part.discretization.prepared_id,
-            semantics_id=old_fe.semantics_id,
-            dependencies=(target_part_entry.binding("revision"),),
-        )
-        state_revision = canonical_fingerprint(
-            {
-                "kind": "moving-overset-poisson-state",
-                "update": candidate.connectivity_id,
-                "part": name,
-                "coefficients": array_tree_fingerprint(part.coefficients),
-            }
-        )
-        new_state = CompositionEntry(
-            part.coefficients,
-            entry_id=old_state.entry_id,
-            role=old_state.role,
-            owner_id=old_state.owner_id,
-            structure_id=dof_map.dof_map_id,
-            revision_id=state_revision,
-            semantics_id=old_state.semantics_id,
-            dependencies=(new_fe.binding("revision"),),
-        )
-        new_fe_entries.append(new_fe)
-        state_transports.append(
-            CompositionTransport(
-                "physical-remap",
-                (old_state.entry_id,),
-                (new_state,),
-                source_structure_ids=(old_state.structure_id,),
-                route_id=f"moving-overset-poisson:{name}",
-                successful=jnp.asarray(part.accepted, dtype=jnp.bool_),
-            )
-        )
+    new_fe_entries, state_transports = _stage_moving_poisson_state_transports(
+        candidate, part_evidence, field_entries, state_entries, field_name
+    )
     motion: PreparedOversetMotion | None = None
     rebind_error: Exception | None = None
     try:
@@ -1608,6 +1674,82 @@ def _require_physical_partition_boundary(
     return interfaces
 
 
+def _prepare_serial_moving_poisson_spaces(
+    previous: OversetConnectivity,
+    candidate: OversetConnectivity,
+    names: tuple[str, ...],
+    plans: Mapping[str, FiniteElementPlan],
+    composition: Composition,
+    field: str,
+    /,
+) -> tuple[
+    dict[str, MeshPart],
+    dict[str, CompositionEntry],
+    dict[str, CompositionEntry],
+    dict[str, FiniteElementDiscretization],
+]:
+    """Bind each moved field to its exact predecessor and canonical P1 row identity."""
+    source_parts = {part.name: part for part in previous.assembly.parts}
+    target_parts = {part.name: part for part in candidate.assembly.parts}
+    field_entries: dict[str, CompositionEntry] = {}
+    state_entries: dict[str, CompositionEntry] = {}
+    target_discretizations: dict[str, FiniteElementDiscretization] = {}
+    for name in names:
+        source_part = source_parts[name]
+        source_result = _cell_result(source_part)
+        plan = plans[name]
+        if (
+            plan.mesh.mesh_id != source_result.mesh.mesh_id
+            or plan.coordinate_spec.geometry_layout_id
+            != source_result.geometry.geometry_layout_id
+        ):
+            raise ValueError(f"Accepted FE plan for {name!r} is stale against its mesh.")
+        fe_entry = composition.entry(f"fe:{name}")
+        if fe_entry.role != "discretization" or not isinstance(
+            fe_entry.value, FiniteElementDiscretization
+        ):
+            raise TypeError(f"Composition FE entry for {name!r} is malformed.")
+        discretization = fe_entry.value
+        if discretization.plan_id != plan.plan_id:
+            raise ValueError(f"Composition FE entry for {name!r} binds another plan.")
+        field_index = _require_scalar_simplex_p1(plan, discretization, field, name)
+        state_entry = _state_entry(composition, fe_entry.entry_id, name)
+        values = state_entry.value
+        if not isinstance(values, Array) or values.shape != (
+            discretization.dof_maps[field_index].global_dof_count,
+        ):
+            raise ValueError(
+                f"Accepted scalar state for {name!r} has the wrong DOF layout."
+            )
+        target_result = _cell_result(target_parts[name])
+        if target_result.mesh.topology_id != source_result.mesh.topology_id:
+            raise ValueError(
+                f"Moving Poisson part {name!r} changed topology and requires its declared FE transfer owner."
+            )
+        target_plan = FiniteElementPlan(
+            target_result.mesh,
+            plan.fields,
+            precision_policy=plan.precision_policy,
+            coordinate_spec=target_result.geometry,
+            coefficient_dtype=plan.coefficient_dtype,
+            coordinate_measure=plan.coordinate_measure,
+        )
+        target_discretization = target_plan.prepare(
+            numeric_version=f"overset-motion:{candidate.epoch}"
+        )
+        target_field_index = _require_scalar_simplex_p1(
+            target_plan, target_discretization, field, name
+        )
+        if discretization.dof_maps[field_index].dof_map_id != (
+            target_discretization.dof_maps[target_field_index].dof_map_id
+        ):
+            raise ValueError(f"Moving Poisson part {name!r} changed its FE DOF identity.")
+        field_entries[name] = fe_entry
+        state_entries[name] = state_entry
+        target_discretizations[name] = target_discretization
+    return target_parts, field_entries, state_entries, target_discretizations
+
+
 @checked
 def prepare_moving_overset_poisson_update(
     composition: Composition,
@@ -1722,64 +1864,11 @@ def prepare_moving_overset_poisson_update(
         raise ValueError(
             "Serial moving FE-Poisson reanalysis cannot publish owner-local successors."
         )
-    source_parts = {part.name: part for part in previous.assembly.parts}
-    target_parts = {part.name: part for part in candidate.assembly.parts}
-    field_entries: dict[str, CompositionEntry] = {}
-    state_entries: dict[str, CompositionEntry] = {}
-    target_discretizations: dict[str, FiniteElementDiscretization] = {}
-    for name in names:
-        source_part = source_parts[name]
-        source_result = _cell_result(source_part)
-        plan = plans[name]
-        if (
-            plan.mesh.mesh_id != source_result.mesh.mesh_id
-            or plan.coordinate_spec.geometry_layout_id
-            != source_result.geometry.geometry_layout_id
-        ):
-            raise ValueError(f"Accepted FE plan for {name!r} is stale against its mesh.")
-        fe_entry = composition.entry(f"fe:{name}")
-        if fe_entry.role != "discretization" or not isinstance(
-            fe_entry.value, FiniteElementDiscretization
-        ):
-            raise TypeError(f"Composition FE entry for {name!r} is malformed.")
-        discretization = fe_entry.value
-        if discretization.plan_id != plan.plan_id:
-            raise ValueError(f"Composition FE entry for {name!r} binds another plan.")
-        field_index = _require_scalar_simplex_p1(plan, discretization, field, name)
-        state_entry = _state_entry(composition, fe_entry.entry_id, name)
-        values = state_entry.value
-        if not isinstance(values, Array) or values.shape != (
-            discretization.dof_maps[field_index].global_dof_count,
-        ):
-            raise ValueError(
-                f"Accepted scalar state for {name!r} has the wrong DOF layout."
-            )
-        target_result = _cell_result(target_parts[name])
-        if target_result.mesh.topology_id != source_result.mesh.topology_id:
-            raise ValueError(
-                f"Moving Poisson part {name!r} changed topology and requires its declared FE transfer owner."
-            )
-        target_plan = FiniteElementPlan(
-            target_result.mesh,
-            plan.fields,
-            precision_policy=plan.precision_policy,
-            coordinate_spec=target_result.geometry,
-            coefficient_dtype=plan.coefficient_dtype,
-            coordinate_measure=plan.coordinate_measure,
+    target_parts, field_entries, state_entries, target_discretizations = (
+        _prepare_serial_moving_poisson_spaces(
+            previous, candidate, names, plans, composition, field
         )
-        target_discretization = target_plan.prepare(
-            numeric_version=f"overset-motion:{candidate.epoch}"
-        )
-        target_field_index = _require_scalar_simplex_p1(
-            target_plan, target_discretization, field, name
-        )
-        if discretization.dof_maps[field_index].dof_map_id != (
-            target_discretization.dof_maps[target_field_index].dof_map_id
-        ):
-            raise ValueError(f"Moving Poisson part {name!r} changed its FE DOF identity.")
-        field_entries[name] = fe_entry
-        state_entries[name] = state_entry
-        target_discretizations[name] = target_discretization
+    )
 
     background_name = part_priority[-1]
     background_result = _cell_result(target_parts[background_name])
@@ -1857,59 +1946,15 @@ def prepare_moving_overset_poisson_update(
             )
         )
 
-    target_part_entries = {
-        entry.entry_id: entry for entry in candidate.composition_entries()
-    }
-    new_fe_entries: list[CompositionEntry] = []
-    state_transports: list[CompositionTransport] = []
-    for part in part_evidence:
-        name = part.part_name
-        old_fe = field_entries[name]
-        old_state = state_entries[name]
-        target_part_entry = target_part_entries[f"overset:part:{name}"]
-        dof_map = part.discretization.dof_maps[part.discretization._field_index(field)]
-        new_fe = CompositionEntry(
-            part.discretization,
-            entry_id=old_fe.entry_id,
-            role=old_fe.role,
-            owner_id=old_fe.owner_id,
-            structure_id=dof_map.dof_map_id,
-            revision_id=part.discretization.prepared_id,
-            semantics_id=old_fe.semantics_id,
-            dependencies=(target_part_entry.binding("revision"),),
-        )
-        state_revision = canonical_fingerprint(
-            {
-                "kind": "moving-overset-poisson-state",
-                "update": candidate.connectivity_id,
-                "part": name,
-                "coefficients": array_tree_fingerprint(part.coefficients),
-            }
-        )
-        new_state = CompositionEntry(
-            part.coefficients,
-            entry_id=old_state.entry_id,
-            role=old_state.role,
-            owner_id=old_state.owner_id,
-            structure_id=dof_map.dof_map_id,
-            revision_id=state_revision,
-            semantics_id=old_state.semantics_id,
-            dependencies=(new_fe.binding("revision"),),
-        )
-        new_fe_entries.append(new_fe)
-        # This generic owner-authorized state transport publishes the PDE
-        # reanalysis; it is not a conservative remap of the FE coefficients.
-        # Any extensive inventory is transported separately by its owner.
-        state_transports.append(
-            CompositionTransport(
-                "physical-remap",
-                (old_state.entry_id,),
-                (new_state,),
-                source_structure_ids=(old_state.structure_id,),
-                route_id=f"moving-overset-poisson-reanalysis:{reanalysis_id}:{name}",
-                successful=jnp.asarray(part.accepted, dtype=jnp.bool_),
-            )
-        )
+    # These transports publish PDE reanalysis, not a conservative remap of coefficients.
+    new_fe_entries, state_transports = _stage_moving_poisson_state_transports(
+        candidate,
+        part_evidence,
+        field_entries,
+        state_entries,
+        field,
+        reanalysis_id=reanalysis_id,
+    )
     motion = prepare_overset_motion_rebind(
         composition,
         previous,

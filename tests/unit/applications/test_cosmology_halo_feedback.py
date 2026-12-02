@@ -11,7 +11,7 @@ import phydrax as phx
 cosmology = phx.applications.cosmology
 
 
-def test_cosmology_halo_feedback_scenario_1() -> None:
+def test_periodic_fof_unbinding_properties_and_merger_matching() -> None:
     ids = jnp.arange(6)
     positions = jnp.asarray(
         [
@@ -56,6 +56,9 @@ def test_cosmology_halo_feedback_scenario_1() -> None:
     target = jnp.asarray([[1, 2, 7, -1], [4, 5, 8, -1]])
     match = cosmology.ParticleCoreOverlapTreePlan(3, 2).match(source, rank, target)
     np.testing.assert_array_equal(match.descendant_indices, [0, 1])
+
+
+def test_fof_group_and_link_capacity_fail_closed() -> None:
     ids = jnp.arange(4)
     positions = jnp.asarray(
         [
@@ -100,6 +103,9 @@ def test_cosmology_halo_feedback_scenario_1() -> None:
     assert bool(link_overflow.evidence.link_overflow)
     assert int(link_overflow.evidence.required_links) == 6
     assert not bool(link_overflow.successful)
+
+
+def test_non_direct_fof_realizations_are_filter_jittable() -> None:
     ids = jnp.arange(4)
     positions = jnp.asarray(
         [

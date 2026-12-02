@@ -375,6 +375,8 @@ def adaptive_multilevel_splitting(
     status = AdaptiveSplittingStatus.MAXIMUM_ROUNDS_REACHED
 
     for round_index in range(plan.max_rounds):
+        # The host sampler receives an exactly sized tied-kill request and a
+        # Python level. Download only one population-size vector, not score paths.
         scores, score_paths = _score_population(population, event)
         host_scores = np.asarray(jax.device_get(scores))
         level = float(np.partition(host_scores, plan.kill_count - 1)[plan.kill_count - 1])
@@ -412,25 +414,27 @@ def adaptive_multilevel_splitting(
         _validate_population(next_population, plan)
         if _population_signature(next_population) != signature:
             raise ValueError("branch_sampler changed the path-population semantic axes.")
-        survivor_host = np.flatnonzero(~killed_host)
-        if not bool(
+        survivors_unchanged = (
             jnp.allclose(
-                next_population.times[survivor_host],
-                population.times[survivor_host],
+                next_population.times[survivor_indices],
+                population.times[survivor_indices],
                 rtol=0.0,
                 atol=0.0,
             )
             & jnp.allclose(
-                next_population.states[survivor_host],
-                population.states[survivor_host],
+                next_population.states[survivor_indices],
+                population.states[survivor_indices],
                 rtol=0.0,
                 atol=0.0,
                 equal_nan=True,
             )
             & jnp.all(
-                next_population.valid[survivor_host] == population.valid[survivor_host]
+                next_population.valid[survivor_indices]
+                == population.valid[survivor_indices]
             )
-        ):
+        )
+        # Qualify the arbitrary host callback before publishing its genealogy.
+        if not bool(jax.device_get(survivors_unchanged)):
             raise ValueError("branch_sampler modified a non-killed trajectory.")
         survival = (plan.population_size - num_killed) / plan.population_size
         log_survival += log(survival)

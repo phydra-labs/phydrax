@@ -312,7 +312,7 @@ def test_time_support_follows_scalar_or_auxiliary_coordinate() -> None:
         np.testing.assert_array_equal(exported.rain.values, dataset.rain.values)
 
 
-def test_geophysical_data_scenario_1() -> None:
+def test_native_custom_temperature_unit_exports_as_cf_reference_unit() -> None:
     milli = UnitDefinition(
         "application_temperature_tick",
         KELVIN.dimension,
@@ -329,6 +329,9 @@ def test_geophysical_data_scenario_1() -> None:
     )
     restored, _ = from_cf_dataset(exported, bindings=bindings)
     np.testing.assert_allclose(restored.values("tas"), data.values("tas"), equal_nan=True)
+
+
+def test_unknown_required_semantics_and_eager_limits_fail_closed() -> None:
     dataset = _packed_dataset()
     bindings = {"tas": _binding()}
     with pytest.raises(ResourceReadError):

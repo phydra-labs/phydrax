@@ -2897,6 +2897,111 @@ def _prepare_extrusion_edge_specs(
     return edge_specs, base_candidates, top_candidates
 
 
+def _publish_extrusion_caps(
+    builder: _Builder,
+    loops: tuple[ProfileLoop, ...],
+    base_edges: list[list[tuple[int, _ExtrusionEdgeSpec]]],
+    top_edges: list[list[tuple[int, _ExtrusionEdgeSpec]]],
+    base_bindings: tuple[
+        tuple[
+            tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None], ...
+        ],
+        ...,
+    ],
+    top_bindings: tuple[
+        tuple[
+            tuple[tuple[Fraction, Fraction, Fraction] | None, BRepVertexRoot | None], ...
+        ],
+        ...,
+    ],
+    base_patch: PlanePatch,
+    top_patch: PlanePatch,
+    profile_bounds: np.ndarray,
+    normal_sign: int,
+) -> None:
+    base_loops: list[list[int]] = []
+    top_loops: list[list[int]] = []
+    for loop_index, (base_loop, top_loop) in enumerate(
+        zip(base_edges, top_edges, strict=True)
+    ):
+        base_coedges: list[int] = []
+        top_coedges: list[int] = []
+        for edge_index, ((base_edge, base_spec), (top_edge, top_spec)) in enumerate(
+            zip(base_loop, top_loop, strict=True)
+        ):
+            curve2d = base_spec.curve2d
+            base_roots = base_spec.base_roots
+            top_roots = top_spec.top_roots
+            next_index = (edge_index + 1) % len(loops[loop_index].vertices)
+            base_coedges.append(
+                builder.coedge(
+                    base_edge,
+                    1,
+                    curve2d,
+                    endpoint_roots=(
+                        _extrusion_endpoint_root(
+                            base_roots[0],
+                            curve2d,
+                            Fraction.from_float(base_spec.first)
+                            if isinstance(base_spec.base_curve, LineCurve)
+                            else None,
+                            base_roots[0].exact_point()
+                            if base_roots[0] is not None
+                            else None,
+                            base_bindings[loop_index][edge_index][1],
+                        ),
+                        _extrusion_endpoint_root(
+                            base_roots[1],
+                            curve2d,
+                            Fraction.from_float(base_spec.last)
+                            if isinstance(base_spec.base_curve, LineCurve)
+                            else None,
+                            base_roots[1].exact_point()
+                            if base_roots[1] is not None
+                            else None,
+                            base_bindings[loop_index][next_index][1],
+                        ),
+                    ),
+                )
+            )
+            top_coedges.append(
+                builder.coedge(
+                    top_edge,
+                    1,
+                    curve2d,
+                    endpoint_roots=(
+                        _extrusion_endpoint_root(
+                            top_roots[0],
+                            curve2d,
+                            Fraction.from_float(top_spec.first)
+                            if isinstance(top_spec.base_curve, LineCurve)
+                            else None,
+                            top_roots[0].exact_point()
+                            if top_roots[0] is not None
+                            else None,
+                            top_bindings[loop_index][edge_index][1],
+                        ),
+                        _extrusion_endpoint_root(
+                            top_roots[1],
+                            curve2d,
+                            Fraction.from_float(top_spec.last)
+                            if isinstance(top_spec.base_curve, LineCurve)
+                            else None,
+                            top_roots[1].exact_point()
+                            if top_roots[1] is not None
+                            else None,
+                            top_bindings[loop_index][next_index][1],
+                        ),
+                    ),
+                )
+            )
+        base_loops.append(base_coedges)
+        top_loops.append(top_coedges)
+
+    builder.face(base_patch, profile_bounds, -normal_sign, "cap:bottom", base_loops)
+    builder.face(top_patch, profile_bounds, normal_sign, "cap:top", top_loops)
+
+
 def _build_extrusion_edges_and_caps(
     builder: _Builder,
     loops: tuple[ProfileLoop, ...],
@@ -3059,87 +3164,18 @@ def _build_extrusion_edges_and_caps(
             )
         vertical_edges.append(tuple(vertical_loop))
 
-    base_loops: list[list[int]] = []
-    top_loops: list[list[int]] = []
-    for loop_index, (base_loop, top_loop) in enumerate(
-        zip(base_edges, top_edges, strict=True)
-    ):
-        base_coedges: list[int] = []
-        top_coedges: list[int] = []
-        for edge_index, ((base_edge, base_spec), (top_edge, top_spec)) in enumerate(
-            zip(base_loop, top_loop, strict=True)
-        ):
-            curve2d = base_spec.curve2d
-            base_roots = base_spec.base_roots
-            top_roots = top_spec.top_roots
-            next_index = (edge_index + 1) % len(loops[loop_index].vertices)
-            base_coedges.append(
-                builder.coedge(
-                    base_edge,
-                    1,
-                    curve2d,
-                    endpoint_roots=(
-                        _extrusion_endpoint_root(
-                            base_roots[0],
-                            curve2d,
-                            Fraction.from_float(base_spec.first)
-                            if isinstance(base_spec.base_curve, LineCurve)
-                            else None,
-                            base_roots[0].exact_point()
-                            if base_roots[0] is not None
-                            else None,
-                            base_bindings[loop_index][edge_index][1],
-                        ),
-                        _extrusion_endpoint_root(
-                            base_roots[1],
-                            curve2d,
-                            Fraction.from_float(base_spec.last)
-                            if isinstance(base_spec.base_curve, LineCurve)
-                            else None,
-                            base_roots[1].exact_point()
-                            if base_roots[1] is not None
-                            else None,
-                            base_bindings[loop_index][next_index][1],
-                        ),
-                    ),
-                )
-            )
-            top_coedges.append(
-                builder.coedge(
-                    top_edge,
-                    1,
-                    curve2d,
-                    endpoint_roots=(
-                        _extrusion_endpoint_root(
-                            top_roots[0],
-                            curve2d,
-                            Fraction.from_float(top_spec.first)
-                            if isinstance(top_spec.base_curve, LineCurve)
-                            else None,
-                            top_roots[0].exact_point()
-                            if top_roots[0] is not None
-                            else None,
-                            top_bindings[loop_index][edge_index][1],
-                        ),
-                        _extrusion_endpoint_root(
-                            top_roots[1],
-                            curve2d,
-                            Fraction.from_float(top_spec.last)
-                            if isinstance(top_spec.base_curve, LineCurve)
-                            else None,
-                            top_roots[1].exact_point()
-                            if top_roots[1] is not None
-                            else None,
-                            top_bindings[loop_index][next_index][1],
-                        ),
-                    ),
-                )
-            )
-        base_loops.append(base_coedges)
-        top_loops.append(top_coedges)
-
-    builder.face(base_patch, profile_bounds, -normal_sign, "cap:bottom", base_loops)
-    builder.face(top_patch, profile_bounds, normal_sign, "cap:top", top_loops)
+    _publish_extrusion_caps(
+        builder,
+        loops,
+        base_edges,
+        top_edges,
+        base_bindings,
+        top_bindings,
+        base_patch,
+        top_patch,
+        profile_bounds,
+        normal_sign,
+    )
     return base_edges, top_edges, vertical_edges
 
 
@@ -3606,6 +3642,56 @@ def _revolution_orientation(
     return 1 if float(binary64_dot(candidate, outward)) > 0.0 else -1
 
 
+def _revolution_coedge_gap_bounds(
+    geometry: BRepGeometry,
+    patches: tuple[AbstractSurfacePatch, ...],
+    bounds: np.ndarray,
+) -> list[float]:
+    from ._conic_gaps import native_face_gap_squared
+    from ._correspondence import exact_source_lift
+    from ._exact import square_root_interval
+    from ._intersection_curve import SurfaceRegion
+
+    coedge_faces = [-1] * len(geometry.coedge_edges)
+    for face, loops in enumerate(geometry.face_loops):
+        for loop in loops:
+            for coedge in loop:
+                if coedge_faces[coedge] not in (-1, face):
+                    raise ValueError("A revolution coedge must belong to one face.")
+                coedge_faces[coedge] = face
+    gap_bounds: list[float] = []
+    edge_ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
+    for coedge, edge in enumerate(geometry.coedge_edges):
+        face = coedge_faces[coedge]
+        if face < 0:
+            raise ValueError("A revolution coedge must belong to a source face.")
+        curve_index = geometry.edge_curves[edge]
+        if curve_index < 0:
+            gap_bounds.append(0.0)
+            continue
+        curve = geometry.curves[curve_index]
+        pcurve = geometry.pcurves[coedge]
+        source_region = SurfaceRegion(
+            patches[face], np.asarray(bounds[face], dtype=np.float64)
+        )
+        first_parameter, last_parameter = (float(value) for value in edge_ranges[edge])
+        squared = (
+            Fraction(0)
+            if exact_source_lift(
+                curve, pcurve, source_region, first_parameter, last_parameter
+            )
+            else native_face_gap_squared(
+                curve, pcurve, source_region, first_parameter, last_parameter
+            )
+        )
+        if squared is None:
+            raise ValueError(
+                f"A revolution coedge {coedge} has no exact source face-gap proof."
+            )
+        gap_bounds.append(float(square_root_interval(squared)[1]))
+    return gap_bounds
+
+
 @checked
 def brep_revolution(
     profile: PlanarProfile,
@@ -3956,48 +4042,7 @@ def brep_revolution(
             else last_existing,
         )
     geometry, patches, bounds, orientations, tags, trims = builder.geometry(solid=True)
-    from ._conic_gaps import native_face_gap_squared
-    from ._correspondence import exact_source_lift
-    from ._exact import square_root_interval
-    from ._intersection_curve import SurfaceRegion
-
-    coedge_faces = [-1] * len(geometry.coedge_edges)
-    for face, loops in enumerate(geometry.face_loops):
-        for loop in loops:
-            for coedge in loop:
-                if coedge_faces[coedge] not in (-1, face):
-                    raise ValueError("A revolution coedge must belong to one face.")
-                coedge_faces[coedge] = face
-    gap_bounds: list[float] = []
-    edge_ranges = np.asarray(geometry.edge_ranges, dtype=np.float64)
-    for coedge, edge in enumerate(geometry.coedge_edges):
-        face = coedge_faces[coedge]
-        if face < 0:
-            raise ValueError("A revolution coedge must belong to a source face.")
-        curve_index = geometry.edge_curves[edge]
-        if curve_index < 0:
-            gap_bounds.append(0.0)
-            continue
-        curve = geometry.curves[curve_index]
-        pcurve = geometry.pcurves[coedge]
-        source_region = SurfaceRegion(
-            patches[face], np.asarray(bounds[face], dtype=np.float64)
-        )
-        first_parameter, last_parameter = (float(value) for value in edge_ranges[edge])
-        squared = (
-            Fraction(0)
-            if exact_source_lift(
-                curve, pcurve, source_region, first_parameter, last_parameter
-            )
-            else native_face_gap_squared(
-                curve, pcurve, source_region, first_parameter, last_parameter
-            )
-        )
-        if squared is None:
-            raise ValueError(
-                f"A revolution coedge {coedge} has no exact source face-gap proof."
-            )
-        gap_bounds.append(float(square_root_interval(squared)[1]))
+    gap_bounds = _revolution_coedge_gap_bounds(geometry, patches, bounds)
     if any(value > 0.0 for value in gap_bounds):
         geometry, patches, bounds, orientations, tags, trims = builder.geometry(
             solid=True,

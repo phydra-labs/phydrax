@@ -28,13 +28,12 @@ def _confidence(value: float, /) -> float:
 
 
 def _groups(labels: Sequence[str | None], /) -> tuple[tuple[int, ...], ...]:
-    if any(label is None for label in labels):
-        raise ValueError(
-            "Confidence-aware martingale diagnostics require explicit independence labels."
-        )
     grouped: dict[str, list[int]] = {}
     for index, label in enumerate(labels):
-        assert label is not None
+        if label is None:
+            raise ValueError(
+                "Confidence-aware martingale diagnostics require explicit independence labels."
+            )
         grouped.setdefault(label, []).append(index)
     return tuple(tuple(indices) for indices in grouped.values())
 

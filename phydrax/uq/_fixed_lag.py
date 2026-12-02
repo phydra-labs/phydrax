@@ -5,15 +5,16 @@
 from __future__ import annotations
 
 from math import prod
+from operator import index
 from typing import Any
 
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-import numpy as np
 from jax import Array
 
 from .._strict import StrictModule
+from ..graph import segment_logsumexp
 from ._covariance import _solve_covariance_system
 from ._guided_particle import GuidedParticleFilterResult
 from ._kalman import KalmanFilterResult
@@ -45,10 +46,20 @@ class FixedLagKalmanSmootherResult(StrictModule):
 
 
 def _lag(value: int, /) -> int:
-    lag = int(value)
+    lag = index(value)
     if lag < 0:
         raise ValueError("lag must be nonnegative.")
     return lag
+
+
+def _windows(active: Array, valid: Array, lag: int, /) -> tuple[Array, Array]:
+    targets = jnp.arange(active.size, dtype=jnp.int32)
+    last = jnp.sum(active, dtype=jnp.int32) - 1
+    horizons = jnp.where(active, jnp.minimum(targets + lag, last), targets)
+    failures = jnp.concatenate(
+        (jnp.zeros(1, jnp.int32), jnp.cumsum(~valid, dtype=jnp.int32))
+    )
+    return horizons, active & (failures[horizons + 1] == failures[targets])
 
 
 def fixed_lag_particle_smoother(
@@ -71,51 +82,38 @@ def fixed_lag_particle_smoother(
     active = result.step_valid.reshape((case_count, num_steps))
     valid = result.valid.reshape((case_count, num_steps)) & active
 
-    output_weights = []
-    output_lineages = []
-    output_horizons = []
-    output_valid = []
-    for case_index in range(case_count):
-        last = int(np.sum(np.asarray(jax.device_get(active[case_index])))) - 1
-        case_weights = []
-        case_lineages = []
-        case_horizons = []
-        case_validity = []
-        for target in range(num_steps):
-            target_active = bool(active[case_index, target])
-            horizon = min(target + resolved_lag, last) if target_active else target
-            lineage = jnp.arange(count, dtype=jnp.int32)
-            for step in range(horizon, target, -1):
-                lineage = ancestors[case_index, step, lineage]
-            horizon_weights = log_weights[case_index, horizon]
-            grouped = jax.scipy.special.logsumexp(
-                jnp.where(
-                    lineage[None, :] == jnp.arange(count, dtype=jnp.int32)[:, None],
-                    horizon_weights[None, :],
-                    -jnp.inf,
-                ),
-                axis=-1,
-            )
-            normalized, _, grouped_valid = normalize_log_weights(grouped)
-            window_valid = target_active and bool(
-                jnp.all(valid[case_index, target : horizon + 1])
-            )
-            case_weights.append(
-                jnp.where(
-                    window_valid & grouped_valid,
-                    normalized,
-                    log_weights[case_index, target],
-                )
-            )
-            case_lineages.append(lineage)
-            case_horizons.append(jnp.asarray(horizon, dtype=jnp.int32))
-            case_validity.append(jnp.asarray(window_valid & bool(grouped_valid)))
-        output_weights.append(jnp.stack(case_weights))
-        output_lineages.append(jnp.stack(case_lineages))
-        output_horizons.append(jnp.stack(case_horizons))
-        output_valid.append(jnp.stack(case_validity))
+    iterations = min(resolved_lag, num_steps - 1)
+    targets = jnp.arange(num_steps, dtype=jnp.int32)
+    identities = jnp.arange(count, dtype=jnp.int32)
 
-    smoothed_weights = jnp.stack(output_weights)
+    def smooth_case(case: Array) -> tuple[Array, Array, Array, Array]:
+        horizons, supported = _windows(active[case], valid[case], iterations)
+
+        def smooth_target(target: Array) -> tuple[Array, Array, Array]:
+            horizon = horizons[target]
+
+            def advance(offset: int, lineage: Array) -> Array:
+                step = horizon - offset
+                return jax.lax.cond(
+                    step > target, lambda: ancestors[case, step, lineage], lambda: lineage
+                )
+
+            lineage = jax.lax.fori_loop(0, iterations, advance, identities)
+            grouped = segment_logsumexp(log_weights[case, horizon], lineage, count)
+            normalized, _, ok = normalize_log_weights(grouped)
+            accepted = ok & supported[target]
+            return (
+                jnp.where(accepted, normalized, log_weights[case, target]),
+                lineage,
+                accepted,
+            )
+
+        weights, lineages, accepted = jax.lax.map(smooth_target, targets)
+        return weights, lineages, horizons, accepted
+
+    smoothed_weights, output_lineages, output_horizons, output_valid = jax.lax.map(
+        smooth_case, jnp.arange(case_count, dtype=jnp.int32)
+    )
     means = jnp.sum(
         jnp.exp(smoothed_weights)[..., *(None for _ in state_shape)] * particles,
         axis=2,
@@ -124,11 +122,9 @@ def fixed_lag_particle_smoother(
         particles=result.particles,
         log_weights=smoothed_weights.reshape(case_shape + (num_steps, count)),
         means=means.reshape(case_shape + (num_steps,) + state_shape),
-        lineage_indices=jnp.stack(output_lineages).reshape(
-            case_shape + (num_steps, count)
-        ),
-        horizons=jnp.stack(output_horizons).reshape(case_shape + (num_steps,)),
-        valid=jnp.stack(output_valid).reshape(case_shape + (num_steps,)),
+        lineage_indices=output_lineages.reshape(case_shape + (num_steps, count)),
+        horizons=output_horizons.reshape(case_shape + (num_steps,)),
+        valid=output_valid.reshape(case_shape + (num_steps,)),
         filter_result=result,
         lag=resolved_lag,
     )
@@ -161,76 +157,79 @@ def fixed_lag_kalman_smoother(
     active = result.step_valid.reshape((case_count, num_steps))
     valid = result.valid.reshape((case_count, num_steps)) & active
 
-    means = []
-    covariances = []
-    horizons = []
-    output_valid = []
-    for case_index in range(case_count):
-        last = int(np.sum(np.asarray(jax.device_get(active[case_index])))) - 1
-        case_means = []
-        case_covariances = []
-        case_horizons = []
-        case_validity = []
-        for target in range(num_steps):
-            target_active = bool(active[case_index, target])
-            horizon = min(target + resolved_lag, last) if target_active else target
-            mean = filtered_means[case_index, horizon]
-            covariance = filtered_covariances[case_index, horizon]
-            smoother_valid = jnp.asarray(True)
-            for step in range(horizon - 1, target - 1, -1):
-                cross = (
-                    filtered_covariances[case_index, step]
-                    @ transitions[case_index, step + 1].T
+    iterations = min(resolved_lag, num_steps - 1)
+    targets = jnp.arange(num_steps, dtype=jnp.int32)
+
+    def smooth_case(case: Array) -> tuple[Array, Array, Array, Array]:
+        horizons, supported = _windows(active[case], valid[case], iterations)
+        means, covs = filtered_means[case], filtered_covariances[case]
+        if not iterations:
+            return means, covs, horizons, supported
+
+        def prepare(step: Array) -> tuple[Array, Array]:
+            def gain() -> tuple[Array, Array]:
+                cross = covs[step - 1] @ transitions[case, step].T
+                result = _solve_covariance_system(
+                    predicted_covariances[case, step], cross.T
                 )
-                solve_result = _solve_covariance_system(
-                    predicted_covariances[case_index, step + 1],
-                    cross.T,
+                return result.value.T, jnp.all(result.successful) & jnp.all(
+                    jnp.isfinite(result.value)
                 )
-                gain = solve_result.value.T
-                mean = filtered_means[case_index, step] + gain @ (
-                    mean - predicted_means[case_index, step + 1]
-                )
-                covariance = (
-                    filtered_covariances[case_index, step]
-                    + gain
-                    @ (covariance - predicted_covariances[case_index, step + 1])
-                    @ gain.T
-                )
-                covariance = 0.5 * (covariance + covariance.T)
-                smoother_valid = (
-                    smoother_valid
-                    & jnp.all(solve_result.successful)
-                    & jnp.all(jnp.isfinite(gain))
-                    & jnp.all(jnp.isfinite(mean))
-                    & jnp.all(jnp.isfinite(covariance))
-                )
-            window_valid = target_active and bool(
-                smoother_valid & jnp.all(valid[case_index, target : horizon + 1])
+
+            return jax.lax.cond(
+                (step > 0) & valid[case, step] & valid[case, step - 1],
+                gain,
+                lambda: (jnp.zeros_like(covs[step]), jnp.asarray(False)),
             )
-            case_means.append(
-                jnp.where(window_valid, mean, filtered_means[case_index, target])
+
+        # Every overlapping window uses the same transition gain. Factor once
+        # per active step and retain only the small state-space action.
+        gains, admitted = jax.lax.map(prepare, targets)
+        type Carry = tuple[Array, Array, Array]
+
+        def smooth_target(target: Array) -> Carry:
+            horizon = horizons[target]
+
+            def advance(offset: int, carry: Carry) -> Carry:
+                m, c, ok = carry
+                step = horizon - offset
+
+                def update() -> Carry:
+                    gain = gains[step]
+                    prev = step - 1
+                    mean = means[prev] + gain @ (m - predicted_means[case, step])
+                    covariance = (
+                        covs[prev]
+                        + gain @ (c - predicted_covariances[case, step]) @ gain.T
+                    )
+                    covariance = 0.5 * (covariance + covariance.T)
+                    return (
+                        mean,
+                        covariance,
+                        admitted[step]
+                        & jnp.all(jnp.isfinite(mean))
+                        & jnp.all(jnp.isfinite(covariance)),
+                    )
+
+                return jax.lax.cond((step > target) & ok, update, lambda: carry)
+
+            m, c, ok = jax.lax.fori_loop(
+                0, iterations, advance, (means[horizon], covs[horizon], supported[target])
             )
-            case_covariances.append(
-                jnp.where(
-                    window_valid,
-                    covariance,
-                    filtered_covariances[case_index, target],
-                )
-            )
-            case_horizons.append(jnp.asarray(horizon, dtype=jnp.int32))
-            case_validity.append(jnp.asarray(window_valid))
-        means.append(jnp.stack(case_means))
-        covariances.append(jnp.stack(case_covariances))
-        horizons.append(jnp.stack(case_horizons))
-        output_valid.append(jnp.stack(case_validity))
+            return jnp.where(ok, m, means[target]), jnp.where(ok, c, covs[target]), ok
+
+        m, c, ok = jax.lax.map(smooth_target, targets)
+        return m, c, horizons, ok
+
+    means, covariances, horizons, output_valid = jax.lax.map(
+        smooth_case, jnp.arange(case_count, dtype=jnp.int32)
+    )
 
     return FixedLagKalmanSmootherResult(
-        means=jnp.stack(means).reshape(case_shape + (num_steps,) + result.state_shape),
-        covariances=jnp.stack(covariances).reshape(
-            case_shape + (num_steps, state_size, state_size)
-        ),
-        horizons=jnp.stack(horizons).reshape(case_shape + (num_steps,)),
-        valid=jnp.stack(output_valid).reshape(case_shape + (num_steps,)),
+        means=means.reshape(case_shape + (num_steps,) + result.state_shape),
+        covariances=covariances.reshape(case_shape + (num_steps, state_size, state_size)),
+        horizons=horizons.reshape(case_shape + (num_steps,)),
+        valid=output_valid.reshape(case_shape + (num_steps,)),
         filter_result=result,
         lag=resolved_lag,
     )

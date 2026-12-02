@@ -143,7 +143,8 @@ class ComplexOutputModel(StrictModule, ParameterOwner):
                 z = jnp.squeeze(z, axis=-1)
             return z
 
-        assert self._real_model is not None and self._imag_model is not None
+        if self._real_model is None or self._imag_model is None:
+            raise RuntimeError("Two-model complex output requires both component models.")
         real_model = self._real_model
         imag_model = self._imag_model
         key_r, key_i = split_eval_key(key, 2)

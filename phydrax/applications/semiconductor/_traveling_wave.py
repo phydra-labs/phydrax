@@ -269,70 +269,24 @@ class TravelingWaveSemiconductorLaserPlan(StrictModule, NonTrainableState):
             (LinearizedCarrierOpticalResponsePlan, TabulatedCarrierOpticalResponsePlan),
         ):
             raise TypeError("optical_response must be a carrier optical-response plan.")
-        z_input = np.asarray(z_grid)
-        if (
-            z_input.ndim != 1
-            or z_input.size < 2
-            or np.iscomplexobj(z_input)
-            or np.any(~np.isfinite(z_input))
-            or np.any(np.diff(z_input) <= 0.0)
-        ):
-            raise ValueError("z_grid must be a finite increasing real vector.")
-        z = np.asarray(z_input, dtype=np.float64)
-        widths = np.diff(z)
-        tolerance = 64.0 * np.finfo(widths.dtype).eps * max(1.0, abs(float(widths[0])))
-        if not np.allclose(widths, widths[0], rtol=1.0e-12, atol=tolerance):
-            raise ValueError("Traveling-wave characteristic cells must be uniform.")
-        sections = z.size - 1
-        count = int(step_count)
-        section_limit = int(maximum_sections)
-        step_limit = int(maximum_steps)
-        workspace_limit = int(maximum_workspace_bytes)
-        if count < 1 or section_limit < 1 or step_limit < 1 or workspace_limit < 1:
-            raise ValueError("Laser step and resource bounds must be positive integers.")
-        if sections > section_limit or count > step_limit:
-            raise ValueError("Laser topology exceeds declared fixed resource bounds.")
-        detuning_host = (
-            np.zeros((sections,), dtype=np.float64)
-            if detuning is None
-            else np.asarray(detuning)
+        z, widths, sections, count, section_limit, step_limit, workspace_limit = (
+            self._admit_characteristic_grid(
+                z_grid,
+                step_count,
+                maximum_sections,
+                maximum_steps,
+                maximum_workspace_bytes,
+            )
         )
-        coupling_host = (
-            np.zeros((sections,), dtype=np.complex128)
-            if coupling is None
-            else np.asarray(coupling)
-        )
-        if (
-            detuning_host.shape != (sections,)
-            or np.iscomplexobj(detuning_host)
-            or np.any(~np.isfinite(detuning_host))
-        ):
-            raise ValueError("detuning must be one finite real value per section.")
-        if coupling_host.shape != (sections,) or np.any(
-            ~np.isfinite(np.real(coupling_host)) | ~np.isfinite(np.imag(coupling_host))
-        ):
-            raise ValueError("coupling must be one finite complex value per section.")
-        has_grating = bool(np.any(coupling_host != 0.0))
-        if grating_provenance is None:
-            if has_grating:
-                raise ValueError(
-                    "Nonzero distributed coupling requires explicit grating_provenance."
-                )
-            grating_provenance_ = "explicit zero-coupling no-grating regime"
-        else:
-            grating_provenance_ = str(grating_provenance).strip()
-            if not grating_provenance_:
-                raise ValueError("grating_provenance must be nonempty.")
-        grating_tolerance_ = float(grating_tolerance)
-        if not np.isfinite(grating_tolerance_) or grating_tolerance_ < 0.0:
-            raise ValueError("grating_tolerance must be finite and nonnegative.")
-        grating_id = canonical_fingerprint(
-            {
-                "kind": "traveling-wave-distributed-grating",
-                "detuning": array_tree_fingerprint(detuning_host),
-                "coupling": array_tree_fingerprint(coupling_host),
-                "provenance": grating_provenance_,
-            }
+        (
+            detuning_host,
+            coupling_host,
+            has_grating,
+            grating_provenance_,
+            grating_tolerance_,
+            grating_id,
+        ) = self._admit_grating(
+            sections, detuning, coupling, grating_provenance, grating_tolerance
         )
 
         def scalar(
@@ -368,62 +322,18 @@ class TravelingWaveSemiconductorLaserPlan(StrictModule, NonTrainableState):
             "linewidth_enhancement_factor",
             nonnegative=True,
         )
-        bounds = np.asarray(carrier_density_bounds)
-        if (
-            bounds.shape != (2,)
-            or np.iscomplexobj(bounds)
-            or np.any(~np.isfinite(bounds))
-            or bounds[0] < 0.0
-            or bounds[1] <= bounds[0]
-        ):
-            raise ValueError("carrier_density_bounds must be increasing and nonnegative.")
-        if bounds[0] < float(optical_response.density_range[0]) or bounds[1] > float(
-            optical_response.density_range[1]
-        ):
-            raise ValueError(
-                "Laser carrier bounds must lie within optical-response support."
-            )
-        if not (
-            float(optical_response.angular_frequency_range[0])
-            <= float(frequency)
-            <= float(optical_response.angular_frequency_range[1])
-        ):
-            raise ValueError(
-                "carrier_angular_frequency lies outside optical-response support."
-            )
-
-        reflections = tuple(
-            np.asarray(value)
-            for value in (
-                left_facet_amplitude_reflection,
-                right_facet_amplitude_reflection,
-            )
+        bounds = self._admit_response_support(
+            carrier_density_bounds, optical_response, frequency
         )
-        if any(
-            value.shape != ()
-            or not np.isfinite(np.real(value))
-            or not np.isfinite(np.imag(value))
-            or abs(complex(value)) > 1.0
-            for value in reflections
-        ):
-            raise ValueError(
-                "Facet amplitude reflections must be finite with magnitude <= 1."
-            )
-        volumes = widths * float(area)
-        if injection_weights is None:
-            weights = volumes / np.sum(volumes)
-        else:
-            weights = np.asarray(injection_weights)
-            if (
-                weights.shape != (sections,)
-                or np.iscomplexobj(weights)
-                or np.any(~np.isfinite(weights))
-                or np.any(weights < 0.0)
-                or not np.isclose(np.sum(weights), 1.0, rtol=1.0e-12, atol=1.0e-14)
-            ):
-                raise ValueError(
-                    "injection_weights must be a nonnegative section vector summing to one."
-                )
+
+        reflections, weights = self._admit_facet_and_injection(
+            left_facet_amplitude_reflection,
+            right_facet_amplitude_reflection,
+            widths,
+            area,
+            sections,
+            injection_weights,
+        )
         ledger = float(ledger_tolerance)
         if not np.isfinite(ledger) or ledger < 0.0:
             raise ValueError("ledger_tolerance must be finite and nonnegative.")
@@ -488,7 +398,7 @@ class TravelingWaveSemiconductorLaserPlan(StrictModule, NonTrainableState):
                 "gain_compression": float(compression).hex(),
                 "linewidth_enhancement_factor": float(linewidth).hex(),
                 "grating_id": grating_id,
-                "grating_tolerance": grating_tolerance_.hex(),
+                "grating_tolerance": float(grating_tolerance_).hex(),
                 "facet_reflections": [
                     [
                         float(np.real(reflections[0])).hex(),
@@ -513,8 +423,174 @@ class TravelingWaveSemiconductorLaserPlan(StrictModule, NonTrainableState):
             raise ValueError("plan_id must be non-empty.")
         self.plan_id = identifier
 
+    @staticmethod
+    def _admit_characteristic_grid(
+        z_grid: ArrayLike,
+        step_count: int,
+        maximum_sections: int,
+        maximum_steps: int,
+        maximum_workspace_bytes: int,
+    ) -> tuple[np.ndarray, np.ndarray, int, int, int, int, int]:
+        z_input = np.asarray(z_grid)
+        if (
+            z_input.ndim != 1
+            or z_input.size < 2
+            or np.iscomplexobj(z_input)
+            or np.any(~np.isfinite(z_input))
+            or np.any(np.diff(z_input) <= 0.0)
+        ):
+            raise ValueError("z_grid must be a finite increasing real vector.")
+        z = np.asarray(z_input, dtype=np.float64)
+        widths = np.diff(z)
+        tolerance = 64.0 * np.finfo(widths.dtype).eps * max(1.0, abs(float(widths[0])))
+        if not np.allclose(widths, widths[0], rtol=1.0e-12, atol=tolerance):
+            raise ValueError("Traveling-wave characteristic cells must be uniform.")
+        sections = z.size - 1
+        count = int(step_count)
+        section_limit = int(maximum_sections)
+        step_limit = int(maximum_steps)
+        workspace_limit = int(maximum_workspace_bytes)
+        if count < 1 or section_limit < 1 or step_limit < 1 or workspace_limit < 1:
+            raise ValueError("Laser step and resource bounds must be positive integers.")
+        if sections > section_limit or count > step_limit:
+            raise ValueError("Laser topology exceeds declared fixed resource bounds.")
+        return z, widths, sections, count, section_limit, step_limit, workspace_limit
+
     def prepare(self, /) -> "PreparedTravelingWaveSemiconductorLaser":
         return prepare_traveling_wave_semiconductor_laser(self)
+
+    @staticmethod
+    def _admit_grating(
+        sections: int,
+        detuning: ArrayLike | None,
+        coupling: ArrayLike | None,
+        grating_provenance: str | None,
+        grating_tolerance: float,
+    ) -> tuple[np.ndarray, np.ndarray, bool, str, float, str]:
+        detuning_host = (
+            np.zeros((sections,), dtype=np.float64)
+            if detuning is None
+            else np.asarray(detuning)
+        )
+        coupling_host = (
+            np.zeros((sections,), dtype=np.complex128)
+            if coupling is None
+            else np.asarray(coupling)
+        )
+        if (
+            detuning_host.shape != (sections,)
+            or np.iscomplexobj(detuning_host)
+            or np.any(~np.isfinite(detuning_host))
+        ):
+            raise ValueError("detuning must be one finite real value per section.")
+        if coupling_host.shape != (sections,) or np.any(
+            ~np.isfinite(np.real(coupling_host)) | ~np.isfinite(np.imag(coupling_host))
+        ):
+            raise ValueError("coupling must be one finite complex value per section.")
+        has_grating = bool(np.any(coupling_host != 0.0))
+        if grating_provenance is None:
+            if has_grating:
+                raise ValueError(
+                    "Nonzero distributed coupling requires explicit grating_provenance."
+                )
+            grating_provenance_ = "explicit zero-coupling no-grating regime"
+        else:
+            grating_provenance_ = str(grating_provenance).strip()
+            if not grating_provenance_:
+                raise ValueError("grating_provenance must be nonempty.")
+        grating_tolerance_ = float(grating_tolerance)
+        if not np.isfinite(grating_tolerance_) or grating_tolerance_ < 0.0:
+            raise ValueError("grating_tolerance must be finite and nonnegative.")
+        grating_id = canonical_fingerprint(
+            {
+                "kind": "traveling-wave-distributed-grating",
+                "detuning": array_tree_fingerprint(detuning_host),
+                "coupling": array_tree_fingerprint(coupling_host),
+                "provenance": grating_provenance_,
+            }
+        )
+        return (
+            detuning_host,
+            coupling_host,
+            has_grating,
+            grating_provenance_,
+            grating_tolerance_,
+            grating_id,
+        )
+
+    @staticmethod
+    def _admit_facet_and_injection(
+        left_facet_amplitude_reflection: ArrayLike,
+        right_facet_amplitude_reflection: ArrayLike,
+        widths: np.ndarray,
+        area: Array,
+        sections: int,
+        injection_weights: ArrayLike | None,
+    ) -> tuple[tuple[np.ndarray, ...], np.ndarray]:
+        reflections = tuple(
+            np.asarray(value)
+            for value in (
+                left_facet_amplitude_reflection,
+                right_facet_amplitude_reflection,
+            )
+        )
+        if any(
+            value.shape != ()
+            or not np.isfinite(np.real(value))
+            or not np.isfinite(np.imag(value))
+            or abs(complex(value)) > 1.0
+            for value in reflections
+        ):
+            raise ValueError(
+                "Facet amplitude reflections must be finite with magnitude <= 1."
+            )
+        volumes = widths * float(area)
+        if injection_weights is None:
+            weights = volumes / np.sum(volumes)
+        else:
+            weights = np.asarray(injection_weights)
+            if (
+                weights.shape != (sections,)
+                or np.iscomplexobj(weights)
+                or np.any(~np.isfinite(weights))
+                or np.any(weights < 0.0)
+                or not np.isclose(np.sum(weights), 1.0, rtol=1.0e-12, atol=1.0e-14)
+            ):
+                raise ValueError(
+                    "injection_weights must be a nonnegative section vector summing to one."
+                )
+        return reflections, weights
+
+    @staticmethod
+    def _admit_response_support(
+        carrier_density_bounds: ArrayLike,
+        optical_response: CarrierOpticalResponsePlan,
+        frequency: Array,
+    ) -> np.ndarray:
+        bounds = np.asarray(carrier_density_bounds)
+        if (
+            bounds.shape != (2,)
+            or np.iscomplexobj(bounds)
+            or np.any(~np.isfinite(bounds))
+            or bounds[0] < 0.0
+            or bounds[1] <= bounds[0]
+        ):
+            raise ValueError("carrier_density_bounds must be increasing and nonnegative.")
+        if bounds[0] < float(optical_response.density_range[0]) or bounds[1] > float(
+            optical_response.density_range[1]
+        ):
+            raise ValueError(
+                "Laser carrier bounds must lie within optical-response support."
+            )
+        if not (
+            float(optical_response.angular_frequency_range[0])
+            <= float(frequency)
+            <= float(optical_response.angular_frequency_range[1])
+        ):
+            raise ValueError(
+                "carrier_angular_frequency lies outside optical-response support."
+            )
+        return bounds
 
 
 class PreparedTravelingWaveSemiconductorLaser(StrictModule, NonTrainableState):

@@ -71,7 +71,7 @@ def _gate(report: Any, gate_id: Any) -> Any:
     return entry
 
 
-def test_ml_interoperability_records_scenario_1() -> None:
+def test_ml_qualification_complete_report_preserves_gate_inventory() -> None:
     report = _report(_passing())
 
     assert report["outcome"] == "passed"
@@ -95,6 +95,9 @@ def test_ml_interoperability_records_scenario_1() -> None:
         support_ids.add(support.support_tuple_id)
         criterion_ids.add(criterion.criterion_id)
     assert len(support_ids) == len(criterion_ids) == len(_ALL_GATES)
+
+
+def test_ml_qualification_distinguishes_failed_skipped_and_missing_scenarios() -> None:
     failed_scenarios = _passing()
     failed_scenarios[4] = _outcome(
         "G3",
@@ -136,12 +139,17 @@ def test_ml_interoperability_records_scenario_1() -> None:
     )
     assert missing["failed_gates"] == ["G21"]
 
+
+def test_ml_qualification_collection_failure_is_inconclusive() -> None:
     collection_failure = _report([], collection_failed=True)
     assert collection_failure["inconclusive_gates"] == list(_ALL_GATES)
     assert {entry["evidence"]["reason"] for entry in collection_failure["gates"]} == {
         "suite-collection-failed"
     }
     assert collection_failure["outcome"] == "inconclusive"
+
+
+def test_ml_qualification_report_is_canonical_and_causal() -> None:
     scenarios = _passing()
     assert runner.serialize_report(_report(scenarios)) == runner.serialize_report(
         _report(reversed(scenarios))
@@ -173,11 +181,14 @@ def test_ml_interoperability_records_scenario_1() -> None:
         )
 
 
-def test_ml_interoperability_records_scenario_2() -> None:
+def test_ml_qualification_scope_maps_parametrized_node_ids_to_gates() -> None:
     assert (
         runner.scenario_gate(f"{_SUITE}::test_g12_rollback[PHYSICAL_MAY_COMMIT]") == "G12"
     )
     assert runner.scenario_gate(f"{_SUITE}::test_g1_closure") == "G1"
+
+
+def test_ml_qualification_rejects_out_of_scope_scenario_node() -> None:
     invalid = (
         f"{_SUITE}::test_helper_builds_a_closure",
         f"{_SUITE}::test_g25_future_gate",
@@ -187,6 +198,9 @@ def test_ml_interoperability_records_scenario_2() -> None:
     for nodeid in invalid:
         with pytest.raises(ValueError):
             runner.scenario_gate(nodeid)
+
+
+def test_ml_qualification_subset_report_preserves_missing_gate_inventory() -> None:
     selection = ("G22", "G17")
     report = _report(_passing(selection), selection)
     assert report["passed_gates"] == ["G17", "G22"]

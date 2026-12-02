@@ -944,15 +944,10 @@ def _solve_prepared(
                 "MinimumNormProblem initial_guess must be zero.",
             )
     provider = provider_for(prepared.plan.backend)
-    iteration_scope = None
-    iteration_capabilities = None
+    iteration_context = None
     iteration_state: IterationRuntimeState | None = None
     if iteration is not None:
-        (
-            iteration_scope,
-            iteration_capabilities,
-            iteration_state,
-        ) = _initial_linear_iteration(
+        iteration_context = _initial_linear_iteration(
             prepared,
             problem,
             canonical_rhs,
@@ -961,6 +956,7 @@ def _solve_prepared(
             iteration,
             provider,
         )
+        iteration_state = iteration_context[2]
     backend = provider.solve(
         prepared.state,
         canonical_rhs,
@@ -1319,10 +1315,10 @@ def _solve_prepared(
         else 0,
     )
     iteration_evidence: IterationEvidence | None = None
-    if iteration is not None:
-        assert iteration_scope is not None
-        assert iteration_capabilities is not None
-        assert iteration_state is not None
+    if iteration_context is not None and iteration is not None:
+        iteration_scope, iteration_capabilities, _ = iteration_context
+        if iteration_state is None:
+            raise RuntimeError("Linear solver discarded the requested iteration state.")
         terminal_metrics = LinearIterationMetrics(
             residual_norm=residual_out,
             relative_residual=relative_out,

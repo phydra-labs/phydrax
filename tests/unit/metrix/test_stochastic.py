@@ -65,7 +65,7 @@ def test_coordinate_stratonovich_correction_supports_rectangular_noise_and_batch
     )
 
 
-def test_stochastic_scenario_1() -> None:
+def test_coordinate_and_covariant_drifts_agree_for_polar_brownian_motion() -> None:
     metric = _polar_metric()
     covariance = lambda q: metric.inverse(q)
     coordinate_drift = lambda q: jnp.array([0.5 / q[0], 0.0])
@@ -78,6 +78,9 @@ def test_stochastic_scenario_1() -> None:
         points,
     )
     assert jnp.allclose(covariant, 0.0, atol=1e-10)
+
+
+def test_covariant_generators_and_fokker_planck_are_chart_consistent() -> None:
     cartesian_chart = phx.metrix.CoordinateChart("cartesian", ("x", "y"))
     cartesian_metric = phx.metrix.euclidean_metric(cartesian_chart)
     polar_metric = _polar_metric()
@@ -135,6 +138,9 @@ def test_stochastic_scenario_1() -> None:
     )
     assert jnp.allclose(cartesian_forward, 2.0)
     assert jnp.allclose(polar_forward, cartesian_forward, atol=1e-9)
+
+
+def test_stochastic_geometry_rejects_ambiguous_or_malformed_coefficients() -> None:
     chart = phx.metrix.CoordinateChart("plane", ("x", "y"))
     metric = phx.metrix.euclidean_metric(chart)
     point = jnp.zeros(2)

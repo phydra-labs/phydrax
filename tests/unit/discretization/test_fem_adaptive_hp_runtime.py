@@ -85,7 +85,7 @@ def _hex_mesh(*, global_id: Any = 30) -> Any:
     )
 
 
-def test_fem_adaptive_hp_runtime_scenario_1() -> None:
+def test_quad_refinement_builds_stable_forest_mortars_and_coarsens() -> None:
     topology, geometry = initial_finite_element_hp_topology(_quad_mesh(), (2, 3), 16)
     initial_interfaces = finite_element_hp_interface_plan(topology, geometry)
     balanced_ids, closure = balanced_hp_refinement_ids(
@@ -131,6 +131,9 @@ def test_fem_adaptive_hp_runtime_scenario_1() -> None:
         np.asarray(coarsened.topology.cell_degrees)[:2],
         np.asarray(((2, 3), (2, 3))),
     )
+
+
+def test_hex_hp_domains_use_the_canonical_mesh_face_order() -> None:
     topology, geometry = initial_finite_element_hp_topology(_hex_mesh(), 2, 12)
     epoch = prepare_finite_element_hp_epoch(topology, geometry, "u")
     _, exterior = finite_element_hp_domains(epoch)
@@ -148,6 +151,9 @@ def test_fem_adaptive_hp_runtime_scenario_1() -> None:
         assert {tuple(point) for point in hp_points} == {
             tuple(point) for point in mesh_points
         }
+
+
+def test_hex_roots_with_opposed_face_frames_pair_and_balance_exactly() -> None:
     topology, geometry = initial_finite_element_hp_topology(
         _rotated_hex_pair_mesh(), 1, 40
     )
@@ -176,6 +182,9 @@ def test_fem_adaptive_hp_runtime_scenario_1() -> None:
         refine_tensor_hp_cells(
             deeper.topology, deeper.geometry, jnp.asarray((58,), dtype=jnp.int64)
         )
+
+
+def test_hp_coarsening_rejects_geometry_from_another_topology() -> None:
     topology, geometry = initial_finite_element_hp_topology(_hex_mesh(), 2, 12)
     refined = refine_tensor_hp_cells(
         topology,
@@ -194,6 +203,9 @@ def test_fem_adaptive_hp_runtime_scenario_1() -> None:
             foreign_geometry,
             jnp.asarray((30,), dtype=jnp.int64),
         )
+
+
+def test_hp_coarsening_l2_projection_is_mass_orthogonal_on_curved_geometry() -> None:
     mesh = CellMesh(
         jnp.asarray(((0.0, 0.0), (2.0, 0.0), (1.5, 1.0), (0.0, 1.0))),
         (
@@ -267,6 +279,9 @@ def test_fem_adaptive_hp_runtime_scenario_1() -> None:
     )
     np.testing.assert_allclose(residual, 0.0, atol=1.0e-12)
     assert not np.allclose(nodal[parent, :parent_count], projected[parent, :parent_count])
+
+
+def test_hp_epoch_requires_matching_prepared_components() -> None:
     topology, geometry = initial_finite_element_hp_topology(_quad_mesh(), 2, 8)
     interfaces = finite_element_hp_interface_plan(topology, geometry)
     epoch = FiniteElementHPEpoch(_quad_mesh(), topology, geometry, interfaces)
@@ -295,7 +310,7 @@ def test_hex_refinement_allocates_eight_curved_children() -> None:
     assert np.all(np.isfinite(np.asarray(refined.geometry.cell_vertices)[1:9]))
 
 
-def test_fem_adaptive_hp_runtime_scenario_2() -> None:
+def test_modal_decay_and_hp_decision_separate_p_from_h() -> None:
     nodes = np.linspace(-1.0, 1.0, 4)
     x, y = np.meshgrid(nodes, nodes, indexing="ij")
     decay = tensor_modal_decay_estimate(
@@ -325,6 +340,9 @@ def test_fem_adaptive_hp_runtime_scenario_2() -> None:
     decision = finite_element_hp_decision(topology, estimate, maximum_degree=5)
     assert tuple(np.asarray(decision.target_degrees)[0]) == (3, 2)
     assert not bool(np.asarray(decision.refine)[0])
+
+
+def test_prepared_hp_epoch_uses_bucket_elements_and_overlay_domains() -> None:
     topology, geometry = initial_finite_element_hp_topology(_quad_mesh(), 2, 16)
     refined = refine_tensor_hp_cells(
         topology,
@@ -345,6 +363,9 @@ def test_fem_adaptive_hp_runtime_scenario_2() -> None:
     assert interior.kind == "interior_facet"
     assert exterior.kind == "exterior_facet"
     assert np.count_nonzero(np.asarray(epoch.interfaces.relation_mask("mortar"))) == 2
+
+
+def test_prepared_h1_epoch_builds_master_trace_constraint_and_uniform_limit() -> None:
     topology, geometry = initial_finite_element_hp_topology(_quad_mesh(), 2, 16)
     refined = refine_tensor_hp_cells(
         topology,
@@ -378,6 +399,9 @@ def test_fem_adaptive_hp_runtime_scenario_2() -> None:
         np.asarray(uniform_plan.prolongation.as_dense()),
         np.eye(15),
     )
+
+
+def test_p_and_h_trace_constraints_preserve_polynomials_and_raw_duals() -> None:
     master_nodes = jnp.asarray(((0.0,), (0.5,), (1.0,)))
     p_slave_nodes = jnp.linspace(0.0, 1.0, 5)[:, None]
     interpolation = tensor_trace_interpolation(master_nodes, p_slave_nodes)

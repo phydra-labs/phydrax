@@ -109,7 +109,9 @@ def _advance(*, chemistry: Any = False) -> Any:
     return system, state, result, after
 
 
-def test_nonequilibrium_process_scenario_1() -> None:
+def test_mode_relaxation_transfers_energy_without_species_or_total_energy_change() -> (
+    None
+):
     system, before, result, after = _advance()
     assert bool(result.accepted)
     # Source updates are exact; composing them with conservative-content
@@ -134,6 +136,9 @@ def test_nonequilibrium_process_scenario_1() -> None:
         atol=0.0,
     )
     assert jnp.all(system.mode_temperatures(after) > system.mode_temperatures(before))
+
+
+def test_joint_chemistry_relaxation_conserves_species_mass_and_total_energy() -> None:
     system, before, result, after = _advance(chemistry=True)
     assert bool(result.accepted)
     assert jnp.all(after[..., 0] < before[..., 0])

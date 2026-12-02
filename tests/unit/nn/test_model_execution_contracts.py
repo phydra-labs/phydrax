@@ -50,7 +50,7 @@ def _admit(
     return model.model_execution_contract().derivative.admit(request, policy=policy)
 
 
-def test_model_execution_contracts_scenario_1() -> None:
+def test_tanh_mlp_is_smooth_to_every_order() -> None:
     smooth = _mlp()
     smooth_contract = smooth.model_execution_contract()
     assert smooth_contract.regularity == DerivativeRegularity.smooth()
@@ -58,6 +58,8 @@ def test_model_execution_contracts_scenario_1() -> None:
     assert smooth_contract.derivative.level(PARAMETER) is GradientLevel.SMOOTH
     assert _admit(smooth, 3, policy=RegularityPolicy()).supported
 
+
+def test_relu_mlp_with_linear_output_rejects_second_derivatives() -> None:
     relu = _mlp(activation=jax.nn.relu)
     relu_contract = relu.model_execution_contract()
     assert relu_contract.regularity == _C0_LINEAR
@@ -68,6 +70,8 @@ def test_model_execution_contracts_scenario_1() -> None:
     assert relu_second.level(INPUT) is GradientLevel.NONE
     assert relu_second.reasons == ("regularity-degenerate",)
 
+
+def test_relu_mlp_with_tanh_output_has_smooth_pieces() -> None:
     piecewise_smooth = _mlp(
         activation=jax.nn.relu,
         final_activation=jax.nn.tanh,
@@ -81,6 +85,8 @@ def test_model_execution_contracts_scenario_1() -> None:
     assert "singular-part-ignored" in second.conditions
     assert not _admit(piecewise_smooth, 2, policy=RegularityPolicy()).supported
 
+
+def test_squared_relu_and_skip_paths_have_expected_piece_degree() -> None:
     polynomial = _mlp(activation=squared_relu)
     assert polynomial.model_execution_contract().regularity == (
         DerivativeRegularity.piecewise_polynomial(continuity=1, degree_bound=4)
@@ -97,12 +103,17 @@ def test_model_execution_contracts_scenario_1() -> None:
         == _C0_LINEAR
     )
 
+
+def test_unknown_activation_leaves_regularity_undeclared() -> None:
     unknown = _mlp(activation=lambda value: value * value * value)
     unknown_contract = unknown.model_execution_contract()
     assert unknown_contract.regularity is None
     assert unknown_contract.randomness is None
     assert unknown_contract.derivative.level(INPUT) is GradientLevel.CONDITIONAL
     assert _admit(unknown, 1).reasons == ("regularity-undeclared",)
+
+
+def test_network_precision_follows_parameter_dtype() -> None:
     deterministic = _mlp()
     contract = deterministic.model_execution_contract()
     dtype = deterministic.layers[0].weight.dtype.name
@@ -116,6 +127,8 @@ def test_model_execution_contracts_scenario_1() -> None:
     assert contract.randomness.mode == "deterministic"
     assert not contract.randomness.requires_inference_state
 
+
+def test_active_dropout_requires_the_inference_state() -> None:
     stochastic = _mlp(dropout=0.2)
     stochastic_randomness = stochastic.model_execution_contract().randomness
     assert stochastic_randomness is not None
@@ -124,11 +137,16 @@ def test_model_execution_contracts_scenario_1() -> None:
     assert frozen_randomness is not None
     assert not frozen_randomness.requires_inference_state
 
+
+def test_relu_mlp_admits_first_derivatives() -> None:
     relu = _mlp(activation=jax.nn.relu)
     assert (
         FrozenModel(relu).model_execution_contract().contract_id
         == relu.model_execution_contract().contract_id
     )
+
+
+def test_input_convex_network_carries_its_certificate() -> None:
     cases = (
         ("softplus", DerivativeRegularity.smooth()),
         ("relu", _C0_LINEAR),

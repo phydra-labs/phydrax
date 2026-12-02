@@ -902,109 +902,12 @@ class ConditionalEnsembleQualificationWorkflow(StrictModule, NonTrainableState):
         ensemble_diagnostics: EnsembleDiagnostics,
         locked_ensemble_diagnostics: EnsembleDiagnostics,
     ) -> EnsembleWorkflowAssessment:
-        values = tuple(evaluations)
-        if any(not isinstance(value, ModelLadderEvaluation) for value in values):
-            raise TypeError("evaluations must contain ModelLadderEvaluation values.")
-        if len(values) != 4 or tuple(value.level for value in values) != (
-            "binary-accessibility",
-            "context",
-            "hierarchical",
-            "finite-mixture",
-        ):
-            raise ValueError(
-                "Qualification requires the complete ordered four-model ladder."
-            )
-        if len({value.model_id for value in values}) != len(values):
-            raise ValueError("Model-ladder IDs must be unique.")
-        if any(value.campaign_id != self.campaign.campaign_id for value in values):
-            raise ValueError("Every model score must belong to this campaign.")
-        if (
-            not isinstance(support_comparison, EnsembleSupportComparison)
-            or not isinstance(ensemble_diagnostics, EnsembleDiagnostics)
-            or not isinstance(locked_ensemble_diagnostics, EnsembleDiagnostics)
-        ):
-            raise TypeError(
-                "Support comparison plus calibration and locked finite-ensemble diagnostics are required."
-            )
-        finite_evaluation = values[3]
-        if (
-            ensemble_diagnostics.model_id != finite_evaluation.model_id
-            or locked_ensemble_diagnostics.model_id != finite_evaluation.model_id
-        ):
-            raise ValueError(
-                "Calibration and locked diagnostics must belong to the evaluated finite-mixture model."
-            )
-        if not np.array_equal(
-            np.asarray(ensemble_diagnostics.profile_mask),
-            np.asarray(self.profile_mask("calibration")),
-        ):
-            raise ValueError("Fit diagnostics must use exactly the calibration role.")
-        if not np.array_equal(
-            np.asarray(locked_ensemble_diagnostics.profile_mask),
-            np.asarray(self.profile_mask("locked_evaluation")),
-        ):
-            raise ValueError(
-                "Locked diagnostics must use exactly the locked-evaluation role."
-            )
-
-        permitted_derivations = set(self.campaign.preprocessing_source_ids)
-        cases_by_id = {case.case_id: case for case in self.campaign.cases}
-        for value in values:
-            sources = set(value.derivation_source_case_ids)
-            parents = set(value.derivation_parent_case_ids)
-            if not sources.issubset(permitted_derivations):
-                raise ValueError(
-                    "Model derivation sources must be frozen calibration/model-selection preprocessing cases."
-                )
-            expected_parents = {
-                parent
-                for source in sources
-                for parent in cases_by_id[source].parent_case_ids
-            }
-            if parents != expected_parents:
-                raise ValueError(
-                    "Model derivation parent-case lineage does not match the campaign."
-                )
-        calibration_cases = next(
-            role.case_ids for role in self.campaign.roles if role.name == "calibration"
+        values = self._admit_assessment_observations(
+            evaluations,
+            support_comparison,
+            ensemble_diagnostics,
+            locked_ensemble_diagnostics,
         )
-        if any(
-            value.posterior_uncertainty is not None
-            and value.posterior_uncertainty.calibration_case_ids != calibration_cases
-            for value in values
-        ):
-            raise ValueError(
-                "Posterior uncertainty calibration cases do not match the campaign."
-            )
-
-        if support_comparison.campaign_id != self.campaign.campaign_id:
-            raise ValueError("Support comparison belongs to a different campaign.")
-        matching_supports = tuple(
-            index
-            for index, support_id in enumerate(support_comparison.support_ids)
-            if (
-                support_id == finite_evaluation.support_id
-                and support_comparison.model_ids[index] == finite_evaluation.model_id
-                and support_comparison.hypothesis_ids[index]
-                == finite_evaluation.hypothesis_id
-                and support_comparison.derivation_ids[index]
-                == finite_evaluation.derivation_id
-                and support_comparison.score_ids[index]
-                == finite_evaluation.model_selection.score_id
-            )
-        )
-        if len(matching_supports) != 1:
-            raise ValueError(
-                "Support comparison does not bind the finite evaluation's exact "
-                "support, model, hypothesis, derivation, and score."
-            )
-        if (
-            bool(support_comparison.unique_best)
-            and int(support_comparison.best_support_index) != matching_supports[0]
-        ):
-            raise ValueError(
-                "Winning support comparison entry does not equal the finite evaluation."
-            )
 
         selection = jnp.stack(
             tuple(value.model_selection.independent_unit_macro for value in values)
@@ -1108,6 +1011,119 @@ class ConditionalEnsembleQualificationWorkflow(StrictModule, NonTrainableState):
             assessment_id,
         )
 
+    def _admit_assessment_observations(
+        self,
+        evaluations: Sequence[ModelLadderEvaluation],
+        support_comparison: EnsembleSupportComparison,
+        ensemble_diagnostics: EnsembleDiagnostics,
+        locked_ensemble_diagnostics: EnsembleDiagnostics,
+    ) -> tuple[ModelLadderEvaluation, ...]:
+        """Require exact campaign, profile and lineage bindings for supplied scores."""
+        values = tuple(evaluations)
+        if any(not isinstance(value, ModelLadderEvaluation) for value in values):
+            raise TypeError("evaluations must contain ModelLadderEvaluation values.")
+        if len(values) != 4 or tuple(value.level for value in values) != (
+            "binary-accessibility",
+            "context",
+            "hierarchical",
+            "finite-mixture",
+        ):
+            raise ValueError(
+                "Qualification requires the complete ordered four-model ladder."
+            )
+        if len({value.model_id for value in values}) != len(values):
+            raise ValueError("Model-ladder IDs must be unique.")
+        if any(value.campaign_id != self.campaign.campaign_id for value in values):
+            raise ValueError("Every model score must belong to this campaign.")
+        if (
+            not isinstance(support_comparison, EnsembleSupportComparison)
+            or not isinstance(ensemble_diagnostics, EnsembleDiagnostics)
+            or not isinstance(locked_ensemble_diagnostics, EnsembleDiagnostics)
+        ):
+            raise TypeError(
+                "Support comparison plus calibration and locked finite-ensemble diagnostics are required."
+            )
+        finite_evaluation = values[3]
+        if (
+            ensemble_diagnostics.model_id != finite_evaluation.model_id
+            or locked_ensemble_diagnostics.model_id != finite_evaluation.model_id
+        ):
+            raise ValueError(
+                "Calibration and locked diagnostics must belong to the evaluated finite-mixture model."
+            )
+        if not np.array_equal(
+            np.asarray(ensemble_diagnostics.profile_mask),
+            np.asarray(self.profile_mask("calibration")),
+        ):
+            raise ValueError("Fit diagnostics must use exactly the calibration role.")
+        if not np.array_equal(
+            np.asarray(locked_ensemble_diagnostics.profile_mask),
+            np.asarray(self.profile_mask("locked_evaluation")),
+        ):
+            raise ValueError(
+                "Locked diagnostics must use exactly the locked-evaluation role."
+            )
+
+        permitted_derivations = set(self.campaign.preprocessing_source_ids)
+        cases_by_id = {case.case_id: case for case in self.campaign.cases}
+        for value in values:
+            sources = set(value.derivation_source_case_ids)
+            parents = set(value.derivation_parent_case_ids)
+            if not sources.issubset(permitted_derivations):
+                raise ValueError(
+                    "Model derivation sources must be frozen calibration/model-selection preprocessing cases."
+                )
+            expected_parents = {
+                parent
+                for source in sources
+                for parent in cases_by_id[source].parent_case_ids
+            }
+            if parents != expected_parents:
+                raise ValueError(
+                    "Model derivation parent-case lineage does not match the campaign."
+                )
+        calibration_cases = next(
+            role.case_ids for role in self.campaign.roles if role.name == "calibration"
+        )
+        if any(
+            value.posterior_uncertainty is not None
+            and value.posterior_uncertainty.calibration_case_ids != calibration_cases
+            for value in values
+        ):
+            raise ValueError(
+                "Posterior uncertainty calibration cases do not match the campaign."
+            )
+
+        if support_comparison.campaign_id != self.campaign.campaign_id:
+            raise ValueError("Support comparison belongs to a different campaign.")
+        matching_supports = tuple(
+            index
+            for index, support_id in enumerate(support_comparison.support_ids)
+            if (
+                support_id == finite_evaluation.support_id
+                and support_comparison.model_ids[index] == finite_evaluation.model_id
+                and support_comparison.hypothesis_ids[index]
+                == finite_evaluation.hypothesis_id
+                and support_comparison.derivation_ids[index]
+                == finite_evaluation.derivation_id
+                and support_comparison.score_ids[index]
+                == finite_evaluation.model_selection.score_id
+            )
+        )
+        if len(matching_supports) != 1:
+            raise ValueError(
+                "Support comparison does not bind the finite evaluation's exact "
+                "support, model, hypothesis, derivation, and score."
+            )
+        if (
+            bool(support_comparison.unique_best)
+            and int(support_comparison.best_support_index) != matching_supports[0]
+        ):
+            raise ValueError(
+                "Winning support comparison entry does not equal the finite evaluation."
+            )
+        return values
+
     @checked
     def stage_evidence(
         self,
@@ -1151,25 +1167,9 @@ class ConditionalEnsembleQualificationWorkflow(StrictModule, NonTrainableState):
             raise ValueError(
                 "Mixture-advantage criteria apply only to locked prediction."
             )
-        frozen_criteria = set(self.campaign.criteria_ids)
-        if (
-            predictive_criterion is not None
-            and predictive_criterion.criterion_id not in frozen_criteria
-        ):
-            raise ValueError("Predictive score criterion was not frozen in the campaign.")
-        if (
-            mixture_advantage_criterion is not None
-            and mixture_advantage_criterion.criterion_id not in frozen_criteria
-        ):
-            raise ValueError(
-                "Mixture-advantage criterion was not frozen in the campaign."
-            )
-        if source_evidence is not None and not isinstance(
-            source_evidence, QualificationEvidence
-        ):
-            raise TypeError("source_evidence must be a QualificationEvidence record.")
-        if source_evidence is not None and stage_id != "source-admission":
-            raise ValueError("Reviewed source evidence applies only to source admission.")
+        self._require_stage_provenance(
+            stage_id, predictive_criterion, mixture_advantage_criterion, source_evidence
+        )
         subjects = [
             self.campaign.campaign_id,
             self.workflow_id,
@@ -1245,105 +1245,14 @@ class ConditionalEnsembleQualificationWorkflow(StrictModule, NonTrainableState):
             if selected_model_id is not None:
                 subjects.append(selected_model_id)
         elif stage_id in _SCORE_ROLE_BY_STAGE:
-            if (
-                predictive_criterion is not None
-                and predictive_criterion.stage_id != stage_id
-            ):
-                raise ValueError(
-                    "Predictive criterion stage does not match requested stage evidence."
-                )
-            if predictive_criterion is not None:
-                subjects.append(predictive_criterion.criterion_id)
-                criteria_ids.append(predictive_criterion.metric_id)
-            if mixture_advantage_criterion is not None:
-                subjects.append(mixture_advantage_criterion.criterion_id)
-                criteria_ids.append(mixture_advantage_criterion.metric_id)
-            if selected_model_id is not None:
-                subjects.append(selected_model_id)
-            uncertainty_id = assessment.selected_epistemic_uncertainty_id
-            if uncertainty_id is not None:
-                subjects.append(uncertainty_id)
-            if not bool(assessment.execution_valid):
-                outcome, reason = (
-                    "failed",
-                    "predictive score is unusable because ladder execution is invalid",
-                )
-            elif selected_model_id is None:
-                outcome, reason = (
-                    "inconclusive",
-                    "no model and structural support were uniquely frozen",
-                )
-            elif uncertainty_id is None:
-                outcome, reason = (
-                    "inconclusive",
-                    "selected model has no posterior parameter uncertainty record",
-                )
-            elif stage_id == "locked-prediction" and not bool(
-                assessment.locked_diagnostics_valid
-            ):
-                outcome, reason = (
-                    "failed",
-                    "locked preparations violate finite-mixture support or residual-assumption diagnostics",
-                )
-            elif predictive_criterion is None:
-                outcome, reason = (
-                    "inconclusive",
-                    "no content-addressed predictive-score threshold was supplied",
-                )
-            else:
-                selected_index = int(assessment.selected_index)
-                if stage_id == "predictive-calibration":
-                    score_id = assessment.selected_predictive_calibration_score_id
-                    score = assessment.predictive_calibration_scores[selected_index]
-                else:
-                    score_id = assessment.selected_locked_score_id
-                    score = assessment.locked_scores[selected_index]
-                if score_id is None or not bool(jnp.isfinite(score)):
-                    outcome, reason = (
-                        "inconclusive",
-                        f"selected model has no valid {predictive_criterion.score_role} score",
-                    )
-                else:
-                    subjects.append(score_id)
-                    score_value = float(score)
-                    score_reason = (
-                        f"{predictive_criterion.metric_id}={score_value!r};"
-                        f"minimum={predictive_criterion.minimum_independent_unit_macro!r};"
-                        f"score_id={score_id}"
-                    )
-                    if score_value < predictive_criterion.minimum_independent_unit_macro:
-                        outcome = "failed"
-                        reason = score_reason
-                    elif (
-                        stage_id == "locked-prediction"
-                        and assessment.levels[selected_index] == "finite-mixture"
-                    ):
-                        if mixture_advantage_criterion is None:
-                            outcome, reason = (
-                                "inconclusive",
-                                "selected finite mixture has no content-addressed locked mixture-advantage threshold",
-                            )
-                        elif not bool(jnp.isfinite(assessment.mixture_advantage)):
-                            outcome, reason = (
-                                "inconclusive",
-                                "selected finite mixture has no finite locked independent-unit advantage",
-                            )
-                        else:
-                            advantage = float(assessment.mixture_advantage)
-                            outcome = (
-                                "passed"
-                                if advantage
-                                >= mixture_advantage_criterion.minimum_independent_unit_macro
-                                else "failed"
-                            )
-                            reason = (
-                                f"{score_reason};"
-                                f"{mixture_advantage_criterion.metric_id}={advantage!r};"
-                                "minimum="
-                                f"{mixture_advantage_criterion.minimum_independent_unit_macro!r}"
-                            )
-                    else:
-                        outcome, reason = "passed", score_reason
+            outcome, reason = self._review_recorded_score(
+                stage_id,
+                assessment,
+                predictive_criterion,
+                mixture_advantage_criterion,
+                subjects,
+                criteria_ids,
+            )
         else:
             raise ValueError(
                 "This workflow only emits source, numerical, identifiability, and predictive stage evidence."
@@ -1376,6 +1285,133 @@ class ConditionalEnsembleQualificationWorkflow(StrictModule, NonTrainableState):
             ),
             campaign_start_record_ids=(),
             campaign_observation_record_ids=(),
+        )
+
+    def _require_stage_provenance(
+        self,
+        stage_id: str,
+        predictive_criterion: EnsemblePredictiveScoreCriterion | None,
+        mixture_advantage_criterion: EnsembleMixtureAdvantageCriterion | None,
+        source_evidence: QualificationEvidence | None,
+    ) -> None:
+        frozen_criteria = set(self.campaign.criteria_ids)
+        if (
+            predictive_criterion is not None
+            and predictive_criterion.criterion_id not in frozen_criteria
+        ):
+            raise ValueError("Predictive score criterion was not frozen in the campaign.")
+        if (
+            mixture_advantage_criterion is not None
+            and mixture_advantage_criterion.criterion_id not in frozen_criteria
+        ):
+            raise ValueError(
+                "Mixture-advantage criterion was not frozen in the campaign."
+            )
+        if source_evidence is not None and not isinstance(
+            source_evidence, QualificationEvidence
+        ):
+            raise TypeError("source_evidence must be a QualificationEvidence record.")
+        if source_evidence is not None and stage_id != "source-admission":
+            raise ValueError("Reviewed source evidence applies only to source admission.")
+
+    @staticmethod
+    def _review_recorded_score(
+        stage_id: str,
+        assessment: EnsembleWorkflowAssessment,
+        predictive_criterion: EnsemblePredictiveScoreCriterion | None,
+        mixture_advantage_criterion: EnsembleMixtureAdvantageCriterion | None,
+        subjects: list[str],
+        criteria_ids: list[str],
+    ) -> tuple[Literal["passed", "failed", "inconclusive"], str]:
+        """Apply frozen evidence criteria to existing scores, without evaluating models."""
+        if predictive_criterion is not None:
+            if predictive_criterion.stage_id != stage_id:
+                raise ValueError(
+                    "Predictive criterion stage does not match requested stage evidence."
+                )
+            subjects.append(predictive_criterion.criterion_id)
+            criteria_ids.append(predictive_criterion.metric_id)
+        if mixture_advantage_criterion is not None:
+            subjects.append(mixture_advantage_criterion.criterion_id)
+            criteria_ids.append(mixture_advantage_criterion.metric_id)
+        selected_model_id = assessment.selected_model_id
+        if selected_model_id is not None:
+            subjects.append(selected_model_id)
+        uncertainty_id = assessment.selected_epistemic_uncertainty_id
+        if uncertainty_id is not None:
+            subjects.append(uncertainty_id)
+        if not bool(assessment.execution_valid):
+            return (
+                "failed",
+                "predictive score is unusable because ladder execution is invalid",
+            )
+        if selected_model_id is None:
+            return "inconclusive", "no model and structural support were uniquely frozen"
+        if uncertainty_id is None:
+            return (
+                "inconclusive",
+                "selected model has no posterior parameter uncertainty record",
+            )
+        if stage_id == "locked-prediction" and not bool(
+            assessment.locked_diagnostics_valid
+        ):
+            return (
+                "failed",
+                "locked preparations violate finite-mixture support or residual-assumption diagnostics",
+            )
+        if predictive_criterion is None:
+            return (
+                "inconclusive",
+                "no content-addressed predictive-score threshold was supplied",
+            )
+
+        selected_index = int(assessment.selected_index)
+        if stage_id == "predictive-calibration":
+            score_id = assessment.selected_predictive_calibration_score_id
+            score = assessment.predictive_calibration_scores[selected_index]
+        else:
+            score_id = assessment.selected_locked_score_id
+            score = assessment.locked_scores[selected_index]
+        if score_id is None or not bool(jnp.isfinite(score)):
+            return (
+                "inconclusive",
+                f"selected model has no valid {predictive_criterion.score_role} score",
+            )
+        subjects.append(score_id)
+        score_value = float(score)
+        score_reason = (
+            f"{predictive_criterion.metric_id}={score_value!r};"
+            f"minimum={predictive_criterion.minimum_independent_unit_macro!r};"
+            f"score_id={score_id}"
+        )
+        if score_value < predictive_criterion.minimum_independent_unit_macro:
+            return "failed", score_reason
+        if (
+            stage_id != "locked-prediction"
+            or assessment.levels[selected_index] != "finite-mixture"
+        ):
+            return "passed", score_reason
+        if mixture_advantage_criterion is None:
+            return (
+                "inconclusive",
+                "selected finite mixture has no content-addressed locked mixture-advantage threshold",
+            )
+        if not bool(jnp.isfinite(assessment.mixture_advantage)):
+            return (
+                "inconclusive",
+                "selected finite mixture has no finite locked independent-unit advantage",
+            )
+        advantage = float(assessment.mixture_advantage)
+        outcome = (
+            "passed"
+            if advantage >= mixture_advantage_criterion.minimum_independent_unit_macro
+            else "failed"
+        )
+        return outcome, (
+            f"{score_reason};"
+            f"{mixture_advantage_criterion.metric_id}={advantage!r};"
+            "minimum="
+            f"{mixture_advantage_criterion.minimum_independent_unit_macro!r}"
         )
 
     @checked

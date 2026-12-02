@@ -355,6 +355,94 @@ def _validate_scoped_fidelity(
     )
 
 
+def _require_layer_core_certification_root(
+    feature_source: _SourceEntityScopes | None,
+    layer_core_root_geometry: LayerCoreRootGeometry | None,
+    computed_root: ComputedLayerCoreRoot | None,
+    /,
+) -> None:
+    """Require the actual layer/core root and reuse only its matching proof token."""
+    if feature_source is not None or layer_core_root_geometry is not None:
+        from .providers._native_sources import NativeLayerCoreSource
+
+        if (
+            type(feature_source) is NativeLayerCoreSource
+            and feature_source.conforming_execution
+            and layer_core_root_geometry is None
+        ):
+            raise ValueError(
+                "Conforming layer/core certification requires its root geometry."
+            )
+    if layer_core_root_geometry is not None:
+        if type(layer_core_root_geometry) is not LayerCoreRootGeometry:
+            raise TypeError("layer_core_root_geometry must be LayerCoreRootGeometry.")
+        if type(feature_source) is not NativeLayerCoreSource:
+            raise TypeError("Layer root geometry requires its actual layer/core source.")
+        if computed_root is None:
+            layer_core_root_geometry.require_current(
+                feature_source, layer_core_root_geometry.specification
+            )
+        elif type(computed_root) is ComputedLayerCoreRoot:
+            computed_root.require(
+                feature_source,
+                layer_core_root_geometry.specification,
+                layer_core_root_geometry.mesh,
+                layer_core_root_geometry.geometry,
+                layer_core_root_geometry,
+            )
+        else:
+            raise TypeError("computed_root must be ComputedLayerCoreRoot or None.")
+    elif computed_root is not None:
+        raise ValueError("A computed root requires its retained root geometry.")
+
+
+def _require_native_cad_certification_premises(
+    mesh: CellMesh,
+    schedule: MeshCertificationSchedule,
+    domain: CoverageDomain | None,
+    regions: np.ndarray | None,
+    /,
+    *,
+    source_id_: str,
+    source_revision_: str,
+    fidelity_witness: SourceFidelityWitness | None,
+    source_coverage_witness: SourceCoverageWitness | None,
+    fidelity_tolerance: float | None,
+    native_cad_surface: NativeCadSurfaceWitness | None,
+    native_cad_records: NativeCadRecords | None,
+) -> None:
+    """Admit the native CAD-exclusive fidelity and material coverage branch."""
+    if native_cad_surface is not None or native_cad_records is not None:
+        from ..geometry._meshing_domain import MeshingDomain
+
+        if (
+            type(native_cad_surface) is not NativeCadSurfaceWitness
+            or schedule.route != "volume_cad"
+            or not isinstance(domain, MeshingDomain)
+            or fidelity_witness is not None
+            or source_coverage_witness is not None
+            or native_cad_surface.mesh_id != mesh.mesh_id
+            or regions is None
+            or fidelity_tolerance is None
+            or native_cad_records is None
+        ):
+            raise ValueError(
+                "A native CAD surface witness binds its own volume_cad mesh, "
+                "MeshingDomain and native records, without other fidelity or "
+                "coverage witnesses."
+            )
+        if type(native_cad_records) is not NativeCadRecords or (
+            native_cad_records.source_id,
+            native_cad_records.source_revision,
+        ) != (source_id_, source_revision_):
+            raise ValueError(
+                "Native CAD association records bind another source revision."
+            )
+        native_cad_records.require_premises(
+            mesh, domain, regions, native_cad_surface, float(fidelity_tolerance)
+        )
+
+
 @final
 class MeshCertificationInputs(StrictModule, NonTrainableState):
     """Retain actual immutable mesh, coordinate, source, and coverage inputs."""
@@ -467,40 +555,9 @@ class MeshCertificationInputs(StrictModule, NonTrainableState):
             source_revision_,
             feature_source,
         )
-        if feature_source is not None or layer_core_root_geometry is not None:
-            from .providers._native_sources import NativeLayerCoreSource
-
-            if (
-                type(feature_source) is NativeLayerCoreSource
-                and feature_source.conforming_execution
-                and layer_core_root_geometry is None
-            ):
-                raise ValueError(
-                    "Conforming layer/core certification requires its root geometry."
-                )
-        if layer_core_root_geometry is not None:
-            if type(layer_core_root_geometry) is not LayerCoreRootGeometry:
-                raise TypeError("layer_core_root_geometry must be LayerCoreRootGeometry.")
-            if type(feature_source) is not NativeLayerCoreSource:
-                raise TypeError(
-                    "Layer root geometry requires its actual layer/core source."
-                )
-            if computed_root is None:
-                layer_core_root_geometry.require_current(
-                    feature_source, layer_core_root_geometry.specification
-                )
-            elif type(computed_root) is ComputedLayerCoreRoot:
-                computed_root.require(
-                    feature_source,
-                    layer_core_root_geometry.specification,
-                    layer_core_root_geometry.mesh,
-                    layer_core_root_geometry.geometry,
-                    layer_core_root_geometry,
-                )
-            else:
-                raise TypeError("computed_root must be ComputedLayerCoreRoot or None.")
-        elif computed_root is not None:
-            raise ValueError("A computed root requires its retained root geometry.")
+        _require_layer_core_certification_root(
+            feature_source, layer_core_root_geometry, computed_root
+        )
         scoped = tuple(
             (query, token.witness, tolerance)
             for query, token, tolerance in _validate_scoped_fidelity(
@@ -514,35 +571,19 @@ class MeshCertificationInputs(StrictModule, NonTrainableState):
             domain,
             fidelity_witness,
         )
-        if native_cad_surface is not None or native_cad_records is not None:
-            from ..geometry._meshing_domain import MeshingDomain
-
-            if (
-                type(native_cad_surface) is not NativeCadSurfaceWitness
-                or schedule.route != "volume_cad"
-                or not isinstance(domain, MeshingDomain)
-                or fidelity_witness is not None
-                or source_coverage_witness is not None
-                or native_cad_surface.mesh_id != mesh.mesh_id
-                or regions is None
-                or fidelity_tolerance is None
-                or native_cad_records is None
-            ):
-                raise ValueError(
-                    "A native CAD surface witness binds its own volume_cad mesh, "
-                    "MeshingDomain and native records, without other fidelity or "
-                    "coverage witnesses."
-                )
-            if type(native_cad_records) is not NativeCadRecords or (
-                native_cad_records.source_id,
-                native_cad_records.source_revision,
-            ) != (source_id_, source_revision_):
-                raise ValueError(
-                    "Native CAD association records bind another source revision."
-                )
-            native_cad_records.require_premises(
-                mesh, domain, regions, native_cad_surface, float(fidelity_tolerance)
-            )
+        _require_native_cad_certification_premises(
+            mesh,
+            schedule,
+            domain,
+            regions,
+            source_id_=source_id_,
+            source_revision_=source_revision_,
+            fidelity_witness=fidelity_witness,
+            source_coverage_witness=source_coverage_witness,
+            fidelity_tolerance=fidelity_tolerance,
+            native_cad_surface=native_cad_surface,
+            native_cad_records=native_cad_records,
+        )
         domain_id = (
             None
             if domain is None

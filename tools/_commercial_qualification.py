@@ -523,6 +523,74 @@ def make_candidate_artifact(
     observations = _mapping(request_.get("observations", {}), "observations")
     api_records = private_api_contract(definition.private_api_symbols)
 
+    metrics, criteria, gates_by_category = _prepare_candidate_gate_records(
+        definition, external_reference, observations, support.support_tuple_id
+    )
+    evidence_records = _publish_candidate_gate_evidence(
+        support,
+        dependency,
+        run_spec,
+        context,
+        metrics,
+        criteria,
+        gates_by_category,
+        observed_resources,
+        forecast_resources,
+    )
+
+    all_gates = tuple(
+        gate for category in GATE_CATEGORIES for gate in gates_by_category[category]
+    )
+    failed = sorted(
+        str(value["reason"]) for value in all_gates if value["outcome"] == "failed"
+    )
+    inconclusive = sorted(
+        str(value["reason"]) for value in all_gates if value["outcome"] == "inconclusive"
+    )
+    status = "failed" if failed else "inconclusive" if inconclusive else "passed"
+    normalized_extra = _canonical_copy({} if extra_record is None else dict(extra_record))
+    if not isinstance(normalized_extra, dict):
+        raise TypeError("extra_record must serialize to an object.")
+    core = {
+        "kind": "commercial-qualification-candidate-artifact",
+        "capability": capability_,
+        "route": definition.route,
+        "dependency_scope": definition.dependency_scope,
+        "private_api_contracts": list(api_records),
+        "support_tuple": support.to_record(),
+        "support_dependency": dependency.to_record(),
+        "resolved_run_spec": run_spec.to_record(),
+        "qualification_evidence": evidence_records,
+        "metrics": dict(sorted(metrics.items())),
+        "criteria": dict(sorted(criteria.items())),
+        "gates": {category: gates_by_category[category] for category in GATE_CATEGORIES},
+        "resource_records": {
+            "observed": [value.to_record() for value in observed_resources],
+            "forecast": [value.to_record() for value in forecast_resources],
+        },
+        "external_reference": external_reference,
+        "extra": normalized_extra,
+        "status": status,
+        "failed_reasons": failed,
+        "inconclusive_reasons": inconclusive,
+        "dns_claimed": False,
+        "inherits_dns": False,
+        "signed": False,
+        "release_ready": False,
+    }
+    return {**core, "artifact_id": canonical_fingerprint(core)}
+
+
+def _prepare_candidate_gate_records(
+    definition: RouteDefinition,
+    external_reference: Mapping[str, object] | None,
+    observations: Mapping[str, object],
+    support_tuple_id: str,
+) -> tuple[
+    dict[str, dict[str, object]],
+    dict[str, dict[str, object]],
+    dict[str, list[dict[str, object]]],
+]:
     definitions = list(definition.gates)
     definitions.append(
         GateDefinition(
@@ -557,14 +625,27 @@ def make_candidate_artifact(
         metric, criterion, gate = _criterion_and_metric(
             gate_definition,
             observation,
-            subject_id=support.support_tuple_id,
+            subject_id=support_tuple_id,
         )
         metrics[gate_definition.name] = metric
         criteria[gate_definition.name] = criterion
         gates_by_category[gate_definition.category].append(gate)
     for values in gates_by_category.values():
         values.sort(key=lambda value: str(value["gate_id"]))
+    return metrics, criteria, gates_by_category
 
+
+def _publish_candidate_gate_evidence(
+    support: SupportTuple,
+    dependency: SupportDependency,
+    run_spec: ResolvedRunSpec,
+    context: Mapping[str, object],
+    metrics: dict[str, dict[str, object]],
+    criteria: dict[str, dict[str, object]],
+    gates_by_category: dict[str, list[dict[str, object]]],
+    observed_resources: tuple[ObservedResourceRecord, ...],
+    forecast_resources: tuple[ForecastResourceRecord, ...],
+) -> dict[str, dict[str, object]]:
     evidence_records: dict[str, dict[str, object]] = {}
     subject_ids = (
         support.support_tuple_id,
@@ -635,48 +716,7 @@ def make_candidate_artifact(
             ),
         )
         evidence_records[category] = evidence.to_record()
-
-    all_gates = tuple(
-        gate for category in GATE_CATEGORIES for gate in gates_by_category[category]
-    )
-    failed = sorted(
-        str(value["reason"]) for value in all_gates if value["outcome"] == "failed"
-    )
-    inconclusive = sorted(
-        str(value["reason"]) for value in all_gates if value["outcome"] == "inconclusive"
-    )
-    status = "failed" if failed else "inconclusive" if inconclusive else "passed"
-    normalized_extra = _canonical_copy({} if extra_record is None else dict(extra_record))
-    if not isinstance(normalized_extra, dict):
-        raise TypeError("extra_record must serialize to an object.")
-    core = {
-        "kind": "commercial-qualification-candidate-artifact",
-        "capability": capability_,
-        "route": definition.route,
-        "dependency_scope": definition.dependency_scope,
-        "private_api_contracts": list(api_records),
-        "support_tuple": support.to_record(),
-        "support_dependency": dependency.to_record(),
-        "resolved_run_spec": run_spec.to_record(),
-        "qualification_evidence": evidence_records,
-        "metrics": dict(sorted(metrics.items())),
-        "criteria": dict(sorted(criteria.items())),
-        "gates": {category: gates_by_category[category] for category in GATE_CATEGORIES},
-        "resource_records": {
-            "observed": [value.to_record() for value in observed_resources],
-            "forecast": [value.to_record() for value in forecast_resources],
-        },
-        "external_reference": external_reference,
-        "extra": normalized_extra,
-        "status": status,
-        "failed_reasons": failed,
-        "inconclusive_reasons": inconclusive,
-        "dns_claimed": False,
-        "inherits_dns": False,
-        "signed": False,
-        "release_ready": False,
-    }
-    return {**core, "artifact_id": canonical_fingerprint(core)}
+    return evidence_records
 
 
 def _verify_candidate_gates(

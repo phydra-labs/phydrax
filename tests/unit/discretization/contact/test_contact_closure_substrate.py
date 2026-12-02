@@ -58,7 +58,7 @@ def _candidate_rows(batch: Any) -> Any:
     return {tuple(row) for row in indices[np.asarray(batch.valid, dtype="bool")].tolist()}
 
 
-def test_contact_closure_substrate_scenario_1() -> None:
+def test_per_vertex_separation_and_certified_ccd_guarantee() -> None:
     source, scene, search = _two_segment_scene()
     np.testing.assert_allclose(scene.feature_physical_radius[:2], (0.005, 0.01))
     start = scene.positions(source.zeros())
@@ -78,6 +78,9 @@ def test_contact_closure_substrate_scenario_1() -> None:
         phx.discretization.ContactGuaranteeLevel.ROUNDING_CERTIFIED
     )
     assert 0.0 < safety.step_size < 0.5
+
+
+def test_cached_contact_search_reuses_then_rebuilds_inside_skin() -> None:
     source, scene, search = _two_segment_scene(envelope=0.2)
     cache = phx.discretization.CachedContactSearchPlan(search, skin=0.2)
     initial_positions = scene.positions(source.zeros())
@@ -121,9 +124,14 @@ def test_contact_closure_substrate_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="scene"):
         cache.update(foreign_scene, state, initial_positions)
+
+
+def test_contact_guarantee_rejects_unknown_level() -> None:
     with pytest.raises(ValueError):
         phx.discretization.ContactGuaranteeEvidence(999, backend_id="invalid")
 
+
+def test_contact_kinematics_reports_nonfinite_input() -> None:
     source, scene, search = _two_segment_scene()
     positions = scene.positions(jnp.broadcast_to(jnp.asarray((0.0, -0.45)), source.shape))
     epoch = search.build(scene, positions)
@@ -135,6 +143,11 @@ def test_contact_closure_substrate_scenario_1() -> None:
         jnp.nan,
     )
     assert not bool(kinematics.evidence.successful)
+
+
+def test_compiled_contact_search_refuses_wrong_position_shape() -> None:
+    source, scene, _ = _two_segment_scene()
+    positions = scene.positions(jnp.broadcast_to(jnp.asarray((0.0, -0.45)), source.shape))
     compiled = phx.discretization.CompiledContactSearchPlan(
         scene,
         edge_vertex_capacity=16,
@@ -146,7 +159,7 @@ def test_contact_closure_substrate_scenario_1() -> None:
         compiled.evaluate(scene, positions[:-1])
 
 
-def test_contact_closure_substrate_scenario_2() -> None:
+def test_independent_participants_search_and_force_duality() -> None:
     source_a = phx.linalg.ArraySpace((2, 2), dtype=np.float64)
     source_b = phx.linalg.ArraySpace((2, 2), dtype=np.float64)
     plan_a = phx.discretization.CollisionSurfacePlan(
@@ -190,6 +203,9 @@ def test_contact_closure_substrate_scenario_2() -> None:
     assert bool(epoch.successful)
     assert epoch.candidate_count > 0
     assert bool(evidence.valid)
+
+
+def test_certified_contact_proxy_includes_approximation_radius() -> None:
     source = phx.linalg.ArraySpace((3, 3), dtype=np.float64)
     topology = phx.discretization.CollisionSurfacePlan(
         jnp.asarray((0, 1, 2)),
@@ -203,6 +219,14 @@ def test_contact_closure_substrate_scenario_2() -> None:
         jnp.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))),
         phx.discretization.selection_collision_operator(source, jnp.arange(3)),
     )
+    np.testing.assert_allclose(
+        proxy.surface.plan.feature_policy.contact_extent[:3],
+        (0.006, 0.007, 0.008),
+    )
+    assert bool(proxy.evidence.successful)
+
+
+def test_analytic_sphere_contact_returns_signed_distance() -> None:
     analytic = CollisionFeaturePolicy(
         jnp.asarray((100,), dtype=jnp.int64),
         jnp.asarray((int(CollisionFeatureKind.ANALYTIC),), dtype=jnp.int32),
@@ -219,6 +243,10 @@ def test_contact_closure_substrate_scenario_2() -> None:
         feature_policy=analytic,
     )
     sphere_evaluation = sphere.evaluate(jnp.asarray(((2.0, 0.0, 0.0),)))
+    np.testing.assert_allclose(sphere_evaluation.signed_distance, 1.0)
+
+
+def test_cubic_contact_trajectory_bounds_cover_interior_samples() -> None:
     cubic = phx.discretization.CubicHermiteContactTrajectory(
         jnp.zeros((1, 3)),
         jnp.asarray(((1.0, 0.0, 0.0),)),
@@ -228,13 +256,10 @@ def test_contact_closure_substrate_scenario_2() -> None:
     lower, upper = cubic.bounds(0.0, 1.0)
     samples = jnp.stack(tuple(cubic.evaluate(t) for t in jnp.linspace(0.0, 1.0, 21)))
 
-    np.testing.assert_allclose(
-        proxy.surface.plan.feature_policy.contact_extent[:3],
-        (0.006, 0.007, 0.008),
-    )
-    np.testing.assert_allclose(sphere_evaluation.signed_distance, 1.0)
-    assert bool(proxy.evidence.successful)
     assert bool(jnp.all(samples >= lower) & jnp.all(samples <= upper))
+
+
+def test_contact_interface_traction_balances_action_and_reaction() -> None:
     interface = phx.discretization.ContactInterfacePlan(
         jnp.asarray(((0, 1),)),
         jnp.asarray(((0.5, 0.5),)),
@@ -248,6 +273,11 @@ def test_contact_closure_substrate_scenario_2() -> None:
     residual = phx.discretization.assemble_contact_interface_traction(
         interface, jnp.asarray(((0.0, 3.0),))
     )
+    np.testing.assert_allclose(residual.action_reaction_residual, 0.0)
+    assert bool(residual.successful)
+
+
+def test_contact_partition_preserves_required_epoch_routes() -> None:
     source, scene, search = _two_segment_scene()
     epoch = search.build(scene, scene.positions(source.zeros()))
     partition = phx.discretization.DistributedContactPartitionPlan(
@@ -255,12 +285,10 @@ def test_contact_closure_substrate_scenario_2() -> None:
     )
     distributed = phx.discretization.partition_contact_epoch(partition, epoch)
 
-    np.testing.assert_allclose(residual.action_reaction_residual, 0.0)
-    assert bool(residual.successful)
     assert bool(distributed.complete)
 
 
-def test_contact_closure_substrate_scenario_3() -> None:
+def test_compiled_search_matches_host_candidates_for_small_scene() -> None:
     source, scene, search = _two_segment_scene()
     displacement = jnp.broadcast_to(jnp.asarray((0.0, -0.45)), source.shape)
     positions = scene.positions(displacement)
@@ -303,6 +331,9 @@ def test_contact_closure_substrate_scenario_3() -> None:
     assert int(lbvh.evidence.node_count) == 2 * primitive_count - 1
     assert int(lbvh.evidence.tree_depth) == 4
     assert 0 < int(lbvh.evidence.traversal_visits) <= 64
+
+
+def test_lbvh_matches_compiled_three_dimensional_candidates() -> None:
     positions = jnp.asarray(
         (
             (0.0, 0.0, 0.0),
@@ -357,6 +388,9 @@ def test_contact_closure_substrate_scenario_3() -> None:
     assert int(lbvh.evidence.node_count) == 27
     assert int(lbvh.evidence.tree_depth) == 5
     assert int(lbvh.evidence.traversal_visits) == 196
+
+
+def test_lbvh_tiny_visit_budget_bounds_work_and_fails_closed() -> None:
     vertex_count = 256
     source = phx.linalg.ArraySpace((vertex_count, 2), dtype=np.float64)
     edge_start = jnp.arange(vertex_count - 1, dtype=jnp.int32)
@@ -405,6 +439,9 @@ def test_contact_closure_substrate_scenario_3() -> None:
     assert int(result.evidence.output_overflow) == 0
     assert bool(result.evidence.finite_bounds)
     assert not bool(result.evidence.complete)
+
+
+def test_triangle_mortar_reports_overlap_and_separation_measures() -> None:
     triangle = jnp.asarray(((0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)))
     faces = jnp.asarray(((0, 1, 2),), dtype=jnp.int32)
     patch = phx.discretization.build_triangle_mortar_interface(
@@ -414,6 +451,20 @@ def test_contact_closure_substrate_scenario_3() -> None:
         faces,
         capacity=4,
     )
+    assert bool(patch.evidence.successful)
+    np.testing.assert_allclose(patch.evidence.total_measure, 0.5)
+    separated = phx.discretization.build_triangle_mortar_interface(
+        triangle,
+        faces,
+        triangle + jnp.asarray((0.0, 0.0, 1.0)),
+        faces,
+        capacity=4,
+    )
+    assert int(separated.evidence.quadrature_count) == 0
+    assert separated.evidence.total_measure == 0.0
+
+
+def test_hydroelastic_patch_extracts_positive_equal_pressure_interface() -> None:
     vertices = jnp.asarray(
         (
             (0.0, 0.0, 0.0),
@@ -446,20 +497,9 @@ def test_contact_closure_substrate_scenario_3() -> None:
         phx.discretization.HydroelasticPressureFieldState(0.5 * jnp.ones((4,))),
     )
 
-    assert bool(patch.evidence.successful)
-    np.testing.assert_allclose(patch.evidence.total_measure, 0.5)
     assert bool(pressure_patch.evidence.successful)
     assert pressure_patch.evidence.triangle_count == 1
     assert pressure_patch.patch.pressure[0] > 0.0
-    separated = phx.discretization.build_triangle_mortar_interface(
-        triangle,
-        faces,
-        triangle + jnp.asarray((0.0, 0.0, 1.0)),
-        faces,
-        capacity=4,
-    )
-    assert int(separated.evidence.quadrature_count) == 0
-    assert separated.evidence.total_measure == 0.0
 
 
 def test_closed_surface_certificate_and_halo_exchange_are_explicit() -> None:

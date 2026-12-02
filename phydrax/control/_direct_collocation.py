@@ -686,7 +686,8 @@ def _physical_times(
 ) -> Array:
     if not plan.variable_duration:
         return plan.mesh.nodes.astype(decision.states.dtype)
-    assert decision.duration is not None
+    if decision.duration is None:
+        raise ValueError("Variable-duration collocation requires decision.duration.")
     span = plan.mesh.duration.astype(decision.states.dtype)
     return plan.mesh.t0 + (plan.mesh.nodes - plan.mesh.t0) * decision.duration / span
 
@@ -1232,21 +1233,26 @@ def _resolved_scales(
     return state, control, parameter, dynamics, duration
 
 
-def compile_direct_collocation(
-    problem: TrajectoryOptimizationProblem | ControlProblem,
+def _prepare_collocation_layouts(
+    trajectory_problem: TrajectoryOptimizationProblem,
     plan: DirectCollocationPlan,
     initial_states: ArrayLike,
     initial_controls: ArrayLike,
     /,
     *,
-    parameter_guess: Any = None,
-    duration_guess: ArrayLike | None = None,
-    bounds: DirectCollocationBounds | None = None,
-) -> DirectCollocationCompilation:
-    """Compile one fixed-topology direct transcription and exact sparse derivatives."""
-    if not isinstance(plan, DirectCollocationPlan):
-        raise TypeError("plan must be a DirectCollocationPlan.")
-    trajectory_problem = _trajectory_problem(problem, plan)
+    parameter_guess: Any,
+    duration_guess: ArrayLike | None,
+    bounds: DirectCollocationBounds | None,
+) -> tuple[
+    DirectCollocationDecisionLayout,
+    DirectCollocationDecision,
+    Array,
+    Array,
+    Array,
+    Array,
+    DirectCollocationBounds,
+    DirectCollocationConstraintLayout,
+]:
     geometry = trajectory_problem.state_layout.geometry
     if not geometry.supports_exact_inverse or not geometry.supports_exact_differential:
         raise ValueError(
@@ -1361,6 +1367,51 @@ def compile_direct_collocation(
         sample,
         dynamics_scale,
         state_scale,
+    )
+    return (
+        layout,
+        initial_decision,
+        coordinates,
+        coordinate_lower,
+        coordinate_upper,
+        dynamics_scale,
+        resolved_bounds,
+        constraint_layout,
+    )
+
+
+def compile_direct_collocation(
+    problem: TrajectoryOptimizationProblem | ControlProblem,
+    plan: DirectCollocationPlan,
+    initial_states: ArrayLike,
+    initial_controls: ArrayLike,
+    /,
+    *,
+    parameter_guess: Any = None,
+    duration_guess: ArrayLike | None = None,
+    bounds: DirectCollocationBounds | None = None,
+) -> DirectCollocationCompilation:
+    """Compile one fixed-topology direct transcription and exact sparse derivatives."""
+    if not isinstance(plan, DirectCollocationPlan):
+        raise TypeError("plan must be a DirectCollocationPlan.")
+    trajectory_problem = _trajectory_problem(problem, plan)
+    (
+        layout,
+        initial_decision,
+        coordinates,
+        coordinate_lower,
+        coordinate_upper,
+        dynamics_scale,
+        resolved_bounds,
+        constraint_layout,
+    ) = _prepare_collocation_layouts(
+        trajectory_problem,
+        plan,
+        initial_states,
+        initial_controls,
+        parameter_guess=parameter_guess,
+        duration_guess=duration_guess,
+        bounds=bounds,
     )
 
     def physical_objective(value: Array, runtime_args: Any) -> Array:

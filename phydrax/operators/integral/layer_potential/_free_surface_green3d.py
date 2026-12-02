@@ -287,10 +287,8 @@ class FreeSurfaceGreenRepresentation3D(StrictModule, NonTrainableState):
         return point
 
     def _finite_vertical(
-        self, k: Array, target_z: Array, source_z: Array, /
+        self, k: Array, target_z: Array, source_z: Array, depth: float, /
     ) -> tuple[Array, Array]:
-        depth = self.depth
-        assert depth is not None
         nu = self.angular_frequency * self.angular_frequency / self.gravity
         lower = jnp.minimum(target_z, source_z)
         upper = jnp.maximum(target_z, source_z)
@@ -359,11 +357,14 @@ class FreeSurfaceGreenRepresentation3D(StrictModule, NonTrainableState):
         phase = jnp.exp(1j * k[:, None] * projections[None, :])
         phase_root = jnp.exp(1j * root * projections)
         nu = self.angular_frequency * self.angular_frequency / self.gravity
-        if self.depth is None:
+        depth = self.depth
+        if depth is None:
             amplitude = (k + nu) * jnp.exp(k * (target_z + source_z)) / (k - root)
             amplitude_gradient = k * amplitude
         else:
-            amplitude, amplitude_gradient = self._finite_vertical(k, target_z, source_z)
+            amplitude, amplitude_gradient = self._finite_vertical(
+                k, target_z, source_z, depth
+            )
         pole, pole_gradient = self._pole_vertical(target_z, source_z)
         denominator = k - root
         regular = phase * amplitude[:, None] - (

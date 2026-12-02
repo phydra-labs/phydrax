@@ -308,6 +308,7 @@ class PreparedResidualGraph(StrictModule):
     adjacency: Array
     ordering: Array
     graph_id: str = eqx.field(static=True)
+    coordinate_dtype: str = eqx.field(static=True)
     numeric_version: Array
 
     @checked
@@ -321,6 +322,7 @@ class PreparedResidualGraph(StrictModule):
         /,
         *,
         graph_id: str,
+        coordinate_dtype: str,
         numeric_version: Any,
     ) -> None:
         self.graph = graph
@@ -329,6 +331,7 @@ class PreparedResidualGraph(StrictModule):
         self.adjacency = jnp.asarray(adjacency, dtype=jnp.bool_)
         self.ordering = jnp.asarray(ordering, dtype=jnp.int32)
         self.graph_id = str(graph_id)
+        self.coordinate_dtype = jnp.dtype(coordinate_dtype).name
         self.numeric_version = jnp.asarray(numeric_version, dtype=jnp.int32)
 
 
@@ -342,11 +345,16 @@ def prepare_residual_graph(
     if not isinstance(graph, ResidualGraphProblem):
         raise TypeError("graph must be ResidualGraphProblem.")
     values = graph.parameter_values(parameters)
-    residuals = graph.residual(parameters, args)
+    residuals = eqx.filter_eval_shape(graph.residual, parameters, args)
+    coordinate_dtype = jnp.result_type(
+        *(leaf.dtype for leaf in jax.tree.leaves(parameters))
+    ).name
     parameter_sizes = [
         PyTreeSpace(values[block.block_id]).size for block in graph.parameter_blocks
     ]
-    residual_sizes = [PyTreeSpace(value).size for value in residuals]
+    residual_sizes = [
+        sum(leaf.size for leaf in jax.tree.leaves(value)) for value in residuals
+    ]
     parameter_index = {
         block.block_id: index for index, block in enumerate(graph.parameter_blocks)
     }
@@ -371,6 +379,7 @@ def prepare_residual_graph(
         {
             "kind": "residual-graph",
             "problem": graph.problem_id,
+            "coordinate_dtype": coordinate_dtype,
             "parameters": [
                 {
                     "id": block.block_id,
@@ -397,6 +406,7 @@ def prepare_residual_graph(
         adjacency,
         ordering,
         graph_id=graph_id,
+        coordinate_dtype=coordinate_dtype,
         numeric_version=0,
     )
 
@@ -423,6 +433,7 @@ def refresh_residual_graph(
         prepared.adjacency,
         prepared.ordering,
         graph_id=prepared.graph_id,
+        coordinate_dtype=prepared.coordinate_dtype,
         numeric_version=prepared.numeric_version + 1,
     )
 

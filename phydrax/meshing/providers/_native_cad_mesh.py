@@ -83,7 +83,11 @@ from .._sizing import (
     triangle_circumradii,
     UniformSizeControl,
 )
-from .._volume_generation import _shape_targets_gated, PLC_SEARCH_BUDGET
+from .._volume_generation import (
+    _shape_targets_gated,
+    NativeVolumeSchedule,
+    PLC_SEARCH_BUDGET,
+)
 from ._native import _PreparedDirectBRepCadVolume
 from ._native_cad_volume import (
     _domain_scope_rows,
@@ -1478,69 +1482,20 @@ def _cad_surface_failure(solid: CadSolidResult, deviation: float, /) -> MeshingF
     )
 
 
-@checked
-def execute_cad_solid(
-    prepared: _PreparedDirectBRepCadVolume, /
-) -> NativeMeshConstruction:
-    """Construct the CAD solid natively; ``prove()`` certifies the candidate."""
-    domain = prepared.domain
+def _cad_solid_compliance(
+    prepared: _PreparedDirectBRepCadVolume,
+    schedule: NativeVolumeSchedule,
+    deviation: float,
+    solid: CadSolidResult,
+    model: CadModel,
+    proximity: tuple[tuple[ProximitySizeControl, CadProximityControl], ...],
+    sizes: np.ndarray,
+    /,
+) -> MeshingComplianceReport:
+    """Report forced and unforced quality misses without treating a constructed volume as a certificate."""
     specification = prepared.specification
-    schedule = prepared.options.volume_schedule
-    deviation = specification.maximum_deviation
-    boundary = prepared.boundary_request
-    if schedule is None or deviation is None:
-        raise ValueError(
-            "Native CAD solid execution requires an explicit volume schedule and maximum_deviation."
-        )
-    if not all(control.meshing_enabled for control in specification.region_controls):
-        raise MeshingFailure(
-            MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-            "Native CAD volume meshing meshes every source region: region "
-            "controls must keep meshing enabled.",
-            stage="volume_meshing",
-        )
     order = specification.target.geometry_order
-    sizes = np.asarray(boundary.size_values, dtype=np.float64)
-    solid = construct_cad_solid(prepared)
-    model = cad_geometry_bundle(domain).model
-    proximity = _proximity_controls(prepared, model)
-    volume = solid.volume
-    stats = volume.stats[0]
-    if volume.tetrahedra.shape[0] == 0:
-        if int(stats["recovery_attempts"]) == 0:
-            raise _cad_surface_failure(solid, deviation)
-        raise MeshingFailure(
-            MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
-            "Native CAD volume recovery refused the surface (status "
-            f"{solid.status.name}, recovery status "
-            f"{int(stats['recovery_status'])}, reason "
-            f"{int(stats['recovery_reason'])}, entity kind "
-            f"{int(stats['failure_kind'])} row {int(stats['failure_entity'])}, "
-            f"smallest-angle sine {float(stats['failure_measure'])!r}).",
-            provider_code="native_cad_volume_unresolved",
-            stage="volume_meshing",
-            evidence=(
-                _cad_failure_evidence(solid, deviation, volume_recovery=True)
-                if solid.surface.surface_refinement_retries
-                else None
-            ),
-        )
-    mesh = CellMesh.from_simplices(
-        np.asarray(volume.points, dtype=np.float64),
-        np.asarray(volume.tetrahedra, dtype=np.int64),
-        dimension=3,
-        block_name=_BLOCK,
-        numeric_version=domain.source_revision,
-    )
-    match order:
-        case 1:
-            geometry = CellGeometrySpec.affine(mesh)
-        case 2:
-            geometry = _quadratic_geometry(mesh.blocks[0].cell_kind, solid)
-        case 3:
-            geometry = _cubic_geometry(mesh.blocks[0].cell_kind, solid)
-        case _:
-            raise ValueError(f"Unsupported native CAD geometry order {order!r}.")
+    stats = solid.volume.stats[0]
     # Unmet cells split per cell: forced by the input (a rim wedge below the
     # dihedral target explains every failure of the cell) or not; only the
     # unforced ones are an issue.
@@ -1686,6 +1641,75 @@ def execute_cad_solid(
         issues=tuple(issues),
         requested=tuple(requested),
         achieved=tuple(achieved),
+    )
+    return compliance
+
+
+@checked
+def execute_cad_solid(
+    prepared: _PreparedDirectBRepCadVolume, /
+) -> NativeMeshConstruction:
+    """Construct the CAD solid natively; ``prove()`` certifies the candidate."""
+    domain = prepared.domain
+    specification = prepared.specification
+    schedule = prepared.options.volume_schedule
+    deviation = specification.maximum_deviation
+    boundary = prepared.boundary_request
+    if schedule is None or deviation is None:
+        raise ValueError(
+            "Native CAD solid execution requires an explicit volume schedule and maximum_deviation."
+        )
+    if not all(control.meshing_enabled for control in specification.region_controls):
+        raise MeshingFailure(
+            MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+            "Native CAD volume meshing meshes every source region: region "
+            "controls must keep meshing enabled.",
+            stage="volume_meshing",
+        )
+    order = specification.target.geometry_order
+    sizes = np.asarray(boundary.size_values, dtype=np.float64)
+    solid = construct_cad_solid(prepared)
+    model = cad_geometry_bundle(domain).model
+    proximity = _proximity_controls(prepared, model)
+    volume = solid.volume
+    stats = volume.stats[0]
+    if volume.tetrahedra.shape[0] == 0:
+        if int(stats["recovery_attempts"]) == 0:
+            raise _cad_surface_failure(solid, deviation)
+        raise MeshingFailure(
+            MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
+            "Native CAD volume recovery refused the surface (status "
+            f"{solid.status.name}, recovery status "
+            f"{int(stats['recovery_status'])}, reason "
+            f"{int(stats['recovery_reason'])}, entity kind "
+            f"{int(stats['failure_kind'])} row {int(stats['failure_entity'])}, "
+            f"smallest-angle sine {float(stats['failure_measure'])!r}).",
+            provider_code="native_cad_volume_unresolved",
+            stage="volume_meshing",
+            evidence=(
+                _cad_failure_evidence(solid, deviation, volume_recovery=True)
+                if solid.surface.surface_refinement_retries
+                else None
+            ),
+        )
+    mesh = CellMesh.from_simplices(
+        np.asarray(volume.points, dtype=np.float64),
+        np.asarray(volume.tetrahedra, dtype=np.int64),
+        dimension=3,
+        block_name=_BLOCK,
+        numeric_version=domain.source_revision,
+    )
+    match order:
+        case 1:
+            geometry = CellGeometrySpec.affine(mesh)
+        case 2:
+            geometry = _quadratic_geometry(mesh.blocks[0].cell_kind, solid)
+        case 3:
+            geometry = _cubic_geometry(mesh.blocks[0].cell_kind, solid)
+        case _:
+            raise ValueError(f"Unsupported native CAD geometry order {order!r}.")
+    compliance = _cad_solid_compliance(
+        prepared, schedule, deviation, solid, model, proximity, sizes
     )
     regions = np.asarray(volume.tetrahedron_regions, dtype=np.int64)
     witness = NativeCadSurfaceWitness(

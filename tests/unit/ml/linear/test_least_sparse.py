@@ -236,7 +236,7 @@ def test_linear_families_preserve_real_precision_and_intercept_policy(dtype: Any
         assert jnp.all(model.intercept == 0.0)
 
 
-def test_least_sparse_scenario_1() -> None:
+def test_direct_solvers_operator_sparse_complex_and_failure_diagnostics() -> None:
     features, targets = _regression_data()
     sparse = _operator_sparse(features)
     for recipe, model_type in (
@@ -297,6 +297,9 @@ def test_least_sparse_scenario_1() -> None:
     )
     assert jnp.isfinite(ill_conditioned.diagnostics.condition)
     assert ill_conditioned.diagnostics.condition > 1.0
+
+
+def test_sparse_fits_preserve_duplicate_entries_as_additive_feature_mass() -> None:
     features, targets = _regression_data()
     duplicate_sparse = SparseFeatures(
         jnp.stack(
@@ -326,6 +329,9 @@ def test_least_sparse_scenario_1() -> None:
             rtol=1e-4,
             atol=1e-5,
         )
+
+
+def test_sparse_penalty_nonconvergence_and_group_capacity_fail_closed() -> None:
     features, targets = _regression_data()
     result = LassoRecipe(0.1, max_iterations=1, tolerance=0.0).fit_batch(
         MLBatch(features, targets)
@@ -333,6 +339,9 @@ def test_least_sparse_scenario_1() -> None:
     assert result.status == ML_NONCONVERGED
     with pytest.raises(ValueError, match="one group id per feature"):
         GroupLassoRecipe((0, 1), max_iterations=2).fit_batch(MLBatch(features, targets))
+
+
+def test_lasso_one_step_matches_weighted_proximal_gradient_equation() -> None:
     model = (
         LassoRecipe(
             0.5,

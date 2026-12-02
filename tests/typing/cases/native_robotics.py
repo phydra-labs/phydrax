@@ -882,7 +882,7 @@ def wave2_articulation_laws_sparse_bilateral(
     recover_bilateral_impulses(sparse_mass, velocity, acceleration)  # ty: ignore[invalid-argument-type]
 
 
-def wave3_manifold_patches_velocity_workset_health(
+def contact_manifold_patch_and_velocity_step_contracts(
     epoch: ContactCandidateEpoch,
     poses: Array,
     points: Array,
@@ -891,27 +891,12 @@ def wave3_manifold_patches_velocity_workset_health(
     weights: Array,
     valid: Array,
     body_pairs: Array,
-    z_values: Array,
-    z_dofs: Array,
-    z_mask: Array,
-    diag_blocks: Array,
-    free_vel: Array,
-    compliance: Array,
-    friction: Array,
-    adhesion: Array,
-    initial_impulse: Array,
     articulation: PreparedReducedArticulation,
     coordinates: PreparedLiftedJointCoordinates,
     source: ArticulatedContactSource,
     actuation: Array,
     gravity: Array,
     step_size: Array,
-    plant: PreparedArticulatedPlant,
-    env: PreparedRobotEnvironment,
-    runtime_state: PlantRuntimeState,
-    parameters: PlantParameters,
-    command_fn: Callable[[Array, int], ArticulatedPlantCommand | None],
-    root_key: PRNGKey,
 ) -> None:
     watermarks = epoch.watermarks
     assert_type(watermarks, ContactCapacityWatermarks)
@@ -946,6 +931,123 @@ def wave3_manifold_patches_velocity_workset_health(
         valid,
     )
 
+    vel_policy = VelocityLevelArticulatedStepPolicy(
+        friction_patches=patch_policy,
+        manifold=manifold_policy,
+        gyroscopic_mode="cayley",
+    )
+    assert_type(vel_policy, VelocityLevelArticulatedStepPolicy)
+    assert_type(vel_policy.gyroscopic_mode, RigidBodyGyroscopicMode)
+    VelocityLevelArticulatedStepPolicy(gyroscopic_mode="rk4")  # ty: ignore[invalid-argument-type]
+    vel_step = PreparedVelocityArticulatedStep(articulation, coordinates, vel_policy)
+    assert_type(vel_step, PreparedVelocityArticulatedStep)
+    vel_result = vel_step.step(source, actuation, gravity, step_size)
+    assert_type(vel_result, VelocityArticulatedStepResult)
+    assert_type(vel_result.evidence, VelocityStepEvidence)
+    assert_type(vel_result.evidence.positive_contact_work, Array)
+    box_mixed_branch: ContactConeBranch = ContactConeBranch.BOX_MIXED
+    assert_type(int(box_mixed_branch), int)
+    vel_status: VelocityLevelArticulatedStepStatus = (
+        VelocityLevelArticulatedStepStatus.SUCCESS
+    )
+    assert_type(int(vel_status), int)
+
+    step_policy_union: ArticulatedPlantStepPolicy = vel_policy
+    prepared_step_union: PreparedPlantContactStep = vel_step
+    step_result_union: ArticulatedPlantStepResult = vel_result
+    del step_policy_union, prepared_step_union, step_result_union
+
+
+def articulated_workset_contracts(
+    plant: PreparedArticulatedPlant,
+    env: PreparedRobotEnvironment,
+    vel_step: PreparedVelocityArticulatedStep,
+    root_key: PRNGKey,
+    gravity: Array,
+    weights: Array,
+    step_size: Array,
+) -> None:
+    plant_params = ArticulatedPlantParameters(
+        gravity,
+        body_mass_scale=weights,
+        static_friction_scale=step_size,
+    )
+    assert_type(plant_params, ArticulatedPlantParameters)
+
+    plant_sig = pool_execution_signature(plant)
+    assert_type(plant_sig.signature_id, str)
+    workset_sig = articulated_workset_signature(env)
+    assert_type(workset_sig.signature_id, str)
+    pool_execution_signature(env)  # ty: ignore[invalid-argument-type]
+
+    member = HeterogeneousWorksetMember("robot-a", plant, world_count=1)
+    assert_type(member, HeterogeneousWorksetMember)
+    workset_plan = HeterogeneousArticulatedWorksetPlan((member,))
+    assert_type(workset_plan, HeterogeneousArticulatedWorksetPlan)
+    workset = workset_plan.prepare()
+    assert_type(workset, PreparedHeterogeneousArticulatedWorkset)
+    reset_res = workset.reset(root_key)
+    assert_type(reset_res, HeterogeneousWorksetResetResult)
+    step_res = workset.step(reset_res.states, step_size=0.01)
+    assert_type(step_res, HeterogeneousWorksetStepResult)
+    HeterogeneousWorksetMember("robot-a", vel_step)  # ty: ignore[invalid-argument-type]
+
+
+def robot_model_and_rollout_health_contracts(
+    plant: PreparedArticulatedPlant,
+    runtime_state: PlantRuntimeState,
+    env: PreparedRobotEnvironment,
+    vel_result: VelocityArticulatedStepResult,
+) -> None:
+    health_policy = RolloutHealthPolicy(capacity_utilization_warning=0.8)
+    assert_type(health_policy, RolloutHealthPolicy)
+    init_health = diagnose_initial_model_health(
+        plant, runtime_state, policy=health_policy
+    )
+    assert_type(init_health, InitialModelHealthReport)
+    assert_type(init_health.healthy, Array)
+    diagnose_initial_model_health(env)  # ty: ignore[invalid-argument-type]
+
+    rollout_health = analyze_rollout_health(
+        (vel_result,), step_size=0.01, policy=health_policy
+    )
+    assert_type(rollout_health, RolloutHealthReport)
+    assert_type(rollout_health.warnings, tuple[str, ...])
+    analyze_rollout_health((vel_result,))  # ty: ignore[missing-argument]
+
+
+def robot_timestep_scaling_contract(
+    plant: PreparedArticulatedPlant,
+    runtime_state: PlantRuntimeState,
+    command_fn: Callable[[Array, int], ArticulatedPlantCommand | None],
+    parameters: PlantParameters,
+) -> None:
+    scaling = diagnose_timestep_scaling(
+        plant,
+        runtime_state,
+        command_fn,
+        parameters,
+        duration=0.02,
+        step_sizes=(0.01, 0.005),
+    )
+    assert_type(scaling, TimestepScalingReport)
+    assert_type(scaling.estimated_order, Array)
+    diagnose_timestep_scaling(plant, runtime_state, command_fn, parameters, duration=0.02)  # ty: ignore[missing-argument]
+
+
+def whitened_contact_sweep_contract(
+    z_values: Array,
+    z_dofs: Array,
+    z_mask: Array,
+    diag_blocks: Array,
+    free_vel: Array,
+    compliance: Array,
+    friction: Array,
+    adhesion: Array,
+    initial_impulse: Array,
+    valid: Array,
+) -> None:
+
     pgs_out = pgs_whitened_sweep(
         z_values,
         z_dofs,
@@ -973,103 +1075,9 @@ def wave3_manifold_patches_velocity_workset_health(
         initial_impulse,
     )  # ty: ignore[missing-argument]
 
-    vel_policy = VelocityLevelArticulatedStepPolicy(
-        friction_patches=patch_policy,
-        manifold=manifold_policy,
-        gyroscopic_mode="cayley",
-    )
-    assert_type(vel_policy, VelocityLevelArticulatedStepPolicy)
-    assert_type(vel_policy.gyroscopic_mode, RigidBodyGyroscopicMode)
-    VelocityLevelArticulatedStepPolicy(gyroscopic_mode="rk4")  # ty: ignore[invalid-argument-type]
-    vel_step = PreparedVelocityArticulatedStep(articulation, coordinates, vel_policy)
-    assert_type(vel_step, PreparedVelocityArticulatedStep)
-    vel_result = vel_step.step(source, actuation, gravity, step_size)
-    assert_type(vel_result, VelocityArticulatedStepResult)
-    assert_type(vel_result.evidence, VelocityStepEvidence)
-    assert_type(vel_result.evidence.positive_contact_work, Array)
-    box_mixed_branch: ContactConeBranch = ContactConeBranch.BOX_MIXED
-    assert_type(int(box_mixed_branch), int)
-    vel_status: VelocityLevelArticulatedStepStatus = (
-        VelocityLevelArticulatedStepStatus.SUCCESS
-    )
-    assert_type(int(vel_status), int)
 
-    step_policy_union: ArticulatedPlantStepPolicy = vel_policy
-    prepared_step_union: PreparedPlantContactStep = vel_step
-    step_result_union: ArticulatedPlantStepResult = vel_result
-    del step_policy_union, prepared_step_union, step_result_union
-
-    plant_params = ArticulatedPlantParameters(
-        gravity,
-        body_mass_scale=weights,
-        static_friction_scale=step_size,
-    )
-    assert_type(plant_params, ArticulatedPlantParameters)
-
-    plant_sig = pool_execution_signature(plant)
-    assert_type(plant_sig.signature_id, str)
-    workset_sig = articulated_workset_signature(env)
-    assert_type(workset_sig.signature_id, str)
-    pool_execution_signature(env)  # ty: ignore[invalid-argument-type]
-
-    member = HeterogeneousWorksetMember("robot-a", plant, world_count=1)
-    assert_type(member, HeterogeneousWorksetMember)
-    workset_plan = HeterogeneousArticulatedWorksetPlan((member,))
-    assert_type(workset_plan, HeterogeneousArticulatedWorksetPlan)
-    workset = workset_plan.prepare()
-    assert_type(workset, PreparedHeterogeneousArticulatedWorkset)
-    reset_res = workset.reset(root_key)
-    assert_type(reset_res, HeterogeneousWorksetResetResult)
-    step_res = workset.step(reset_res.states, step_size=0.01)
-    assert_type(step_res, HeterogeneousWorksetStepResult)
-    HeterogeneousWorksetMember("robot-a", vel_step)  # ty: ignore[invalid-argument-type]
-
-    health_policy = RolloutHealthPolicy(capacity_utilization_warning=0.8)
-    assert_type(health_policy, RolloutHealthPolicy)
-    init_health = diagnose_initial_model_health(
-        plant, runtime_state, policy=health_policy
-    )
-    assert_type(init_health, InitialModelHealthReport)
-    assert_type(init_health.healthy, Array)
-    diagnose_initial_model_health(env)  # ty: ignore[invalid-argument-type]
-
-    rollout_health = analyze_rollout_health(
-        (vel_result,), step_size=0.01, policy=health_policy
-    )
-    assert_type(rollout_health, RolloutHealthReport)
-    assert_type(rollout_health.warnings, tuple[str, ...])
-    analyze_rollout_health((vel_result,))  # ty: ignore[missing-argument]
-
-    scaling = diagnose_timestep_scaling(
-        plant,
-        runtime_state,
-        command_fn,
-        parameters,
-        duration=0.02,
-        step_sizes=(0.01, 0.005),
-    )
-    assert_type(scaling, TimestepScalingReport)
-    assert_type(scaling.estimated_order, Array)
-    diagnose_timestep_scaling(plant, runtime_state, command_fn, parameters, duration=0.02)  # ty: ignore[missing-argument]
-
-
-def unified_contact_tgs_xpbd_and_ovphysx(
-    model: NativeRobotModel,
-    articulation: PreparedReducedArticulation,
-    coordinates: PreparedLiftedJointCoordinates,
-    source: ArticulatedContactSource,
-    plant: PreparedArticulatedPlant,
-    plant_state: ArticulatedPlantState,
-    xpbd_solver: PreparedXPBDTetrahedral,
-    anchor: DeformableAttachmentAnchorSpec,
-    sync_policy: SynchronizedStepPolicy,
-    joint_ids: Array,
-    values: Array,
-    pairs: Array,
-    rest_positions: Array,
-    step_runner: Callable[[float, Mapping[str, Array] | None], Mapping[str, Any]],
-    read_runner: Callable[[], Mapping[str, Any]],
-    traj: Mapping[str, Array],
+def native_contact_adapter_material_and_limit_contracts(
+    model: NativeRobotModel, joint_ids: Array, values: Array, pairs: Array
 ) -> None:
     materials = RobotContactMaterialTable(
         pairs,
@@ -1109,6 +1117,14 @@ def unified_contact_tgs_xpbd_and_ovphysx(
     bad_multidof_limit: MultiDOFLimitPlan = materials  # ty: ignore[invalid-assignment]
     del bad_multidof_limit
 
+
+def articulated_tgs_contact_step_contract(
+    articulation: PreparedReducedArticulation,
+    coordinates: PreparedLiftedJointCoordinates,
+    source: ArticulatedContactSource,
+    plant_state: ArticulatedPlantState,
+    values: Array,
+) -> None:
     pass_order: ArticulatedPassOrder = "articulation-contact-last"
     tgs_policy = TemporalGaussSeidelPolicy(
         substeps=4,
@@ -1134,6 +1150,15 @@ def unified_contact_tgs_xpbd_and_ovphysx(
     assert_type(tgs_result, TGSArticulatedStepResult)
     assert_type(plant_state.motor_currents, Array | None)
 
+
+def synchronized_xpbd_and_link_port_contracts(
+    plant: PreparedArticulatedPlant,
+    xpbd_solver: PreparedXPBDTetrahedral,
+    anchor: DeformableAttachmentAnchorSpec,
+    sync_policy: SynchronizedStepPolicy,
+    rest_positions: Array,
+    values: Array,
+) -> None:
     xpbd_plant = XPBDSoftPlant(xpbd_solver, contact_friction=0.4)
     assert_type(xpbd_plant, XPBDSoftPlant)
     XPBDSoftPlant(plant)  # ty: ignore[invalid-argument-type]
@@ -1150,6 +1175,12 @@ def unified_contact_tgs_xpbd_and_ovphysx(
     assert_type(link_port, PreparedArticulatedLinkPlantPort)
     PreparedArticulatedLinkPlantPort(xpbd_plant, sync_policy, {"ee": 0})  # ty: ignore[invalid-argument-type]
 
+
+def ovphysx_transfer_oracle_and_trajectory_comparison_contracts(
+    step_runner: Callable[[float, Mapping[str, Array] | None], Mapping[str, Any]],
+    read_runner: Callable[[], Mapping[str, Any]],
+    traj: Mapping[str, Array],
+) -> None:
     avail = ovphysx_availability()
     assert_type(avail, BackendAvailability)
     dev_kind: OVPhysXDeviceKind = "cpu"

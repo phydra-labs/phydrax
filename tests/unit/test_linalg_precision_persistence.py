@@ -44,7 +44,7 @@ def _positive_properties() -> Any:
     )
 
 
-def test_linalg_precision_persistence_scenario_1() -> None:
+def test_batched_factorization_matrix_functions_estimators_and_inertia() -> None:
     matrices = jnp.asarray(
         [
             [[4.0, 1.0], [1.0, 3.0]],
@@ -92,6 +92,9 @@ def test_linalg_precision_persistence_scenario_1() -> None:
     assert jnp.array_equal(inertia.positive, jnp.asarray([2, 2]))
     assert jnp.all(inertia.certified)
     assert jnp.all(inertia.zero_count_reliable)
+
+
+def test_shared_pattern_sparse_factorization_batch_is_independent() -> None:
     relation = phx.sparse.EdgeRelation(
         jnp.asarray([0, 1, 0, 1], dtype=jnp.int32),
         jnp.asarray([0, 0, 1, 1], dtype=jnp.int32),
@@ -118,6 +121,9 @@ def test_linalg_precision_persistence_scenario_1() -> None:
     assert result.status.shape == (2,)
     assert jnp.all(result.success)
     assert jnp.allclose(result.value, expected)
+
+
+def test_sparse_derivatives_have_explicit_dtype_complex_and_hessian_semantics() -> None:
     source = la.ArraySpace((2,), dtype=jnp.float32)
     target = la.ArraySpace((2,), dtype=jnp.float64)
     diagonal = phx.sparse.EdgeRelation(

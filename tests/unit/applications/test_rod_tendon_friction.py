@@ -57,7 +57,7 @@ def _state(tensions: Any = (10.0, 30.0), slip: Any = 0.0) -> Any:
     )
 
 
-def test_rod_tendon_friction_scenario_1() -> None:
+def test_frictionless_tendon_elastic_response_balances_span_effort() -> None:
     rod, route_plan, _ = _rod_and_route()
     ideal = FrictionlessElasticTendonPlan(
         route_plan,
@@ -101,6 +101,9 @@ def test_rod_tendon_friction_scenario_1() -> None:
     assert np.asarray(
         capstan_evaluation.candidate_state.stress_free_lengths
     ) == pytest.approx(np.asarray((11.0 / 12.0, 13.0 / 12.0)), rel=2.0e-5, abs=2.0e-5)
+
+
+def test_capstan_tendon_friction_preserves_static_regime() -> None:
     _, _, route = _rod_and_route()
     state = _state((10.0, 15.0), slip=0.125)
     prepared = CapstanTendonFrictionPlan(
@@ -130,6 +133,9 @@ def test_rod_tendon_friction_scenario_1() -> None:
     assert jnp.all(evaluation.reverse_capstan_margin > 0.0)
     assert float(evaluation.evidence.dissipation_power) == pytest.approx(0.0, abs=1.0e-7)
     assert float(evaluation.evidence.power_residual) == pytest.approx(0.0, abs=1.0e-6)
+
+
+def test_capstan_tendon_friction_transports_native_span_effort_and_work() -> None:
     rod, _, route = _rod_and_route()
     state = _state()
     prepared = CapstanTendonFrictionPlan(
@@ -194,6 +200,9 @@ def test_rod_tendon_friction_scenario_1() -> None:
     assert jnp.array_equal(
         evaluation.accepted_state.slip, evaluation.candidate_state.slip
     )
+
+
+def test_capstan_tendon_friction_small_tension_keeps_candidate_finite() -> None:
     _, _, route = _rod_and_route()
     state = _state((0.0, 0.0), slip=-0.25)
     prepared = CapstanTendonFrictionPlan(
@@ -226,7 +235,7 @@ def test_rod_tendon_friction_scenario_1() -> None:
     assert jnp.all(jnp.isfinite(evaluation.candidate_state.slip))
 
 
-def test_rod_tendon_friction_scenario_2() -> None:
+def test_capstan_tendon_friction_exposes_nonconvergence_evidence() -> None:
     _, _, route = _rod_and_route()
     state = _state()
     prepared = CapstanTendonFrictionPlan(
@@ -246,6 +255,9 @@ def test_rod_tendon_friction_scenario_2() -> None:
     assert evaluation.prepared_id == prepared.prepared_id
     assert evaluation.successful
     assert float(evaluation.forward_capstan_margin[0]) == pytest.approx(0.0, abs=2.0e-4)
+
+
+def test_tendon_friction_route_enforces_nonlinear_termination_contract() -> None:
     _, _, route = _rod_and_route()
     state = _state((7.0, 11.0), slip=0.04)
     termination = NonlinearTermination(

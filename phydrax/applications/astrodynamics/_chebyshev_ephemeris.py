@@ -106,9 +106,29 @@ class ChebyshevEphemeris(StrictModule, NonTrainableState):
         self, relative_seconds: ArrayLike, body_index: ArrayLike, /
     ) -> ChebyshevEphemerisEvaluation:
         time = jnp.asarray(relative_seconds).reshape(())
-        body = jnp.asarray(body_index, dtype=jnp.int32).reshape(())
-        body_valid = (body >= 0) & (body < self.catalog.capacity)
-        safe_body = jnp.clip(body, 0, self.catalog.capacity - 1)
+        if isinstance(body_index, Array):
+            if body_index.shape != () or not jnp.issubdtype(
+                body_index.dtype, jnp.integer
+            ):
+                raise TypeError("Ephemeris body index must be a scalar integer.")
+            body = (
+                body_index.astype(jnp.int32)
+                if body_index.dtype.itemsize < 4
+                else body_index
+            )
+            body_valid = (body >= 0) & (body < self.catalog.capacity)
+            safe_body = jnp.where(body_valid, body, 0).astype(jnp.int32)
+        else:
+            if isinstance(body_index, int) and not isinstance(body_index, bool):
+                index = body_index
+            else:
+                raw = np.asarray(body_index)
+                if raw.shape != () or not np.issubdtype(raw.dtype, np.integer):
+                    raise TypeError("Ephemeris body index must be a scalar integer.")
+                index = raw.item()
+            admitted = 0 <= index < self.catalog.capacity
+            body_valid = jnp.asarray(admitted, dtype=jnp.bool_)
+            safe_body = jnp.asarray(index if admitted else 0, dtype=jnp.int32)
         support = (time >= self.segment_bounds[0]) & (time <= self.segment_bounds[-1])
         segment = jnp.clip(
             jnp.searchsorted(self.segment_bounds, time, side="right") - 1,
@@ -135,9 +155,9 @@ class ChebyshevEphemeris(StrictModule, NonTrainableState):
             valid,
             int(AstrodynamicsStatus.SUCCESS),
             jnp.where(
-                support,
+                jnp.isfinite(time),
                 int(AstrodynamicsStatus.INVALID_DOMAIN),
-                int(AstrodynamicsStatus.INVALID_DOMAIN),
+                int(AstrodynamicsStatus.NONFINITE_INPUT),
             ),
         ).astype(jnp.int32)
         return ChebyshevEphemerisEvaluation(

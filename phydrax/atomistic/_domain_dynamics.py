@@ -46,6 +46,7 @@ mask (``"mobile"``) and molecule labels for molecular-center volume scaling
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from typing import Any, final, Literal, NamedTuple, TYPE_CHECKING
 
 import equinox as eqx
@@ -76,6 +77,7 @@ from ..linalg._dense_svd import economy_svd
 from ..typing import Bool, Dim, Float, Int32, parse, Scalar
 from ._barostat import IsotropicMonteCarloBarostatPlan, MONTE_CARLO_VOLUME_OPERATOR_ID
 from ._cell_dynamics import (
+    AtomisticCellControllerState,
     barostat_force,
     barostat_mass,
     cell_admissible,
@@ -1811,6 +1813,21 @@ class _Evaluated(NamedTuple):
     reasons: Array
 
 
+class _DomainSchedule(NamedTuple):
+    domain: AtomisticDomainState
+    evaluated: _Evaluated
+    controllers: AtomisticControllerState
+    thermostat_heat: Array
+    reservoir_heat: Array
+    constraint_work: Array
+    constraint_successful: Array
+    thermostat_successful: Array
+    barostat_successful: Array
+    cell_successful: Array
+    reasons: Array
+    force_valid: Array
+
+
 @final
 class PreparedAtomisticDomainDynamics(StrictModule):
     """A dynamics plan bound to its prepared domain runtime.
@@ -2758,6 +2775,300 @@ class PreparedAtomisticDomainDynamics(StrictModule):
         previous_ledger = state.ledger
         if controllers is None or previous_ledger is None:
             raise ValueError("step requires an initialized state.")
+        schedule = self._advance_domain_schedule(state, controllers)
+        return self._commit_domain_schedule(state, previous_ledger, schedule)
+
+    def _domain_particle_thermostat(
+        self,
+        domain: AtomisticDomainState,
+        controllers: AtomisticControllerState,
+        key_data: Array,
+        mobile: Array,
+        dof: Array,
+        thermal: Array,
+        duration: Array,
+        thermostat_phase: int,
+        thermostat_successful: Array,
+        reservoir_heat: Array,
+        thermostat_heat: Array,
+        /,
+    ) -> tuple[AtomisticDomainState, AtomisticControllerState, Array, Array, Array, int]:
+        integrator = self.plan.integrator
+        kinetic_before = self._kinetic(domain, domain.momenta)
+        if isinstance(integrator, BAOABLangevinPlan):
+            momenta, heat, ornstein_ok = self._baoab(domain, key_data)
+            thermostat_successful = thermostat_successful & ornstein_ok
+            reservoir_heat = reservoir_heat + heat
+        elif isinstance(integrator, (NoseHooverChainPlan, MTKNPTPlan)):
+            parameters: NoseHooverChainParameters = (
+                integrator.chain
+                if isinstance(integrator, NoseHooverChainPlan)
+                else integrator.particle_chain
+            )
+            if controllers.particle_chain is None:
+                raise RuntimeError("Thermostat schedule lacks its particle chain.")
+            chain = propagate_nose_hoover_chain(
+                parameters,
+                controllers.particle_chain,
+                2.0 * kinetic_before,
+                dof,
+                thermal,
+                duration,
+            )
+            momenta = jnp.where(mobile[:, None], domain.momenta * chain.scale, 0.0)
+            controllers = eqx.tree_at(
+                lambda value: value.particle_chain, controllers, chain.state
+            )
+            thermostat_successful = thermostat_successful & chain.successful
+        elif isinstance(integrator, StochasticVelocityRescalingPlan):
+            scale = stochastic_velocity_rescaling_scale(
+                integrator,
+                key_data,
+                domain.step_index,
+                kinetic_before,
+                dof,
+                thermal,
+                duration,
+                operator_id=(
+                    CSVR_FIRST_OPERATOR_ID
+                    if thermostat_phase == 0
+                    else CSVR_SECOND_OPERATOR_ID
+                ),
+            )
+            momenta = jnp.where(mobile[:, None], domain.momenta * scale.scale, 0.0)
+            thermostat_successful = thermostat_successful & scale.successful
+            reservoir_heat = (
+                reservoir_heat + self._kinetic(domain, momenta) - kinetic_before
+            )
+        elif isinstance(integrator, GeneralizedLangevinPlan):
+            momenta, memory, heat, langevin_ok = self._generalized_langevin(
+                domain, key_data, thermostat_phase
+            )
+            domain = self._with(
+                domain,
+                domain.positions,
+                domain.momenta,
+                atom_payload={**domain.atom_payload, GLE_MEMORY_PAYLOAD: memory},
+            )
+            thermostat_successful = thermostat_successful & langevin_ok
+            reservoir_heat = reservoir_heat + heat
+        elif isinstance(integrator, VelocityRescalingPlan):
+            due = (domain.step_index + 1) % integrator.interval == 0
+            scale = deterministic_velocity_rescaling_scale(kinetic_before, dof, thermal)
+            factor = jnp.where(due, scale.scale, 1.0)
+            momenta = jnp.where(mobile[:, None], domain.momenta * factor, 0.0)
+            thermostat_successful = thermostat_successful & (~due | scale.successful)
+            controllers = eqx.tree_at(
+                lambda value: value.rescale_events,
+                controllers,
+                controllers.rescale_events + due.astype(jnp.int32),
+            )
+            reservoir_heat = (
+                reservoir_heat + self._kinetic(domain, momenta) - kinetic_before
+            )
+        else:
+            raise RuntimeError(
+                f"{type(integrator).__name__} declares no particle thermostat."
+            )
+        thermostat_heat = (
+            thermostat_heat + self._kinetic(domain, momenta) - kinetic_before
+        )
+        thermostat_phase += 1
+        domain = self._with(domain, domain.positions, momenta)
+        return (
+            domain,
+            controllers,
+            thermostat_successful,
+            reservoir_heat,
+            thermostat_heat,
+            thermostat_phase,
+        )
+
+    def _domain_constraint_stage(
+        self,
+        domain: AtomisticDomainState,
+        operator: SplittingOperatorKind,
+        active: Array,
+        mobile: Array,
+        constraint_work: Array,
+        constraint_successful: Array,
+        position_dirty: bool,
+        reasons: Array,
+        /,
+    ) -> tuple[AtomisticDomainState, Array, Array, bool, Array]:
+        constraint_plan = self.plan.constraints
+        constraints = domain.constraints
+        if constraint_plan is None or constraints is None:
+            raise RuntimeError("Constraint schedule lacks constraint rows.")
+        positions_mode = operator is SplittingOperatorKind.POSITION_CONSTRAINT
+        kinetic_before = self._kinetic(domain, domain.momenta)
+        unwrapped = self._unwrapped(
+            domain.positions, domain.image_counts, domain.cell_vectors
+        )
+        solve = solve_domain_constraints(
+            constraint_plan.method,
+            constraints,
+            domain.layout,
+            unwrapped,
+            domain.momenta,
+            domain.masses,
+            mobile=mobile,
+            positions_mode=positions_mode,
+            component_row_capacity=constraint_plan.component_row_capacity,
+        )
+        constraint_work = (
+            constraint_work + self._kinetic(domain, solve.momenta) - kinetic_before
+        )
+        if positions_mode:
+            updated_constraints = eqx.tree_at(
+                lambda value: (
+                    value.lagrange,
+                    value.position_residual,
+                    value.velocity_residual,
+                ),
+                constraints,
+                (
+                    solve.lagrange,
+                    solve.position_residual,
+                    solve.velocity_residual,
+                ),
+            )
+            constraint_successful = constraint_successful & solve.successful
+            positions = self._stored(
+                solve.positions,
+                domain.image_counts,
+                domain.cell_vectors,
+                active,
+            )
+            position_dirty = True
+        else:
+            updated_constraints = eqx.tree_at(
+                lambda value: value.velocity_residual,
+                constraints,
+                jnp.maximum(constraints.velocity_residual, solve.velocity_residual),
+            )
+            constraint_successful = (
+                constraint_successful
+                & (solve.velocity_residual <= constraint_plan.method.tolerance)
+                & solve.finite
+                & constraints.successful
+            )
+            positions = domain.positions
+        reasons = reasons | (solve.reasons & _CAPACITY)
+        domain = self._with(
+            domain, positions, solve.momenta, constraints=updated_constraints
+        )
+        return domain, constraint_work, constraint_successful, position_dirty, reasons
+
+    def _domain_cell_thermostat(
+        self,
+        controllers: AtomisticControllerState,
+        mass: Array | None,
+        thermal: Array,
+        duration: Array,
+        thermostat_successful: Array,
+        /,
+    ) -> tuple[AtomisticControllerState, Array]:
+        integrator = self.plan.integrator
+        if (
+            not isinstance(integrator, MTKNPTPlan)
+            or controllers.cell is None
+            or controllers.cell_chain is None
+            or mass is None
+        ):
+            raise RuntimeError("Cell thermostat requires an MTK NPT cell chain.")
+        chart = integrator.barostat.chart
+        cell_kinetic = cell_kinetic_energy(chart, controllers.cell.momentum, mass)
+        chain = propagate_nose_hoover_chain(
+            integrator.cell_chain,
+            controllers.cell_chain,
+            2.0 * cell_kinetic,
+            chart.dimension,
+            thermal,
+            duration,
+        )
+        controllers = eqx.tree_at(
+            lambda value: (value.cell_chain, value.cell.momentum),
+            controllers,
+            (chain.state, controllers.cell.momentum * chain.scale),
+        )
+        thermostat_successful = thermostat_successful & chain.successful
+        return controllers, thermostat_successful
+
+    def _domain_cell_drift(
+        self,
+        domain: AtomisticDomainState,
+        controllers: AtomisticControllerState,
+        active: Array,
+        mobile: Array,
+        origin: Array,
+        duration: Array,
+        cell_successful: Array,
+        gradient: Callable[[AtomisticCellControllerState | None], Array],
+        /,
+    ) -> tuple[AtomisticDomainState, Array]:
+        integrator = self.plan.integrator
+        if not isinstance(integrator, _CELL_METHODS):
+            raise RuntimeError("Cell update requires an MTK method.")
+        inverse = _inverse_masses(domain.masses, mobile)
+        unwrapped = self._unwrapped(
+            domain.positions, domain.image_counts, domain.cell_vectors
+        )
+        drift = mtk_drift(
+            gradient(controllers.cell),
+            origin,
+            unwrapped,
+            domain.momenta * inverse[:, None],
+            domain.cell_vectors,
+            duration,
+            mobile,
+        )
+        vectors = drift.cell_vectors
+        cell_successful = (
+            cell_successful
+            & drift.successful
+            & cell_admissible(vectors, integrator.barostat.maximum_condition)
+        )
+        domain = self._with(
+            domain,
+            self._stored(drift.unwrapped_positions, domain.image_counts, vectors, active),
+            domain.momenta,
+            cell_vectors=vectors,
+        )
+        return domain, cell_successful
+
+    def _domain_barostat_stage(
+        self,
+        domain: AtomisticDomainState,
+        controllers: AtomisticControllerState,
+        strain: Array,
+        dof: Array,
+        duration: Array,
+        barostat_successful: Array,
+        /,
+    ) -> tuple[AtomisticControllerState, Array]:
+        plan = self.plan
+        integrator = plan.integrator
+        dtype = domain.positions.dtype
+        if not isinstance(integrator, _CELL_METHODS) or controllers.cell is None:
+            raise RuntimeError("Barostat schedule lacks an MTK cell controller.")
+        cell_force = barostat_force(
+            self._twice_kinetic_tensor(domain, domain.momenta),
+            strain,
+            cell_volume(domain.cell_vectors),
+            jnp.asarray(plan.ensemble.pressure, dtype=dtype),
+            dof,
+        )
+        updated = controllers.cell.momentum + duration * project_cell_force(
+            integrator.barostat.chart, cell_force
+        )
+        barostat_successful = barostat_successful & jnp.all(jnp.isfinite(updated))
+        controllers = eqx.tree_at(lambda value: value.cell.momentum, controllers, updated)
+        return controllers, barostat_successful
+
+    def _advance_domain_schedule(
+        self, state: AtomisticDomainState, controllers: AtomisticControllerState, /
+    ) -> _DomainSchedule:
         plan = self.plan
         integrator = plan.integrator
         units = self.units
@@ -2857,238 +3168,65 @@ class PreparedAtomisticDomainDynamics(StrictModule):
                 )
                 position_dirty = True
             elif operator is SplittingOperatorKind.CELL_UPDATE:
-                if not isinstance(integrator, _CELL_METHODS):
-                    raise RuntimeError("Cell update requires an MTK method.")
-                inverse = _inverse_masses(domain.masses, mobile)
-                unwrapped = self._unwrapped(
-                    domain.positions, domain.image_counts, domain.cell_vectors
-                )
-                drift = mtk_drift(
-                    gradient(controllers.cell),
-                    origin,
-                    unwrapped,
-                    domain.momenta * inverse[:, None],
-                    domain.cell_vectors,
-                    duration,
-                    mobile,
-                )
-                vectors = drift.cell_vectors
-                cell_successful = (
-                    cell_successful
-                    & drift.successful
-                    & cell_admissible(vectors, integrator.barostat.maximum_condition)
-                )
-                domain = self._with(
+                domain, cell_successful = self._domain_cell_drift(
                     domain,
-                    self._stored(
-                        drift.unwrapped_positions, domain.image_counts, vectors, active
-                    ),
-                    domain.momenta,
-                    cell_vectors=vectors,
+                    controllers,
+                    active,
+                    mobile,
+                    origin,
+                    duration,
+                    cell_successful,
+                    gradient,
                 )
                 position_dirty = True
             elif operator is SplittingOperatorKind.BAROSTAT:
-                if not isinstance(integrator, _CELL_METHODS) or controllers.cell is None:
-                    raise RuntimeError("Barostat schedule lacks an MTK cell controller.")
-                cell_force = barostat_force(
-                    self._twice_kinetic_tensor(domain, domain.momenta),
-                    strain,
-                    cell_volume(domain.cell_vectors),
-                    jnp.asarray(plan.ensemble.pressure, dtype=dtype),
-                    dof,
-                )
-                updated = controllers.cell.momentum + duration * project_cell_force(
-                    integrator.barostat.chart, cell_force
-                )
-                barostat_successful = barostat_successful & jnp.all(jnp.isfinite(updated))
-                controllers = eqx.tree_at(
-                    lambda value: value.cell.momentum, controllers, updated
+                controllers, barostat_successful = self._domain_barostat_stage(
+                    domain, controllers, strain, dof, duration, barostat_successful
                 )
             elif operator is SplittingOperatorKind.CELL_THERMOSTAT:
-                if (
-                    not isinstance(integrator, MTKNPTPlan)
-                    or controllers.cell is None
-                    or controllers.cell_chain is None
-                    or mass is None
-                ):
-                    raise RuntimeError("Cell thermostat requires an MTK NPT cell chain.")
-                chart = integrator.barostat.chart
-                cell_kinetic = cell_kinetic_energy(chart, controllers.cell.momentum, mass)
-                chain = propagate_nose_hoover_chain(
-                    integrator.cell_chain,
-                    controllers.cell_chain,
-                    2.0 * cell_kinetic,
-                    chart.dimension,
+                controllers, thermostat_successful = self._domain_cell_thermostat(
+                    controllers, mass, thermal, duration, thermostat_successful
+                )
+            elif operator is SplittingOperatorKind.THERMOSTAT:
+                (
+                    domain,
+                    controllers,
+                    thermostat_successful,
+                    reservoir_heat,
+                    thermostat_heat,
+                    thermostat_phase,
+                ) = self._domain_particle_thermostat(
+                    domain,
+                    controllers,
+                    key_data,
+                    mobile,
+                    dof,
                     thermal,
                     duration,
+                    thermostat_phase,
+                    thermostat_successful,
+                    reservoir_heat,
+                    thermostat_heat,
                 )
-                controllers = eqx.tree_at(
-                    lambda value: (value.cell_chain, value.cell.momentum),
-                    controllers,
-                    (chain.state, controllers.cell.momentum * chain.scale),
-                )
-                thermostat_successful = thermostat_successful & chain.successful
-            elif operator is SplittingOperatorKind.THERMOSTAT:
-                kinetic_before = self._kinetic(domain, domain.momenta)
-                if isinstance(integrator, BAOABLangevinPlan):
-                    momenta, heat, ornstein_ok = self._baoab(domain, key_data)
-                    thermostat_successful = thermostat_successful & ornstein_ok
-                    reservoir_heat = reservoir_heat + heat
-                elif isinstance(integrator, (NoseHooverChainPlan, MTKNPTPlan)):
-                    parameters: NoseHooverChainParameters = (
-                        integrator.chain
-                        if isinstance(integrator, NoseHooverChainPlan)
-                        else integrator.particle_chain
-                    )
-                    if controllers.particle_chain is None:
-                        raise RuntimeError(
-                            "Thermostat schedule lacks its particle chain."
-                        )
-                    chain = propagate_nose_hoover_chain(
-                        parameters,
-                        controllers.particle_chain,
-                        2.0 * kinetic_before,
-                        dof,
-                        thermal,
-                        duration,
-                    )
-                    momenta = jnp.where(
-                        mobile[:, None], domain.momenta * chain.scale, 0.0
-                    )
-                    controllers = eqx.tree_at(
-                        lambda value: value.particle_chain, controllers, chain.state
-                    )
-                    thermostat_successful = thermostat_successful & chain.successful
-                elif isinstance(integrator, StochasticVelocityRescalingPlan):
-                    scale = stochastic_velocity_rescaling_scale(
-                        integrator,
-                        key_data,
-                        domain.step_index,
-                        kinetic_before,
-                        dof,
-                        thermal,
-                        duration,
-                        operator_id=(
-                            CSVR_FIRST_OPERATOR_ID
-                            if thermostat_phase == 0
-                            else CSVR_SECOND_OPERATOR_ID
-                        ),
-                    )
-                    momenta = jnp.where(
-                        mobile[:, None], domain.momenta * scale.scale, 0.0
-                    )
-                    thermostat_successful = thermostat_successful & scale.successful
-                    reservoir_heat = (
-                        reservoir_heat + self._kinetic(domain, momenta) - kinetic_before
-                    )
-                elif isinstance(integrator, GeneralizedLangevinPlan):
-                    momenta, memory, heat, langevin_ok = self._generalized_langevin(
-                        domain, key_data, thermostat_phase
-                    )
-                    domain = self._with(
-                        domain,
-                        domain.positions,
-                        domain.momenta,
-                        atom_payload={**domain.atom_payload, GLE_MEMORY_PAYLOAD: memory},
-                    )
-                    thermostat_successful = thermostat_successful & langevin_ok
-                    reservoir_heat = reservoir_heat + heat
-                elif isinstance(integrator, VelocityRescalingPlan):
-                    due = (domain.step_index + 1) % integrator.interval == 0
-                    scale = deterministic_velocity_rescaling_scale(
-                        kinetic_before, dof, thermal
-                    )
-                    factor = jnp.where(due, scale.scale, 1.0)
-                    momenta = jnp.where(mobile[:, None], domain.momenta * factor, 0.0)
-                    thermostat_successful = thermostat_successful & (
-                        ~due | scale.successful
-                    )
-                    controllers = eqx.tree_at(
-                        lambda value: value.rescale_events,
-                        controllers,
-                        controllers.rescale_events + due.astype(jnp.int32),
-                    )
-                    reservoir_heat = (
-                        reservoir_heat + self._kinetic(domain, momenta) - kinetic_before
-                    )
-                else:
-                    raise RuntimeError(
-                        f"{type(integrator).__name__} declares no particle thermostat."
-                    )
-                thermostat_heat = (
-                    thermostat_heat + self._kinetic(domain, momenta) - kinetic_before
-                )
-                thermostat_phase += 1
-                domain = self._with(domain, domain.positions, momenta)
             elif operator in (
                 SplittingOperatorKind.POSITION_CONSTRAINT,
                 SplittingOperatorKind.MOMENTUM_CONSTRAINT,
             ):
-                constraint_plan = plan.constraints
-                constraints = domain.constraints
-                if constraint_plan is None or constraints is None:
-                    raise RuntimeError("Constraint schedule lacks constraint rows.")
-                positions_mode = operator is SplittingOperatorKind.POSITION_CONSTRAINT
-                kinetic_before = self._kinetic(domain, domain.momenta)
-                unwrapped = self._unwrapped(
-                    domain.positions, domain.image_counts, domain.cell_vectors
-                )
-                solve = solve_domain_constraints(
-                    constraint_plan.method,
-                    constraints,
-                    domain.layout,
-                    unwrapped,
-                    domain.momenta,
-                    domain.masses,
-                    mobile=mobile,
-                    positions_mode=positions_mode,
-                    component_row_capacity=constraint_plan.component_row_capacity,
-                )
-                constraint_work = (
-                    constraint_work
-                    + self._kinetic(domain, solve.momenta)
-                    - kinetic_before
-                )
-                if positions_mode:
-                    updated_constraints = eqx.tree_at(
-                        lambda value: (
-                            value.lagrange,
-                            value.position_residual,
-                            value.velocity_residual,
-                        ),
-                        constraints,
-                        (
-                            solve.lagrange,
-                            solve.position_residual,
-                            solve.velocity_residual,
-                        ),
-                    )
-                    constraint_successful = constraint_successful & solve.successful
-                    positions = self._stored(
-                        solve.positions,
-                        domain.image_counts,
-                        domain.cell_vectors,
-                        active,
-                    )
-                    position_dirty = True
-                else:
-                    updated_constraints = eqx.tree_at(
-                        lambda value: value.velocity_residual,
-                        constraints,
-                        jnp.maximum(
-                            constraints.velocity_residual, solve.velocity_residual
-                        ),
-                    )
-                    constraint_successful = (
-                        constraint_successful
-                        & (solve.velocity_residual <= constraint_plan.method.tolerance)
-                        & solve.finite
-                        & constraints.successful
-                    )
-                    positions = domain.positions
-                reasons = reasons | (solve.reasons & _CAPACITY)
-                domain = self._with(
-                    domain, positions, solve.momenta, constraints=updated_constraints
+                (
+                    domain,
+                    constraint_work,
+                    constraint_successful,
+                    position_dirty,
+                    reasons,
+                ) = self._domain_constraint_stage(
+                    domain,
+                    operator,
+                    active,
+                    mobile,
+                    constraint_work,
+                    constraint_successful,
+                    position_dirty,
+                    reasons,
                 )
             else:
                 raise RuntimeError(
@@ -3102,6 +3240,42 @@ class PreparedAtomisticDomainDynamics(StrictModule):
             controllers = eqx.tree_at(
                 lambda value: value.cell_epoch, controllers, controllers.cell_epoch + 1
             )
+        return _DomainSchedule(
+            domain,
+            evaluated,
+            controllers,
+            thermostat_heat,
+            reservoir_heat,
+            constraint_work,
+            constraint_successful,
+            thermostat_successful,
+            barostat_successful,
+            cell_successful,
+            reasons,
+            force_valid,
+        )
+
+    def _commit_domain_schedule(
+        self,
+        state: AtomisticDomainState,
+        previous_ledger: AtomisticEnergyLedgerState,
+        schedule: _DomainSchedule,
+        /,
+    ) -> AtomisticDomainStepEvaluation:
+        integrator = self.plan.integrator
+        dtype = state.positions.dtype
+        domain = schedule.domain
+        evaluated = schedule.evaluated
+        controllers = schedule.controllers
+        thermostat_heat = schedule.thermostat_heat
+        reservoir_heat = schedule.reservoir_heat
+        constraint_work = schedule.constraint_work
+        constraint_successful = schedule.constraint_successful
+        thermostat_successful = schedule.thermostat_successful
+        barostat_successful = schedule.barostat_successful
+        cell_successful = schedule.cell_successful
+        reasons = schedule.reasons
+        force_valid = schedule.force_valid
         step = state.step_index + 1
         reductions = self.reductions(domain)
         kinetic = reductions.kinetic_energy

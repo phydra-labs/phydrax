@@ -101,7 +101,7 @@ def test_explicit_algorithmic_derivative_matches_single_sweep_map() -> None:
     assert float(jax.grad(observable)(jnp.asarray(1.0))) == pytest.approx(0.5)
 
 
-def test_partitioned_coupling_differentiation_scenario_1() -> None:
+def test_explicit_coupling_vectorizes_over_runtime_parameters() -> None:
     graph, states, values = _parameterized_graph()
     prepared = cpl.prepare_coupling(
         graph,
@@ -119,6 +119,9 @@ def test_partitioned_coupling_differentiation_scenario_1() -> None:
     )(jnp.asarray([1.0, 2.0], dtype=jnp.float64))
 
     assert jnp.allclose(values, jnp.asarray([0.5, 1.0]))
+
+
+def test_none_differentiation_policy_stops_returned_state_gradients() -> None:
     graph, states, values = _parameterized_graph()
     prepared = cpl.prepare_coupling(
         graph,
@@ -136,6 +139,9 @@ def test_partitioned_coupling_differentiation_scenario_1() -> None:
     )(jnp.asarray(1.0))
 
     assert float(derivative) == pytest.approx(0.0)
+
+
+def test_implicit_differentiation_rejects_fixed_point_anderson() -> None:
     graph, states, values = _parameterized_graph()
     policy = cpl.ImplicitCouplingPolicy(
         phx.nonlinear.FixedPointIteration(),

@@ -1101,45 +1101,18 @@ def _local_owner_arrays(
     return vertex_owners, cell_owners
 
 
-@checked
-def execute_distributed_surface_initial(
+def _converge_owner_local_shared_seams(
     prepared: PreparedDistributedSurfaceGeneration,
+    rank: int,
+    local_patch_rows: tuple[int, ...],
+    local_parameters: dict[int, set[Fraction]],
+    pole_charts: native_surface_owner._PoleCharts,
     /,
-) -> DistributedSurfaceConstruction:
-    """Generate owner-local patch charts and close every shared seam iteratively.
-
-    This is the serial chart fixed point executed per owner: every round first
-    unions the seam samples of all incident owners through the curve steward,
-    then regenerates the local charts from that common sample set. Physical
-    refinement then runs in lockstep rounds; a trim split requested by any
-    incident owner is applied in every incident chart of the same round, so
-    refinement reproduces the serial construction patch by patch.
-    """
-    rank = _execution_rank(prepared.execution_group)
-    domain = prepared.surface.domain
-    preparation = domain_owner.SourcePreparation(domain)
-    local_patch_rows: tuple[int, ...] = ()
-    local_parameters: dict[int, set[Fraction]] = {}
-    pole_charts: native_surface_owner._PoleCharts = {}
-    local_error: Exception | None = None
-    try:
-        domain.require_current(domain.source_id, domain.source_revision)
-        local_patch_rows = tuple(
-            row
-            for row, owner in enumerate(prepared.patch_owner_slots.tolist())
-            if owner == rank
-        )
-        local_parameters, pole_charts = _initial_curve_parameters(
-            prepared, local_patch_rows, preparation
-        )
-    except Exception as error:
-        local_error = error
-    _collective_error(
-        local_error,
-        prepared.execution_group,
-        f"{prepared.axis_name}_execute_setup_failure",
-        "distributed surface execution setup",
-    )
+) -> tuple[
+    list[native_surface_owner._ChartMesh],
+    dict[int, dict[Fraction, tuple[float, float, float]]],
+]:
+    """Reconcile exact shared trim samples to one monotone owner-local fixed point."""
     charts: list[native_surface_owner._ChartMesh] = []
     canonical_points: dict[int, dict[Fraction, tuple[float, float, float]]] = {}
 
@@ -1211,6 +1184,51 @@ def execute_distributed_surface_initial(
         if not np.any(changed_by_owner):
             break
         local_parameters = discovered
+    return charts, canonical_points
+
+
+@checked
+def execute_distributed_surface_initial(
+    prepared: PreparedDistributedSurfaceGeneration,
+    /,
+) -> DistributedSurfaceConstruction:
+    """Generate owner-local patch charts and close every shared seam iteratively.
+
+    This is the serial chart fixed point executed per owner: every round first
+    unions the seam samples of all incident owners through the curve steward,
+    then regenerates the local charts from that common sample set. Physical
+    refinement then runs in lockstep rounds; a trim split requested by any
+    incident owner is applied in every incident chart of the same round, so
+    refinement reproduces the serial construction patch by patch.
+    """
+    rank = _execution_rank(prepared.execution_group)
+    domain = prepared.surface.domain
+    preparation = domain_owner.SourcePreparation(domain)
+    local_patch_rows: tuple[int, ...] = ()
+    local_parameters: dict[int, set[Fraction]] = {}
+    pole_charts: native_surface_owner._PoleCharts = {}
+    local_error: Exception | None = None
+    try:
+        domain.require_current(domain.source_id, domain.source_revision)
+        local_patch_rows = tuple(
+            row
+            for row, owner in enumerate(prepared.patch_owner_slots.tolist())
+            if owner == rank
+        )
+        local_parameters, pole_charts = _initial_curve_parameters(
+            prepared, local_patch_rows, preparation
+        )
+    except Exception as error:
+        local_error = error
+    _collective_error(
+        local_error,
+        prepared.execution_group,
+        f"{prepared.axis_name}_execute_setup_failure",
+        "distributed surface execution setup",
+    )
+    charts, canonical_points = _converge_owner_local_shared_seams(
+        prepared, rank, local_patch_rows, local_parameters, pole_charts
+    )
 
     refined: native_surface_owner._RefinedSurface | None = None
     rounds = _SeamRefinementRounds(prepared, rank, charts, canonical_points)

@@ -74,7 +74,7 @@ def _prepare_residual(solver: Any, params: Any, non_trainable: Any, *, key: Any)
     )
 
 
-def test_kfac_problem_scenario_1() -> None:
+def test_type_two_residual_curvature_is_nonzero_at_zero_residual() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     model = _zero_model(
         phx.nn.models.MLP(
@@ -102,6 +102,9 @@ def test_kfac_problem_scenario_1() -> None:
     assert flat.size > 0
     assert jnp.allclose(residual, 0.0, atol=1e-12)
     assert jnp.sum(jnp.square(jacobians[0])) > 0.0
+
+
+def test_hard_enforced_ansatz_has_finite_residual_curvature() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     model = phx.nn.models.MLP(
         in_size=1,
@@ -138,6 +141,9 @@ def test_kfac_problem_scenario_1() -> None:
 
     assert jnp.all(jnp.isfinite(jacobians[0]))
     assert jnp.linalg.norm(jacobians[0]) > 0.0
+
+
+def test_streamed_block_observations_match_dense_jacobian_oracle() -> None:
     for approximation in ("expand", "reduce"):
         domain = phx.domain.Interval1d(0.0, 1.0)
         model = phx.nn.models.MLP(

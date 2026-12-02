@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import fields
 from fractions import Fraction
-from typing import final, Literal, NoReturn, SupportsIndex, TYPE_CHECKING
+from typing import final, Literal, NamedTuple, NoReturn, SupportsIndex, TYPE_CHECKING
 
 import equinox as eqx
 import numpy as np
@@ -45,7 +45,11 @@ from ._certification import _ComputedSurfaceAcceptance
 
 
 if TYPE_CHECKING:
+    from ..discretization import CellMesh
+    from ..geometry._meshing_domain import MeshingDomain
     from ..geometry.brep._model import BRepGeometry
+    from ._association import GeometryAssociation
+    from .providers._native_cad_volume import _BRepRowResolver
 
 
 # CAD complexes whose incidence and surface proofs this process's constructor
@@ -460,67 +464,19 @@ class _ValidatedCadSurface:
         return self.proofs
 
 
-def _cad_segment_incidence(
+def _reprove_cad_plc_surface_receipts(
     surface: SurfaceSourceCharts,
     fidelity_tolerance: float,
     maximum_normal_deviation: float | None,
     embedding: GlobalEmbeddingCertificate,
     fidelity: SourceFidelityCertificate,
-    vertex_rows: np.ndarray,
-    segment_edge_ids: np.ndarray,
-    polygon_cell_ids: np.ndarray,
-    points: np.ndarray,
-    loops: tuple[np.ndarray, ...],
-    polygon_facets: np.ndarray,
-    segments: np.ndarray,
-    vertex_ids: tuple[str, ...],
-    vertex_paths: tuple[tuple[str, ...], ...],
-    facet_ids: tuple[str, ...],
-    facet_paths: tuple[tuple[str, ...], ...],
-    facet_regions: np.ndarray,
-    region_ids: tuple[str, ...],
-    region_paths: tuple[tuple[str, ...], ...],
-    segment_ids: tuple[str, ...],
-    segment_paths: tuple[tuple[str, ...], ...],
     validated_surface: _ValidatedCadSurface | None,
     computed_surface: _ComputedSurfaceAcceptance | None,
     /,
-) -> tuple[frozenset[int], GlobalEmbeddingCertificate, SourceFidelityCertificate]:
-    """Replay exact CAD surface and source incidence before joining occurrences."""
-    from ..geometry._meshing_domain import PatchCurveUse
-    from ..geometry._surface_source_support import validate_cad_curve_ancestry
-    from ._association import _ordered_vertices
+) -> tuple[GlobalEmbeddingCertificate, SourceFidelityCertificate]:
+    """Authenticate exact embedding and re-adopt the retained certified fidelity bounds."""
     from ._model_codec import _register_model_archive_types, _same_model_content
-    from .providers._native_cad_volume import (
-        _association_for,
-        _association_row_map,
-        _BRepRowResolver,
-        _exact_surface_points,
-    )
 
-    if not isinstance(surface, SurfaceSourceCharts):
-        raise TypeError("CAD PLC incidence requires canonical SurfaceSourceCharts.")
-    surface.require_current()
-    domain = surface.domain
-    domain.require_current(domain.source_id, domain.source_revision)
-    if domain.brep_authority is None:
-        raise ValueError("CAD PLC incidence requires B-Rep authority.")
-    expected_regions = tuple(
-        domain.entity_id(3, row) for row in range(len(domain.regions))
-    )
-    if region_ids != expected_regions or region_paths != domain.region_source_occurrences:
-        raise ValueError("CAD PLC regions differ from authoritative solid occurrences.")
-    expected_sides = np.full((len(domain.patches), 2), -1, dtype=np.int64)
-    for region_row, region in enumerate(domain.regions):
-        for patch, sign in region.boundary:
-            side = 1 if sign > 0 else 0
-            if expected_sides[patch, side] >= 0:
-                raise ValueError("CAD source patch has ambiguous region-side incidence.")
-            expected_sides[patch, side] = region_row
-    if not np.array_equal(facet_regions, expected_sides):
-        raise ValueError(
-            "CAD PLC facet regions differ from authoritative oriented incidence."
-        )
     if not isinstance(embedding, GlobalEmbeddingCertificate) or not isinstance(
         fidelity, SourceFidelityCertificate
     ):
@@ -567,6 +523,153 @@ def _cad_segment_incidence(
         tolerance=fidelity_tolerance,
         maximum_normal_deviation=maximum_normal_deviation,
         witness=surface.chart_witness,
+    )
+    return fresh_embedding, fresh_fidelity
+
+
+def _require_cad_plc_curve_use(
+    mesh: CellMesh,
+    domain: MeshingDomain,
+    resolve: _BRepRowResolver,
+    edge_assoc: GeometryAssociation,
+    loops: tuple[np.ndarray, ...],
+    polygon_facets: np.ndarray,
+    segment_edge_ids: np.ndarray,
+    segments: np.ndarray,
+    vertex_rows: np.ndarray,
+    vertex_ids: tuple[str, ...],
+    segment_ids: tuple[str, ...],
+    segment_paths: tuple[tuple[str, ...], ...],
+    /,
+) -> None:
+    """Require the directed CAD edge identity and each actual incident patch use."""
+    from ..geometry._meshing_domain import PatchCurveUse
+    from ._association import _ordered_vertices
+    from .providers._native_cad_volume import _association_row_map
+
+    edge_vertices = _ordered_vertices(mesh, 1)
+    if edge_vertices is None:
+        raise ValueError("CAD surface must retain exact edge incidence.")
+    edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
+    edge_lookup = {int(identifier): row for row, identifier in enumerate(edge_ids)}
+    edge_assoc_rows = _association_row_map(edge_assoc)
+    boundary: dict[tuple[int, int], set[int]] = {}
+    for loop, facet in zip(loops, polygon_facets, strict=True):
+        for index, first in enumerate(loop):
+            second = int(loop[(index + 1) % len(loop)])
+            boundary.setdefault(
+                (min(int(first), second), max(int(first), second)), set()
+            ).add(int(facet))
+    for row, identifier in enumerate(segment_edge_ids):
+        try:
+            assoc_row = edge_assoc_rows[identifier]
+            edge = edge_vertices[edge_lookup[identifier]]
+        except KeyError as exc:
+            raise ValueError("CAD PLC segment lacks its certified surface edge.") from exc
+        dim = int(np.asarray(edge_assoc.source_dimensions)[assoc_row])
+        index = int(np.asarray(edge_assoc.source_indices)[assoc_row])
+        path = edge_assoc.source_occurrence_paths[assoc_row]
+        curve, key, brep_key = resolve(dim, index, path)
+        orientation = int(np.asarray(edge_assoc.orientations)[assoc_row])
+        mapped = tuple(vertex_rows[int(vertex)] for vertex in edge)
+        if orientation == -1:
+            mapped = mapped[::-1]
+        identity = canonical_fingerprint(
+            {
+                "kind": "cad-plc-source-segment",
+                "source_curve": key,
+                "occurrence_path": path,
+                "oriented_source_vertices": (
+                    vertex_ids[mapped[0]],
+                    vertex_ids[mapped[1]],
+                ),
+            }
+        )
+        if (
+            dim != 1
+            or orientation not in (-1, 1)
+            or edge_assoc.source_entity_ids[assoc_row] != brep_key
+            or tuple(int(value) for value in segments[row]) != mapped
+            or (segment_ids[row], segment_paths[row]) != (identity, path)
+        ):
+            raise ValueError("CAD PLC segment differs from certified curve incidence.")
+        for patch in boundary.get(tuple(sorted(mapped)), ()):
+            if not any(
+                isinstance(use, PatchCurveUse) and use.curve == curve
+                for loop in domain.patches[patch].loops
+                for use in loop
+            ):
+                raise ValueError(
+                    "CAD segment is not an authored use of each incident patch."
+                )
+
+
+def _cad_segment_incidence(
+    surface: SurfaceSourceCharts,
+    fidelity_tolerance: float,
+    maximum_normal_deviation: float | None,
+    embedding: GlobalEmbeddingCertificate,
+    fidelity: SourceFidelityCertificate,
+    vertex_rows: np.ndarray,
+    segment_edge_ids: np.ndarray,
+    polygon_cell_ids: np.ndarray,
+    points: np.ndarray,
+    loops: tuple[np.ndarray, ...],
+    polygon_facets: np.ndarray,
+    segments: np.ndarray,
+    vertex_ids: tuple[str, ...],
+    vertex_paths: tuple[tuple[str, ...], ...],
+    facet_ids: tuple[str, ...],
+    facet_paths: tuple[tuple[str, ...], ...],
+    facet_regions: np.ndarray,
+    region_ids: tuple[str, ...],
+    region_paths: tuple[tuple[str, ...], ...],
+    segment_ids: tuple[str, ...],
+    segment_paths: tuple[tuple[str, ...], ...],
+    validated_surface: _ValidatedCadSurface | None,
+    computed_surface: _ComputedSurfaceAcceptance | None,
+    /,
+) -> tuple[frozenset[int], GlobalEmbeddingCertificate, SourceFidelityCertificate]:
+    """Replay exact CAD surface and source incidence before joining occurrences."""
+    from ..geometry._surface_source_support import validate_cad_curve_ancestry
+    from .providers._native_cad_volume import (
+        _association_for,
+        _association_row_map,
+        _BRepRowResolver,
+        _exact_surface_points,
+    )
+
+    if not isinstance(surface, SurfaceSourceCharts):
+        raise TypeError("CAD PLC incidence requires canonical SurfaceSourceCharts.")
+    surface.require_current()
+    domain = surface.domain
+    domain.require_current(domain.source_id, domain.source_revision)
+    if domain.brep_authority is None:
+        raise ValueError("CAD PLC incidence requires B-Rep authority.")
+    expected_regions = tuple(
+        domain.entity_id(3, row) for row in range(len(domain.regions))
+    )
+    if region_ids != expected_regions or region_paths != domain.region_source_occurrences:
+        raise ValueError("CAD PLC regions differ from authoritative solid occurrences.")
+    expected_sides = np.full((len(domain.patches), 2), -1, dtype=np.int64)
+    for region_row, region in enumerate(domain.regions):
+        for patch, sign in region.boundary:
+            side = 1 if sign > 0 else 0
+            if expected_sides[patch, side] >= 0:
+                raise ValueError("CAD source patch has ambiguous region-side incidence.")
+            expected_sides[patch, side] = region_row
+    if not np.array_equal(facet_regions, expected_sides):
+        raise ValueError(
+            "CAD PLC facet regions differ from authoritative oriented incidence."
+        )
+    fresh_embedding, fresh_fidelity = _reprove_cad_plc_surface_receipts(
+        surface,
+        fidelity_tolerance,
+        maximum_normal_deviation,
+        embedding,
+        fidelity,
+        validated_surface,
+        computed_surface,
     )
     curve_ancestry = validate_cad_curve_ancestry(surface, fidelity_tolerance)
     if set(int(value) for value in segment_edge_ids) != set(curve_ancestry):
@@ -669,61 +772,20 @@ def _cad_segment_incidence(
             or tuple(int(value) for value in loops[polygon]) != mapped
         ):
             raise ValueError("CAD PLC polygon differs from certified face incidence.")
-    edge_vertices = _ordered_vertices(mesh, 1)
-    if edge_vertices is None:
-        raise ValueError("CAD surface must retain exact edge incidence.")
-    edge_ids = np.asarray(mesh.entity_set(1).entity_ids, dtype=np.int64)
-    edge_lookup = {int(identifier): row for row, identifier in enumerate(edge_ids)}
-    edge_assoc_rows = _association_row_map(edge_assoc)
-    boundary: dict[tuple[int, int], set[int]] = {}
-    for loop, facet in zip(loops, polygon_facets, strict=True):
-        for index, first in enumerate(loop):
-            second = int(loop[(index + 1) % len(loop)])
-            boundary.setdefault(
-                (min(int(first), second), max(int(first), second)), set()
-            ).add(int(facet))
-    for row, identifier in enumerate(segment_edge_ids):
-        try:
-            assoc_row = edge_assoc_rows[identifier]
-            edge = edge_vertices[edge_lookup[identifier]]
-        except KeyError as exc:
-            raise ValueError("CAD PLC segment lacks its certified surface edge.") from exc
-        dim = int(np.asarray(edge_assoc.source_dimensions)[assoc_row])
-        index = int(np.asarray(edge_assoc.source_indices)[assoc_row])
-        path = edge_assoc.source_occurrence_paths[assoc_row]
-        curve, key, brep_key = resolve(dim, index, path)
-        orientation = int(np.asarray(edge_assoc.orientations)[assoc_row])
-        mapped = tuple(vertex_rows[int(vertex)] for vertex in edge)
-        if orientation == -1:
-            mapped = mapped[::-1]
-        identity = canonical_fingerprint(
-            {
-                "kind": "cad-plc-source-segment",
-                "source_curve": key,
-                "occurrence_path": path,
-                "oriented_source_vertices": (
-                    vertex_ids[mapped[0]],
-                    vertex_ids[mapped[1]],
-                ),
-            }
-        )
-        if (
-            dim != 1
-            or orientation not in (-1, 1)
-            or edge_assoc.source_entity_ids[assoc_row] != brep_key
-            or tuple(int(value) for value in segments[row]) != mapped
-            or (segment_ids[row], segment_paths[row]) != (identity, path)
-        ):
-            raise ValueError("CAD PLC segment differs from certified curve incidence.")
-        for patch in boundary.get(tuple(sorted(mapped)), ()):
-            if not any(
-                isinstance(use, PatchCurveUse) and use.curve == curve
-                for loop in domain.patches[patch].loops
-                for use in loop
-            ):
-                raise ValueError(
-                    "CAD segment is not an authored use of each incident patch."
-                )
+    _require_cad_plc_curve_use(
+        mesh,
+        domain,
+        resolve,
+        edge_assoc,
+        loops,
+        polygon_facets,
+        segment_edge_ids,
+        segments,
+        vertex_rows,
+        vertex_ids,
+        segment_ids,
+        segment_paths,
+    )
     return frozenset(range(len(segments))), fresh_embedding, fresh_fidelity
 
 
@@ -807,6 +869,300 @@ def _declared_facet_planes(
     if not np.all(np.isfinite(tolerances)) or np.any(tolerances < 0.0):
         raise ValueError("facet_plane_tolerances must be finite and nonnegative.")
     return planes, tolerances
+
+
+class _PlcIncidenceBanks(NamedTuple):
+    """Normalized source topology, occurrence and stable entity banks before CAD reproof."""
+
+    points: np.ndarray
+    offsets: np.ndarray
+    flat: np.ndarray
+    owners: np.ndarray
+    incidence: np.ndarray
+    curves: np.ndarray
+    loops: tuple[np.ndarray, ...]
+    region_names: tuple[str, ...]
+    policy: PlcBoundaryPolicy
+    planes: np.ndarray | None
+    plane_tolerances: np.ndarray | None
+    vertex_paths: tuple[tuple[str, ...], ...]
+    facet_paths: tuple[tuple[str, ...], ...]
+    segment_paths: tuple[tuple[str, ...], ...]
+    region_paths: tuple[tuple[str, ...], ...]
+    vertex_names: tuple[str, ...]
+    facet_names: tuple[str, ...]
+    segment_names: tuple[str, ...]
+    vertex_entities: tuple[int, ...]
+    facet_entities: tuple[int, ...]
+    segment_entities: tuple[int, ...]
+    region_entities: tuple[int, ...]
+
+
+def _normalize_plc_incidence_banks(
+    vertices: ConvertibleToArray,
+    polygons: Sequence[ConvertibleToArray] | np.ndarray,
+    polygon_facets: ConvertibleToArray,
+    facet_regions: ConvertibleToArray,
+    region_ids: tuple[str, ...],
+    segments: ConvertibleToArray | None,
+    vertex_ids: tuple[str, ...],
+    vertex_occurrence_paths: tuple[tuple[str, ...], ...],
+    facet_ids: tuple[str, ...],
+    facet_occurrence_paths: tuple[tuple[str, ...], ...],
+    segment_ids: tuple[str, ...],
+    segment_occurrence_paths: tuple[tuple[str, ...], ...],
+    region_occurrence_paths: tuple[tuple[str, ...], ...],
+    boundary: PlcBoundaryPolicy,
+    geometry: CellGeometrySpec | None,
+    facet_planes: ConvertibleToArray | None,
+    facet_plane_tolerances: ConvertibleToArray | None,
+    /,
+) -> _PlcIncidenceBanks:
+    """Normalize bounded source topology, then bind names and occurrence-qualified numerical IDs."""
+    if isinstance(polygons, np.ndarray) and polygons.ndim != 2:
+        raise TypeError("polygons must be a sequence of one-dimensional index loops.")
+    loops = tuple(_integer_array(loop, "polygons") for loop in polygons)
+    if not loops:
+        raise ValueError("polygons must contain at least one oriented loop.")
+    if any(loop.ndim != 1 or loop.shape[0] < 3 for loop in loops):
+        raise ValueError(
+            "Every polygon loop must be one-dimensional with at least three vertices."
+        )
+    total_loop_vertices = sum(loop.shape[0] for loop in loops)
+    if total_loop_vertices > np.iinfo(np.int64).max:
+        raise OverflowError("The packed polygon incidence extent exceeds int64.")
+
+    scope = Scope()
+    points = parse(
+        np.array(vertices, dtype=np.float64, copy=True, order="C"),
+        HostFloat64[PlcVertexDim, Literal[3]],
+        "vertices",
+        scope=scope,
+    )
+    offsets_raw = np.empty((len(loops) + 1,), dtype=np.int64)
+    offsets_raw[0] = 0
+    for row, loop in enumerate(loops, start=1):
+        offsets_raw[row] = offsets_raw[row - 1] + loop.shape[0]
+    offsets = parse(
+        offsets_raw,
+        HostInt64[PlcPolygonOffsetDim],
+        "polygon_offsets",
+        scope=scope,
+    )
+    flat = parse(
+        np.concatenate(loops),
+        HostInt64[PlcLoopDim],
+        "polygon_vertices",
+        scope=scope,
+    )
+    owners = parse(
+        _integer_array(polygon_facets, "polygon_facets"),
+        HostInt64[PlcPolygonDim],
+        "polygon_facets",
+        scope=scope,
+    )
+    incidence = parse(
+        _integer_array(facet_regions, "facet_regions"),
+        HostInt64[PlcFacetDim, Literal[2]],
+        "facet_regions",
+        scope=scope,
+    )
+    curves = parse(
+        np.zeros((0, 2), dtype=np.int64)
+        if segments is None
+        else _integer_array(segments, "segments"),
+        HostInt64[PlcSegmentDim, Literal[2]],
+        "segments",
+        scope=scope,
+    )
+    region_names = tuple(
+        normalized_identifier(identifier, "region_id") for identifier in region_ids
+    )
+    if not region_names:
+        raise ValueError("region_ids must contain at least one authored source region.")
+    policy = parse(boundary, PlcBoundaryPolicy, "boundary")
+
+    if owners.shape[0] != len(loops):
+        raise ValueError("polygon_facets must name one facet for each polygon loop.")
+    if not np.all(np.isfinite(points)):
+        raise ValueError("vertices must contain only finite coordinates.")
+    vertex_count = points.shape[0]
+    if np.any((flat < 0) | (flat >= vertex_count)) or np.any(
+        (curves < 0) | (curves >= vertex_count)
+    ):
+        raise ValueError("Polygon and segment incidence must index declared vertices.")
+    facet_count = incidence.shape[0]
+    if np.any((owners < 0) | (owners >= facet_count)):
+        raise ValueError("polygon_facets must index declared facets.")
+    if np.setdiff1d(np.arange(facet_count), owners).size:
+        raise ValueError("Every declared facet must own at least one polygon.")
+    if np.any((incidence < -1) | (incidence >= len(region_names))) or np.any(
+        np.all(incidence < 0, axis=1)
+    ):
+        raise ValueError(
+            "Each facet must separate at least one declared region from a region or void."
+        )
+    if np.setdiff1d(np.arange(len(region_names)), incidence).size:
+        raise ValueError("Every declared region must occur in the facet incidence table.")
+    if geometry is not None and geometry.coordinates.shape != points.shape:
+        raise ValueError("geometry must bind one source coordinate row per PLC vertex.")
+    planes, plane_tolerances = _declared_facet_planes(
+        facet_planes, facet_plane_tolerances, scope
+    )
+    vertex_paths = _occurrence_path_bank(
+        vertex_occurrence_paths, vertex_count, "vertex_occurrence_paths"
+    )
+    facet_paths = _occurrence_path_bank(
+        facet_occurrence_paths, facet_count, "facet_occurrence_paths"
+    )
+    segment_paths = _occurrence_path_bank(
+        segment_occurrence_paths, curves.shape[0], "segment_occurrence_paths"
+    )
+    region_paths = _occurrence_path_bank(
+        region_occurrence_paths, len(region_names), "region_occurrence_paths"
+    )
+    if len(set(zip(region_names, region_paths, strict=True))) != len(region_names):
+        raise ValueError(
+            "Region IDs and occurrence paths must uniquely identify each source region."
+        )
+    vertex_names = _identifier_bank(vertex_ids, vertex_paths, vertex_count, "vertex_ids")
+    facet_names = _identifier_bank(facet_ids, facet_paths, facet_count, "facet_ids")
+    segment_names = _identifier_bank(
+        segment_ids, segment_paths, curves.shape[0], "segment_ids"
+    )
+    vertex_entities = _numeric_entity_ids("plc-vertex", vertex_names, vertex_paths)
+    facet_entities = _numeric_entity_ids("plc-facet", facet_names, facet_paths)
+    segment_entities = _numeric_entity_ids("plc-segment", segment_names, segment_paths)
+    region_entities = _numeric_entity_ids("plc-region", region_names, region_paths)
+    return _PlcIncidenceBanks(
+        points,
+        offsets,
+        flat,
+        owners,
+        incidence,
+        curves,
+        loops,
+        region_names,
+        policy,
+        planes,
+        plane_tolerances,
+        vertex_paths,
+        facet_paths,
+        segment_paths,
+        region_paths,
+        vertex_names,
+        facet_names,
+        segment_names,
+        vertex_entities,
+        facet_entities,
+        segment_entities,
+        region_entities,
+    )
+
+
+def _normalize_plc_cad_proofs(
+    cad_source_charts: SurfaceSourceCharts | None,
+    cad_embedding: GlobalEmbeddingCertificate | None,
+    cad_fidelity: SourceFidelityCertificate | None,
+    cad_fidelity_tolerance: float | None,
+    cad_maximum_normal_deviation: float | None,
+    cad_vertex_rows: ConvertibleToArray | None,
+    cad_segment_edge_ids: ConvertibleToArray | None,
+    cad_polygon_cell_ids: ConvertibleToArray | None,
+    banks: _PlcIncidenceBanks,
+    _validated_cad_surface: _ValidatedCadSurface | None,
+    _computed_surface: _ComputedSurfaceAcceptance | None,
+    /,
+) -> tuple[
+    frozenset[int],
+    GlobalEmbeddingCertificate | None,
+    SourceFidelityCertificate | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    np.ndarray | None,
+]:
+    """Require complete CAD proof operands and replay frozen incidence before PLC publication."""
+    cad_values = (
+        cad_source_charts,
+        cad_fidelity_tolerance,
+        cad_embedding,
+        cad_fidelity,
+        cad_vertex_rows,
+        cad_segment_edge_ids,
+        cad_polygon_cell_ids,
+    )
+    if any(value is not None for value in cad_values) and any(
+        value is None for value in cad_values
+    ):
+        raise ValueError("CAD PLC incidence evidence must be supplied together.")
+    if cad_source_charts is None and cad_maximum_normal_deviation is not None:
+        raise ValueError("CAD normal tolerance requires source charts.")
+    verified_segments: frozenset[int] = frozenset()
+    normalized_vertex_rows: np.ndarray | None = None
+    normalized_segment_edge_ids: np.ndarray | None = None
+    normalized_polygon_cell_ids: np.ndarray | None = None
+    if cad_source_charts is not None:
+        if (
+            cad_fidelity_tolerance is None
+            or cad_vertex_rows is None
+            or cad_embedding is None
+            or cad_fidelity is None
+            or cad_segment_edge_ids is None
+            or cad_polygon_cell_ids is None
+        ):
+            raise RuntimeError(
+                "CAD-sourced PLC requires complete CAD fidelity and chart metadata."
+            )
+        normalized_vertex_rows = _integer_array(cad_vertex_rows, "cad_vertex_rows").copy()
+        normalized_segment_edge_ids = _integer_array(
+            cad_segment_edge_ids, "cad_segment_edge_ids"
+        ).copy()
+        normalized_polygon_cell_ids = _integer_array(
+            cad_polygon_cell_ids, "cad_polygon_cell_ids"
+        ).copy()
+        for values in (
+            normalized_vertex_rows,
+            normalized_segment_edge_ids,
+            normalized_polygon_cell_ids,
+        ):
+            if values.ndim != 1 or np.any(values < 0):
+                raise ValueError(
+                    "CAD PLC incidence maps must be non-negative integer vectors."
+                )
+            values.setflags(write=False)
+        verified_segments, cad_embedding, cad_fidelity = _cad_segment_incidence(
+            cad_source_charts,
+            cad_fidelity_tolerance,
+            cad_maximum_normal_deviation,
+            cad_embedding,
+            cad_fidelity,
+            normalized_vertex_rows,
+            normalized_segment_edge_ids,
+            normalized_polygon_cell_ids,
+            banks.points,
+            banks.loops,
+            banks.owners,
+            banks.curves,
+            banks.vertex_names,
+            banks.vertex_paths,
+            banks.facet_names,
+            banks.facet_paths,
+            banks.incidence,
+            banks.region_names,
+            banks.region_paths,
+            banks.segment_names,
+            banks.segment_paths,
+            _validated_cad_surface,
+            _computed_surface,
+        )
+    return (
+        verified_segments,
+        cad_embedding,
+        cad_fidelity,
+        normalized_vertex_rows,
+        normalized_segment_edge_ids,
+        normalized_polygon_cell_ids,
+    )
 
 
 @final
@@ -918,208 +1274,69 @@ class PiecewiseLinearComplex(AbstractPiecewiseLinearComplex):
         _validated_cad_surface: _ValidatedCadSurface | None = None,
         _computed_surface: _ComputedSurfaceAcceptance | None = None,
     ) -> None:
-        if isinstance(polygons, np.ndarray) and polygons.ndim != 2:
-            raise TypeError("polygons must be a sequence of one-dimensional index loops.")
-        loops = tuple(_integer_array(loop, "polygons") for loop in polygons)
-        if not loops:
-            raise ValueError("polygons must contain at least one oriented loop.")
-        if any(loop.ndim != 1 or loop.shape[0] < 3 for loop in loops):
-            raise ValueError(
-                "Every polygon loop must be one-dimensional with at least three vertices."
-            )
-        total_loop_vertices = sum(loop.shape[0] for loop in loops)
-        if total_loop_vertices > np.iinfo(np.int64).max:
-            raise OverflowError("The packed polygon incidence extent exceeds int64.")
-
-        scope = Scope()
-        points = parse(
-            np.array(vertices, dtype=np.float64, copy=True, order="C"),
-            HostFloat64[PlcVertexDim, Literal[3]],
-            "vertices",
-            scope=scope,
+        banks = _normalize_plc_incidence_banks(
+            vertices,
+            polygons,
+            polygon_facets,
+            facet_regions,
+            region_ids,
+            segments,
+            vertex_ids,
+            vertex_occurrence_paths,
+            facet_ids,
+            facet_occurrence_paths,
+            segment_ids,
+            segment_occurrence_paths,
+            region_occurrence_paths,
+            boundary,
+            geometry,
+            facet_planes,
+            facet_plane_tolerances,
         )
-        offsets_raw = np.empty((len(loops) + 1,), dtype=np.int64)
-        offsets_raw[0] = 0
-        for row, loop in enumerate(loops, start=1):
-            offsets_raw[row] = offsets_raw[row - 1] + loop.shape[0]
-        offsets = parse(
-            offsets_raw,
-            HostInt64[PlcPolygonOffsetDim],
-            "polygon_offsets",
-            scope=scope,
-        )
-        flat = parse(
-            np.concatenate(loops),
-            HostInt64[PlcLoopDim],
-            "polygon_vertices",
-            scope=scope,
-        )
-        owners = parse(
-            _integer_array(polygon_facets, "polygon_facets"),
-            HostInt64[PlcPolygonDim],
-            "polygon_facets",
-            scope=scope,
-        )
-        incidence = parse(
-            _integer_array(facet_regions, "facet_regions"),
-            HostInt64[PlcFacetDim, Literal[2]],
-            "facet_regions",
-            scope=scope,
-        )
-        curves = parse(
-            np.zeros((0, 2), dtype=np.int64)
-            if segments is None
-            else _integer_array(segments, "segments"),
-            HostInt64[PlcSegmentDim, Literal[2]],
-            "segments",
-            scope=scope,
-        )
-        region_names = tuple(
-            normalized_identifier(identifier, "region_id") for identifier in region_ids
-        )
-        if not region_names:
-            raise ValueError(
-                "region_ids must contain at least one authored source region."
-            )
-        policy = parse(boundary, PlcBoundaryPolicy, "boundary")
-
-        if owners.shape[0] != len(loops):
-            raise ValueError("polygon_facets must name one facet for each polygon loop.")
-        if not np.all(np.isfinite(points)):
-            raise ValueError("vertices must contain only finite coordinates.")
-        vertex_count = points.shape[0]
-        if np.any((flat < 0) | (flat >= vertex_count)) or np.any(
-            (curves < 0) | (curves >= vertex_count)
-        ):
-            raise ValueError(
-                "Polygon and segment incidence must index declared vertices."
-            )
-        facet_count = incidence.shape[0]
-        if np.any((owners < 0) | (owners >= facet_count)):
-            raise ValueError("polygon_facets must index declared facets.")
-        if np.setdiff1d(np.arange(facet_count), owners).size:
-            raise ValueError("Every declared facet must own at least one polygon.")
-        if np.any((incidence < -1) | (incidence >= len(region_names))) or np.any(
-            np.all(incidence < 0, axis=1)
-        ):
-            raise ValueError(
-                "Each facet must separate at least one declared region from a region or void."
-            )
-        if np.setdiff1d(np.arange(len(region_names)), incidence).size:
-            raise ValueError(
-                "Every declared region must occur in the facet incidence table."
-            )
-        if geometry is not None and geometry.coordinates.shape != points.shape:
-            raise ValueError(
-                "geometry must bind one source coordinate row per PLC vertex."
-            )
-        planes, plane_tolerances = _declared_facet_planes(
-            facet_planes, facet_plane_tolerances, scope
-        )
-        vertex_paths = _occurrence_path_bank(
-            vertex_occurrence_paths, vertex_count, "vertex_occurrence_paths"
-        )
-        facet_paths = _occurrence_path_bank(
-            facet_occurrence_paths, facet_count, "facet_occurrence_paths"
-        )
-        segment_paths = _occurrence_path_bank(
-            segment_occurrence_paths, curves.shape[0], "segment_occurrence_paths"
-        )
-        region_paths = _occurrence_path_bank(
-            region_occurrence_paths, len(region_names), "region_occurrence_paths"
-        )
-        if len(set(zip(region_names, region_paths, strict=True))) != len(region_names):
-            raise ValueError(
-                "Region IDs and occurrence paths must uniquely identify each source region."
-            )
-        vertex_names = _identifier_bank(
-            vertex_ids, vertex_paths, vertex_count, "vertex_ids"
-        )
-        facet_names = _identifier_bank(facet_ids, facet_paths, facet_count, "facet_ids")
-        segment_names = _identifier_bank(
-            segment_ids, segment_paths, curves.shape[0], "segment_ids"
-        )
-        vertex_entities = _numeric_entity_ids("plc-vertex", vertex_names, vertex_paths)
-        facet_entities = _numeric_entity_ids("plc-facet", facet_names, facet_paths)
-        segment_entities = _numeric_entity_ids(
-            "plc-segment", segment_names, segment_paths
-        )
-        region_entities = _numeric_entity_ids("plc-region", region_names, region_paths)
-        cad_values = (
-            cad_source_charts,
-            cad_fidelity_tolerance,
+        (
+            points,
+            offsets,
+            flat,
+            owners,
+            incidence,
+            curves,
+            loops,
+            region_names,
+            policy,
+            planes,
+            plane_tolerances,
+            vertex_paths,
+            facet_paths,
+            segment_paths,
+            region_paths,
+            vertex_names,
+            facet_names,
+            segment_names,
+            vertex_entities,
+            facet_entities,
+            segment_entities,
+            region_entities,
+        ) = banks
+        (
+            verified_segments,
             cad_embedding,
             cad_fidelity,
+            normalized_vertex_rows,
+            normalized_segment_edge_ids,
+            normalized_polygon_cell_ids,
+        ) = _normalize_plc_cad_proofs(
+            cad_source_charts,
+            cad_embedding,
+            cad_fidelity,
+            cad_fidelity_tolerance,
+            cad_maximum_normal_deviation,
             cad_vertex_rows,
             cad_segment_edge_ids,
             cad_polygon_cell_ids,
+            banks,
+            _validated_cad_surface,
+            _computed_surface,
         )
-        if any(value is not None for value in cad_values) and any(
-            value is None for value in cad_values
-        ):
-            raise ValueError("CAD PLC incidence evidence must be supplied together.")
-        if cad_source_charts is None and cad_maximum_normal_deviation is not None:
-            raise ValueError("CAD normal tolerance requires source charts.")
-        verified_segments: frozenset[int] = frozenset()
-        normalized_vertex_rows: np.ndarray | None = None
-        normalized_segment_edge_ids: np.ndarray | None = None
-        normalized_polygon_cell_ids: np.ndarray | None = None
-        if cad_source_charts is not None:
-            if (
-                cad_fidelity_tolerance is None
-                or cad_vertex_rows is None
-                or cad_embedding is None
-                or cad_fidelity is None
-                or cad_segment_edge_ids is None
-                or cad_polygon_cell_ids is None
-            ):
-                raise RuntimeError(
-                    "CAD-sourced PLC requires complete CAD fidelity and chart metadata."
-                )
-            normalized_vertex_rows = _integer_array(
-                cad_vertex_rows, "cad_vertex_rows"
-            ).copy()
-            normalized_segment_edge_ids = _integer_array(
-                cad_segment_edge_ids, "cad_segment_edge_ids"
-            ).copy()
-            normalized_polygon_cell_ids = _integer_array(
-                cad_polygon_cell_ids, "cad_polygon_cell_ids"
-            ).copy()
-            for values in (
-                normalized_vertex_rows,
-                normalized_segment_edge_ids,
-                normalized_polygon_cell_ids,
-            ):
-                if values.ndim != 1 or np.any(values < 0):
-                    raise ValueError(
-                        "CAD PLC incidence maps must be non-negative integer vectors."
-                    )
-                values.setflags(write=False)
-            verified_segments, cad_embedding, cad_fidelity = _cad_segment_incidence(
-                cad_source_charts,
-                cad_fidelity_tolerance,
-                cad_maximum_normal_deviation,
-                cad_embedding,
-                cad_fidelity,
-                normalized_vertex_rows,
-                normalized_segment_edge_ids,
-                normalized_polygon_cell_ids,
-                points,
-                loops,
-                owners,
-                curves,
-                vertex_names,
-                vertex_paths,
-                facet_names,
-                facet_paths,
-                incidence,
-                region_names,
-                region_paths,
-                segment_names,
-                segment_paths,
-                _validated_cad_surface,
-                _computed_surface,
-            )
         (
             plc_edge_vertices,
             plc_edge_facets,

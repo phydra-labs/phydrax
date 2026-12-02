@@ -41,7 +41,7 @@ def _indexed_geometry() -> Any:
     return geometry, hierarchy, bounds
 
 
-def test_query_scenario_1() -> None:
+def test_surfel_ray_query_rejects_permuted_bvh_slot_identity() -> None:
     geometry, _, _ = _indexed_geometry()
     permutation = jnp.asarray((1, 0, 2))
     positions = geometry.position[permutation]
@@ -67,6 +67,9 @@ def test_query_scenario_1() -> None:
             geometry,
             maximum_hits_per_ray=3,
         )
+
+
+def test_surfel_ray_query_respects_one_sided_and_parallel_geometry() -> None:
     geometry, _, bounds = _indexed_geometry()
     plan = phx.discretization.SurfelRayQueryPlan(bounds, geometry, maximum_hits_per_ray=3)
     backface = plan.query(
@@ -81,6 +84,9 @@ def test_query_scenario_1() -> None:
     )
     assert bool(parallel.evidence.successful[0])
     assert int(parallel.evidence.hit_count[0]) == 0
+
+
+def test_surfel_ray_query_orders_hits_and_reports_overflow() -> None:
     geometry, _, bounds = _indexed_geometry()
     origin = jnp.asarray(((0.0, 0.0, 2.0),))
     direction = jnp.asarray(((0.0, 0.0, -1.0),))
@@ -97,6 +103,9 @@ def test_query_scenario_1() -> None:
     assert bool(overflow.evidence.hit_overflow[0])
     assert not bool(overflow.evidence.successful[0])
     assert int(overflow.surfel_ids[0, 0]) == 10
+
+
+def test_morton_primitive_bounds_contain_items_and_children() -> None:
     geometry, hierarchy, bounds = _indexed_geometry()
     assert bool(bounds.evidence.successful)
     active_items = geometry.active_mask

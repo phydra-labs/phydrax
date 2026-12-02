@@ -19,6 +19,7 @@ from jaxtyping import PyTree
 from .._sampling import AbstractProposal
 from .._strict import StrictModule
 from ..stochastic._state_space import state_space_key, StateSpaceProblem
+from ..stochastic._state_space import StateSpaceStepContext
 from ..typing import parse, PRNGKey
 from ._particle import (
     bootstrap_particle_filter,
@@ -160,31 +161,13 @@ def conditional_particle_filter(
     num_steps = sequence.num_steps
     state_shape = problem.model.state_shape
     flat_reference = reference.reshape((case_count, num_steps + 1) + state_shape)
-    initial_cases = []
-    initial_valid = []
-    for case_index, case_id in enumerate(sequence.case_ids):
-        particles = [flat_reference[case_index, 0]]
-        validity = [jnp.asarray(True)]
-        for particle_index in range(1, count):
-            prior_key = state_space_key(
-                key, "conditional-smc-prior", case_id, 0, member=particle_index
-            )
-            complete = problem.model.prior.sample(prior_key)
-            draw = (
-                complete
-                if not case_shape
-                else complete.reshape((case_count,) + state_shape)[case_index]
-            )
-            particles.append(draw)
-            validity.append(jnp.all(jnp.isfinite(draw)))
-        initial_cases.append(jnp.stack(particles))
-        initial_valid.append(jnp.all(jnp.stack(validity)))
-    initial_particles = jnp.stack(initial_cases)
+    initial_particles, alive = _initialize_conditional_particles(
+        key, problem, flat_reference, count, case_shape, case_count, state_shape
+    )
     particles = initial_particles
     log_weights = jnp.full((case_count, count), -jnp.log(float(count)), dtype=jnp.float64)
     times = problem.initial_time.reshape((case_count,))
     cumulative = jnp.zeros((case_count,), dtype=jnp.float64)
-    alive = jnp.stack(initial_valid)
     final_status = jnp.where(
         alive, PARTICLE_FILTER_SUCCESS, PARTICLE_FILTER_NONFINITE
     ).astype(jnp.int32)
@@ -236,99 +219,21 @@ def conditional_particle_filter(
             value = flat_values[case_index, step]
             mask = flat_masks[case_index, step]
             context = problem.step_context(case_index, step)
-            zero_duration = bool(jnp.equal(start, end))
-            resampling_key = state_space_key(
-                key, "conditional-smc-resampling", case_id, step
+            ancestors, proposed, proposal_valid = _conditional_particle_proposals(
+                key,
+                problem,
+                case_id,
+                step,
+                count,
+                particles,
+                log_weights,
+                case_index,
+                flat_reference,
+                start,
+                end,
+                context,
+                use_ancestor_sampling,
             )
-            if use_ancestor_sampling:
-                reference_next = flat_reference[case_index, step + 1]
-                if zero_duration:
-                    matches = jnp.all(
-                        (particles[case_index] == reference_next).reshape((count, -1)),
-                        axis=-1,
-                    )
-                    backward_log_weights = jnp.where(
-                        matches,
-                        log_weights[case_index],
-                        -jnp.inf,
-                    )
-                else:
-                    backward_log_weights = log_weights[case_index] + jnp.stack(
-                        [
-                            problem.model.transition.log_prob(
-                                reference_next,
-                                particles[case_index, particle_index],
-                                start,
-                                end,
-                                context,
-                            )
-                            for particle_index in range(count)
-                        ]
-                    )
-                normalized_backward, _, backward_valid = normalize_log_weights(
-                    backward_log_weights
-                )
-                if not bool(backward_valid):
-                    raise FloatingPointError(
-                        "Reference transition has no valid ancestor support."
-                    )
-                ancestor_key = state_space_key(
-                    key, "conditional-smc-ancestor", case_id, step
-                )
-                conditioned_ancestor = jr.categorical(
-                    ancestor_key, normalized_backward
-                ).astype(jnp.int32)
-            else:
-                conditioned_ancestor = jnp.asarray(0, dtype=jnp.int32)
-            other_ancestors = jr.categorical(
-                resampling_key,
-                log_weights[case_index],
-                shape=(count - 1,),
-            ).astype(jnp.int32)
-            ancestors = jax.lax.stop_gradient(
-                jnp.concatenate((conditioned_ancestor[None], other_ancestors))
-            )
-            parents = particles[case_index, ancestors]
-            proposed = [flat_reference[case_index, step + 1]]
-            proposal_valid = [
-                jnp.asarray(context.input_valid)
-                & (
-                    jnp.all(proposed[0] == parents[0])
-                    if zero_duration
-                    else jnp.asarray(True)
-                )
-            ]
-            if problem.model.transition.has_log_density and not zero_duration:
-                reference_log_prob = problem.model.transition.log_prob(
-                    proposed[0], parents[0], start, end, context
-                )
-                proposal_valid[0] = jnp.isfinite(reference_log_prob)
-            for particle_index in range(1, count):
-                if zero_duration:
-                    proposed.append(parents[particle_index])
-                    proposal_valid.append(jnp.asarray(context.input_valid))
-                else:
-                    transition_key = state_space_key(
-                        key,
-                        "conditional-smc-transition",
-                        case_id,
-                        step,
-                        member=particle_index,
-                    )
-                    sample = problem.model.transition.sample(
-                        transition_key,
-                        parents[particle_index],
-                        start,
-                        end,
-                        context,
-                    )
-                    valid = jnp.all(sample.valid) & jnp.all(sample.status == 0)
-                    proposed.append(
-                        jnp.where(valid, sample.values, parents[particle_index])
-                    )
-                    proposal_valid.append(valid)
-            proposed = jnp.stack(proposed)
-            proposal_valid = jnp.stack(proposal_valid)
             observation_log_weights = jnp.stack(
                 [
                     problem.model.observation.log_prob(
@@ -422,6 +327,140 @@ def conditional_particle_filter(
     if raise_on_failure and not bool(jnp.all(result.successful)):
         raise RuntimeError("Conditional SMC failed for at least one physical case.")
     return result
+
+
+def _initialize_conditional_particles(
+    key: PRNGKey,
+    problem: StateSpaceProblem,
+    flat_reference: Array,
+    count: int,
+    case_shape: tuple[int, ...],
+    case_count: int,
+    state_shape: tuple[int, ...],
+) -> tuple[Array, Array]:
+    sequence = problem.observations
+    initial_cases = []
+    initial_valid = []
+    for case_index, case_id in enumerate(sequence.case_ids):
+        particles = [flat_reference[case_index, 0]]
+        validity = [jnp.asarray(True)]
+        for particle_index in range(1, count):
+            prior_key = state_space_key(
+                key, "conditional-smc-prior", case_id, 0, member=particle_index
+            )
+            complete = problem.model.prior.sample(prior_key)
+            draw = (
+                complete
+                if not case_shape
+                else complete.reshape((case_count,) + state_shape)[case_index]
+            )
+            particles.append(draw)
+            validity.append(jnp.all(jnp.isfinite(draw)))
+        initial_cases.append(jnp.stack(particles))
+        initial_valid.append(jnp.all(jnp.stack(validity)))
+    initial_particles = jnp.stack(initial_cases)
+    return initial_particles, jnp.stack(initial_valid)
+
+
+def _conditional_particle_proposals(
+    key: PRNGKey,
+    problem: StateSpaceProblem,
+    case_id: str,
+    step: int,
+    count: int,
+    particles: Array,
+    log_weights: Array,
+    case_index: int,
+    flat_reference: Array,
+    start: Array,
+    end: Array,
+    context: StateSpaceStepContext,
+    use_ancestor_sampling: bool,
+) -> tuple[Array, Array, Array]:
+    zero_duration = bool(jnp.equal(start, end))
+    resampling_key = state_space_key(key, "conditional-smc-resampling", case_id, step)
+    if use_ancestor_sampling:
+        reference_next = flat_reference[case_index, step + 1]
+        if zero_duration:
+            matches = jnp.all(
+                (particles[case_index] == reference_next).reshape((count, -1)),
+                axis=-1,
+            )
+            backward_log_weights = jnp.where(
+                matches,
+                log_weights[case_index],
+                -jnp.inf,
+            )
+        else:
+            backward_log_weights = log_weights[case_index] + jnp.stack(
+                [
+                    problem.model.transition.log_prob(
+                        reference_next,
+                        particles[case_index, particle_index],
+                        start,
+                        end,
+                        context,
+                    )
+                    for particle_index in range(count)
+                ]
+            )
+        normalized_backward, _, backward_valid = normalize_log_weights(
+            backward_log_weights
+        )
+        if not bool(backward_valid):
+            raise FloatingPointError(
+                "Reference transition has no valid ancestor support."
+            )
+        ancestor_key = state_space_key(key, "conditional-smc-ancestor", case_id, step)
+        conditioned_ancestor = jr.categorical(ancestor_key, normalized_backward).astype(
+            jnp.int32
+        )
+    else:
+        conditioned_ancestor = jnp.asarray(0, dtype=jnp.int32)
+    other_ancestors = jr.categorical(
+        resampling_key,
+        log_weights[case_index],
+        shape=(count - 1,),
+    ).astype(jnp.int32)
+    ancestors = jax.lax.stop_gradient(
+        jnp.concatenate((conditioned_ancestor[None], other_ancestors))
+    )
+    parents = particles[case_index, ancestors]
+    proposed = [flat_reference[case_index, step + 1]]
+    proposal_valid = [
+        jnp.asarray(context.input_valid)
+        & (jnp.all(proposed[0] == parents[0]) if zero_duration else jnp.asarray(True))
+    ]
+    if problem.model.transition.has_log_density and not zero_duration:
+        reference_log_prob = problem.model.transition.log_prob(
+            proposed[0], parents[0], start, end, context
+        )
+        proposal_valid[0] = jnp.isfinite(reference_log_prob)
+    for particle_index in range(1, count):
+        if zero_duration:
+            proposed.append(parents[particle_index])
+            proposal_valid.append(jnp.asarray(context.input_valid))
+        else:
+            transition_key = state_space_key(
+                key,
+                "conditional-smc-transition",
+                case_id,
+                step,
+                member=particle_index,
+            )
+            sample = problem.model.transition.sample(
+                transition_key,
+                parents[particle_index],
+                start,
+                end,
+                context,
+            )
+            valid = jnp.all(sample.valid) & jnp.all(sample.status == 0)
+            proposed.append(jnp.where(valid, sample.values, parents[particle_index]))
+            proposal_valid.append(valid)
+    proposed = jnp.stack(proposed)
+    proposal_valid = jnp.stack(proposal_valid)
+    return ancestors, proposed, proposal_valid
 
 
 def sample_conditional_particle_path(

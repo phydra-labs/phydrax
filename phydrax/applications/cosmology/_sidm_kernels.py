@@ -482,7 +482,101 @@ class TwoBodyDifferentialKernelPlan(StrictModule, NonTrainableState):
         speed_unit_ = str(speed_unit).strip()
         cross_section_unit_ = str(cross_section_unit).strip()
         same_species = first_species.species_plan_id == second_species.species_plan_id
+        convention, screening, moments = self._admit_differential_grid(
+            speeds,
+            mu,
+            values,
+            phi,
+            same_species,
+            identical_particle_convention,
+            screening_convention,
+            minimum_angle,
+            tolerance,
+            speed_unit_,
+            cross_section_unit_,
+            unbounded_speed,
+            isotropic_specialization,
+        )
 
+        speed_array = jax.lax.stop_gradient(jnp.asarray(speeds))
+        cosine_array = jax.lax.stop_gradient(jnp.asarray(mu, dtype=speed_array.dtype))
+        value_array = jax.lax.stop_gradient(jnp.asarray(values, dtype=speed_array.dtype))
+        azimuth_array = (
+            None
+            if phi is None
+            else jax.lax.stop_gradient(jnp.asarray(phi, dtype=speed_array.dtype))
+        )
+        moment_array = jax.lax.stop_gradient(
+            jnp.asarray(moments, dtype=speed_array.dtype)
+        )
+        self.first_species = first_species
+        self.second_species = second_species
+        self.relative_speeds = speed_array
+        self.cosines = cosine_array
+        self.differential_cross_section = value_array
+        self.azimuths = azimuth_array
+        self.source_artifact = source_artifact
+        self.reference_manifest = reference_manifest
+        self.commercial_use = rights[0]
+        self.redistribution = rights[1]
+        self.training_use = rights[2]
+        self.export = rights[3]
+        self.requested_use_id = requested_use_id
+        self.total_cross_sections = moment_array[:, 0]
+        self.transfer_cross_sections = moment_array[:, 1]
+        self.viscosity_cross_sections = moment_array[:, 2]
+        self.modified_transfer_cross_sections = moment_array[:, 3]
+        self.identical_particle_convention = convention
+        self.screening_convention = screening
+        self.minimum_scattering_angle = minimum_angle
+        self.speed_unit = speed_unit_
+        self.cross_section_unit = cross_section_unit_
+        self.normalization_tolerance = tolerance
+        self.unbounded_speed = bool(unbounded_speed)
+        self.isotropic_specialization = bool(isotropic_specialization)
+        self.kernel_id = canonical_fingerprint(
+            {
+                "kind": "two-body-differential-kernel",
+                "first_species": first_species.species_plan_id,
+                "second_species": second_species.species_plan_id,
+                "identical_particle_convention": convention,
+                "source_artifact": (
+                    None if source_artifact is None else source_artifact.artifact_id
+                ),
+                "reference_manifest": (
+                    None if reference_manifest is None else reference_manifest.manifest_id
+                ),
+                "requested_use": requested_use_id,
+                "screening_convention": screening,
+                "minimum_scattering_angle": minimum_angle,
+                "speed_unit": speed_unit_,
+                "cross_section_unit": cross_section_unit_,
+                "normalization_tolerance": tolerance,
+                "unbounded_speed": bool(unbounded_speed),
+                "isotropic_specialization": bool(isotropic_specialization),
+                "arrays": array_tree_fingerprint(
+                    (speed_array, cosine_array, value_array, azimuth_array, moment_array)
+                ),
+            }
+        )
+
+    @staticmethod
+    def _admit_differential_grid(
+        speeds: np.ndarray,
+        mu: np.ndarray,
+        values: np.ndarray,
+        phi: np.ndarray | None,
+        same_species: bool,
+        identical_particle_convention: IdenticalParticleConvention,
+        screening_convention: ScreeningConvention,
+        minimum_angle: float,
+        tolerance: float,
+        speed_unit_: str,
+        cross_section_unit_: str,
+        unbounded_speed: bool,
+        isotropic_specialization: bool,
+    ) -> tuple[IdenticalParticleConvention, ScreeningConvention, np.ndarray]:
+        """Admit the represented angular support and integrate its node moments."""
         if speeds.ndim != 1 or speeds.size < 2:
             raise ValueError(
                 "Kernel relative_speeds must be a vector with at least two nodes."
@@ -598,68 +692,7 @@ class TwoBodyDifferentialKernelPlan(StrictModule, NonTrainableState):
                 "Kernel angular integration produced invalid cross sections."
             )
         moments = np.maximum(moments, 0.0)
-
-        speed_array = jax.lax.stop_gradient(jnp.asarray(speeds))
-        cosine_array = jax.lax.stop_gradient(jnp.asarray(mu, dtype=speed_array.dtype))
-        value_array = jax.lax.stop_gradient(jnp.asarray(values, dtype=speed_array.dtype))
-        azimuth_array = (
-            None
-            if phi is None
-            else jax.lax.stop_gradient(jnp.asarray(phi, dtype=speed_array.dtype))
-        )
-        moment_array = jax.lax.stop_gradient(
-            jnp.asarray(moments, dtype=speed_array.dtype)
-        )
-        self.first_species = first_species
-        self.second_species = second_species
-        self.relative_speeds = speed_array
-        self.cosines = cosine_array
-        self.differential_cross_section = value_array
-        self.azimuths = azimuth_array
-        self.source_artifact = source_artifact
-        self.reference_manifest = reference_manifest
-        self.commercial_use = rights[0]
-        self.redistribution = rights[1]
-        self.training_use = rights[2]
-        self.export = rights[3]
-        self.requested_use_id = requested_use_id
-        self.total_cross_sections = moment_array[:, 0]
-        self.transfer_cross_sections = moment_array[:, 1]
-        self.viscosity_cross_sections = moment_array[:, 2]
-        self.modified_transfer_cross_sections = moment_array[:, 3]
-        self.identical_particle_convention = convention
-        self.screening_convention = screening
-        self.minimum_scattering_angle = minimum_angle
-        self.speed_unit = speed_unit_
-        self.cross_section_unit = cross_section_unit_
-        self.normalization_tolerance = tolerance
-        self.unbounded_speed = bool(unbounded_speed)
-        self.isotropic_specialization = bool(isotropic_specialization)
-        self.kernel_id = canonical_fingerprint(
-            {
-                "kind": "two-body-differential-kernel",
-                "first_species": first_species.species_plan_id,
-                "second_species": second_species.species_plan_id,
-                "identical_particle_convention": convention,
-                "source_artifact": (
-                    None if source_artifact is None else source_artifact.artifact_id
-                ),
-                "reference_manifest": (
-                    None if reference_manifest is None else reference_manifest.manifest_id
-                ),
-                "requested_use": requested_use_id,
-                "screening_convention": screening,
-                "minimum_scattering_angle": minimum_angle,
-                "speed_unit": speed_unit_,
-                "cross_section_unit": cross_section_unit_,
-                "normalization_tolerance": tolerance,
-                "unbounded_speed": bool(unbounded_speed),
-                "isotropic_specialization": bool(isotropic_specialization),
-                "arrays": array_tree_fingerprint(
-                    (speed_array, cosine_array, value_array, azimuth_array, moment_array)
-                ),
-            }
-        )
+        return convention, screening, moments
 
     @staticmethod
     def canonical_table_bytes(

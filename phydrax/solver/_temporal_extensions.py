@@ -113,31 +113,45 @@ class AdamsBashforthMoultonMethod:
         times_ = jnp.asarray(times)
         state = jnp.asarray(initial)
         _uniform_times(times_)
-        states = [state]
-        derivatives = [jnp.asarray(rhs(times_[0], state, args))]
-        for index in range(1, times_.size):
-            step = times_[index] - times_[index - 1]
-            if len(derivatives) < self.order:
-                state = self._rk4(rhs, times_[index - 1], state, step, args)
-            else:
-                recent = derivatives[-self.order :][::-1]
-                predictor = state + step * sum(
-                    coefficient * derivative
-                    for coefficient, derivative in zip(
-                        _AB_COEFFICIENTS[self.order], recent, strict=True
-                    )
+        first_derivative = jnp.asarray(rhs(times_[0], state, args))
+        dtype = jnp.result_type(state.dtype, first_derivative.dtype, times_.dtype, 0.0)
+        state = state.astype(dtype)
+        history = (
+            jnp.zeros((self.order,) + state.shape, dtype=dtype)
+            .at[0]
+            .set(first_derivative)
+        )
+        type Carry = tuple[Array, Array]
+
+        def advance(carry: Carry, index: Array) -> tuple[Carry, Array]:
+            previous, derivatives = carry
+            start, end = times_[index - 1], times_[index]
+            dt = end - start
+
+            def pece() -> Array:
+                predictor = previous + dt * sum(
+                    weight * derivatives[j]
+                    for j, weight in enumerate(_AB_COEFFICIENTS[self.order])
                 )
-                predicted = jnp.asarray(rhs(times_[index], predictor, args))
-                corrector_terms = (predicted, *recent[: self.order - 1])
-                state = state + step * sum(
-                    coefficient * derivative
-                    for coefficient, derivative in zip(
-                        _AM_COEFFICIENTS[self.order], corrector_terms, strict=True
-                    )
+                predicted = jnp.asarray(rhs(end, predictor, args))
+                terms = (predicted, *(derivatives[j] for j in range(self.order - 1)))
+                return previous + dt * sum(
+                    c * d
+                    for c, d in zip(_AM_COEFFICIENTS[self.order], terms, strict=True)
                 )
-            derivatives.append(jnp.asarray(rhs(times_[index], state, args)))
-            states.append(state)
-        stacked = jnp.stack(states)
+
+            value = jax.lax.cond(
+                index < self.order,
+                lambda: self._rk4(rhs, start, previous, dt, args),
+                pece,
+            )
+            derivative = jnp.asarray(rhs(end, value, args), dtype=dtype)
+            return (value, jnp.concatenate((derivative[None], derivatives[:-1]))), value
+
+        _, trajectory = jax.lax.scan(
+            advance, (state, history), jnp.arange(1, times_.size, dtype=jnp.int32)
+        )
+        stacked = jnp.concatenate((state[None], trajectory), axis=0)
         return FixedStepTemporalResult(
             times_, stacked, jnp.all(jnp.isfinite(stacked)), self.method_id
         )

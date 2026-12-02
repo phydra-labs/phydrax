@@ -35,7 +35,7 @@ def _trainable_arrays(tree: Any) -> Any:
     return tuple(jax.tree_util.tree_leaves(parameters))
 
 
-def test_function_transforms_scenario_1() -> None:
+def test_field_transforms_preserve_values_axes_and_semantics() -> None:
     domain = Interval1d(0.0, 1.0)
     batch = _sample_batch(domain)
 
@@ -75,10 +75,16 @@ def test_function_transforms_scenario_1() -> None:
     assert expected_value.domain is vector_logits.domain
     assert expected_value.deps == vector_logits.deps
     assert expected_value.metadata == vector_logits.metadata
+
+
+def test_softmax_rejects_nonterminal_axis() -> None:
     domain = Interval1d(0.0, 1.0)
     field = domain.Function("x")(lambda x: jnp.asarray([x[0], -x[0]]))
     with pytest.raises(ValueError, match="terminal output axis"):
         softmax_field(field, axis=0)
+
+
+def test_expectation_validates_values_axis_and_runtime_class_count() -> None:
     domain = Interval1d(0.0, 1.0)
     field = softmax_field(domain.Function("x")(lambda x: jnp.asarray([x[0], -x[0]])))
 

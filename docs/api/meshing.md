@@ -3,6 +3,11 @@
 See the [meshing guide](../guides_meshing.md) for native planning, identity,
 certification, and topology-transition contracts.
 
+`NativeVolumeSchedule.max_ring_workspace_bytes` bounds edge-reconnection scratch
+(default 64 MiB). Native improvement reports the required peak and the budget.
+Exceeding it refuses the proposal, not its topology or the mathematical quality
+criterion. This allowance does not include mesh storage or unrelated edits.
+
 ## Coupled tetrahedral relocation
 
 The local coupled model uses a sparse native quadratic program with explicitly

@@ -51,7 +51,7 @@ def _leading_resolvent_blocks(matrix: Any, shifts: Any, block_size: Any) -> Any:
     )(shifts)
 
 
-def test_linalg_matrix_continued_fraction_scenario_1() -> None:
+def test_matrix_continued_fraction_matches_noncommuting_block_resolvent() -> None:
     diagonal = jnp.asarray(
         [
             [[1.0 + 0.1j, 0.2], [-0.3j, 2.0 - 0.1j]],
@@ -107,6 +107,9 @@ def test_linalg_matrix_continued_fraction_scenario_1() -> None:
     assert bool(eager.all_successful)
     assert bool(jnp.all(eager.diagnostics.maximum_relative_inverse_residual < 1e-12))
     assert eager.provenance.coupling == "explicit-upper-lower"
+
+
+def test_matrix_continued_fraction_isolates_failures_and_validates_shapes() -> None:
     diagonal = jnp.asarray([[[1.0, 0.0], [0.0, 2.0]]])
     shifts = jnp.asarray([1.0 + 0.0j, 3.0 + 0.0j, jnp.nan + 0.0j])
 
@@ -149,6 +152,9 @@ def test_linalg_matrix_continued_fraction_scenario_1() -> None:
             shifts[:2],
             terminal_self_energy=jnp.zeros((2, 2, 3)),
         )
+
+
+def test_adjoint_coupling_default_preserves_matrix_resolvent_sign() -> None:
     diagonal = jnp.asarray(
         [
             [[1.0, 0.2j], [-0.2j, 1.5]],
@@ -183,6 +189,9 @@ def test_linalg_matrix_continued_fraction_scenario_1() -> None:
     assert implicit.value.shape == (3, 2, 2)
     assert bool(jnp.all(jnp.linalg.eigvalsh(spectral_blocks) >= -1e-12))
     assert implicit.provenance.coupling == "adjoint-paired-upper-lower"
+
+
+def test_terminal_self_energy_matches_eliminated_block() -> None:
     diagonal = jnp.asarray(
         [
             [[1.0, 0.1], [0.1, 1.5]],

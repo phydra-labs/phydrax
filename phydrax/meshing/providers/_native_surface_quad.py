@@ -58,7 +58,7 @@ from ...geometry._surface_source_support import (
     SurfaceSourceCharts,
     SurfaceTrimRoot,
 )
-from ...geometry.brep._patches import BSplineSurfacePatch, LineCurve
+from ...geometry.brep._patches import AbstractSurfacePatch, BSplineSurfacePatch, LineCurve
 from .._association import GeometryAssociation, GeometryAssociationKind
 from .._certification_schedule import MeshCertificationSchedule
 from .._contracts import MeshingFailureCategory, MeshQualityTarget
@@ -74,6 +74,7 @@ from ._native_surface_association import _source_metadata, _surface_edges
 
 
 if TYPE_CHECKING:
+    from ...geometry._surface_source_support import SurfaceSourceRootAtlas
     from ._native_surface import _PreparedNativeSurface
 
 type _ChartPoint = tuple[Fraction, Fraction]
@@ -368,69 +369,18 @@ def _mapped_size_compliance(
     return requested, achieved, issues
 
 
-def execute_tensor_quads(
-    prepared: _PreparedNativeSurface, preparation: SourcePreparation, /
-) -> NativeMeshConstruction:
+def _tensor_quad_resolution(
+    prepared: _PreparedNativeSurface,
+    preparation: SourcePreparation,
+    surface: AbstractSurfacePatch,
+    root_bounds: tuple[tuple[_ChartPoint, ...], ...],
+    uses: list[_TrimUse],
+    limit: float,
+    /,
+) -> int:
+    """Choose the first dyadic chart resolution meeting cell and coedge enclosures."""
     from . import _native_surface as owner
 
-    domain = prepared.domain
-    specification = prepared.specification
-    selected = prepared.selected_patches
-    atlas = prepared.roots.spline_root_atlas
-    if (
-        len(selected) != 1
-        or atlas is None
-        or not isinstance(domain.patches[selected[0]].surface, BSplineSurfacePatch)
-        or domain.patches[selected[0]].orientation != 1
-        or domain.regions
-        or specification.maximum_normal_deviation is not None
-        or prepared.schedule.normal_deviation_aim is not None
-        or any(
-            feature.feature_kind is not FeatureKind.SURFACE
-            for feature in specification.protected_features
-        )
-    ):
-        raise owner._failure(
-            "exact tensor quadrilaterals require one positively oriented tensor patch without region, normal, or non-surface feature controls",
-            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-        )
-    patch = selected[0]
-    surface = domain.patches[patch].surface
-    loops = domain.patches[patch].loops
-    if len(loops) != 1 or len(loops[0]) != 4:
-        raise owner._failure(
-            "exact tensor quadrilaterals require one rectangular linear trim",
-            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-        )
-    root_bounds = atlas.root_parameter_bounds
-    low_u = min(corner[0] for chart in root_bounds for corner in chart)
-    high_u = max(corner[0] for chart in root_bounds for corner in chart)
-    low_v = min(corner[1] for chart in root_bounds for corner in chart)
-    high_v = max(corner[1] for chart in root_bounds for corner in chart)
-    corners = ((low_u, low_v), (high_u, low_v), (high_u, high_v), (low_u, high_v))
-    sides = {frozenset((corners[i], corners[(i + 1) % 4])) for i in range(4)}
-    uses: list[_TrimUse] = []
-    for use in loops[0]:
-        if not isinstance(use, PatchCurveUse):
-            raise owner._failure(
-                "exact tensor quadrilaterals require linear curve trims",
-                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-            )
-        endpoints = _exact_line_endpoints(use)
-        if endpoints is None or frozenset(endpoints) not in sides:
-            raise owner._failure(
-                "exact tensor quadrilaterals require the complete authored rectangular trim",
-                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-            )
-        sides.remove(frozenset(endpoints))
-        uses.append((use, endpoints))
-    if sides or len({use.curve for use, _ in uses}) != 4:
-        raise owner._failure(
-            "rectangular trim curves must be distinct",
-            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-        )
-
-    limit = prepared.schedule.spacing_fraction * float(prepared.size_values[0])
     n = 1
     while n < prepared.schedule.minimum_edge_samples - 1:
         n *= 2
@@ -519,158 +469,30 @@ def execute_tensor_quads(
                 category=MeshingFailureCategory.PROVIDER_EXECUTION_FAILED,
             )
         n *= 2
+    return n
 
-    root_elements, root_routes, _ = atlas.geometry.resolve(atlas.mesh)
-    coefficients = atlas.geometry.source_coordinates()
-    positions = {}
-    points = []
-    point_uv = []
-    exact_points = []
-    blocks = []
-    element_map = {}
-    route_map = {}
-    parent_cells = {}
-    parent_vertices = {}
-    parent_maps = {}
-    source_blocks = {}
-    charts = []
-    pieces = []
-    source_ids = []
-    bindings = []
-    next_id = 0
-    for root_index, (root_block, root_element, root_route, bounds) in enumerate(
-        zip(atlas.mesh.blocks, root_elements, root_routes, root_bounds, strict=True)
-    ):
-        if not isinstance(root_element, SplineCellGeometryElement):
-            raise owner._failure(
-                "tensor root lacks exact spline extraction",
-                category=MeshingFailureCategory.INVALID_SOURCE,
-            )
-        order = specification.target.geometry_order
-        if any(degree > order for degree in root_element.degrees):
-            raise owner._failure(
-                "requested geometry order is below a source tensor degree",
-                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
-            )
-        elevated = elevate_spline_extraction(root_element, (order, order))
-        route = np.asarray(root_route, dtype=np.int64)[0]
-        local = tuple(coefficients[int(row)] for row in route)
-        expressions = coordinate_map_expressions(root_element, local, cell_row=0)
-        root_id = int(np.asarray(root_block.global_ids)[0])
-        u0, v0 = bounds[0]
-        u1, v1 = bounds[2]
-        cell_vertices = []
-        chart_arguments: list[tuple[ExactReferenceChartExpression, ...]] = []
-        reference_corners = []
-        for i in range(n):
-            for j in range(n):
-                r0, r1 = Fraction(i, n), Fraction(i + 1, n)
-                s0, s1 = Fraction(j, n), Fraction(j + 1, n)
-                local_corners = ((r0, s0), (r1, s0), (r1, s1), (r0, s1))
-                uv = tuple(
-                    (u0 + (u1 - u0) * r, v0 + (v1 - v0) * s) for r, s in local_corners
-                )
-                vertices = []
-                for reference, point in zip(local_corners, uv, strict=True):
-                    image = tuple(
-                        evaluate_expression(expression, reference)
-                        for expression in expressions
-                    )
-                    row = positions.get(point)
-                    if row is None:
-                        row = len(points)
-                        positions[point] = row
-                        points.append(rounded_point(image))
-                        exact_points.append(image)
-                        point_uv.append(point)
-                    elif exact_points[row] != image:
-                        raise owner._failure(
-                            "adjacent spline spans disagree at a shared source vertex",
-                            category=MeshingFailureCategory.INVALID_SOURCE,
-                        )
-                    vertices.append(row)
-                cell_vertices.append(vertices)
-                charts.append(uv)
-                pieces.append(tuple(atlas.root_source_cell_ids[root_index]))
-                source_ids.append(prepared.roots.root_cell_ids[root_index])
-                bindings.append(
-                    SurfaceRootMeshCellBinding(
-                        cell_geometry_id(atlas.geometry), atlas.mesh.topology_id, root_id
-                    )
-                )
-                reference_corners.append(local_corners)
-                chart_arguments.append(
-                    ({(0, 0): r0, (1, 0): r1 - r0}, {(0, 0): s0, (0, 1): s1 - s0})
-                )
-        count = len(cell_vertices)
-        ids = np.arange(next_id, next_id + count, dtype=np.int64)
-        next_id += count
-        name = f"tensor_span_{root_index:08d}"
-        blocks.append(
-            CellBlock(
-                name,
-                "quadrilateral",
-                np.asarray(cell_vertices, dtype=np.int64),
-                global_ids=ids,
-            )
-        )
-        element_map[name] = PerCellRestrictedCellGeometryElement(
-            elevated,
-            "quadrilateral",
-            ids,
-            np.full(count, root_id, dtype=np.int64),
-            chart_arguments,
-        )
-        route_map[name] = np.broadcast_to(route, (count, route.size)).copy()
-        parent_cells[name] = np.full(count, root_id, dtype=np.int64)
-        parent_vertices[name] = np.full((count, 4), -1, dtype=np.int64)
-        parent_maps[name] = ReferenceCellMapWitnesses(
-            np.arange(count, dtype=np.int64),
-            parent_cells[name],
-            "quadrilateral",
-            "quadrilateral",
-            np.asarray(reference_corners, dtype=np.float64),
-            tuple(reference_corners),
-            freeze_reference_chart_arguments(chart_arguments),
-        )
-        source_blocks[name] = root_block.name
-    mesh = CellMesh(
-        np.asarray(points, dtype=np.float64),
-        tuple(blocks),
-        numeric_version=domain.source_revision,
-    )
-    root_map = atlas.geometry.source_map
-    if not isinstance(root_map, _SplineSurfaceCoordinateMap):
-        raise owner._failure(
-            "tensor root lacks its exact source control bank",
-            category=MeshingFailureCategory.INVALID_SOURCE,
-        )
-    source_map = _SplineSurfaceCoordinateMap(
-        domain.source_id,
-        domain.source_revision,
-        mesh.coordinates,
-        coefficients,
-        atlas.geometry.coordinates,
-        root_map.coefficient_keys,
-        root_map.coefficient_authorities,
-    )
-    restriction = CellGeometryRestrictionSource(
-        cell_geometry_id(atlas.geometry),
-        atlas.mesh.topology_id,
-        parent_cells,
-        parent_vertices,
-        block_source_blocks=source_blocks,
-        block_parent_reference_maps=parent_maps,
-    )
-    geometry = CellGeometrySpec(
-        element_map,
-        route_map,
-        atlas.geometry.coordinates,
-        source_map=source_map,
-        source_mesh=mesh,
-        restriction_source=restriction,
-    )
 
+def _publish_tensor_quads(
+    prepared: _PreparedNativeSurface,
+    atlas: SurfaceSourceRootAtlas,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    patch: int,
+    uses: list[_TrimUse],
+    point_uv: list[_ChartPoint],
+    charts: list[tuple[_ChartPoint, ...]],
+    source_ids: list[int],
+    pieces: list[tuple[int, ...]],
+    bindings: list[SurfaceRootMeshCellBinding],
+    next_id: int,
+    limit: float,
+    /,
+) -> NativeMeshConstruction:
+    """Prove tensor chart restrictions and publish mapped physical compliance."""
+    from . import _native_surface as owner
+
+    domain = prepared.domain
+    specification = prepared.specification
     associations, junctions = _associations(domain, mesh, patch, uses, point_uv, charts)
     patch_rows = np.full(next_id, patch, dtype=np.int64)
     source_charts = SurfaceSourceCharts(
@@ -800,6 +622,257 @@ def execute_tensor_quads(
         organization=organization,
         source_mesh=atlas.mesh,
         source_geometry=atlas.geometry,
+    )
+
+
+def _admit_tensor_quad_chart(
+    prepared: _PreparedNativeSurface,
+    /,
+) -> tuple[
+    MeshingDomain,
+    SurfaceSourceRootAtlas,
+    int,
+    AbstractSurfacePatch,
+    tuple[tuple[_ChartPoint, ...], ...],
+    list[_TrimUse],
+]:
+    """Admit one exact rectangular spline patch with distinct authored boundary curves."""
+    from . import _native_surface as owner
+
+    domain = prepared.domain
+    specification = prepared.specification
+    selected = prepared.selected_patches
+    atlas = prepared.roots.spline_root_atlas
+    if (
+        len(selected) != 1
+        or atlas is None
+        or not isinstance(domain.patches[selected[0]].surface, BSplineSurfacePatch)
+        or domain.patches[selected[0]].orientation != 1
+        or domain.regions
+        or specification.maximum_normal_deviation is not None
+        or prepared.schedule.normal_deviation_aim is not None
+        or any(
+            feature.feature_kind is not FeatureKind.SURFACE
+            for feature in specification.protected_features
+        )
+    ):
+        raise owner._failure(
+            "exact tensor quadrilaterals require one positively oriented tensor patch without region, normal, or non-surface feature controls",
+            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+        )
+    patch = selected[0]
+    surface = domain.patches[patch].surface
+    loops = domain.patches[patch].loops
+    if len(loops) != 1 or len(loops[0]) != 4:
+        raise owner._failure(
+            "exact tensor quadrilaterals require one rectangular linear trim",
+            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+        )
+    root_bounds = atlas.root_parameter_bounds
+    low_u = min(corner[0] for chart in root_bounds for corner in chart)
+    high_u = max(corner[0] for chart in root_bounds for corner in chart)
+    low_v = min(corner[1] for chart in root_bounds for corner in chart)
+    high_v = max(corner[1] for chart in root_bounds for corner in chart)
+    corners = ((low_u, low_v), (high_u, low_v), (high_u, high_v), (low_u, high_v))
+    sides = {frozenset((corners[i], corners[(i + 1) % 4])) for i in range(4)}
+    uses: list[_TrimUse] = []
+    for use in loops[0]:
+        if not isinstance(use, PatchCurveUse):
+            raise owner._failure(
+                "exact tensor quadrilaterals require linear curve trims",
+                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+            )
+        endpoints = _exact_line_endpoints(use)
+        if endpoints is None or frozenset(endpoints) not in sides:
+            raise owner._failure(
+                "exact tensor quadrilaterals require the complete authored rectangular trim",
+                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+            )
+        sides.remove(frozenset(endpoints))
+        uses.append((use, endpoints))
+    if sides or len({use.curve for use, _ in uses}) != 4:
+        raise owner._failure(
+            "rectangular trim curves must be distinct",
+            category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+        )
+    return domain, atlas, patch, surface, root_bounds, uses
+
+
+def execute_tensor_quads(
+    prepared: _PreparedNativeSurface, preparation: SourcePreparation, /
+) -> NativeMeshConstruction:
+    from . import _native_surface as owner
+
+    domain, atlas, patch, surface, root_bounds, uses = _admit_tensor_quad_chart(prepared)
+
+    limit = prepared.schedule.spacing_fraction * float(prepared.size_values[0])
+    n = _tensor_quad_resolution(prepared, preparation, surface, root_bounds, uses, limit)
+
+    root_elements, root_routes, _ = atlas.geometry.resolve(atlas.mesh)
+    coefficients = atlas.geometry.source_coordinates()
+    positions = {}
+    points = []
+    point_uv = []
+    exact_points = []
+    blocks = []
+    element_map = {}
+    route_map = {}
+    parent_cells = {}
+    parent_vertices = {}
+    parent_maps = {}
+    source_blocks = {}
+    charts = []
+    pieces = []
+    source_ids = []
+    bindings = []
+    next_id = 0
+    for root_index, (root_block, root_element, root_route, bounds) in enumerate(
+        zip(atlas.mesh.blocks, root_elements, root_routes, root_bounds, strict=True)
+    ):
+        if not isinstance(root_element, SplineCellGeometryElement):
+            raise owner._failure(
+                "tensor root lacks exact spline extraction",
+                category=MeshingFailureCategory.INVALID_SOURCE,
+            )
+        order = prepared.specification.target.geometry_order
+        if any(degree > order for degree in root_element.degrees):
+            raise owner._failure(
+                "requested geometry order is below a source tensor degree",
+                category=MeshingFailureCategory.UNSUPPORTED_COMBINATION,
+            )
+        elevated = elevate_spline_extraction(root_element, (order, order))
+        route = np.asarray(root_route, dtype=np.int64)[0]
+        local = tuple(coefficients[int(row)] for row in route)
+        expressions = coordinate_map_expressions(root_element, local, cell_row=0)
+        root_id = int(np.asarray(root_block.global_ids)[0])
+        u0, v0 = bounds[0]
+        u1, v1 = bounds[2]
+        cell_vertices = []
+        chart_arguments: list[tuple[ExactReferenceChartExpression, ...]] = []
+        reference_corners = []
+        for i in range(n):
+            for j in range(n):
+                r0, r1 = Fraction(i, n), Fraction(i + 1, n)
+                s0, s1 = Fraction(j, n), Fraction(j + 1, n)
+                local_corners = ((r0, s0), (r1, s0), (r1, s1), (r0, s1))
+                uv = tuple(
+                    (u0 + (u1 - u0) * r, v0 + (v1 - v0) * s) for r, s in local_corners
+                )
+                vertices = []
+                for reference, point in zip(local_corners, uv, strict=True):
+                    image = tuple(
+                        evaluate_expression(expression, reference)
+                        for expression in expressions
+                    )
+                    row = positions.get(point)
+                    if row is None:
+                        row = len(points)
+                        positions[point] = row
+                        points.append(rounded_point(image))
+                        exact_points.append(image)
+                        point_uv.append(point)
+                    elif exact_points[row] != image:
+                        raise owner._failure(
+                            "adjacent spline spans disagree at a shared source vertex",
+                            category=MeshingFailureCategory.INVALID_SOURCE,
+                        )
+                    vertices.append(row)
+                cell_vertices.append(vertices)
+                charts.append(uv)
+                pieces.append(tuple(atlas.root_source_cell_ids[root_index]))
+                source_ids.append(prepared.roots.root_cell_ids[root_index])
+                bindings.append(
+                    SurfaceRootMeshCellBinding(
+                        cell_geometry_id(atlas.geometry), atlas.mesh.topology_id, root_id
+                    )
+                )
+                reference_corners.append(local_corners)
+                chart_arguments.append(
+                    ({(0, 0): r0, (1, 0): r1 - r0}, {(0, 0): s0, (0, 1): s1 - s0})
+                )
+        count = len(cell_vertices)
+        ids = np.arange(next_id, next_id + count, dtype=np.int64)
+        next_id += count
+        name = f"tensor_span_{root_index:08d}"
+        blocks.append(
+            CellBlock(
+                name,
+                "quadrilateral",
+                np.asarray(cell_vertices, dtype=np.int64),
+                global_ids=ids,
+            )
+        )
+        element_map[name] = PerCellRestrictedCellGeometryElement(
+            elevated,
+            "quadrilateral",
+            ids,
+            np.full(count, root_id, dtype=np.int64),
+            chart_arguments,
+        )
+        route_map[name] = np.broadcast_to(route, (count, route.size)).copy()
+        parent_cells[name] = np.full(count, root_id, dtype=np.int64)
+        parent_vertices[name] = np.full((count, 4), -1, dtype=np.int64)
+        parent_maps[name] = ReferenceCellMapWitnesses(
+            np.arange(count, dtype=np.int64),
+            parent_cells[name],
+            "quadrilateral",
+            "quadrilateral",
+            np.asarray(reference_corners, dtype=np.float64),
+            tuple(reference_corners),
+            freeze_reference_chart_arguments(chart_arguments),
+        )
+        source_blocks[name] = root_block.name
+    mesh = CellMesh(
+        np.asarray(points, dtype=np.float64),
+        tuple(blocks),
+        numeric_version=domain.source_revision,
+    )
+    root_map = atlas.geometry.source_map
+    if not isinstance(root_map, _SplineSurfaceCoordinateMap):
+        raise owner._failure(
+            "tensor root lacks its exact source control bank",
+            category=MeshingFailureCategory.INVALID_SOURCE,
+        )
+    source_map = _SplineSurfaceCoordinateMap(
+        domain.source_id,
+        domain.source_revision,
+        mesh.coordinates,
+        coefficients,
+        atlas.geometry.coordinates,
+        root_map.coefficient_keys,
+        root_map.coefficient_authorities,
+    )
+    restriction = CellGeometryRestrictionSource(
+        cell_geometry_id(atlas.geometry),
+        atlas.mesh.topology_id,
+        parent_cells,
+        parent_vertices,
+        block_source_blocks=source_blocks,
+        block_parent_reference_maps=parent_maps,
+    )
+    geometry = CellGeometrySpec(
+        element_map,
+        route_map,
+        atlas.geometry.coordinates,
+        source_map=source_map,
+        source_mesh=mesh,
+        restriction_source=restriction,
+    )
+
+    return _publish_tensor_quads(
+        prepared,
+        atlas,
+        mesh,
+        geometry,
+        patch,
+        uses,
+        point_uv,
+        charts,
+        source_ids,
+        pieces,
+        bindings,
+        next_id,
+        limit,
     )
 
 

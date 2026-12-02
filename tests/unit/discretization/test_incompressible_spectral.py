@@ -42,7 +42,7 @@ def _channel_space(wall_count: Any = 8) -> Any:
     )
 
 
-def test_incompressible_spectral_scenario_1() -> None:
+def test_periodic_incompressible_dynamics_preserves_constraints_and_gradients() -> None:
     space = _periodic_space()
     method = phx.discretization.PseudospectralMethodPlan(
         dealiasing=phx.discretization.PaddingDealiasingPlan(2)
@@ -87,6 +87,11 @@ def test_incompressible_spectral_scenario_1() -> None:
     assert diagnostics.pressure_gauge_residual < 1e-12
     assert jnp.isfinite(derivative)
     np.testing.assert_allclose(np.asarray(derivative), 1.0, atol=1e-10)
+
+
+def test_periodic_leray_removes_gradient_rhs_and_is_idempotent_in_three_dimensions() -> (
+    None
+):
     space = phx.discretization.TensorSpectralPlan(
         (
             phx.discretization.FourierBasisPlan(6),
@@ -123,6 +128,9 @@ def test_incompressible_spectral_scenario_1() -> None:
         jnp.max(jnp.abs(jnp.where(projector.wavenumber_squared == 0.0, pressure, 0.0)))
         < 1e-12
     )
+
+
+def test_hermitian_coordinates_and_spectral_symmetry_preserve_real_field_norm() -> None:
     space = _periodic_space()
     x, y = jnp.meshgrid(
         space.axes[0].nodes,

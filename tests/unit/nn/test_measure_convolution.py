@@ -43,7 +43,7 @@ def _circular_reference(layer: Any, values: Any, mask: Any, quadrature: Any) -> 
     return jnp.stack(outputs)
 
 
-def test_measure_convolution_scenario_1() -> None:
+def test_uniform_full_measure_matches_ordinary_convolution() -> None:
     for spatial_ndim, sample_shape in ((1, (7,)), (2, (5, 6)), (3, (4, 5, 6))):
         layer = MeasureNormalizedConvND(
             spatial_ndim=spatial_ndim,
@@ -66,6 +66,9 @@ def test_measure_convolution_scenario_1() -> None:
         # ty: ignore[unresolved-attribute]
         expected = expected + layer.bias.astype(values.dtype)
         assert jnp.allclose(actual, expected, atol=2e-6, rtol=2e-6)
+
+
+def test_missing_observations_are_renormalized_without_nan_contamination() -> None:
     layer = MeasureNormalizedConvND(
         spatial_ndim=1,
         in_channels=1,
@@ -83,6 +86,9 @@ def test_measure_convolution_scenario_1() -> None:
 
     assert jnp.all(jnp.isfinite(output))
     assert jnp.allclose(output, full_reference)
+
+
+def test_all_masked_stencils_and_invalid_targets_return_exact_zero() -> None:
     layer = MeasureNormalizedConvND(
         spatial_ndim=2,
         in_channels=2,
@@ -110,7 +116,7 @@ def test_measure_convolution_scenario_1() -> None:
     assert jnp.array_equal(output, jnp.zeros_like(output))
 
 
-def test_measure_convolution_scenario_2() -> None:
+def test_measure_convolution_has_finite_value_weight_and_quadrature_gradients() -> None:
     layer = MeasureNormalizedConvND(
         spatial_ndim=1,
         in_channels=1,
@@ -142,6 +148,9 @@ def test_measure_convolution_scenario_2() -> None:
     assert jnp.all(jnp.isfinite(value_gradient))
     assert jnp.all(jnp.isfinite(weight_gradient))
     assert jnp.all(jnp.isfinite(quadrature_gradient))
+
+
+def test_measure_convolution_preserves_leading_case_axes() -> None:
     layer = MeasureNormalizedConvND(
         spatial_ndim=2,
         in_channels=1,
@@ -156,6 +165,11 @@ def test_measure_convolution_scenario_2() -> None:
 
     output = eqx.filter_jit(layer)(values, source_mask=mask)
     assert output.shape == (2, 3, math.floor((7 - 3) / 2) + 1, 5, 2)
+
+
+def test_circular_measure_convolution_matches_modular_reference_with_large_halos() -> (
+    None
+):
     for sample_count, kernel_size, dilation in ((7, 3, 2), (4, 9, 3)):
         layer = MeasureNormalizedConvND(
             spatial_ndim=1,
@@ -183,6 +197,9 @@ def test_measure_convolution_scenario_2() -> None:
 
         assert jnp.all(jnp.isfinite(actual))
         assert jnp.allclose(actual, expected, atol=2e-6, rtol=2e-6)
+
+
+def test_circular_measure_convolution_preserves_batch_axes_and_target_mask() -> None:
     layer = MeasureNormalizedConvND(
         spatial_ndim=2,
         in_channels=1,
@@ -206,6 +223,11 @@ def test_measure_convolution_scenario_2() -> None:
     assert output.shape == (2, 3, 4, 5, 2)
     assert jnp.all(jnp.isfinite(output))
     assert jnp.array_equal(output[..., -1, -1, :], jnp.zeros((2, 3, 2)))
+
+
+def test_circular_measure_convolution_owns_same_padding_and_odd_effective_kernels() -> (
+    None
+):
     default = MeasureNormalizedConvND(
         spatial_ndim=1,
         in_channels=1,

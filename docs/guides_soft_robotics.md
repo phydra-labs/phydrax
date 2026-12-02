@@ -283,6 +283,8 @@ enter the solve and identifiability SVD. Acceptance separately requires the
 declared training, validation, held-out RMSE/maximum-absolute bounds, route
 validity, full-rank/condition evidence, finite candidate realization, and any
 admissibility predicate. Failure retains the source realization.
+Full-rank covariance uses the inverse squared singular values of the training
+Jacobian with the same cutoff as the rank decision, not a second Fisher-matrix cutoff.
 
 `SoftRobotCoDesignProblem` is fixed-mode all-at-once state/morphology/actuator/
 controller design. `FixedModeDerivativeEvidence` must match the exact

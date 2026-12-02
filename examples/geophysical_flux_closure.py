@@ -36,6 +36,12 @@ from phydrax.applications.geophysics import (
     deploy_column_flux,
     GeophysicalLearningExperiment,
 )
+from phydrax.nn.operator import OperatorTask
+from phydrax.nn.operator.training import (
+    OperatorDataset,
+    OperatorFitResult,
+    TrainedOperator,
+)
 
 
 def _transfer(layers: Any, refinement: Any, thermo: Any) -> Any:
@@ -336,32 +342,14 @@ def _column_restart(operators: Any, data: Any, thermo: Any) -> Any:
     )
 
 
-def run_example(*, steps: Any = 200, artifact_directory: Any = None) -> Any:
-    phx.config.configure(phx.config.RuntimeConfig(enable_x64=True))
-    thermo = MoistThermodynamicPlan()
-    tasks = column_flux_tasks(
-        "native-closed-vapor-diffusion",
-        thermo,
-        training_resolutions_m=(100.0,),
-        training_intervals_s=(60.0,),
-        training_regimes=("closed-vapor-diffusion",),
-        training_forcing_ids=("diffusivity-multiplier-1",),
-    )
-    training_data = _cases(
-        tasks,
-        thermo,
-        layers=6,
-        interval=60.0,
-        forcing=1.0,
-        count=36,
-        seed=12,
-        partition="training",
-    )
+def _fit_flux_operators(
+    tasks: tuple[OperatorTask, ...], datasets: tuple[OperatorDataset, ...], steps: int, /
+) -> tuple[list[OperatorFitResult], list[TrainedOperator], list[TrainedOperator]]:
     models = (_model(jr.key(3)), _model(jr.key(4)))
-    fits, untrained = [], []
+    fits, sources, untrained = [], [], []
     native = phx.nn.operator.training
     for index, (task, dataset, model) in enumerate(
-        zip(tasks, training_data["datasets"], models, strict=True)
+        zip(tasks, datasets, models, strict=True)
     ):
         experiment = GeophysicalLearningExperiment.prepare(task, dataset)
         # The model's single output is the task's last (target) field.
@@ -385,6 +373,7 @@ def run_example(*, steps: Any = 200, artifact_directory: Any = None) -> Any:
                 "Native fit did not produce a task-bound operator artifact."
             )
         fits.append(fit)
+        sources.append(fit.trained_operator)
         untrained.append(
             native.TrainedOperator(
                 model,
@@ -399,12 +388,22 @@ def run_example(*, steps: Any = 200, artifact_directory: Any = None) -> Any:
                 provenance={"untrained_baseline": True},
             )
         )
+    return fits, sources, untrained
 
-    def reload(directory: Any) -> Any:
+
+def _restore_flux_operators(
+    sources: list[TrainedOperator],
+    tasks: tuple[OperatorTask, ...],
+    artifact_directory: str | Path | None,
+    /,
+) -> tuple[tuple[TrainedOperator, ...], list[TrainedOperator], dict[str, dict[str, Any]]]:
+    native = phx.nn.operator.training
+
+    def reload(directory: str | Path, /) -> tuple[TrainedOperator, ...]:
         restored = []
-        for index, fit in enumerate(fits):
+        for index, source in enumerate(sources):
             path = Path(directory) / f"flux-{index}"
-            native.save_operator_artifact(path, fit.trained_operator)
+            native.save_operator_artifact(path, source)
             restored.append(native.load_trained_operator(path))
         return tuple(restored)
 
@@ -415,10 +414,9 @@ def run_example(*, steps: Any = 200, artifact_directory: Any = None) -> Any:
         trained = reload(artifact_directory)
     eager_sources = []
     artifact_reports = {}
-    for fit, restored, task, unit in zip(
-        fits, trained, tasks, ("kg m^-2 s^-1", "W m^-2"), strict=True
+    for source, restored, task, unit in zip(
+        sources, trained, tasks, ("kg m^-2 s^-1", "W m^-2"), strict=True
     ):
-        source = fit.trained_operator
         identities_match = (
             source.artifact_id == restored.artifact_id
             and source.task_fingerprint == restored.task_fingerprint
@@ -469,6 +467,36 @@ def run_example(*, steps: Any = 200, artifact_directory: Any = None) -> Any:
             "atol_SI": 1e-8,
             "max_tolerance_ratio": 0.0,
         }
+    return trained, eager_sources, artifact_reports
+
+
+def run_example(*, steps: Any = 200, artifact_directory: Any = None) -> Any:
+    phx.config.configure(phx.config.RuntimeConfig(enable_x64=True))
+    thermo = MoistThermodynamicPlan()
+    tasks = column_flux_tasks(
+        "native-closed-vapor-diffusion",
+        thermo,
+        training_resolutions_m=(100.0,),
+        training_intervals_s=(60.0,),
+        training_regimes=("closed-vapor-diffusion",),
+        training_forcing_ids=("diffusivity-multiplier-1",),
+    )
+    training_data = _cases(
+        tasks,
+        thermo,
+        layers=6,
+        interval=60.0,
+        forcing=1.0,
+        count=36,
+        seed=12,
+        partition="training",
+    )
+    fits, sources, untrained = _fit_flux_operators(
+        tasks, training_data["datasets"], steps
+    )
+    trained, eager_sources, artifact_reports = _restore_flux_operators(
+        sources, tasks, artifact_directory
+    )
     held_out = {
         "independent_members": (6, 60.0, 1.0, 30),
         "withheld_resolution": (8, 60.0, 1.0, 31),
@@ -495,13 +523,11 @@ def run_example(*, steps: Any = 200, artifact_directory: Any = None) -> Any:
         reports[name]["case_ids"] = [
             record.case_id for record in data["datasets"][0].provenance
         ]
-        for fit, restored, eager, task in zip(
-            fits, trained, eager_sources, tasks, strict=True
+        for source, restored, eager, task in zip(
+            sources, trained, eager_sources, tasks, strict=True
         ):
             field = task.fields[-1].name
-            original = np.asarray(
-                fit.trained_operator.predict(data["batch"]).field(field).values
-            )
+            original = np.asarray(source.predict(data["batch"]).field(field).values)
             reloaded = np.asarray(restored.predict(data["batch"]).field(field).values)
             same_mode = np.asarray(eager.predict(data["batch"]).field(field).values)
             if not all(

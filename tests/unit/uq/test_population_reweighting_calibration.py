@@ -18,7 +18,7 @@ def _measure() -> Any:
     )
 
 
-def test_population_reweighting_calibration_scenario_1() -> None:
+def test_posterior_reweighting_preserves_raw_weighted_measure_and_overlap() -> None:
     plan = phx.uq.PosteriorReweightingPlan(
         lambda sample: jnp.asarray(0.0),
         lambda sample: sample["x"],
@@ -40,6 +40,9 @@ def test_population_reweighting_calibration_scenario_1() -> None:
     )
     assert bool(result.valid)
     assert result.target.samples["x"].shape == (3,)
+
+
+def test_simulation_calibration_retains_failures_and_uniform_rank_evidence() -> None:
     posterior_values = jnp.linspace(0.025, 0.975, 20)
     posterior = phx.integration.WeightedSampleTarget(
         {"x": posterior_values},

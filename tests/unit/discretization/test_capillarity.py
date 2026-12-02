@@ -106,7 +106,9 @@ def _rest_pressure_force(discretization: Any, pressure: Any) -> np.ndarray:
     return force
 
 
-def test_capillarity_scenario_1() -> None:
+def test_circular_capillarity_resolves_curvature_sign_and_mesh_invariant_force_density() -> (
+    None
+):
     sigma, radius = 0.7, 0.3
     for phase in ("drop", "bubble"):
         discretization, gradient, (alpha, plic, radial) = _exact_circle(
@@ -126,21 +128,15 @@ def test_capillarity_scenario_1() -> None:
         jump = operator.laplace_pressure_jump(plic, alpha)
         np.testing.assert_allclose(jump[evidence.valid_mask], sigma * curvature)
 
-        velocity = jax.random.normal(
-            jax.random.key(3), (discretization.cell_count, 2)
-        )
+        velocity = jax.random.normal(jax.random.key(3), (discretization.cell_count, 2))
         block = operator.face_rate_block(plic, alpha, velocity)
         source = np.asarray(block.cell_momentum_rate(discretization.cell_count))
         pressure = 2.0 + sigma * curvature * np.asarray(alpha)
         residual = source + _rest_pressure_force(discretization, pressure)
         scale = np.max(np.abs(source))
         assert scale > 0.0
-        rounding = np.max(pressure) * np.max(
-            np.asarray(discretization.face_measures)
-        )
-        assert np.max(np.abs(residual)) <= (
-            64.0 * np.finfo(np.float64).eps * rounding
-        )
+        rounding = np.max(pressure) * np.max(np.asarray(discretization.face_measures))
+        assert np.max(np.abs(residual)) <= (64.0 * np.finfo(np.float64).eps * rounding)
         assert np.sum(source * radial) < 0.0
         np.testing.assert_allclose(block.net_force, 0.0, atol=1.0e-12 * scale)
         np.testing.assert_allclose(
@@ -170,6 +166,9 @@ def test_capillarity_scenario_1() -> None:
         core = np.abs(np.hypot(offset[:, 0], offset[:, 1]) - radius) <= 0.03
         densities.append(np.mean(np.sum(density[core] * radial[core], axis=-1)))
     np.testing.assert_allclose(densities, -sigma / (radius * width), rtol=2.0e-2)
+
+
+def test_planar_zero_force_and_jittable_gradient() -> None:
     operator, plic, alpha = _operator_and_plic("planar")
     velocity = jnp.ones((alpha.size, 2))
     evidence = operator.curvature(plic, alpha)
@@ -199,6 +198,8 @@ def test_capillarity_scenario_1() -> None:
         jnp.zeros_like(result),
     )
 
+
+def test_circle_jump_budget_and_capillary_step() -> None:
     operator, plic, alpha = _operator_and_plic("circle")
     evidence = operator.curvature(plic, alpha)
     active_curvature = evidence.curvature[evidence.valid_mask]
@@ -216,6 +217,9 @@ def test_capillarity_scenario_1() -> None:
     )
     expected = 0.4 * jnp.sqrt(1.0 * 0.25**3 / 0.7)
     assert jnp.allclose(operator.capillary_step(0.25, jnp.ones(alpha.shape)), expected)
+
+
+def test_pure_phase_is_exact_zero_eager_and_filter_jit() -> None:
     for pure_alpha in (0.0, 1.0):
         discretization, gradient = _grid()
         alpha = jnp.full((discretization.cell_count,), pure_alpha, dtype=jnp.float32)
@@ -246,15 +250,13 @@ def test_capillarity_scenario_1() -> None:
             0.25, density, interface_active=plic.interface_active
         )
         compiled_limit = eqx.filter_jit(
-            lambda active: operator.capillary_step(
-                0.25, density, interface_active=active
-            )
+            lambda active: operator.capillary_step(0.25, density, interface_active=active)
         )(plic.interface_active)
         assert bool(jnp.isinf(eager_limit))
         assert bool(jnp.isinf(compiled_limit))
 
 
-def test_capillarity_scenario_2() -> None:
+def test_active_uncertain_and_invalid_inputs_fail_closed() -> None:
     operator, plic, alpha = _operator_and_plic("circle")
     velocity = jnp.ones((alpha.size, 2))
     active_index = int(np.flatnonzero(np.asarray(plic.interface_active))[0])
@@ -282,6 +284,9 @@ def test_capillarity_scenario_2() -> None:
         operator.face_rate_block(plic, alpha, jnp.ones((alpha.size, 3)))
     with pytest.raises(ValueError):
         SurfaceTensionPolicy(-1.0, 1.0, 0.5)
+
+
+def test_unsupported_phase_jump_requires_disabled_surface_tension() -> None:
     discretization, gradient = _grid()
     alpha = jnp.where(discretization.cell_centers[:, 0] < 3.0, 1.0, 0.0)
     plic = UnstructuredVOFPlan(discretization, gradient).reconstruct(alpha)
@@ -301,11 +306,17 @@ def test_capillarity_scenario_2() -> None:
     )
     block = disabled.face_rate_block(plic, alpha, velocity)
     assert jnp.array_equal(block.face_force, jnp.zeros_like(block.face_force))
+
+
+def test_policy_identity_changes_with_policy_fields() -> None:
     first = SurfaceTensionPolicy(1.0, 1.0e-6, 0.5, "a")
     second = SurfaceTensionPolicy(1.1, 1.0e-6, 0.5, "a")
     third = SurfaceTensionPolicy(1.0, 1.0e-6, 0.5, "b")
     assert first.policy_id != second.policy_id
     assert first.policy_id != third.policy_id
+
+
+def test_geometry_identity_mismatch_is_rejected() -> None:
     from types import SimpleNamespace
 
     operator, plic, alpha = _operator_and_plic("circle")

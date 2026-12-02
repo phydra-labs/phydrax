@@ -157,7 +157,7 @@ def _typed_exchange(
     )
 
 
-def test_climate_coupling_scenario_1() -> None:
+def test_climate_typed_window_conserves_coupled_exchange() -> None:
     for requested in [True, False]:
         original = _typed_exchange()
         accepted = advance_coupling_window(
@@ -195,6 +195,9 @@ def test_climate_coupling_scenario_1() -> None:
         np.testing.assert_array_equal(
             accepted.cumulative_exchange_budget, [[-11.0, 11.0]]
         )
+
+
+def test_climate_coupling_window_jit_matches_eager() -> None:
     prepared = _typed_exchange(target_unit=_KILOHEAT)
     result = eqx.filter_jit(advance_coupling_window)(
         prepared, prepared.reference_state, 2.0
@@ -217,7 +220,7 @@ def test_climate_coupling_scenario_1() -> None:
         _typed_exchange(temporal=False)
 
 
-def test_climate_coupling_scenario_2() -> None:
+def test_climate_coupling_rejects_invalid_exchange_without_commit() -> None:
     for failure in ["participant", "stale-proposal"]:
         prepared = _typed_exchange(
             fail=failure == "participant", jacobi=failure == "stale-proposal"
@@ -227,6 +230,9 @@ def test_climate_coupling_scenario_2() -> None:
         assert bool(eqx.tree_equal(result.accepted_state, prepared.reference_state))
         np.testing.assert_array_equal(result.accepted_exchange_budget, 0.0)
         assert float(result.candidate_state.time) == 1.0
+
+
+def test_climate_coupling_replay_is_deterministic_under_jit() -> None:
     prepared = _typed_exchange()
     step = eqx.filter_jit(advance_coupling_window)
     full = step(prepared, prepared.reference_state, 2.0)
@@ -244,6 +250,9 @@ def test_climate_coupling_scenario_2() -> None:
         strict=True,
     ):
         np.testing.assert_allclose(actual, expected)
+
+
+def test_slab_ocean_exchange_preserves_receiver_budget() -> None:
     prepared, _, receiver = slab_ocean_scenario()
     initial = prepared.reference_state
     state = initial.participant_states[initial.subsystem_ids.index(receiver.subsystem_id)]
@@ -315,12 +324,15 @@ def test_slab_ocean_real_freshwater_enthalpy_and_native_restart(tmp_path: Any) -
         read_geophysical_coupling_checkpoint(path, other)
 
 
-def test_climate_coupling_scenario_3() -> None:
+def test_slab_depletion_rejects_native_ocean_ledger_atomically() -> None:
     prepared, _, _ = slab_ocean_scenario(water_rate=1.0, water_mass=0.1)
     result = advance_coupling_window(prepared, prepared.reference_state, 1.0)
     assert not bool(result.successful)
     assert bool(eqx.tree_equal(result.accepted_state, prepared.reference_state))
     np.testing.assert_array_equal(result.accepted_exchange_budget, 0)
+
+
+def test_slab_ocean_time_refinement_converges_to_two_reservoir_solution() -> None:
     prepared, slab, receiver = slab_ocean_scenario(water_rate=0, conductance=1000.0)
     step = eqx.filter_jit(advance_coupling_window)
     index = prepared.reference_state.subsystem_ids.index(slab.subsystem_id)
@@ -350,6 +362,11 @@ def test_climate_coupling_scenario_3() -> None:
             state.cumulative_exchange_budget.sum(axis=1), 0, atol=1e-10
         )
     assert 1.8 < errors[0] / errors[1] < 2.2
+
+
+def test_rigid_lid_adapter_uses_native_heat_and_stress_quadrature_without_water_port() -> (
+    None
+):
     grid = phx.discretization.TensorGridPlan(
         tuple(
             phx.discretization.UniformCellAxisSpec(

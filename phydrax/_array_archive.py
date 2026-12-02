@@ -935,6 +935,216 @@ def _member_sha256(
     return digest.hexdigest()
 
 
+type _ArrayInventorySpec = dict[str, tuple[tuple[int, ...], np.dtype[Any] | None]]
+type _AdmittedArrayMembers = dict[
+    str, tuple[zipfile.ZipInfo, np.dtype[Any], tuple[int, ...]]
+]
+
+
+def _decode_array_manifest(
+    archive: zipfile.ZipFile,
+    manifest_info: zipfile.ZipInfo,
+    policy: ArrayArchiveLimits | None,
+    /,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    try:
+        manifest_text = archive.read(manifest_info).decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ArrayArchiveCorruptionError("Archive manifest is invalid UTF-8.") from error
+    _validate_json_nesting(
+        manifest_text, None if policy is None else policy.max_manifest_nesting
+    )
+    try:
+        manifest = json.loads(
+            manifest_text,
+            object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (json.JSONDecodeError, RecursionError, ValueError) as error:
+        raise ArrayArchiveCorruptionError(
+            "Archive manifest is invalid finite duplicate-free JSON."
+        ) from error
+    if not isinstance(manifest, dict):
+        raise ArrayArchiveCorruptionError("Archive manifest must be an object.")
+    _validate_json_values(manifest)
+    inventory = manifest.get("arrays")
+    if not isinstance(inventory, dict):
+        raise ArrayArchiveCorruptionError("Archive array inventory is missing.")
+    if list(inventory) != sorted(inventory):
+        raise ArrayArchiveCorruptionError(
+            "Archive array inventory ordering is noncanonical."
+        )
+    return manifest, inventory
+
+
+def _admit_array_members(
+    archive: zipfile.ZipFile,
+    members: list[zipfile.ZipInfo],
+    inventory: dict[str, Any],
+    expected: _ArrayInventorySpec | None,
+    policy: ArrayArchiveLimits | None,
+    /,
+) -> _AdmittedArrayMembers:
+    """Verify all members and aggregate extents before allocating array values."""
+    if expected is not None and set(inventory) != set(expected):
+        raise ArrayArchiveCorruptionError(
+            "Archive inventory does not match the exact runtime template."
+        )
+    member_by_name = {member.filename: member for member in members}
+    expected_members = {"manifest.json"}
+    admitted: _AdmittedArrayMembers = {}
+    total_elements = 0
+    for logical_index, (logical_name, record) in enumerate(inventory.items()):
+        if (
+            not isinstance(logical_name, str)
+            or not logical_name
+            or not isinstance(record, dict)
+            or set(record) != {"member", "shape", "dtype", "order", "sha256"}
+        ):
+            raise ArrayArchiveCorruptionError("Archive array inventory is invalid.")
+        member_name = record["member"]
+        if (
+            not isinstance(member_name, str)
+            or member_name != f"arrays/{logical_index:06d}.npy"
+            or member_name not in member_by_name
+            or member_name in expected_members
+        ):
+            raise ArrayArchiveCorruptionError(
+                f"Archive member for array {logical_name!r} is invalid."
+            )
+        checksum = record["sha256"]
+        if (
+            not isinstance(checksum, str)
+            or len(checksum) != 64
+            or any(character not in "0123456789abcdef" for character in checksum)
+        ):
+            raise ArrayArchiveCorruptionError(
+                f"Archive checksum for array {logical_name!r} is invalid."
+            )
+        member = member_by_name[member_name]
+        if _member_sha256(archive, member) != checksum:
+            raise ArrayArchiveCorruptionError(
+                f"Archive array {logical_name!r} checksum failed."
+            )
+        with archive.open(member, mode="r") as stream:
+            dtype, shape, elements = _read_npy_metadata(stream, member.file_size, policy)
+        record_shape = record["shape"]
+        record_dtype = record["dtype"]
+        if (
+            not isinstance(record_shape, list)
+            or any(type(extent) is not int for extent in record_shape)
+            or not isinstance(record_dtype, str)
+            or record["order"] != "C"
+            or record_shape != list(shape)
+            or record_dtype != dtype.str
+        ):
+            raise ArrayArchiveCorruptionError(
+                f"Archive array {logical_name!r} metadata is inconsistent."
+            )
+        if expected is not None:
+            expected_shape, expected_dtype = expected[logical_name]
+            if shape != expected_shape or (
+                expected_dtype is not None and dtype != expected_dtype
+            ):
+                raise ArrayArchiveCorruptionError(
+                    f"Archive array {logical_name!r} changed template shape, dtype, or byte count."
+                )
+        if policy is None:
+            if total_elements > int(np.iinfo(np.intp).max) - elements:
+                raise ArrayArchiveCorruptionError(
+                    "Archive array extents exceed addressable elements."
+                )
+        elif total_elements > policy.max_total_array_elements - elements:
+            raise ArrayArchiveCorruptionError(
+                "Archive arrays exceed the aggregate element limit."
+            )
+        total_elements += elements
+        expected_members.add(member_name)
+        admitted[logical_name] = (member, dtype, shape)
+    if set(member_by_name) != expected_members:
+        raise ArrayArchiveCorruptionError("Archive contains unexpected members.")
+    return admitted
+
+
+def _zip_payload_start(container: BinaryIO, member: zipfile.ZipInfo, /) -> int:
+    container.seek(member.header_offset)
+    local_header = container.read(30)
+    name_size, extra_size = struct.unpack_from("<HH", local_header, 26)
+    return member.header_offset + 30 + name_size + extra_size
+
+
+def _load_admitted_array(
+    archive: zipfile.ZipFile,
+    container: BinaryIO,
+    admitted: tuple[zipfile.ZipInfo, np.dtype[Any], tuple[int, ...]],
+    logical_name: str,
+    checksum: str,
+    policy: ArrayArchiveLimits | None,
+    /,
+    *,
+    map_arrays: bool,
+    immutable_arrays: bool,
+) -> np.ndarray:
+    member, dtype, shape = admitted
+    try:
+        with archive.open(member, mode="r") as stream:
+            if map_arrays:
+                _read_npy_metadata(stream, member.file_size, policy)
+                array_offset = stream.tell()
+                offset = _zip_payload_start(container, member) + array_offset
+                value = (
+                    np.memmap(
+                        container,
+                        mode="r",
+                        dtype=dtype,
+                        shape=shape,
+                        offset=offset,
+                        order="C",
+                    )
+                    if math.prod(shape)
+                    else np.empty(shape, dtype=dtype)
+                )
+            elif immutable_arrays:
+                payload_dtype, payload_shape, elements = _read_npy_metadata(
+                    stream, member.file_size, policy
+                )
+                if payload_dtype != dtype or payload_shape != shape:
+                    raise ArrayArchiveCorruptionError(
+                        f"Archive array {logical_name!r} metadata changed while loading."
+                    )
+                header_size = stream.tell()
+                container.seek(_zip_payload_start(container, member))
+                header = container.read(header_size)
+                byte_count = elements * dtype.itemsize
+                payload = container.read(byte_count)
+                if len(payload) != byte_count:
+                    raise ArrayArchiveCorruptionError(
+                        f"Archive array {logical_name!r} payload is truncated."
+                    )
+                digest = hashlib.sha256()
+                digest.update(header)
+                digest.update(payload)
+                if len(header) != header_size or digest.hexdigest() != checksum:
+                    raise ArrayArchiveCorruptionError(
+                        f"Archive array {logical_name!r} changed while loading."
+                    )
+                value = np.ndarray(shape, dtype=dtype, buffer=payload, order="C")
+            else:
+                value = np.load(
+                    stream, allow_pickle=False, max_header_size=member.file_size
+                )
+    except (EOFError, OSError, ValueError) as error:
+        raise ArrayArchiveCorruptionError(
+            f"Archive array {logical_name!r} is invalid."
+        ) from error
+    if value.shape != shape or value.dtype != dtype:
+        raise ArrayArchiveCorruptionError(
+            f"Archive array {logical_name!r} metadata changed while loading."
+        )
+    value.setflags(write=False)
+    return value
+
+
 def read_array_archive(
     path: str | os.PathLike[str],
     /,
@@ -966,7 +1176,7 @@ def _read_array_archive(
         raise ValueError("Archive arrays cannot be both mapped and immutable snapshots.")
     source = Path(os.fspath(path))
     policy = _resolved_archive_limits(limits)
-    expected: dict[str, tuple[tuple[int, ...], np.dtype[Any] | None]] | None = None
+    expected: _ArrayInventorySpec | None = None
     if expected_inventory is not None:
         if not isinstance(expected_inventory, Mapping):
             raise TypeError("expected_inventory must be a mapping or None.")
@@ -994,207 +1204,21 @@ def _read_array_archive(
             zipfile.ZipFile(container, mode="r") as archive,
         ):
             members, manifest_info = _preflight_members(archive, policy)
-            try:
-                manifest_text = archive.read(manifest_info).decode("utf-8")
-            except UnicodeDecodeError as error:
-                raise ArrayArchiveCorruptionError(
-                    "Archive manifest is invalid UTF-8."
-                ) from error
-            _validate_json_nesting(
-                manifest_text,
-                None if policy is None else policy.max_manifest_nesting,
-            )
-            try:
-                manifest = json.loads(
-                    manifest_text,
-                    object_pairs_hook=_unique_json_object,
-                    parse_constant=_reject_json_constant,
+            manifest, inventory = _decode_array_manifest(archive, manifest_info, policy)
+            admitted = _admit_array_members(archive, members, inventory, expected, policy)
+            values = {
+                logical_name: _load_admitted_array(
+                    archive,
+                    container,
+                    member,
+                    logical_name,
+                    inventory[logical_name]["sha256"],
+                    policy,
+                    map_arrays=map_arrays,
+                    immutable_arrays=immutable_arrays,
                 )
-            except (json.JSONDecodeError, RecursionError, ValueError) as error:
-                raise ArrayArchiveCorruptionError(
-                    "Archive manifest is invalid finite duplicate-free JSON."
-                ) from error
-            if not isinstance(manifest, dict):
-                raise ArrayArchiveCorruptionError("Archive manifest must be an object.")
-            _validate_json_values(manifest)
-            inventory = manifest.get("arrays")
-            if not isinstance(inventory, dict):
-                raise ArrayArchiveCorruptionError("Archive array inventory is missing.")
-            if list(inventory) != sorted(inventory):
-                raise ArrayArchiveCorruptionError(
-                    "Archive array inventory ordering is noncanonical."
-                )
-            if expected is not None and set(inventory) != set(expected):
-                raise ArrayArchiveCorruptionError(
-                    "Archive inventory does not match the exact runtime template."
-                )
-            member_by_name = {member.filename: member for member in members}
-            expected_members = {"manifest.json"}
-            admitted: dict[
-                str, tuple[zipfile.ZipInfo, np.dtype[Any], tuple[int, ...]]
-            ] = {}
-            total_elements = 0
-            for logical_index, (logical_name, record) in enumerate(inventory.items()):
-                if (
-                    not isinstance(logical_name, str)
-                    or not logical_name
-                    or not isinstance(record, dict)
-                    or set(record) != {"member", "shape", "dtype", "order", "sha256"}
-                ):
-                    raise ArrayArchiveCorruptionError(
-                        "Archive array inventory is invalid."
-                    )
-                member_name = record["member"]
-                if (
-                    not isinstance(member_name, str)
-                    or member_name != f"arrays/{logical_index:06d}.npy"
-                    or member_name not in member_by_name
-                    or member_name in expected_members
-                ):
-                    raise ArrayArchiveCorruptionError(
-                        f"Archive member for array {logical_name!r} is invalid."
-                    )
-                checksum = record["sha256"]
-                if (
-                    not isinstance(checksum, str)
-                    or len(checksum) != 64
-                    or any(character not in "0123456789abcdef" for character in checksum)
-                ):
-                    raise ArrayArchiveCorruptionError(
-                        f"Archive checksum for array {logical_name!r} is invalid."
-                    )
-                member = member_by_name[member_name]
-                if _member_sha256(archive, member) != checksum:
-                    raise ArrayArchiveCorruptionError(
-                        f"Archive array {logical_name!r} checksum failed."
-                    )
-                with archive.open(member, mode="r") as stream:
-                    dtype, shape, elements = _read_npy_metadata(
-                        stream, member.file_size, policy
-                    )
-                record_shape = record["shape"]
-                record_dtype = record["dtype"]
-                record_order = record["order"]
-                if (
-                    not isinstance(record_shape, list)
-                    or any(type(extent) is not int for extent in record_shape)
-                    or not isinstance(record_dtype, str)
-                    or record_order != "C"
-                    or record_shape != list(shape)
-                    or record_dtype != dtype.str
-                ):
-                    raise ArrayArchiveCorruptionError(
-                        f"Archive array {logical_name!r} metadata is inconsistent."
-                    )
-                if expected is not None:
-                    expected_shape, expected_dtype = expected[logical_name]
-                    if shape != expected_shape or (
-                        expected_dtype is not None and dtype != expected_dtype
-                    ):
-                        raise ArrayArchiveCorruptionError(
-                            f"Archive array {logical_name!r} changed template shape, dtype, or byte count."
-                        )
-                if policy is None:
-                    if total_elements > int(np.iinfo(np.intp).max) - elements:
-                        raise ArrayArchiveCorruptionError(
-                            "Archive array extents exceed addressable elements."
-                        )
-                elif total_elements > policy.max_total_array_elements - elements:
-                    raise ArrayArchiveCorruptionError(
-                        "Archive arrays exceed the aggregate element limit."
-                    )
-                total_elements += elements
-                expected_members.add(member_name)
-                admitted[logical_name] = (member, dtype, shape)
-            if set(member_by_name) != expected_members:
-                raise ArrayArchiveCorruptionError("Archive contains unexpected members.")
-
-            values: dict[str, np.ndarray] = {}
-            for logical_name, record in inventory.items():
-                member, dtype, shape = admitted[logical_name]
-                try:
-                    with archive.open(member, mode="r") as stream:
-                        if map_arrays:
-                            _read_npy_metadata(stream, member.file_size, policy)
-                            array_offset = stream.tell()
-                            container.seek(member.header_offset)
-                            local_header = container.read(30)
-                            name_size, extra_size = struct.unpack_from(
-                                "<HH", local_header, 26
-                            )
-                            offset = (
-                                member.header_offset
-                                + 30
-                                + name_size
-                                + extra_size
-                                + array_offset
-                            )
-                            value = (
-                                np.memmap(
-                                    container,
-                                    mode="r",
-                                    dtype=dtype,
-                                    shape=shape,
-                                    offset=offset,
-                                    order="C",
-                                )
-                                if math.prod(shape)
-                                else np.empty(shape, dtype=dtype)
-                            )
-                        elif immutable_arrays:
-                            payload_dtype, payload_shape, elements = _read_npy_metadata(
-                                stream, member.file_size, policy
-                            )
-                            if payload_dtype != dtype or payload_shape != shape:
-                                raise ArrayArchiveCorruptionError(
-                                    f"Archive array {logical_name!r} metadata changed while loading."
-                                )
-                            header_size = stream.tell()
-                            container.seek(member.header_offset)
-                            local_header = container.read(30)
-                            name_size, extra_size = struct.unpack_from(
-                                "<HH", local_header, 26
-                            )
-                            member_start = (
-                                member.header_offset + 30 + name_size + extra_size
-                            )
-                            container.seek(member_start)
-                            header = container.read(header_size)
-                            byte_count = elements * dtype.itemsize
-                            payload = container.read(byte_count)
-                            if len(payload) != byte_count:
-                                raise ArrayArchiveCorruptionError(
-                                    f"Archive array {logical_name!r} payload is truncated."
-                                )
-                            digest = hashlib.sha256()
-                            digest.update(header)
-                            digest.update(payload)
-                            if (
-                                len(header) != header_size
-                                or digest.hexdigest() != record["sha256"]
-                            ):
-                                raise ArrayArchiveCorruptionError(
-                                    f"Archive array {logical_name!r} changed while loading."
-                                )
-                            value = np.ndarray(
-                                shape, dtype=dtype, buffer=payload, order="C"
-                            )
-                        else:
-                            value = np.load(
-                                stream,
-                                allow_pickle=False,
-                                max_header_size=member.file_size,
-                            )
-                except (EOFError, OSError, ValueError) as error:
-                    raise ArrayArchiveCorruptionError(
-                        f"Archive array {logical_name!r} is invalid."
-                    ) from error
-                if value.shape != shape or value.dtype != dtype:
-                    raise ArrayArchiveCorruptionError(
-                        f"Archive array {logical_name!r} metadata changed while loading."
-                    )
-                value.setflags(write=False)
-                values[logical_name] = value
+                for logical_name, member in admitted.items()
+            }
             return manifest, values
     except ArrayArchiveError:
         raise

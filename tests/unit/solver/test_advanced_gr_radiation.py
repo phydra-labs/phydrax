@@ -95,7 +95,7 @@ def _geometry(
     )
 
 
-def test_advanced_gr_radiation_scenario_1() -> None:
+def test_periodic_gr_m1_preserves_uniform_stream_and_closes_balance_ledger() -> None:
     scale, convention = _contracts()
     system = GRGrayM1RadiationSystem(scale, convention)
     grid = phx.discretization.TensorGridPlan(
@@ -123,6 +123,11 @@ def test_advanced_gr_radiation_scenario_1() -> None:
     np.testing.assert_allclose(result.state.radiation_state, state.radiation_state)
     np.testing.assert_allclose(result.attempted_ledger.balance_defect, 0.0, atol=1.0e-7)
     assert bool(result.attempted_ledger.qualified)
+
+
+def test_m1_vacuum_boundary_removes_incoming_flux_and_reflective_boundary_flips_it() -> (
+    None
+):
     scale, convention = _contracts()
     system = GRGrayM1RadiationSystem(scale, convention)
     geometry = _geometry(scale, convention)
@@ -141,6 +146,9 @@ def test_advanced_gr_radiation_scenario_1() -> None:
     np.testing.assert_allclose(transmitted, outgoing)
     np.testing.assert_allclose(mirrored[1], -incoming[1])
     assert bool(clipped_valid & transmitted_valid & mirrored_valid)
+
+
+def test_force_free_transition_is_hysteretic_and_balances_restoration_energy() -> None:
     scale, convention = _contracts()
     geometry = _geometry(scale, convention)
     eos = GammaLawEOS(scale, 4.0 / 3.0, minimum_density=1.0e-12)
@@ -180,7 +188,9 @@ def test_advanced_gr_radiation_scenario_1() -> None:
     assert float(jnp.abs(restored.ledger.reservoir_energy_change)) > 0.0
 
 
-def test_advanced_gr_radiation_scenario_2() -> None:
+def test_polarized_absorption_and_faraday_rotation_feed_back_exact_four_momentum() -> (
+    None
+):
     scale, convention = _contracts()
     geometry = _geometry(scale, convention)
     plan = GRPolarizedRadiationFeedbackPlan(scale, convention, jnp.asarray((1.0, 1.0)))
@@ -207,6 +217,9 @@ def test_advanced_gr_radiation_scenario_2() -> None:
     np.testing.assert_allclose(result.ledger.energy_balance_residual, 0.0, atol=1.0e-7)
     np.testing.assert_allclose(result.ledger.momentum_balance_residual, 0.0, atol=1.0e-7)
     assert bool(result.stress_energy.valid)
+
+
+def test_uniform_grrmhd_imex_step_preserves_equilibrium_and_all_ledgers() -> None:
     base, _, conserved, radiation, magnetic_flux, stages = _coupled_grrmhd_fixture()
     state = base.initialize(
         conserved,
@@ -229,6 +242,11 @@ def test_advanced_gr_radiation_scenario_2() -> None:
     np.testing.assert_allclose(
         result.accepted_ledger.source_momentum_defect, 0.0, atol=1.0e-8
     )
+
+
+def test_uniform_implicit_four_force_accepts_absorption_and_preserves_total_energy() -> (
+    None
+):
     base, _, conserved, radiation, _, stages = _coupled_grrmhd_fixture()
     interaction = GRGrayRadiationInteractionPlan(
         base.radiation_transport.system,
@@ -251,6 +269,9 @@ def test_advanced_gr_radiation_scenario_2() -> None:
     np.testing.assert_allclose(result.ledger.momentum_defect, 0.0, atol=1.0e-10)
     assert bool(jnp.all(result.ledger.jacobian_fallback))
     assert not bool(result.derivative_valid)
+
+
+def test_grrmhd_production_adapter_commits_only_the_accepted_fixed_step() -> None:
     base, _, conserved, radiation, magnetic_flux, stages = _coupled_grrmhd_fixture()
     runtime_state = base.initialize(
         conserved,
@@ -267,6 +288,9 @@ def test_advanced_gr_radiation_scenario_2() -> None:
     assert bool(result.successful)
     assert int(result.accepted_state.runtime_state.accepted_step) == 1
     assert float(result.accepted_state.runtime_state.time) == 1.0e-5
+
+
+def test_grrmhd_z4c_adapter_combines_material_and_radiation_stress_at_one_stage() -> None:
     base, _, conserved, radiation, magnetic_flux, stages = _coupled_grrmhd_fixture()
     state = base.initialize(
         conserved,

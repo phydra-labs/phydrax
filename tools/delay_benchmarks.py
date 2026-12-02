@@ -125,8 +125,73 @@ def run_benchmarks(
     base = jnp.linspace(0.5, 1.5, state_dim)
     delays = jnp.asarray([0.2, 0.37, 0.5])
     weights = jnp.asarray([0.2, 0.3, 0.5])
-    smooth_t1 = 2.0
     smooth_rate = jnp.asarray(0.4)
+    ordinary_smooth, delay_smooth, fixed_delay_smooth, smooth_expected = (
+        _prepare_smooth_delay_cases(base, delays, weights, smooth_rate, fixed_steps)
+    )
+    implicit_stiff, fixed_stiff, stiff_expected = _prepare_stiff_delay_cases(
+        base, fixed_steps
+    )
+    family_t1, family_times, family_expected, functional_delay, transformed_neutral = (
+        _prepare_functional_and_neutral_cases(base, smooth_rate, family_steps)
+    )
+    rough_delay_davie, prescribed_jump_delay = _prepare_driven_delay_cases(
+        base, smooth_rate, family_steps, family_times, family_t1
+    )
+    convolution_volterra, caputo_order_one = _prepare_volterra_and_caputo_cases(
+        base, family_times, family_t1
+    )
+    records = _measure_canonical_delay_cases(
+        ordinary_smooth,
+        delay_smooth,
+        fixed_delay_smooth,
+        implicit_stiff,
+        fixed_stiff,
+        smooth_rate,
+        smooth_expected,
+        stiff_expected,
+        repeats,
+    )
+    family_records = _measure_delay_family_cases(
+        functional_delay,
+        transformed_neutral,
+        rough_delay_davie,
+        prescribed_jump_delay,
+        convolution_volterra,
+        caputo_order_one,
+        base,
+        smooth_rate,
+        family_expected,
+        repeats,
+    )
+    memory_behavior = _measure_history_storage(base, delays, weights, smooth_rate)
+    return {
+        "configuration": {
+            "backend": jax.default_backend(),
+            "repeats": repeats,
+            "state_dim": state_dim,
+            "num_delays": delays.size,
+            "fixed_steps": fixed_steps,
+            "family_steps": family_steps,
+            "dtype": str(base.dtype),
+        },
+        "benchmarks": records,
+        "family_benchmarks": family_records,
+        "memory_behavior": memory_behavior,
+    }
+
+
+type _DelayOperation = Callable[[jax.Array], tuple[jax.Array, jax.Array, jax.Array]]
+
+
+def _prepare_smooth_delay_cases(
+    base: jax.Array,
+    delays: jax.Array,
+    weights: jax.Array,
+    smooth_rate: jax.Array,
+    fixed_steps: int,
+) -> tuple[_DelayOperation, _DelayOperation, _DelayOperation, jax.Array]:
+    smooth_t1 = 2.0
     smooth_expected = jnp.exp(smooth_rate * smooth_t1) * base
 
     def ordinary_smooth(rate: Any) -> Any:
@@ -198,6 +263,12 @@ def run_benchmarks(
             solution.stats["num_rejected_steps"],
         )
 
+    return ordinary_smooth, delay_smooth, fixed_delay_smooth, smooth_expected
+
+
+def _prepare_stiff_delay_cases(
+    base: jax.Array, fixed_steps: int
+) -> tuple[_DelayOperation, _DelayOperation, jax.Array]:
     stiff_delay = 0.2
     stiff_t1 = 0.5
     stiff_expected = jnp.exp(-stiff_t1) * base
@@ -250,6 +321,14 @@ def run_benchmarks(
             solution.stats["num_rejected_steps"],
         )
 
+    return implicit_stiff, fixed_stiff, stiff_expected
+
+
+def _prepare_functional_and_neutral_cases(
+    base: jax.Array,
+    smooth_rate: jax.Array,
+    family_steps: int,
+) -> tuple[float, jax.Array, jax.Array, _DelayOperation, _DelayOperation]:
     family_t1 = 1.0
     family_times = jnp.linspace(0.0, family_t1, family_steps + 1)
     family_expected = jnp.exp(smooth_rate * family_t1) * base
@@ -320,6 +399,16 @@ def run_benchmarks(
             solution.stats["num_rejected_steps"],
         )
 
+    return family_t1, family_times, family_expected, functional_delay, transformed_neutral
+
+
+def _prepare_driven_delay_cases(
+    base: jax.Array,
+    smooth_rate: jax.Array,
+    family_steps: int,
+    family_times: jax.Array,
+    family_t1: float,
+) -> tuple[_DelayOperation, _DelayOperation]:
     rough_delay = 4.0 / family_steps
     rough_control = phx.stochastic.GeometricRoughPath.from_values(
         family_times,
@@ -386,6 +475,14 @@ def run_benchmarks(
             solution.stats["num_rejected_steps"],
         )
 
+    return rough_delay_davie, prescribed_jump_delay
+
+
+def _prepare_volterra_and_caputo_cases(
+    base: jax.Array,
+    family_times: jax.Array,
+    family_t1: float,
+) -> tuple[_DelayOperation, _DelayOperation]:
     def convolution_volterra(rate: Any) -> Any:
         problem = phx.solver.ConvolutionVolterraProblem(
             lambda time, state, args: args * state,
@@ -423,6 +520,20 @@ def run_benchmarks(
             solution.stats["num_rejected_steps"],
         )
 
+    return convolution_volterra, caputo_order_one
+
+
+def _measure_canonical_delay_cases(
+    ordinary_smooth: _DelayOperation,
+    delay_smooth: _DelayOperation,
+    fixed_delay_smooth: _DelayOperation,
+    implicit_stiff: _DelayOperation,
+    fixed_stiff: _DelayOperation,
+    smooth_rate: jax.Array,
+    smooth_expected: jax.Array,
+    stiff_expected: jax.Array,
+    repeats: int,
+) -> dict[str, dict[str, Any]]:
     records = {}
     observed, timings = _measure(ordinary_smooth, smooth_rate, repeats=repeats)
     records["ordinary_tsit5_smooth"] = _record(
@@ -460,7 +571,21 @@ def run_benchmarks(
         stiff_expected,
         timings,
     )
+    return records
 
+
+def _measure_delay_family_cases(
+    functional_delay: _DelayOperation,
+    transformed_neutral: _DelayOperation,
+    rough_delay_davie: _DelayOperation,
+    prescribed_jump_delay: _DelayOperation,
+    convolution_volterra: _DelayOperation,
+    caputo_order_one: _DelayOperation,
+    base: jax.Array,
+    smooth_rate: jax.Array,
+    family_expected: jax.Array,
+    repeats: int,
+) -> dict[str, dict[str, Any]]:
     family_records = {}
     observed, timings = _measure(functional_delay, smooth_rate, repeats=repeats)
     family_records["functional_delay_euler"] = _record(
@@ -512,7 +637,15 @@ def run_benchmarks(
         family_expected,
         timings,
     )
+    return family_records
 
+
+def _measure_history_storage(
+    base: jax.Array,
+    delays: jax.Array,
+    weights: jax.Array,
+    smooth_rate: jax.Array,
+) -> dict[str, Any]:
     def rolling_memory(horizon: Any) -> Any:
         problem = _constant_delay_problem(
             lambda time, state, delayed, args: jnp.tensordot(
@@ -600,7 +733,7 @@ def run_benchmarks(
     long_memory = segmented_memory(8.0)
     short_rolling_memory = rolling_memory(2.0)
     long_rolling_memory = rolling_memory(8.0)
-    memory_behavior = {
+    return {
         "method": "solve_diffrax_delay_segmented(Euler)",
         "execution_mode": "host-segmented",
         "short": short_memory,
@@ -625,20 +758,6 @@ def run_benchmarks(
                 == long_rolling_memory["active_history_bytes"]
             ),
         },
-    }
-    return {
-        "configuration": {
-            "backend": jax.default_backend(),
-            "repeats": repeats,
-            "state_dim": state_dim,
-            "num_delays": delays.size,
-            "fixed_steps": fixed_steps,
-            "family_steps": family_steps,
-            "dtype": str(base.dtype),
-        },
-        "benchmarks": records,
-        "family_benchmarks": family_records,
-        "memory_behavior": memory_behavior,
     }
 
 

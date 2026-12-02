@@ -788,6 +788,64 @@ def _cluster_component(
     return left_result + right_result
 
 
+def _cluster_tagged_patch_level(
+    plan: VariablePatchTopologyCompiler,
+    level: int,
+    buffered: set[tuple[int, ...]],
+    /,
+) -> tuple[list[tuple[int, LogicalPatchBox]], tuple[str, str] | None]:
+    """Cluster one buffered level on the admitted fine-grid alignment."""
+    self = plan
+    failure = None
+    level_plan = self.plan.levels[level + 1]
+    alignment = tuple(
+        int(
+            np.lcm(
+                np.gcd.reduce(
+                    [bucket.signature.alignment[axis] for bucket in level_plan.buckets]
+                ),
+                self.plan.levels[level].refinement_ratio,
+            )
+        )
+        for axis in range(level_plan.dimension)
+    )
+    components = _components(
+        buffered,
+        self.plan.global_cell_shapes[level],
+        self.plan.periodic_axes,
+    )
+    candidate_pairs: list[tuple[int, LogicalPatchBox]] = []
+    for component in components:
+        refined = np.unique(
+            (
+                np.asarray(sorted(component), dtype=np.int64)[:, None, :]
+                * self.plan.levels[level].refinement_ratio
+                + np.indices(
+                    (self.plan.levels[level].refinement_ratio,) * level_plan.dimension
+                )
+                .reshape(level_plan.dimension, -1)
+                .T[None, :, :]
+            ).reshape(-1, level_plan.dimension),
+            axis=0,
+        )
+        clustered = _cluster_component(
+            level_plan,
+            level + 1,
+            refined,
+            alignment,
+            self.plan.global_cell_shapes[level + 1],
+            self.clustering,
+        )
+        if clustered is None:
+            failure = (
+                "clustering_failed",
+                "Tagged component cannot meet the admitted shape and clustering policy.",
+            )
+            break
+        candidate_pairs.extend(clustered)
+    return candidate_pairs, failure
+
+
 class VariablePatchTopologyCompiler(StrictModule, NonTrainableState):
     """Deterministic host clustering into finite static patch buckets."""
 
@@ -953,56 +1011,8 @@ class VariablePatchTopologyCompiler(StrictModule, NonTrainableState):
                 self.plan.periodic_axes,
             )
             tag_counts.append(len(buffered))
+            candidate_pairs, failure = _cluster_tagged_patch_level(self, level, buffered)
             level_plan = self.plan.levels[level + 1]
-            alignment = tuple(
-                int(
-                    np.lcm(
-                        np.gcd.reduce(
-                            [
-                                bucket.signature.alignment[axis]
-                                for bucket in level_plan.buckets
-                            ]
-                        ),
-                        self.plan.levels[level].refinement_ratio,
-                    )
-                )
-                for axis in range(level_plan.dimension)
-            )
-            components = _components(
-                buffered,
-                self.plan.global_cell_shapes[level],
-                self.plan.periodic_axes,
-            )
-            candidate_pairs: list[tuple[int, LogicalPatchBox]] = []
-            for component in components:
-                refined = np.unique(
-                    (
-                        np.asarray(sorted(component), dtype=np.int64)[:, None, :]
-                        * self.plan.levels[level].refinement_ratio
-                        + np.indices(
-                            (self.plan.levels[level].refinement_ratio,)
-                            * level_plan.dimension
-                        )
-                        .reshape(level_plan.dimension, -1)
-                        .T[None, :, :]
-                    ).reshape(-1, level_plan.dimension),
-                    axis=0,
-                )
-                clustered = _cluster_component(
-                    level_plan,
-                    level + 1,
-                    refined,
-                    alignment,
-                    self.plan.global_cell_shapes[level + 1],
-                    self.clustering,
-                )
-                if clustered is None:
-                    failure = (
-                        "clustering_failed",
-                        "Tagged component cannot meet the admitted shape and clustering policy.",
-                    )
-                    break
-                candidate_pairs.extend(clustered)
             if failure is not None:
                 break
             candidate_boxes = tuple(box for _, box in candidate_pairs)

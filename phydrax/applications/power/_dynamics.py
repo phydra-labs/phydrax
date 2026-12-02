@@ -248,8 +248,12 @@ class PowerDynamicsModel(StrictModule):
         """
         value = jnp.asarray(voltage)
         if self.load_model == "constant_impedance":
-            assert self.load_admittance is not None
-            return self.load_admittance * value
+            admittance = self.load_admittance
+            if admittance is None:
+                raise RuntimeError(
+                    "Constant-impedance loads require prepared admittance."
+                )
+            return admittance * value
         power = self.compiled.load_power
         denominator = jnp.where(power != 0, value, jnp.ones_like(value))
         return jnp.conj(power / denominator)
@@ -426,6 +430,107 @@ class PowerDynamicsInitialization(StrictModule):
     status: str = eqx.field(static=True)
 
 
+def _assemble_machine_equilibrium(
+    compiled: CompiledNetwork,
+    selected: tuple[Machine, ...],
+    machine_generators: tuple[int, ...],
+    machine_buses: tuple[int, ...],
+    infinite_indices: tuple[int, ...],
+    voltage: Array,
+    generator_power: Array,
+    load_model: Literal["constant_power", "constant_impedance"],
+    load_admittance: Array | None,
+    topology: PowerTopology,
+    /,
+) -> tuple[PowerDynamicsModel, Array]:
+    """Bind machine equilibria and controller references to the DAE state layout."""
+    net = compiled.network
+    states, offsets, names, ratios, emfs, mechanical_refs, field_refs, voltage_refs = (
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+        [],
+    )
+    for machine, generator_index, bus in zip(
+        selected, machine_generators, machine_buses, strict=True
+    ):
+        ratio = (
+            net.base_mva if machine.base_mva is None else machine.base_mva
+        ) / net.base_mva
+        current = jnp.conj(generator_power[generator_index] / voltage[bus]) / ratio
+        resistance = machine.stator_resistance
+        reactance = (
+            machine.xd_prime if isinstance(machine, ClassicalMachine) else machine.xq
+        )
+        internal = voltage[bus] + (resistance + 1j * reactance) * current
+        delta = jnp.angle(internal)
+        rotor_current = current * jnp.exp(-1j * delta)
+        rotor_voltage = voltage[bus] * jnp.exp(-1j * delta)
+        iq, id_ = rotor_current.real, -rotor_current.imag
+        eq = rotor_voltage.real + resistance * iq + machine.xd_prime * id_
+        mechanical = (
+            generator_power[generator_index].real / ratio
+            + resistance * jnp.abs(current) ** 2
+        )
+        offsets.append(len(states))
+        states.extend((delta, jnp.zeros_like(delta)))
+        local_names = ["delta", "speed_deviation"]
+        if isinstance(machine, ClassicalMachine):
+            field = jnp.abs(internal)
+            voltage_ref = jnp.abs(voltage[bus])
+        else:
+            ed = -rotor_voltage.imag + resistance * id_ - machine.xq_prime * iq
+            field = eq + (machine.xd - machine.xd_prime) * id_
+            states.extend((eq, ed))
+            local_names.extend(("eq_prime", "ed_prime"))
+            voltage_ref = jnp.abs(voltage[bus])
+            if isinstance(machine.avr, FirstOrderAVR):
+                if not machine.avr.lower <= float(field) <= machine.avr.upper:
+                    raise ValueError(
+                        f"{machine.generator}: PF field voltage violates AVR command limits."
+                    )
+                voltage_ref = voltage_ref + field / machine.avr.gain
+                states.append(field)
+                local_names.append("field_voltage")
+        if isinstance(machine.governor, DroopGovernor):
+            if not machine.governor.lower <= float(mechanical) <= machine.governor.upper:
+                raise ValueError(
+                    f"{machine.generator}: PF mechanical power violates governor command limits."
+                )
+            states.append(mechanical)
+            local_names.append("mechanical_power")
+        names.extend(f"{machine.generator}:{name}" for name in local_names)
+        ratios.append(ratio)
+        emfs.append(jnp.abs(internal))
+        mechanical_refs.append(mechanical)
+        field_refs.append(field)
+        voltage_refs.append(voltage_ref)
+    model = PowerDynamicsModel(
+        compiled,
+        selected,
+        load_model,
+        load_admittance,
+        machine_buses,
+        machine_generators,
+        tuple(offsets),
+        tuple(names),
+        infinite_indices,
+        voltage[jnp.asarray(infinite_indices, dtype=jnp.int32)],
+        jnp.asarray(ratios),
+        jnp.stack(emfs),
+        jnp.stack(mechanical_refs),
+        jnp.stack(field_refs),
+        jnp.stack(voltage_refs),
+        topology,
+    )
+    state = jnp.concatenate((jnp.stack(states), voltage.real, voltage.imag))
+    return model, state
+
+
 def initialize_power_dynamics(
     network: CompiledNetwork | PowerNetwork,
     power_flow: PowerFlowResult,
@@ -559,89 +664,18 @@ def initialize_power_dynamics(
         raise ValueError(
             "Every dynamic island requires a machine or infinite-bus source."
         )
-    states, offsets, names, ratios, emfs, mechanical_refs, field_refs, voltage_refs = (
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-        [],
-    )
-    for machine, generator_index, bus in zip(
-        selected, machine_generators, machine_buses, strict=True
-    ):
-        ratio = (
-            net.base_mva if machine.base_mva is None else machine.base_mva
-        ) / net.base_mva
-        current = jnp.conj(generator_power[generator_index] / voltage[bus]) / ratio
-        resistance = machine.stator_resistance
-        reactance = (
-            machine.xd_prime if isinstance(machine, ClassicalMachine) else machine.xq
-        )
-        internal = voltage[bus] + (resistance + 1j * reactance) * current
-        delta = jnp.angle(internal)
-        rotor_current = current * jnp.exp(-1j * delta)
-        rotor_voltage = voltage[bus] * jnp.exp(-1j * delta)
-        iq, id_ = rotor_current.real, -rotor_current.imag
-        eq = rotor_voltage.real + resistance * iq + machine.xd_prime * id_
-        mechanical = (
-            generator_power[generator_index].real / ratio
-            + resistance * jnp.abs(current) ** 2
-        )
-        offsets.append(len(states))
-        states.extend((delta, jnp.zeros_like(delta)))
-        local_names = ["delta", "speed_deviation"]
-        if isinstance(machine, ClassicalMachine):
-            field = jnp.abs(internal)
-            voltage_ref = jnp.abs(voltage[bus])
-        else:
-            ed = -rotor_voltage.imag + resistance * id_ - machine.xq_prime * iq
-            field = eq + (machine.xd - machine.xd_prime) * id_
-            states.extend((eq, ed))
-            local_names.extend(("eq_prime", "ed_prime"))
-            voltage_ref = jnp.abs(voltage[bus])
-            if isinstance(machine.avr, FirstOrderAVR):
-                if not machine.avr.lower <= float(field) <= machine.avr.upper:
-                    raise ValueError(
-                        f"{machine.generator}: PF field voltage violates AVR command limits."
-                    )
-                voltage_ref = voltage_ref + field / machine.avr.gain
-                states.append(field)
-                local_names.append("field_voltage")
-        if isinstance(machine.governor, DroopGovernor):
-            if not machine.governor.lower <= float(mechanical) <= machine.governor.upper:
-                raise ValueError(
-                    f"{machine.generator}: PF mechanical power violates governor command limits."
-                )
-            states.append(mechanical)
-            local_names.append("mechanical_power")
-        names.extend(f"{machine.generator}:{name}" for name in local_names)
-        ratios.append(ratio)
-        emfs.append(jnp.abs(internal))
-        mechanical_refs.append(mechanical)
-        field_refs.append(field)
-        voltage_refs.append(voltage_ref)
-    model = PowerDynamicsModel(
+    model, state = _assemble_machine_equilibrium(
         compiled,
         selected,
+        machine_generators,
+        machine_buses,
+        infinite_indices,
+        voltage,
+        generator_power,
         load_model,
         load_admittance,
-        machine_buses,
-        machine_generators,
-        tuple(offsets),
-        tuple(names),
-        infinite_indices,
-        voltage[jnp.asarray(infinite_indices, dtype=jnp.int32)],
-        jnp.asarray(ratios),
-        jnp.stack(emfs),
-        jnp.stack(mechanical_refs),
-        jnp.stack(field_refs),
-        jnp.stack(voltage_refs),
         topology,
     )
-    state = jnp.concatenate((jnp.stack(states), voltage.real, voltage.imag))
     problem = model.problem(state)
     operating_residual = problem.system.evaluate(
         jnp.asarray(time), state, jnp.zeros_like(state)
@@ -1098,13 +1132,12 @@ def simulate_power_dynamics(
                     limits,
                 )
                 evidence.append(transition)
-                valid = bool(np.asarray(transition.applied))
-                if valid:
-                    assert adopted is not None
+                if adopted is not None:
                     problem = adopted
                     state, rate = adopted.initial_state, adopted.initial_state_rate
                     topology = transition.topology_after
                 else:
+                    valid = False
                     status = "event_failed"
             else:
                 evidence.append(

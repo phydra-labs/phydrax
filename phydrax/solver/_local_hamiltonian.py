@@ -1111,8 +1111,8 @@ def local_hamiltonian_linear_operator(
             for dimension in hamiltonian.layout.local_dimensions
         )
     )
-    result: AbstractLinearOperator | None = None
-    for coefficient, term in zip(values, hamiltonian.terms, strict=True):
+
+    def embed(coefficient: Array, term: LocalHamiltonianTerm) -> AbstractLinearOperator:
         local_space = ArraySpace((term.generator.shape[0],), dtype=dtype)
         local = DenseLinearOperator(
             term.generator,
@@ -1125,9 +1125,17 @@ def local_hamiltonian_linear_operator(
             ambient,
             hamiltonian.layout.target_indices(term.target_wire_ids),
         )
-        contribution = coefficient * embedded
-        result = contribution if result is None else result + contribution
-    assert result is not None
+        return coefficient * embedded
+
+    # The Hamiltonian owns a nonempty, ordered term sum. Seed with its first
+    # contribution so neither operator identity nor the addition tree changes.
+    contributions = (
+        embed(coefficient, term)
+        for coefficient, term in zip(values, hamiltonian.terms, strict=True)
+    )
+    result = next(contributions)
+    for contribution in contributions:
+        result = result + contribution
     return result
 
 

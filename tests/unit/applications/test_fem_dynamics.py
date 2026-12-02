@@ -75,7 +75,9 @@ def _zero_work(previous: Any, candidate: Any, args: Any) -> Any:
     return jnp.asarray(0.0)
 
 
-def test_fem_dynamics_scenario_1() -> None:
+def test_manufactured_rigid_translation_newmark_step_has_zero_strain_and_energy_defect() -> (
+    None
+):
     _, compiled = _tetrahedral_elasticity()
     state = _rigid_translation_state()
     rigid_displacement = jnp.broadcast_to(
@@ -108,6 +110,9 @@ def test_fem_dynamics_scenario_1() -> None:
     assert bool(result.candidate.energy.available)
     assert bool(result.candidate.energy.finite)
     assert bool(result.candidate.energy.balanced)
+
+
+def test_prepared_interpolation_and_transpose_scatter_are_exact_duals() -> None:
     discretization, _ = _tetrahedral_elasticity()
     interpolation = prepare_finite_element_point_interpolation(
         discretization,
@@ -126,6 +131,9 @@ def test_fem_dynamics_scenario_1() -> None:
         jnp.sum(interpolation.transpose_scatter(point_dual), axis=0),
         point_dual[0],
     )
+
+
+def test_attachment_kkt_loads_are_action_reaction_and_moment_balanced() -> None:
     discretization, _ = _tetrahedral_elasticity()
     interpolation = prepare_finite_element_point_interpolation(
         discretization,

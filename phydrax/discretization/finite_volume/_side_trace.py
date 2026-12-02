@@ -305,13 +305,14 @@ def _local_positions(
     return np.argmax(match, axis=1).astype(np.int32)
 
 
-def _seam_translations(discretization: object, /) -> np.ndarray | None:
-    """Owner-to-neighbor frame translation of every owner-local FV face, if any."""
-    if (
-        isinstance(discretization, UnstructuredFiniteVolumeDiscretization)
-        and discretization.periodic_face_translations is not None
-    ):
-        return np.asarray(discretization.periodic_face_translations, dtype=np.float64)
+def _seam_routes(
+    discretization: object, /
+) -> tuple[UnstructuredFiniteVolumeDiscretization, Array] | None:
+    """The lifted face owner and its owner-to-neighbor frame translations."""
+    if isinstance(discretization, UnstructuredFiniteVolumeDiscretization):
+        translations = discretization.periodic_face_translations
+        if translations is not None:
+            return discretization, translations
     return None
 
 
@@ -322,14 +323,14 @@ def _mesh_table(discretization: _MeshOwner, /) -> _FacetTable:
     faces = np.arange(owner.size, dtype=np.int32)
     twins = faces
     periodic = np.zeros(owner.shape, dtype=np.bool_)
-    translations = _seam_translations(discretization)
-    if translations is not None:
+    seam = _seam_routes(discretization)
+    if seam is not None:
         # Owner-local periodic seams: FV faces name lifted topology faces, and a
         # seam neighbor holds the face's unwelded twin at another lattice image.
-        assert isinstance(discretization, UnstructuredFiniteVolumeDiscretization)
-        faces = np.asarray(discretization.face_topology_ids, dtype=np.int32)
-        twins = np.asarray(discretization.neighbor_face_topology_ids, dtype=np.int32)
-        periodic = np.any(translations != 0.0, axis=1)
+        seam_owner, translations = seam
+        faces = np.asarray(seam_owner.face_topology_ids, dtype=np.int32)
+        twins = np.asarray(seam_owner.neighbor_face_topology_ids, dtype=np.int32)
+        periodic = np.any(np.asarray(translations, dtype=np.float64) != 0.0, axis=1)
     interior = neighbor >= 0
     neighbor_local = np.full(owner.shape, -1, dtype=np.int32)
     neighbor_local[interior] = _local_positions(
@@ -503,7 +504,7 @@ def _checked_facets(
         raise ValueError(
             "The facet domain routes do not match this discretization's face table."
         )
-    if np.any(table.periodic[facets]) and _seam_translations(discretization) is None:
+    if np.any(table.periodic[facets]) and _seam_routes(discretization) is None:
         raise ValueError(
             "Periodic faces join two physically distinct images; side traces need "
             "one shared facet embedding."
@@ -695,23 +696,21 @@ def _mesh_frame(
                 "Finite-volume side traces cover edge and triangular faces; general "
                 "polyhedral faces have no facet trace rule."
             )
-    translations = _seam_translations(discretization)
+    seam = _seam_routes(discretization)
     topology_facets = facets
     twin_facets = facets
     seam_translations = np.zeros((facets.size, points.shape[1]), dtype=np.float64)
-    if translations is not None:
-        assert isinstance(discretization, UnstructuredFiniteVolumeDiscretization)
-        topology_facets = np.asarray(discretization.face_topology_ids, dtype=np.int32)[
+    if seam is not None:
+        seam_owner, translations = seam
+        topology_facets = np.asarray(seam_owner.face_topology_ids, dtype=np.int32)[facets]
+        twin_facets = np.asarray(seam_owner.neighbor_face_topology_ids, dtype=np.int32)[
             facets
         ]
-        twin_facets = np.asarray(
-            discretization.neighbor_face_topology_ids, dtype=np.int32
-        )[facets]
-        seam_translations = translations[facets]
+        seam_translations = np.asarray(translations, dtype=np.float64)[facets]
     owner_sign = signs[table.owner[facets], table.owner_local[facets]]
     if domain.kind == "interior_facet":
         neighbor_sign = signs[table.neighbor[facets], table.neighbor_local[facets]]
-        if translations is not None:
+        if seam is not None:
             neighbor_sign = neighbor_sign * _twin_alignment(
                 face_vertices[topology_facets],
                 face_vertices[twin_facets],

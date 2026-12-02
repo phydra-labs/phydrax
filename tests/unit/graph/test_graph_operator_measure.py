@@ -27,7 +27,7 @@ def _measure_graph() -> Any:
     )
 
 
-def test_graph_operator_measure_scenario_1() -> None:
+def test_graph_neural_operator_uses_source_quadrature_measure() -> None:
     graph = _measure_graph()
     operator = phx.graph.GraphNeuralOperator(
         input_key="u",
@@ -39,6 +39,9 @@ def test_graph_operator_measure_scenario_1() -> None:
     )
     output = operator(graph)
     assert jnp.allclose(output.nodes["integral"][2], 2.5)
+
+
+def test_graph_attention_softmax_is_continuum_measure_aware() -> None:
     graph = _measure_graph()
     operator = phx.graph.GraphAttentionOperator(
         query_fn=lambda values: jnp.zeros_like(values),
@@ -50,6 +53,9 @@ def test_graph_operator_measure_scenario_1() -> None:
     )
     output = operator(graph)
     assert jnp.allclose(output.nodes["attention"][2, 0], 2.5)
+
+
+def test_query_graph_installs_source_measure() -> None:
     source = jnp.array([[0.0], [0.5], [1.0]])
     target = jnp.array([[0.25], [0.75]])
     measure = jnp.array([0.2, 0.3, 0.5])
@@ -62,6 +68,9 @@ def test_graph_operator_measure_scenario_1() -> None:
     installed = query.graph.nodes["quadrature_weight"]
     assert jnp.allclose(installed[:3], measure)
     assert jnp.allclose(installed[3:], 0.0)
+
+
+def test_gino_configuration_executes_encode_process_decode() -> None:
     source = jnp.linspace(0.0, 1.0, 6)
     latent = jnp.linspace(0.0, 1.0, 4)
     target = jnp.linspace(0.0, 1.0, 5)

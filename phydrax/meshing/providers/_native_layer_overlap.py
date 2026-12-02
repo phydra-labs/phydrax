@@ -10,7 +10,7 @@ carriers and may cross a triangulation diagonal of the original source.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from typing import TYPE_CHECKING
@@ -33,7 +33,9 @@ from .._layer_core_topology import validate_staged_layer_domain
 if TYPE_CHECKING:
     from ...discretization import CellGeometrySpec, CellMesh
     from ...discretization._exact_algebraic_geometry import ExactScalar
+    from ...geometry._domain_coverage import PiecewiseLinearDomain
     from ...geometry._source_fidelity import ValidatedSourceFidelityWitness
+    from ...geometry._surface_source_support import SurfaceSourceCharts
     from .._layer_core_root_geometry import ComputedLayerCoreRoot, LayerCoreRootGeometry
     from .._layer_core_topology import LayerCoreConstruction
     from .._lineage import MeshLineage
@@ -240,32 +242,14 @@ def _evaluate_boundary_face_images(
     return images, centers
 
 
-def _staged_layer_overlap_witness(
+def _require_overlap_carrier_identity(
     source: NativeLayerCoreSource,
     construction: LayerCoreConstruction,
-    query: MeshingDomainBoundarySource,
+    vertex_ids: np.ndarray,
+    points: np.ndarray,
     /,
-) -> SourceBoundaryFaceImageWitness:
-    """Compose retained source charts with actual conforming target facets."""
-    from ._native_layer import _layer_output_boundary_faces
-
-    domain = source.source_domain
-    if (
-        not isinstance(domain, MeshingDomain)
-        or query.domain.domain_id != domain.domain_id
-    ):
-        raise ValueError("Staged overlap requires the original source domain query.")
-    if not isinstance(source.fidelity_source, MeshingDomainBoundarySource) or (
-        query.source_id != source.fidelity_source.source_id
-        or query.source_revision != source.fidelity_source.source_revision
-        or not set(query.patches) <= set(source.fidelity_source.patches)
-    ):
-        raise ValueError("Overlap requires a scope of the retained original exterior.")
-    atlas = source.source_boundary_charts
-    staged = validate_staged_layer_domain(source) if atlas is None else None
-    mesh = construction.mesh
-    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
-    points = np.asarray(mesh.coordinates, dtype=np.float64)
+) -> None:
+    """Validate retained exact overlap provenance against current target vertices."""
     carrier = construction.overlap_exact_geometry
     if carrier is not None:
         from ...discretization._exact_plc_geometry import ExactPlcCellGeometrySource
@@ -288,9 +272,19 @@ def _staged_layer_overlap_witness(
             raise ValueError(
                 "Exact overlap carrier changes source or target vertex identity."
             )
-    # The retained carrier proves subdivision provenance; it is not the
-    # coordinate map of a subsequently curved target cell.
-    source_metadata = []
+
+
+def _staged_source_triangles(
+    atlas: SurfaceSourceCharts | None,
+    staged: PiecewiseLinearDomain | None,
+    query: MeshingDomainBoundarySource,
+    /,
+) -> tuple[
+    tuple[tuple[tuple[Fraction, ...], ...], ...],
+    list[tuple[int, tuple[tuple[Fraction, Fraction], ...]]],
+]:
+    """Resolve original exact triangle images and source parameter charts."""
+    source_metadata: list[tuple[int, tuple[tuple[Fraction, Fraction], ...]]]
     if staged is not None:
         source_points = tuple(
             tuple(Fraction.from_float(float(x)) for x in point)
@@ -319,6 +313,126 @@ def _staged_layer_overlap_witness(
 
         source_triangles, proved_metadata = exact_planar_atlas_triangles(atlas, query)
         source_metadata = list(proved_metadata)
+    return source_triangles, source_metadata
+
+
+def _layer_image_cap_scope(
+    source: NativeLayerCoreSource,
+    domain: MeshingDomain,
+    query: MeshingDomainBoundarySource,
+    /,
+) -> bool:
+    """Authorize only the original exterior or the complete authored cap scope."""
+    facet_rows = np.asarray(source.complex.polygon_facets, dtype=np.int64)
+    cap_patches = set()
+    for polygon in np.asarray(source.cap_polygon_ids, dtype=np.int64):
+        facet = int(facet_rows[int(polygon)])
+        identifier = source.core_facet_source_ids[facet]
+        occurrence = source.core_facet_source_occurrence_paths[facet]
+        if identifier is None or occurrence is None:
+            if source.cap_refinement == "conforming":
+                raise ValueError(
+                    "A conforming original cap facet lacks its source occurrence."
+                )
+            continue
+        cap_patches.add(
+            domain.resolve_entity_id(2, identifier, occurrence_path=occurrence)
+        )
+    is_cap = bool(cap_patches) and set(query.patches) == cap_patches
+    if not is_cap and (
+        not isinstance(source.fidelity_source, MeshingDomainBoundarySource)
+        or query.source_scope_id != source.fidelity_source.source_scope_id
+    ):
+        raise ValueError(
+            "Image renewal query is neither the original exterior nor its cap."
+        )
+    return is_cap
+
+
+def _prove_original_exterior_side(
+    source: NativeLayerCoreSource,
+    domain: MeshingDomain,
+    source_sides: np.ndarray | None,
+    patch: int,
+    root_uv: tuple[tuple[Fraction, Fraction], ...],
+    original: tuple[tuple[Fraction, ...], ...],
+    centers: dict[int, tuple[ExactScalar, ...]],
+    region_by_cell: dict[int, int],
+    cell_id: int,
+    composite_region_identity: Callable[[NativeLayerCoreSource, int], str],
+    /,
+) -> tuple[str | None, str | None]:
+    """Verify the actual target cell stays on the original exterior material side."""
+
+    sides: list[str | None] = [None, None]
+    if source_sides is not None:
+        side_rows = tuple(int(value) for value in source_sides[patch])
+        sides = [None if value < 0 else domain.entity_id(3, value) for value in side_rows]
+    else:
+        for region_row, region in enumerate(domain.regions):
+            for region_patch, sign in region.boundary:
+                if region_patch == patch:
+                    slot = 0 if sign > 0 else 1
+                    identity = domain.entity_id(3, region_row)
+                    if sides[slot] not in (None, identity):
+                        raise ValueError(
+                            "CAD source occurrence has conflicting material sides."
+                        )
+                    sides[slot] = identity
+    if sum(value is not None for value in sides) != 1:
+        raise ValueError(
+            "A source exterior occurrence must retain exactly one material side."
+        )
+    first = tuple(original[1][i] - original[0][i] for i in range(3))
+    second = tuple(original[2][i] - original[0][i] for i in range(3))
+    normal = (
+        first[1] * second[2] - first[2] * second[1],
+        first[2] * second[0] - first[0] * second[2],
+        first[0] * second[1] - first[1] * second[0],
+    )
+    center = centers[int(cell_id)]
+    sign = (1 if signed_area2(root_uv) > 0 else -1) * domain.patches[patch].orientation
+    side = sign * sum(
+        normal[axis] * (center[axis] - original[0][axis]) for axis in range(3)
+    )
+    material = composite_region_identity(source, int(region_by_cell[int(cell_id)]))
+    if not side or material != sides[1 if side > 0 else 0]:
+        raise ValueError(
+            "A conforming source image changed its original oriented material side."
+        )
+    return sides[0], sides[1]
+
+
+def _staged_layer_overlap_witness(
+    source: NativeLayerCoreSource,
+    construction: LayerCoreConstruction,
+    query: MeshingDomainBoundarySource,
+    /,
+) -> SourceBoundaryFaceImageWitness:
+    """Compose retained source charts with actual conforming target facets."""
+    from ._native_layer import _layer_output_boundary_faces
+
+    domain = source.source_domain
+    if (
+        not isinstance(domain, MeshingDomain)
+        or query.domain.domain_id != domain.domain_id
+    ):
+        raise ValueError("Staged overlap requires the original source domain query.")
+    if not isinstance(source.fidelity_source, MeshingDomainBoundarySource) or (
+        query.source_id != source.fidelity_source.source_id
+        or query.source_revision != source.fidelity_source.source_revision
+        or not set(query.patches) <= set(source.fidelity_source.patches)
+    ):
+        raise ValueError("Overlap requires a scope of the retained original exterior.")
+    atlas = source.source_boundary_charts
+    staged = validate_staged_layer_domain(source) if atlas is None else None
+    mesh = construction.mesh
+    vertex_ids = np.asarray(mesh.vertex_global_ids, dtype=np.int64)
+    points = np.asarray(mesh.coordinates, dtype=np.float64)
+    _require_overlap_carrier_identity(source, construction, vertex_ids, points)
+    # The retained carrier proves subdivision provenance; it is not the
+    # coordinate map of a subsequently curved target cell.
+    source_triangles, source_metadata = _staged_source_triangles(atlas, staged, query)
     target_triangles = []
     target_metadata = []
     faces = []
@@ -395,47 +509,20 @@ def _staged_layer_overlap_witness(
             )
         )
         patch, root_uv = source_metadata[piece.source_row]
-        sides: list[str | None] = [None, None]
-        if source_sides is not None:
-            side_rows = tuple(int(value) for value in source_sides[patch])
-            sides = [
-                None if value < 0 else domain.entity_id(3, value) for value in side_rows
-            ]
-        else:
-            for region_row, region in enumerate(domain.regions):
-                for region_patch, sign in region.boundary:
-                    if region_patch == patch:
-                        slot = 0 if sign > 0 else 1
-                        identity = domain.entity_id(3, region_row)
-                        if sides[slot] not in (None, identity):
-                            raise ValueError(
-                                "CAD source occurrence has conflicting material sides."
-                            )
-                        sides[slot] = identity
-        if sum(value is not None for value in sides) != 1:
-            raise ValueError(
-                "A source exterior occurrence must retain exactly one material side."
+        region_sides.append(
+            _prove_original_exterior_side(
+                source,
+                domain,
+                source_sides,
+                patch,
+                root_uv,
+                original,
+                centers,
+                region_by_cell,
+                cell_id,
+                composite_region_identity,
             )
-        first = tuple(original[1][i] - original[0][i] for i in range(3))
-        second = tuple(original[2][i] - original[0][i] for i in range(3))
-        normal = (
-            first[1] * second[2] - first[2] * second[1],
-            first[2] * second[0] - first[0] * second[2],
-            first[0] * second[1] - first[1] * second[0],
         )
-        center = centers[int(cell_id)]
-        sign = (1 if signed_area2(root_uv) > 0 else -1) * domain.patches[
-            patch
-        ].orientation
-        side = sign * sum(
-            normal[axis] * (center[axis] - original[0][axis]) for axis in range(3)
-        )
-        material = composite_region_identity(source, int(region_by_cell[int(cell_id)]))
-        if not side or material != sides[1 if side > 0 else 0]:
-            raise ValueError(
-                "A conforming source image changed its original oriented material side."
-            )
-        region_sides.append((sides[0], sides[1]))
         cell_ids.append(cell_id)
         face_ids.append(face_id)
         local_faces.append(local_face)
@@ -475,120 +562,22 @@ def _staged_layer_overlap_witness(
     return witness
 
 
-def issue_layer_boundary_image_witness(
-    source: NativeLayerCoreSource,
+def _layer_renewal_target_images(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
-    query: MeshingDomainBoundarySource,
-    root: LayerCoreRootGeometry | None,
-    accepted_source: CellMeshingResult,
-    lineage: MeshLineage,
+    is_cap: bool,
+    core: set[int],
     /,
-    *,
-    computed_root: ComputedLayerCoreRoot | None = None,
 ) -> tuple[
-    MeshingDomainBoundarySource,
-    SourceBoundaryFaceImageWitness,
-    ValidatedSourceFidelityWitness,
+    list[tuple[tuple[ExactScalar, ...], ...]],
+    list[tuple[int, int, int, tuple[int, ...]]],
+    dict[int, tuple[ExactScalar, ...]],
 ]:
-    """Reissue original exterior or cap image authority on an actual target mesh."""
-    from .._association import GeometrySourceEntityRole
-    from .._layer_core_boundary_replay import replay_composite_regions
-    from .._layer_source_association_replay import replay_layer_source_associations
+    """Qualify target cap/exterior incidences and evaluate their actual exact face images."""
     from ._native_layer import _layer_output_boundary_faces
 
-    domain = source.source_domain
-    if (
-        not isinstance(domain, MeshingDomain)
-        or not isinstance(query, MeshingDomainBoundarySource)
-        or query.domain.domain_id != domain.domain_id
-    ):
-        raise ValueError("Layer image renewal requires its original domain and query.")
-    query.require_current()
-    layer = replay_layer_source_associations(
-        source, mesh, geometry, root, computed_root=computed_root
-    )
-    _, region_table, _ = replay_composite_regions(source, accepted_source, mesh, lineage)
-    cell_ids = np.asarray(mesh.entity_set(3).entity_ids, dtype=np.int64)
-    if (
-        region_table.source_id != source.source_id
-        or region_table.source_revision != source.source_revision
-        or region_table.target_entity_set_id != mesh.entity_set(3).entity_set_id
-        or set(np.asarray(region_table.target_global_ids, dtype=np.int64).tolist())
-        != set(cell_ids.tolist())
-        or any(
-            role is not GeometrySourceEntityRole.REGION
-            for role in region_table.source_roles
-        )
-    ):
-        raise ValueError(
-            "Image renewal needs one original-source region row per target cell."
-        )
-    region_by_cell = dict(
-        zip(
-            np.asarray(region_table.target_global_ids, dtype=np.int64).tolist(),
-            region_table.source_entity_ids,
-            strict=True,
-        )
-    )
-    facet_rows = np.asarray(source.complex.polygon_facets, dtype=np.int64)
-    cap_patches = set()
-    for polygon in np.asarray(source.cap_polygon_ids, dtype=np.int64):
-        facet = int(facet_rows[int(polygon)])
-        identifier = source.core_facet_source_ids[facet]
-        occurrence = source.core_facet_source_occurrence_paths[facet]
-        if identifier is None or occurrence is None:
-            if source.cap_refinement == "conforming":
-                raise ValueError(
-                    "A conforming original cap facet lacks its source occurrence."
-                )
-            continue
-        cap_patches.add(
-            domain.resolve_entity_id(2, identifier, occurrence_path=occurrence)
-        )
-    is_cap = bool(cap_patches) and set(query.patches) == cap_patches
-    if not is_cap and (
-        not isinstance(source.fidelity_source, MeshingDomainBoundarySource)
-        or query.source_scope_id != source.fidelity_source.source_scope_id
-    ):
-        raise ValueError(
-            "Image renewal query is neither the original exterior nor its cap."
-        )
-    original = []
-    source_metadata = []
-    atlas = source.source_boundary_charts
-    if atlas is None:
-        staged = validate_staged_layer_domain(source)
-        points = np.asarray(staged.vertices, dtype=np.float64)
-        facets = np.asarray(staged.facets, dtype=np.int64)
-        for patch in query.patches:
-            original.append(
-                tuple(
-                    tuple(
-                        Fraction.from_float(float(value)) for value in points[int(vertex)]
-                    )
-                    for vertex in facets[patch]
-                )
-            )
-            source_metadata.append(
-                (
-                    patch,
-                    (
-                        (Fraction(0), Fraction(0)),
-                        (Fraction(1), Fraction(0)),
-                        (Fraction(0), Fraction(1)),
-                    ),
-                )
-            )
-    else:
-        from .._layer_core_staged_domain import exact_planar_atlas_triangles
-
-        triangles, proved_metadata = exact_planar_atlas_triangles(atlas, query)
-        original.extend(triangles)
-        source_metadata.extend(proved_metadata)
     targets, metadata = [], []
     selected_faces = []
-    core = set(layer.core_cell_ids)
     for incident in _layer_output_boundary_faces(mesh, include_internal=is_cap).values():
         if is_cap:
             core_rows = [row for row in incident if int(row[1]) in core]
@@ -636,6 +625,71 @@ def issue_layer_boundary_image_witness(
                     tuple(int(row[1]) for row in incident),
                 )
             )
+    return targets, metadata, centers
+
+
+def issue_layer_boundary_image_witness(
+    source: NativeLayerCoreSource,
+    mesh: CellMesh,
+    geometry: CellGeometrySpec,
+    query: MeshingDomainBoundarySource,
+    root: LayerCoreRootGeometry | None,
+    accepted_source: CellMeshingResult,
+    lineage: MeshLineage,
+    /,
+    *,
+    computed_root: ComputedLayerCoreRoot | None = None,
+) -> tuple[
+    MeshingDomainBoundarySource,
+    SourceBoundaryFaceImageWitness,
+    ValidatedSourceFidelityWitness,
+]:
+    """Reissue original exterior or cap image authority on an actual target mesh."""
+    from .._association import GeometrySourceEntityRole
+    from .._layer_core_boundary_replay import replay_composite_regions
+    from .._layer_source_association_replay import replay_layer_source_associations
+
+    domain = source.source_domain
+    if (
+        not isinstance(domain, MeshingDomain)
+        or not isinstance(query, MeshingDomainBoundarySource)
+        or query.domain.domain_id != domain.domain_id
+    ):
+        raise ValueError("Layer image renewal requires its original domain and query.")
+    query.require_current()
+    layer = replay_layer_source_associations(
+        source, mesh, geometry, root, computed_root=computed_root
+    )
+    _, region_table, _ = replay_composite_regions(source, accepted_source, mesh, lineage)
+    cell_ids = np.asarray(mesh.entity_set(3).entity_ids, dtype=np.int64)
+    if (
+        region_table.source_id != source.source_id
+        or region_table.source_revision != source.source_revision
+        or region_table.target_entity_set_id != mesh.entity_set(3).entity_set_id
+        or set(np.asarray(region_table.target_global_ids, dtype=np.int64).tolist())
+        != set(cell_ids.tolist())
+        or any(
+            role is not GeometrySourceEntityRole.REGION
+            for role in region_table.source_roles
+        )
+    ):
+        raise ValueError(
+            "Image renewal needs one original-source region row per target cell."
+        )
+    region_by_cell = dict(
+        zip(
+            np.asarray(region_table.target_global_ids, dtype=np.int64).tolist(),
+            region_table.source_entity_ids,
+            strict=True,
+        )
+    )
+    is_cap = _layer_image_cap_scope(source, domain, query)
+    atlas = source.source_boundary_charts
+    staged = validate_staged_layer_domain(source) if atlas is None else None
+    original, source_metadata = _staged_source_triangles(atlas, staged, query)
+    targets, metadata, centers = _layer_renewal_target_images(
+        mesh, geometry, is_cap, set(layer.core_cell_ids)
+    )
     pieces = _coplanar_overlap.exact_coplanar_triangle_partitions(
         tuple(original), tuple(targets)
     )

@@ -26,7 +26,7 @@ from phydrax.applications.numerical_relativity import (
 )
 
 
-def test_conformal_einstein_ads_scenario_1() -> None:
+def test_exact_ads_satisfies_every_metric_conformal_zero_quantity() -> None:
     system = ConformalEinsteinSystem(
         -3.0,
         scalar_curvature_gauge=-12.0,
@@ -47,6 +47,11 @@ def test_conformal_einstein_ads_scenario_1() -> None:
     failed = evaluate_conformal_einstein_zero_quantities(system, perturbed, derivatives)
     assert not bool(failed.accepted)
     assert float(jnp.max(jnp.abs(failed.scalar_constraint))) > 0.0
+
+
+def test_generalized_wave_gauge_transition_retains_source_and_curvature_residual() -> (
+    None
+):
     plan = GeneralizedWaveGaugePlan(
         # ty: ignore[invalid-argument-type]
         (0.0, 0.0, 0.0, 0.0),
@@ -71,6 +76,9 @@ def test_conformal_einstein_ads_scenario_1() -> None:
     )
     assert bool(evidence.accepted)
     np.testing.assert_allclose(evidence.maximum_wave_constraint, 0.0)
+
+
+def test_timelike_boundary_checks_omega_normal_metric_radiation_and_corner() -> None:
     shape = (5, 5, 5)
     metric = jnp.broadcast_to(
         jnp.diag(jnp.asarray((-1.0, 1.0, 1.0, 1.0))).reshape(4, 4, 1, 1, 1),

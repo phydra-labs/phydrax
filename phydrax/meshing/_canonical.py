@@ -801,6 +801,74 @@ def _native_acceptance_trace(
     )
 
 
+def _require_native_layer_inventory(
+    construction: NativeMeshConstruction,
+    specification_id: str,
+    /,
+) -> None:
+    """Bind carrier, overlap, column and root claims to the accepted layer route."""
+    if (
+        construction.layer_core_carrier_witness is not None
+        and construction.layer_core_carrier_witness.specification_id != specification_id
+    ):
+        raise ValueError("Native carrier inventory does not bind the accepted request.")
+    if construction.layer_core_overlap_stencils is not None:
+        if (
+            construction.layer_core_carrier_witness is None
+            or construction.layer_core_overlap_stencils.source_binding_id
+            != construction.layer_core_carrier_witness.source_binding_id
+            or construction.layer_core_overlap_stencils.target_mesh_id
+            != construction.mesh.mesh_id
+        ):
+            raise ValueError(
+                "Overlap source stencils do not bind the accepted layer/core construction."
+            )
+    if construction.layer_core_column_certification is not None and (
+        construction.layer_core_carrier_witness is None
+        or construction.layer_core_column_certification.source_binding_id
+        != construction.layer_core_carrier_witness.source_binding_id
+        or construction.layer_core_column_certification.specification_id
+        != specification_id
+    ):
+        raise ValueError(
+            "Layer column certification does not bind the accepted source and request."
+        )
+    if construction.layer_core_root_geometry is not None:
+        root = construction.layer_core_root_geometry
+        mapped = root.reference_mesh is not None
+        if (
+            construction.layer_core_carrier_witness is None
+            or root.source_binding_id
+            != construction.layer_core_carrier_witness.source_binding_id
+            or root.specification_id != specification_id
+            or root.mesh.mesh_id != construction.mesh.mesh_id
+            or root.geometry.geometry_layout_id
+            != construction.geometry.geometry_layout_id
+        ):
+            raise ValueError(
+                "Layer root geometry does not bind the accepted construction."
+            )
+        if mapped:
+            if (
+                construction.layer_core_overlap_stencils is not None
+                or construction.layer_core_column_certification is not None
+            ):
+                raise ValueError(
+                    "Mapped physical results cannot relabel reference layer evidence."
+                )
+        elif (
+            construction.layer_core_overlap_stencils is None
+            or construction.layer_core_column_certification is None
+            or root.overlap_stencils.witness_id
+            != construction.layer_core_overlap_stencils.witness_id
+            or root.column_certification.certification_id
+            != construction.layer_core_column_certification.certification_id
+        ):
+            raise ValueError(
+                "Layer root geometry does not bind the accepted construction."
+            )
+
+
 def _accept_native_construction(
     construction: NativeMeshConstruction,
     specification: CurveMeshingSpec | SurfaceMeshingSpec | VolumeMeshingSpec,
@@ -852,67 +920,7 @@ def _accept_native_construction(
         raise ValueError(
             "A requested cross field requires its realized quad field event."
         )
-    if (
-        construction.layer_core_carrier_witness is not None
-        and construction.layer_core_carrier_witness.specification_id
-        != specification.specification_id
-    ):
-        raise ValueError("Native carrier inventory does not bind the accepted request.")
-    if construction.layer_core_overlap_stencils is not None:
-        if (
-            construction.layer_core_carrier_witness is None
-            or construction.layer_core_overlap_stencils.source_binding_id
-            != construction.layer_core_carrier_witness.source_binding_id
-            or construction.layer_core_overlap_stencils.target_mesh_id
-            != construction.mesh.mesh_id
-        ):
-            raise ValueError(
-                "Overlap source stencils do not bind the accepted layer/core construction."
-            )
-    if construction.layer_core_column_certification is not None and (
-        construction.layer_core_carrier_witness is None
-        or construction.layer_core_column_certification.source_binding_id
-        != construction.layer_core_carrier_witness.source_binding_id
-        or construction.layer_core_column_certification.specification_id
-        != specification.specification_id
-    ):
-        raise ValueError(
-            "Layer column certification does not bind the accepted source and request."
-        )
-    if construction.layer_core_root_geometry is not None:
-        root = construction.layer_core_root_geometry
-        mapped = root.reference_mesh is not None
-        if (
-            construction.layer_core_carrier_witness is None
-            or root.source_binding_id
-            != construction.layer_core_carrier_witness.source_binding_id
-            or root.specification_id != specification.specification_id
-            or root.mesh.mesh_id != construction.mesh.mesh_id
-            or root.geometry.geometry_layout_id
-            != construction.geometry.geometry_layout_id
-        ):
-            raise ValueError(
-                "Layer root geometry does not bind the accepted construction."
-            )
-        if mapped:
-            if (
-                construction.layer_core_overlap_stencils is not None
-                or construction.layer_core_column_certification is not None
-            ):
-                raise ValueError(
-                    "Mapped physical results cannot relabel reference layer evidence."
-                )
-        elif (
-            construction.layer_core_overlap_stencils is None
-            or construction.layer_core_column_certification is None
-            or root.overlap_stencils.witness_id
-            != construction.layer_core_overlap_stencils.witness_id
-            or root.column_certification.certification_id
-            != construction.layer_core_column_certification.certification_id
-        ):
-            raise ValueError(
-                "Layer root geometry does not bind the accepted construction."
-            )
+    _require_native_layer_inventory(construction, specification.specification_id)
     mesh, geometry = construction.mesh, construction.geometry
     if canonicalize_cell_mesh(mesh) is not mesh:
         raise MeshingFailure(

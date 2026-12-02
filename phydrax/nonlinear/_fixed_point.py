@@ -1585,7 +1585,10 @@ class PicardIteration(StrictModule):
         initial_physical_residual, _ = problem.evaluate(initial_model_state, args)
         problem_ = problem.bind_spaces(model_state, physical_residual)
         self.precision.validate_trees(model_state, physical_residual)
-        assert problem_.residual_space is not None
+        if problem_.residual_space is None:
+            raise RuntimeError(
+                "Binding the fixed-point residual did not produce its space."
+            )
         physical_norm = self.precision.norm(
             problem_.residual_space,
             physical_residual,

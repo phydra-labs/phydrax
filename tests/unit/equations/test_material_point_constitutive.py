@@ -24,7 +24,7 @@ def _empty(batch_shape: Any) -> Any:
     return jnp.empty(batch_shape + (0,), dtype=jnp.float64)
 
 
-def test_material_point_constitutive_scenario_1() -> None:
+def test_neo_hookean_physical_bulk_factory_and_identity_response() -> None:
     parameters = _parameters()
     assert parameters.shear_modulus == pytest.approx(3.0)
     assert parameters.bulk_modulus == pytest.approx(11.0)
@@ -48,6 +48,9 @@ def test_material_point_constitutive_scenario_1() -> None:
     expected = jnp.sqrt((11.0 + 4.0) / jnp.asarray((2.0, 8.0)))
     np.testing.assert_allclose(response.maximum_wave_speed, expected, rtol=1e-13)
     assert response.trial_state.shape == (2, 0)
+
+
+def test_neo_hookean_mpm_rejects_nonpositive_jacobian() -> None:
     plan = phx.applications.solid_mechanics.NeoHookeanMPMConstitutivePlan(2)
     response = plan.evaluate(
         jnp.asarray([[[-1.0, 0.0], [0.0, 1.0]]]),
@@ -62,6 +65,9 @@ def test_material_point_constitutive_scenario_1() -> None:
     assert not bool(response.admissible[0])
     np.testing.assert_allclose(response.first_piola, 0.0)
     np.testing.assert_allclose(response.reference_energy_density, 0.0)
+
+
+def test_plane_strain_matches_embedded_three_dimensional_response() -> None:
     parameters = _parameters()
     deformation_2d = jnp.asarray([[[1.05, 0.08], [0.03, 0.97]]])
     embedded = jnp.asarray([[[1.05, 0.08, 0.0], [0.03, 0.97, 0.0], [0.0, 0.0, 1.0]]])

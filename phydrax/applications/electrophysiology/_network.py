@@ -346,82 +346,14 @@ class NeuralNetworkPlan(StrictModule):
         if modulation_scope not in ("global", "post", "relation"):
             raise ValueError("Unknown modulation scope.")
         currents, voltages = tuple(current_clamps), tuple(voltage_clamps)
-        for cell_id, clamp in currents + voltages:
-            if cell_id not in ids:
-                raise ValueError("Clamp refers to an unknown cell.")
-            cell = cells[ids.index(cell_id)]
-            if clamp.compartment_id not in cell.compartment_ids or isinstance(
-                cell.model, SpikeSource
-            ):
-                raise ValueError("Clamp refers to an unsupported physical endpoint.")
-            if isinstance(clamp, VoltageClamp) and not isinstance(
-                cell.model, PreparedCableSolver
-            ):
-                raise TypeError("Exact voltage clamps require a cable model.")
-        for index, (cell_id, left) in enumerate(voltages):
-            for other_id, right in voltages[index + 1 :]:
-                if (
-                    cell_id == other_id
-                    and left.compartment_id == right.compartment_id
-                    and left.start_ms < right.stop_ms
-                    and right.start_ms < left.stop_ms
-                ):
-                    raise ValueError("Overlapping voltage commands target one endpoint.")
-        spikes: list[tuple[float, str]] = []
-        for time, cell_id in external_spikes:
-            time = float(time)
-            if not isfinite(time) or time < 0 or cell_id not in ids:
-                raise ValueError(
-                    "External spikes require finite nonnegative times and known cells."
-                )
-            if not isinstance(cells[ids.index(cell_id)].model, SpikeSource):
-                raise TypeError(
-                    "External spikes require a SpikeSource, not a physical reset."
-                )
-            if synapses.execution == "clock" and not np.isclose(
-                time / synapses.dt_ms, round(time / synapses.dt_ms), rtol=0, atol=1e-9
-            ):
-                raise ValueError(
-                    "Clock execution cannot represent an off-grid external spike."
-                )
-            spikes.append((time, cell_id))
-        spikes.sort(key=lambda event: (event[0], ids.index(event[1])))
+        _require_network_clamp_endpoints(cells, ids, currents, voltages)
+        spikes = _ordered_external_spikes(external_spikes, cells, ids, synapses)
         ions, channels = tuple(ion_couplings), tuple(channel_couplings)
-        if len({value.cell_id for value in ions}) != len(ions):
-            raise ValueError("At most one ion coupling is allowed per cell.")
-        for binding in ions + channels:
-            if binding.cell_id not in ids:
-                raise ValueError("Auxiliary dynamics refer to an unknown cell.")
-            cell = cells[ids.index(binding.cell_id)]
-            if isinstance(binding, NeuralIonCoupling) and not isinstance(
-                cell.model, PreparedCableSolver
-            ):
-                raise TypeError("Ion concentration coupling requires a cable state.")
-            if isinstance(cell.model, SpikeSource):
-                raise TypeError("A SpikeSource cannot own membrane channels.")
+        _require_auxiliary_network_ownership(cells, ids, ions, channels)
         if synapses.execution == "clock":
-            boundaries = [
-                time
-                for _, clamp in currents + voltages
-                for time in (clamp.start_ms, clamp.stop_ms)
-            ]
-            boundaries.extend(binding.runtime.dt_ms for binding in channels)
-            if any(
-                not np.isclose(
-                    value / synapses.dt_ms,
-                    round(value / synapses.dt_ms),
-                    rtol=0,
-                    atol=1e-9,
-                )
-                for value in boundaries
-            ):
-                raise ValueError(
-                    "Clock execution requires grid-resolved clamps and channel clocks."
-                )
-            if any(binding.runtime.dt_ms < synapses.dt_ms for binding in channels):
-                raise ValueError(
-                    "Channel update clocks cannot be finer than clock execution."
-                )
+            _require_grid_resolved_network_inputs(
+                currents, voltages, channels, synapses.dt_ms
+            )
         self.cells, self.synapses, self.learning = cells, synapses, learning
         self.current_clamps, self.voltage_clamps = currents, voltages
         self.external_spikes = tuple(spikes)
@@ -483,6 +415,106 @@ class NeuralNetworkPlan(StrictModule):
 
     def prepare(self) -> PreparedNeuralNetwork:
         return prepare_neural_network(self)
+
+
+def _require_network_clamp_endpoints(
+    cells: tuple[NeuralCellPlan, ...],
+    ids: tuple[str, ...],
+    currents: tuple[tuple[str, CurrentClamp], ...],
+    voltages: tuple[tuple[str, VoltageClamp], ...],
+) -> None:
+    for cell_id, clamp in currents + voltages:
+        if cell_id not in ids:
+            raise ValueError("Clamp refers to an unknown cell.")
+        cell = cells[ids.index(cell_id)]
+        if clamp.compartment_id not in cell.compartment_ids or isinstance(
+            cell.model, SpikeSource
+        ):
+            raise ValueError("Clamp refers to an unsupported physical endpoint.")
+        if isinstance(clamp, VoltageClamp) and not isinstance(
+            cell.model, PreparedCableSolver
+        ):
+            raise TypeError("Exact voltage clamps require a cable model.")
+    for index, (cell_id, left) in enumerate(voltages):
+        for other_id, right in voltages[index + 1 :]:
+            if (
+                cell_id == other_id
+                and left.compartment_id == right.compartment_id
+                and left.start_ms < right.stop_ms
+                and right.start_ms < left.stop_ms
+            ):
+                raise ValueError("Overlapping voltage commands target one endpoint.")
+
+
+def _ordered_external_spikes(
+    external_spikes: Iterable[tuple[float, str]],
+    cells: tuple[NeuralCellPlan, ...],
+    ids: tuple[str, ...],
+    synapses: SynapseNetworkPlan,
+) -> list[tuple[float, str]]:
+    spikes: list[tuple[float, str]] = []
+    for time, cell_id in external_spikes:
+        time = float(time)
+        if not isfinite(time) or time < 0 or cell_id not in ids:
+            raise ValueError(
+                "External spikes require finite nonnegative times and known cells."
+            )
+        if not isinstance(cells[ids.index(cell_id)].model, SpikeSource):
+            raise TypeError(
+                "External spikes require a SpikeSource, not a physical reset."
+            )
+        if synapses.execution == "clock" and not np.isclose(
+            time / synapses.dt_ms, round(time / synapses.dt_ms), rtol=0, atol=1e-9
+        ):
+            raise ValueError(
+                "Clock execution cannot represent an off-grid external spike."
+            )
+        spikes.append((time, cell_id))
+    spikes.sort(key=lambda event: (event[0], ids.index(event[1])))
+    return spikes
+
+
+def _require_auxiliary_network_ownership(
+    cells: tuple[NeuralCellPlan, ...],
+    ids: tuple[str, ...],
+    ions: tuple[NeuralIonCoupling, ...],
+    channels: tuple[NeuralChannelCoupling, ...],
+) -> None:
+    if len({value.cell_id for value in ions}) != len(ions):
+        raise ValueError("At most one ion coupling is allowed per cell.")
+    for binding in ions + channels:
+        if binding.cell_id not in ids:
+            raise ValueError("Auxiliary dynamics refer to an unknown cell.")
+        cell = cells[ids.index(binding.cell_id)]
+        if isinstance(binding, NeuralIonCoupling) and not isinstance(
+            cell.model, PreparedCableSolver
+        ):
+            raise TypeError("Ion concentration coupling requires a cable state.")
+        if isinstance(cell.model, SpikeSource):
+            raise TypeError("A SpikeSource cannot own membrane channels.")
+
+
+def _require_grid_resolved_network_inputs(
+    currents: tuple[tuple[str, CurrentClamp], ...],
+    voltages: tuple[tuple[str, VoltageClamp], ...],
+    channels: tuple[NeuralChannelCoupling, ...],
+    dt_ms: float,
+) -> None:
+    boundaries = [
+        time
+        for _, clamp in currents + voltages
+        for time in (clamp.start_ms, clamp.stop_ms)
+    ]
+    boundaries.extend(binding.runtime.dt_ms for binding in channels)
+    if any(
+        not np.isclose(value / dt_ms, round(value / dt_ms), rtol=0, atol=1e-9)
+        for value in boundaries
+    ):
+        raise ValueError(
+            "Clock execution requires grid-resolved clamps and channel clocks."
+        )
+    if any(binding.runtime.dt_ms < dt_ms for binding in channels):
+        raise ValueError("Channel update clocks cannot be finer than clock execution.")
 
 
 class NeuralCellGroup(StrictModule, NonTrainableState):

@@ -521,45 +521,22 @@ def _plane_boundary_hit(
     )
 
 
-def _tspline_graph_stationary_hit(
-    model: BRepModel,
-    face: int,
-    point: np.ndarray,
-    path: tuple[str, ...],
-    orientation: float,
-    /,
-    *,
-    enclosures: dict[int, TrimEnclosures] | None = None,
-) -> _Hit | None:
-    """Certify the vertical stationary projection of an exact T-spline graph."""
-    from .._rational import fraction_down, fraction_up
-    from ._tspline import TSplineSurfacePatch
+type _GraphPiece = tuple[
+    tuple[Fraction, Fraction, Fraction, Fraction], tuple[Fraction, ...]
+]
 
-    patch = model.patches[face]
-    if not isinstance(patch, TSplineSurfacePatch):
-        return None
-    patch.validate_exact_transfer_chain()
-    if not patch.is_c1_on(np.asarray(model.parameter_bounds[face], dtype=np.float64)):
-        return None
-    if not _full_chart_rectangle(model, face):
-        return None
-    model_box = np.asarray(model.parameter_bounds[face], dtype=np.float64)
-    model_bounds = (
-        Fraction.from_float(float(model_box[0, 0])),
-        Fraction.from_float(float(model_box[1, 0])),
-        Fraction.from_float(float(model_box[0, 1])),
-        Fraction.from_float(float(model_box[1, 1])),
-    )
-    domain = patch.mesh.parameter_domain
-    if model_bounds != domain:
-        return None
+
+def _exact_tspline_graph_controls(
+    patch: TSplineSurfacePatch, /
+) -> (
+    tuple[
+        list[_GraphPiece], Fraction | None, Fraction | None, Fraction, Fraction, Fraction
+    ]
+    | None
+):
+    """Admit the height graph and bound its Hessian by Bernstein differences."""
     common_weight: Fraction | None = None
-    pieces: list[
-        tuple[
-            tuple[Fraction, Fraction, Fraction, Fraction],
-            tuple[Fraction, ...],
-        ]
-    ] = []
+    pieces: list[_GraphPiece] = []
     lower_height: Fraction | None = None
     upper_height: Fraction | None = None
     maximum_uu = Fraction(0)
@@ -642,6 +619,44 @@ def _tspline_graph_stationary_hit(
         maximum_uu = max(maximum_uu, *uu)
         maximum_vv = max(maximum_vv, *vv)
         maximum_uv = max(maximum_uv, *uv)
+    return pieces, lower_height, upper_height, maximum_uu, maximum_vv, maximum_uv
+
+
+def _tspline_graph_stationary_hit(
+    model: BRepModel,
+    face: int,
+    point: np.ndarray,
+    path: tuple[str, ...],
+    orientation: float,
+    /,
+    *,
+    enclosures: dict[int, TrimEnclosures] | None = None,
+) -> _Hit | None:
+    """Certify the vertical stationary projection of an exact T-spline graph."""
+    from .._rational import fraction_down, fraction_up
+
+    patch = model.patches[face]
+    if not isinstance(patch, TSplineSurfacePatch):
+        return None
+    patch.validate_exact_transfer_chain()
+    if not patch.is_c1_on(np.asarray(model.parameter_bounds[face], dtype=np.float64)):
+        return None
+    if not _full_chart_rectangle(model, face):
+        return None
+    model_box = np.asarray(model.parameter_bounds[face], dtype=np.float64)
+    model_bounds = (
+        Fraction.from_float(float(model_box[0, 0])),
+        Fraction.from_float(float(model_box[1, 0])),
+        Fraction.from_float(float(model_box[0, 1])),
+        Fraction.from_float(float(model_box[1, 1])),
+    )
+    domain = patch.mesh.parameter_domain
+    if model_bounds != domain:
+        return None
+    graph = _exact_tspline_graph_controls(patch)
+    if graph is None:
+        return None
+    pieces, lower_height, upper_height, maximum_uu, maximum_vv, maximum_uv = graph
     if lower_height is None or upper_height is None or not pieces:
         return _unresolved(2, face, path)
     parameter_u = Fraction.from_float(float(point[0]))

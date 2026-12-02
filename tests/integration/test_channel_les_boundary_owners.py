@@ -81,7 +81,7 @@ def _parabolic_state(space: Any, dynamics: Any) -> Any:
     return dynamics.project_state(velocity)
 
 
-def test_channel_les_boundary_owners_scenario_1() -> None:
+def test_channel_stokes_traction_enforces_wall_normal_impermeability() -> None:
     for route in ("ultraspherical_banded", "dense_reference"):
         space = _space()
         solver = phx.discretization.ChannelStokesPlan(
@@ -105,6 +105,9 @@ def test_channel_les_boundary_owners_scenario_1() -> None:
         np.testing.assert_allclose(physical[:, 0, :, 1], 0.0, atol=1.0e-9)
         np.testing.assert_allclose(physical[:, -1, :, 1], 0.0, atol=1.0e-9)
         assert float(jnp.max(jnp.abs(physical[:, (0, -1), :, 0]))) > 0.0
+
+
+def test_channel_les_wall_owner_closes_boundary_work_and_dissipates() -> None:
     space_off, off = _channel_les()
     space_on, on = _channel_les(tangential_boundary="traction")
     initial_off = _parabolic_state(space_off, off)
@@ -185,6 +188,9 @@ def test_channel_les_boundary_owners_scenario_1() -> None:
         rtol=1.0e-8,
     )
     assert bool(second.evidence.dissipative)
+
+
+def test_spectral_mac_inflow_replays_with_rate_and_variance_evidence() -> None:
     owner = _spectral_mac_owner(0.7)
     initial = owner.initialize(
         jax.random.key(19),
@@ -253,7 +259,7 @@ def _spectral_mac_owner(variance: Any) -> Any:
     )
 
 
-def test_channel_les_boundary_owners_scenario_2() -> None:
+def test_complete_channel_restriction_refuses_unsafe_step() -> None:
     space, dynamics = _channel_les()
     initial = _parabolic_state(space, dynamics)
     restriction = dynamics.explicit_restriction(initial)
@@ -272,6 +278,9 @@ def test_channel_les_boundary_owners_scenario_2() -> None:
     assert int(solution.diagnostics.status[0]) == CHANNEL_FLOW_EXPLICIT_RESTRICTION
     np.testing.assert_array_equal(solution.velocity[0], solution.velocity[-1])
     assert not bool(solution.successful)
+
+
+def test_unsupported_wall_pressure_gradient_and_open_inflow_refuse() -> None:
     _, velocity_owned = _channel_les()
     with pytest.raises(ValueError, match="traction-owned"):
         VectorEquilibriumWallStressPlan().prepare_channel(

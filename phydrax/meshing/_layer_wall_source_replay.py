@@ -101,6 +101,73 @@ def _same_rows(left: GeometryAssociation, right: GeometryAssociation, /) -> bool
     return left.exact == right.exact
 
 
+def _reprove_projected_wall_rows(
+    charts: SurfaceSourceCharts,
+    parent: GeometryAssociation,
+    authority: NativeLayerCoreSource,
+    vertex_ids: np.ndarray,
+    proved: dict[int, tuple[int, int, Fraction | None]],
+) -> NativeBRepProjection:
+    mesh = charts.mesh
+    domain = charts.domain
+    if parent.association_kind is not GeometryAssociationKind.BREP:
+        raise ValueError("A BRep wall projection cannot prove a surface association.")
+    if authority.source_wall_association_policy is None:
+        raise ValueError(
+            "Projected wall source is missing its original association policy."
+        )
+    # Reprepare from retained original query inputs, not cached projection arrays.
+    restored = NativeLayerCoreSource.from_stored_fields(authority)
+    projection = restored.source_wall_projection
+    if projection is None:
+        raise ValueError("Projected wall source lost its original query.")
+    proved_classes = _Classes(
+        np.asarray(
+            [proved[int(identifier)][0] for identifier in vertex_ids], dtype=np.int64
+        ),
+        np.asarray(
+            [
+                domain.source_indices[proved[int(identifier)][0]][
+                    proved[int(identifier)][1]
+                ]
+                for identifier in vertex_ids
+            ],
+            dtype=np.int64,
+        ),
+        np.full(vertex_ids.shape, BRepProjectionStatus.UNIQUE, dtype=np.int8),
+        tuple(
+            tuple(
+                domain.source_occurrences[proved[int(identifier)][0]][
+                    proved[int(identifier)][1]
+                ]
+            )
+            for identifier in vertex_ids
+        ),
+    )
+    replayed = _brep_association(
+        projection,
+        mesh,
+        0,
+        proved_classes,
+        np.asarray(mesh.coordinates, dtype=np.float64),
+        authority.source_wall_association_policy,
+        provenance=GeometryAssociationProvenance.CLASSIFICATION,
+        parent_association_id=None,
+    )
+    if np.any(
+        np.asarray(replayed.residuals, dtype=np.float64)
+        > authority.source_wall_association_policy.classification_tolerance
+    ):
+        raise ValueError(
+            "Authored wall vertex lies outside its original classification tolerance."
+        )
+    if not _same_rows(parent, replayed):
+        raise ValueError(
+            "Authored projected wall rows differ from their original source query."
+        )
+    return projection
+
+
 def _validate_chart_association(
     charts: SurfaceSourceCharts,
     parent: GeometryAssociation,
@@ -240,61 +307,9 @@ def _validate_chart_association(
         proved[int(identifier)] = (dimension, source_row, parameter)
     projection = None
     if authority is not None and authority.source_wall_projection is not None:
-        if parent.association_kind is not GeometryAssociationKind.BREP:
-            raise ValueError("A BRep wall projection cannot prove a surface association.")
-        if authority.source_wall_association_policy is None:
-            raise ValueError(
-                "Projected wall source is missing its original association policy."
-            )
-        # Reprepare from retained original query inputs, not cached projection arrays.
-        restored = NativeLayerCoreSource.from_stored_fields(authority)
-        projection = restored.source_wall_projection
-        if projection is None:
-            raise ValueError("Projected wall source lost its original query.")
-        proved_classes = _Classes(
-            np.asarray(
-                [proved[int(identifier)][0] for identifier in vertex_ids], dtype=np.int64
-            ),
-            np.asarray(
-                [
-                    domain.source_indices[proved[int(identifier)][0]][
-                        proved[int(identifier)][1]
-                    ]
-                    for identifier in vertex_ids
-                ],
-                dtype=np.int64,
-            ),
-            np.full(vertex_ids.shape, BRepProjectionStatus.UNIQUE, dtype=np.int8),
-            tuple(
-                tuple(
-                    domain.source_occurrences[proved[int(identifier)][0]][
-                        proved[int(identifier)][1]
-                    ]
-                )
-                for identifier in vertex_ids
-            ),
+        projection = _reprove_projected_wall_rows(
+            charts, parent, authority, vertex_ids, proved
         )
-        replayed = _brep_association(
-            projection,
-            mesh,
-            0,
-            proved_classes,
-            np.asarray(mesh.coordinates, dtype=np.float64),
-            authority.source_wall_association_policy,
-            provenance=GeometryAssociationProvenance.CLASSIFICATION,
-            parent_association_id=None,
-        )
-        if np.any(
-            np.asarray(replayed.residuals, dtype=np.float64)
-            > authority.source_wall_association_policy.classification_tolerance
-        ):
-            raise ValueError(
-                "Authored wall vertex lies outside its original classification tolerance."
-            )
-        if not _same_rows(parent, replayed):
-            raise ValueError(
-                "Authored projected wall rows differ from their original source query."
-            )
     else:
         root_tables = tuple(
             item
@@ -361,6 +376,69 @@ def validate_wall_source(
         )
     charts.require_root(authority.layers.source_wall, charts.geometry)
     return _validate_chart_association(charts, parent, tolerance, authority)
+
+
+def _require_full_chart_curve_associations(
+    charts: SurfaceSourceCharts,
+    chart_associations: list[GeometryAssociation],
+    root_proof: _WallAuthority,
+    exact_residual: float | None,
+) -> None:
+    curve_tables = tuple(
+        table
+        for table in chart_associations
+        if table.association_kind is GeometryAssociationKind.CURVE
+        and table.target_entity_set_id == charts.mesh.entity_set(1).entity_set_id
+    )
+    if curve_tables:
+        chart_rows = {int(value): row for row, value in enumerate(charts.cell_global_ids)}
+        for table in curve_tables:
+            if table.exact:
+                raise ValueError(
+                    "Native source curve rows cannot claim exact sampled residuals."
+                )
+            table.require_stored_residuals(exact_residual)
+            if np.any(~np.isnan(np.asarray(table.parameters, dtype=np.float64))):
+                raise ValueError(
+                    "Native source curve rows cannot claim unrelated point parameters."
+                )
+            for row, identifier in enumerate(table.target_global_ids):
+                uses = root_proof.curve_bindings.get(int(identifier))
+                if not uses:
+                    raise ValueError(
+                        "A full source curve edge lacks its proved coedge ancestry."
+                    )
+                keys = {(int(use.curve_row), tuple(use.parameters)) for use in uses}
+                if len(keys) != 1:
+                    raise ValueError(
+                        "A full source curve edge has conflicting exact source parameters."
+                    )
+                possible = []
+                for use in uses:
+                    patch = int(charts.root_patches[chart_rows[int(use.root_cell_id)]])
+                    sides = [None, None]
+                    for region_row, region in enumerate(charts.domain.regions):
+                        for source_patch, orientation in region.boundary:
+                            if source_patch == patch:
+                                slot = 0 if orientation > 0 else 1
+                                region_id = charts.domain.entity_id(3, region_row)
+                                if sides[slot] not in (None, region_id):
+                                    raise ValueError(
+                                        "A source coedge has conflicting material-side incidence."
+                                    )
+                                sides[slot] = region_id
+                    possible.append(tuple(sides))
+                claimed = table.source_region_sides[row]
+                if claimed != (None, None) and not any(
+                    all(
+                        value is None or value == allowed[slot]
+                        for slot, value in enumerate(claimed)
+                    )
+                    for allowed in possible
+                ):
+                    raise ValueError(
+                        "A full source curve changes its original material sides."
+                    )
 
 
 def validate_full_boundary_charts(
@@ -484,61 +562,9 @@ def validate_full_boundary_charts(
         raise ValueError(
             "The full source atlas requires triangle or quadrilateral charts."
         )
-    curve_tables = tuple(
-        table
-        for table in chart_associations
-        if table.association_kind is GeometryAssociationKind.CURVE
-        and table.target_entity_set_id == charts.mesh.entity_set(1).entity_set_id
+    _require_full_chart_curve_associations(
+        charts, chart_associations, root_proof, exact_residual
     )
-    if curve_tables:
-        chart_rows = {int(value): row for row, value in enumerate(charts.cell_global_ids)}
-        for table in curve_tables:
-            if table.exact:
-                raise ValueError(
-                    "Native source curve rows cannot claim exact sampled residuals."
-                )
-            table.require_stored_residuals(exact_residual)
-            if np.any(~np.isnan(np.asarray(table.parameters, dtype=np.float64))):
-                raise ValueError(
-                    "Native source curve rows cannot claim unrelated point parameters."
-                )
-            for row, identifier in enumerate(table.target_global_ids):
-                uses = root_proof.curve_bindings.get(int(identifier))
-                if not uses:
-                    raise ValueError(
-                        "A full source curve edge lacks its proved coedge ancestry."
-                    )
-                keys = {(int(use.curve_row), tuple(use.parameters)) for use in uses}
-                if len(keys) != 1:
-                    raise ValueError(
-                        "A full source curve edge has conflicting exact source parameters."
-                    )
-                possible = []
-                for use in uses:
-                    patch = int(charts.root_patches[chart_rows[int(use.root_cell_id)]])
-                    sides = [None, None]
-                    for region_row, region in enumerate(charts.domain.regions):
-                        for source_patch, orientation in region.boundary:
-                            if source_patch == patch:
-                                slot = 0 if orientation > 0 else 1
-                                region_id = charts.domain.entity_id(3, region_row)
-                                if sides[slot] not in (None, region_id):
-                                    raise ValueError(
-                                        "A source coedge has conflicting material-side incidence."
-                                    )
-                                sides[slot] = region_id
-                    possible.append(tuple(sides))
-                claimed = table.source_region_sides[row]
-                if claimed != (None, None) and not any(
-                    all(
-                        value is None or value == allowed[slot]
-                        for slot, value in enumerate(claimed)
-                    )
-                    for allowed in possible
-                ):
-                    raise ValueError(
-                        "A full source curve changes its original material sides."
-                    )
     for table in face_tables:
         table.require_stored_residuals(exact_residual)
     for chart_row, identifier in enumerate(charts.cell_global_ids):

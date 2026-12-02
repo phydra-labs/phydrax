@@ -52,7 +52,7 @@ def _tetrahedron() -> Any:
     return structure, positions
 
 
-def test_force_density_completion_scenario_1() -> None:
+def test_nonlinear_plan_refresh_preserves_template_and_updates_setup_numerics() -> None:
     structure, positions, _, _ = _cable()
     model = fd.EdgeLineLoadModel(measure="current")
     problem = fd.ForceDensityProblem(structure, load_model=model, sign_mode="tension")
@@ -80,6 +80,9 @@ def test_force_density_completion_scenario_1() -> None:
         prepared.nonlinear_solve.numeric_version
     )
     assert fd.solve_force_density(refreshed).successful
+
+
+def test_force_density_plan_identity_covers_termination_and_load_tree_contract() -> None:
     structure, positions, _, _ = _cable()
     problem = fd.ForceDensityProblem(
         structure,
@@ -114,6 +117,9 @@ def test_force_density_completion_scenario_1() -> None:
             ),
             initial_positions=positions,
         )
+
+
+def test_self_weight_surface_traction_and_component_ledger_conserve_loads() -> None:
     structure, positions = _tetrahedron()
     lengths = jnp.sqrt(
         jnp.sum(
@@ -139,7 +145,9 @@ def test_force_density_completion_scenario_1() -> None:
     assert jnp.allclose(state.total, state.components[0] + state.components[1])
 
 
-def test_force_density_completion_scenario_2() -> None:
+def test_pneumatic_pressure_uses_closed_volume_law_and_rejects_wrong_orientation() -> (
+    None
+):
     structure, positions = _tetrahedron()
     volume = fd.enclosed_surface_volume(structure, positions)
     assert volume == pytest.approx(1.0 / 6.0)
@@ -153,6 +161,9 @@ def test_force_density_completion_scenario_2() -> None:
     assert jnp.all(jnp.isfinite(loads))
     reflected = positions.at[:, 2].multiply(-1.0)
     assert not bool(model.valid(structure, reflected, jnp.asarray(2.0)))
+
+
+def test_surface_pressure_rejects_folded_q4_and_observables_detect_warp() -> None:
     connectivity = phx.discretization.polygonal_connectivity(
         None, jnp.asarray(((0, 1, 2, 3),), dtype=jnp.int32), 4
     )
@@ -176,6 +187,9 @@ def test_force_density_completion_scenario_2() -> None:
     assert fd.surface_planarity_residual(structure, planar, 1.0) == pytest.approx(0.0)
     assert jnp.abs(fd.surface_planarity_residual(structure, warped, 1.0)[0]) > 0.0
     assert jnp.allclose(fd.surface_rectangularity_residual(structure, planar, 1.0), 0.0)
+
+
+def test_batch_affine_reciprocal_and_per_graph_evidence() -> None:
     structure, positions, problem, inputs = _cable()
     plan = fd.plan_force_density(problem, inputs)
     batched = fd.solve_force_density_batch(

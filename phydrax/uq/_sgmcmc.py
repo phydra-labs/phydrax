@@ -9,7 +9,7 @@ import json
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast, Literal, overload, TypeAlias, TypedDict
+from typing import Any, cast, Literal, NamedTuple, overload, TypeAlias, TypedDict
 
 import equinox as eqx
 import jax
@@ -534,12 +534,21 @@ def sample_sgnht(
     )
 
 
-def _sample_sgmcmc(
-    problem: MinibatchPosteriorProblem,
-    source: MinibatchSource,
-    /,
-    *,
-    key: Array,
+class _SGMCMCControls(NamedTuple):
+    chains: int
+    burnin: int
+    draws: int
+    thinning: int
+    schedule: SGMCMCStepSchedule
+    initial_step: float
+    chain_method: ChainMethod
+    estimator: AbstractStochasticGradientEstimator
+    destination: Path | None
+    updates: int
+    checkpoint_interval: int
+
+
+def _admit_sgmcmc_controls(
     algorithm: SGMCMCAlgorithm,
     step_size: float | SGMCMCStepSchedule,
     diffusion: float | None,
@@ -548,17 +557,18 @@ def _sample_sgmcmc(
     num_burnin: int,
     num_samples: int,
     steps_per_sample: int,
-    initial_position: PyTree[Any] | None,
-    initial_positions: PyTree[Any] | None,
     chain_method: ChainMethod,
     control_variate: SGMCMCControlVariate | None,
     gradient_estimator: AbstractStochasticGradientEstimator | None,
+    initial_position: PyTree[Any] | None,
+    initial_positions: PyTree[Any] | None,
     checkpoint_path: str | Path | None,
     checkpoint_every: int | None,
     checkpoint_id: str | None,
     resume_from: str | Path | None,
-) -> SGMCMCResult:
-    source_configuration_json, initial_batches = _validate_problem_source(problem, source)
+    /,
+) -> _SGMCMCControls:
+    """Admit the numerical controls and the checkpoint schedule before startup."""
     chains = int(num_chains)
     burnin = int(num_burnin)
     draws = int(num_samples)
@@ -622,6 +632,392 @@ def _sample_sgmcmc(
         raise ValueError("checkpoint_every must be positive.")
     if destination is not None and (checkpoint_id is None or not str(checkpoint_id)):
         raise ValueError("checkpoint_id is required for SG-MCMC checkpointing.")
+    return _SGMCMCControls(
+        chains,
+        burnin,
+        draws,
+        thinning,
+        schedule,
+        step,
+        method,
+        estimator,
+        destination,
+        total_updates,
+        interval,
+    )
+
+
+def _fresh_sgmcmc_progress(
+    problem: MinibatchPosteriorProblem,
+    batch: LikelihoodBatch,
+    algorithm: SGMCMCAlgorithm,
+    gradient_fn: _GradientEstimateFn,
+    control_variate: SGMCMCControlVariate | None,
+    position: PyTree[Array],
+    chain_positions: PyTree[Array],
+    chain_keys: Array,
+    state_template: PyTree[Array],
+    chains: int,
+    /,
+) -> _SGMCMCCheckpointProgress:
+    """Validate the initial batch and initialize the complete replay ledger."""
+    initial_estimator_keys = jax.vmap(
+        lambda chain_key: jr.fold_in(chain_key, _INITIALIZATION_TAG + 1)
+    )(chain_keys)
+    estimates = jax.vmap(
+        lambda current, estimator_key: gradient_fn(
+            current,
+            batch,
+            estimator_key,
+        )
+    )(chain_positions, initial_estimator_keys)
+    values = estimates.log_density
+    gradients = estimates.gradient
+    invalid_value_chains = tuple(
+        jnp.argwhere(~jnp.isfinite(values) | ~estimates.valid).reshape(-1)
+    )
+    invalid_gradient_locations = _invalid_chain_locations(gradients, chains)
+    if invalid_value_chains or invalid_gradient_locations:
+        raise FloatingPointError(
+            "Initial SG-MCMC evaluation is nonfinite; "
+            f"log-density chains={invalid_value_chains}, "
+            f"gradient locations={invalid_gradient_locations}."
+        )
+    current_states = state_template
+    burnin_states = None
+    stored_samples = _empty_sample_tree(position, chains)
+    retained_gradient_norm = jnp.empty((chains, 0), dtype=jnp.float64)
+    retained_thermostat = (
+        jnp.empty((chains, 0), dtype=jnp.float64) if algorithm == "sgnht" else None
+    )
+    retained_momentum_norm = (
+        jnp.empty((chains, 0), dtype=jnp.float64) if algorithm == "sgnht" else None
+    )
+    completed_updates = 0
+    completed_draws = 0
+    compilation_duration = 0.0
+    burnin_duration = 0.0
+    sampling_duration = 0.0
+    gradient_evaluations = 1 + chains * (2 if control_variate is not None else 1)
+    if control_variate is not None:
+        gradient_evaluations += control_variate.construction_gradient_evaluations
+    gradient_norm_sum = 0.0
+    gradient_norm_count = 0
+    gradient_norm_max = 0.0
+    min_active_factors = problem.num_factors
+    max_active_factors = 0
+    nonfinite_update_count = 0
+    return {
+        "current_states": current_states,
+        "burnin_states": burnin_states,
+        "samples": stored_samples,
+        "gradient_norm": retained_gradient_norm,
+        "thermostat": retained_thermostat,
+        "momentum_norm": retained_momentum_norm,
+        "completed_updates": completed_updates,
+        "completed_draws": completed_draws,
+        "compilation_duration_seconds": compilation_duration,
+        "burnin_duration_seconds": burnin_duration,
+        "sampling_duration_seconds": sampling_duration,
+        "gradient_evaluations": gradient_evaluations,
+        "gradient_norm_sum": gradient_norm_sum,
+        "gradient_norm_count": gradient_norm_count,
+        "gradient_norm_max": gradient_norm_max,
+        "min_active_factors": min_active_factors,
+        "max_active_factors": max_active_factors,
+        "nonfinite_update_count": nonfinite_update_count,
+    }
+
+
+def _restore_sgmcmc_progress(
+    resume_from: str | Path,
+    compatibility: Mapping[str, Any] | None,
+    algorithm: SGMCMCAlgorithm,
+    controls: _SGMCMCControls,
+    state_template: PyTree[Array],
+    position: PyTree[Array],
+    /,
+) -> _SGMCMCCheckpointProgress:
+    """Use the archive's authenticated prefix rather than resetting any draw state."""
+    if compatibility is None:
+        raise RuntimeError("SG-MCMC resume compatibility was not constructed.")
+    checkpoint_state, arrays = read_checkpoint_archive(
+        resume_from,
+        kind=_CHECKPOINT_KIND,
+        compatibility=compatibility,
+    )
+    restored = _read_sgmcmc_checkpoint(
+        checkpoint_state,
+        arrays,
+        algorithm=algorithm,
+        state_template=state_template,
+        position_template=position,
+        num_chains=controls.chains,
+        num_burnin=controls.burnin,
+        num_samples=controls.draws,
+        steps_per_sample=controls.thinning,
+    )
+    restored["gradient_evaluations"] += 1
+    return restored
+
+
+def _advance_sgmcmc_progress(
+    progress: _SGMCMCCheckpointProgress,
+    source: MinibatchSource,
+    controls: _SGMCMCControls,
+    algorithm: SGMCMCAlgorithm,
+    advance: _AdvanceFn,
+    chain_keys: Array,
+    control_variate: SGMCMCControlVariate | None,
+    compatibility: Mapping[str, Any] | None,
+    /,
+) -> None:
+    """Advance valid minibatch updates and publish only the matching retained prefix."""
+    chains = controls.chains
+    burnin = controls.burnin
+    thinning = controls.thinning
+    schedule = controls.schedule
+    destination = controls.destination
+    interval = controls.checkpoint_interval
+    total_updates = controls.updates
+    new_samples: list[PyTree[Array]] = []
+    new_gradient_norms: list[Array] = []
+    new_thermostats: list[Array] = []
+    new_momentum_norms: list[Array] = []
+    cached_epoch = -1
+    epoch_batches: tuple[LikelihoodBatch, ...] = ()
+
+    for update in range(progress["completed_updates"], total_updates):
+        epoch = update // int(source.batches_per_epoch)
+        if epoch != cached_epoch:
+            epoch_batches = _materialize_source_epoch(source, epoch)
+            cached_epoch = epoch
+        batch = epoch_batches[update % int(source.batches_per_epoch)]
+        transition_keys = _transition_keys(chain_keys, update)
+        update_started = time.perf_counter()
+        new_states, gradient_norm, gradient_valid = advance(
+            progress["current_states"],
+            transition_keys,
+            batch,
+            schedule(update),
+        )
+        jax.block_until_ready(new_states)
+        update_duration = time.perf_counter() - update_started
+        invalid_state_locations = _invalid_chain_locations(new_states, chains)
+        invalid_gradient_locations = tuple(
+            f"chain[{int(index)}].gradient_norm"
+            for index in jnp.argwhere(
+                ~jnp.isfinite(gradient_norm) | ~gradient_valid
+            ).reshape(-1)
+        )
+        if invalid_state_locations or invalid_gradient_locations:
+            raise FloatingPointError(
+                "Nonfinite SG-MCMC transition at logical update "
+                f"{update}; state locations={invalid_state_locations}, "
+                f"gradient locations={invalid_gradient_locations}."
+            )
+        progress["current_states"] = new_states
+        progress["completed_updates"] = update + 1
+        if progress["completed_updates"] <= burnin:
+            progress["burnin_duration_seconds"] += update_duration
+        else:
+            progress["sampling_duration_seconds"] += update_duration
+        active_factors = int(batch.factor_count)
+        progress["min_active_factors"] = min(
+            progress["min_active_factors"], active_factors
+        )
+        progress["max_active_factors"] = max(
+            progress["max_active_factors"], active_factors
+        )
+        progress["gradient_norm_sum"] += float(jnp.sum(gradient_norm))
+        progress["gradient_norm_count"] += chains
+        progress["gradient_norm_max"] = max(
+            progress["gradient_norm_max"], float(jnp.max(gradient_norm))
+        )
+        progress["gradient_evaluations"] += chains * (
+            2 if control_variate is not None else 1
+        )
+
+        if progress["completed_updates"] == burnin:
+            progress["burnin_states"] = progress["current_states"]
+        if (
+            progress["completed_updates"] > burnin
+            and (progress["completed_updates"] - burnin) % thinning == 0
+        ):
+            new_samples.append(_state_position(algorithm, progress["current_states"]))
+            new_gradient_norms.append(gradient_norm)
+            if algorithm == "sgnht":
+                new_thermostats.append(progress["current_states"].xi)
+                new_momentum_norms.append(
+                    _batched_tree_norm(progress["current_states"].momentum)
+                )
+            progress["completed_draws"] += 1
+
+        if destination is not None and (
+            progress["completed_updates"] % interval == 0
+            or progress["completed_updates"] == total_updates
+        ):
+            progress["samples"] = _combine_sample_trees(progress["samples"], new_samples)
+            progress["gradient_norm"] = _combine_statistic(
+                progress["gradient_norm"], new_gradient_norms
+            )
+            if algorithm == "sgnht":
+                progress["thermostat"] = _combine_statistic(
+                    progress["thermostat"], new_thermostats
+                )
+                progress["momentum_norm"] = _combine_statistic(
+                    progress["momentum_norm"], new_momentum_norms
+                )
+            new_samples.clear()
+            new_gradient_norms.clear()
+            new_thermostats.clear()
+            new_momentum_norms.clear()
+            if compatibility is None:
+                raise RuntimeError("SG-MCMC checkpoint compatibility is unavailable.")
+            _write_sgmcmc_checkpoint(
+                destination, compatibility=compatibility, algorithm=algorithm, **progress
+            )
+
+    progress["samples"] = _combine_sample_trees(progress["samples"], new_samples)
+    progress["gradient_norm"] = _combine_statistic(
+        progress["gradient_norm"], new_gradient_norms
+    )
+    if algorithm == "sgnht":
+        progress["thermostat"] = _combine_statistic(
+            progress["thermostat"], new_thermostats
+        )
+        progress["momentum_norm"] = _combine_statistic(
+            progress["momentum_norm"], new_momentum_norms
+        )
+
+
+def _publish_sgmcmc_result(
+    problem: MinibatchPosteriorProblem,
+    source: MinibatchSource,
+    source_configuration_json: str,
+    controls: _SGMCMCControls,
+    algorithm: SGMCMCAlgorithm,
+    diffusion: float | None,
+    initial_thermostat: float | None,
+    root_key: Array,
+    chain_keys: Array,
+    control_variate: SGMCMCControlVariate | None,
+    progress: _SGMCMCCheckpointProgress,
+    /,
+) -> SGMCMCResult:
+    """Publish the complete draw inventory with the same executed work ledger."""
+    if progress["completed_draws"] != controls.draws:
+        raise RuntimeError("SG-MCMC retained an unexpected number of draws.")
+    burnin_states = progress["burnin_states"]
+    if burnin_states is None:
+        raise RuntimeError("SG-MCMC did not preserve its burn-in terminal state.")
+    unconstrained_samples = progress["samples"]
+    samples = problem.parameter_space.constrain(unconstrained_samples)
+    log_density = (
+        None
+        if problem.full_log_likelihood_fn is None
+        else _evaluate_full_log_density(problem, unconstrained_samples)
+    )
+    diagnostics = sgmcmc_diagnostics(
+        samples,
+        gradient_norm=progress["gradient_norm"],
+        min_active_factors=progress["min_active_factors"],
+        max_active_factors=progress["max_active_factors"],
+        nonfinite_update_count=progress["nonfinite_update_count"],
+    )
+    jax.block_until_ready(diagnostics.max_rhat)
+    mean_update_gradient_norm = progress["gradient_norm_sum"] / max(
+        progress["gradient_norm_count"], 1
+    )
+    return SGMCMCResult(
+        problem=problem,
+        samples=samples,
+        unconstrained_samples=unconstrained_samples,
+        final_states=progress["current_states"],
+        burnin_states=burnin_states,
+        diagnostics=diagnostics,
+        gradient_norm=progress["gradient_norm"],
+        log_density=log_density,
+        thermostat=progress["thermostat"],
+        momentum_norm=progress["momentum_norm"],
+        root_key=root_key,
+        chain_keys=chain_keys,
+        control_variate=control_variate,
+        algorithm=algorithm,
+        approximation=(
+            "decreasing_step_stochastic_approximation"
+            if controls.schedule.kind == "polynomial"
+            else _APPROXIMATION
+        ),
+        step_size=float(controls.schedule(controls.updates - 1)),
+        diffusion=diffusion,
+        initial_thermostat=initial_thermostat,
+        num_burnin=controls.burnin,
+        num_samples=controls.draws,
+        steps_per_sample=controls.thinning,
+        num_updates=controls.updates,
+        num_gradient_evaluations=progress["gradient_evaluations"],
+        source_num_factors=problem.num_factors,
+        batch_capacity=int(source.batch_capacity),
+        source_fingerprint=source.fingerprint,
+        source_configuration_json=source_configuration_json,
+        chain_method=controls.chain_method,
+        gradient_estimator_id=controls.estimator.estimator_id,
+        compilation_duration_seconds=progress["compilation_duration_seconds"],
+        burnin_duration_seconds=progress["burnin_duration_seconds"],
+        sampling_duration_seconds=progress["sampling_duration_seconds"],
+        mean_update_gradient_norm=mean_update_gradient_norm,
+        max_update_gradient_norm=progress["gradient_norm_max"],
+    )
+
+
+def _sample_sgmcmc(
+    problem: MinibatchPosteriorProblem,
+    source: MinibatchSource,
+    /,
+    *,
+    key: Array,
+    algorithm: SGMCMCAlgorithm,
+    step_size: float | SGMCMCStepSchedule,
+    diffusion: float | None,
+    initial_thermostat: float | None,
+    num_chains: int,
+    num_burnin: int,
+    num_samples: int,
+    steps_per_sample: int,
+    initial_position: PyTree[Any] | None,
+    initial_positions: PyTree[Any] | None,
+    chain_method: ChainMethod,
+    control_variate: SGMCMCControlVariate | None,
+    gradient_estimator: AbstractStochasticGradientEstimator | None,
+    checkpoint_path: str | Path | None,
+    checkpoint_every: int | None,
+    checkpoint_id: str | None,
+    resume_from: str | Path | None,
+) -> SGMCMCResult:
+    source_configuration_json, initial_batches = _validate_problem_source(problem, source)
+    controls = _admit_sgmcmc_controls(
+        algorithm,
+        step_size,
+        diffusion,
+        initial_thermostat,
+        num_chains,
+        num_burnin,
+        num_samples,
+        steps_per_sample,
+        chain_method,
+        control_variate,
+        gradient_estimator,
+        initial_position,
+        initial_positions,
+        checkpoint_path,
+        checkpoint_every,
+        checkpoint_id,
+        resume_from,
+    )
+    chains = controls.chains
+    method = controls.chain_method
+    estimator = controls.estimator
 
     position, chain_positions = _prepare_chain_positions(
         problem.initial_position,
@@ -646,9 +1042,9 @@ def _sample_sgmcmc(
     settings = {
         "algorithm": algorithm,
         "num_chains": chains,
-        "num_burnin": burnin,
-        "schedule_id": schedule.schedule_id,
-        "steps_per_sample": thinning,
+        "num_burnin": controls.burnin,
+        "schedule_id": controls.schedule.schedule_id,
+        "steps_per_sample": controls.thinning,
         "chain_method": method,
         "diffusion": diffusion,
         "initial_thermostat": initial_thermostat,
@@ -669,7 +1065,7 @@ def _sample_sgmcmc(
             "problem_fingerprint": problem_fingerprint,
             "settings": settings,
         }
-        if destination is not None
+        if controls.destination is not None
         else None
     )
     gradient_fn = _gradient_estimator(problem, control_variate, estimator)
@@ -682,277 +1078,58 @@ def _sample_sgmcmc(
     )
 
     if resume_from is None:
-        initial_estimator_keys = jax.vmap(
-            lambda chain_key: jr.fold_in(chain_key, _INITIALIZATION_TAG + 1)
-        )(chain_keys)
-        estimates = jax.vmap(
-            lambda current, estimator_key: gradient_fn(
-                current,
-                initial_batches[0],
-                estimator_key,
-            )
-        )(chain_positions, initial_estimator_keys)
-        values = estimates.log_density
-        gradients = estimates.gradient
-        invalid_value_chains = tuple(
-            jnp.argwhere(~jnp.isfinite(values) | ~estimates.valid).reshape(-1)
+        progress = _fresh_sgmcmc_progress(
+            problem,
+            initial_batches[0],
+            algorithm,
+            gradient_fn,
+            control_variate,
+            position,
+            chain_positions,
+            chain_keys,
+            state_template,
+            chains,
         )
-        invalid_gradient_locations = _invalid_chain_locations(gradients, chains)
-        if invalid_value_chains or invalid_gradient_locations:
-            raise FloatingPointError(
-                "Initial SG-MCMC evaluation is nonfinite; "
-                f"log-density chains={invalid_value_chains}, "
-                f"gradient locations={invalid_gradient_locations}."
-            )
-        current_states = state_template
-        burnin_states = None
-        stored_samples = _empty_sample_tree(position, chains)
-        retained_gradient_norm = jnp.empty((chains, 0), dtype=jnp.float64)
-        retained_thermostat = (
-            jnp.empty((chains, 0), dtype=jnp.float64) if algorithm == "sgnht" else None
-        )
-        retained_momentum_norm = (
-            jnp.empty((chains, 0), dtype=jnp.float64) if algorithm == "sgnht" else None
-        )
-        completed_updates = 0
-        completed_draws = 0
-        compilation_duration = 0.0
-        burnin_duration = 0.0
-        sampling_duration = 0.0
-        gradient_evaluations = 1 + chains * (2 if control_variate is not None else 1)
-        if control_variate is not None:
-            gradient_evaluations += control_variate.construction_gradient_evaluations
-        gradient_norm_sum = 0.0
-        gradient_norm_count = 0
-        gradient_norm_max = 0.0
-        min_active_factors = problem.num_factors
-        max_active_factors = 0
-        nonfinite_update_count = 0
     else:
-        if compatibility is None:
-            raise RuntimeError("SG-MCMC resume compatibility was not constructed.")
-        checkpoint_state, arrays = read_checkpoint_archive(
-            resume_from,
-            kind=_CHECKPOINT_KIND,
-            compatibility=compatibility,
+        progress = _restore_sgmcmc_progress(
+            resume_from, compatibility, algorithm, controls, state_template, position
         )
-        restored = _read_sgmcmc_checkpoint(
-            checkpoint_state,
-            arrays,
-            algorithm=algorithm,
-            state_template=state_template,
-            position_template=position,
-            num_chains=chains,
-            num_burnin=burnin,
-            num_samples=draws,
-            steps_per_sample=thinning,
-        )
-        current_states = restored["current_states"]
-        burnin_states = restored["burnin_states"]
-        stored_samples = restored["samples"]
-        retained_gradient_norm = restored["gradient_norm"]
-        retained_thermostat = restored["thermostat"]
-        retained_momentum_norm = restored["momentum_norm"]
-        completed_updates = restored["completed_updates"]
-        completed_draws = restored["completed_draws"]
-        compilation_duration = restored["compilation_duration_seconds"]
-        burnin_duration = restored["burnin_duration_seconds"]
-        sampling_duration = restored["sampling_duration_seconds"]
-        gradient_evaluations = restored["gradient_evaluations"]
-        gradient_evaluations += 1
-        gradient_norm_sum = restored["gradient_norm_sum"]
-        gradient_norm_count = restored["gradient_norm_count"]
-        gradient_norm_max = restored["gradient_norm_max"]
-        min_active_factors = restored["min_active_factors"]
-        max_active_factors = restored["max_active_factors"]
-        nonfinite_update_count = restored["nonfinite_update_count"]
 
     transition = _compile_transition(
         algorithm,
         problem,
         control_variate,
         estimator,
-        step_size=step,
+        step_size=controls.initial_step,
         diffusion=diffusion,
         chain_method=method,
-        states=current_states,
+        states=progress["current_states"],
         chain_keys=chain_keys,
         batch=initial_batches[0],
     )
-    compilation_duration += transition[1]
-    advance = transition[0]
-    new_samples: list[PyTree[Array]] = []
-    new_gradient_norms: list[Array] = []
-    new_thermostats: list[Array] = []
-    new_momentum_norms: list[Array] = []
-    cached_epoch = -1
-    epoch_batches: tuple[LikelihoodBatch, ...] = ()
-
-    for update in range(completed_updates, total_updates):
-        epoch = update // int(source.batches_per_epoch)
-        if epoch != cached_epoch:
-            epoch_batches = _materialize_source_epoch(source, epoch)
-            cached_epoch = epoch
-        batch = epoch_batches[update % int(source.batches_per_epoch)]
-        transition_keys = _transition_keys(chain_keys, update)
-        update_started = time.perf_counter()
-        new_states, gradient_norm, gradient_valid = advance(
-            current_states,
-            transition_keys,
-            batch,
-            schedule(update),
-        )
-        jax.block_until_ready(new_states)
-        update_duration = time.perf_counter() - update_started
-        invalid_state_locations = _invalid_chain_locations(new_states, chains)
-        invalid_gradient_locations = tuple(
-            f"chain[{int(index)}].gradient_norm"
-            for index in jnp.argwhere(
-                ~jnp.isfinite(gradient_norm) | ~gradient_valid
-            ).reshape(-1)
-        )
-        if invalid_state_locations or invalid_gradient_locations:
-            raise FloatingPointError(
-                "Nonfinite SG-MCMC transition at logical update "
-                f"{update}; state locations={invalid_state_locations}, "
-                f"gradient locations={invalid_gradient_locations}."
-            )
-        current_states = new_states
-        completed_updates = update + 1
-        if completed_updates <= burnin:
-            burnin_duration += update_duration
-        else:
-            sampling_duration += update_duration
-        active_factors = int(batch.factor_count)
-        min_active_factors = min(min_active_factors, active_factors)
-        max_active_factors = max(max_active_factors, active_factors)
-        gradient_norm_sum += float(jnp.sum(gradient_norm))
-        gradient_norm_count += chains
-        gradient_norm_max = max(gradient_norm_max, float(jnp.max(gradient_norm)))
-        gradient_evaluations += chains * (2 if control_variate is not None else 1)
-
-        if completed_updates == burnin:
-            burnin_states = current_states
-        if completed_updates > burnin and (completed_updates - burnin) % thinning == 0:
-            new_samples.append(_state_position(algorithm, current_states))
-            new_gradient_norms.append(gradient_norm)
-            if algorithm == "sgnht":
-                new_thermostats.append(current_states.xi)
-                new_momentum_norms.append(_batched_tree_norm(current_states.momentum))
-            completed_draws += 1
-
-        if destination is not None and (
-            completed_updates % interval == 0 or completed_updates == total_updates
-        ):
-            stored_samples = _combine_sample_trees(stored_samples, new_samples)
-            retained_gradient_norm = _combine_statistic(
-                retained_gradient_norm, new_gradient_norms
-            )
-            if algorithm == "sgnht":
-                retained_thermostat = _combine_statistic(
-                    retained_thermostat, new_thermostats
-                )
-                retained_momentum_norm = _combine_statistic(
-                    retained_momentum_norm, new_momentum_norms
-                )
-            new_samples.clear()
-            new_gradient_norms.clear()
-            new_thermostats.clear()
-            new_momentum_norms.clear()
-            if compatibility is None:
-                raise RuntimeError("SG-MCMC checkpoint compatibility is unavailable.")
-            _write_sgmcmc_checkpoint(
-                destination,
-                compatibility=compatibility,
-                algorithm=algorithm,
-                completed_updates=completed_updates,
-                completed_draws=completed_draws,
-                current_states=current_states,
-                burnin_states=burnin_states,
-                samples=stored_samples,
-                gradient_norm=retained_gradient_norm,
-                thermostat=retained_thermostat,
-                momentum_norm=retained_momentum_norm,
-                compilation_duration_seconds=compilation_duration,
-                burnin_duration_seconds=burnin_duration,
-                sampling_duration_seconds=sampling_duration,
-                gradient_evaluations=gradient_evaluations,
-                gradient_norm_sum=gradient_norm_sum,
-                gradient_norm_count=gradient_norm_count,
-                gradient_norm_max=gradient_norm_max,
-                min_active_factors=min_active_factors,
-                max_active_factors=max_active_factors,
-                nonfinite_update_count=nonfinite_update_count,
-            )
-
-    stored_samples = _combine_sample_trees(stored_samples, new_samples)
-    retained_gradient_norm = _combine_statistic(
-        retained_gradient_norm, new_gradient_norms
+    progress["compilation_duration_seconds"] += transition[1]
+    _advance_sgmcmc_progress(
+        progress,
+        source,
+        controls,
+        algorithm,
+        transition[0],
+        chain_keys,
+        control_variate,
+        compatibility,
     )
-    if algorithm == "sgnht":
-        retained_thermostat = _combine_statistic(retained_thermostat, new_thermostats)
-        retained_momentum_norm = _combine_statistic(
-            retained_momentum_norm, new_momentum_norms
-        )
-    if completed_draws != draws:
-        raise RuntimeError("SG-MCMC retained an unexpected number of draws.")
-    if burnin_states is None:
-        raise RuntimeError("SG-MCMC did not preserve its burn-in terminal state.")
-    unconstrained_samples = stored_samples
-    samples = problem.parameter_space.constrain(unconstrained_samples)
-    log_density = (
-        None
-        if problem.full_log_likelihood_fn is None
-        else _evaluate_full_log_density(problem, unconstrained_samples)
-    )
-    diagnostics = sgmcmc_diagnostics(
-        samples,
-        gradient_norm=retained_gradient_norm,
-        min_active_factors=min_active_factors,
-        max_active_factors=max_active_factors,
-        nonfinite_update_count=nonfinite_update_count,
-    )
-    jax.block_until_ready(diagnostics.max_rhat)
-    mean_update_gradient_norm = gradient_norm_sum / max(gradient_norm_count, 1)
-    return SGMCMCResult(
-        problem=problem,
-        samples=samples,
-        unconstrained_samples=unconstrained_samples,
-        final_states=current_states,
-        burnin_states=burnin_states,
-        diagnostics=diagnostics,
-        gradient_norm=retained_gradient_norm,
-        log_density=log_density,
-        thermostat=retained_thermostat,
-        momentum_norm=retained_momentum_norm,
-        root_key=root_key,
-        chain_keys=chain_keys,
-        control_variate=control_variate,
-        algorithm=algorithm,
-        approximation=(
-            "decreasing_step_stochastic_approximation"
-            if schedule.kind == "polynomial"
-            else _APPROXIMATION
-        ),
-        step_size=float(schedule(total_updates - 1)),
-        diffusion=diffusion,
-        initial_thermostat=initial_thermostat,
-        num_burnin=burnin,
-        num_samples=draws,
-        steps_per_sample=thinning,
-        num_updates=total_updates,
-        num_gradient_evaluations=gradient_evaluations,
-        source_num_factors=problem.num_factors,
-        batch_capacity=int(source.batch_capacity),
-        source_fingerprint=source.fingerprint,
-        source_configuration_json=source_configuration_json,
-        chain_method=method,
-        gradient_estimator_id=estimator.estimator_id,
-        compilation_duration_seconds=compilation_duration,
-        burnin_duration_seconds=burnin_duration,
-        sampling_duration_seconds=sampling_duration,
-        mean_update_gradient_norm=mean_update_gradient_norm,
-        max_update_gradient_norm=gradient_norm_max,
+    return _publish_sgmcmc_result(
+        problem,
+        source,
+        source_configuration_json,
+        controls,
+        algorithm,
+        diffusion,
+        initial_thermostat,
+        root_key,
+        chain_keys,
+        control_variate,
+        progress,
     )
 
 

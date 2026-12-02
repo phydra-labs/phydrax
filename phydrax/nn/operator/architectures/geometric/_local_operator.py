@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from math import prod
 from typing import Literal, TypeAlias
 
@@ -12,7 +13,7 @@ import jax.numpy as jnp
 from jax import Array
 
 import phydrax.ein as ein
-from phydrax.graph._query_batch import query_neighbors
+from phydrax.graph._query_batch import query_neighbors, QueryNeighborhood
 from phydrax.nn._base import _AbstractBaseModel
 from phydrax.nn._keys import EvalKey, split_eval_key
 from phydrax.nn._utils import _get_size
@@ -34,93 +35,164 @@ def _coordinates(
     if not samples.axes and samples.coordinates is None:
         raise ValueError("Local operators require source and query coordinates.")
     coordinates = samples.coordinates_array(case_shape=case_shape, flatten=True)
-    cases = prod(case_shape) if case_shape else 1
-    return coordinates.reshape((cases, prod(samples.sample_shape), coordinates.shape[-1]))
+    return coordinates.reshape(
+        (prod(case_shape), prod(samples.sample_shape), coordinates.shape[-1])
+    )
 
 
 def _source_values(
     samples: FunctionSamples,
     /,
     *,
-    case_ndim: int,
+    case_shape: tuple[int, ...],
     channels: int,
-) -> tuple[Array, tuple[int, ...]]:
+) -> Array:
     if samples.values is None:
         raise ValueError("Local operator source values cannot be None.")
     values = jnp.asarray(samples.values)
     sample_shape = samples.sample_shape
     if not sample_shape:
         raise ValueError("Local operator source samples must define a sample geometry.")
-    sample_ndim = len(sample_shape)
-    if tuple(values.shape[case_ndim : case_ndim + sample_ndim]) != sample_shape:
+    prefix = case_shape + sample_shape
+    if values.shape[: len(prefix)] != prefix:
         raise ValueError(
             "Source values do not contain the source sample shape after case axes."
         )
-    case_shape = tuple(values.shape[:case_ndim])
-    trailing = tuple(values.shape[case_ndim + sample_ndim :])
-    if not trailing:
-        values = values[..., None]
-    elif trailing != (int(channels),):
+    trailing = values.shape[len(prefix) :]
+    if trailing != (channels,) and (trailing or channels != 1):
         raise ValueError(f"Expected {channels} source channels, got {trailing}.")
-    return values.reshape(
-        (prod(case_shape) if case_shape else 1, -1, channels)
-    ), case_shape
+    return values.reshape((prod(case_shape), prod(sample_shape), channels))
 
 
-def _apply_rows(model: _AbstractBaseModel, values: Array, key: EvalKey, /) -> Array:
+def _apply_rows(
+    model: _AbstractBaseModel, values: Array, active: Array, key: EvalKey, /
+) -> Array:
     shape = values.shape[:-1]
     flattened = values.reshape((-1, values.shape[-1]))
-    output = jax.vmap(lambda row: model(row, key=key))(flattened)
-    return jnp.asarray(output).reshape(shape + (_get_size(model.out_size),))
+    active = active.reshape((-1,))
+    channels = _get_size(model.out_size)
+
+    def evaluate(row: Array) -> Array:
+        return jnp.asarray(model(row, key=key)).reshape((channels,))
+
+    row_spec = jax.ShapeDtypeStruct((values.shape[-1],), values.dtype)
+    output_dtype = jax.eval_shape(evaluate, row_spec).dtype
+
+    def evaluate_supported(rows: Array) -> Array:
+        # An unoccupied route need not be in the kernel's scientific domain.
+        # Reuse an occupied input for those lanes, then discard their outputs.
+        safe_rows = jnp.where(active[:, None], rows, rows[jnp.argmax(active)])
+        result = jax.vmap(evaluate)(safe_rows)
+        return jnp.where(active[:, None], result, jnp.zeros((), dtype=result.dtype))
+
+    output = jax.lax.cond(
+        jnp.any(active),
+        evaluate_supported,
+        lambda rows: jnp.zeros((rows.shape[0], channels), dtype=output_dtype),
+        flattened,
+    )
+    return output.reshape(shape + (channels,))
 
 
-def _query_mask(
-    query: FunctionSamples,
-    case_shape: tuple[int, ...],
+def _map_query_worksets(
+    coordinates: Array,
+    mask: Array,
+    chunk_size: int,
+    evaluate: Callable[[tuple[Array, Array]], Array],
     /,
 ) -> Array:
-    cases = prod(case_shape) if case_shape else 1
-    return query.mask_array(case_shape=case_shape).reshape(
-        (cases, prod(query.sample_shape))
-    )
+    cases, count, dimension = coordinates.shape
+    if count <= chunk_size:
+        return evaluate((coordinates, mask))
+    chunks, remainder = divmod(count, chunk_size)
+    stop = chunks * chunk_size
+    if chunks == 1:
+        output = evaluate((coordinates[:, :stop], mask[:, :stop]))
+    else:
+        packed = coordinates[:, :stop].reshape(cases, chunks, chunk_size, dimension)
+        active = mask[:, :stop].reshape(cases, chunks, chunk_size)
+        # Map—not vmap—keeps the pair workset bounded. Rematerialize it
+        # for the transpose instead of retaining every chunk's neighbors.
+        result = jax.lax.map(
+            jax.checkpoint(evaluate, prevent_cse=False),
+            (packed.swapaxes(0, 1), active.swapaxes(0, 1)),
+        )
+        output = result.swapaxes(0, 1).reshape(cases, stop, result.shape[-1])
+    if remainder:
+        tail = evaluate((coordinates[:, stop:], mask[:, stop:]))
+        return jnp.concatenate((output, tail), axis=1)
+    return output
+
+
+def _restore_query(
+    output: Array,
+    case_shape: tuple[int, ...],
+    query: FunctionSamples,
+    out_size: int | Literal["scalar"],
+    /,
+) -> Array:
+    values = output.reshape(case_shape + query.sample_shape + (_get_size(out_size),))
+    return values[..., 0] if out_size == "scalar" else values
 
 
 def _neighbor_data(
-    source_values: Array,
+    source_active: Array,
     source_coordinates: Array,
     source_weights: Array,
-    query: Array,
+    query_workset: tuple[Array, Array],
     /,
     *,
     radius: float | None,
     max_neighbors: int | None,
-) -> tuple[Array, Array, Array, Array, Array, Array]:
+) -> tuple[QueryNeighborhood, Array]:
+    coordinates, active = query_workset
+    query = jnp.where(active[..., None], coordinates, 0)
     source_count = source_coordinates.shape[1]
     neighbor_count = (
-        source_count if max_neighbors is None else min(int(max_neighbors), source_count)
+        source_count if max_neighbors is None else min(max_neighbors, source_count)
     )
     neighborhood = query_neighbors(
         source_coordinates,
         query,
-        source_mask=source_weights > 0.0,
+        source_mask=source_active,
+        target_mask=active,
         max_neighbors=neighbor_count,
         radius=radius,
     )
-    source_data = neighborhood.gather(source_values)
-    source_position = neighborhood.gather(source_coordinates)
-    selected_weights = neighborhood.gather(source_weights)
-    query_position = jnp.broadcast_to(
-        query[:, :, None, :],
-        source_position.shape,
-    )
-    pair_weights = selected_weights * neighborhood.mask.astype(selected_weights.dtype)
+    return neighborhood, neighborhood.gather(source_weights)
+
+
+def _normalize_pair_weights(weights: Array, /) -> Array:
+    total = jnp.sum(weights, axis=-1, keepdims=True)
+    return weights / jnp.where(total > 0.0, total, 1.0)
+
+
+def _local_samples(
+    batch: OperatorBatch,
+    source: FunctionSamples,
+    coord_dim: int,
+    channels: int,
+    /,
+) -> tuple[FunctionSamples, Array, Array, Array, Array, Array, Array]:
+    query = batch.require_single_query()
+    cases = batch.case_shape
+    source_points = _coordinates(source, cases)
+    query_points = _coordinates(query, cases)
+    if source_points.shape[-1] != coord_dim or query_points.shape[-1] != coord_dim:
+        raise ValueError("Source/query coordinate dimension does not match coord_dim.")
+    values = _source_values(source, case_shape=cases, channels=channels)
+    weights = source.weights(case_shape=cases).reshape(values.shape[:2])
+    source_active = weights > 0.0
+    source_points = jnp.where(source_active[..., None], source_points, 0)
+    query_active = query.mask_array(case_shape=cases).reshape(query_points.shape[:2])
     return (
-        source_data,
-        source_position,
-        query_position,
-        -neighborhood.relative,
-        pair_weights,
-        neighborhood.distance,
+        query,
+        source_points,
+        source_active,
+        values,
+        weights,
+        query_points,
+        query_active,
     )
 
 
@@ -190,68 +262,49 @@ class LocalIntegralOperator(AbstractOperatorModel):
         *,
         key: EvalKey = None,
     ) -> Array:
-        source = self._source(batch)
-        source_coordinates = _coordinates(source, batch.case_shape)
-        query_coordinates = _coordinates(batch.require_single_query(), batch.case_shape)
-        if (
-            source_coordinates.shape[-1] != self.coord_dim
-            or query_coordinates.shape[-1] != self.coord_dim
-        ):
-            raise ValueError(
-                "Source/query coordinate dimension does not match coord_dim."
-            )
-        source_values, case_shape = _source_values(
-            source,
-            case_ndim=len(batch.case_axes),
-            channels=_get_size(self.in_size),
+        (
+            query,
+            source_points,
+            source_active,
+            values,
+            weights,
+            query_points,
+            query_active,
+        ) = _local_samples(
+            batch, self._source(batch), self.coord_dim, _get_size(self.in_size)
         )
-        source_weights = source.weights(case_shape=case_shape).reshape(
-            source_values.shape[:2]
-        )
-        mask = _query_mask(batch.require_single_query(), case_shape)
-        chunks = []
-        for start in range(0, query_coordinates.shape[1], self.query_chunk_size):
-            query = query_coordinates[:, start : start + self.query_chunk_size, :]
-            (
-                source_data,
-                source_position,
-                query_position,
-                displacement,
-                pair_weights,
-                _,
-            ) = _neighbor_data(
-                source_values,
-                source_coordinates,
-                source_weights,
-                query,
+
+        def evaluate(workset: tuple[Array, Array]) -> Array:
+            neighborhood, pair_weights = _neighbor_data(
+                source_active,
+                source_points,
+                weights,
+                workset,
                 radius=self.radius,
                 max_neighbors=self.max_neighbors,
             )
+            source_position = neighborhood.gather(source_points)
+            query_position = jnp.where(
+                neighborhood.mask[..., None], workset[0][:, :, None, :], 0
+            )
             if self.normalize:
-                total = jnp.sum(pair_weights, axis=-1, keepdims=True)
-                pair_weights = jnp.where(
-                    total > 0.0,
-                    pair_weights / total,
-                    jnp.zeros_like(pair_weights),
-                )
+                pair_weights = _normalize_pair_weights(pair_weights)
             features = jnp.concatenate(
-                (source_data, source_position, query_position, displacement),
+                (
+                    neighborhood.gather(values),
+                    source_position,
+                    query_position,
+                    -neighborhood.relative,
+                ),
                 axis=-1,
             )
-            messages = _apply_rows(self.kernel_model, features, key)
-            chunk = jnp.sum(messages * pair_weights[..., None], axis=2)
-            chunks.append(chunk)
+            messages = _apply_rows(self.kernel_model, features, neighborhood.mask, key)
+            return jnp.sum(messages * pair_weights[..., None], axis=2)
 
-        output = jnp.concatenate(chunks, axis=1)
-        output = output * mask[..., None]
-        output = output.reshape(
-            case_shape
-            + batch.require_single_query().sample_shape
-            + (_get_size(self.out_size),)
+        output = _map_query_worksets(
+            query_points, query_active, self.query_chunk_size, evaluate
         )
-        if self.out_size == "scalar":
-            return output[..., 0]
-        return output
+        return _restore_query(output, batch.case_shape, query, self.out_size)
 
     def __call__(
         self,
@@ -332,64 +385,49 @@ class LocalDifferentialOperator(AbstractOperatorModel):
         *,
         key: EvalKey = None,
     ) -> Array:
-        source = self._source(batch)
-        source_coordinates = _coordinates(source, batch.case_shape)
-        query_coordinates = _coordinates(batch.require_single_query(), batch.case_shape)
-        if (
-            source_coordinates.shape[-1] != self.coord_dim
-            or query_coordinates.shape[-1] != self.coord_dim
-        ):
-            raise ValueError(
-                "Source/query coordinate dimension does not match coord_dim."
-            )
-        source_values, case_shape = _source_values(
-            source,
-            case_ndim=len(batch.case_axes),
-            channels=_get_size(self.in_size),
+        (
+            query,
+            source_points,
+            source_active,
+            values,
+            weights,
+            query_points,
+            query_active,
+        ) = _local_samples(
+            batch, self._source(batch), self.coord_dim, _get_size(self.in_size)
         )
-        source_weights = source.weights(case_shape=case_shape).reshape(
-            source_values.shape[:2]
-        )
-        query_mask = _query_mask(batch.require_single_query(), case_shape)
-        chunks = []
-        for start in range(0, query_coordinates.shape[1], self.query_chunk_size):
-            query = query_coordinates[:, start : start + self.query_chunk_size, :]
-            (
-                source_data,
-                _source_position,
-                _query_position,
-                displacement,
-                pair_weights,
-                distance,
-            ) = _neighbor_data(
-                source_values,
-                source_coordinates,
-                source_weights,
-                query,
+
+        def evaluate(workset: tuple[Array, Array]) -> Array:
+            neighborhood, pair_weights = _neighbor_data(
+                source_active,
+                source_points,
+                weights,
+                workset,
                 radius=self.radius,
                 max_neighbors=self.max_neighbors,
             )
-            denominator = jnp.sum(pair_weights, axis=-1, keepdims=True)
-            normalized_weights = jnp.where(
-                denominator > 0.0,
-                pair_weights / denominator,
-                jnp.zeros_like(pair_weights),
-            )
+            source_data = neighborhood.gather(values)
+            normalized_weights = _normalize_pair_weights(pair_weights)
             center = ein.contract("cqs,cqsi->cqi", normalized_weights, source_data)
             differences = source_data - center[:, :, None, :]
+            # Use a zero subgradient of the Euclidean norm at coincident sites.
+            squared = neighborhood.distance_squared
+            positive = squared > 0.0
+            safe_squared = jnp.where(positive, squared, 1.0)
+            distance = jnp.where(positive, jnp.sqrt(safe_squared), 0.0)
             kernel_inputs = jnp.concatenate(
                 (
-                    displacement / self.radius,
+                    -neighborhood.relative / self.radius,
                     (distance / self.radius)[..., None],
                 ),
                 axis=-1,
             )
-            kernels = _apply_rows(self.kernel_model, kernel_inputs, key)
+            kernels = _apply_rows(
+                self.kernel_model, kernel_inputs, neighborhood.mask, key
+            )
             kernels = kernels.reshape(
                 (
-                    query.shape[0],
-                    query.shape[1],
-                    source_data.shape[2],
+                    *source_data.shape[:3],
                     _get_size(self.out_size),
                     _get_size(self.in_size),
                 )
@@ -400,19 +438,12 @@ class LocalDifferentialOperator(AbstractOperatorModel):
                 differences,
                 normalized_weights,
             )
-            chunk = chunk / self.radius**self.differential_order
-            chunks.append(chunk)
+            return chunk / self.radius**self.differential_order
 
-        output = jnp.concatenate(chunks, axis=1)
-        output = output * query_mask[..., None]
-        output = output.reshape(
-            case_shape
-            + batch.require_single_query().sample_shape
-            + (_get_size(self.out_size),)
+        output = _map_query_worksets(
+            query_points, query_active, self.query_chunk_size, evaluate
         )
-        if self.out_size == "scalar":
-            return output[..., 0]
-        return output
+        return _restore_query(output, batch.case_shape, query, self.out_size)
 
     def __call__(
         self,
@@ -483,7 +514,8 @@ class LocalGlobalOperator(AbstractOperatorModel):
         )
         if self.fusion == "sum":
             return (global_output + local_output) / jnp.sqrt(2.0)
-        assert self.mixer is not None
+        if self.mixer is None:
+            raise RuntimeError("Concatenated local/global fusion requires the mixer.")
         if self.out_size == "scalar":
             global_output = global_output[..., None]
             local_output = local_output[..., None]

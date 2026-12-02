@@ -99,6 +99,125 @@ class UnstructuredAMRSelection(StrictModule):
     overflow_status: Array
 
 
+def _verified_reflux_time_coverage(
+    coarse_interval: ArrayLike | tuple[ArrayLike, ArrayLike] | None,
+    fine_intervals: tuple[ArrayLike | tuple[ArrayLike, ArrayLike], ...]
+    | list[ArrayLike | tuple[ArrayLike, ArrayLike]]
+    | None,
+    start_time: ArrayLike | None,
+    end_time: ArrayLike | None,
+    coarse_start_time: ArrayLike | None,
+    coarse_end_time: ArrayLike | None,
+    fine_start_times: ArrayLike | None,
+    fine_end_times: ArrayLike | None,
+    accepted_steps: npt.ArrayLike | None,
+    /,
+) -> tuple[tuple[float, float], tuple[tuple[float, float], ...], np.ndarray]:
+    """Certify that ordered accepted fine results cover the coarse interval."""
+    interval = _interval(coarse_interval, "coarse_interval")
+    if interval is None:
+        start = None if start_time is None else _scalar_time(start_time, "start_time")
+        end = None if end_time is None else _scalar_time(end_time, "end_time")
+        if start is None and end is None:
+            interval = (0.0, 1.0)
+        elif start is None or end is None:
+            raise ValueError("start_time and end_time must be supplied together.")
+        else:
+            interval = (start, end)
+    else:
+        if start_time is not None and not np.isclose(
+            _scalar_time(start_time, "start_time"),
+            interval[0],
+            rtol=0.0,
+            atol=_time_tolerance(interval[0], interval[0]),
+        ):
+            raise ValueError("start_time disagrees with coarse_interval.")
+        if end_time is not None and not np.isclose(
+            _scalar_time(end_time, "end_time"),
+            interval[1],
+            rtol=0.0,
+            atol=_time_tolerance(interval[1], interval[1]),
+        ):
+            raise ValueError("end_time disagrees with coarse_interval.")
+    if coarse_start_time is not None and not np.isclose(
+        _scalar_time(coarse_start_time, "coarse_start_time"),
+        interval[0],
+        rtol=0.0,
+        atol=_time_tolerance(interval[0], interval[0]),
+    ):
+        raise ValueError("coarse_start_time must match the coarse interval start.")
+    if coarse_end_time is not None and not np.isclose(
+        _scalar_time(coarse_end_time, "coarse_end_time"),
+        interval[1],
+        rtol=0.0,
+        atol=_time_tolerance(interval[1], interval[1]),
+    ):
+        raise ValueError("coarse_end_time must match the coarse interval end.")
+
+    if fine_intervals is not None and (
+        fine_start_times is not None or fine_end_times is not None
+    ):
+        raise ValueError("Specify fine_intervals or fine start/end arrays, not both.")
+    if fine_intervals is not None:
+        intervals = tuple(
+            _required_interval(item, f"fine_intervals[{index}]")
+            for index, item in enumerate(fine_intervals)
+        )
+    elif fine_start_times is not None or fine_end_times is not None:
+        if fine_start_times is None or fine_end_times is None:
+            raise ValueError(
+                "fine_start_times and fine_end_times must be supplied together."
+            )
+        starts = np.asarray(fine_start_times)
+        ends = np.asarray(fine_end_times)
+        if starts.ndim != 1 or ends.shape != starts.shape:
+            raise ValueError("Fine interval starts and ends must be matching vectors.")
+        intervals = tuple(
+            _required_interval((left, right), f"fine_intervals[{index}]")
+            for index, (left, right) in enumerate(zip(starts, ends, strict=True))
+        )
+    else:
+        intervals = (interval,)
+    if not intervals:
+        raise ValueError("fine_intervals must contain at least one accepted interval.")
+    for index, (left, right) in enumerate(intervals):
+        if index and left - intervals[index - 1][1] > _time_tolerance(
+            left, intervals[index - 1][1]
+        ):
+            raise ValueError(
+                f"Fine accepted intervals contain a gap before result {index}."
+            )
+        if index and left - intervals[index - 1][1] < -_time_tolerance(
+            left, intervals[index - 1][1]
+        ):
+            raise ValueError(f"Fine accepted intervals overlap before result {index}.")
+    if abs(intervals[0][0] - interval[0]) > _time_tolerance(intervals[0][0], interval[0]):
+        raise ValueError(
+            "Fine accepted intervals must start at the coarse interval start."
+        )
+    if abs(intervals[-1][1] - interval[1]) > _time_tolerance(
+        intervals[-1][1], interval[1]
+    ):
+        raise ValueError("Fine accepted intervals must end at the coarse interval end.")
+    if accepted_steps is None:
+        steps = np.arange(len(intervals), dtype=np.int32)
+    else:
+        steps = np.asarray(accepted_steps)
+        if (
+            steps.shape != (len(intervals),)
+            or steps.dtype.kind != "i"
+            or np.any(steps < 0)
+            or np.any(steps > _INT32_MAX)
+        ):
+            raise ValueError(
+                "accepted_steps must contain one nonnegative int32 ID per fine interval."
+            )
+        if np.any(np.diff(steps) <= 0):
+            raise ValueError("Fine accepted-step IDs must be strictly monotone.")
+        steps = steps.astype(np.int32, copy=False)
+    return interval, intervals, steps
+
+
 class UnstructuredAMRFluxRegister(StrictModule):
     """Accepted coarse/fine content mismatch for one exact time interval.
 
@@ -205,117 +324,17 @@ class UnstructuredAMRFluxRegister(StrictModule):
             fine_topology = topology
         route = _amr_identity(route_id, "route_id")
         layout = _amr_identity(layout_id, "layout_id")
-        interval = _interval(coarse_interval, "coarse_interval")
-        if interval is None:
-            start = None if start_time is None else _scalar_time(start_time, "start_time")
-            end = None if end_time is None else _scalar_time(end_time, "end_time")
-            if start is None and end is None:
-                interval = (0.0, 1.0)
-            elif start is None or end is None:
-                raise ValueError("start_time and end_time must be supplied together.")
-            else:
-                interval = (start, end)
-        else:
-            if start_time is not None and not np.isclose(
-                _scalar_time(start_time, "start_time"),
-                interval[0],
-                rtol=0.0,
-                atol=_time_tolerance(interval[0], interval[0]),
-            ):
-                raise ValueError("start_time disagrees with coarse_interval.")
-            if end_time is not None and not np.isclose(
-                _scalar_time(end_time, "end_time"),
-                interval[1],
-                rtol=0.0,
-                atol=_time_tolerance(interval[1], interval[1]),
-            ):
-                raise ValueError("end_time disagrees with coarse_interval.")
-        if coarse_start_time is not None and not np.isclose(
-            _scalar_time(coarse_start_time, "coarse_start_time"),
-            interval[0],
-            rtol=0.0,
-            atol=_time_tolerance(interval[0], interval[0]),
-        ):
-            raise ValueError("coarse_start_time must match the coarse interval start.")
-        if coarse_end_time is not None and not np.isclose(
-            _scalar_time(coarse_end_time, "coarse_end_time"),
-            interval[1],
-            rtol=0.0,
-            atol=_time_tolerance(interval[1], interval[1]),
-        ):
-            raise ValueError("coarse_end_time must match the coarse interval end.")
-
-        if fine_intervals is not None and (
-            fine_start_times is not None or fine_end_times is not None
-        ):
-            raise ValueError("Specify fine_intervals or fine start/end arrays, not both.")
-        if fine_intervals is not None:
-            intervals = tuple(
-                _required_interval(item, f"fine_intervals[{index}]")
-                for index, item in enumerate(fine_intervals)
-            )
-        elif fine_start_times is not None or fine_end_times is not None:
-            if fine_start_times is None or fine_end_times is None:
-                raise ValueError(
-                    "fine_start_times and fine_end_times must be supplied together."
-                )
-            starts = np.asarray(fine_start_times)
-            ends = np.asarray(fine_end_times)
-            if starts.ndim != 1 or ends.shape != starts.shape:
-                raise ValueError(
-                    "Fine interval starts and ends must be matching vectors."
-                )
-            intervals = tuple(
-                _required_interval((left, right), f"fine_intervals[{index}]")
-                for index, (left, right) in enumerate(zip(starts, ends, strict=True))
-            )
-        else:
-            intervals = (interval,)
-        if not intervals:
-            raise ValueError(
-                "fine_intervals must contain at least one accepted interval."
-            )
-        for index, (left, right) in enumerate(intervals):
-            if index and left - intervals[index - 1][1] > _time_tolerance(
-                left, intervals[index - 1][1]
-            ):
-                raise ValueError(
-                    f"Fine accepted intervals contain a gap before result {index}."
-                )
-            if index and left - intervals[index - 1][1] < -_time_tolerance(
-                left, intervals[index - 1][1]
-            ):
-                raise ValueError(
-                    f"Fine accepted intervals overlap before result {index}."
-                )
-        if abs(intervals[0][0] - interval[0]) > _time_tolerance(
-            intervals[0][0], interval[0]
-        ):
-            raise ValueError(
-                "Fine accepted intervals must start at the coarse interval start."
-            )
-        if abs(intervals[-1][1] - interval[1]) > _time_tolerance(
-            intervals[-1][1], interval[1]
-        ):
-            raise ValueError(
-                "Fine accepted intervals must end at the coarse interval end."
-            )
-        if accepted_steps is None:
-            steps = np.arange(len(intervals), dtype=np.int32)
-        else:
-            steps = np.asarray(accepted_steps)
-            if (
-                steps.shape != (len(intervals),)
-                or steps.dtype.kind != "i"
-                or np.any(steps < 0)
-                or np.any(steps > _INT32_MAX)
-            ):
-                raise ValueError(
-                    "accepted_steps must contain one nonnegative int32 ID per fine interval."
-                )
-            if np.any(np.diff(steps) <= 0):
-                raise ValueError("Fine accepted-step IDs must be strictly monotone.")
-            steps = steps.astype(np.int32, copy=False)
+        interval, intervals, steps = _verified_reflux_time_coverage(
+            coarse_interval,
+            fine_intervals,
+            start_time,
+            end_time,
+            coarse_start_time,
+            coarse_end_time,
+            fine_start_times,
+            fine_end_times,
+            accepted_steps,
+        )
 
         self.integrated_correction = mismatch
         self.coarse_flux_integral = coarse

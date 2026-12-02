@@ -1697,7 +1697,7 @@ int32_t phx_mc_tet_mesh_refine_circumcenters(
   });
 }
 
-int32_t phx_mc_tet_mesh_improve_quality(phx_mc_tet_mesh* mesh, uint64_t expected_generation,
+int32_t phx_mc_tet_mesh_improve_bounded(phx_mc_tet_mesh* mesh, uint64_t expected_generation,
                                 int32_t identity_bound, const char* source_id,
                                 int64_t source_id_length, const char* source_revision,
                                 int64_t source_revision_length, const char* source_map_id,
@@ -1708,6 +1708,7 @@ int32_t phx_mc_tet_mesh_improve_quality(phx_mc_tet_mesh* mesh, uint64_t expected
                                 int32_t boundary_collapse_quality,
                                 int64_t original_vertex_count, const uint64_t* original_vertex_ids,
                                 int64_t size_count, const double* sizes,
+                                uint64_t max_ring_workspace_bytes, uint64_t* required_ring_workspace_bytes,
                                 int32_t* edit_status, int32_t* run_status,
                                 int64_t* inserted_vertices, int64_t* collapsed_vertices,
                                 int64_t* relocated_vertices, int64_t* unmet_cells,
@@ -1716,6 +1717,7 @@ int32_t phx_mc_tet_mesh_improve_quality(phx_mc_tet_mesh* mesh, uint64_t expected
       inserted_vertices == nullptr || collapsed_vertices == nullptr ||
       relocated_vertices == nullptr || unmet_cells == nullptr ||
       score_quantum == nullptr || size_count < 0 || original_vertex_count < 0 ||
+      !max_ring_workspace_bytes || !required_ring_workspace_bytes ||
       (boundary_collapse_quality != 0 && boundary_collapse_quality != 1) ||
       !addressable(original_vertex_count, 1, sizeof(uint64_t)) ||
       (original_vertex_count > 0 && original_vertex_ids == nullptr) ||
@@ -1734,6 +1736,7 @@ int32_t phx_mc_tet_mesh_improve_quality(phx_mc_tet_mesh* mesh, uint64_t expected
   *relocated_vertices = 0;
   *unmet_cells = 0;
   *score_quantum = phx::mc::kTetScoreQuantum;
+  *required_ring_workspace_bytes = 0;
   if (expected_generation != mesh->state.generation() ||
       !identity_matches(mesh->state, identity_bound, source_id, source_id_length,
                         source_revision, source_revision_length, source_map_id,
@@ -1744,8 +1747,10 @@ int32_t phx_mc_tet_mesh_improve_quality(phx_mc_tet_mesh* mesh, uint64_t expected
   return guarded([&]() -> int32_t {
     const phx::mc::GradualNearestScope mode;
     if (!mode.established()) return PHX_MC_INTERNAL_ERROR;
-    const phx::mc::TetQualityRequest request{radius_edge_bound, minimum_dihedral_degrees,
-                                             minimum_relative_determinant};
+    phx::mc::TetQualityRequest request{radius_edge_bound, minimum_dihedral_degrees,
+                                        minimum_relative_determinant};
+    request.max_ring_workspace_bytes = max_ring_workspace_bytes;
+    request.required_ring_workspace_bytes = required_ring_workspace_bytes;
     bool applied = false;
     const std::int32_t status = boundary_collapse_quality
         ? phx::mc::repair_boundary_quality(
@@ -1757,6 +1762,10 @@ int32_t phx_mc_tet_mesh_improve_quality(phx_mc_tet_mesh* mesh, uint64_t expected
               mesh->state, request, input_span(sizes, size_count), *inserted_vertices,
               *collapsed_vertices, *relocated_vertices, *unmet_cells);
     *run_status = status;
+    if (status == PHX_MC_CAPACITY_EXCEEDED && *required_ring_workspace_bytes > max_ring_workspace_bytes) {
+      *edit_status = PHX_MC_TET_EDIT_WORKSPACE_REFUSED;
+      return PHX_MC_OK;
+    }
     *edit_status = !boundary_collapse_quality || applied || status == PHX_MC_OK
         ? PHX_MC_TET_EDIT_APPLIED : PHX_MC_TET_EDIT_REJECTED_TOPOLOGY;
     return PHX_MC_OK;

@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import replace
 from fractions import Fraction
 from typing import Any
@@ -19,13 +19,19 @@ from ..._meshcore import (
     TetMeshEdit,
     TetMeshEditKind,
     TetMeshEditStatus,
+    TetMeshPeriodicEdit,
     TetMeshPeriodicState,
 )
 from ...discretization import CellMesh
 from ...discretization._cell_mesh import CellBlock
 from .._lineage import EntityLineageKind
 from .._periodic import periodic_entity_orbit_map, stage_periodic_topology_edit
-from .._topology_edit import CellTopologyEdit, entity_keys, source_family_blocks
+from .._topology_edit import (
+    CellTopologyEdit,
+    entity_keys,
+    source_family_blocks,
+    TopologyEditBlock,
+)
 from ..providers._native_periodic_tet import (
     tet_mesh_periodic_edit,
     tet_mesh_periodic_state,
@@ -179,47 +185,14 @@ def _candidate_tetra_snapshot(
     return _CandidateTetraSnapshot(points, tetrahedra, regions, vertex_ids, cell_ids)
 
 
-def _prepare_periodic_native_edit(
+def _periodic_edit_target_cell_authority(
     state: _NativeState,
-    native_edit: TetMeshEdit,
+    candidate: _CandidateTetraSnapshot,
+    candidate_cell_ids: set[int],
     metadata: dict[str, Any],
     /,
-) -> tuple[TetMeshEdit, tuple[CellMesh, TetMeshPeriodicState] | None]:
-    """Stage one native edit as a complete periodic quotient edit.
-
-    Returns the edit with its periodic payload and, on a periodic lift, the
-    staged target mesh with its native quotient state (committed together by
-    ``_commit_periodic_target`` once the native edit applies).
-    """
-    source = state.target_mesh
-    if source.periodic_topology is None:
-        return native_edit, None
-    candidate = _candidate_tetra_snapshot(state, native_edit)
-    candidate_vertex_ids = set(map(int, candidate.vertex_ids.tolist()))
-    candidate_cell_ids = set(map(int, candidate.cell_ids.tolist()))
-    proposals = metadata.get("proposals", ())
-    split_by_native_id = {
-        int(proposal.native_vertex_id): proposal
-        for proposal in proposals
-        if isinstance(proposal, _SplitProposal)
-    }
-    relocation_by_native_id = {
-        int(proposal["vertex"]): proposal
-        for proposal in proposals
-        if isinstance(proposal, Mapping) and "current_stencil" in proposal
-    }
-    vertex_target_by_native = {
-        int(native_id): int(target_id)
-        for native_id, target_id in state.vertex_target_ids.items()
-        if int(native_id) in candidate_vertex_ids
-    }
-    for native_id, proposal in split_by_native_id.items():
-        vertex_target_by_native[native_id] = int(proposal.target_vertex_id)
-    if set(vertex_target_by_native) != set(map(int, candidate.vertex_ids.tolist())):
-        raise _PeriodicCandidateRejected(
-            "Periodic candidate vertex IDs do not close over the native edit."
-        )
-
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Bind every surviving or replacement native cell to its target ID and block."""
     replacement_native = metadata.get(
         "replacement_native_cell_ids", metadata.get("replacement_native_ids")
     )
@@ -257,7 +230,30 @@ def _prepare_periodic_native_edit(
         raise _PeriodicCandidateRejected(
             "Periodic candidate cell IDs do not close over the native edit."
         )
+    return cell_target_by_native, block_by_native
 
+
+def _periodic_edit_lifted_carrier(
+    state: _NativeState,
+    candidate: _CandidateTetraSnapshot,
+    vertex_target_by_native: dict[int, int],
+    cell_target_by_native: dict[int, int],
+    block_by_native: dict[int, int],
+    split_by_native_id: dict[int, _SplitProposal],
+    relocation_by_native_id: dict[int, Any],
+    /,
+) -> tuple[
+    CellMesh,
+    tuple[TopologyEditBlock, ...],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    dict[int, dict[int, Fraction]],
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+]:
+    """Stage the lifted carrier and its source-vertex and interpolation support."""
     target_order = np.argsort(
         np.asarray(
             [
@@ -383,7 +379,29 @@ def _prepare_periodic_native_edit(
         stencil_sources[row, : len(ordered_sources)] = ordered_sources
         stencil_weights[row, : len(ordered_sources)] = weights
         stencil_valid[row, : len(ordered_sources)] = True
+    return (
+        provisional,
+        edit_blocks,
+        target_vertex_ids,
+        target_points,
+        target_cell_ids,
+        relational_stencils,
+        stencil_sources,
+        stencil_weights,
+        stencil_valid,
+    )
 
+
+def _periodic_edit_vertex_relations(
+    state: _NativeState,
+    source: CellMesh,
+    native_edit: TetMeshEdit,
+    target_vertex_ids: np.ndarray,
+    target_points: np.ndarray,
+    proposals: Iterable[Any],
+    /,
+) -> tuple[list[tuple[tuple[int, ...], tuple[int, ...], EntityLineageKind]], set[int]]:
+    """Distinguish preserved, actually relocated and collapsed vertex identities."""
     source_ids = set(map(int, np.asarray(source.vertex_global_ids).tolist()))
     target_ids = set(map(int, target_vertex_ids.tolist()))
     vertex_relations: set[tuple[tuple[int, ...], tuple[int, ...], EntityLineageKind]] = (
@@ -444,9 +462,39 @@ def _prepare_periodic_native_edit(
         vertex_relations,
         key=lambda row: (row[0], row[1], int(row[2])),
     )
+    return ordered_vertex_relations, changed_native_ids
 
-    target_edge_keys = entity_keys(provisional, 1)
-    target_face_keys = entity_keys(provisional, 2)
+
+def _default_periodic_replacement_kind(
+    kind: TetMeshEditKind, /
+) -> EntityLineageKind | None:
+    """Distinguish the native edit families that imply source-cell lineage."""
+    if kind in (TetMeshEditKind.SPLIT, TetMeshEditKind.REFINE_CELL):
+        return EntityLineageKind.REFINED_FROM
+    if kind is TetMeshEditKind.COLLAPSE:
+        return EntityLineageKind.COARSENED_INTO
+    if kind in (
+        TetMeshEditKind.FLIP23,
+        TetMeshEditKind.FLIP32,
+        TetMeshEditKind.RECONNECT,
+    ):
+        return EntityLineageKind.SWAPPED_FROM
+    if kind in (TetMeshEditKind.RELOCATE, TetMeshEditKind.RETRIANGULATE):
+        return None
+    raise ValueError(f"Unsupported native tetra edit kind {kind!r}.")
+
+
+def _periodic_edit_cell_relations(
+    state: _NativeState,
+    source: CellMesh,
+    native_edit: TetMeshEdit,
+    metadata: dict[str, Any],
+    target_cell_ids: np.ndarray,
+    cell_target_by_native: dict[int, int],
+    changed_native_ids: set[int],
+    /,
+) -> list[tuple[tuple[int, ...], tuple[int, ...], EntityLineageKind]]:
+    """Resolve replacement-cell lineage and unchanged or relocated retained cells."""
     current_cell_ids = set(
         map(int, np.asarray(source.entity_set(3).entity_ids, dtype=np.int64).tolist())
     )
@@ -464,25 +512,7 @@ def _prepare_periodic_native_edit(
             for parent in np.asarray(replacement_parent_native, dtype=np.int64).tolist()
         )
     replacement_kinds = metadata.get("replacement_kinds")
-    if native_edit.kind in (TetMeshEditKind.SPLIT, TetMeshEditKind.REFINE_CELL):
-        replacement_kind_default: EntityLineageKind | None = (
-            EntityLineageKind.REFINED_FROM
-        )
-    elif native_edit.kind is TetMeshEditKind.COLLAPSE:
-        replacement_kind_default = EntityLineageKind.COARSENED_INTO
-    elif native_edit.kind in (
-        TetMeshEditKind.FLIP23,
-        TetMeshEditKind.FLIP32,
-        TetMeshEditKind.RECONNECT,
-    ):
-        replacement_kind_default = EntityLineageKind.SWAPPED_FROM
-    elif native_edit.kind in (
-        TetMeshEditKind.RELOCATE,
-        TetMeshEditKind.RETRIANGULATE,
-    ):
-        replacement_kind_default = None
-    else:
-        raise ValueError(f"Unsupported native tetra edit kind {native_edit.kind!r}.")
+    replacement_kind_default = _default_periodic_replacement_kind(native_edit.kind)
     replacement_target = metadata.get(
         "replacement_target_cell_ids", metadata.get("replacement_target_ids")
     )
@@ -572,65 +602,21 @@ def _prepare_periodic_native_edit(
                     "Periodic replacement cell ancestry is not bound to the current target."
                 )
             cell_relations.add(((int(source_id),), (target_id,), kind))
-    relations = (
-        _relation_records(
-            0,
-            [row[0] for row in ordered_vertex_relations],
-            [row[1] for row in ordered_vertex_relations],
-            [row[2] for row in ordered_vertex_relations],
-        ),
-        _intermediate_relations(
-            source,
-            1,
-            [tuple(int(v) for v in row if int(v) >= 0) for row in target_edge_keys],
-            relational_stencils,
-        ),
-        _intermediate_relations(
-            source,
-            2,
-            [tuple(int(v) for v in row if int(v) >= 0) for row in target_face_keys],
-            relational_stencils,
-        ),
-        _relation_records(
-            3,
-            [
-                row[0]
-                for row in sorted(
-                    cell_relations, key=lambda value: (value[0], value[1], int(value[2]))
-                )
-            ],
-            [
-                row[1]
-                for row in sorted(
-                    cell_relations, key=lambda value: (value[0], value[1], int(value[2]))
-                )
-            ],
-            [
-                row[2]
-                for row in sorted(
-                    cell_relations, key=lambda value: (value[0], value[1], int(value[2]))
-                )
-            ],
-        ),
-    )
-    transition = CellTopologyEdit(
-        coordinates=target_points,
-        vertex_global_ids=target_vertex_ids,
-        blocks=edit_blocks,
-        stencil_sources=stencil_sources,
-        stencil_weights=stencil_weights,
-        stencil_valid=stencil_valid,
-        relations=relations,
-    )
-    try:
-        target = stage_periodic_topology_edit(source, transition)
-    except (TypeError, ValueError) as error:
-        raise _PeriodicCandidateRejected(str(error)) from error
-    if target is None:
-        raise _PeriodicCandidateRejected(
-            "Periodic source edit did not produce a target quotient."
-        )
+    return sorted(cell_relations, key=lambda row: (row[0], row[1], int(row[2])))
 
+
+def _seal_periodic_edit_payload(
+    state: _NativeState,
+    source: CellMesh,
+    target: CellMesh,
+    transition: CellTopologyEdit,
+    candidate: _CandidateTetraSnapshot,
+    cell_target_by_native: dict[int, int],
+    vertex_target_by_native: dict[int, int],
+    proposals: Iterable[Any],
+    /,
+) -> tuple[TetMeshPeriodicEdit, TetMeshPeriodicState]:
+    """Validate each region and metric orbit before binding the native edit payload."""
     source_regions_by_native = {
         int(identifier): int(region)
         for identifier, region in zip(
@@ -712,6 +698,141 @@ def _prepare_periodic_native_edit(
         )
     except (TypeError, ValueError) as error:
         raise _PeriodicCandidateRejected(str(error)) from error
+    return periodic, target_state
+
+
+def _prepare_periodic_native_edit(
+    state: _NativeState,
+    native_edit: TetMeshEdit,
+    metadata: dict[str, Any],
+    /,
+) -> tuple[TetMeshEdit, tuple[CellMesh, TetMeshPeriodicState] | None]:
+    """Stage one native edit as a complete periodic quotient edit.
+
+    Returns the edit with its periodic payload and, on a periodic lift, the
+    staged target mesh with its native quotient state (committed together by
+    ``_commit_periodic_target`` once the native edit applies).
+    """
+    source = state.target_mesh
+    if source.periodic_topology is None:
+        return native_edit, None
+    candidate = _candidate_tetra_snapshot(state, native_edit)
+    candidate_vertex_ids = set(map(int, candidate.vertex_ids.tolist()))
+    candidate_cell_ids = set(map(int, candidate.cell_ids.tolist()))
+    proposals = metadata.get("proposals", ())
+    split_by_native_id = {
+        int(proposal.native_vertex_id): proposal
+        for proposal in proposals
+        if isinstance(proposal, _SplitProposal)
+    }
+    relocation_by_native_id = {
+        int(proposal["vertex"]): proposal
+        for proposal in proposals
+        if isinstance(proposal, Mapping) and "current_stencil" in proposal
+    }
+    vertex_target_by_native = {
+        int(native_id): int(target_id)
+        for native_id, target_id in state.vertex_target_ids.items()
+        if int(native_id) in candidate_vertex_ids
+    }
+    for native_id, proposal in split_by_native_id.items():
+        vertex_target_by_native[native_id] = int(proposal.target_vertex_id)
+    if set(vertex_target_by_native) != set(map(int, candidate.vertex_ids.tolist())):
+        raise _PeriodicCandidateRejected(
+            "Periodic candidate vertex IDs do not close over the native edit."
+        )
+
+    cell_target_by_native, block_by_native = _periodic_edit_target_cell_authority(
+        state, candidate, candidate_cell_ids, metadata
+    )
+    (
+        provisional,
+        edit_blocks,
+        target_vertex_ids,
+        target_points,
+        target_cell_ids,
+        relational_stencils,
+        stencil_sources,
+        stencil_weights,
+        stencil_valid,
+    ) = _periodic_edit_lifted_carrier(
+        state,
+        candidate,
+        vertex_target_by_native,
+        cell_target_by_native,
+        block_by_native,
+        split_by_native_id,
+        relocation_by_native_id,
+    )
+    ordered_vertex_relations, changed_native_ids = _periodic_edit_vertex_relations(
+        state, source, native_edit, target_vertex_ids, target_points, proposals
+    )
+
+    target_edge_keys = entity_keys(provisional, 1)
+    target_face_keys = entity_keys(provisional, 2)
+    cell_relations = _periodic_edit_cell_relations(
+        state,
+        source,
+        native_edit,
+        metadata,
+        target_cell_ids,
+        cell_target_by_native,
+        changed_native_ids,
+    )
+    relations = (
+        _relation_records(
+            0,
+            [row[0] for row in ordered_vertex_relations],
+            [row[1] for row in ordered_vertex_relations],
+            [row[2] for row in ordered_vertex_relations],
+        ),
+        _intermediate_relations(
+            source,
+            1,
+            [tuple(int(v) for v in row if int(v) >= 0) for row in target_edge_keys],
+            relational_stencils,
+        ),
+        _intermediate_relations(
+            source,
+            2,
+            [tuple(int(v) for v in row if int(v) >= 0) for row in target_face_keys],
+            relational_stencils,
+        ),
+        _relation_records(
+            3,
+            [row[0] for row in cell_relations],
+            [row[1] for row in cell_relations],
+            [row[2] for row in cell_relations],
+        ),
+    )
+    transition = CellTopologyEdit(
+        coordinates=target_points,
+        vertex_global_ids=target_vertex_ids,
+        blocks=edit_blocks,
+        stencil_sources=stencil_sources,
+        stencil_weights=stencil_weights,
+        stencil_valid=stencil_valid,
+        relations=relations,
+    )
+    try:
+        target = stage_periodic_topology_edit(source, transition)
+    except (TypeError, ValueError) as error:
+        raise _PeriodicCandidateRejected(str(error)) from error
+    if target is None:
+        raise _PeriodicCandidateRejected(
+            "Periodic source edit did not produce a target quotient."
+        )
+
+    periodic, target_state = _seal_periodic_edit_payload(
+        state,
+        source,
+        target,
+        transition,
+        candidate,
+        cell_target_by_native,
+        vertex_target_by_native,
+        proposals,
+    )
     return replace(native_edit, periodic=periodic), (target, target_state)
 
 

@@ -131,7 +131,9 @@ def _batch(case: Any = False) -> Any:
     )
 
 
-def test_selection_scenario_1() -> None:
+def test_variance_and_score_filters_preserve_case_axes_masks_weights_and_gradients() -> (
+    None
+):
     batch = _batch(case=True)
     variance = VarianceFilterRecipe(1e-6, max_features=2).fit_batch(batch)
     score = ScoreFilterRecipe(threshold=0.2, max_features=1).fit_batch(batch)
@@ -153,6 +155,9 @@ def test_selection_scenario_1() -> None:
         "selected_indices",
         "selected_mask",
     }
+
+
+def test_mutual_information_is_deterministic_fixed_capacity_and_fail_closed() -> None:
     batch = _batch()
     recipe = MutualInformationFilterRecipe(num_bins=3, threshold=0.0, max_features=2)
     first = recipe.fit_batch(batch, key=jax.random.key(1))
@@ -166,6 +171,9 @@ def test_selection_scenario_1() -> None:
     )
     with pytest.raises(TypeError, match="undefined for complex"):
         recipe.fit_batch(complex_batch)
+
+
+def test_recursive_sequential_and_model_based_selection_find_signal() -> None:
     batch = _batch()
     estimator = _ImportanceRecipe()
     recursive = RecursiveFeatureEliminationRecipe(
@@ -194,7 +202,7 @@ def test_selection_scenario_1() -> None:
         SequentialFeatureSelectionRecipe(estimator, num_features=1).fit_batch(batch)
 
 
-def test_selection_scenario_2() -> None:
+def test_continuous_sparse_gate_is_distinct_smooth_jittable_and_vmap_safe() -> None:
     batch = _batch(case=True)
     result = ContinuousSparseGateRecipe(temperature=0.2, sparsity=0.4).fit_batch(batch)
     model = result.as_trainable()
@@ -207,6 +215,9 @@ def test_selection_scenario_2() -> None:
     assert jnp.allclose(jax.grad(lambda x: jnp.sum(model(x)))(point), model.gates)
     assert jax.vmap(model)(batch.dense_features()[0]).shape == (6, 3)
     assert result.derivative_contract.route is DerivativeRoute.RELAXED
+
+
+def test_continuous_sparse_gate_preserves_values_and_stays_finite_at_degeneracy() -> None:
     scores = jnp.asarray([0.2, 0.5, 0.9])
     result = ContinuousSparseGateRecipe(
         temperature=0.25,
@@ -240,6 +251,9 @@ def test_selection_scenario_2() -> None:
         zero_variance.derivative_contract.level(DerivativeSurface.FIT_TARGETS)
         is GradientLevel.CONDITIONAL
     )
+
+
+def test_continuous_sparse_gate_hyperparameters_are_validated_array_leaves() -> None:
     recipe = ContinuousSparseGateRecipe(
         temperature=jnp.asarray(0.2),
         sparsity=jnp.asarray(0.4),
@@ -293,6 +307,9 @@ def test_selection_scenario_2() -> None:
             )
         )(jnp.asarray(1.1))
         jax.block_until_ready(invalid_gates)
+
+
+def test_selector_capacity_scores_weights_and_importance_fail_closed() -> None:
     batch = _batch()
     with pytest.raises(ValueError, match="positive"):
         VarianceFilterRecipe(max_features=0)

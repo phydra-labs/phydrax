@@ -19,7 +19,7 @@ from phydrax.signal import (
 )
 
 
-def test_windows_scenario_1() -> None:
+def test_signal_windows_match_scipy_scalar_and_periodic_conventions() -> None:
     for length in (1, 2, 7, 8):
         for periodic in (False, True):
             symmetric = not periodic
@@ -38,6 +38,9 @@ def test_windows_scenario_1() -> None:
                 # ty: ignore[no-matching-overload]
                 expected = expected_fn(length, *parameters, sym=symmetric)
                 assert np.allclose(actual, expected, rtol=1e-12, atol=1e-12)
+
+
+def test_signal_window_edge_sizes_preserve_finite_output() -> None:
     kaiser_energy = jax.jit(lambda beta: jnp.sum(kaiser_window(9, beta) ** 2))
     tukey_energy = jax.jit(lambda alpha: jnp.sum(tukey_window(9, alpha) ** 2))
 

@@ -16,7 +16,7 @@ from phydrax._interpolation import (
 )
 
 
-def test_rectilinear_scenario_1() -> None:
+def test_nonuniform_rectilinear_map_is_affine_exact_with_complex_payload() -> None:
     x = jnp.asarray([-1.0, -0.2, 0.4, 2.0])
     query = jnp.asarray([[-0.7], [0.1], [1.25]])
     values = jnp.stack((2.0 * x + 3.0, (1.0 - x) * (1.0 + 2.0j)), axis=-1)
@@ -27,6 +27,9 @@ def test_rectilinear_scenario_1() -> None:
     assert output.shape == (3, 2)
     assert jnp.allclose(output[:, 0], 2.0 * query[:, 0] + 3.0)
     assert jnp.allclose(output[:, 1], (1.0 - query[:, 0]) * (1.0 + 2.0j))
+
+
+def test_batched_two_dimensional_map_uses_case_local_sources() -> None:
     x = jnp.asarray([0.0, 0.3, 1.0])
     y = jnp.asarray([-1.0, 0.5, 2.0])
     xx, yy = jnp.meshgrid(x, y, indexing="ij")
@@ -49,6 +52,9 @@ def test_rectilinear_scenario_1() -> None:
     expected = query[..., 0] + 2.0 * query[..., 1] + jnp.asarray([[0.0], [10.0]])
 
     assert jnp.allclose(output, expected)
+
+
+def test_boundary_modes_have_distinct_explicit_support() -> None:
     nodes = jnp.asarray([0.0, 1.0])
     values = jnp.asarray([0.0, 1.0])
     query = jnp.asarray([[-0.25], [1.25]])
@@ -82,7 +88,7 @@ def test_rectilinear_scenario_1() -> None:
     )
 
 
-def test_rectilinear_scenario_2() -> None:
+def test_rectilinear_source_masks_support_strict_and_renormalized_modes() -> None:
     nodes = jnp.asarray([0.0, 1.0])
     query = jnp.asarray([[0.25]])
     values = jnp.asarray([2.0, 10.0])
@@ -106,6 +112,9 @@ def test_rectilinear_scenario_2() -> None:
     assert jnp.allclose(strict.values, 0.0)
     assert bool(renormalized.support[0])
     assert jnp.allclose(renormalized.values, 2.0)
+
+
+def test_four_dimensional_rectilinear_map_is_affine_exact_and_resource_bounded() -> None:
     nodes = tuple(jnp.asarray((0.0, 1.0)) for _ in range(4))
     mesh = jnp.meshgrid(*nodes, indexing="ij")
     values = sum((axis + 1.0) * coordinate for axis, coordinate in enumerate(mesh))

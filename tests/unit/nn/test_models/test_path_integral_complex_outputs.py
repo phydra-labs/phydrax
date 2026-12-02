@@ -10,7 +10,7 @@ import jax.random as jr
 from phydrax.nn.models import FeynmaNN, LatentContractionModel, MLP, Separable
 
 
-def test_path_integral_complex_outputs_scenario_1() -> None:
+def test_pimlp_keep_output_complex_scalar() -> None:
     for scan in (False, True):
         key = jr.key(0)
         m = FeynmaNN(
@@ -27,6 +27,9 @@ def test_path_integral_complex_outputs_scenario_1() -> None:
         y = m(x)
         assert jnp.iscomplexobj(y)
         assert y.shape == ()
+
+
+def test_pimlp_keep_output_complex_vector() -> None:
     for scan in (False, True):
         m = FeynmaNN(
             in_size=3,
@@ -42,6 +45,9 @@ def test_path_integral_complex_outputs_scenario_1() -> None:
         y = m(x)
         assert jnp.iscomplexobj(y)
         assert y.shape == (4,)
+
+
+def test_separable_wrapper_complex_output_toggle() -> None:
     for scan in (False, True):
         # Underlying scalar models for each coordinate produce complex latents
         L = 2
@@ -81,6 +87,9 @@ def test_path_integral_complex_outputs_scenario_1() -> None:
         yr = jax.vmap(sep_r)(x)
         assert not jnp.iscomplexobj(yr)
         assert yr.shape == (7,)
+
+
+def test_latent_contraction_complex_output_toggle() -> None:
     for scan in (False, True):
         # Space model produces complex latents of size L*out; time model is real L
         L = 3

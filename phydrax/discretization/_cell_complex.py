@@ -1002,6 +1002,79 @@ def _first_appearance_routes(routes: np.ndarray, firsts: np.ndarray, /) -> bool:
     )
 
 
+def _native_face_loops_match_cells(
+    blocks: tuple[tuple[str, np.ndarray], ...],
+    routes: tuple[tuple[tuple[int, ...], ...], ...],
+    cell_face_offsets: np.ndarray,
+    loop_faces: np.ndarray,
+    loop_signs: np.ndarray,
+    face_sizes: np.ndarray,
+    face_rows: np.ndarray,
+    /,
+) -> bool:
+    """Check every loop uses the least vertex and the canonical direction."""
+    cell_start = 0
+    for route, (_, cells) in zip(routes, blocks, strict=True):
+        count = cells.shape[0]
+        for size in (3, 4):
+            local = [index for index, face in enumerate(route) if len(face) == size]
+            if not local:
+                continue
+            values = cells[:, np.asarray([route[index] for index in local])].reshape(
+                (-1, size)
+            )
+            loops = (
+                cell_face_offsets[cell_start : cell_start + count, None]
+                + np.asarray(local, dtype=np.int64)
+            ).reshape((-1,))
+            items = np.arange(values.shape[0])
+            first = np.argmin(values, axis=1)
+            signs = np.where(
+                values[items, (first + 1) % size] < values[items, (first - 1) % size],
+                1,
+                -1,
+            )
+            faces = loop_faces[loops]
+            if (
+                not np.array_equal(loop_signs[loops], signs)
+                or np.any(face_sizes[faces] != size)
+                or not np.array_equal(
+                    face_rows[faces, :size],
+                    np.take_along_axis(
+                        values,
+                        (first[:, None] + signs[:, None] * np.arange(size)) % size,
+                        1,
+                    ),
+                )
+            ):
+                return False
+        cell_start += count
+    return True
+
+
+def _native_cells_share_all_faces(
+    loop_cells: np.ndarray,
+    owners: np.ndarray,
+    loop_faces: np.ndarray,
+    neighbor_cells: np.ndarray,
+    cell_face_offsets: np.ndarray,
+    /,
+) -> bool:
+    """Two standard cells sharing every face are one vertex set twice."""
+    others = np.where(
+        owners[loop_faces] == np.arange(loop_faces.size),
+        neighbor_cells[loop_faces],
+        loop_cells[owners][loop_faces],
+    )
+    lowest = np.minimum.reduceat(others, cell_face_offsets[:-1])
+    return bool(
+        np.any(
+            (lowest >= 0)
+            & (lowest == np.maximum.reduceat(others, cell_face_offsets[:-1]))
+        )
+    )
+
+
 def _native_standard_connectivity(
     blocks: tuple[tuple[str, np.ndarray], ...],
     vertex_count: int,
@@ -1087,45 +1160,10 @@ def _native_standard_connectivity(
     present = np.arange(4) < face_sizes[:, None]
     face_rows = np.full((face_count, 4), -1, dtype=np.int32)
     face_rows[present] = face_values
-    # Every loop, started at its least vertex toward the smaller neighbor (the
-    # generic canonical loop; the sign records the direction), is its face's
-    # row: loops of one size are rows of one array per block.
-    cell_start = 0
-    for route, (_, cells) in zip(routes, blocks, strict=True):
-        count = cells.shape[0]
-        for size in (3, 4):
-            local = [index for index, face in enumerate(route) if len(face) == size]
-            if not local:
-                continue
-            values = cells[:, np.asarray([route[index] for index in local])].reshape(
-                (-1, size)
-            )
-            loops = (
-                cell_face_offsets[cell_start : cell_start + count, None]
-                + np.asarray(local, dtype=np.int64)
-            ).reshape((-1,))
-            items = np.arange(values.shape[0])
-            first = np.argmin(values, axis=1)
-            signs = np.where(
-                values[items, (first + 1) % size] < values[items, (first - 1) % size],
-                1,
-                -1,
-            )
-            faces = loop_faces[loops]
-            if (
-                not np.array_equal(loop_signs[loops], signs)
-                or np.any(face_sizes[faces] != size)
-                or not np.array_equal(
-                    face_rows[faces, :size],
-                    np.take_along_axis(
-                        values,
-                        (first[:, None] + signs[:, None] * np.arange(size)) % size,
-                        1,
-                    ),
-                )
-            ):
-                return None
-        cell_start += count
+    if not _native_face_loops_match_cells(
+        blocks, routes, cell_face_offsets, loop_faces, loop_signs, face_sizes, face_rows
+    ):
+        return None
     padded = np.where(present, face_rows, np.iinfo(np.int32).max)
     padded.sort(axis=1)
     padded[face_sizes == 3, 3] = -1
@@ -1155,18 +1193,11 @@ def _native_standard_connectivity(
     ):
         return None
 
-    # Two standard cells sharing every face are one vertex set twice.
     loop_cells = np.repeat(np.arange(cell_count, dtype=np.int64), cell_face_counts)
     neighbor_cells = np.full((face_count,), -1, dtype=np.int64)
     neighbor_cells[shared] = loop_cells[shared_neighbors]
-    others = np.where(
-        owners[loop_faces] == np.arange(loop_count),
-        neighbor_cells[loop_faces],
-        loop_cells[owners][loop_faces],
-    )
-    lowest = np.minimum.reduceat(others, cell_face_offsets[:-1])
-    if np.any(
-        (lowest >= 0) & (lowest == np.maximum.reduceat(others, cell_face_offsets[:-1]))
+    if _native_cells_share_all_faces(
+        loop_cells, owners, loop_faces, neighbor_cells, cell_face_offsets
     ):
         return None
 

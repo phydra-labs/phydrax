@@ -52,7 +52,7 @@ def _heat_problem(*, periodic: Any, boundary: Any = False) -> Any:
     )
 
 
-def test_fd_compiler_scenario_1() -> None:
+def test_compile_semidiscrete_pde_dispatches_prepared_grid_to_native_fd() -> None:
     grid = phx.discretization.TensorGridPlan(
         (phx.discretization.UniformCellAxisSpec(64, periodic=True),),
         axis_names=("x",),
@@ -75,6 +75,9 @@ def test_fd_compiler_scenario_1() -> None:
         ).artifact_id
         == compiled.spatial_discretization.prepared_id
     )
+
+
+def test_fixed_order_pde_operations_reject_derivative_order_metadata() -> None:
     u = phx.equations.PDEExpression.field("u")
 
     with pytest.raises(ValueError, match="does not accept derivative-order"):

@@ -294,6 +294,7 @@ constrained stiffness/mass operators.
 realization, dense/partial/sum-factorized/collocated local kernels, and
 fast/deterministic/compensated residual accumulation. Sparse execution uses the
 existing `SparseAssemblyPlan` prepare/refresh lifecycle.
+A collocated tensor kernel requires the quadrature nodes to be exactly the reference interpolation nodes in the same axis order before conversion to geometry precision. Equal counts or nearly identical interpolation matrices do not establish collocation.
 
 ## Nonlinear CSR tangent assembly and general sparse constraints
 

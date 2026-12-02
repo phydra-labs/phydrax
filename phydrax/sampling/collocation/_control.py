@@ -21,6 +21,7 @@ from phydrax.domain import GridBatch, GridSampling, PointBatch, PointSampling
 from ..._doc import DOC_KEY0
 from ..._sampling import DesignLike, resolve_design, UnitDesign
 from ..._strict import StrictModule
+from ..._validation import finite_real_scalar
 from ...typing import PRNGKey
 from ._adaptive import (
     _set_batch_rows,
@@ -185,7 +186,11 @@ class RefreshGuard(StrictModule):
         max_consecutive_rejections: int = 2,
         suspension_steps: int = 100,
     ) -> None:
-        if float(max_relative_regression) < 0.0:
+        max_relative_regression = finite_real_scalar(
+            max_relative_regression, "max_relative_regression"
+        )
+        absolute_tolerance = finite_real_scalar(absolute_tolerance, "absolute_tolerance")
+        if max_relative_regression < 0.0:
             raise ValueError("max_relative_regression must be non-negative.")
         if float(absolute_tolerance) < 0.0:
             raise ValueError("absolute_tolerance must be non-negative.")
@@ -206,7 +211,11 @@ class RefreshGuard(StrictModule):
             * (1.0 + self.max_relative_regression)
             + self.absolute_tolerance
         )
-        return jnp.asarray(monitored, dtype=jnp.float64) <= limit
+        return (
+            jnp.isfinite(baseline)
+            & jnp.isfinite(monitored)
+            & (jnp.asarray(monitored, dtype=jnp.float64) <= limit)
+        )
 
 
 class AdaptationBudget(StrictModule):
@@ -703,13 +712,8 @@ def _monitor_statistics(
 ) -> tuple[Array, Array, Array, int]:
     score = constraint.pointwise_score(functions, batch, key=key)
     values = jax.lax.stop_gradient(jnp.asarray(score.data, dtype=jnp.float64))
-    values = jnp.nan_to_num(
-        values,
-        nan=jnp.finfo(values.dtype).max,
-        posinf=jnp.finfo(values.dtype).max,
-        neginf=0.0,
-    )
-    values = jnp.maximum(values, 0.0)
+    valid = jnp.all(jnp.isfinite(values) & (values >= 0.0))
+    values = jnp.where(valid, values, jnp.inf)
     mean = jnp.mean(values)
     return mean, jnp.sqrt(jnp.maximum(mean, epsilon)), jnp.max(values), values.size
 

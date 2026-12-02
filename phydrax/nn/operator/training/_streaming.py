@@ -212,7 +212,10 @@ class ArrayOperatorQuerySource(OperatorQuerySource):
         )
         topology = None
         if self.topology is not None:
-            assert self.topology_entities is not None
+            if self.topology_entities is None:
+                raise RuntimeError(
+                    "A topology-bound query source requires flattened entity indices."
+                )
             topology = OperatorTopology(
                 self.topology.graph,
                 _take_query_axis(self.topology_entities, indices, case_ndim),
@@ -335,7 +338,8 @@ class NpyPredictionSink(OperatorPredictionSink):
         self.next_index = 0
 
     def _write_status(self, *, complete: bool) -> None:
-        assert self.metadata is not None
+        if self.metadata is None:
+            raise RuntimeError("Prediction sink has not begun.")
         payload = {
             "metadata": asdict(self.metadata),
             "next_index": self.next_index,
@@ -447,23 +451,20 @@ def decode_query_chunks(
         raise ValueError("Query source and operator batch case shapes differ.")
     if not isinstance(model, OperatorModel):
         raise TypeError("decode_query_chunks requires an OperatorModel.")
-    encoded = isinstance(model, EncodedOperatorModel)
-    if encoded_state is not None and not encoded:
-        raise TypeError("encoded_state requires an EncodedOperatorModel.")
-    state = (
-        model.encode_inputs(batch, key=fold_in_eval_key(key, 0))
-        if encoded and encoded_state is None
-        else encoded_state
-    )
-
-    if encoded:
+    if isinstance(model, EncodedOperatorModel):
+        state = (
+            model.encode_inputs(batch, key=fold_in_eval_key(key, 0))
+            if encoded_state is None
+            else encoded_state
+        )
         encoded_model = model
 
         def evaluate(query: FunctionSamples, eval_key: EvalKey) -> Array:
-            assert isinstance(encoded_model, EncodedOperatorModel)
             return encoded_model.decode_query(state, query, key=eval_key)
 
     else:
+        if encoded_state is not None:
+            raise TypeError("encoded_state requires an EncodedOperatorModel.")
 
         def evaluate(query: FunctionSamples, eval_key: EvalKey) -> Array:
             query_batch = OperatorBatch(

@@ -652,6 +652,65 @@ def _evidence(
     )
 
 
+def _materialize_physical_model(
+    problem: FiniteStateMasterEquationProblem,
+    laws_np: np.ndarray,
+    args: Any,
+    tolerance: float,
+    running_costs: np.ndarray,
+    physical_transitions: np.ndarray,
+    physical_simplex_residuals: np.ndarray,
+    /,
+) -> tuple[FiniteStateMasterEquationStatus, str] | None:
+    num_laws = laws_np.shape[0]
+    num_states = problem.num_states
+    for time_index in range(problem.horizon):
+        for law_index in range(num_laws):
+            law = jnp.asarray(laws_np[law_index])
+            for state_index, state in enumerate(problem.states):
+                for action_index, action in enumerate(problem.actions):
+                    cost = _finite_scalar(
+                        problem.running_cost(time_index, state, action, law, args)
+                    )
+                    if cost is None:
+                        return (
+                            FiniteStateMasterEquationStatus.INVALID_RUNNING_COST,
+                            "running_cost must return a finite real scalar at every grid row",
+                        )
+                    running_costs[time_index, law_index, state_index, action_index] = cost
+                    try:
+                        raw_transition = np.asarray(
+                            problem.transition_probabilities(
+                                time_index, state, action, law, args
+                            )
+                        )
+                        transition = (
+                            np.empty((0,), dtype=np.float64)
+                            if np.iscomplexobj(raw_transition)
+                            else np.asarray(raw_transition, dtype=np.float64)
+                        )
+                    except (TypeError, ValueError):
+                        transition = np.empty((0,), dtype=np.float64)
+                    residual = _probability_simplex_residual(transition)
+                    physical_simplex_residuals[
+                        time_index, law_index, state_index, action_index
+                    ] = residual
+                    if (
+                        transition.shape != (num_states,)
+                        or residual > tolerance
+                        or np.any(transition < 0.0)
+                        or np.any(transition > 1.0)
+                    ):
+                        return (
+                            FiniteStateMasterEquationStatus.INVALID_TRANSITION_PROBABILITIES,
+                            "transition_probabilities must return a finite probability simplex vector",
+                        )
+                    physical_transitions[
+                        time_index, law_index, state_index, action_index
+                    ] = transition
+    return None
+
+
 def solve_finite_state_master_equation_reference(
     problem: FiniteStateMasterEquationProblem,
     /,
@@ -747,57 +806,22 @@ def solve_finite_state_master_equation_reference(
             values[horizon, state_index, law_index] = cost
     terminal_residuals[...] = values[horizon] - terminal_reference
 
-    for time_index in range(horizon):
-        for law_index in range(num_laws):
-            law = jnp.asarray(laws_np[law_index])
-            for state_index, state in enumerate(problem.states):
-                for action_index, action in enumerate(problem.actions):
-                    cost = _finite_scalar(
-                        problem.running_cost(time_index, state, action, law, args)
-                    )
-                    if cost is None:
-                        return finish(
-                            FiniteStateMasterEquationStatus.INVALID_RUNNING_COST,
-                            "running_cost must return a finite real scalar at every grid row",
-                        )
-                    running_costs[time_index, law_index, state_index, action_index] = cost
-                    try:
-                        raw_transition = np.asarray(
-                            problem.transition_probabilities(
-                                time_index, state, action, law, args
-                            )
-                        )
-                        transition = (
-                            np.empty((0,), dtype=np.float64)
-                            if np.iscomplexobj(raw_transition)
-                            else np.asarray(raw_transition, dtype=np.float64)
-                        )
-                    except (TypeError, ValueError):
-                        transition = np.empty((0,), dtype=np.float64)
-                    residual = _probability_simplex_residual(transition)
-                    physical_simplex_residuals[
-                        time_index, law_index, state_index, action_index
-                    ] = residual
-                    if (
-                        transition.shape != (num_states,)
-                        or residual > tolerance
-                        or np.any(transition < 0.0)
-                        or np.any(transition > 1.0)
-                    ):
-                        return finish(
-                            FiniteStateMasterEquationStatus.INVALID_TRANSITION_PROBABILITIES,
-                            "transition_probabilities must return a finite probability simplex vector",
-                        )
-                    physical_transitions[
-                        time_index, law_index, state_index, action_index
-                    ] = transition
+    physical_failure = _materialize_physical_model(
+        problem,
+        laws_np,
+        args,
+        tolerance,
+        running_costs,
+        physical_transitions,
+        physical_simplex_residuals,
+    )
+    if physical_failure is not None:
+        return finish(*physical_failure)
 
     for time_index in range(horizon - 1, -1, -1):
         for law_index in range(num_laws):
             law = jnp.asarray(laws_np[law_index])
-            selected_profile: tuple[int, ...] | None = None
-            selected_q: np.ndarray | None = None
-            selected_law_probabilities: np.ndarray | None = None
+            selected: tuple[tuple[int, ...], np.ndarray, np.ndarray] | None = None
             for profile in product(range(num_actions), repeat=num_states):
                 if problem.aggregate_law_transition is None:
                     selected_rows = np.stack(
@@ -869,18 +893,15 @@ def solve_finite_state_master_equation_reference(
                     for state_index in range(num_states)
                 )
                 if first_minimum == profile:
-                    selected_profile = profile
-                    selected_q = q_values
-                    selected_law_probabilities = law_probabilities
+                    selected = profile, q_values, law_probabilities
                     break
 
-            if selected_profile is None:
+            if selected is None:
                 return finish(
                     FiniteStateMasterEquationStatus.NO_DETERMINISTIC_SELECTOR_FIXED_POINT,
                     "no selector profile is self-consistent under the declared first-minimum rule",
                 )
-            assert selected_q is not None
-            assert selected_law_probabilities is not None
+            selected_profile, selected_q, selected_law_probabilities = selected
             law_transition_table[time_index, law_index] = selected_law_probabilities
             for state_index, action_index in enumerate(selected_profile):
                 selectors[time_index, state_index, law_index] = action_index

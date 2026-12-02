@@ -65,7 +65,7 @@ def _constrained_baoab() -> Any:
     return dynamics, thermodynamic
 
 
-def test_dynamics_thermal_scenario_1() -> None:
+def test_atomistic_particle_noise_is_addressed_by_particle_id() -> None:
     key = jax.random.key_data(jax.random.key(7))
     ids = jnp.asarray([30, 10, 20])
     permutation = jnp.asarray([1, 2, 0])
@@ -86,6 +86,11 @@ def test_dynamics_thermal_scenario_1() -> None:
         dtype=jnp.float64,
     )
     np.testing.assert_array_equal(second, first[permutation])
+
+
+def test_constrained_baoab_preserves_constraint_residual_and_thermodynamic_identity() -> (
+    None
+):
     dynamics, thermodynamic = _constrained_baoab()
     assert thermodynamic.constraint_manifold_id == dynamics.constraints.prepared_id
     assert (
@@ -118,6 +123,9 @@ def test_dynamics_thermal_scenario_1() -> None:
     assert bool(jnp.isfinite(ledger.thermostat_heat))
     assert bool(jnp.isfinite(ledger.reservoir_heat))
     assert int(ledger.accepted_steps) == 1
+
+
+def test_constrained_baoab_rollout_exposes_sampling_and_validity_support() -> None:
     dynamics, thermodynamic = _constrained_baoab()
     positions = jnp.asarray([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]])
     state = dynamics.initialize_state(

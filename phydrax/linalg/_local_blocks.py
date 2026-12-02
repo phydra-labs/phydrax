@@ -14,6 +14,7 @@ from jax import Array
 from jax.typing import ArrayLike
 
 from .._strict import StrictModule
+from .._validation import finite_real_scalar
 
 
 LocalBlockFactorizationKind = Literal["lu", "weighted-cholesky"]
@@ -62,8 +63,9 @@ def prepare_local_block_factorization(
     *,
     positive_definite: bool = False,
     metric_weights: ArrayLike | None = None,
+    relative_pivot_tolerance: float | None = None,
 ) -> LocalBlockFactorization:
-    """Factor square local blocks using batched LU or pairing-correct Cholesky."""
+    """Factor square local blocks; zero cutoff admits every finite nonzero pivot."""
     matrices = jnp.asarray(blocks)
     if matrices.ndim != 3 or matrices.shape[1] != matrices.shape[2]:
         raise ValueError("Local block factorization requires square blocks.")
@@ -74,8 +76,13 @@ def prepare_local_block_factorization(
     num_blocks, block_size, _ = matrices.shape
     real_dtype = jnp.empty((), dtype=matrices.dtype).real.dtype
     epsilon = jnp.finfo(real_dtype).eps
-    scale = jnp.max(jnp.abs(matrices), axis=(-2, -1))
-    tolerance = epsilon * block_size * jnp.maximum(scale, 1.0)
+    relative = (
+        epsilon * block_size
+        if relative_pivot_tolerance is None
+        else finite_real_scalar(relative_pivot_tolerance, "relative_pivot_tolerance")
+    )
+    if relative < 0.0:
+        raise ValueError("relative_pivot_tolerance must be nonnegative.")
     finite = jnp.all(jnp.isfinite(matrices), axis=(-2, -1))
 
     if positive_definite:
@@ -93,14 +100,17 @@ def prepare_local_block_factorization(
             jnp.abs(transformed - jnp.conj(jnp.swapaxes(transformed, -1, -2))),
             axis=(-2, -1),
         )
+        scale = jnp.max(jnp.abs(transformed), axis=(-2, -1))
+        symmetry_tolerance = epsilon * block_size * scale
+        minimum_diagonal = jnp.sqrt(relative * scale)
         factors = jnp.linalg.cholesky(transformed)
         factor_diagonal = jnp.real(jnp.diagonal(factors, axis1=-2, axis2=-1))
         failed = (
             ~finite
             | ~valid_weights
-            | (symmetry_error > tolerance)
+            | (symmetry_error > symmetry_tolerance)
             | jnp.any(~jnp.isfinite(factors), axis=(-2, -1))
-            | jnp.any(factor_diagonal <= tolerance[:, None], axis=-1)
+            | jnp.any(factor_diagonal <= minimum_diagonal[:, None], axis=-1)
         )
         pivots = jnp.zeros((num_blocks, block_size), dtype=jnp.int32)
         return LocalBlockFactorization(
@@ -111,6 +121,7 @@ def prepare_local_block_factorization(
             kind="weighted-cholesky",
         )
 
+    tolerance = relative * jnp.max(jnp.abs(matrices), axis=(-2, -1))
     factors, pivots = jsp.linalg.lu_factor(matrices)
     factor_diagonal = jnp.diagonal(factors, axis1=-2, axis2=-1)
     failed = (

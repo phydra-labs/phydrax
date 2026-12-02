@@ -31,7 +31,7 @@ def _table(values: Any = (1.0, 2.0, 4.0), *, source_mask: Any = None) -> Any:
     )
 
 
-def test_properties_scenario_1() -> None:
+def test_tabulated_property_reports_bounds_and_strict_support() -> None:
     law = _table()
     result = law.evaluate(jnp.asarray((-0.1, 0.25, 1.1)))
     np.testing.assert_array_equal(result.support, np.asarray((False, True, False)))
@@ -42,10 +42,16 @@ def test_properties_scenario_1() -> None:
     masked_result = masked(jnp.asarray((0.25, 0.75)))
     np.testing.assert_array_equal(masked_result.support, np.asarray((False, False)))
     np.testing.assert_allclose(masked_result.values, 0.0)
+
+
+def test_property_value_bounds_fail_closed() -> None:
     with pytest.raises(Exception, match="outside declared value bounds"):
         _table(values=(1.0, 6.0, 4.0))
     with pytest.raises(ValueError, match="at least two active"):
         _table(source_mask=(True, False, False))
+
+
+def test_constant_and_tabulated_laws_have_static_jit_shapes() -> None:
     constant = ConstantPropertyLaw(
         jnp.asarray(2.0),
         jnp.asarray((250.0, 350.0)),

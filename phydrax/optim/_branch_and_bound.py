@@ -7,6 +7,7 @@ from __future__ import annotations
 import abc
 import heapq
 from collections.abc import Sequence
+from dataclasses import dataclass
 from enum import IntEnum
 from math import inf, isfinite
 from typing import Any
@@ -245,158 +246,18 @@ class BranchAndBoundResult(StrictModule):
         )
 
 
-def branch_and_bound(
-    problem: AbstractBranchAndBoundProblem,
+def _search_evidence(
+    status: BranchAndBoundStatus,
+    failure: BranchNodeFailure | None,
+    frontier_bound: float | None,
+    incumbent: Any,
+    incumbent_value: float,
+    unresolved_bound: float,
+    terminal_without_candidate: bool,
     /,
-    *,
-    policy: BranchAndBoundPolicy | None = None,
-    initial_candidate: BranchCandidate | None = None,
-) -> BranchAndBoundResult:
-    """Deterministic best-bound search with explicit proof-bearing node effects."""
-    if not isinstance(problem, AbstractBranchAndBoundProblem):
-        raise TypeError("problem must be an AbstractBranchAndBoundProblem.")
-    policy_ = BranchAndBoundPolicy() if policy is None else policy
-    if not isinstance(policy_, BranchAndBoundPolicy):
-        raise TypeError("policy must be a BranchAndBoundPolicy.")
-    if initial_candidate is not None and not isinstance(
-        initial_candidate, BranchCandidate
-    ):
-        raise TypeError("initial_candidate must be BranchCandidate or None.")
-    root = problem.root()
-    frontier: list[tuple[float, str, int, Any, BranchNodeEvaluation | None, bool]] = [
-        (-inf, problem.node_id(root), 0, root, None, False)
-    ]
-    counter = 0
-    incumbent = None if initial_candidate is None else initial_candidate.candidate
-    incumbent_value = inf if initial_candidate is None else initial_candidate.objective
-    explored = 0
-    pruned = 0
-    status = BranchAndBoundStatus.WORK_LIMIT
-    failure = None
-    unresolved_bound = inf
-    terminal_without_candidate = False
-
-    while frontier:
-        frontier_bound = min(frontier[0][0], incumbent_value)
-        if incumbent is not None:
-            absolute_gap = incumbent_value - frontier_bound
-            relative_gap = absolute_gap / max(abs(incumbent_value), 1.0)
-            if (
-                absolute_gap <= policy_.absolute_gap
-                or relative_gap <= policy_.relative_gap
-            ):
-                if frontier[0][0] >= incumbent_value:
-                    pruned += len(frontier)
-                    frontier.clear()
-                    status = BranchAndBoundStatus.OPTIMAL
-                else:
-                    status = BranchAndBoundStatus.GAP_REACHED
-                break
-
-        (
-            inherited_bound,
-            _,
-            entry_counter,
-            node,
-            evaluation,
-            counted,
-        ) = heapq.heappop(frontier)
-        fresh = not counted
-        if fresh:
-            if explored >= policy_.maximum_nodes:
-                heapq.heappush(
-                    frontier,
-                    (
-                        inherited_bound,
-                        problem.node_id(node),
-                        entry_counter,
-                        node,
-                        evaluation,
-                        False,
-                    ),
-                )
-                status = BranchAndBoundStatus.WORK_LIMIT
-                break
-            if evaluation is None:
-                evaluation = problem.evaluate(node)
-            explored += 1
-            if not isinstance(evaluation, BranchNodeEvaluation):
-                raise TypeError(
-                    "AbstractBranchAndBoundProblem.evaluate must return BranchNodeEvaluation."
-                )
-            if evaluation.candidate is not None:
-                candidate = evaluation.candidate
-                if candidate.objective < incumbent_value:
-                    incumbent = candidate.candidate
-                    incumbent_value = candidate.objective
-
-        # Counted entries are only re-queued after their evaluation succeeded.
-        if not (evaluation is not None):
-            raise RuntimeError("Internal invariant failed: evaluation is not None.")
-        if evaluation.failure is not None:
-            failure = evaluation.failure
-            unresolved_bound = inherited_bound
-            status = BranchAndBoundStatus.EVALUATION_FAILURE
-            break
-        if evaluation.unbounded:
-            status = BranchAndBoundStatus.UNBOUNDED
-            unresolved_bound = -inf
-            break
-        if evaluation.infeasible:
-            pruned += 1
-            continue
-
-        node_bound = inherited_bound
-        if evaluation.lower_bound is not None and evaluation.lower_bound.certified:
-            node_bound = max(node_bound, evaluation.lower_bound.value)
-
-        if node_bound >= incumbent_value:
-            pruned += 1
-            continue
-
-        if frontier and node_bound > frontier[0][0]:
-            counter += 1
-            heapq.heappush(
-                frontier,
-                (
-                    node_bound,
-                    problem.node_id(node),
-                    counter,
-                    node,
-                    evaluation,
-                    True,
-                ),
-            )
-            continue
-
-        if evaluation.terminal:
-            terminal_without_candidate |= evaluation.candidate is None
-            continue
-
-        children = tuple(problem.branch(node, evaluation))
-        if not children:
-            failure = BranchNodeFailure(
-                "empty-branch",
-                "A nonterminal feasible node produced no children.",
-            )
-            unresolved_bound = node_bound
-            status = BranchAndBoundStatus.EVALUATION_FAILURE
-            break
-        for child in sorted(children, key=problem.node_id):
-            counter += 1
-            heapq.heappush(
-                frontier,
-                (
-                    node_bound,
-                    problem.node_id(child),
-                    counter,
-                    child,
-                    None,
-                    False,
-                ),
-            )
-
-    if status == BranchAndBoundStatus.WORK_LIMIT and not frontier:
+) -> tuple[BranchAndBoundStatus, BranchNodeFailure | None, float, bool]:
+    """Close exhausted searches and turn the surviving proof into a lower bound."""
+    if status == BranchAndBoundStatus.WORK_LIMIT and frontier_bound is None:
         if incumbent is not None:
             status = BranchAndBoundStatus.OPTIMAL
         elif terminal_without_candidate:
@@ -417,35 +278,212 @@ def branch_and_bound(
         lower = -inf
     elif status == BranchAndBoundStatus.INFEASIBLE and incumbent is None:
         lower = inf
-    elif frontier:
-        lower = min(frontier[0][0], incumbent_value)
+    elif frontier_bound is not None:
+        lower = min(frontier_bound, incumbent_value)
     elif failure is not None:
-        remaining = min(
-            frontier[0][0] if frontier else inf,
-            unresolved_bound,
-        )
-        lower = min(remaining, incumbent_value)
+        lower = min(unresolved_bound, incumbent_value)
     else:
         lower = incumbent_value
+    return status, failure, lower, search_complete
 
-    if incumbent is None:
+
+type _FrontierEntry = tuple[float, str, int, Any, BranchNodeEvaluation | None, bool]
+
+
+@dataclass(slots=True)
+class _BranchSearch:
+    frontier: list[_FrontierEntry]
+    incumbent: Any
+    incumbent_value: float
+    counter: int = 0
+    explored: int = 0
+    pruned: int = 0
+    status: BranchAndBoundStatus = BranchAndBoundStatus.WORK_LIMIT
+    failure: BranchNodeFailure | None = None
+    unresolved_bound: float = inf
+    terminal_without_candidate: bool = False
+
+    def close_if_gap_reached(self, policy: BranchAndBoundPolicy, /) -> bool:
+        frontier_bound = min(self.frontier[0][0], self.incumbent_value)
+        if self.incumbent is not None:
+            absolute_gap = self.incumbent_value - frontier_bound
+            relative_gap = absolute_gap / max(abs(self.incumbent_value), 1.0)
+            if absolute_gap <= policy.absolute_gap or relative_gap <= policy.relative_gap:
+                if self.frontier[0][0] >= self.incumbent_value:
+                    self.pruned += len(self.frontier)
+                    self.frontier.clear()
+                    self.status = BranchAndBoundStatus.OPTIMAL
+                else:
+                    self.status = BranchAndBoundStatus.GAP_REACHED
+                return True
+        return False
+
+    def advance(
+        self, problem: AbstractBranchAndBoundProblem, policy: BranchAndBoundPolicy, /
+    ) -> bool:
+        """Consume one best-bound node or defer its cached evaluation in the heap."""
+        if self.close_if_gap_reached(policy):
+            return False
+
+        (
+            inherited_bound,
+            _,
+            entry_counter,
+            node,
+            evaluation,
+            counted,
+        ) = heapq.heappop(self.frontier)
+        if not counted:
+            if self.explored >= policy.maximum_nodes:
+                heapq.heappush(
+                    self.frontier,
+                    (
+                        inherited_bound,
+                        problem.node_id(node),
+                        entry_counter,
+                        node,
+                        evaluation,
+                        False,
+                    ),
+                )
+                self.status = BranchAndBoundStatus.WORK_LIMIT
+                return False
+            if evaluation is None:
+                evaluation = problem.evaluate(node)
+            self.explored += 1
+            if not isinstance(evaluation, BranchNodeEvaluation):
+                raise TypeError(
+                    "AbstractBranchAndBoundProblem.evaluate must return BranchNodeEvaluation."
+                )
+            if evaluation.candidate is not None:
+                candidate = evaluation.candidate
+                if candidate.objective < self.incumbent_value:
+                    self.incumbent = candidate.candidate
+                    self.incumbent_value = candidate.objective
+
+        # Counted entries are only re-queued after their evaluation succeeded.
+        if evaluation is None:
+            raise RuntimeError("Internal invariant failed: evaluation is not None.")
+        if evaluation.failure is not None:
+            self.failure = evaluation.failure
+            self.unresolved_bound = inherited_bound
+            self.status = BranchAndBoundStatus.EVALUATION_FAILURE
+            return False
+        if evaluation.unbounded:
+            self.status = BranchAndBoundStatus.UNBOUNDED
+            self.unresolved_bound = -inf
+            return False
+        if evaluation.infeasible:
+            self.pruned += 1
+            return True
+
+        node_bound = inherited_bound
+        if evaluation.lower_bound is not None and evaluation.lower_bound.certified:
+            node_bound = max(node_bound, evaluation.lower_bound.value)
+
+        if node_bound >= self.incumbent_value:
+            self.pruned += 1
+            return True
+
+        if self.frontier and node_bound > self.frontier[0][0]:
+            self.counter += 1
+            heapq.heappush(
+                self.frontier,
+                (
+                    node_bound,
+                    problem.node_id(node),
+                    self.counter,
+                    node,
+                    evaluation,
+                    True,
+                ),
+            )
+            return True
+
+        if evaluation.terminal:
+            self.terminal_without_candidate |= evaluation.candidate is None
+            return True
+
+        children = tuple(problem.branch(node, evaluation))
+        if not children:
+            self.failure = BranchNodeFailure(
+                "empty-branch",
+                "A nonterminal feasible node produced no children.",
+            )
+            self.unresolved_bound = node_bound
+            self.status = BranchAndBoundStatus.EVALUATION_FAILURE
+            return False
+        for child in sorted(children, key=problem.node_id):
+            self.counter += 1
+            heapq.heappush(
+                self.frontier,
+                (
+                    node_bound,
+                    problem.node_id(child),
+                    self.counter,
+                    child,
+                    None,
+                    False,
+                ),
+            )
+        return True
+
+
+def branch_and_bound(
+    problem: AbstractBranchAndBoundProblem,
+    /,
+    *,
+    policy: BranchAndBoundPolicy | None = None,
+    initial_candidate: BranchCandidate | None = None,
+) -> BranchAndBoundResult:
+    """Deterministic best-bound search with explicit proof-bearing node effects."""
+    if not isinstance(problem, AbstractBranchAndBoundProblem):
+        raise TypeError("problem must be an AbstractBranchAndBoundProblem.")
+    policy_ = BranchAndBoundPolicy() if policy is None else policy
+    if not isinstance(policy_, BranchAndBoundPolicy):
+        raise TypeError("policy must be a BranchAndBoundPolicy.")
+    if initial_candidate is not None and not isinstance(
+        initial_candidate, BranchCandidate
+    ):
+        raise TypeError("initial_candidate must be BranchCandidate or None.")
+    root = problem.root()
+    search = _BranchSearch(
+        [(-inf, problem.node_id(root), 0, root, None, False)],
+        None if initial_candidate is None else initial_candidate.candidate,
+        inf if initial_candidate is None else initial_candidate.objective,
+    )
+    while search.frontier:
+        if not search.advance(problem, policy_):
+            break
+
+    status, failure, lower, search_complete = _search_evidence(
+        search.status,
+        search.failure,
+        search.frontier[0][0] if search.frontier else None,
+        search.incumbent,
+        search.incumbent_value,
+        search.unresolved_bound,
+        search.terminal_without_candidate,
+    )
+
+    if search.incumbent is None:
         absolute_gap = inf
         relative_gap = inf
     else:
-        absolute_gap = incumbent_value - lower
-        relative_gap = absolute_gap / max(abs(incumbent_value), 1.0)
+        absolute_gap = search.incumbent_value - lower
+        relative_gap = absolute_gap / max(abs(search.incumbent_value), 1.0)
 
     return BranchAndBoundResult(
-        incumbent,
-        jnp.asarray(incumbent_value),
+        search.incumbent,
+        jnp.asarray(search.incumbent_value),
         jnp.asarray(lower),
         jnp.asarray(absolute_gap),
         jnp.asarray(relative_gap),
-        jnp.asarray(explored, dtype=jnp.int32),
-        jnp.asarray(pruned, dtype=jnp.int32),
-        jnp.asarray(len(frontier) + int(failure is not None), dtype=jnp.int32),
+        jnp.asarray(search.explored, dtype=jnp.int32),
+        jnp.asarray(search.pruned, dtype=jnp.int32),
+        jnp.asarray(len(search.frontier) + int(failure is not None), dtype=jnp.int32),
         jnp.asarray(int(status), dtype=jnp.int32),
-        jnp.asarray(incumbent is not None),
+        jnp.asarray(search.incumbent is not None),
         jnp.asarray(True),
         jnp.asarray(search_complete),
         failure,

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from enum import IntEnum
-from typing import Any, TypeAlias
+from typing import Any, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -523,11 +523,19 @@ class PreparedLeafletContactWorkflow(StrictModule, NonTrainableState):
         /,
     ) -> LeafletContactTransition:
         fluid_route = self.plan.fluid_route
+        fluid_state = state.fluid_state
+        fluid: (
+            tuple[Literal["immersed"], ImmersedLeafletRoute, ImmersedLeafletFluidState]
+            | tuple[Literal["cut_cell"], CutCellLeafletRoute, CutCellLeafletFluidState]
+        )
         if isinstance(fluid_route, ImmersedLeafletRoute):
-            if not isinstance(state.fluid_state, ImmersedLeafletFluidState):
+            if not isinstance(fluid_state, ImmersedLeafletFluidState):
                 raise TypeError("Leaflet state does not match its immersed route.")
-        elif not isinstance(state.fluid_state, CutCellLeafletFluidState):
-            raise TypeError("Leaflet state does not match its cut-cell route.")
+            fluid = ("immersed", fluid_route, fluid_state)
+        else:
+            if not isinstance(fluid_state, CutCellLeafletFluidState):
+                raise TypeError("Leaflet state does not match its cut-cell route.")
+            fluid = ("cut_cell", fluid_route, fluid_state)
         start = jnp.asarray(start_time, dtype=state.configuration.dtype).reshape(())
         step = jnp.asarray(step_size, dtype=state.configuration.dtype).reshape(())
         contact_before = self.plan.contact.evaluate(
@@ -569,24 +577,22 @@ class PreparedLeafletContactWorkflow(StrictModule, NonTrainableState):
             contact_candidate,
             candidate_configuration,
         )
-        if isinstance(fluid_route, ImmersedLeafletRoute):
-            assert isinstance(state.fluid_state, ImmersedLeafletFluidState)
-            candidate_fluid_state, fluid_evidence = fluid_route.evaluate(
+        if fluid[0] == "immersed":
+            candidate_fluid_state, fluid_evidence = fluid[1].evaluate(
                 candidate_configuration,
                 candidate_velocity,
                 start + step,
                 step,
-                state.fluid_state,
+                fluid[2],
                 args,
             )
         else:
-            assert isinstance(state.fluid_state, CutCellLeafletFluidState)
-            candidate_fluid_state, fluid_evidence = fluid_route.evaluate(
+            candidate_fluid_state, fluid_evidence = fluid[1].evaluate(
                 candidate_configuration,
                 candidate_velocity,
                 start + step,
                 step,
-                state.fluid_state,
+                fluid[2],
                 args,
             )
         finite_state = (

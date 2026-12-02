@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable, Sequence
 from enum import IntEnum
 from math import isfinite
-from typing import Any
+from typing import Any, NamedTuple
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -954,6 +954,267 @@ def _last(history: Array, index: int | None, dtype: jnp.dtype, /) -> Array:
     return jnp.asarray(jnp.nan, dtype=dtype) if index is None else history[index]
 
 
+class _ConstrainedLawEvaluation(NamedTuple):
+    aggregate: tuple[Array, ...]
+    multiplier_vector: Array
+    derivative_evidence: MeanFieldAggregateConstraintDerivativeEvidence | None
+
+
+def _evaluate_constrained_law(
+    problem: ConstrainedMeanFieldGameProblem,
+    final_response: FrozenLawBestResponseResult,
+    final_induced: EmpiricalMeanField,
+    evidence: MeanFieldIndividualConstraintEvidence | None,
+    dtype: jnp.dtype,
+    args: Any,
+    /,
+) -> _ConstrainedLawEvaluation | ConstrainedMeanFieldGameStatus:
+    aggregate = _aggregate_residuals(problem, final_induced, args)
+    if aggregate is None or any(
+        not bool(jnp.all(jnp.isfinite(value))) for value in aggregate
+    ):
+        return ConstrainedMeanFieldGameStatus.INVALID_AGGREGATE_RESIDUAL
+    multiplier_vector = _multiplier_vector(
+        problem, final_response, final_induced, args, dtype
+    )
+    if multiplier_vector is None or not bool(jnp.all(jnp.isfinite(multiplier_vector))):
+        return ConstrainedMeanFieldGameStatus.INVALID_MULTIPLIERS
+
+    derivative_evidence: MeanFieldAggregateConstraintDerivativeEvidence | None = None
+    if problem.aggregate_derivative_evidence is not None:
+        candidate_derivative_evidence = problem.aggregate_derivative_evidence(
+            final_response,
+            final_induced,
+            multiplier_vector,
+            args,
+        )
+        if evidence is None or not _validate_aggregate_derivative_evidence(
+            problem,
+            final_response,
+            final_induced,
+            multiplier_vector,
+            evidence,
+            candidate_derivative_evidence,
+        ):
+            return ConstrainedMeanFieldGameStatus.INVALID_AGGREGATE_DERIVATIVE_EVIDENCE
+        derivative_evidence = candidate_derivative_evidence
+    return _ConstrainedLawEvaluation(aggregate, multiplier_vector, derivative_evidence)
+
+
+class _ConstrainedPhysicalKKT(NamedTuple):
+    physical: Array
+    multiplier_residual: Array
+    individual_primal: Array
+    population_primal: Array
+    stationarity: Array
+    dual_violation: Array
+    complementarity: Array
+    original_kkt: Array
+    individual_feasible: Array
+    population_feasible: Array
+    dual_feasible: Array
+    complementary: Array
+    kkt_ok: Array
+    all_finite: bool
+
+
+def _constrained_physical_kkt(
+    problem: ConstrainedMeanFieldGameProblem,
+    plan: ConstrainedMeanFieldGamePlan,
+    evidence: MeanFieldIndividualConstraintEvidence | None,
+    law: _ConstrainedLawEvaluation,
+    multiplier_rows: Array,
+    multiplier_equalities: Array,
+    dtype: jnp.dtype,
+    /,
+) -> _ConstrainedPhysicalKKT:
+    aggregate, multiplier_vector, derivative_evidence = law
+    physical, ordered = _ordered_physical_residuals(problem, evidence, aggregate, dtype)
+    multiplier_residual = jnp.take(physical, multiplier_rows, axis=0)
+    inequality_multiplier = jnp.where(multiplier_equalities, 0.0, multiplier_vector)
+    inequality_residual = jnp.where(multiplier_equalities, 0.0, multiplier_residual)
+    dual_violation = _maximum_or_zero(jnp.maximum(-inequality_multiplier, 0.0), dtype)
+    complementarity = _maximum_or_zero(
+        jnp.abs(inequality_multiplier * inequality_residual), dtype
+    )
+
+    individual_ordered = tuple(
+        value
+        for value, block in zip(ordered, problem.constraints.blocks, strict=True)
+        if block.scope is not GameConstraintScope.SHARED
+    )
+    individual_primal = _block_primal_violation(
+        individual_ordered,
+        problem.individual_constraints.blocks,
+        dtype,
+    )
+    population_primal = _block_primal_violation(
+        aggregate,
+        problem.aggregate_constraints.blocks,
+        dtype,
+    )
+    if evidence is None:
+        stationarity = jnp.asarray(0.0, dtype=dtype)
+    elif derivative_evidence is None:
+        stationarity = evidence.original_stationarity_residual.astype(dtype)
+    else:
+        aggregate_stationarity = ein.contract(
+            "ms,m->s",
+            derivative_evidence.aggregate_jacobian.astype(dtype),
+            multiplier_vector,
+        )
+        complete_stationarity = (
+            evidence.original_stationarity.astype(dtype) + aggregate_stationarity
+        )
+        stationarity = jnp.max(jnp.abs(complete_stationarity))
+    original_kkt = jnp.max(
+        jnp.stack(
+            (
+                individual_primal,
+                population_primal,
+                stationarity,
+                dual_violation,
+                complementarity,
+            )
+        )
+    )
+
+    individual_feasible = individual_primal <= plan.feasibility_tolerance
+    population_feasible = population_primal <= plan.feasibility_tolerance
+    dual_feasible = dual_violation <= plan.dual_feasibility_tolerance
+    complementary = complementarity <= plan.complementarity_tolerance
+    stationary = stationarity <= plan.kkt_tolerance
+    kkt_ok = (
+        individual_feasible
+        & population_feasible
+        & dual_feasible
+        & complementary
+        & stationary
+    )
+    all_finite = bool(
+        jnp.all(jnp.isfinite(physical))
+        & jnp.isfinite(stationarity)
+        & jnp.isfinite(original_kkt)
+    )
+    return _ConstrainedPhysicalKKT(
+        physical,
+        multiplier_residual,
+        individual_primal,
+        population_primal,
+        stationarity,
+        dual_violation,
+        complementarity,
+        original_kkt,
+        individual_feasible,
+        population_feasible,
+        dual_feasible,
+        complementary,
+        kkt_ok,
+        all_finite,
+    )
+
+
+def _constrained_kkt_status(
+    kkt: _ConstrainedPhysicalKKT,
+    /,
+) -> ConstrainedMeanFieldGameStatus:
+    if not bool(kkt.individual_feasible):
+        return ConstrainedMeanFieldGameStatus.INDIVIDUAL_INFEASIBLE
+    elif not bool(kkt.population_feasible):
+        return ConstrainedMeanFieldGameStatus.POPULATION_INFEASIBLE
+    elif not bool(kkt.dual_feasible):
+        return ConstrainedMeanFieldGameStatus.DUAL_INFEASIBLE
+    elif not bool(kkt.complementary):
+        return ConstrainedMeanFieldGameStatus.COMPLEMENTARITY_FAILURE
+    else:
+        return ConstrainedMeanFieldGameStatus.INDIVIDUAL_KKT_FAILURE
+
+
+class _ConstrainedRunHistory:
+    """Publish attempted base rows separately from evaluated physical KKT rows."""
+
+    def __init__(
+        self, problem: ConstrainedMeanFieldGameProblem, capacity: int, dtype: jnp.dtype, /
+    ) -> None:
+        nan_history = lambda: jnp.full((capacity,), jnp.nan, dtype=dtype)
+        self.law_distance_history = nan_history()
+        self.current_ess_history = nan_history()
+        self.induced_ess_history = nan_history()
+        self.individual_primal_history = nan_history()
+        self.population_primal_history = nan_history()
+        self.stationarity_history = nan_history()
+        self.dual_history = nan_history()
+        self.complementarity_history = nan_history()
+        self.original_kkt_history = nan_history()
+        self.physical_history = jnp.full(
+            (capacity, problem.constraint_layout.num_residuals), jnp.nan, dtype=dtype
+        )
+        self.multiplier_history = jnp.full(
+            (capacity, problem.multiplier_layout.num_multipliers),
+            jnp.nan,
+            dtype=dtype,
+        )
+        self.best_response_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.induced_law_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.law_consistency = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.evidence_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.population_feasibility = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.dual_feasibility = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.complementarity_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.kkt_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.iteration_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
+        self.acceptance = jnp.zeros((capacity,), dtype=jnp.bool_)
+
+        self.current_flow_ids: list[str | None] = [None] * capacity
+        self.induced_flow_ids: list[str | None] = [None] * capacity
+        self.current_source_ids: list[str | None] = [None] * capacity
+        self.induced_source_ids: list[str | None] = [None] * capacity
+        self.response_path_ids: list[str | None] = [None] * capacity
+        self.evidence_ids: list[str | None] = [None] * capacity
+        self.aggregate_derivative_evidence_ids: list[str | None] = [None] * capacity
+
+    def record_kkt(
+        self,
+        index: int,
+        law: _ConstrainedLawEvaluation,
+        kkt: _ConstrainedPhysicalKKT,
+        is_law_consistent: bool,
+        /,
+    ) -> bool:
+        self.individual_primal_history = self.individual_primal_history.at[index].set(
+            kkt.individual_primal
+        )
+        self.population_primal_history = self.population_primal_history.at[index].set(
+            kkt.population_primal
+        )
+        self.stationarity_history = self.stationarity_history.at[index].set(
+            kkt.stationarity
+        )
+        self.dual_history = self.dual_history.at[index].set(kkt.dual_violation)
+        self.complementarity_history = self.complementarity_history.at[index].set(
+            kkt.complementarity
+        )
+        self.original_kkt_history = self.original_kkt_history.at[index].set(
+            kkt.original_kkt
+        )
+        self.physical_history = self.physical_history.at[index].set(kkt.physical)
+        self.multiplier_history = self.multiplier_history.at[index].set(
+            law.multiplier_vector
+        )
+        self.population_feasibility = self.population_feasibility.at[index].set(
+            kkt.population_feasible
+        )
+        self.dual_feasibility = self.dual_feasibility.at[index].set(kkt.dual_feasible)
+        self.complementarity_validity = self.complementarity_validity.at[index].set(
+            kkt.complementary
+        )
+        self.kkt_validity = self.kkt_validity.at[index].set(kkt.kkt_ok)
+        self.iteration_validity = self.iteration_validity.at[index].set(kkt.all_finite)
+        accepted = kkt.all_finite and is_law_consistent and bool(kkt.kkt_ok)
+        self.acceptance = self.acceptance.at[index].set(accepted)
+        return accepted
+
+
 def solve_constrained_mean_field_game(
     problem: ConstrainedMeanFieldGameProblem,
     plan: ConstrainedMeanFieldGamePlan,
@@ -983,42 +1244,7 @@ def solve_constrained_mean_field_game(
 
     capacity = plan.maximum_iterations
     dtype = inexact_result_type(problem.fixed_point_problem.initial_flow.particles)
-    nan_history = lambda: jnp.full((capacity,), jnp.nan, dtype=dtype)
-    law_distance_history = nan_history()
-    current_ess_history = nan_history()
-    induced_ess_history = nan_history()
-    individual_primal_history = nan_history()
-    population_primal_history = nan_history()
-    stationarity_history = nan_history()
-    dual_history = nan_history()
-    complementarity_history = nan_history()
-    original_kkt_history = nan_history()
-    physical_history = jnp.full(
-        (capacity, problem.constraint_layout.num_residuals), jnp.nan, dtype=dtype
-    )
-    multiplier_history = jnp.full(
-        (capacity, problem.multiplier_layout.num_multipliers),
-        jnp.nan,
-        dtype=dtype,
-    )
-    best_response_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
-    induced_law_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
-    law_consistency = jnp.zeros((capacity,), dtype=jnp.bool_)
-    evidence_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
-    population_feasibility = jnp.zeros((capacity,), dtype=jnp.bool_)
-    dual_feasibility = jnp.zeros((capacity,), dtype=jnp.bool_)
-    complementarity_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
-    kkt_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
-    iteration_validity = jnp.zeros((capacity,), dtype=jnp.bool_)
-    acceptance = jnp.zeros((capacity,), dtype=jnp.bool_)
-
-    current_flow_ids: list[str | None] = [None] * capacity
-    induced_flow_ids: list[str | None] = [None] * capacity
-    current_source_ids: list[str | None] = [None] * capacity
-    induced_source_ids: list[str | None] = [None] * capacity
-    response_path_ids: list[str | None] = [None] * capacity
-    evidence_ids: list[str | None] = [None] * capacity
-    aggregate_derivative_evidence_ids: list[str | None] = [None] * capacity
+    history = _ConstrainedRunHistory(problem, capacity, dtype)
 
     current = problem.fixed_point_problem.initial_flow
     used_flow_ids = {current.mean_field_id}
@@ -1051,8 +1277,8 @@ def solve_constrained_mean_field_game(
 
     for index in range(capacity):
         iterations = index + 1
-        current_flow_ids[index] = current.mean_field_id
-        current_source_ids[index] = current.source_path_id
+        history.current_flow_ids[index] = current.mean_field_id
+        history.current_source_ids[index] = current.source_path_id
         step_problem = _one_step_problem(
             problem.fixed_point_problem,
             current,
@@ -1067,26 +1293,26 @@ def solve_constrained_mean_field_game(
         final_fixed_point = step_result
         final_response = step_result.best_response_result
         final_induced = step_result.induced_flow
-        law_distance_history = law_distance_history.at[index].set(
+        history.law_distance_history = history.law_distance_history.at[index].set(
             step_result.final_distance
         )
-        current_ess_history = current_ess_history.at[index].set(
+        history.current_ess_history = history.current_ess_history.at[index].set(
             step_result.current_effective_sample_size_history[0]
         )
-        induced_ess_history = induced_ess_history.at[index].set(
+        history.induced_ess_history = history.induced_ess_history.at[index].set(
             step_result.induced_effective_sample_size_history[0]
         )
-        best_response_validity = best_response_validity.at[index].set(
+        history.best_response_validity = history.best_response_validity.at[index].set(
             step_result.best_response_validity_history[0]
         )
-        induced_law_validity = induced_law_validity.at[index].set(
+        history.induced_law_validity = history.induced_law_validity.at[index].set(
             step_result.induced_flow_validity_history[0]
         )
         if final_response is not None:
-            response_path_ids[index] = final_response.paths.path_id
+            history.response_path_ids[index] = final_response.paths.path_id
         if final_induced is not None:
-            induced_flow_ids[index] = final_induced.mean_field_id
-            induced_source_ids[index] = final_induced.source_path_id
+            history.induced_flow_ids[index] = final_induced.mean_field_id
+            history.induced_source_ids[index] = final_induced.source_path_id
 
         fixed_point_status = int(step_result.status)
         base_iteration_valid = bool(
@@ -1110,7 +1336,7 @@ def solve_constrained_mean_field_game(
             break
 
         is_law_consistent = bool(step_result.converged)
-        law_consistency = law_consistency.at[index].set(is_law_consistent)
+        history.law_consistency = history.law_consistency.at[index].set(is_law_consistent)
 
         evidence: MeanFieldIndividualConstraintEvidence | None = None
         if problem.individual_evidence is not None:
@@ -1121,143 +1347,31 @@ def solve_constrained_mean_field_game(
                 status = ConstrainedMeanFieldGameStatus.INVALID_INDIVIDUAL_EVIDENCE
                 break
             evidence = candidate_evidence
-            evidence_ids[index] = evidence.evidence_id
-        evidence_validity = evidence_validity.at[index].set(True)
+            history.evidence_ids[index] = evidence.evidence_id
+        history.evidence_validity = history.evidence_validity.at[index].set(True)
 
-        aggregate = _aggregate_residuals(problem, final_induced, args)
-        if aggregate is None or any(
-            not bool(jnp.all(jnp.isfinite(value))) for value in aggregate
-        ):
-            status = ConstrainedMeanFieldGameStatus.INVALID_AGGREGATE_RESIDUAL
+        law = _evaluate_constrained_law(
+            problem, final_response, final_induced, evidence, dtype, args
+        )
+        if isinstance(law, ConstrainedMeanFieldGameStatus):
+            status = law
             break
-        multiplier_vector = _multiplier_vector(
-            problem, final_response, final_induced, args, dtype
-        )
-        if multiplier_vector is None or not bool(
-            jnp.all(jnp.isfinite(multiplier_vector))
-        ):
-            status = ConstrainedMeanFieldGameStatus.INVALID_MULTIPLIERS
-            break
-
-        derivative_evidence: MeanFieldAggregateConstraintDerivativeEvidence | None = None
-        if problem.aggregate_derivative_evidence is not None:
-            candidate_derivative_evidence = problem.aggregate_derivative_evidence(
-                final_response,
-                final_induced,
-                multiplier_vector,
-                args,
+        if law.derivative_evidence is not None:
+            history.aggregate_derivative_evidence_ids[index] = (
+                law.derivative_evidence.evidence_id
             )
-            if evidence is None or not _validate_aggregate_derivative_evidence(
-                problem,
-                final_response,
-                final_induced,
-                multiplier_vector,
-                evidence,
-                candidate_derivative_evidence,
-            ):
-                status = (
-                    ConstrainedMeanFieldGameStatus.INVALID_AGGREGATE_DERIVATIVE_EVIDENCE
-                )
-                break
-            derivative_evidence = candidate_derivative_evidence
-            aggregate_derivative_evidence_ids[index] = derivative_evidence.evidence_id
-
-        physical, ordered = _ordered_physical_residuals(
-            problem, evidence, aggregate, dtype
-        )
-        multiplier_residual = jnp.take(physical, multiplier_rows, axis=0)
-        inequality_multiplier = jnp.where(multiplier_equalities, 0.0, multiplier_vector)
-        inequality_residual = jnp.where(multiplier_equalities, 0.0, multiplier_residual)
-        dual_violation = _maximum_or_zero(jnp.maximum(-inequality_multiplier, 0.0), dtype)
-        complementarity = _maximum_or_zero(
-            jnp.abs(inequality_multiplier * inequality_residual), dtype
+        kkt = _constrained_physical_kkt(
+            problem, plan, evidence, law, multiplier_rows, multiplier_equalities, dtype
         )
 
-        individual_ordered = tuple(
-            value
-            for value, block in zip(ordered, problem.constraints.blocks, strict=True)
-            if block.scope is not GameConstraintScope.SHARED
-        )
-        individual_primal = _block_primal_violation(
-            individual_ordered,
-            problem.individual_constraints.blocks,
-            dtype,
-        )
-        population_primal = _block_primal_violation(
-            aggregate,
-            problem.aggregate_constraints.blocks,
-            dtype,
-        )
-        if evidence is None:
-            stationarity = jnp.asarray(0.0, dtype=dtype)
-        elif derivative_evidence is None:
-            stationarity = evidence.original_stationarity_residual.astype(dtype)
-        else:
-            aggregate_stationarity = ein.contract(
-                "ms,m->s",
-                derivative_evidence.aggregate_jacobian.astype(dtype),
-                multiplier_vector,
-            )
-            complete_stationarity = (
-                evidence.original_stationarity.astype(dtype) + aggregate_stationarity
-            )
-            stationarity = jnp.max(jnp.abs(complete_stationarity))
-        original_kkt = jnp.max(
-            jnp.stack(
-                (
-                    individual_primal,
-                    population_primal,
-                    stationarity,
-                    dual_violation,
-                    complementarity,
-                )
-            )
-        )
-
-        individual_feasible = individual_primal <= plan.feasibility_tolerance
-        population_feasible = population_primal <= plan.feasibility_tolerance
-        dual_feasible = dual_violation <= plan.dual_feasibility_tolerance
-        complementary = complementarity <= plan.complementarity_tolerance
-        stationary = stationarity <= plan.kkt_tolerance
-        kkt_ok = (
-            individual_feasible
-            & population_feasible
-            & dual_feasible
-            & complementary
-            & stationary
-        )
-        all_finite = bool(
-            jnp.all(jnp.isfinite(physical))
-            & jnp.isfinite(stationarity)
-            & jnp.isfinite(original_kkt)
-        )
-
-        individual_primal_history = individual_primal_history.at[index].set(
-            individual_primal
-        )
-        population_primal_history = population_primal_history.at[index].set(
-            population_primal
-        )
-        stationarity_history = stationarity_history.at[index].set(stationarity)
-        dual_history = dual_history.at[index].set(dual_violation)
-        complementarity_history = complementarity_history.at[index].set(complementarity)
-        original_kkt_history = original_kkt_history.at[index].set(original_kkt)
-        physical_history = physical_history.at[index].set(physical)
-        multiplier_history = multiplier_history.at[index].set(multiplier_vector)
-        population_feasibility = population_feasibility.at[index].set(population_feasible)
-        dual_feasibility = dual_feasibility.at[index].set(dual_feasible)
-        complementarity_validity = complementarity_validity.at[index].set(complementary)
-        kkt_validity = kkt_validity.at[index].set(kkt_ok)
-        iteration_validity = iteration_validity.at[index].set(all_finite)
-        accepted = all_finite and is_law_consistent and bool(kkt_ok)
-        acceptance = acceptance.at[index].set(accepted)
+        accepted = history.record_kkt(index, law, kkt, is_law_consistent)
 
         final_evidence = evidence
-        final_aggregate_derivative_evidence = derivative_evidence
-        final_aggregate = aggregate
-        final_multipliers = multiplier_vector
-        final_physical = physical
-        final_multiplier_residuals = multiplier_residual
+        final_aggregate_derivative_evidence = law.derivative_evidence
+        final_aggregate = law.aggregate
+        final_multipliers = law.multiplier_vector
+        final_physical = kkt.physical
+        final_multiplier_residuals = kkt.multiplier_residual
         last_evaluated_index = index
         used_flow_ids.add(final_induced.mean_field_id)
         used_source_ids.add(final_induced.source_path_id)
@@ -1267,16 +1381,7 @@ def solve_constrained_mean_field_game(
             accepted_iteration = index
             break
         if is_law_consistent:
-            if not bool(individual_feasible):
-                status = ConstrainedMeanFieldGameStatus.INDIVIDUAL_INFEASIBLE
-            elif not bool(population_feasible):
-                status = ConstrainedMeanFieldGameStatus.POPULATION_INFEASIBLE
-            elif not bool(dual_feasible):
-                status = ConstrainedMeanFieldGameStatus.DUAL_INFEASIBLE
-            elif not bool(complementary):
-                status = ConstrainedMeanFieldGameStatus.COMPLEMENTARITY_FAILURE
-            else:
-                status = ConstrainedMeanFieldGameStatus.INDIVIDUAL_KKT_FAILURE
+            status = _constrained_kkt_status(kkt)
             break
         if index + 1 == capacity:
             status = ConstrainedMeanFieldGameStatus.MAX_ITERATIONS
@@ -1304,27 +1409,27 @@ def solve_constrained_mean_field_game(
         multipliers=final_multipliers,
         physical_constraint_residuals=final_physical,
         multiplier_residuals=final_multiplier_residuals,
-        law_distance_history=law_distance_history,
-        current_effective_sample_size_history=current_ess_history,
-        induced_effective_sample_size_history=induced_ess_history,
-        individual_primal_violation_history=individual_primal_history,
-        population_primal_violation_history=population_primal_history,
-        stationarity_residual_history=stationarity_history,
-        dual_violation_history=dual_history,
-        complementarity_residual_history=complementarity_history,
-        original_kkt_residual_history=original_kkt_history,
-        physical_constraint_residual_history=physical_history,
-        multiplier_history=multiplier_history,
-        best_response_validity_history=best_response_validity,
-        induced_law_validity_history=induced_law_validity,
-        law_consistency_history=law_consistency,
-        individual_evidence_validity_history=evidence_validity,
-        population_feasibility_history=population_feasibility,
-        dual_feasibility_history=dual_feasibility,
-        complementarity_validity_history=complementarity_validity,
-        kkt_validity_history=kkt_validity,
-        iteration_validity_history=iteration_validity,
-        acceptance_history=acceptance,
+        law_distance_history=history.law_distance_history,
+        current_effective_sample_size_history=history.current_ess_history,
+        induced_effective_sample_size_history=history.induced_ess_history,
+        individual_primal_violation_history=history.individual_primal_history,
+        population_primal_violation_history=history.population_primal_history,
+        stationarity_residual_history=history.stationarity_history,
+        dual_violation_history=history.dual_history,
+        complementarity_residual_history=history.complementarity_history,
+        original_kkt_residual_history=history.original_kkt_history,
+        physical_constraint_residual_history=history.physical_history,
+        multiplier_history=history.multiplier_history,
+        best_response_validity_history=history.best_response_validity,
+        induced_law_validity_history=history.induced_law_validity,
+        law_consistency_history=history.law_consistency,
+        individual_evidence_validity_history=history.evidence_validity,
+        population_feasibility_history=history.population_feasibility,
+        dual_feasibility_history=history.dual_feasibility,
+        complementarity_validity_history=history.complementarity_validity,
+        kkt_validity_history=history.kkt_validity,
+        iteration_validity_history=history.iteration_validity,
+        acceptance_history=history.acceptance,
         iterations=jnp.asarray(iterations, dtype=jnp.int32),
         accepted_iterations=jnp.asarray(int(successful), dtype=jnp.int32),
         accepted_iteration=jnp.asarray(accepted_iteration, dtype=jnp.int32),
@@ -1334,25 +1439,33 @@ def solve_constrained_mean_field_game(
             else final_fixed_point.final_distance
         ),
         final_individual_primal_violation=_last(
-            individual_primal_history, final_index, dtype
+            history.individual_primal_history, final_index, dtype
         ),
         final_population_primal_violation=_last(
-            population_primal_history, final_index, dtype
+            history.population_primal_history, final_index, dtype
         ),
-        final_stationarity_residual=_last(stationarity_history, final_index, dtype),
-        final_dual_violation=_last(dual_history, final_index, dtype),
-        final_complementarity_residual=_last(complementarity_history, final_index, dtype),
-        final_original_kkt_residual=_last(original_kkt_history, final_index, dtype),
+        final_stationarity_residual=_last(
+            history.stationarity_history, final_index, dtype
+        ),
+        final_dual_violation=_last(history.dual_history, final_index, dtype),
+        final_complementarity_residual=_last(
+            history.complementarity_history, final_index, dtype
+        ),
+        final_original_kkt_residual=_last(
+            history.original_kkt_history, final_index, dtype
+        ),
         converged=jnp.asarray(successful),
         valid=jnp.asarray(successful),
         status=jnp.asarray(int(status), dtype=jnp.int32),
-        current_flow_ids=tuple(current_flow_ids),
-        induced_flow_ids=tuple(induced_flow_ids),
-        current_source_path_ids=tuple(current_source_ids),
-        induced_source_path_ids=tuple(induced_source_ids),
-        best_response_path_ids=tuple(response_path_ids),
-        individual_evidence_ids=tuple(evidence_ids),
-        aggregate_derivative_evidence_ids=tuple(aggregate_derivative_evidence_ids),
+        current_flow_ids=tuple(history.current_flow_ids),
+        induced_flow_ids=tuple(history.induced_flow_ids),
+        current_source_path_ids=tuple(history.current_source_ids),
+        induced_source_path_ids=tuple(history.induced_source_ids),
+        best_response_path_ids=tuple(history.response_path_ids),
+        individual_evidence_ids=tuple(history.evidence_ids),
+        aggregate_derivative_evidence_ids=tuple(
+            history.aggregate_derivative_evidence_ids
+        ),
         population_ids=problem.population_ids,
         constraint_ids=problem.constraint_layout.block_ids,
         individual_constraint_ids=problem.individual_constraint_ids,

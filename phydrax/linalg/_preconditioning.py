@@ -48,6 +48,7 @@ from ._preconditioner_properties import (
 from ._preconditioners import (
     _CostedPreconditioner,
     _fixed_linear_properties,
+    _inverse_problem_type,
     _prepared_action_cost,
     AbstractPreconditioner,
     BlockDiagonalPreconditioner,
@@ -1792,10 +1793,11 @@ class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
     ) -> PreconditionerProperties:
         from ._plans import plan as make_plan
         from ._policies import DenseLU
-        from ._problems import LinearSystem
 
         _validate_setup_operator(setup_operator)
-        inner_plan = make_plan(LinearSystem(setup_operator), self.policy)
+        inner_plan = make_plan(
+            _inverse_problem_type(self.policy)(setup_operator), self.policy
+        )
         precision = inner_plan.policy.precision
         coord_dtype = _coordinate_dtype(setup_operator.source)
         narrowed = precision is not None and any(
@@ -1852,12 +1854,13 @@ class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
         *,
         materialization: MaterializationPolicy | None = None,
     ) -> PlannedPreconditionerSetup:
-        from ._problems import LinearSystem
         from ._runtime import prepare_template
 
         _validate_setup_operator(setup_operator)
         effective_policy = self._effective_policy(materialization)
-        template = prepare_template(LinearSystem(setup_operator), effective_policy)
+        template = prepare_template(
+            _inverse_problem_type(effective_policy)(setup_operator), effective_policy
+        )
         candidate = template.plan.candidates[-1]
         storage_bytes = (
             candidate.factorization_bytes
@@ -1907,17 +1910,18 @@ class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
         materialization: MaterializationPolicy,
     ) -> LinearSolvePreconditioner:
         from ._binding import LinearSolveTemplate
-        from ._problems import LinearSystem
+        from ._plans import _policy_configuration
         from ._runtime import bind_numeric
 
         effective_policy = self._effective_policy(materialization)
         template = planned.construction_for(setup_operator.operator_id)
-        if (
-            not isinstance(template, LinearSolveTemplate)
-            or template.plan.policy.materialization != effective_policy.materialization
-        ):
+        if not isinstance(template, LinearSolveTemplate) or _policy_configuration(
+            template.plan.policy
+        ) != _policy_configuration(effective_policy):
             return self.prepare(setup_operator, materialization=materialization)
-        prepared = bind_numeric(template, LinearSystem(setup_operator))
+        prepared = bind_numeric(
+            template, _inverse_problem_type(effective_policy)(setup_operator)
+        )
         return LinearSolvePreconditioner(
             setup_operator,
             effective_policy,
@@ -1932,11 +1936,12 @@ class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
         *,
         materialization: MaterializationPolicy,
     ) -> LinearSolvePreconditioner:
-        from ._problems import LinearSystem
         from ._runtime import prepare as prepare_linear
 
         effective_policy = self._effective_policy(materialization)
-        prepared = prepare_linear(LinearSystem(setup_operator), effective_policy)
+        prepared = prepare_linear(
+            _inverse_problem_type(effective_policy)(setup_operator), effective_policy
+        )
         return LinearSolvePreconditioner(
             setup_operator,
             effective_policy,
@@ -1952,7 +1957,7 @@ class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
         *,
         materialization: MaterializationPolicy,
     ) -> LinearSolvePreconditioner:
-        from ._problems import LinearSystem
+        from ._plans import _policy_configuration
         from ._runtime import refresh as refresh_linear
 
         if not isinstance(preconditioner, LinearSolvePreconditioner):
@@ -1960,12 +1965,14 @@ class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
                 "LinearSolvePreconditionerBuilder refresh requires a LinearSolvePreconditioner."
             )
         effective_policy = self._effective_policy(materialization)
-        if (
-            preconditioner.prepared.plan.policy.materialization
-            != effective_policy.materialization
+        if _policy_configuration(preconditioner.policy) != _policy_configuration(
+            effective_policy
         ):
             return self.prepare(setup_operator, materialization=materialization)
-        refreshed = refresh_linear(preconditioner.prepared, LinearSystem(setup_operator))
+        refreshed = refresh_linear(
+            preconditioner.prepared,
+            _inverse_problem_type(effective_policy)(setup_operator),
+        )
         return LinearSolvePreconditioner(
             setup_operator,
             preconditioner.policy,
@@ -2031,24 +2038,25 @@ class LinearSolvePreconditionerBuilder(AbstractPreconditionerBuilder):
         materialization: MaterializationPolicy,
     ) -> LinearSolvePreconditioner:
         from ._binding import LinearSolveTemplate
-        from ._problems import LinearSystem
+        from ._plans import _policy_configuration
         from ._runtime import bind_numeric
 
         low_name = jnp.dtype(compute_dtype).name
         effective_policy = self._effective_policy(materialization)
         lowered = lower_operator(setup_operator, low_name)
         template = planned.construction_for(f"{setup_operator.operator_id}:{low_name}")
-        if (
-            not isinstance(template, LinearSolveTemplate)
-            or template.plan.policy.materialization != effective_policy.materialization
-        ):
+        if not isinstance(template, LinearSolveTemplate) or _policy_configuration(
+            template.plan.policy
+        ) != _policy_configuration(effective_policy):
             return self.prepare_lowered(
                 setup_operator,
                 compute_dtype=low_name,
                 materialization=materialization,
                 previous=None,
             )
-        prepared = bind_numeric(template, LinearSystem(lowered))
+        prepared = bind_numeric(
+            template, _inverse_problem_type(effective_policy)(lowered)
+        )
         return LinearSolvePreconditioner(
             lowered,
             effective_policy,

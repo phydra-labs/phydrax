@@ -175,7 +175,8 @@ def _solve_prepared(pairing: OperatorPairing, rhs: PyTree[Array], /) -> PyTree[A
     from ._runtime import solve
 
     prepared = pairing.prepared_inverse
-    assert prepared is not None
+    if prepared is None:
+        raise RuntimeError("Riesz inverse route has no prepared solve.")
 
     def prepared_solve(_: Any, right: PyTree[Array], /) -> PyTree[Array]:
         result = solve(prepared, right)
@@ -186,7 +187,11 @@ def _solve_prepared(pairing: OperatorPairing, rhs: PyTree[Array], /) -> PyTree[A
         )
 
     def transposed_solve(_: Any, right: PyTree[Array], /) -> PyTree[Array]:
-        return jax.tree.map(jnp.conj, prepared_solve(None, jax.tree.map(jnp.conj, right)))
+        # A is self-adjoint in the base pairing M, not necessarily in coordinates:
+        # A⁻ᵀ = conj(M A⁻¹ M⁻¹). JAX requests the coordinate transpose here.
+        space = pairing.operator.source
+        lifted = space.inverse_riesz(jax.tree.map(jnp.conj, right))
+        return jax.tree.map(jnp.conj, space.riesz(prepared_solve(None, lifted)))
 
     return jax.lax.custom_linear_solve(
         pairing.operator.mv,

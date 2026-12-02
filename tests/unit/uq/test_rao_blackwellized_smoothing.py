@@ -1,3 +1,4 @@
+from math import exp
 from typing import Any
 
 import jax
@@ -220,7 +221,7 @@ def _correlated_nonlinear_problem(*, normalized: Any = True) -> Any:
     )
 
 
-def test_rao_blackwellized_smoothing_scenario_1() -> None:
+def test_constant_mode_smoothing_matches_rts_on_ragged_histories() -> None:
     rb_problem, kalman_problem = _constant_mode_problems()
     filtered = phx.uq.rao_blackwellized_particle_filter(
         jr.key(1), rb_problem, num_particles=4, resampling_policy="never"
@@ -268,6 +269,9 @@ def test_rao_blackwellized_smoothing_scenario_1() -> None:
         == 0
     )
     assert jnp.all(result.successful)
+
+
+def test_initial_mode_transition_preserves_conditional_rts_moments() -> None:
     rb_problem, linear_problem = _initial_mode_dependent_problems()
     filtered = phx.uq.rao_blackwellized_particle_filter(
         jr.key(3), rb_problem, num_particles=4, resampling_policy="never"
@@ -288,12 +292,12 @@ def test_rao_blackwellized_smoothing_scenario_1() -> None:
         result.linear_covariances,
         jnp.broadcast_to(expected.covariances, result.linear_covariances.shape),
     )
+
+
+def test_backward_path_prefix_is_independent_of_requested_sample_count() -> None:
     problem, _ = _constant_mode_problems()
     never = phx.uq.rao_blackwellized_particle_filter(
         jr.key(5), problem, num_particles=4, resampling_policy="never"
-    )
-    always = phx.uq.rao_blackwellized_particle_filter(
-        jr.key(5), problem, num_particles=4, resampling_policy="always"
     )
     short = phx.uq.rao_blackwellized_backward_simulation(
         jr.key(6), never, sample_shape=(3,)
@@ -301,17 +305,30 @@ def test_rao_blackwellized_smoothing_scenario_1() -> None:
     long = phx.uq.rao_blackwellized_backward_simulation(
         jr.key(6), never, sample_shape=(5,)
     )
-    smoothed_always = phx.uq.rao_blackwellized_particle_smoother(
-        jr.key(7), always, sample_shape=(2,)
-    )
 
     assert jnp.allclose(short.nonlinear_paths, long.nonlinear_paths[:3], equal_nan=True)
     assert jnp.array_equal(short.particle_indices, long.particle_indices[:3])
     assert jnp.all(short.valid)
-    assert jnp.all(smoothed_always.successful)
-    assert jnp.all(
-        jax.lax.stop_gradient(short.particle_indices) == short.particle_indices
+
+
+def test_always_resampled_smoother_uses_matched_particle_moments() -> None:
+    problem, linear = _constant_mode_problems()
+    always = phx.uq.rao_blackwellized_particle_filter(
+        jr.key(5), problem, num_particles=4, resampling_policy="always"
     )
+    smoothed = phx.uq.rao_blackwellized_particle_smoother(
+        jr.key(7), always, sample_shape=(2,)
+    )
+    expected = phx.uq.rts_smoother(phx.uq.kalman_filter(linear), method="sequential")
+    mask = problem.observations.step_valid[None, ..., None]
+    assert jnp.all(smoothed.successful)
+    assert jnp.allclose(
+        jnp.where(mask, smoothed.linear_means, 0.0),
+        jnp.where(mask, expected.means[None, ...], 0.0),
+    )
+
+
+def test_backward_path_law_uses_correlated_nonlinear_transition_density() -> None:
     problem = _correlated_nonlinear_problem()
     filtered = phx.uq.rao_blackwellized_particle_filter(
         jr.key(8), problem, num_particles=4, resampling_policy="never"
@@ -366,6 +383,9 @@ def test_rao_blackwellized_smoothing_scenario_1() -> None:
     assert separations[terminal] > 0.15
     assert full_error < diagonal_error
     assert jnp.max(jnp.abs(empirical - full_probability)) < 0.1
+
+
+def test_backward_simulation_refuses_transition_without_normalized_density() -> None:
     filtered = phx.uq.rao_blackwellized_particle_filter(
         jr.key(10),
         _correlated_nonlinear_problem(normalized=False),
@@ -375,3 +395,46 @@ def test_rao_blackwellized_smoothing_scenario_1() -> None:
 
     with pytest.raises(ValueError, match="normalized nonlinear transition"):
         phx.uq.rao_blackwellized_backward_simulation(jr.key(11), filtered)
+
+
+@pytest.mark.parametrize(
+    "delayed", [False, True], ids=["next-observation", "masked-next-informative-suffix"]
+)
+def test_marginalized_predecessor_probabilities(delayed: bool) -> None:
+    from phydrax.uq._backward_gaussian import append_rows, GaussianRows, pullback_message
+    from phydrax.uq._rao_blackwellized_smoothing import _backward_weights, _Bank
+
+    problem, _ = _constant_mode_problems()
+    # Both particles have the same nonlinear transition law. Only their
+    # linear conditional means distinguish them. The observed marginal has
+    # variance 0.3 (filter) + 0.1 (transition) + 0.6 (measurement).
+    bank = _Bank(
+        jnp.zeros((2, 1)),
+        jnp.asarray([[-2.0], [2.0]]),
+        jnp.full((2, 1, 1), 0.3),
+        jnp.full(2, -jnp.log(2.0)),
+    )
+    neutral = GaussianRows(jnp.zeros((1, 1)), jnp.zeros(1), jnp.ones(1))
+    data = GaussianRows(jnp.ones((1, 1)), jnp.asarray([2.0]), jnp.asarray([0.6]))
+    if delayed:
+        # Later datum, identity noiseless dynamics. Intermediate observation masked.
+        suffix, ok = pullback_message(
+            append_rows(data, neutral), jnp.eye(1), jnp.zeros(1), jnp.zeros((1, 1))
+        )
+        assert bool(ok)
+        rows = append_rows(neutral, suffix)
+    else:
+        rows = append_rows(data, neutral)
+    normalized, ok = _backward_weights(
+        problem.model,
+        bank,
+        jnp.zeros(1),
+        jnp.asarray(0.0),
+        jnp.asarray(1.0),
+        problem.step_context(0, 0),
+        rows,
+    )
+    assert bool(ok)
+    assert float(jnp.exp(normalized[1])) == pytest.approx(
+        1.0 / (1.0 + exp(-8.0)), abs=1e-12
+    )

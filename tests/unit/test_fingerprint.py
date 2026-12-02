@@ -439,6 +439,17 @@ def test_numeric_array_fingerprint_frames_endianness_dtype_shape_and_content() -
         numeric_array_fingerprint(np.asarray(["x"]))
 
 
+@pytest.mark.parametrize("dtype", [">i8", ">f8", ">c16", ">U2", ">M8[ns]"])
+def test_normalized_digest_preserves_strided_endian_payload(dtype: str) -> None:
+    values = np.arange(18000).astype(dtype).reshape(90, 200).T[::-1]
+    expected = np.asarray(values, dtype=values.dtype.newbyteorder("<"), order="C")
+    assert compact_array_tree_fingerprint((values,)) == compact_array_tree_fingerprint(
+        (expected,)
+    )
+    if values.dtype.kind in "ifc":
+        assert numeric_array_fingerprint(values) == numeric_array_fingerprint(expected)
+
+
 @pytest.mark.parametrize(("dtype", "maximum"), [(np.longdouble, 8), (np.clongdouble, 16)])
 def test_numeric_array_fingerprint_rejects_extended_float_formats(
     dtype: type[np.generic], maximum: int

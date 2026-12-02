@@ -21,7 +21,7 @@ pytestmark = [pytest.mark.strict_jax, pytest.mark.filterwarnings("error")]
 _MATERIALIZATION = la.MaterializationPolicy(max_entries=100_000, max_bytes=1_000_000)
 
 
-def test_operator_contracts_scenario_1() -> None:
+def test_operator_actions_match_independent_dense_references() -> None:
     for case in operator_cases():
         operator = case.build()
         np.testing.assert_allclose(
@@ -52,7 +52,9 @@ def test_operator_contracts_scenario_1() -> None:
             atol=1e-12,
             err_msg=case.case_id,
         )
-        assert operator.capabilities.diagonal_assembly is case.supports_diagonal
+        assert operator.capabilities.diagonal_assembly is case.supports_diagonal, (
+            case.case_id
+        )
         np.testing.assert_allclose(
             jax.jit(la.assemble_diagonal)(operator),
             jnp.diag(case.matrix),
@@ -74,6 +76,9 @@ def test_operator_contracts_scenario_1() -> None:
             rtol=1e-12,
             atol=1e-12,
         )
+
+
+def test_weighted_hilbert_adjoint_differs_from_coordinate_transpose() -> None:
     source_weights = jnp.asarray([2.0, 5.0], dtype=jnp.float64)
     target_weights = jnp.asarray([3.0, 7.0], dtype=jnp.float64)
     source = la.ArraySpace(
@@ -134,6 +139,9 @@ def test_operator_contracts_scenario_1() -> None:
         rtol=1e-12,
         atol=1e-12,
     )
+
+
+def test_dual_transpose_reverses_composition_and_is_involutive() -> None:
     source = la.ArraySpace((2,), dtype=jnp.float64, space_id="composition-source")
     middle = la.ArraySpace((3,), dtype=jnp.float64, space_id="composition-middle")
     target = la.ArraySpace((2,), dtype=jnp.float64, space_id="composition-target")
@@ -158,6 +166,8 @@ def test_operator_contracts_scenario_1() -> None:
     np.testing.assert_allclose(dual_identity.mv(source_covector), source_covector)
     assert la.dual_transpose(dual_identity) is identity
 
+
+def test_mass_and_inverse_mass_compose_across_primal_and_dual_spaces() -> None:
     weights = jnp.asarray([2.0, 3.0, 5.0], dtype=jnp.float64)
     primal_space = la.ArraySpace(
         (3,),
@@ -183,6 +193,8 @@ def test_operator_contracts_scenario_1() -> None:
     np.testing.assert_allclose((inverse_mass @ mass).mv(vector), vector)
     np.testing.assert_allclose((mass @ inverse_mass).mv(covector3), covector3)
 
+
+def test_pytree_dual_validates_and_pairs_structured_covectors() -> None:
     tree_space = la.PyTreeSpace(
         {
             "first": jnp.zeros((2,), dtype=jnp.float64),

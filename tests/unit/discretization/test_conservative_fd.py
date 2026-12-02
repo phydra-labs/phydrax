@@ -28,7 +28,7 @@ def _dirichlet_boundaries() -> Any:
     return {"x": ("dirichlet", "dirichlet")}
 
 
-def test_conservative_fd_scenario_1() -> None:
+def test_harmonic_face_interpolation_preserves_discontinuous_material_flux() -> None:
     grid = _cell_grid(64)
     x = grid.axes[0].nodes
     coefficient = jnp.where(x < 0.5, 1.0, 10.0)
@@ -53,6 +53,9 @@ def test_conservative_fd_scenario_1() -> None:
 
     np.testing.assert_allclose(action, 0.0, rtol=0.0, atol=3e-11)
     np.testing.assert_allclose(face_flux, flux, rtol=2e-12, atol=2e-12)
+
+
+def test_neumann_diffusion_is_globally_conservative_and_has_weighted_adjoint() -> None:
     grid = _cell_grid(47)
     x = grid.axes[0].nodes
     coefficient = 1.0 + x**2
@@ -73,6 +76,9 @@ def test_conservative_fd_scenario_1() -> None:
         atol=2e-11,
     )
     np.testing.assert_allclose(left, right, rtol=2e-10, atol=2e-10)
+
+
+def test_full_anisotropic_tensor_diffusion_preserves_conservative_flux_balance() -> None:
     grid = phx.discretization.TensorGridPlan(
         (
             phx.discretization.UniformCellAxisSpec(24),
@@ -142,7 +148,7 @@ def test_anisotropic_tensor_diffusion_is_linear_with_an_exact_transpose() -> Non
     )
 
 
-def test_conservative_fd_scenario_2() -> None:
+def test_periodic_conservative_and_skew_advection_preserve_mass_and_energy() -> None:
     grid = _cell_grid(96, periodic=True)
     velocity = (jnp.ones(grid.faces("x").shape),)
     x = grid.axes[0].nodes
@@ -174,6 +180,9 @@ def test_conservative_fd_scenario_2() -> None:
         atol=2e-12,
     )
     assert conservative.plan.plan_id != skew.plan.plan_id
+
+
+def test_native_compiler_preserves_conservative_diffusion_expression_form() -> None:
     grid = _cell_grid(32)
     u = phx.equations.PDEExpression.field("u")
     coefficient_expression = phx.equations.PDEExpression.parameter("a")
@@ -204,6 +213,9 @@ def test_conservative_fd_scenario_2() -> None:
         rtol=2e-12,
         atol=2e-12,
     )
+
+
+def test_native_compiler_preserves_conservative_advection_expression_form() -> None:
     grid = _cell_grid(48)
     u = phx.equations.PDEExpression.field("u")
     velocity_expression = phx.equations.PDEExpression.parameter("velocity")

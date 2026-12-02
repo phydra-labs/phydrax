@@ -25,7 +25,7 @@ class _ZeroNormalGeometry:
         return jnp.zeros_like(coordinates)
 
 
-def test_mpm_contact_scenario_1() -> None:
+def test_rigid_contact_rejects_required_zero_normals() -> None:
     plan = phx.discretization.RigidMPMContactPlan(
         _ZeroNormalGeometry(),
         phx.discretization.SharpCoulombMPMFrictionPlan(0.0),
@@ -40,6 +40,9 @@ def test_mpm_contact_scenario_1() -> None:
     )
     assert not bool(result.successful)
     assert not bool(result.active_mask[0])
+
+
+def test_sharp_rigid_contact_projects_normal_and_coulomb_impulse() -> None:
     geometry = phx.geometry.Circle((0.0, 0.0), 0.5).compile()
     plan = phx.discretization.RigidMPMContactPlan(
         geometry,
@@ -60,6 +63,9 @@ def test_mpm_contact_scenario_1() -> None:
     assert tangential_impulse <= 0.25 * normal_impulse + 1e-12
     assert result.dissipation >= 0.0
     assert result.work <= 0.0
+
+
+def test_contact_and_prescribed_velocity_overlap_rejects_compilation() -> None:
     grid = phx.discretization.TensorGridPlan(
         tuple(phx.discretization.UniformAxisSpec(9) for _ in range(2)),
         axis_names=("x", "y"),

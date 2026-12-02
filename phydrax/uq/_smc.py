@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -13,6 +14,7 @@ import blackjax
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+from blackjax.smc.tempered import TemperedSMCState
 import jax.random as jr
 from blackjax.smc import adaptive_tempered, resampling
 from jax import Array
@@ -288,6 +290,87 @@ def sample_tempered_smc(
     }
     started = time.perf_counter()
 
+    progress = _prepare_tempered_smc_run(
+        resume_from,
+        destination,
+        compatibility,
+        started,
+        problem,
+        prior_key,
+        particles_count,
+        prior_position_sampler,
+        tempering_steps,
+    )
+    _advance_tempering(
+        progress,
+        kernel,
+        mcmc_parameters,
+        transition_key,
+        tempering_steps,
+        destination,
+        compatibility,
+        started,
+    )
+
+    if float(progress.state.tempering_param) < 1.0 - 1e-7:
+        raise RuntimeError(
+            f"Tempered SMC did not reach unit temperature within {tempering_steps} steps."
+        )
+    final_indices = resampler(
+        final_resampling_key,
+        progress.state.weights,
+        particles_count,
+    )
+    unconstrained_samples = jax.tree_util.tree_map(
+        lambda value: value[final_indices],
+        progress.state.particles,
+    )
+    samples = problem.parameter_space.constrain(unconstrained_samples)
+    lineage = progress.lineage[final_indices]
+    jax.block_until_ready(jax.tree_util.tree_leaves(samples)[0])
+    duration = progress.previous_duration + time.perf_counter() - started
+    return TemperedSMCResult(
+        problem=problem,
+        state=progress.state,
+        samples=samples,
+        unconstrained_samples=unconstrained_samples,
+        final_weights=jnp.full_like(progress.state.weights, 1.0 / particles_count),
+        temperatures=progress.temperatures,
+        effective_sample_sizes=progress.effective_sample_sizes,
+        acceptance_rates=progress.acceptance_rates,
+        divergence_rates=progress.divergence_rates,
+        log_evidence=jnp.sum(progress.log_evidence_terms),
+        root_key=root_key,
+        duration_seconds=duration,
+        num_unique_initial_particles=jnp.unique(lineage).size,
+        resampling_method=resampling_method,
+    )
+
+
+@dataclass(slots=True)
+class _TemperedSMCRunState:
+    completed: int
+    state: TemperedSMCState
+    lineage: Array
+    temperatures: Array
+    effective_sample_sizes: Array
+    acceptance_rates: Array
+    divergence_rates: Array
+    log_evidence_terms: Array
+    previous_duration: float
+
+
+def _prepare_tempered_smc_run(
+    resume_from: str | Path | None,
+    destination: Path | None,
+    compatibility: Mapping[str, Any] | None,
+    started: float,
+    problem: PosteriorProblem,
+    prior_key: Array,
+    particles_count: int,
+    prior_position_sampler: Callable[[Array, int], PyTree[Array]] | None,
+    tempering_steps: int,
+) -> _TemperedSMCRunState:
     if resume_from is None:
         if prior_position_sampler is None:
             initial_particles = problem.parameter_space.sample_prior(
@@ -306,127 +389,107 @@ def sample_tempered_smc(
         log_evidence_terms = jnp.empty((0,))
         lineage = jnp.arange(particles_count)
         previous_duration = 0.0
-        if destination is not None and compatibility is not None:
-            _write_smc_checkpoint(
-                destination,
-                compatibility=compatibility,
-                completed=completed,
-                state=state,
-                lineage=lineage,
-                temperatures=temperatures,
-                effective_sample_sizes=effective_sample_sizes,
-                acceptance_rates=acceptance_rates,
-                divergence_rates=divergence_rates,
-                log_evidence_terms=log_evidence_terms,
-                duration_seconds=time.perf_counter() - started,
-            )
+        progress = _TemperedSMCRunState(
+            completed=completed,
+            state=state,
+            lineage=lineage,
+            temperatures=temperatures,
+            effective_sample_sizes=effective_sample_sizes,
+            acceptance_rates=acceptance_rates,
+            divergence_rates=divergence_rates,
+            log_evidence_terms=log_evidence_terms,
+            previous_duration=previous_duration,
+        )
+        _publish_tempered_smc_checkpoint(destination, compatibility, progress, started)
     else:
         if compatibility is None:
             raise RuntimeError("Tempered SMC resume compatibility was not initialized.")
-        (
-            completed,
-            state,
-            lineage,
-            temperatures,
-            effective_sample_sizes,
-            acceptance_rates,
-            divergence_rates,
-            log_evidence_terms,
-            previous_duration,
-        ) = _read_smc_checkpoint(
+        progress = _read_smc_checkpoint(
             Path(resume_from),
             compatibility=compatibility,
             problem=problem,
             particles_count=particles_count,
         )
-        if completed > tempering_steps:
+        if progress.completed > tempering_steps:
             raise ValueError(
                 "max_tempering_steps cannot be smaller than completed stages."
             )
+    return progress
 
-    for step in range(completed, tempering_steps):
-        if float(state.tempering_param) >= 1.0 - 1e-7:
+
+def _publish_tempered_smc_checkpoint(
+    destination: Path | None,
+    compatibility: Mapping[str, Any] | None,
+    progress: _TemperedSMCRunState,
+    started: float,
+) -> None:
+    if destination is not None and compatibility is not None:
+        _write_smc_checkpoint(
+            destination,
+            compatibility=compatibility,
+            completed=progress.completed,
+            state=progress.state,
+            lineage=progress.lineage,
+            temperatures=progress.temperatures,
+            effective_sample_sizes=progress.effective_sample_sizes,
+            acceptance_rates=progress.acceptance_rates,
+            divergence_rates=progress.divergence_rates,
+            log_evidence_terms=progress.log_evidence_terms,
+            duration_seconds=(progress.previous_duration + time.perf_counter() - started),
+        )
+
+
+def _advance_tempering(
+    progress: _TemperedSMCRunState,
+    kernel: Callable[
+        [Array, TemperedSMCState, dict[str, Array]], tuple[TemperedSMCState, Any]
+    ],
+    mcmc_parameters: dict[str, Array],
+    transition_key: Array,
+    tempering_steps: int,
+    destination: Path | None,
+    compatibility: Mapping[str, Any] | None,
+    started: float,
+) -> None:
+    for step in range(progress.completed, tempering_steps):
+        if float(progress.state.tempering_param) >= 1.0 - 1e-7:
             break
         step_key = jr.fold_in(transition_key, step)
-        state, info = kernel(step_key, state, mcmc_parameters)
-        jax.block_until_ready(state.tempering_param)
-        temperatures = jnp.concatenate(
-            (temperatures, jnp.asarray(state.tempering_param).reshape(1))
-        )
-        effective_sample_sizes = jnp.concatenate(
+        progress.state, info = kernel(step_key, progress.state, mcmc_parameters)
+        jax.block_until_ready(progress.state.tempering_param)
+        progress.temperatures = jnp.concatenate(
             (
-                effective_sample_sizes,
-                (1.0 / jnp.sum(state.weights**2)).reshape(1),
+                progress.temperatures,
+                jnp.asarray(progress.state.tempering_param).reshape(1),
             )
         )
-        acceptance_rates = jnp.concatenate(
+        progress.effective_sample_sizes = jnp.concatenate(
             (
-                acceptance_rates,
+                progress.effective_sample_sizes,
+                (1.0 / jnp.sum(progress.state.weights**2)).reshape(1),
+            )
+        )
+        progress.acceptance_rates = jnp.concatenate(
+            (
+                progress.acceptance_rates,
                 jnp.mean(info.update_info.acceptance_rate).reshape(1),
             )
         )
-        divergence_rates = jnp.concatenate(
+        progress.divergence_rates = jnp.concatenate(
             (
-                divergence_rates,
+                progress.divergence_rates,
                 jnp.mean(info.update_info.is_divergent).reshape(1),
             )
         )
-        log_evidence_terms = jnp.concatenate(
+        progress.log_evidence_terms = jnp.concatenate(
             (
-                log_evidence_terms,
+                progress.log_evidence_terms,
                 jnp.asarray(info.log_likelihood_increment).reshape(1),
             )
         )
-        lineage = lineage[info.ancestors]
-        completed = step + 1
-        if destination is not None and compatibility is not None:
-            _write_smc_checkpoint(
-                destination,
-                compatibility=compatibility,
-                completed=completed,
-                state=state,
-                lineage=lineage,
-                temperatures=temperatures,
-                effective_sample_sizes=effective_sample_sizes,
-                acceptance_rates=acceptance_rates,
-                divergence_rates=divergence_rates,
-                log_evidence_terms=log_evidence_terms,
-                duration_seconds=(previous_duration + time.perf_counter() - started),
-            )
-
-    if float(state.tempering_param) < 1.0 - 1e-7:
-        raise RuntimeError(
-            f"Tempered SMC did not reach unit temperature within {tempering_steps} steps."
-        )
-    final_indices = resampler(
-        final_resampling_key,
-        state.weights,
-        particles_count,
-    )
-    unconstrained_samples = jax.tree_util.tree_map(
-        lambda value: value[final_indices],
-        state.particles,
-    )
-    samples = problem.parameter_space.constrain(unconstrained_samples)
-    lineage = lineage[final_indices]
-    jax.block_until_ready(jax.tree_util.tree_leaves(samples)[0])
-    duration = previous_duration + time.perf_counter() - started
-    return TemperedSMCResult(
-        problem=problem,
-        state=state,
-        samples=samples,
-        unconstrained_samples=unconstrained_samples,
-        final_weights=jnp.full_like(state.weights, 1.0 / particles_count),
-        temperatures=temperatures,
-        effective_sample_sizes=effective_sample_sizes,
-        acceptance_rates=acceptance_rates,
-        divergence_rates=divergence_rates,
-        log_evidence=jnp.sum(log_evidence_terms),
-        root_key=root_key,
-        duration_seconds=duration,
-        num_unique_initial_particles=jnp.unique(lineage).size,
-        resampling_method=resampling_method,
-    )
+        progress.lineage = progress.lineage[info.ancestors]
+        progress.completed = step + 1
+        _publish_tempered_smc_checkpoint(destination, compatibility, progress, started)
 
 
 def _write_smc_checkpoint(
@@ -471,7 +534,7 @@ def _read_smc_checkpoint(
     compatibility: Mapping[str, Any],
     problem: PosteriorProblem,
     particles_count: int,
-) -> tuple[int, Any, Array, Array, Array, Array, Array, Array, float]:
+) -> _TemperedSMCRunState:
     checkpoint_state, arrays = read_checkpoint_archive(
         source,
         kind="tempered_smc",
@@ -509,7 +572,7 @@ def _read_smc_checkpoint(
     log_evidence_terms = _smc_checkpoint_array(
         arrays, "log_evidence_terms", shape=(completed,)
     )
-    return (
+    return _TemperedSMCRunState(
         completed,
         state,
         lineage,

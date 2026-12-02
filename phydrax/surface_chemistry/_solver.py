@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -120,7 +121,7 @@ class SegmentedCatalyticReactor:
     def solve(
         self, inlet_species_molar_flow_mol_s: ArrayLike, inlet_temperature_k: float, /
     ) -> CatalyticReactorResult:
-        flow = jnp.asarray(inlet_species_molar_flow_mol_s)
+        flow = jnp.asarray(inlet_species_molar_flow_mol_s, dtype=self.stoichiometry.dtype)
         species_count = self.stoichiometry.shape[1]
         if flow.shape != (species_count,):
             raise ValueError("Catalyst inlet species flows are invalid.")
@@ -137,10 +138,13 @@ class SegmentedCatalyticReactor:
         )
         initial = flow
         successful = jnp.asarray(True)
-        flow_profile = [flow]
-        temperature_profile = [temperature]
-        extent_profile = []
-        for segment in range(self.catalyst_area_m2.size):
+        initial_temperature = temperature
+        type Carry = tuple[Array, Array, Array]
+
+        def advance(
+            carry: Carry, segment: Array
+        ) -> tuple[Carry, tuple[Array, Array, Array]]:
+            flow, temperature, successful = carry
             concentration = flow / self.volumetric_flow_m3_s
             rates = self.rate_constants_mol_m2_s[segment] * jnp.prod(
                 jnp.where(
@@ -175,15 +179,20 @@ class SegmentedCatalyticReactor:
                 & (candidate_temperature > 0)
             )
             successful = successful & segment_valid
-            flow = jnp.where(segment_valid, candidate_flow, flow)
-            temperature = jnp.where(segment_valid, candidate_temperature, temperature)
-            extent = jnp.where(segment_valid, extent, jnp.zeros_like(extent))
-            flow_profile.append(flow)
-            temperature_profile.append(temperature)
-            extent_profile.append(extent)
-        flows = jnp.stack(flow_profile)
-        temperatures = jnp.stack(temperature_profile)
-        extents = jnp.stack(extent_profile)
+            flow = jnp.where(successful, candidate_flow, flow)
+            temperature = jnp.where(successful, candidate_temperature, temperature)
+            extent = jnp.where(successful, extent, jnp.zeros_like(extent))
+            return (flow, temperature, successful), (flow, temperature, extent)
+
+        (flow, temperature, successful), (flow_tail, temperature_tail, extents) = (
+            jax.lax.scan(
+                advance,
+                (flow, temperature, successful),
+                jnp.arange(self.catalyst_area_m2.size, dtype=jnp.int32),
+            )
+        )
+        flows = jnp.concatenate((initial[None, :], flow_tail))
+        temperatures = jnp.concatenate((initial_temperature[None], temperature_tail))
         conservation_residual = self.conservation_matrix @ (flow - initial)
         minimum = jnp.min(flows)
         successful = (

@@ -56,7 +56,7 @@ def test_mesh_region_geometry_preserves_measure_bounds_membership_and_compiled_s
     assert field[2] == pytest.approx(0.0)
 
 
-def test_from_cad_3d_scenario_1() -> None:
+def test_cad_region_requires_watertight_source() -> None:
     open_mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
     open_mesh.update_faces(np.arange(open_mesh.faces.shape[0]) != 0)
     open_mesh.remove_unreferenced_vertices()
@@ -68,6 +68,8 @@ def test_from_cad_3d_scenario_1() -> None:
             ).compile()
         )
 
+
+def test_cad_region_refuses_nonfinite_source_vertices() -> None:
     nonfinite_mesh = trimesh.creation.box(extents=(1.0, 1.0, 1.0))
     vertices = np.asarray(nonfinite_mesh.vertices).copy()
     vertices[0, 0] = np.nan
@@ -78,6 +80,9 @@ def test_from_cad_3d_scenario_1() -> None:
                 recenter=False,
             ).compile()
         )
+
+
+def test_boundary_factor_is_scale_covariant_with_unit_face_gradient() -> None:
     scales = (1e-7, 1.0)
     normalized_points = jnp.array(
         [

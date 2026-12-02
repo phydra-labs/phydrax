@@ -12,7 +12,7 @@ from tests._support.atomistic_dynamics_fixtures import atomistic_system, prepare
 from tests._support.atomistic_sampling_fixtures import nve_table, start, zero_field
 
 
-def test_atomistic_free_energy_bridge_scenario_1() -> None:
+def test_alchemical_cross_evaluation_bridge_preserves_exact_evidence() -> None:
     evaluation = phx.atomistic.AlchemicalReducedPotentialEvaluation(
         values=jnp.asarray([[0.0, 0.1, 0.2, 0.3], [0.4, 0.5, 0.6, 0.7]]),
         energies=jnp.asarray([[0.0, 0.1, 0.2, 0.3], [0.4, 0.5, 0.6, 0.7]]),
@@ -85,6 +85,9 @@ def test_atomistic_free_energy_bridge_scenario_1() -> None:
             run_id="cross-evaluation-run",
             unit_id="1",
         )
+
+
+def test_switching_bridge_builds_forward_and_bidirectional_estimator_inputs() -> None:
     forward = _switching_dataset("forward")
     paired = _switching_dataset("both")
     reverse = _switching_dataset("reverse")
@@ -106,6 +109,9 @@ def test_atomistic_free_energy_bridge_scenario_1() -> None:
         [0.0, -1.25],
         atol=1.0e-12,
     )
+
+
+def test_multistate_segment_bridge_rejects_mismatched_bias_ids() -> None:
     # Equal caller labels cannot stand in for the record's own bias identity.
     with pytest.raises(ValueError, match="bias_ids"):
         phx.uq.reduced_work_dataset_from_alchemical_switching(

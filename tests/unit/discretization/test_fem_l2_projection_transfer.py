@@ -128,12 +128,15 @@ def planar() -> Any:
     return source, target, transfer
 
 
-def test_fem_l2_projection_transfer_scenario_1() -> None:
+def test_projection_onto_the_same_space_is_the_identity() -> None:
     mesh = _triangles(4, perturb=0.25, seed=3)
     space = _space(mesh, "triangle", 2)
     transfer = _transfer(space, space, _refinement(mesh, mesh))
     values = jnp.asarray(_smooth(_dofs(space)))
     np.testing.assert_allclose(transfer.apply(values), values, atol=1e-12)
+
+
+def test_linear_source_is_reproduced_by_a_higher_degree_target() -> None:
     source_mesh = _triangles(5, perturb=0.3, seed=4)
     target_mesh = _triangles(3, perturb=0.3, seed=5)
     source = _space(source_mesh, "triangle")
@@ -142,6 +145,9 @@ def test_fem_l2_projection_transfer_scenario_1() -> None:
     linear = lambda x: 1.0 + x[:, 0] - 0.25 * x[:, 1]
     projected = transfer.apply(jnp.asarray(linear(_dofs(source))))
     np.testing.assert_allclose(projected, linear(_dofs(target)), atol=1e-12)
+
+
+def test_one_prepared_target_serves_every_source_and_payload_block() -> None:
     target_mesh = _triangles(4, perturb=0.3, seed=10)
     target = _space(target_mesh, "triangle")
     prepared = phx.discretization.prepare_l2_projection_target(target, field_name="u")
@@ -259,7 +265,7 @@ def test_projection_reports_its_target_mass_solve_evidence(planar: Any) -> None:
         )
 
 
-def test_fem_l2_projection_transfer_scenario_2() -> None:
+def test_refreshed_target_matches_a_cold_preparation_of_the_moved_geometry() -> None:
     source_mesh = _triangles(6, perturb=0.3, seed=13)
     target_mesh = _triangles(4, perturb=0.3, seed=14)
     moved_mesh = _triangles(4, perturb=0.3, seed=15)
@@ -296,6 +302,9 @@ def test_fem_l2_projection_transfer_scenario_2() -> None:
         phx.discretization.prepare_l2_projection_transfer(
             source, refreshed, _refinement(source_mesh, target_mesh), field_name="u"
         )
+
+
+def test_refresh_rejects_a_changed_target_structure() -> None:
     mesh = _triangles(3, perturb=0.2, seed=16)
     prepared = phx.discretization.prepare_l2_projection_target(
         _space(mesh, "triangle"), field_name="u"
@@ -307,6 +316,9 @@ def test_fem_l2_projection_transfer_scenario_2() -> None:
         refresh(prepared, _space(_triangles(4, perturb=0.2, seed=16), "triangle"))
     with pytest.raises(TypeError, match="PreparedL2ProjectionTarget"):
         refresh(_space(mesh, "triangle"), _space(mesh, "triangle"))
+
+
+def test_target_coverage_preserves_constants_without_claiming_conservation() -> None:
     source_mesh = _triangles(6)
     target_mesh = _triangles(3, lower=0.25, upper=0.75)
     source = _space(source_mesh, "triangle")
@@ -326,7 +338,7 @@ def test_fem_l2_projection_transfer_scenario_2() -> None:
     )
 
 
-def test_fem_l2_projection_transfer_scenario_3() -> None:
+def test_tetrahedral_projection_reproduces_linears_and_conserves() -> None:
     source_mesh, target_mesh = _tetrahedra(3), _tetrahedra(2)
     source = _space(source_mesh, "tetrahedron")
     target = _space(target_mesh, "tetrahedron")
@@ -360,6 +372,9 @@ def test_fem_l2_projection_transfer_scenario_3() -> None:
         jnp.vdot(values, transfer.pullback(dual)),
         rtol=1e-12,
     )
+
+
+def test_invalid_refinements_and_elements_are_rejected() -> None:
     first, second, third = (
         _triangles(3),
         _triangles(2, perturb=0.2, seed=7),

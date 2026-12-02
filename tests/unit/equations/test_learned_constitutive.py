@@ -108,7 +108,7 @@ def _parameter_leaves(tree: Any) -> Any:
     return jax.tree_util.tree_leaves(parameters)
 
 
-def test_learned_constitutive_scenario_1() -> None:
+def test_integration_plan_trains_only_the_learned_law() -> None:
     fixed = phx.equations.ConstitutiveModel(
         lambda strain, state, parameters, time, dt: phx.equations.ConstitutiveResponse(
             parameters * strain, state
@@ -136,6 +136,9 @@ def test_learned_constitutive_scenario_1() -> None:
             # ty: ignore[invalid-argument-type]
             ((phx.equations.MaterialSiteId("raw"), _Cubic(1.0, 0.0)),)
         )
+
+
+def test_learned_law_admission_requires_c1_regularity_and_declared_units() -> None:
     with pytest.raises(ValueError, match="implicit-requires-c1"):
         _uniaxial_law(_mlp(jax.nn.relu, 1, 1))
     with pytest.raises(ValueError, match="regularity-undeclared"):
@@ -157,6 +160,9 @@ def test_learned_constitutive_scenario_1() -> None:
             upper=[1.0],
             model_id="unitless",
         )
+
+
+def test_learned_local_root_tolerance_respects_the_declared_error_floor() -> None:
     coarse = phx.ComponentPrecisionContract(
         input_dtype="float64",
         parameter_dtype="float64",
@@ -169,6 +175,9 @@ def test_learned_constitutive_scenario_1() -> None:
         _root_material(_Cubic(1.0, 2.0, precision=coarse), tolerance=1e-10)
     material = _root_material(_Cubic(1.0, 2.0, precision=coarse), tolerance=1e-6)
     assert bool(material.evaluate(jnp.zeros(1), jnp.asarray([0.5])).valid)
+
+
+def test_learned_local_root_relative_floor_requires_a_declared_residual_scale() -> None:
     relative = phx.ComponentPrecisionContract(
         input_dtype="float64",
         parameter_dtype="float64",
@@ -188,6 +197,9 @@ def test_learned_constitutive_scenario_1() -> None:
     )
     assert material.residual_scale == 1.0
     assert bool(material.evaluate(jnp.zeros(1), jnp.asarray([0.5])).valid)
+
+
+def test_learned_local_root_binds_port_declaring_models_only_through_ports() -> None:
     ports = phx.ModelPorts(
         inputs=(_port("state", 1, _DIMENSIONLESS),),
         outputs=(_port("response", 1, _PASCAL),),

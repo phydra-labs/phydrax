@@ -309,8 +309,7 @@ def test_cubemap_gauss_map_hill_climb_matches_bruteforce() -> None:
 
 
 @pytest.mark.strict_jax
-def test_exact_closed_form_mass_properties_all_seven_kinds() -> None:
-    # 1. Point + margin -> sphere.
+def test_point_margin_has_spherical_mass_properties() -> None:
     r_sph = 0.65
     mp_sph = convex_core_mass_properties(ConvexCoreParameters.point(margin=r_sph))
     v_sph = (4.0 / 3.0) * math.pi * r_sph**3
@@ -322,7 +321,9 @@ def test_exact_closed_form_mass_properties_all_seven_kinds() -> None:
         rtol=1e-13,
     )
 
-    # 2. Segment + margin -> capsule verified against smooth-interval quadrature.
+
+@pytest.mark.strict_jax
+def test_capsule_matches_revolved_oracle_and_degenerate_rounded_box() -> None:
     h_cap, r_cap = 0.9, 0.35
     mp_cap = convex_core_mass_properties(
         ConvexCoreParameters.segment(half_length=h_cap, margin=r_cap)
@@ -351,7 +352,21 @@ def test_exact_closed_form_mass_properties_all_seven_kinds() -> None:
         rtol=1e-12,
     )
 
-    # 3. Sharp box + rounded box consistency limits.
+    rounded_box = convex_core_mass_properties(
+        ConvexCoreParameters.box((0.0, 0.0, h_cap), margin=r_cap)
+    )
+    np.testing.assert_allclose(
+        float(rounded_box.volume), float(mp_cap.volume), rtol=1e-13
+    )
+    np.testing.assert_allclose(
+        np.asarray(rounded_box.inertia_unit_density),
+        np.asarray(mp_cap.inertia_unit_density),
+        rtol=1e-13,
+    )
+
+
+@pytest.mark.strict_jax
+def test_sharp_box_and_equivalent_polytope_match_exact_mass_properties() -> None:
     hx, hy, hz = 0.5, 0.7, 0.9
     mp_box = convex_core_mass_properties(
         ConvexCoreParameters.box((hx, hy, hz), margin=0.0)
@@ -363,18 +378,22 @@ def test_exact_closed_form_mass_properties_all_seven_kinds() -> None:
         (v_box / 3.0) * np.diag((hy**2 + hz**2, hx**2 + hz**2, hx**2 + hy**2)),
         rtol=1e-13,
     )
-    # Rounded box with hx=hy=0 must equal capsule exactly!
-    mp_box_cap = convex_core_mass_properties(
-        ConvexCoreParameters.box((0.0, 0.0, h_cap), margin=r_cap)
+
+    cv, cf = _cube_polytope_mesh(hx, hy, hz)
+    mp_poly = convex_core_mass_properties(
+        ConvexCoreParameters.polytope(cv, cf, margin=0.0)
     )
-    np.testing.assert_allclose(float(mp_box_cap.volume), float(mp_cap.volume), rtol=1e-13)
+    np.testing.assert_allclose(float(mp_poly.volume), v_box, rtol=1e-13)
+    np.testing.assert_allclose(np.asarray(mp_poly.centroid), 0.0, atol=1e-13)
     np.testing.assert_allclose(
-        np.asarray(mp_box_cap.inertia_unit_density),
-        np.asarray(mp_cap.inertia_unit_density),
+        np.asarray(mp_poly.inertia_unit_density),
+        np.asarray(mp_box.inertia_unit_density),
         rtol=1e-13,
     )
 
-    # 4. Ellipsoid.
+
+@pytest.mark.strict_jax
+def test_ellipsoid_mass_properties_are_analytic() -> None:
     a, b, c = 0.4, 0.7, 1.1
     mp_ell = convex_core_mass_properties(
         ConvexCoreParameters.ellipsoid((a, b, c), margin=0.0)
@@ -387,7 +406,9 @@ def test_exact_closed_form_mass_properties_all_seven_kinds() -> None:
         rtol=1e-13,
     )
 
-    # 5. Cylinder (sharp AND rounded vs independent quadrature).
+
+@pytest.mark.strict_jax
+def test_sharp_and_rounded_cylinder_match_revolved_mass_oracles() -> None:
     r_cyl, h_cyl, m_cyl = 0.6, 0.8, 0.2
     mp_cyl0 = convex_core_mass_properties(
         ConvexCoreParameters.cylinder(r_cyl, h_cyl, margin=0.0)
@@ -431,7 +452,9 @@ def test_exact_closed_form_mass_properties_all_seven_kinds() -> None:
         rtol=1e-13,
     )
 
-    # 6. Cone (sharp AND rounded vs independent quadrature).
+
+@pytest.mark.strict_jax
+def test_sharp_and_rounded_cone_match_revolved_mass_oracles() -> None:
     r_cone, h_cone, m_cone = 0.7, 0.9, 0.18
     mp_cone0 = convex_core_mass_properties(
         ConvexCoreParameters.cone(r_cone, h_cone, margin=0.0)
@@ -505,26 +528,14 @@ def test_exact_closed_form_mass_properties_all_seven_kinds() -> None:
         rtol=1e-13,
     )
 
-    # 7. Polytope: cube matches box; regular tetrahedron matches exact analytical formula.
-    cv, cf = _cube_polytope_mesh(hx, hy, hz)
-    mp_poly = convex_core_mass_properties(
-        ConvexCoreParameters.polytope(cv, cf, margin=0.0)
-    )
-    np.testing.assert_allclose(float(mp_poly.volume), v_box, rtol=1e-13)
-    np.testing.assert_allclose(np.asarray(mp_poly.centroid), 0.0, atol=1e-13)
-    np.testing.assert_allclose(
-        np.asarray(mp_poly.inertia_unit_density),
-        np.asarray(mp_box.inertia_unit_density),
-        rtol=1e-13,
-    )
 
+@pytest.mark.strict_jax
+def test_regular_tetrahedron_has_exact_isotropic_inertia() -> None:
     tv, tf = _regular_tetrahedron_mesh(scale=1.0)
     mp_tet = convex_core_mass_properties(
         ConvexCoreParameters.polytope(tv, tf, margin=0.0)
     )
-    # Regular tetrahedron inscribed in [-1, 1]^3 has edge length 2*sqrt(2), volume 8/3,
-    # and isotropic inertia I = (8/3) * (2/5) * I_3? Verify: I_xx = (1/10)*V*(edge^2) = (1/10)*(8/3)*8 = 32/15?
-    # Wait: for vertices (±1, ±1, ±1), cov = V * (1/5) * I_3, so I = 2 * cov = (2/5) * V * I_3 = 16/15 * I_3!
+    # The centroid is zero and the covariance integral is (volume / 5) times I.
     np.testing.assert_allclose(float(mp_tet.volume), 8.0 / 3.0, rtol=1e-13)
     np.testing.assert_allclose(np.asarray(mp_tet.centroid), 0.0, atol=1e-13)
     np.testing.assert_allclose(

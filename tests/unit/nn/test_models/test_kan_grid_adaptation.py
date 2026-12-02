@@ -30,7 +30,7 @@ def _spline_kan(
     )
 
 
-def test_kan_grid_adaptation_scenario_1() -> None:
+def test_shared_grid_adaptation_is_pure_and_fixed_count() -> None:
     model = _spline_kan()
     calibration = 0.18 * jax.random.normal(jax.random.key(1), (128, 2)) - 0.42
     original_knots = tuple(
@@ -68,6 +68,9 @@ def test_kan_grid_adaptation_scenario_1() -> None:
     assert sum(leaf.size for leaf in jax.tree.leaves(old_trainable)) == sum(
         leaf.size for leaf in jax.tree.leaves(new_trainable)
     )
+
+
+def test_per_input_adaptation_separates_marginal_distributions() -> None:
     model = phx.nn.models.KAN(
         in_size=2,
         out_size="scalar",
@@ -106,6 +109,9 @@ def test_kan_grid_adaptation_scenario_1() -> None:
         np.asarray(jax.vmap(model)(evaluation)),
         atol=2e-11,
     )
+
+
+def test_adaptation_uses_the_layer_canonical_edge_inputs() -> None:
     model = phx.nn.models.KAN(
         in_size=2,
         out_size="scalar",
@@ -136,6 +142,9 @@ def test_kan_grid_adaptation_scenario_1() -> None:
     actual = np.asarray(adapted.layers[0].edge_basis.grid.knots)[3:-3]
 
     assert np.allclose(actual, expected, atol=2e-12)
+
+
+def test_adaptation_rejects_trainable_grids_and_grid_banks() -> None:
     for per_input in [False, True]:
         model = phx.nn.models.KAN(
             in_size=2,
@@ -210,7 +219,7 @@ def test_adaptation_preserves_scan_execution_with_distinct_grid_values() -> None
     assert np.allclose(np.asarray(actual), np.asarray(expected), atol=2e-12)
 
 
-def test_kan_grid_adaptation_scenario_2() -> None:
+def test_mixed_basis_layers_are_preserved_and_reported() -> None:
     bases = (
         phx.nn.models.BSplineEdgeBasis(degree=3, num_intervals=4),
         phx.nn.models.OrthogonalPolynomialEdgeBasis(degree=3),
@@ -232,6 +241,9 @@ def test_kan_grid_adaptation_scenario_2() -> None:
     assert report.paths == ((0, 0), (0, 2))
     assert report.skipped_paths == ((0, 1),)
     assert eqx.tree_equal(adapted.layers[1], model.layers[1])
+
+
+def test_degenerate_calibration_policy_and_failures_are_explicit() -> None:
     model = _spline_kan()
     calibration = jnp.zeros((12, 2))
 
@@ -260,6 +272,9 @@ def test_kan_grid_adaptation_scenario_2() -> None:
                 degenerate_policy="uniform",
             ),
         )
+
+
+def test_separable_kan_adapts_every_coordinate_model() -> None:
     model = phx.nn.models.SeparableKAN(
         in_size=2,
         out_size="scalar",

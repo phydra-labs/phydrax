@@ -899,6 +899,86 @@ def parametric_wall_query(
     )
 
 
+def _require_parametric_source_frames(
+    charts: SurfaceSourceCharts,
+    patches: list[int],
+    parameters: list[tuple[float, float]],
+    exact_parameters: list[_ExactReferencePoint2],
+    target_points: list[NDArray[np.float64]],
+    exact_target_points: list[tuple[ExactScalar, ...]],
+    tolerance: float,
+) -> None:
+    targets = np.asarray(target_points, dtype=np.float64)
+    source_points = np.empty_like(targets)
+    residual_upper = np.empty((len(patches),), dtype=np.float64)
+    exact_surface_maps: dict[int, tuple[Expression, ...]] = {}
+    for row, (patch, parameter) in enumerate(zip(patches, exact_parameters, strict=True)):
+        expressions = exact_surface_maps.get(patch)
+        if expressions is None:
+            exact = exact_surface_coordinate_expressions(
+                charts.domain.patches[patch].surface
+            )
+            if exact is None:
+                raise ValueError(
+                    "Parametric cold validation requires an exact source-surface map."
+                )
+            expressions = tuple(exact)
+            exact_surface_maps[patch] = expressions
+        if len(expressions) != targets.shape[1]:
+            raise ValueError("Exact source-surface map has the wrong ambient dimension.")
+        exact_point = tuple(
+            evaluate_expression(expression, parameter) for expression in expressions
+        )
+        source_points[row] = tuple(float(value) for value in exact_point)
+        _, residual_upper[row] = _physical_distance_bounds(
+            exact_point, exact_target_points[row]
+        )
+    patch_rows = np.asarray(patches, dtype=np.int64)
+    uv = np.asarray(parameters, dtype=np.float64)
+    normals, regular = charts.domain.oriented_normals(patch_rows, uv)
+    normals = np.asarray(normals, dtype=np.float64)
+    regular = np.asarray(regular, dtype=np.bool_)
+    if (
+        source_points.shape != targets.shape
+        or normals.shape != targets.shape
+        or regular.shape != (len(patches),)
+        or not np.all(np.isfinite(source_points))
+        or not np.all(np.isfinite(normals))
+        or np.any(~regular)
+    ):
+        raise ValueError("Exact source-chart evaluation or physical frame is singular.")
+    if np.any(~np.isfinite(residual_upper)) or np.any(residual_upper > tolerance):
+        raise ValueError(
+            "Target coordinate map is outside its exact source-chart tolerance."
+        )
+    for patch in sorted(set(patches)):
+        selected = np.flatnonzero(patch_rows == patch)
+        differential = np.asarray(
+            surface_differential(
+                charts.domain.patches[patch].surface,
+                jnp.asarray(uv[selected], dtype=jnp.float64),
+            ),
+            dtype=np.float64,
+        )
+        if differential.shape != (selected.size, 3, 2) or not np.all(
+            np.isfinite(differential)
+        ):
+            raise ValueError(
+                "Exact source-chart derivative returned an invalid physical frame."
+            )
+        cross = np.cross(differential[:, :, 0], differential[:, :, 1])
+        lengths = binary64_norm_upper(cross)
+        if np.any(~np.isfinite(lengths) | (lengths <= 0.0)):
+            raise ValueError("Exact source-chart derivative is physically singular.")
+        oriented = (
+            int(charts.domain.patches[patch].orientation) * cross / lengths[:, None]
+        )
+        if np.any(np.sum(oriented * normals[selected], axis=1) <= 0.0):
+            raise ValueError(
+                "Exact source-chart derivative changed its physical frame orientation."
+            )
+
+
 def _validate_parametric_chart_geometry(
     mesh: CellMesh,
     geometry: CellGeometrySpec,
@@ -1117,75 +1197,15 @@ def _validate_parametric_chart_geometry(
         raise ValueError(
             "Exact source charts do not cover every target boundary geometry DOF."
         )
-    targets = np.asarray(target_points, dtype=np.float64)
-    source_points = np.empty_like(targets)
-    residual_upper = np.empty((len(patches),), dtype=np.float64)
-    exact_surface_maps: dict[int, tuple[Expression, ...]] = {}
-    for row, (patch, parameter) in enumerate(zip(patches, exact_parameters, strict=True)):
-        expressions = exact_surface_maps.get(patch)
-        if expressions is None:
-            exact = exact_surface_coordinate_expressions(
-                charts.domain.patches[patch].surface
-            )
-            if exact is None:
-                raise ValueError(
-                    "Parametric cold validation requires an exact source-surface map."
-                )
-            expressions = tuple(exact)
-            exact_surface_maps[patch] = expressions
-        if len(expressions) != targets.shape[1]:
-            raise ValueError("Exact source-surface map has the wrong ambient dimension.")
-        exact_point = tuple(
-            evaluate_expression(expression, parameter) for expression in expressions
-        )
-        source_points[row] = tuple(float(value) for value in exact_point)
-        _, residual_upper[row] = _physical_distance_bounds(
-            exact_point, exact_target_points[row]
-        )
-    patch_rows = np.asarray(patches, dtype=np.int64)
-    uv = np.asarray(parameters, dtype=np.float64)
-    normals, regular = charts.domain.oriented_normals(patch_rows, uv)
-    normals = np.asarray(normals, dtype=np.float64)
-    regular = np.asarray(regular, dtype=np.bool_)
-    if (
-        source_points.shape != targets.shape
-        or normals.shape != targets.shape
-        or regular.shape != (len(patches),)
-        or not np.all(np.isfinite(source_points))
-        or not np.all(np.isfinite(normals))
-        or np.any(~regular)
-    ):
-        raise ValueError("Exact source-chart evaluation or physical frame is singular.")
-    if np.any(~np.isfinite(residual_upper)) or np.any(residual_upper > tolerance):
-        raise ValueError(
-            "Target coordinate map is outside its exact source-chart tolerance."
-        )
-    for patch in sorted(set(patches)):
-        selected = np.flatnonzero(patch_rows == patch)
-        differential = np.asarray(
-            surface_differential(
-                charts.domain.patches[patch].surface,
-                jnp.asarray(uv[selected], dtype=jnp.float64),
-            ),
-            dtype=np.float64,
-        )
-        if differential.shape != (selected.size, 3, 2) or not np.all(
-            np.isfinite(differential)
-        ):
-            raise ValueError(
-                "Exact source-chart derivative returned an invalid physical frame."
-            )
-        cross = np.cross(differential[:, :, 0], differential[:, :, 1])
-        lengths = binary64_norm_upper(cross)
-        if np.any(~np.isfinite(lengths) | (lengths <= 0.0)):
-            raise ValueError("Exact source-chart derivative is physically singular.")
-        oriented = (
-            int(charts.domain.patches[patch].orientation) * cross / lengths[:, None]
-        )
-        if np.any(np.sum(oriented * normals[selected], axis=1) <= 0.0):
-            raise ValueError(
-                "Exact source-chart derivative changed its physical frame orientation."
-            )
+    _require_parametric_source_frames(
+        charts,
+        patches,
+        parameters,
+        exact_parameters,
+        target_points,
+        exact_target_points,
+        tolerance,
+    )
 
 
 @final
@@ -1908,6 +1928,88 @@ class LayerCurvingMappedChartTrace(StrictModule, NonTrainableState):
         )
 
 
+def _require_parametric_evidence_ancestry(
+    source_surface_charts: SurfaceSourceCharts,
+    source_query: MeshingDomainBoundarySource,
+    selected_frame: str,
+    chart_column_identity: LayerColumnProjectionIdentity,
+    chart_witness: SourceBoundaryChartWitness,
+) -> None:
+    if (
+        source_surface_charts.source_id != source_query.source_id
+        or source_surface_charts.source_revision != source_query.source_revision
+        or source_surface_charts.coordinate_contract.spatial_id != selected_frame
+    ):
+        raise ValueError(
+            "Parametric source charts and query change source identity or frame."
+        )
+    expected_query = parametric_wall_query(
+        source_surface_charts,
+        tuple(int(value) for value in chart_column_identity.source_wall_cell_ids),
+    )
+    if not _same_tree_content(source_query, expected_query):
+        raise ValueError(
+            "Parametric layer query changes the actual selected source patches."
+        )
+    from ..geometry._source_fidelity import reprove_actual_planar_chart_rows
+
+    actual_chart_rows = reprove_actual_planar_chart_rows(source_surface_charts)
+    source_cell_rows = {
+        int(cell_id): tuple(
+            int(value) for value in np.asarray(block.vertices[row], dtype=np.int64)
+        )
+        for block in source_surface_charts.mesh.blocks
+        for row, cell_id in enumerate(np.asarray(block.global_ids, dtype=np.int64))
+    }
+    source_vertex_ids = np.asarray(
+        source_surface_charts.mesh.vertex_global_ids, dtype=np.int64
+    )
+    chart_cells = {
+        int(cell_id): row
+        for row, cell_id in enumerate(source_surface_charts.cell_global_ids)
+    }
+    for chart_row, source_cell_id in enumerate(
+        chart_column_identity.source_wall_cell_ids
+    ):
+        source_cell = int(source_cell_id)
+        source_chart_row = chart_cells.get(source_cell)
+        vertices = source_cell_rows.get(source_cell)
+        if source_chart_row is None or vertices is None:
+            raise ValueError(
+                "Parametric chart column ancestry names an absent source-wall cell."
+            )
+        patch = int(source_surface_charts.root_patches[source_chart_row])
+        root_chart = _fraction_chart2(
+            source_surface_charts.root_parameter_chart(source_chart_row)
+            if actual_chart_rows is None
+            else actual_chart_rows[source_chart_row]
+        )
+        chart_parameters = _fraction_chart2(
+            chart_witness.source_parameter_chart(chart_row)
+        )
+        root_chart_solver = _prepare_barycentric_solver_2d(root_chart)
+        if (
+            chart_witness.source_entity_ids[chart_row]
+            != source_surface_charts.domain.entity_id(2, patch)
+            or chart_witness.occurrence_paths[chart_row]
+            != tuple(source_surface_charts.domain.source_occurrences[2][patch])
+            or any(
+                any(
+                    value < 0
+                    for value in _barycentric_2d(
+                        point, root_chart, solver=root_chart_solver
+                    )
+                )
+                for point in chart_parameters
+            )
+            or not set(chart_column_identity.source_column_root_vertex_ids[chart_row])
+            <= {int(value) for value in source_vertex_ids}
+        ):
+            raise ValueError(
+                "Parametric chart column ancestry changed its source face or root vertices."
+            )
+
+
 @final
 class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
     """Revalidatable parametric, mapped, or adaptive-implicit source and layer ancestry."""
@@ -2025,84 +2127,13 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
                 raise ValueError(
                     "Parametric evidence requires its retained exact source-chart authority."
                 )
-            if (
-                source_surface_charts.source_id != source_query.source_id
-                or source_surface_charts.source_revision != source_query.source_revision
-                or source_surface_charts.coordinate_contract.spatial_id != selected_frame
-            ):
-                raise ValueError(
-                    "Parametric source charts and query change source identity or frame."
-                )
-            expected_query = parametric_wall_query(
+            _require_parametric_evidence_ancestry(
                 source_surface_charts,
-                tuple(int(value) for value in chart_column_identity.source_wall_cell_ids),
+                source_query,
+                selected_frame,
+                chart_column_identity,
+                chart_witness,
             )
-            if not _same_tree_content(source_query, expected_query):
-                raise ValueError(
-                    "Parametric layer query changes the actual selected source patches."
-                )
-            from ..geometry._source_fidelity import reprove_actual_planar_chart_rows
-
-            actual_chart_rows = reprove_actual_planar_chart_rows(source_surface_charts)
-            source_cell_rows = {
-                int(cell_id): tuple(
-                    int(value)
-                    for value in np.asarray(block.vertices[row], dtype=np.int64)
-                )
-                for block in source_surface_charts.mesh.blocks
-                for row, cell_id in enumerate(
-                    np.asarray(block.global_ids, dtype=np.int64)
-                )
-            }
-            source_vertex_ids = np.asarray(
-                source_surface_charts.mesh.vertex_global_ids, dtype=np.int64
-            )
-            chart_cells = {
-                int(cell_id): row
-                for row, cell_id in enumerate(source_surface_charts.cell_global_ids)
-            }
-            for chart_row, source_cell_id in enumerate(
-                chart_column_identity.source_wall_cell_ids
-            ):
-                source_cell = int(source_cell_id)
-                source_chart_row = chart_cells.get(source_cell)
-                vertices = source_cell_rows.get(source_cell)
-                if source_chart_row is None or vertices is None:
-                    raise ValueError(
-                        "Parametric chart column ancestry names an absent source-wall cell."
-                    )
-                patch = int(source_surface_charts.root_patches[source_chart_row])
-                root_chart = _fraction_chart2(
-                    source_surface_charts.root_parameter_chart(source_chart_row)
-                    if actual_chart_rows is None
-                    else actual_chart_rows[source_chart_row]
-                )
-                chart_parameters = _fraction_chart2(
-                    chart_witness.source_parameter_chart(chart_row)
-                )
-                root_chart_solver = _prepare_barycentric_solver_2d(root_chart)
-                if (
-                    chart_witness.source_entity_ids[chart_row]
-                    != source_surface_charts.domain.entity_id(2, patch)
-                    or chart_witness.occurrence_paths[chart_row]
-                    != tuple(source_surface_charts.domain.source_occurrences[2][patch])
-                    or any(
-                        any(
-                            value < 0
-                            for value in _barycentric_2d(
-                                point, root_chart, solver=root_chart_solver
-                            )
-                        )
-                        for point in chart_parameters
-                    )
-                    or not set(
-                        chart_column_identity.source_column_root_vertex_ids[chart_row]
-                    )
-                    <= {int(value) for value in source_vertex_ids}
-                ):
-                    raise ValueError(
-                        "Parametric chart column ancestry changed its source face or root vertices."
-                    )
         elif isinstance(source_query, MappedReferenceBoundarySource):
             if (
                 source_surface_charts is not None
@@ -2688,6 +2719,345 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
                 "Source fidelity proof does not reproduce its current source and map inputs."
             )
 
+    def _revalidate_parametric_evidence(
+        self,
+        mesh: CellMesh,
+        geometry: CellGeometrySpec,
+        charts: SurfaceSourceCharts,
+        query: SourceBoundaryQuery,
+    ) -> None:
+        if self.projection_trace is not None:
+            raise ValueError(
+                "Exact parametric chart evidence cannot claim point projection."
+            )
+        charts.require_current()
+        charts.require_root(charts.mesh, charts.geometry)
+        expected_query = parametric_wall_query(
+            charts,
+            tuple(
+                int(value) for value in self.chart_column_identity.source_wall_cell_ids
+            ),
+        )
+        if not _same_tree_content(query, expected_query):
+            raise ValueError(
+                "Layer source query no longer matches its selected atlas patches."
+            )
+        source_chart_rows = {
+            int(cell_id): row for row, cell_id in enumerate(charts.cell_global_ids)
+        }
+        source_wall_vertex_ids = {
+            int(value) for value in np.asarray(charts.mesh.vertex_global_ids)
+        }
+        for chart_row, source_cell_id in enumerate(
+            self.chart_column_identity.source_wall_cell_ids
+        ):
+            source_chart_row = source_chart_rows.get(int(source_cell_id))
+            if source_chart_row is None:
+                raise ValueError(
+                    "Layer column ancestry names an absent source-wall chart cell."
+                )
+            patch = int(charts.root_patches[source_chart_row])
+            if (
+                self.chart_witness.source_entity_ids[chart_row]
+                != charts.domain.entity_id(2, patch)
+                or self.chart_witness.occurrence_paths[chart_row]
+                != tuple(charts.domain.source_occurrences[2][patch])
+                or not set(
+                    self.chart_column_identity.source_column_root_vertex_ids[chart_row]
+                )
+                <= source_wall_vertex_ids
+            ):
+                raise ValueError(
+                    "Layer chart changed source entity, occurrence, or root-column identity."
+                )
+        _validate_parametric_chart_geometry(
+            mesh,
+            geometry,
+            charts,
+            self.chart_witness,
+            self.chart_column_identity,
+            self.fidelity.tolerance,
+        )
+
+    def _revalidate_mapped_trace(
+        self,
+        mesh: CellMesh,
+        query: SourceBoundaryQuery,
+        trace: LayerCurvingMappedChartTrace,
+        elements: tuple[CellGeometryElement, ...],
+        cell_rows: dict[int, tuple[int, int]],
+    ) -> None:
+        if (
+            not isinstance(query, MappedReferenceBoundarySource)
+            or self.source_surface_charts is not None
+            or self.implicit_root_trace is not None
+            or not self.mapped_reference_maps
+        ):
+            raise ValueError(
+                "Mapped layer trace lost its exact original-source query or root maps."
+            )
+        mapped_rows = _mapped_reference_chart_rows(
+            query, self.chart_witness, self.mapped_reference_maps
+        )
+        if (
+            trace.source_id != self.source_id
+            or trace.source_revision != self.source_revision
+            or trace.frame_id != self.frame_id
+            or trace.query_id != query.source_query_id
+            or trace.column_identity.row_count != trace.geometry_node_rows.size
+        ):
+            raise ValueError(
+                "Mapped layer trace changed its source/frame/root-query identity."
+            )
+        chart_rows = tuple(int(value) for value in trace.chart_witness_rows)
+        if any(
+            chart_row < 0 or chart_row >= len(mapped_rows) for chart_row in chart_rows
+        ):
+            raise ValueError("Mapped layer trace names an absent target source chart.")
+        contexts_by_trace_row = {}
+        target_face_contexts = {}
+        for chart_row in sorted(set(chart_rows)):
+            trace_rows = tuple(
+                row for row, candidate in enumerate(chart_rows) if candidate == chart_row
+            )
+            mapping = mapped_rows[chart_row][4]
+            contexts = _mapped_chart_reference_contexts(
+                query,
+                self.chart_witness,
+                chart_row,
+                mapping,
+                tuple(trace.target_reference_points[row] for row in trace_rows),
+            )
+            for row, context in zip(trace_rows, contexts, strict=True):
+                contexts_by_trace_row[row] = context
+            block_row, _ = cell_rows[int(self.chart_witness.cell_global_ids[chart_row])]
+            face_element = _face_reference_element(
+                elements[block_row],
+                mesh.blocks[block_row].cell_kind,
+            )
+            target_corners = _fraction_chart3(
+                self.chart_witness.target_reference_chart(chart_row)
+            )
+            target_solver = _prepare_barycentric_solver_3d(target_corners)
+            target_face_contexts[chart_row] = (
+                target_corners,
+                target_solver,
+                dict(
+                    _reference_face_dofs(
+                        face_element,
+                        target_corners,
+                        solver=target_solver,
+                    )
+                ),
+            )
+        for row, chart_row in enumerate(chart_rows):
+            if chart_row < 0 or chart_row >= len(mapped_rows):
+                raise ValueError(
+                    "Mapped layer trace names an absent target source chart."
+                )
+            query_row, root_face, root_cell, root_local, mapping = mapped_rows[chart_row]
+            chart_id = self.chart_witness.source_chart_ids[chart_row]
+            if (
+                trace.source_chart_ids[row] != chart_id
+                or trace.source_entity_ids[row]
+                != self.chart_witness.source_entity_ids[chart_row]
+                or trace.occurrence_paths[row]
+                != self.chart_witness.occurrence_paths[chart_row]
+                or int(trace.target_cell_global_ids[row])
+                != int(self.chart_witness.cell_global_ids[chart_row])
+                or int(trace.root_face_global_ids[row]) != root_face
+                or int(trace.root_cell_global_ids[row]) != root_cell
+                or int(trace.root_local_face_indices[row]) != root_local
+                or query.chart_row(2, chart_id) != query_row
+                or _column_identity_row(trace.column_identity, row)
+                != _column_identity_row(self.chart_column_identity, chart_row)
+            ):
+                raise ValueError(
+                    "Mapped layer trace changed source occurrence or layer-column/root identity."
+                )
+            target_corners, target_solver, face_reference_by_dof = target_face_contexts[
+                chart_row
+            ]
+            local_dof = int(trace.target_local_dofs[row])
+            try:
+                target_reference = face_reference_by_dof[local_dof]
+            except KeyError as error:
+                raise ValueError(
+                    "Mapped layer trace DOF is outside its target source face."
+                ) from error
+            if any(
+                value < 0
+                for value in _barycentric_3d(
+                    target_reference, target_corners, solver=target_solver
+                )
+            ):
+                raise ValueError(
+                    "Mapped layer trace DOF is outside its exact target chart."
+                )
+            (
+                root_reference,
+                source_uv,
+                source_chart_uv,
+                source_chart_solver,
+            ) = contexts_by_trace_row[row]
+            root_reference, source_parameter, source_point, tangents, normal = (
+                _evaluate_mapped_chart_point(
+                    query,
+                    self.chart_witness,
+                    chart_row,
+                    target_reference,
+                    mapping,
+                    root_reference,
+                    source_uv,
+                    source_chart_uv,
+                    source_chart_solver,
+                )
+            )
+            distance_lower, distance_upper = _mapped_physical_distance_bounds(
+                query,
+                trace.source_chart_ids[row],
+                source_parameter,
+                trace.target_points[row],
+            )
+            if (
+                trace.target_reference_points[row] != target_reference
+                or trace.root_reference_points[row] != root_reference
+                or trace.source_parameters[row] != source_parameter
+                or not np.array_equal(
+                    source_point.view(np.uint64),
+                    trace.source_points[row].view(np.uint64),
+                )
+                or not np.array_equal(
+                    tangents.view(np.uint64), trace.tangents[row].view(np.uint64)
+                )
+                or not np.array_equal(
+                    normal.view(np.uint64), trace.normals[row].view(np.uint64)
+                )
+                or trace.distance_lower_bounds[row] != distance_lower
+                or trace.distance_upper_bounds[row] != distance_upper
+            ):
+                raise ValueError(
+                    "Mapped root source chart point or physical derivative evidence does not replay."
+                )
+
+    def _revalidate_implicit_trace(
+        self, mesh: CellMesh, geometry: CellGeometrySpec, query: SourceBoundaryQuery
+    ) -> LayerCurvingImplicitRootTrace:
+        if self.source_surface_charts is not None or self.implicit_root_trace is None:
+            raise ValueError("Implicit root trace/source authority is incomplete.")
+        trace = self.implicit_root_trace
+        root_witness = self.implicit_root_chart_witness
+        root_vertices = self.implicit_root_cell_vertex_global_ids
+        root_scope = _root_query_revision(query)
+        implicit_entity = source_entity_id(
+            self.source_id,
+            self.source_revision,
+            "implicit-surface",
+            "zero-set",
+        )
+        if (
+            not isinstance(root_witness, SourceBoundaryChartWitness)
+            or root_vertices is None
+            or root_vertices.shape != (len(root_witness.source_chart_ids), 3)
+            or root_witness.source_id != self.source_id
+            or root_witness.source_revision != self.source_revision
+            or root_witness.source_query_id != root_scope
+            or root_witness.source_entity_ids
+            != tuple(implicit_entity for _ in root_witness.source_chart_ids)
+            or self.chart_witness.source_entity_ids
+            != tuple(implicit_entity for _ in self.chart_witness.source_chart_ids)
+            or np.unique(root_witness.cell_global_ids).size
+            != len(root_witness.source_chart_ids)
+            or not np.array_equal(
+                root_witness.entity_global_ids, root_witness.cell_global_ids
+            )
+            or np.any(root_witness.local_entity_indices != -1)
+        ):
+            raise ValueError(
+                "Implicit layer evidence changed its source-wall root-chart authority."
+            )
+        root_chart_rows = _implicit_root_witness_rows(
+            root_witness,
+            self.chart_witness,
+            tuple(
+                int(value) for value in self.chart_column_identity.source_wall_cell_ids
+            ),
+        )
+        root_vertex_ids = set(int(value) for value in root_vertices.reshape(-1))
+        for row, chart_row in enumerate(trace.chart_rows):
+            chart_index = int(chart_row)
+            if chart_index < 0 or chart_index >= len(root_chart_rows):
+                raise ValueError(
+                    "Implicit trace chart row is absent from the target witness."
+                )
+            root_index = root_chart_rows[chart_index]
+            if (
+                int(self.chart_witness.cell_global_ids[chart_index])
+                != int(trace.target_cell_global_ids[row])
+                or _column_identity_row(trace.column_identity, row)
+                != _column_identity_row(self.chart_column_identity, chart_index)
+                or trace.source_cell_keys[row]
+                != tuple(
+                    int(value) for value in root_witness.implicit_cell_keys[root_index]
+                )
+                or trace.root_edge_keys[row]
+                != tuple(
+                    tuple(tuple(int(value) for value in endpoint) for endpoint in edge)
+                    for edge in root_witness.implicit_root_edge_keys[root_index]
+                )
+                or not set(
+                    self.chart_column_identity.source_column_root_vertex_ids[chart_index]
+                )
+                <= root_vertex_ids
+            ):
+                raise ValueError(
+                    "Implicit layer column/root ancestry does not match its retained source chart."
+                )
+        if not isinstance(query, SourceBoundaryProjectionQuery):
+            raise ValueError(
+                "Adaptive implicit evidence requires its native projection query."
+            )
+        adaptive_query = _adaptive_implicit_source_query(query)
+        from ..geometry.implicit._source_charts import (
+            prepare_adaptive_implicit_root_charts,
+        )
+
+        root_map = prepare_adaptive_implicit_root_charts(
+            mesh,
+            geometry,
+            adaptive_query,
+            self.chart_witness,
+            frame_id=self.frame_id,
+            tolerance=self.fidelity.tolerance,
+            maximum_normal_deviation=self.fidelity.maximum_normal_deviation,
+        )
+        if (
+            root_map.witness_id != self.implicit_map_witness_id
+            or tuple(root_map.chart_evidence) != self.implicit_chart_evidence
+            or root_map.status != "certified"
+        ):
+            raise ValueError("Adaptive implicit root-map evidence no longer revalidates.")
+        # The fidelity proof replays on the root charts just prepared for
+        # its own source and controls; they are never prepared twice.
+        self._replay_fidelity(mesh, geometry, root_map)
+        replayed = root_map.project_targets(
+            tuple(int(chart_row) for chart_row in trace.chart_rows),
+            trace.target_reference_points,
+        )
+        for row, point in enumerate(replayed):
+            if (
+                point.status != trace.statuses[row]
+                or point.source_cell_key != trace.source_cell_keys[row]
+                or point.root_edge_keys != trace.root_edge_keys[row]
+                or not np.array_equal(point.point, trace.source_points[row])
+                or point.displacement_upper != trace.displacement_upper[row]
+                or point.root_error != trace.root_error[row]
+            ):
+                raise ValueError(
+                    "Adaptive implicit root lift does not replay for this target map."
+                )
+        return trace
+
     def revalidate(self, mesh: CellMesh, geometry: CellGeometrySpec, /) -> None:
         """Replay every retained source proof; stored identities are not proof authority."""
         self.require_current(mesh, geometry)
@@ -2698,61 +3068,8 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
             self._replay_fidelity(mesh, geometry, None)
         validate_source_fidelity_witness(mesh, geometry, query, self.chart_witness)
         if self.source_surface_charts is not None:
-            if self.projection_trace is not None:
-                raise ValueError(
-                    "Exact parametric chart evidence cannot claim point projection."
-                )
-            charts = self.source_surface_charts
-            charts.require_current()
-            charts.require_root(charts.mesh, charts.geometry)
-            expected_query = parametric_wall_query(
-                charts,
-                tuple(
-                    int(value)
-                    for value in self.chart_column_identity.source_wall_cell_ids
-                ),
-            )
-            if not _same_tree_content(query, expected_query):
-                raise ValueError(
-                    "Layer source query no longer matches its selected atlas patches."
-                )
-            source_chart_rows = {
-                int(cell_id): row for row, cell_id in enumerate(charts.cell_global_ids)
-            }
-            source_wall_vertex_ids = {
-                int(value) for value in np.asarray(charts.mesh.vertex_global_ids)
-            }
-            for chart_row, source_cell_id in enumerate(
-                self.chart_column_identity.source_wall_cell_ids
-            ):
-                source_chart_row = source_chart_rows.get(int(source_cell_id))
-                if source_chart_row is None:
-                    raise ValueError(
-                        "Layer column ancestry names an absent source-wall chart cell."
-                    )
-                patch = int(charts.root_patches[source_chart_row])
-                if (
-                    self.chart_witness.source_entity_ids[chart_row]
-                    != charts.domain.entity_id(2, patch)
-                    or self.chart_witness.occurrence_paths[chart_row]
-                    != tuple(charts.domain.source_occurrences[2][patch])
-                    or not set(
-                        self.chart_column_identity.source_column_root_vertex_ids[
-                            chart_row
-                        ]
-                    )
-                    <= source_wall_vertex_ids
-                ):
-                    raise ValueError(
-                        "Layer chart changed source entity, occurrence, or root-column identity."
-                    )
-            _validate_parametric_chart_geometry(
-                mesh,
-                geometry,
-                charts,
-                self.chart_witness,
-                self.chart_column_identity,
-                self.fidelity.tolerance,
+            self._revalidate_parametric_evidence(
+                mesh, geometry, self.source_surface_charts, query
             )
             return
         elements, routes, coordinates = geometry.resolve(mesh)
@@ -2763,300 +3080,16 @@ class LayerCurvingSourceEvidence(StrictModule, NonTrainableState):
                 np.asarray(block.global_ids, dtype=np.int64)
             )
         }
-        if self.mapped_chart_trace is not None:
-            if (
-                not isinstance(query, MappedReferenceBoundarySource)
-                or self.source_surface_charts is not None
-                or self.implicit_root_trace is not None
-                or not self.mapped_reference_maps
-            ):
-                raise ValueError(
-                    "Mapped layer trace lost its exact original-source query or root maps."
-                )
-            trace = self.mapped_chart_trace
-            mapped_rows = _mapped_reference_chart_rows(
-                query, self.chart_witness, self.mapped_reference_maps
-            )
-            if (
-                trace.source_id != self.source_id
-                or trace.source_revision != self.source_revision
-                or trace.frame_id != self.frame_id
-                or trace.query_id != query.source_query_id
-                or trace.column_identity.row_count != trace.geometry_node_rows.size
-            ):
-                raise ValueError(
-                    "Mapped layer trace changed its source/frame/root-query identity."
-                )
-            chart_rows = tuple(int(value) for value in trace.chart_witness_rows)
-            if any(
-                chart_row < 0 or chart_row >= len(mapped_rows) for chart_row in chart_rows
-            ):
-                raise ValueError(
-                    "Mapped layer trace names an absent target source chart."
-                )
-            contexts_by_trace_row = {}
-            target_face_contexts = {}
-            for chart_row in sorted(set(chart_rows)):
-                trace_rows = tuple(
-                    row
-                    for row, candidate in enumerate(chart_rows)
-                    if candidate == chart_row
-                )
-                mapping = mapped_rows[chart_row][4]
-                contexts = _mapped_chart_reference_contexts(
-                    query,
-                    self.chart_witness,
-                    chart_row,
-                    mapping,
-                    tuple(trace.target_reference_points[row] for row in trace_rows),
-                )
-                for row, context in zip(trace_rows, contexts, strict=True):
-                    contexts_by_trace_row[row] = context
-                block_row, _ = cell_rows[
-                    int(self.chart_witness.cell_global_ids[chart_row])
-                ]
-                face_element = _face_reference_element(
-                    elements[block_row],
-                    mesh.blocks[block_row].cell_kind,
-                )
-                target_corners = _fraction_chart3(
-                    self.chart_witness.target_reference_chart(chart_row)
-                )
-                target_solver = _prepare_barycentric_solver_3d(target_corners)
-                target_face_contexts[chart_row] = (
-                    target_corners,
-                    target_solver,
-                    dict(
-                        _reference_face_dofs(
-                            face_element,
-                            target_corners,
-                            solver=target_solver,
-                        )
-                    ),
-                )
-            for row, chart_row in enumerate(chart_rows):
-                if chart_row < 0 or chart_row >= len(mapped_rows):
-                    raise ValueError(
-                        "Mapped layer trace names an absent target source chart."
-                    )
-                query_row, root_face, root_cell, root_local, mapping = mapped_rows[
-                    chart_row
-                ]
-                chart_id = self.chart_witness.source_chart_ids[chart_row]
-                if (
-                    trace.source_chart_ids[row] != chart_id
-                    or trace.source_entity_ids[row]
-                    != self.chart_witness.source_entity_ids[chart_row]
-                    or trace.occurrence_paths[row]
-                    != self.chart_witness.occurrence_paths[chart_row]
-                    or int(trace.target_cell_global_ids[row])
-                    != int(self.chart_witness.cell_global_ids[chart_row])
-                    or int(trace.root_face_global_ids[row]) != root_face
-                    or int(trace.root_cell_global_ids[row]) != root_cell
-                    or int(trace.root_local_face_indices[row]) != root_local
-                    or query.chart_row(2, chart_id) != query_row
-                    or _column_identity_row(trace.column_identity, row)
-                    != _column_identity_row(self.chart_column_identity, chart_row)
-                ):
-                    raise ValueError(
-                        "Mapped layer trace changed source occurrence or layer-column/root identity."
-                    )
-                target_corners, target_solver, face_reference_by_dof = (
-                    target_face_contexts[chart_row]
-                )
-                local_dof = int(trace.target_local_dofs[row])
-                try:
-                    target_reference = face_reference_by_dof[local_dof]
-                except KeyError as error:
-                    raise ValueError(
-                        "Mapped layer trace DOF is outside its target source face."
-                    ) from error
-                if any(
-                    value < 0
-                    for value in _barycentric_3d(
-                        target_reference, target_corners, solver=target_solver
-                    )
-                ):
-                    raise ValueError(
-                        "Mapped layer trace DOF is outside its exact target chart."
-                    )
-                (
-                    root_reference,
-                    source_uv,
-                    source_chart_uv,
-                    source_chart_solver,
-                ) = contexts_by_trace_row[row]
-                root_reference, source_parameter, source_point, tangents, normal = (
-                    _evaluate_mapped_chart_point(
-                        query,
-                        self.chart_witness,
-                        chart_row,
-                        target_reference,
-                        mapping,
-                        root_reference,
-                        source_uv,
-                        source_chart_uv,
-                        source_chart_solver,
-                    )
-                )
-                distance_lower, distance_upper = _mapped_physical_distance_bounds(
-                    query,
-                    trace.source_chart_ids[row],
-                    source_parameter,
-                    trace.target_points[row],
-                )
-                if (
-                    trace.target_reference_points[row] != target_reference
-                    or trace.root_reference_points[row] != root_reference
-                    or trace.source_parameters[row] != source_parameter
-                    or not np.array_equal(
-                        source_point.view(np.uint64),
-                        trace.source_points[row].view(np.uint64),
-                    )
-                    or not np.array_equal(
-                        tangents.view(np.uint64), trace.tangents[row].view(np.uint64)
-                    )
-                    or not np.array_equal(
-                        normal.view(np.uint64), trace.normals[row].view(np.uint64)
-                    )
-                    or trace.distance_lower_bounds[row] != distance_lower
-                    or trace.distance_upper_bounds[row] != distance_upper
-                ):
-                    raise ValueError(
-                        "Mapped root source chart point or physical derivative evidence does not replay."
-                    )
-            rows = trace.geometry_node_rows
-            target_cells = trace.target_cell_global_ids
-            local_dofs = trace.target_local_dofs
-            target_points = trace.target_points
-            reference_points = trace.target_reference_points
+        trace = self.mapped_chart_trace
+        if trace is not None:
+            self._revalidate_mapped_trace(mesh, query, trace, elements, cell_rows)
         else:
-            if self.source_surface_charts is not None or self.implicit_root_trace is None:
-                raise ValueError("Implicit root trace/source authority is incomplete.")
-            trace = self.implicit_root_trace
-            root_witness = self.implicit_root_chart_witness
-            root_vertices = self.implicit_root_cell_vertex_global_ids
-            root_scope = _root_query_revision(query)
-            implicit_entity = source_entity_id(
-                self.source_id,
-                self.source_revision,
-                "implicit-surface",
-                "zero-set",
-            )
-            if (
-                not isinstance(root_witness, SourceBoundaryChartWitness)
-                or root_vertices is None
-                or root_vertices.shape != (len(root_witness.source_chart_ids), 3)
-                or root_witness.source_id != self.source_id
-                or root_witness.source_revision != self.source_revision
-                or root_witness.source_query_id != root_scope
-                or root_witness.source_entity_ids
-                != tuple(implicit_entity for _ in root_witness.source_chart_ids)
-                or self.chart_witness.source_entity_ids
-                != tuple(implicit_entity for _ in self.chart_witness.source_chart_ids)
-                or np.unique(root_witness.cell_global_ids).size
-                != len(root_witness.source_chart_ids)
-                or not np.array_equal(
-                    root_witness.entity_global_ids, root_witness.cell_global_ids
-                )
-                or np.any(root_witness.local_entity_indices != -1)
-            ):
-                raise ValueError(
-                    "Implicit layer evidence changed its source-wall root-chart authority."
-                )
-            root_chart_rows = _implicit_root_witness_rows(
-                root_witness,
-                self.chart_witness,
-                tuple(
-                    int(value)
-                    for value in self.chart_column_identity.source_wall_cell_ids
-                ),
-            )
-            root_vertex_ids = set(int(value) for value in root_vertices.reshape(-1))
-            for row, chart_row in enumerate(trace.chart_rows):
-                chart_index = int(chart_row)
-                if chart_index < 0 or chart_index >= len(root_chart_rows):
-                    raise ValueError(
-                        "Implicit trace chart row is absent from the target witness."
-                    )
-                root_index = root_chart_rows[chart_index]
-                if (
-                    int(self.chart_witness.cell_global_ids[chart_index])
-                    != int(trace.target_cell_global_ids[row])
-                    or _column_identity_row(trace.column_identity, row)
-                    != _column_identity_row(self.chart_column_identity, chart_index)
-                    or trace.source_cell_keys[row]
-                    != tuple(
-                        int(value)
-                        for value in root_witness.implicit_cell_keys[root_index]
-                    )
-                    or trace.root_edge_keys[row]
-                    != tuple(
-                        tuple(
-                            tuple(int(value) for value in endpoint) for endpoint in edge
-                        )
-                        for edge in root_witness.implicit_root_edge_keys[root_index]
-                    )
-                    or not set(
-                        self.chart_column_identity.source_column_root_vertex_ids[
-                            chart_index
-                        ]
-                    )
-                    <= root_vertex_ids
-                ):
-                    raise ValueError(
-                        "Implicit layer column/root ancestry does not match its retained source chart."
-                    )
-            if not isinstance(query, SourceBoundaryProjectionQuery):
-                raise ValueError(
-                    "Adaptive implicit evidence requires its native projection query."
-                )
-            adaptive_query = _adaptive_implicit_source_query(query)
-            from ..geometry.implicit._source_charts import (
-                prepare_adaptive_implicit_root_charts,
-            )
-
-            root_map = prepare_adaptive_implicit_root_charts(
-                mesh,
-                geometry,
-                adaptive_query,
-                self.chart_witness,
-                frame_id=self.frame_id,
-                tolerance=self.fidelity.tolerance,
-                maximum_normal_deviation=self.fidelity.maximum_normal_deviation,
-            )
-            if (
-                root_map.witness_id != self.implicit_map_witness_id
-                or tuple(root_map.chart_evidence) != self.implicit_chart_evidence
-                or root_map.status != "certified"
-            ):
-                raise ValueError(
-                    "Adaptive implicit root-map evidence no longer revalidates."
-                )
-            # The fidelity proof replays on the root charts just prepared for
-            # its own source and controls; they are never prepared twice.
-            self._replay_fidelity(mesh, geometry, root_map)
-            replayed = root_map.project_targets(
-                tuple(int(chart_row) for chart_row in trace.chart_rows),
-                trace.target_reference_points,
-            )
-            for row, point in enumerate(replayed):
-                if (
-                    point.status != trace.statuses[row]
-                    or point.source_cell_key != trace.source_cell_keys[row]
-                    or point.root_edge_keys != trace.root_edge_keys[row]
-                    or not np.array_equal(point.point, trace.source_points[row])
-                    or point.displacement_upper != trace.displacement_upper[row]
-                    or point.root_error != trace.root_error[row]
-                ):
-                    raise ValueError(
-                        "Adaptive implicit root lift does not replay for this target map."
-                    )
-            rows = trace.geometry_node_rows
-            target_cells = trace.target_cell_global_ids
-            local_dofs = trace.target_local_dofs
-            target_points = trace.target_points
-            reference_points = trace.target_reference_points
+            trace = self._revalidate_implicit_trace(mesh, geometry, query)
+        rows = trace.geometry_node_rows
+        target_cells = trace.target_cell_global_ids
+        local_dofs = trace.target_local_dofs
+        target_points = trace.target_points
+        reference_points = trace.target_reference_points
         reference_nodes_by_block = {}
         for row, (node_row, cell_id, local_dof, reference) in enumerate(
             zip(rows, target_cells, local_dofs, reference_points, strict=True)

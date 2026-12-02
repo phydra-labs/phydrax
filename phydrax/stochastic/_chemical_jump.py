@@ -8,6 +8,7 @@ from math import factorial
 from typing import Any
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
@@ -219,15 +220,22 @@ class ChemicalJumpProcess(AbstractJumpProcess):
 def _falling_factorial_mass_action(
     counts: Array, orders: Array, normalization: Array, maximum_order: int
 ) -> Array:
-    terms = []
-    for species in range(orders.shape[-1]):
-        order = orders[:, species]
-        value = counts[..., species, None]
-        factor = jnp.ones(value.shape[:-1] + (orders.shape[0],), dtype=counts.dtype)
-        for count in range(maximum_order):
-            factor = factor * jnp.where(order > count, value - float(count), 1.0)
-        terms.append(factor / normalization[:, species])
-    return jnp.prod(jnp.stack(terms, axis=-1), axis=-1)
+    def species(i: Array) -> Array:
+        order = orders[:, i]
+        value = counts[..., i, None]
+        initial = jnp.ones(value.shape[:-1] + (orders.shape[0],), dtype=counts.dtype)
+
+        def multiply(count: int, product: Array) -> Array:
+            return product * jnp.where(
+                order > count, value - jnp.asarray(count, dtype=counts.dtype), 1
+            )
+
+        return (
+            jax.lax.fori_loop(0, maximum_order, multiply, initial) / normalization[:, i]
+        )
+
+    terms = jax.lax.map(species, jnp.arange(orders.shape[-1], dtype=jnp.int32))
+    return jnp.prod(jnp.moveaxis(terms, 0, -1), axis=-1)
 
 
 __all__ = ["ChemicalJumpProcess", "ChemicalJumpRuntime"]

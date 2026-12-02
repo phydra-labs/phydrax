@@ -537,7 +537,8 @@ def _channel_moments(
             mean = local_mean
             second = local_second
             continue
-        assert second is not None
+        if second is None:
+            raise RuntimeError("Channel moments lost their second central moment.")
         total = count + local_count
         delta = local_mean - mean
         second = (
@@ -547,7 +548,8 @@ def _channel_moments(
         )
         mean = mean + delta * (float(local_count) / float(total))
         count = total
-    assert mean is not None and second is not None and count > 0
+    if mean is None or second is None or count <= 0:
+        raise ValueError("Channel moments require nonempty training observations.")
     scale = jnp.maximum(jnp.sqrt(second / float(count)), float(epsilon))
     return mean, scale
 

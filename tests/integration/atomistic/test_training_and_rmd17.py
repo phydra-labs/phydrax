@@ -85,6 +85,13 @@ def _targets(batch: Any) -> Any:
     return prediction.energy, prediction.forces
 
 
+@pytest.fixture(scope="module")
+def atomistic_energy_examples() -> tuple[AtomisticBatch, jax.Array]:
+    batch = _batch()
+    energy, _ = _targets(batch)
+    return batch, energy
+
+
 def _loader(
     batch: Any,
     *,
@@ -146,7 +153,7 @@ def _assert_trees_bitwise_equal(observed: Any, expected: Any) -> None:
             assert observed_leaf == expected_leaf
 
 
-def test_training_and_rmd17_scenario_1() -> None:
+def test_atomistic_training_reports_decomposed_and_decreasing_objective() -> None:
     for target_kind in ["energy", "force", "joint"]:
         batch = _batch()
         energy, forces = _targets(batch)
@@ -167,9 +174,13 @@ def test_training_and_rmd17_scenario_1() -> None:
         )
         assert float(result.training_values[-1]) < float(result.training_values[0])
         assert bool(result.successful)
+
+
+def test_atomistic_training_normalization_excludes_validation_data(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
     # Fitted normalization reads the training labels only.
-    batch = _batch()
-    energy, _ = _targets(batch)
+    batch, energy = atomistic_energy_examples
     problem_a = _problem(
         batch,
         energy=energy,
@@ -196,6 +207,12 @@ def test_training_and_rmd17_scenario_1() -> None:
     assert first.normalization.fitted == (True,)
     assert first.normalization.fitted_from == problem_a.training.semantics_id
     assert float(first.validation_values[0]) != float(second.validation_values[0])
+
+
+def test_streamed_atomistic_training_resumes_bitwise(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
+    batch, energy = atomistic_energy_examples
     # Bitwise continuation requires ordered accumulation: fast reductions keep
     # their nondeterministic rounding on accelerators.
     problem = _problem(
@@ -232,9 +249,10 @@ def test_training_and_rmd17_scenario_1() -> None:
     assert continued.result_id == uninterrupted.result_id
 
 
-def test_training_and_rmd17_scenario_2() -> None:
-    batch = _batch()
-    energy, _ = _targets(batch)
+def test_atomistic_training_terminates_with_nonfinite_supervision_status(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
+    batch, energy = atomistic_energy_examples
     # An available nonfinite label is never treated as missing: the first
     # window is rejected and the result stays at the initial boundary.
     # The scale is declared: a fitted scale refuses nonfinite training labels.
@@ -253,6 +271,12 @@ def test_training_and_rmd17_scenario_2() -> None:
     assert result.training_values.shape == (0,)
     assert result.cursor.cursor_id == problem.training.start(0).cursor_id
     np.testing.assert_array_equal(result.validation_steps, [0])
+
+
+def test_atomistic_training_emits_ordered_typed_iteration_events(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
+    batch, energy = atomistic_energy_examples
     events = []
     session = IterationSession(
         "atomistic-training-test",
@@ -280,6 +304,12 @@ def test_training_and_rmd17_scenario_2() -> None:
         TrainingIterationKind.VALIDATION,
         TrainingIterationKind.RUN_TERMINAL,
     ]
+
+
+def test_atomistic_continuation_rejects_changed_validation_masks(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
+    batch, energy = atomistic_energy_examples
     first_problem = _problem(
         batch,
         energy=energy,
@@ -303,7 +333,7 @@ def test_training_and_rmd17_scenario_2() -> None:
         )
 
 
-def test_training_and_rmd17_scenario_3() -> None:
+def test_atomistic_supervision_masks_nonfinite_targets_before_computation() -> None:
     batch = _batch()
     energy, forces = _targets(batch)
     energy = energy.at[1].set(jnp.nan)
@@ -323,8 +353,12 @@ def test_training_and_rmd17_scenario_3() -> None:
     )
     assert int(result.status) == int(AtomisticStatus.SUCCESS)
     assert bool(jnp.all(jnp.isfinite(result.training_values)))
-    batch = _batch()
-    energy, _ = _targets(batch)
+
+
+def test_atomistic_validation_overflow_reports_neighbor_status(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
+    batch, energy = atomistic_energy_examples
     result = fit_atomistic_potential(
         _potential(jr.key(43)),
         _problem(batch, energy=energy, execution=_execution(0)),
@@ -335,6 +369,12 @@ def test_training_and_rmd17_scenario_3() -> None:
     assert int(result.status) == int(AtomisticStatus.NEIGHBOR_OVERFLOW)
     assert result.termination == "failed_validation_evaluation"
     assert result.training_values.shape == (0,)
+
+
+def test_atomistic_continuation_rejects_changed_model_configuration(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
+    batch, energy = atomistic_energy_examples
     problem = _problem(batch, energy=energy)
     continuation = fit_atomistic_potential(
         _potential(jr.key(405)), problem, AtomisticTrainingPolicy(maximum_steps=0)
@@ -354,6 +394,12 @@ def test_training_and_rmd17_scenario_3() -> None:
             AtomisticTrainingPolicy(maximum_steps=1),
             continuation=continuation,
         )
+
+
+def test_atomistic_training_selects_step_zero_and_assigns_new_revision(
+    atomistic_energy_examples: tuple[AtomisticBatch, jax.Array],
+) -> None:
+    batch, energy = atomistic_energy_examples
     initial = _potential(jr.key(44))
     result = fit_atomistic_potential(
         initial, _problem(batch, energy=energy), AtomisticTrainingPolicy(maximum_steps=1)

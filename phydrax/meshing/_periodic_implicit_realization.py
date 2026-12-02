@@ -59,7 +59,10 @@ from .._strict import StrictModule
 from .._trainable import NonTrainableState
 from ..discretization import CellMesh
 from ..discretization._periodic_exact import apply_periodic
-from ..discretization.fem._periodic_cell import PeriodicSimplexSpace, simplex_gradients
+from ..discretization.fem._periodic_cell import (
+    _signed_tetrahedron_volume,
+    PeriodicSimplexSpace,
+)
 from ..geometry._capabilities import GeometryCapability
 from ..geometry._certificate import (
     DistanceSemantics,
@@ -415,7 +418,8 @@ class PeriodicImplicitRealizationPlan(StrictModule, NonTrainableState):
         sign_kept = jnp.all((interior_field < 0.0) == self.interior_inside) & jnp.all(
             interior_field != 0.0
         )
-        volumes, _ = simplex_gradients(self.space.cell_coordinates(cartesian, vectors))
+        corners = self.space.cell_coordinates(cartesian, vectors)
+        volumes = _signed_tetrahedron_volume(corners[:, 1:] - corners[:, :1])
         margins = kernel.gap_margins(state)
         measure = jnp.abs(jnp.linalg.det(vectors))
         fraction = jnp.sum(jnp.where(self.region_cells, volumes, 0.0)) / measure

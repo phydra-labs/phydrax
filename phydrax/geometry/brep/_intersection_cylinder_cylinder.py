@@ -38,6 +38,7 @@ from ._intersection_curve import (
     _OrthogonalCylinderFamily,
     _SingularOrthogonalCylinderFamily,
     IntersectionCurve,
+    OrthogonalCylinderSeamCrossing,
     orthogonal_cylinder_family,
     SurfacePairSystem,
     SurfaceRegion,
@@ -181,6 +182,138 @@ def _cylinder_chart_point(
     return np.asarray((angle_first, z, parameter, height_second), dtype=np.float64)
 
 
+type _CylinderSegment = tuple[
+    float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+]
+type _CylinderBounds = tuple[np.ndarray, np.ndarray]
+type _SourceChart = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+
+
+def _prepare_proxy_cylinder_source_transport(
+    source_regions: tuple[SurfaceRegion, SurfaceRegion] | None,
+    source_slopes: tuple[Fraction, Fraction] | None,
+    pair_preparation: Callable[
+        [SurfacePairSystem, tuple[SurfaceRegion, SurfaceRegion] | None], KrawczykEvaluator
+    ]
+    | None,
+    /,
+) -> tuple[
+    SurfacePairSystem | None,
+    KrawczykEvaluator | None,
+    np.ndarray | None,
+    np.ndarray | None,
+    Callable[[np.ndarray, np.ndarray], _CylinderBounds],
+    Callable[[np.ndarray, np.ndarray, np.ndarray, np.ndarray], _SourceChart | None],
+]:
+    """Prepare and reprove proxy chart intervals on the actual authored source."""
+    from ._intersection_curve import _prepare_pair
+
+    source_pair = None
+    source_prepared = None
+    source_lower = source_upper = None
+    if source_regions is not None and source_slopes is not None:
+        source_pair = SurfacePairSystem(source_regions[0].patch, source_regions[1].patch)
+        source_prepared = (
+            _prepare_pair(source_pair, source_regions=source_regions)
+            if pair_preparation is None
+            else pair_preparation(source_pair, source_regions)
+        )
+        first_source_box = np.asarray(source_regions[0].parameter_box, dtype=np.float64)
+        second_source_box = np.asarray(source_regions[1].parameter_box, dtype=np.float64)
+        source_lower = np.concatenate((first_source_box[0], second_source_box[0]))
+        source_upper = np.concatenate((first_source_box[1], second_source_box[1]))
+
+    def source_point(point: np.ndarray, /) -> np.ndarray:
+        result = point.copy()
+        if source_slopes is not None:
+            for axis, slope in ((1, source_slopes[0]), (3, source_slopes[1])):
+                result[axis] = float(Fraction.from_float(float(point[axis])) / slope)
+        return result
+
+    def source_box(
+        lower: np.ndarray, upper: np.ndarray, /
+    ) -> tuple[np.ndarray, np.ndarray]:
+        result_lower, result_upper = lower.copy(), upper.copy()
+        if source_slopes is not None:
+            from .._rational import fraction_down, fraction_up
+
+            for axis, slope in ((1, source_slopes[0]), (3, source_slopes[1])):
+                first_value = Fraction.from_float(float(lower[axis])) / slope
+                last_value = Fraction.from_float(float(upper[axis])) / slope
+                result_lower[axis] = fraction_down(min(first_value, last_value))
+                result_upper[axis] = fraction_up(max(first_value, last_value))
+        return result_lower, result_upper
+
+    def source_bounds_admit(lower: np.ndarray, upper: np.ndarray, /) -> bool:
+        if source_regions is None or source_lower is None or source_upper is None:
+            return False
+        for axis in range(4):
+            if source_lower[axis] <= lower[axis] and upper[axis] <= source_upper[axis]:
+                continue
+            region_index, local_axis = divmod(axis, 2)
+            patch = source_regions[region_index].patch
+            period = patch.periods[local_axis]
+            symbols = patch.native_period_symbols()
+            if period is None or symbols[local_axis] != "two_pi":
+                return False
+            region_box = np.asarray(
+                source_regions[region_index].parameter_box, dtype=np.float64
+            )
+            exact_span = Fraction.from_float(float(region_box[1, local_axis])) - (
+                Fraction.from_float(float(region_box[0, local_axis]))
+            )
+            exact_period = Fraction.from_float(float(period))
+            exact_width = Fraction.from_float(float(upper[axis])) - Fraction.from_float(
+                float(lower[axis])
+            )
+            if exact_span != exact_period or exact_width > exact_period:
+                return False
+        return True
+
+    def certify_source_chart(
+        lower: np.ndarray,
+        upper: np.ndarray,
+        start: np.ndarray,
+        end: np.ndarray,
+        /,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        if source_prepared is None or source_lower is None or source_upper is None:
+            return source_point(start), source_point(end), lower.copy(), upper.copy()
+        chart_lower, chart_upper = source_box(lower, upper)
+        chart_start, chart_end = source_point(start), source_point(end)
+        if not source_bounds_admit(chart_lower, chart_upper):
+            return None
+        witness = krawczyk(
+            source_prepared,
+            chart_lower[None, :],
+            chart_upper[None, :],
+            parameter_axis=2,
+        )
+        if not (
+            bool(witness.certified[0])
+            and np.all(np.isfinite(witness.lower[0]))
+            and np.all(np.isfinite(witness.upper[0]))
+        ):
+            return None
+        if (
+            np.any(chart_start < chart_lower)
+            or np.any(chart_start > chart_upper)
+            or np.any(chart_end < chart_lower)
+            or np.any(chart_end > chart_upper)
+        ):
+            return None
+        return chart_start, chart_end, chart_lower, chart_upper
+
+    return (
+        source_pair,
+        source_prepared,
+        source_lower,
+        source_upper,
+        source_box,
+        certify_source_chart,
+    )
+
+
 def _orthogonal_cylinder_branch(
     first: SurfaceRegion,
     second: SurfaceRegion,
@@ -290,103 +423,86 @@ def _orthogonal_cylinder_branch(
     prepared = (
         _prepare_pair(pair) if pair_preparation is None else pair_preparation(pair, None)
     )
-    source_pair = None
-    source_prepared = None
-    source_lower = source_upper = None
-    if source_regions is not None and source_slopes is not None:
-        source_pair = SurfacePairSystem(source_regions[0].patch, source_regions[1].patch)
-        source_prepared = (
-            _prepare_pair(source_pair, source_regions=source_regions)
-            if pair_preparation is None
-            else pair_preparation(source_pair, source_regions)
+    (
+        source_pair,
+        source_prepared,
+        source_lower,
+        source_upper,
+        source_box,
+        certify_source_chart,
+    ) = _prepare_proxy_cylinder_source_transport(
+        source_regions, source_slopes, pair_preparation
+    )
+
+    def chart_point(u: float, reference: float, /) -> np.ndarray:
+        return _cylinder_chart_point(
+            a,
+            b,
+            n,
+            delta_n,
+            delta_a,
+            delta_b,
+            phase,
+            orientation,
+            radius_first,
+            radius_second,
+            sign,
+            u,
+            reference,
         )
-        first_source_box = np.asarray(source_regions[0].parameter_box, dtype=np.float64)
-        second_source_box = np.asarray(source_regions[1].parameter_box, dtype=np.float64)
-        source_lower = np.concatenate((first_source_box[0], second_source_box[0]))
-        source_upper = np.concatenate((first_source_box[1], second_source_box[1]))
 
-    def source_point(point: np.ndarray, /) -> np.ndarray:
-        result = point.copy()
-        if source_slopes is not None:
-            for axis, slope in ((1, source_slopes[0]), (3, source_slopes[1])):
-                result[axis] = float(Fraction.from_float(float(point[axis])) / slope)
-        return result
+    segments, unresolved = _subdivide_proxy_cylinder_graph(
+        u_lower,
+        u_upper,
+        float(np.asarray(first_box[0, 0])),
+        phase,
+        orientation,
+        delta_n,
+        radius_second,
+        prepared,
+        chart_point,
+        certify_source_chart,
+        source_box if source_regions is not None else None,
+        policy,
+    )
 
-    def source_box(
-        lower: np.ndarray, upper: np.ndarray, /
-    ) -> tuple[np.ndarray, np.ndarray]:
-        result_lower, result_upper = lower.copy(), upper.copy()
-        if source_slopes is not None:
-            from .._rational import fraction_down, fraction_up
+    if unresolved:
+        return None, tuple(unresolved)
+    return _attach_proxy_cylinder_branch_nodes(
+        first,
+        second,
+        policy,
+        pair,
+        prepared,
+        source_regions,
+        source_pair,
+        source_prepared,
+        source_lower,
+        source_upper,
+        first_box,
+        second_box,
+        segments,
+    )
 
-            for axis, slope in ((1, source_slopes[0]), (3, source_slopes[1])):
-                first_value = Fraction.from_float(float(lower[axis])) / slope
-                last_value = Fraction.from_float(float(upper[axis])) / slope
-                result_lower[axis] = fraction_down(min(first_value, last_value))
-                result_upper[axis] = fraction_up(max(first_value, last_value))
-        return result_lower, result_upper
 
-    def source_bounds_admit(lower: np.ndarray, upper: np.ndarray, /) -> bool:
-        if source_regions is None or source_lower is None or source_upper is None:
-            return False
-        for axis in range(4):
-            if source_lower[axis] <= lower[axis] and upper[axis] <= source_upper[axis]:
-                continue
-            region_index, local_axis = divmod(axis, 2)
-            patch = source_regions[region_index].patch
-            period = patch.periods[local_axis]
-            symbols = patch.native_period_symbols()
-            if period is None or symbols[local_axis] != "two_pi":
-                return False
-            region_box = np.asarray(
-                source_regions[region_index].parameter_box, dtype=np.float64
-            )
-            exact_span = Fraction.from_float(float(region_box[1, local_axis])) - (
-                Fraction.from_float(float(region_box[0, local_axis]))
-            )
-            exact_period = Fraction.from_float(float(period))
-            exact_width = Fraction.from_float(float(upper[axis])) - Fraction.from_float(
-                float(lower[axis])
-            )
-            if exact_span != exact_period or exact_width > exact_period:
-                return False
-        return True
-
-    def certify_source_chart(
-        lower: np.ndarray,
-        upper: np.ndarray,
-        start: np.ndarray,
-        end: np.ndarray,
-        /,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
-        if source_prepared is None or source_lower is None or source_upper is None:
-            return source_point(start), source_point(end), lower.copy(), upper.copy()
-        chart_lower, chart_upper = source_box(lower, upper)
-        chart_start, chart_end = source_point(start), source_point(end)
-        if not source_bounds_admit(chart_lower, chart_upper):
-            return None
-        witness = krawczyk(
-            source_prepared,
-            chart_lower[None, :],
-            chart_upper[None, :],
-            parameter_axis=2,
-        )
-        if not (
-            bool(witness.certified[0])
-            and np.all(np.isfinite(witness.lower[0]))
-            and np.all(np.isfinite(witness.upper[0]))
-        ):
-            return None
-        if (
-            np.any(chart_start < chart_lower)
-            or np.any(chart_start > chart_upper)
-            or np.any(chart_end < chart_lower)
-            or np.any(chart_end > chart_upper)
-        ):
-            return None
-        return chart_start, chart_end, chart_lower, chart_upper
-
-    start_angle = float(np.asarray(first_box[0, 0]))
+def _subdivide_proxy_cylinder_graph(
+    u_lower: float,
+    u_upper: float,
+    start_angle: float,
+    phase: float,
+    orientation: float,
+    delta_n: float,
+    radius_second: float,
+    prepared: KrawczykEvaluator,
+    chart_point: Callable[[float, float], np.ndarray],
+    certify_source_chart: Callable[
+        [np.ndarray, np.ndarray, np.ndarray, np.ndarray], _SourceChart | None
+    ],
+    source_box: Callable[[np.ndarray, np.ndarray], _CylinderBounds] | None,
+    policy: ParametricIntersectionPolicy,
+    /,
+) -> tuple[list[_CylinderSegment], list[UnresolvedParameterRegion]]:
+    """Split at trigonometric extrema, then certify each proxy and source chart."""
     starts: list[float] = [u_lower, u_upper]
     theta_start, theta_end = phase + orientation * u_lower, phase + orientation * u_upper
     theta_lo, theta_hi = sorted((theta_start, theta_end))
@@ -412,28 +528,12 @@ def _orthogonal_cylinder_branch(
         (breakpoints[index], breakpoints[index + 1])
         for index in range(len(breakpoints) - 1)
     ]
-    segments: list[
-        tuple[float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-    ] = []
+    segments: list[_CylinderSegment] = []
     unresolved: list[UnresolvedParameterRegion] = []
     while pending:
         lo, hi = pending.pop()
         middle = lo + 0.5 * (hi - lo)
-        reference = _cylinder_chart_point(
-            a,
-            b,
-            n,
-            delta_n,
-            delta_a,
-            delta_b,
-            phase,
-            orientation,
-            radius_first,
-            radius_second,
-            sign,
-            middle,
-            start_angle,
-        )[0]
+        reference = chart_point(middle, start_angle)[0]
         values = [lo, middle, hi]
         theta_l, theta_h = phase + orientation * lo, phase + orientation * hi
         theta_min, theta_max = sorted((theta_l, theta_h))
@@ -454,26 +554,7 @@ def _orthogonal_cylinder_branch(
                     u = orientation * (base + winding * math.tau - phase)
                     if lo < u < hi:
                         values.append(u)
-        q_values = np.stack(
-            [
-                _cylinder_chart_point(
-                    a,
-                    b,
-                    n,
-                    delta_n,
-                    delta_a,
-                    delta_b,
-                    phase,
-                    orientation,
-                    radius_first,
-                    radius_second,
-                    sign,
-                    u,
-                    reference,
-                )
-                for u in values
-            ]
-        )
+        q_values = np.stack([chart_point(u, reference) for u in values])
         chart_lo, chart_hi = np.min(q_values, axis=0), np.max(q_values, axis=0)
         chart_lo[2], chart_hi[2] = lo, hi
         free = np.asarray((0, 1, 3))
@@ -487,36 +568,8 @@ def _orthogonal_cylinder_branch(
         chart_hi[free] += pad
         result = krawczyk(prepared, chart_lo[None], chart_hi[None], parameter_axis=2)
         if bool(result.certified[0]):
-            q_lo = _cylinder_chart_point(
-                a,
-                b,
-                n,
-                delta_n,
-                delta_a,
-                delta_b,
-                phase,
-                orientation,
-                radius_first,
-                radius_second,
-                sign,
-                lo,
-                reference,
-            )
-            q_hi = _cylinder_chart_point(
-                a,
-                b,
-                n,
-                delta_n,
-                delta_a,
-                delta_b,
-                phase,
-                orientation,
-                radius_first,
-                radius_second,
-                sign,
-                hi,
-                reference,
-            )
+            q_lo = chart_point(lo, reference)
+            q_hi = chart_point(hi, reference)
             source_chart = certify_source_chart(chart_lo, chart_hi, q_lo, q_hi)
             if source_chart is not None:
                 chart_start, chart_end, chart_lower, chart_upper = source_chart
@@ -528,7 +581,7 @@ def _orthogonal_cylinder_branch(
         if hi - lo <= physical_resolution or not lo < middle < hi:
             unresolved_lower, unresolved_upper = (
                 source_box(chart_lo, chart_hi)
-                if source_regions is not None
+                if source_box is not None
                 else (chart_lo, chart_hi)
             )
             unresolved.append(
@@ -539,8 +592,26 @@ def _orthogonal_cylinder_branch(
             continue
         pending.append((middle, hi))
         pending.append((lo, middle))
-    if unresolved:
-        return None, tuple(unresolved)
+    return segments, unresolved
+
+
+def _attach_proxy_cylinder_branch_nodes(
+    first: SurfaceRegion,
+    second: SurfaceRegion,
+    policy: ParametricIntersectionPolicy,
+    pair: SurfacePairSystem,
+    prepared: KrawczykEvaluator,
+    source_regions: tuple[SurfaceRegion, SurfaceRegion] | None,
+    source_pair: SurfacePairSystem | None,
+    source_prepared: KrawczykEvaluator | None,
+    source_lower: np.ndarray | None,
+    source_upper: np.ndarray | None,
+    first_box: np.ndarray,
+    second_box: np.ndarray,
+    segments: list[_CylinderSegment],
+    /,
+) -> tuple[IntersectionCurve | None, tuple[UnresolvedParameterRegion, ...]]:
+    """Isolate source branch nodes and attach both adjacent deck images."""
     segments.sort(key=lambda value: value[0])
     node_values = [segments[0][0]] + [segment[1] for segment in segments]
     node_boxes: list[tuple[np.ndarray, np.ndarray]] = []
@@ -1006,23 +1077,64 @@ def _parallel_cylinder_separation(
     return None
 
 
-def _orthogonal_cylinder_family_intersection(
-    family: _OrthogonalCylinderFamily, /
-) -> SurfaceIntersectionResult:
-    """Construct the exact two-loop analytic branch atlas for a cylinder family."""
+def _bound_cylinder_family_nodes(
+    family: _OrthogonalCylinderFamily,
+    branch_sign: int,
+    layout: list[tuple[float, OrthogonalCylinderSeamCrossing | None]],
+    node_references: list[float],
+    node_values: np.ndarray,
+    /,
+) -> tuple[list[np.ndarray], list[np.ndarray], list[np.ndarray]] | None:
+    """Prove seam nodes and the closing deck image independently of chart assembly."""
     from ._intersection_curve import (
-        IntersectionCurve,
         orthogonal_cylinder_closing_root_bounds,
         orthogonal_cylinder_graph_bounds,
         orthogonal_cylinder_graph_point,
-        orthogonal_cylinder_seam_crossings,
-        OrthogonalCylinderSeamCrossing,
     )
 
-    regions = family.source_regions
-    small_region = regions[family.small_index]
-    small_box = np.asarray(small_region.parameter_box, dtype=np.float64)
-    theta_lower, theta_upper = float(small_box[0, 0]), float(small_box[1, 0])
+    theta_axis = 2 * family.small_index
+    node_lower: list[np.ndarray] = []
+    node_upper: list[np.ndarray] = []
+    node_points: list[np.ndarray] = []
+    for node, (theta, crossing) in enumerate(layout):
+        reference = node_references[node]
+        point = orthogonal_cylinder_graph_point(family, theta, branch_sign, reference)
+        theta_range = (
+            (theta, theta)
+            if crossing is None
+            else (
+                float(np.nextafter(np.nextafter(crossing.theta_lower, -np.inf), -np.inf)),
+                float(np.nextafter(np.nextafter(crossing.theta_upper, np.inf), np.inf)),
+            )
+        )
+        bounds = orthogonal_cylinder_graph_bounds(
+            family, *theta_range, branch_sign, reference
+        )
+        if bounds is None or point is None:
+            return None
+        lower, upper = bounds[0].copy(), bounds[1].copy()
+        if node == len(layout) - 1:
+            closing = orthogonal_cylinder_closing_root_bounds(
+                family, float(node_values[0]), branch_sign, reference
+            )
+            if closing is None:
+                return None
+            lower = np.minimum(lower, closing[0])
+            upper = np.maximum(upper, closing[1])
+        lower = np.minimum(np.nextafter(lower, -np.inf), point)
+        upper = np.maximum(np.nextafter(upper, np.inf), point)
+        if crossing is not None:
+            lower[theta_axis], upper[theta_axis] = theta_range
+        node_lower.append(lower)
+        node_upper.append(upper)
+        node_points.append(point)
+    return node_lower, node_upper, node_points
+
+
+def _cylinder_family_breakpoints(
+    family: _OrthogonalCylinderFamily, theta_lower: float, theta_upper: float, /
+) -> tuple[float, ...]:
+    """Partition the closed form at normal/profile extrema and zero normal offset."""
     phase_n = math.atan2(
         float(family.small_normal_coefficients[1]),
         float(family.small_normal_coefficients[0]),
@@ -1047,7 +1159,24 @@ def _orthogonal_cylinder_family_intersection(
         root_angle = math.acos(float(-family.delta_n / family.small_radius))
         for phase in (phase_n + root_angle, phase_n - root_angle):
             add_periodic(phase, math.tau)
-    ordered_breakpoints = tuple(sorted(breakpoints))
+    return tuple(sorted(breakpoints))
+
+
+def _orthogonal_cylinder_family_intersection(
+    family: _OrthogonalCylinderFamily, /
+) -> SurfaceIntersectionResult:
+    """Construct the exact two-loop analytic branch atlas for a cylinder family."""
+    from ._intersection_curve import (
+        IntersectionCurve,
+        orthogonal_cylinder_graph_bounds,
+        orthogonal_cylinder_seam_crossings,
+    )
+
+    regions = family.source_regions
+    small_region = regions[family.small_index]
+    small_box = np.asarray(small_region.parameter_box, dtype=np.float64)
+    theta_lower, theta_upper = float(small_box[0, 0]), float(small_box[1, 0])
+    ordered_breakpoints = _cylinder_family_breakpoints(family, theta_lower, theta_upper)
     if len(ordered_breakpoints) < 2:
         return _unresolved_surface(regions[0], regions[1], "continuation")
 
@@ -1155,49 +1284,12 @@ def _orthogonal_cylinder_family_intersection(
             [theta if crossing is None else large_lower for theta, crossing in layout],
             dtype=np.float64,
         )
-        node_lower: list[np.ndarray] = []
-        node_upper: list[np.ndarray] = []
-        node_points: list[np.ndarray] = []
-        for node, (theta, crossing) in enumerate(layout):
-            reference = node_references[node]
-            point = orthogonal_cylinder_graph_point(family, theta, branch_sign, reference)
-            if crossing is None:
-                bounds = orthogonal_cylinder_graph_bounds(
-                    family, theta, theta, branch_sign, reference
-                )
-            else:
-                theta_range = (
-                    float(
-                        np.nextafter(np.nextafter(crossing.theta_lower, -np.inf), -np.inf)
-                    ),
-                    float(
-                        np.nextafter(np.nextafter(crossing.theta_upper, np.inf), np.inf)
-                    ),
-                )
-                bounds = orthogonal_cylinder_graph_bounds(
-                    family, *theta_range, branch_sign, reference
-                )
-            if bounds is None or point is None:
-                return _unresolved_surface(regions[0], regions[1], "continuation")
-            lower, upper = bounds[0].copy(), bounds[1].copy()
-            if node == len(layout) - 1:
-                # The closing node is the start root's exact one-turn deck image,
-                # not only the root on the float slice that represents it.
-                closing = orthogonal_cylinder_closing_root_bounds(
-                    family, float(node_values[0]), branch_sign, reference
-                )
-                if closing is None:
-                    return _unresolved_surface(regions[0], regions[1], "continuation")
-                lower = np.minimum(lower, closing[0])
-                upper = np.maximum(upper, closing[1])
-            lower = np.minimum(np.nextafter(lower, -np.inf), point)
-            upper = np.maximum(np.nextafter(upper, np.inf), point)
-            if crossing is not None:
-                # The small angle is the free variable of a seam node's box.
-                lower[theta_axis], upper[theta_axis] = theta_range
-            node_lower.append(lower)
-            node_upper.append(upper)
-            node_points.append(point)
+        nodes = _bound_cylinder_family_nodes(
+            family, branch_sign, layout, node_references, node_values
+        )
+        if nodes is None:
+            return _unresolved_surface(regions[0], regions[1], "continuation")
+        node_lower, node_upper, node_points = nodes
 
         charts = []
         node_shifts = np.zeros((len(node_values), 2, 4), dtype=np.int32)

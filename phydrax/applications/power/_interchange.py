@@ -424,6 +424,13 @@ def parse_matpower(
     because MATPOWER canonical carries no frequency (also recorded in the report).
     """
     ctx = _Import("MATPOWER", (text,), limits)
+    base, matrices = _read_matpower_literals(ctx, text)
+    return _adapt_matpower_network(ctx, base, matrices)
+
+
+def _read_matpower_literals(
+    ctx: _Import, text: str, /
+) -> tuple[float, dict[str, list[list[float]]]]:
     if "%{" in text or "%}" in text:
         ctx.fail(
             "/source",
@@ -460,31 +467,10 @@ def parse_matpower(
             ctx.fail(path, "Unknown MATPOWER field semantics.", unsupported=True)
         if name in assigned:
             ctx.fail(path, "Duplicate assignment.")
-        cursor = match.end()
-        if name in {"bus", "gen", "branch", "gencost"}:
-            if source[cursor : cursor + 1] != "[":
-                ctx.fail(path, "Expected a literal numeric matrix.")
-            end = source.find("]", cursor + 1)
-            if end < 0:
-                ctx.fail(path, "Unterminated matrix.")
-            matrices[name] = _numeric_rows(ctx, source[cursor + 1 : end], path)
-            assigned.add(name)
-            cursor = end + 1
-        else:
-            end = source.find(";", cursor)
-            if end < 0:
-                ctx.fail(path, "Scalar assignment requires semicolon.")
-            token = ctx.token(source[cursor:end].strip(), path)
-            if name == "version":
-                if token != "'2'":
-                    ctx.fail(
-                        path, "Only MATPOWER version '2' is supported.", unsupported=True
-                    )
-                assigned.add(name)
-            else:
-                numbers[name] = ctx.number(token, path)
-                assigned.add(name)
-            cursor = end
+        cursor = _read_matpower_literal(
+            ctx, source, match.end(), name, path, matrices, numbers
+        )
+        assigned.add(name)
         terminator = re.match(r"[ \t\r\n]*;", source[cursor:])
         if terminator is None:
             ctx.fail(path, "Assignment requires a semicolon.")
@@ -494,6 +480,42 @@ def parse_matpower(
     base = numbers["baseMVA"]
     if base <= 0:
         ctx.fail("/mpc/baseMVA", "Base MVA must be positive.")
+    return base, matrices
+
+
+def _read_matpower_literal(
+    ctx: _Import,
+    source: str,
+    cursor: int,
+    name: str,
+    path: str,
+    matrices: dict[str, list[list[float]]],
+    numbers: dict[str, float],
+    /,
+) -> int:
+    if name in {"bus", "gen", "branch", "gencost"}:
+        if source[cursor : cursor + 1] != "[":
+            ctx.fail(path, "Expected a literal numeric matrix.")
+        end = source.find("]", cursor + 1)
+        if end < 0:
+            ctx.fail(path, "Unterminated matrix.")
+        matrices[name] = _numeric_rows(ctx, source[cursor + 1 : end], path)
+        return end + 1
+    end = source.find(";", cursor)
+    if end < 0:
+        ctx.fail(path, "Scalar assignment requires semicolon.")
+    token = ctx.token(source[cursor:end].strip(), path)
+    if name == "version":
+        if token != "'2'":
+            ctx.fail(path, "Only MATPOWER version '2' is supported.", unsupported=True)
+    else:
+        numbers[name] = ctx.number(token, path)
+    return end
+
+
+def _adapt_matpower_network(
+    ctx: _Import, base: float, matrices: dict[str, list[list[float]]], /
+) -> PowerCaseAdaptation:
     buses, branches, generators, loads, shunts = [], [], [], [], []
     controls: dict[str, BusControl] = {}
     for row in matrices["bus"]:
@@ -523,39 +545,7 @@ def parse_matpower(
         if row[4] or row[5]:
             shunts.append(Shunt(bus=bid, g=row[4] / base, b=row[5] / base))
     gen_rows = matrices["gen"]
-    costs = [(0.0, 0.0, 0.0)] * len(gen_rows)
-    if "gencost" in matrices:
-        if len(matrices["gencost"]) != len(gen_rows):
-            ctx.fail(
-                "/mpc/gencost",
-                "Exactly one real-power cost row per generator is supported.",
-                unsupported=True,
-            )
-        for index, row in enumerate(matrices["gencost"]):
-            path = f"/mpc/gencost/{index}"
-            if len(row) < 5:
-                ctx.fail(path, "Incomplete polynomial cost.")
-            n = ctx.integer(row[3], path)
-            if row[0] != 2 or n not in (1, 2, 3):
-                ctx.fail(
-                    path,
-                    "Only degree <= 2 polynomial P costs are supported.",
-                    unsupported=True,
-                )
-            if len(row) != 4 + n:
-                ctx.fail(path, "Coefficient count does not match NCOST.")
-            if row[1] or row[2]:
-                ctx.fail(
-                    path,
-                    "Startup/shutdown costs need commitment semantics.",
-                    unsupported=True,
-                )
-            coefficients = [0.0] * (3 - n) + row[4:]
-            costs[index] = (
-                coefficients[0] * base * base,
-                coefficients[1] * base,
-                coefficients[2],
-            )
+    costs = _matpower_costs(ctx, matrices.get("gencost"), len(gen_rows), base)
     for index, row in enumerate(gen_rows):
         path = f"/mpc/gen/{index}"
         if len(row) not in (10, 21):
@@ -631,6 +621,50 @@ def parse_matpower(
     )
 
 
+def _matpower_costs(
+    ctx: _Import,
+    rows: list[list[float]] | None,
+    generator_count: int,
+    base: float,
+    /,
+) -> list[tuple[float, float, float]]:
+    costs = [(0.0, 0.0, 0.0)] * generator_count
+    if rows is None:
+        return costs
+    if len(rows) != generator_count:
+        ctx.fail(
+            "/mpc/gencost",
+            "Exactly one real-power cost row per generator is supported.",
+            unsupported=True,
+        )
+    for index, row in enumerate(rows):
+        path = f"/mpc/gencost/{index}"
+        if len(row) < 5:
+            ctx.fail(path, "Incomplete polynomial cost.")
+        n = ctx.integer(row[3], path)
+        if row[0] != 2 or n not in (1, 2, 3):
+            ctx.fail(
+                path,
+                "Only degree <= 2 polynomial P costs are supported.",
+                unsupported=True,
+            )
+        if len(row) != 4 + n:
+            ctx.fail(path, "Coefficient count does not match NCOST.")
+        if row[1] or row[2]:
+            ctx.fail(
+                path,
+                "Startup/shutdown costs need commitment semantics.",
+                unsupported=True,
+            )
+        coefficients = [0.0] * (3 - n) + row[4:]
+        costs[index] = (
+            coefficients[0] * base * base,
+            coefficients[1] * base,
+            coefficients[2],
+        )
+    return costs
+
+
 def _psse_fields(ctx: _Import, text: str, path: str) -> list[str]:
     """PSS/E comma/space literals, single-quoted strings and slash comments."""
     fields = []
@@ -701,12 +735,9 @@ def _parse_psse_sections(lines: list[str], ctx: _Import, /) -> list[list[list[st
     return sections
 
 
-def _parse_psse_network_sections(
-    sections: list[list[list[str]]],
-    ctx: _Import,
-    base: float,
-    /,
-) -> _PsseNetwork:
+def _validate_psse_administrative_sections(
+    sections: list[list[list[str]]], ctx: _Import, /
+) -> None:
     for index, rows in enumerate(sections[6:], 6):
         if rows and index not in (6, 12, 14):
             ctx.fail(
@@ -734,7 +765,16 @@ def _parse_psse_network_sections(
                 f"/RAW/section/{index}",
                 "Administrative area/zone/owner records omitted; no interchange dispatch is performed.",
             )
-    buses, branches, generators, loads, shunts = [], [], [], [], []
+
+
+def _parse_psse_network_sections(
+    sections: list[list[list[str]]],
+    ctx: _Import,
+    base: float,
+    /,
+) -> _PsseNetwork:
+    _validate_psse_administrative_sections(sections, ctx)
+    buses, branches, loads, shunts = [], [], [], []
     bus_ids: set[str] = set()
     controls: dict[str, BusControl] = {}
 
@@ -816,9 +856,27 @@ def _parse_psse_network_sections(
                 f"{path}/{identifier}:{row[1]}",
                 "Out-of-service fixed shunt omitted from admittance.",
             )
+    generators, machine_data = _parse_psse_generators(
+        sections[3], ctx, base, controls, num, bid
+    )
+    _append_psse_branches(sections[4], ctx, base, branches, shunts, num, bid)
+    _append_psse_transformers(sections[5], ctx, base, branches, num, bid)
+    return buses, branches, generators, loads, shunts, machine_data, controls, num, bid
+
+
+def _parse_psse_generators(
+    rows: list[list[str]],
+    ctx: _Import,
+    base: float,
+    controls: dict[str, BusControl],
+    num: Callable[[list[str], int, str], float],
+    bid: Callable[[str, str], str],
+    /,
+) -> tuple[list[Generator], _PsseMachineData]:
+    generators: list[Generator] = []
     machine_data: _PsseMachineData = {}
     active_generator_buses: set[str] = set()
-    for row in sections[3]:
+    for row in rows:
         path = "/RAW/generator"
         if len(row) not in (20, 22, 24, 26, 28):
             ctx.fail(
@@ -876,7 +934,20 @@ def _parse_psse_network_sections(
                 in_service=active,
             )
         )
-    for row in sections[4]:
+    return generators, machine_data
+
+
+def _append_psse_branches(
+    rows: list[list[str]],
+    ctx: _Import,
+    base: float,
+    branches: list[Branch],
+    shunts: list[Shunt],
+    num: Callable[[list[str], int, str], float],
+    bid: Callable[[str, str], str],
+    /,
+) -> None:
+    for row in rows:
         path = "/RAW/branch"
         if len(row) not in (16, 18, 20, 22, 24):
             ctx.fail(path, "Expected RAW33 branch fields with complete owner pairs.")
@@ -903,7 +974,17 @@ def _parse_psse_network_sections(
                 g, b = num(row, gi, path), num(row, bi, path)
                 if g or b:
                     shunts.append(Shunt(bus=bus, g=g, b=b))
-    transformer_rows = sections[5]
+
+
+def _append_psse_transformers(
+    transformer_rows: list[list[str]],
+    ctx: _Import,
+    base: float,
+    branches: list[Branch],
+    num: Callable[[list[str], int, str], float],
+    bid: Callable[[str, str], str],
+    /,
+) -> None:
     cursor = 0
     while cursor < len(transformer_rows):
         path = f"/RAW/transformer/{cursor}"
@@ -957,7 +1038,6 @@ def _parse_psse_network_sections(
                 in_service=active,
             )
         )
-    return buses, branches, generators, loads, shunts, machine_data, controls, num, bid
 
 
 def _parse_psse_dynamics(
@@ -1559,96 +1639,21 @@ def _build_cgmes_equipment(
                 )
             )
         elif kind == "SynchronousMachine":
-            terminal = ends(identifier, 1)[0]
-            bus, active = terminal[2], terminal[3]
-            if (
-                value(identifier, "SynchronousMachine.operatingMode")
-                != _CIM + "SynchronousMachineOperatingMode.generator"
-            ):
-                ctx.fail(
-                    path, "Only generator operating mode is supported.", unsupported=True
-                )
-            if (
-                value(
-                    identifier,
-                    "SynchronousMachine.type",
-                    _CIM + "SynchronousMachineKind.generator",
-                )
-                != _CIM + "SynchronousMachineKind.generator"
-            ):
-                ctx.fail(
-                    path, "Only generator machine kind is supported.", unsupported=True
-                )
-            unit = value(identifier, "RotatingMachine.GeneratingUnit")
-            props(unit, "GeneratingUnit")
-            if unit in used_units:
-                ctx.fail(
-                    path,
-                    "Shared generating-unit limits require allocation semantics.",
-                    unsupported=True,
-                )
-            used_units.add(unit)
-            priority = ctx.integer(
-                number(identifier, "SynchronousMachine.referencePriority", "0"), path
-            )
-            if priority not in (0, 1):
-                ctx.fail(
-                    path,
-                    "Only explicit referencePriority 0 or 1 is supported.",
-                    unsupported=True,
-                )
-            enabled = flag(identifier, "RegulatingCondEq.controlEnabled", "false")
-            if enabled:
-                control = value(identifier, "RegulatingCondEq.RegulatingControl")
-                props(control, "RegulatingControl")
-                if control in used_controls:
-                    ctx.fail(
-                        path, "Shared voltage controls are unsupported.", unsupported=True
-                    )
-                used_controls.add(control)
-                if (
-                    value(control, "RegulatingControl.mode")
-                    != _CIM + "RegulatingControlModeKind.voltage"
-                    or value(control, "RegulatingControl.Terminal") != terminal[1]
-                ):
-                    ctx.fail(
-                        path,
-                        "Only local terminal voltage regulation is supported.",
-                        unsupported=True,
-                    )
-                if (
-                    not flag(control, "RegulatingControl.enabled")
-                    or flag(control, "RegulatingControl.discrete", "false")
-                    or number(control, "RegulatingControl.targetDeadband", "0") != 0
-                ):
-                    ctx.fail(
-                        path,
-                        "Disabled, discrete or deadband voltage controls are unsupported.",
-                        unsupported=True,
-                    )
-                voltage = number(control, "RegulatingControl.targetValue") / bus_base[bus]
-                if active:
-                    if bus in setpoints and setpoints[bus] != voltage:
-                        ctx.fail(path, "Conflicting generator voltage setpoints.")
-                    setpoints[bus] = voltage
-                    modes[bus] = (
-                        "reference" if priority or modes[bus] == "reference" else "pv"
-                    )
-            elif active and priority:
-                ctx.fail(
-                    path, "Reference generator requires enabled local voltage control."
-                )
             generators.append(
-                Generator(
-                    id=identifier,
-                    bus=bus,
-                    p=-number(identifier, "RotatingMachine.p") / base_mva,
-                    q=-number(identifier, "RotatingMachine.q") / base_mva,
-                    p_min=number(unit, "GeneratingUnit.minOperatingP") / base_mva,
-                    p_max=number(unit, "GeneratingUnit.maxOperatingP") / base_mva,
-                    q_min=number(identifier, "SynchronousMachine.minQ") / base_mva,
-                    q_max=number(identifier, "SynchronousMachine.maxQ") / base_mva,
-                    in_service=active,
+                _cgmes_synchronous_generator(
+                    identifier,
+                    ends(identifier, 1)[0],
+                    ctx,
+                    props,
+                    value,
+                    number,
+                    flag,
+                    bus_base,
+                    base_mva,
+                    modes,
+                    setpoints,
+                    used_controls,
+                    used_units,
                 )
             )
         elif kind == "LinearShuntCompensator":
@@ -1692,6 +1697,134 @@ def _build_cgmes_equipment(
         used_controls,
         used_units,
     )
+
+
+def _cgmes_synchronous_generator(
+    identifier: str,
+    terminal: tuple[int, str, str, bool],
+    ctx: _Import,
+    props: _CgmesProps,
+    value: _CgmesValue,
+    number: _CgmesNumber,
+    flag: _CgmesFlag,
+    bus_base: dict[str, float],
+    base_mva: float,
+    modes: dict[str, str],
+    setpoints: dict[str, float],
+    used_controls: set[str],
+    used_units: set[str],
+) -> Generator:
+    path = f"/CGMES/{identifier}"
+    bus, active = terminal[2], terminal[3]
+    if (
+        value(identifier, "SynchronousMachine.operatingMode")
+        != _CIM + "SynchronousMachineOperatingMode.generator"
+    ):
+        ctx.fail(path, "Only generator operating mode is supported.", unsupported=True)
+    if (
+        value(
+            identifier,
+            "SynchronousMachine.type",
+            _CIM + "SynchronousMachineKind.generator",
+        )
+        != _CIM + "SynchronousMachineKind.generator"
+    ):
+        ctx.fail(path, "Only generator machine kind is supported.", unsupported=True)
+    unit = value(identifier, "RotatingMachine.GeneratingUnit")
+    props(unit, "GeneratingUnit")
+    if unit in used_units:
+        ctx.fail(
+            path,
+            "Shared generating-unit limits require allocation semantics.",
+            unsupported=True,
+        )
+    used_units.add(unit)
+    priority = ctx.integer(
+        number(identifier, "SynchronousMachine.referencePriority", "0"), path
+    )
+    if priority not in (0, 1):
+        ctx.fail(
+            path, "Only explicit referencePriority 0 or 1 is supported.", unsupported=True
+        )
+    _bind_cgmes_generator_voltage(
+        identifier,
+        terminal,
+        priority,
+        ctx,
+        props,
+        value,
+        number,
+        flag,
+        bus_base,
+        modes,
+        setpoints,
+        used_controls,
+    )
+    return Generator(
+        id=identifier,
+        bus=bus,
+        p=-number(identifier, "RotatingMachine.p") / base_mva,
+        q=-number(identifier, "RotatingMachine.q") / base_mva,
+        p_min=number(unit, "GeneratingUnit.minOperatingP") / base_mva,
+        p_max=number(unit, "GeneratingUnit.maxOperatingP") / base_mva,
+        q_min=number(identifier, "SynchronousMachine.minQ") / base_mva,
+        q_max=number(identifier, "SynchronousMachine.maxQ") / base_mva,
+        in_service=active,
+    )
+
+
+def _bind_cgmes_generator_voltage(
+    identifier: str,
+    terminal: tuple[int, str, str, bool],
+    priority: int,
+    ctx: _Import,
+    props: _CgmesProps,
+    value: _CgmesValue,
+    number: _CgmesNumber,
+    flag: _CgmesFlag,
+    bus_base: dict[str, float],
+    modes: dict[str, str],
+    setpoints: dict[str, float],
+    used_controls: set[str],
+) -> None:
+    path = f"/CGMES/{identifier}"
+    bus, active = terminal[2], terminal[3]
+    enabled = flag(identifier, "RegulatingCondEq.controlEnabled", "false")
+    if not enabled:
+        if active and priority:
+            ctx.fail(path, "Reference generator requires enabled local voltage control.")
+        return
+    control = value(identifier, "RegulatingCondEq.RegulatingControl")
+    props(control, "RegulatingControl")
+    if control in used_controls:
+        ctx.fail(path, "Shared voltage controls are unsupported.", unsupported=True)
+    used_controls.add(control)
+    if (
+        value(control, "RegulatingControl.mode")
+        != _CIM + "RegulatingControlModeKind.voltage"
+        or value(control, "RegulatingControl.Terminal") != terminal[1]
+    ):
+        ctx.fail(
+            path,
+            "Only local terminal voltage regulation is supported.",
+            unsupported=True,
+        )
+    if (
+        not flag(control, "RegulatingControl.enabled")
+        or flag(control, "RegulatingControl.discrete", "false")
+        or number(control, "RegulatingControl.targetDeadband", "0") != 0
+    ):
+        ctx.fail(
+            path,
+            "Disabled, discrete or deadband voltage controls are unsupported.",
+            unsupported=True,
+        )
+    voltage = number(control, "RegulatingControl.targetValue") / bus_base[bus]
+    if active:
+        if bus in setpoints and setpoints[bus] != voltage:
+            ctx.fail(path, "Conflicting generator voltage setpoints.")
+        setpoints[bus] = voltage
+        modes[bus] = "reference" if priority or modes[bus] == "reference" else "pv"
 
 
 def _finalize_cgmes_study(

@@ -73,7 +73,7 @@ def _kinds(tree: Any) -> Any:
     return {(path, kind) for path, kind, _ in phx.resolve_array_roles(tree).violations}
 
 
-def test_array_roles_scenario_1() -> None:
+def test_terminal_and_explicit_array_roles_preserve_owner_labels() -> None:
     domain = phx.domain.Interval1d(0.0, 1.0)
     terminal = Owner(
         jnp.ones(2),
@@ -126,6 +126,8 @@ def test_array_roles_scenario_1() -> None:
     }
     assert set(_roles(terminal_conflicts).values()) == {ArrayRole.FIXED}
 
+
+def test_array_role_inheritance_respects_fixed_ancestors_and_declared_overrides() -> None:
     inherited = Owner(
         jnp.ones(2),
         {
@@ -171,6 +173,9 @@ def test_array_roles_scenario_1() -> None:
     for field in (phx.parameter_field, phx.fixed_field, phx.model_state_field):
         with pytest.raises(TypeError, match="static"):
             field(static=True)
+
+
+def test_array_role_resolution_drives_partition_and_reconstruction() -> None:
     ordered = Owner(
         jnp.ones(2),
         (
@@ -217,7 +222,7 @@ def test_array_roles_scenario_1() -> None:
     assert eqx.tree_equal(phx.combine_parameters(parameters, model_state, fixed), tree)
 
 
-def test_array_roles_scenario_2() -> None:
+def test_parameter_partition_refuses_unclassified_array_leaves() -> None:
     with pytest.raises(ValueError, match="unclassified|Unclassified"):
         phx.partition_parameters(Neutral(jnp.ones(2)))
     tree = {
@@ -242,6 +247,9 @@ def test_array_roles_scenario_2() -> None:
         assert remedy in message
     clean = Owner(jnp.ones(2))
     assert phx.require_parameter_roles(clean, context="x").unclassified == ()
+
+
+def test_parameter_role_admission_reports_closure_capture() -> None:
     captured_array = _training_callable(_SlottedCoefficients(jnp.ones(2)))
     with pytest.raises(ValueError) as error:
         phx.require_parameter_roles(captured_array, context="unit training")
@@ -311,7 +319,7 @@ class _PlanOwner(phx.StrictModule, phx.ParameterOwner):
     plan: object = phx.fixed_field()
 
 
-def test_array_roles_scenario_3() -> None:
+def test_parameter_role_resolution_reports_captured_plan_storage() -> None:
     cases = (
         (_reads_global_weights, "global '_GLOBAL_WEIGHTS'"),
         (_reads_global_table, "global '_GLOBAL_TABLE' -> ['weights']"),
@@ -342,6 +350,9 @@ def test_array_roles_scenario_3() -> None:
         )
     scalar_globals = _PlanOwner(jnp.ones(2), _StaticPlan(_reads_scalar_globals))
     assert phx.require_parameter_roles(scalar_globals, context="x").unclassified == ()
+
+
+def test_lane_layout_preserves_canonical_mapping_and_refuses_mismatch() -> None:
     model = _stacked_members()
     inputs = jnp.linspace(0.0, 1.0, 3)
     mapped = phx.LaneLayout.from_predicate(
@@ -392,6 +403,9 @@ def test_array_roles_scenario_3() -> None:
     with pytest.raises(ValueError, match="kind"):
         # ty: ignore[invalid-argument-type]
         phx.LaneLayout("batch", ("['a']",))
+
+
+def test_parameter_subspace_reconstruction_preserves_declared_leaf_identity() -> None:
     declared = Owner(
         jnp.ones(2),
         (

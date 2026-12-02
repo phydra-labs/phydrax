@@ -9,7 +9,7 @@ import pytest
 from phydrax._frozendict import frozendict
 
 
-def test_frozendict_scenario_1() -> None:
+def test_frozendict_mapping_protocol_preserves_contents_and_empty_semantics() -> None:
     expected = {"a": 1, "b": 2}
     constructions = (
         frozendict(expected),
@@ -39,6 +39,9 @@ def test_frozendict_scenario_1() -> None:
     assert not empty
     assert list(empty.keys()) == list(empty.values()) == list(empty.items()) == []
     assert hash(empty) == hash(frozenset())
+
+
+def test_frozendict_rejects_mutation_methods() -> None:
     value = frozendict(a=1, b=2)
     with pytest.raises(TypeError):
         value["a"] = 3
@@ -54,6 +57,9 @@ def test_frozendict_scenario_1() -> None:
         value.setdefault("c", 3)
     with pytest.raises(TypeError):
         value.update({"c": 3})
+
+
+def test_frozendict_equality_and_hash_support_mapping_keys() -> None:
     first = frozendict(a=1, b=2)
     equal = frozendict(a=1, b=2)
     different = frozendict(a=1, b=3)
@@ -67,6 +73,8 @@ def test_frozendict_scenario_1() -> None:
     assert keyed[equal] == "first"
     assert keyed[different] == "different"
 
+
+def test_frozendict_nested_and_unhashable_values_preserve_mapping_contract() -> None:
     nested = frozendict(a=1, b=frozendict(c=2, d=3))
     assert nested["b"] == frozendict(c=2, d=3)
     with pytest.raises(TypeError):
@@ -78,7 +86,7 @@ def test_frozendict_scenario_1() -> None:
         hash(unhashable)
 
 
-def test_frozendict_scenario_2() -> None:
+def test_frozendict_canonicalizes_pytree_order() -> None:
     left = frozendict({"b": 2, "a": 1})
     right = frozendict({"a": 1, "b": 2})
     assert tuple(left) == ("a", "b")
@@ -93,6 +101,8 @@ def test_frozendict_scenario_2() -> None:
     assert jax.tree.structure(boolean_key) == jax.tree.structure(integer_key)
     assert jax.tree.structure(integer_key) == jax.tree.structure(floating_key)
 
+
+def test_frozendict_tree_paths_preserve_key_identity() -> None:
     value = frozendict({"direction": 1.0, 3: 2.0, "offset": 3.0})
     paths = [
         jax.tree_util.keystr(path)
@@ -103,6 +113,7 @@ def test_frozendict_scenario_2() -> None:
         "'direction']",
         "'offset']",
     ]
+
     mapped = jax.tree.map(lambda item: 2.0 * item, value)
     assert jax.tree.structure(mapped) == jax.tree.structure(value)
     assert mapped == frozendict({"direction": 2.0, 3: 4.0, "offset": 6.0})

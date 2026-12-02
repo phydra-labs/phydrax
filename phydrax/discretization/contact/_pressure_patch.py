@@ -563,10 +563,8 @@ def _barycentric_weights(
     gradients: np.ndarray,
     /,
 ) -> np.ndarray:
-    del gradients
-    jacobian = (vertices[1:] - vertices[0]).T
-    inverse = np.linalg.inv(jacobian)
-    reduced = ein.contract("ij,...j->...i", inverse, points - vertices[0])
+    # Rows 1:4 of the prepared barycentric basis are the three affine gradients.
+    reduced = (points - vertices[0]) @ gradients[1:].T
     return np.concatenate(
         (1.0 - np.sum(reduced, axis=-1, keepdims=True), reduced), axis=-1
     )

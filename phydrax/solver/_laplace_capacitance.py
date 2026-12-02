@@ -33,6 +33,7 @@ from ..linalg import (
     PreconditioningPolicy,
     prepare as prepare_linear,
     PreparedLinearSolve,
+    RHSLayout,
     solve,
 )
 from ..operators.integral.layer_potential import (
@@ -64,7 +65,7 @@ class LaplaceCapacitanceResult3D(StrictModule):
 
     layer_density: Array = fixed_field()
     capacitance: Array = fixed_field()
-    linear_results: tuple[LinearSolveResult, ...] = fixed_field()
+    linear_result: LinearSolveResult = fixed_field()
     potentials: tuple[LaplaceLayerPotential3D, ...]
     assembly_report: LaplaceSingleLayerDP0AssemblyReport3D
     sensitivity: LaplaceCapacitanceSensitivityEvidence3D
@@ -240,13 +241,12 @@ class PreparedLaplaceCapacitance3D(StrictModule, NonTrainableState):
                     "conductor_potentials must have one value per conductor."
                 )
             right_hand_sides = potentials_[:, None] * right_hand_sides
-        linear_results = tuple(
-            solve(self.prepared_linear, right_hand_sides[index])
-            for index in range(len(self.conductor_names))
+        linear_result = solve(
+            self.prepared_linear,
+            right_hand_sides.T,
+            rhs_layout=RHSLayout((len(self.conductor_names),), names=("conductor",)),
         )
-        layer_density = jnp.stack(
-            tuple(jnp.asarray(result.value) for result in linear_results), axis=1
-        )
+        layer_density = linear_result.value
         potentials = tuple(
             self.galerkin.potential(layer_density[:, index])
             for index in range(len(self.conductor_names))
@@ -264,12 +264,7 @@ class PreparedLaplaceCapacitance3D(StrictModule, NonTrainableState):
         )
         reciprocity = jnp.max(jnp.abs(capacitance - capacitance.T)) / scale
         linear_valid = jnp.all(
-            jnp.stack(
-                tuple(
-                    result.successful & result.diagnostics.finite
-                    for result in linear_results
-                )
-            )
+            linear_result.successful & linear_result.diagnostics.finite
         )
         finite = (
             jnp.all(jnp.isfinite(layer_density))
@@ -281,7 +276,7 @@ class PreparedLaplaceCapacitance3D(StrictModule, NonTrainableState):
         return LaplaceCapacitanceResult3D(
             layer_density=layer_density,
             capacitance=capacitance,
-            linear_results=linear_results,
+            linear_result=linear_result,
             potentials=potentials,
             assembly_report=self.galerkin.assembly_report,
             sensitivity=self.sensitivity,
@@ -302,7 +297,7 @@ class LaplaceCapacitanceCoordinateJVP3D(StrictModule):
     layer_density_tangent: Array
     capacitance_tangent: Array
     operator_tangent_action: Array
-    linear_results: tuple[tuple[LinearSolveResult, ...], ...]
+    linear_result: LinearSolveResult
     valid: Array
     epoch_id: str = eqx.field(static=True)
 
@@ -348,14 +343,18 @@ def prepare_laplace_stable_dual_calderon_3d(
     gauge = float(gauge_weight)
     if not np.isfinite(margin) or margin <= 0.0 or not np.isfinite(gauge) or gauge <= 0.0:
         raise ValueError("Shape margin and gauge weight must be finite and positive.")
-    singular_values = np.linalg.svd(mass, compute_uv=False)
-    condition = float(singular_values[0] / singular_values[-1])
+    left, singular_values, right = np.linalg.svd(mass, full_matrices=False)
     if singular_values[-1] <= np.finfo(np.float64).eps * singular_values[0] * count:
         raise ValueError("Stable-dual cross mass is rank deficient.")
-    inverse_mass = np.linalg.inv(mass)
+    condition = float(singular_values[0] / singular_values[-1])
     constant = np.ones((count,), dtype=np.float64)
     rank_one = gauge * np.outer(constant, constant) / float(count * count)
-    matrix = inverse_mass.T @ (hypersingular + rank_one) @ inverse_mass
+    in_mass_frame = right @ (hypersingular + rank_one) @ right.T
+    matrix = (
+        left
+        @ ((in_mass_frame / singular_values[:, None]) / singular_values[None, :])
+        @ left.T
+    )
     symmetric = 0.5 * (matrix + matrix.T)
     if np.min(np.linalg.eigvalsh(symmetric)) <= 0.0:
         raise ValueError("Stable-dual Calderón action is not positive definite.")
@@ -407,53 +406,29 @@ def differentiate_laplace_capacitance_coordinates_3d(
         raise ValueError("operator_tangents must have shape (parameter, face, face).")
     if d_area.shape != (d_operator.shape[0], face_count):
         raise ValueError("area_tangents must have shape (parameter, face).")
-    density_tangents = []
-    capacitance_tangents = []
-    actions = []
-    linear_results = []
-    for parameter in range(d_operator.shape[0]):
-        action = d_operator[parameter] @ result.layer_density
-        actions.append(action)
-        parameter_results = tuple(
-            solve(prepared.prepared_linear, -action[:, column])
-            for column in range(len(prepared.conductor_names))
+    if d_operator.shape[0] == 0:
+        raise ValueError("At least one coordinate tangent is required.")
+    actions = d_operator @ result.layer_density
+    rhs = -actions.swapaxes(0, 1)
+    linear_result = solve(
+        prepared.prepared_linear,
+        rhs,
+        rhs_layout=RHSLayout(rhs.shape[1:], names=("parameter", "conductor")),
+    )
+    density = linear_result.value.swapaxes(0, 1)
+    capacitance = result.permittivity * (
+        ein.contract(
+            "if,pf,fj->pij", prepared.masks, d_area, result.layer_density, backend="jax"
         )
-        linear_results.append(parameter_results)
-        d_density = jnp.stack(
-            tuple(linear_result.value for linear_result in parameter_results),
-            axis=1,
-        )
-        density_tangents.append(d_density)
-        capacitance_tangents.append(
-            result.permittivity
-            * (
-                ein.contract(
-                    "if,f,fj->ij",
-                    prepared.masks,
-                    d_area[parameter],
-                    result.layer_density,
-                    backend="jax",
-                )
-                + ein.contract(
-                    "if,f,fj->ij",
-                    prepared.masks,
-                    prepared.galerkin.face_areas,
-                    d_density,
-                    backend="jax",
-                )
-            )
-        )
-    density = jnp.stack(density_tangents)
-    capacitance = jnp.stack(capacitance_tangents)
-    solves_valid = jnp.all(
-        jnp.stack(
-            tuple(
-                linear_result.successful
-                for parameter_results in linear_results
-                for linear_result in parameter_results
-            )
+        + ein.contract(
+            "if,f,pfj->pij",
+            prepared.masks,
+            prepared.galerkin.face_areas,
+            density,
+            backend="jax",
         )
     )
+    solves_valid = jnp.all(linear_result.successful)
     valid = (
         result.valid
         & solves_valid
@@ -463,8 +438,8 @@ def differentiate_laplace_capacitance_coordinates_3d(
     return LaplaceCapacitanceCoordinateJVP3D(
         density,
         capacitance,
-        jnp.stack(actions),
-        tuple(linear_results),
+        actions,
+        linear_result,
         valid,
         prepared.epoch.epoch_id,
     )

@@ -2156,12 +2156,11 @@ def laplacian(
         return rule_laplacian
     use_jvp = _generic_jvp_enabled(u, backend=backend, ad_engine=ad_engine)
 
-    total = None
-    for i in range(var_dim):
-        d2 = partial_n(
+    def second_partial(axis: int, /) -> DomainFunction:
+        return partial_n(
             u,
             var=var,
-            axis=i,
+            axis=axis,
             order=2,
             mode=mode_eff,
             backend=backend,
@@ -2169,8 +2168,10 @@ def laplacian(
             periodic=periodic,
             ad_engine=ad_engine if backend == "ad" else "auto",
         )
-        total = d2 if total is None else (total + d2)
-    assert total is not None
+
+    total = second_partial(0)
+    for i in range(1, var_dim):
+        total = total + second_partial(i)
 
     if backend in ("ad", "jet"):
         idx = int(u.deps.index(var))
@@ -2188,7 +2189,10 @@ def laplacian(
                         kwargs=kwargs,
                         second_axes=tuple(range(var_dim)),
                     )
-                    assert evaluated is not None
+                    if evaluated is None:
+                        raise RuntimeError(
+                            "Point Laplacian lost its coordinate argument."
+                        )
                     terms = tuple(
                         jnp.asarray(value)
                         for value in evaluated.diagonal_second_derivatives
@@ -2450,15 +2454,10 @@ def partial(
 ) -> DomainFunction:
     mode_eff = _resolve_ad_mode(mode, ad_engine)
     _, var_dim = _factor_and_dim(u, var)
-    axis_i: int | None = None
-
     if var_dim == 1:
-        if axis is None:
-            axis_i = None
-        else:
-            axis_i = int(axis)
-            if axis_i != 0:
-                raise ValueError("axis must be 0 for a 1D variable.")
+        axis_i = 0 if axis is None else int(axis)
+        if axis_i != 0:
+            raise ValueError("axis must be 0 for a 1D variable.")
     else:
         if axis is None:
             raise ValueError("partial(var=...) for a vector variable requires axis=...")
@@ -2504,8 +2503,6 @@ def partial(
                 domain=u.domain, deps=u.deps, func=_zero, metadata=out_metadata
             )
 
-        assert idx is not None
-
         def _partial_jvp(*args: Any, key: PRNGKey | None = None, **kwargs: Any) -> Array:
             x0 = args[idx]
             if isinstance(x0, tuple):
@@ -2518,11 +2515,7 @@ def partial(
                     raise ValueError(
                         "coord-separable partial requires a tuple of 1D coordinate arrays."
                     )
-                if int(var_dim) == 1:
-                    coord_axis = 0
-                else:
-                    assert axis_i is not None
-                    coord_axis = int(axis_i)
+                coord_axis = axis_i
                 ones = jnp.ones_like(coords[coord_axis])
 
                 def f_i(coord: Array) -> Array:
@@ -2543,8 +2536,7 @@ def partial(
             if int(var_dim) == 1:
                 v = jnp.ones_like(x)
             else:
-                assert axis_i is not None
-                v = jnp.zeros_like(x).at[..., int(axis_i)].set(1.0)
+                v = jnp.zeros_like(x).at[..., axis_i].set(1.0)
             return jax.jvp(f, (x,), (v,))[1]
 
         return DomainFunction(
@@ -2564,7 +2556,6 @@ def partial(
         return DomainFunction(
             domain=u.domain, deps=u.deps, func=_partial, metadata=out_metadata
         )
-    assert axis_i is not None
 
     def _partial(*args: Any, key: PRNGKey | None = None, **kwargs: Any) -> Array:
         jac = jnp.asarray(g.func(*args, key=key, **kwargs))
@@ -3139,6 +3130,171 @@ def div_k_grad(
     )
 
 
+def _sum_prepared_axes(term: Callable[[int], Array], dimension: int, /) -> Array:
+    # CoordinateSpec admits only positive extents. Seed with the first term,
+    # then preserve the route's left-to-right accumulation order.
+    total = term(0)
+    for axis in range(1, dimension):
+        total = total + term(axis)
+    return total
+
+
+def _diagonal_diffusion_ad(
+    u2: DomainFunction,
+    k2: DomainFunction,
+    /,
+    *,
+    var: str,
+    var_dim: int,
+    mode: Literal["reverse", "forward"],
+    ad_engine: _ADEngine,
+    u_pos: tuple[int, ...],
+    k_pos: tuple[int, ...],
+    u_var_idx: int | None,
+    k_var_idx: int | None,
+    use_jvp: bool,
+) -> Callable[..., Array]:
+    gu = grad(u2, var=var, mode=mode, backend="ad", ad_engine=ad_engine)
+    gk = grad(k2, var=var, mode=mode, backend="ad", ad_engine=ad_engine)
+    hess_u = grad(
+        grad(u2, var=var, mode=mode, backend="ad", ad_engine=ad_engine),
+        var=var,
+        mode=mode,
+        backend="ad",
+        ad_engine=ad_engine,
+    )
+
+    def _op(*args: Any, key: PRNGKey | None = None, **kwargs: Any) -> Array:
+        u_args = [args[i] for i in u_pos]
+        k_args = [args[i] for i in k_pos]
+
+        if var in u2.deps:
+            x0 = u_args[u2.deps.index(var)]
+        else:
+            x0 = None
+
+        if isinstance(x0, tuple):
+            coords = tuple(jnp.asarray(xi) for xi in x0)
+            if len(coords) != var_dim:
+                raise ValueError(
+                    f"coord-separable div_diag_k_grad expects {var_dim} coordinate arrays for var={var!r}."
+                )
+            if not all(xi.ndim == 1 for xi in coords):
+                raise ValueError(
+                    "coord-separable div_diag_k_grad requires a tuple of 1D coordinate arrays."
+                )
+
+            def term(i: int) -> Array:
+                def u_i(coord: Array, *, i: int = i) -> Array:
+                    call_args = list(u_args)
+                    call_args[u2.deps.index(var)] = (
+                        coords[:i] + (coord,) + coords[i + 1 :]
+                    )
+                    return u2.func(*call_args, key=key, **kwargs)
+
+                def k_i(coord: Array, *, i: int = i) -> Array:
+                    call_args = list(k_args)
+                    if var in k2.deps:
+                        call_args[k2.deps.index(var)] = (
+                            coords[:i] + (coord,) + coords[i + 1 :]
+                        )
+                    kval = jnp.asarray(k2.func(*call_args, key=key, **kwargs))
+                    if kval.ndim == 0 or kval.shape[-1] != var_dim:
+                        got = "()" if kval.ndim == 0 else str(kval.shape[-1])
+                        raise ValueError(
+                            f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {got}."
+                        )
+                    return kval[..., i]
+
+                ones = jnp.ones_like(coords[i])
+                du_dxi = jax.jvp(u_i, (coords[i],), (ones,))[1]
+                dk_i_dxi = jax.jvp(k_i, (coords[i],), (ones,))[1]
+                d2u_dxi2 = jax.jvp(
+                    lambda c: jax.jvp(u_i, (c,), (ones,))[1], (coords[i],), (ones,)
+                )[1]
+
+                kv_full = jnp.asarray(k2.func(*k_args, key=key, **kwargs))
+                if kv_full.ndim == 0 or kv_full.shape[-1] != var_dim:
+                    got = "()" if kv_full.ndim == 0 else str(kv_full.shape[-1])
+                    raise ValueError(
+                        f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {got}."
+                    )
+                ki_val = kv_full[..., i]
+                return dk_i_dxi * du_dxi + ki_val * d2u_dxi2
+
+            return _sum_prepared_axes(term, var_dim)
+        if use_jvp and u_var_idx is not None:
+            point = jnp.asarray(x0)
+            kv = jnp.asarray(k2.func(*k_args, key=key, **kwargs))
+            if kv.ndim == 0 or kv.shape[-1] != var_dim:
+                got = "()" if kv.ndim == 0 else str(kv.shape[-1])
+                raise ValueError(
+                    f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {got}."
+                )
+
+            def u_function(current: Array) -> Array:
+                call_args = list(u_args)
+                call_args[u_var_idx] = current
+                return u2.func(*call_args, key=key, **kwargs)
+
+            def term(axis: int) -> Array:
+                direction = jnp.zeros_like(point).at[..., axis].set(1.0)
+                du = jax.jvp(u_function, (point,), (direction,))[1]
+                d2u = jax.jvp(
+                    lambda current, _direction=direction: jax.jvp(
+                        u_function, (current,), (_direction,)
+                    )[1],
+                    (point,),
+                    (direction,),
+                )[1]
+                if k_var_idx is None:
+                    dk = jnp.zeros_like(du)
+                else:
+
+                    def k_component(current: Array, *, axis: int = axis) -> Array:
+                        call_args = list(k_args)
+                        call_args[k_var_idx] = current
+                        return jnp.asarray(k2.func(*call_args, key=key, **kwargs))[
+                            ..., axis
+                        ]
+
+                    dk = jax.jvp(k_component, (point,), (direction,))[1]
+                return dk * du + kv[..., axis] * d2u
+
+            return _sum_prepared_axes(term, var_dim)
+
+        gu_x = jnp.asarray(gu.func(*u_args, key=key, **kwargs))
+        gk_x = jnp.asarray(gk.func(*k_args, key=key, **kwargs))
+        kv = jnp.asarray(k2.func(*k_args, key=key, **kwargs))
+        hu = jnp.asarray(hess_u.func(*u_args, key=key, **kwargs))
+
+        if kv.ndim == 0 or kv.shape[-1] != var_dim:
+            raise ValueError(
+                f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {kv.shape[-1] if kv.ndim else '()'}."
+            )
+        if gk_x.ndim < 2 or gk_x.shape[-2:] != (var_dim, var_dim):
+            raise ValueError(
+                f"div_diag_k_grad expected grad(k_vec).shape[-2:]==({var_dim}, {var_dim}), got {gk_x.shape[-2:]}."
+            )
+
+        dk_diag = jnp.diagonal(gk_x, axis1=-2, axis2=-1)
+        d2u_diag = jnp.diagonal(hu, axis1=-2, axis2=-1)
+
+        if gu_x.ndim == dk_diag.ndim:
+            term1 = jnp.sum(dk_diag * gu_x, axis=-1)
+            term2 = jnp.sum(kv * d2u_diag, axis=-1)
+        elif gu_x.ndim == dk_diag.ndim + 1:
+            term1 = jnp.sum(dk_diag[..., None, :] * gu_x, axis=-1)
+            term2 = jnp.sum(kv[..., None, :] * d2u_diag, axis=-1)
+        else:
+            raise ValueError(
+                f"Incompatible ranks: grad(u).ndim={gu_x.ndim}, grad(k_vec).ndim={gk_x.ndim}."
+            )
+        return term1 + term2
+
+    return _op
+
+
 def div_diag_k_grad(
     u: DomainFunction,
     k_vec: DomainFunction,
@@ -3198,148 +3354,19 @@ def div_diag_k_grad(
     )
 
     if backend == "ad":
-        gu = grad(u2, var=var, mode=mode, backend="ad", ad_engine=ad_engine)
-        gk = grad(k2, var=var, mode=mode, backend="ad", ad_engine=ad_engine)
-        hess_u = grad(
-            grad(u2, var=var, mode=mode, backend="ad", ad_engine=ad_engine),
+        _op = _diagonal_diffusion_ad(
+            u2,
+            k2,
             var=var,
+            var_dim=var_dim,
             mode=mode,
-            backend="ad",
             ad_engine=ad_engine,
+            u_pos=u_pos,
+            k_pos=k_pos,
+            u_var_idx=u_var_idx,
+            k_var_idx=k_var_idx,
+            use_jvp=use_jvp,
         )
-
-        def _op(*args: Any, key: PRNGKey | None = None, **kwargs: Any) -> Array:
-            u_args = [args[i] for i in u_pos]
-            k_args = [args[i] for i in k_pos]
-
-            if var in u2.deps:
-                x0 = u_args[u2.deps.index(var)]
-            else:
-                x0 = None
-
-            if isinstance(x0, tuple):
-                coords = tuple(jnp.asarray(xi) for xi in x0)
-                if len(coords) != var_dim:
-                    raise ValueError(
-                        f"coord-separable div_diag_k_grad expects {var_dim} coordinate arrays for var={var!r}."
-                    )
-                if not all(xi.ndim == 1 for xi in coords):
-                    raise ValueError(
-                        "coord-separable div_diag_k_grad requires a tuple of 1D coordinate arrays."
-                    )
-
-                total = None
-                for i in range(var_dim):
-
-                    def u_i(coord: Array, *, i: int = i) -> Array:
-                        call_args = list(u_args)
-                        call_args[u2.deps.index(var)] = (
-                            coords[:i] + (coord,) + coords[i + 1 :]
-                        )
-                        return u2.func(*call_args, key=key, **kwargs)
-
-                    def k_i(coord: Array, *, i: int = i) -> Array:
-                        call_args = list(k_args)
-                        if var in k2.deps:
-                            call_args[k2.deps.index(var)] = (
-                                coords[:i] + (coord,) + coords[i + 1 :]
-                            )
-                        kval = jnp.asarray(k2.func(*call_args, key=key, **kwargs))
-                        if kval.ndim == 0 or kval.shape[-1] != var_dim:
-                            got = "()" if kval.ndim == 0 else str(kval.shape[-1])
-                            raise ValueError(
-                                f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {got}."
-                            )
-                        return kval[..., i]
-
-                    ones = jnp.ones_like(coords[i])
-                    du_dxi = jax.jvp(u_i, (coords[i],), (ones,))[1]
-                    dk_i_dxi = jax.jvp(k_i, (coords[i],), (ones,))[1]
-                    d2u_dxi2 = jax.jvp(
-                        lambda c: jax.jvp(u_i, (c,), (ones,))[1], (coords[i],), (ones,)
-                    )[1]
-
-                    kv_full = jnp.asarray(k2.func(*k_args, key=key, **kwargs))
-                    if kv_full.ndim == 0 or kv_full.shape[-1] != var_dim:
-                        got = "()" if kv_full.ndim == 0 else str(kv_full.shape[-1])
-                        raise ValueError(
-                            f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {got}."
-                        )
-                    ki_val = kv_full[..., i]
-                    term = dk_i_dxi * du_dxi + ki_val * d2u_dxi2
-                    total = term if total is None else (total + term)
-                assert total is not None
-                return total
-            if use_jvp and u_var_idx is not None:
-                point = jnp.asarray(x0)
-                kv = jnp.asarray(k2.func(*k_args, key=key, **kwargs))
-                if kv.ndim == 0 or kv.shape[-1] != var_dim:
-                    got = "()" if kv.ndim == 0 else str(kv.shape[-1])
-                    raise ValueError(
-                        f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {got}."
-                    )
-
-                def u_function(current: Array) -> Array:
-                    call_args = list(u_args)
-                    call_args[u_var_idx] = current
-                    return u2.func(*call_args, key=key, **kwargs)
-
-                total = None
-                for axis in range(var_dim):
-                    direction = jnp.zeros_like(point).at[..., axis].set(1.0)
-                    du = jax.jvp(u_function, (point,), (direction,))[1]
-                    d2u = jax.jvp(
-                        lambda current, _direction=direction: jax.jvp(
-                            u_function, (current,), (_direction,)
-                        )[1],
-                        (point,),
-                        (direction,),
-                    )[1]
-                    if k_var_idx is None:
-                        dk = jnp.zeros_like(du)
-                    else:
-
-                        def k_component(current: Array, *, axis: int = axis) -> Array:
-                            call_args = list(k_args)
-                            call_args[k_var_idx] = current
-                            return jnp.asarray(k2.func(*call_args, key=key, **kwargs))[
-                                ..., axis
-                            ]
-
-                        dk = jax.jvp(k_component, (point,), (direction,))[1]
-                    term = dk * du + kv[..., axis] * d2u
-                    total = term if total is None else total + term
-                assert total is not None
-                return total
-
-            gu_x = jnp.asarray(gu.func(*u_args, key=key, **kwargs))
-            gk_x = jnp.asarray(gk.func(*k_args, key=key, **kwargs))
-            kv = jnp.asarray(k2.func(*k_args, key=key, **kwargs))
-            hu = jnp.asarray(hess_u.func(*u_args, key=key, **kwargs))
-
-            if kv.ndim == 0 or kv.shape[-1] != var_dim:
-                raise ValueError(
-                    f"div_diag_k_grad expects k_vec(...).shape[-1]=={var_dim}, got {kv.shape[-1] if kv.ndim else '()'}."
-                )
-            if gk_x.ndim < 2 or gk_x.shape[-2:] != (var_dim, var_dim):
-                raise ValueError(
-                    f"div_diag_k_grad expected grad(k_vec).shape[-2:]==({var_dim}, {var_dim}), got {gk_x.shape[-2:]}."
-                )
-
-            dk_diag = jnp.diagonal(gk_x, axis1=-2, axis2=-1)
-            d2u_diag = jnp.diagonal(hu, axis1=-2, axis2=-1)
-
-            if gu_x.ndim == dk_diag.ndim:
-                term1 = jnp.sum(dk_diag * gu_x, axis=-1)
-                term2 = jnp.sum(kv * d2u_diag, axis=-1)
-            elif gu_x.ndim == dk_diag.ndim + 1:
-                term1 = jnp.sum(dk_diag[..., None, :] * gu_x, axis=-1)
-                term2 = jnp.sum(kv[..., None, :] * d2u_diag, axis=-1)
-            else:
-                raise ValueError(
-                    f"Incompatible ranks: grad(u).ndim={gu_x.ndim}, grad(k_vec).ndim={gk_x.ndim}."
-                )
-            return term1 + term2
 
         return DomainFunction(
             domain=joined,
@@ -3379,9 +3406,7 @@ def div_diag_k_grad(
                     "coord-separable div_diag_k_grad requires a tuple of 1D coordinate arrays."
                 )
 
-            total = None
-            for i in range(var_dim):
-
+            def term(i: int) -> Array:
                 def u_i(coord: Array, *, i: int = i) -> Array:
                     call_args = list(u_args)
                     call_args[u_var_idx] = coords[:i] + (coord,) + coords[i + 1 :]
@@ -3407,10 +3432,9 @@ def div_diag_k_grad(
                     dk_i_dxi = jax.jvp(k_i, (coords[i],), (ones,))[1]
 
                 ki_val = kv_full[..., i]
-                term = dk_i_dxi * du_dxi + ki_val * d2u_dxi2
-                total = term if total is None else (total + term)
-            assert total is not None
-            return total
+                return dk_i_dxi * du_dxi + ki_val * d2u_dxi2
+
+            return _sum_prepared_axes(term, var_dim)
 
         x = jnp.asarray(x0)
 
@@ -3419,8 +3443,7 @@ def div_diag_k_grad(
             call_args[u_var_idx] = xi
             return u2.func(*call_args, key=key, **kwargs)
 
-        total = None
-        for i in range(var_dim):
+        def term(i: int) -> Array:
             if var_dim == 1:
                 v = jnp.ones_like(x)
             else:
@@ -3445,10 +3468,9 @@ def div_diag_k_grad(
                 dk_i_dxi = jax.jvp(k_f, (x,), (v,))[1]
 
             ki_val = kv_full[..., i]
-            term = dk_i_dxi * du_dxi + ki_val * d2u_dxi2
-            total = term if total is None else (total + term)
-        assert total is not None
-        return total
+            return dk_i_dxi * du_dxi + ki_val * d2u_dxi2
+
+        return _sum_prepared_axes(term, var_dim)
 
     return DomainFunction(
         domain=joined,
@@ -4288,11 +4310,9 @@ def maxwell_stress(
 
     - A `DomainFunction` representing the Maxwell stress tensor $T$ with trailing shape `(..., d, d)`.
     """
-    if E is None and H is None:
+    base = E if E is not None else H
+    if base is None:
         raise ValueError("maxwell_stress requires at least one of E or H.")
-
-    base = E or H
-    assert base is not None
 
     eps_fn = _as_domain_function(base, 1.0 if epsilon is None else epsilon)
     mu_fn = _as_domain_function(base, 1.0 if mu is None else mu)

@@ -32,6 +32,7 @@ from ...control._sampling_mpc import (
     SamplingMPCResult,
     SamplingMPCSelectedReplay,
 )
+from ...linalg._dense_svd import right_singular_system
 from ...optim import (
     MinimizationProblem,
     NonlinearConstraint,
@@ -665,7 +666,7 @@ class ReducedRodCalibrationProblem(StrictModule, NonTrainableState):
 
         residuals = residual_vector(flat_latent)
         jacobian = jax.jacrev(residual_vector)(flat_latent)
-        _, singular_values, right_vectors = jnp.linalg.svd(jacobian, full_matrices=True)
+        singular_values, right_vectors = right_singular_system(jacobian)
         largest = (
             singular_values[0]
             if singular_values.size
@@ -675,7 +676,8 @@ class ReducedRodCalibrationProblem(StrictModule, NonTrainableState):
             self.absolute_rank_tolerance,
             self.relative_rank_tolerance * largest,
         )
-        rank = jnp.sum(singular_values > threshold, dtype=jnp.int32)
+        admitted = singular_values > threshold
+        rank = jnp.sum(admitted, dtype=jnp.int32)
         parameter_count = flat_latent.size
         full_rank = rank == parameter_count
         null_mask = jnp.arange(parameter_count, dtype=jnp.int32) >= rank
@@ -693,9 +695,12 @@ class ReducedRodCalibrationProblem(StrictModule, NonTrainableState):
             jnp.inf,
         )
         fisher = jacobian.T @ jacobian
-        latent_covariance_candidate = jnp.linalg.pinv(
-            fisher, rtol=self.relative_rank_tolerance
+        # The same retained directions determine rank and inverse Fisher variance.
+        inverse_scales = jnp.where(
+            admitted, 1.0 / jnp.where(admitted, singular_values, 1.0), 0.0
         )
+        covariance_root = right_vectors[: singular_values.size].T * inverse_scales
+        latent_covariance_candidate = covariance_root @ covariance_root.T
         latent_covariance = jnp.where(
             full_rank,
             latent_covariance_candidate,
@@ -732,6 +737,10 @@ class ReducedRodCalibrationProblem(StrictModule, NonTrainableState):
             jnp.all(jnp.isfinite(residuals))
             & jnp.all(jnp.isfinite(jacobian))
             & jnp.all(jnp.isfinite(singular_values))
+            & jnp.all(jnp.isfinite(right_vectors))
+            & jnp.all(jnp.isfinite(latent_covariance_candidate))
+            & jnp.all(jnp.isfinite(physical_covariance_candidate))
+            & jnp.all(jnp.isfinite(correlation_candidate))
         )
         accepted = (
             finite & full_rank & (condition <= self.acceptance.maximum_condition_number)

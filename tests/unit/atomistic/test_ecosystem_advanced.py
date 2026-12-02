@@ -278,7 +278,7 @@ def test_force_field_contracts() -> None:
     assert float(projection.velocity_residual) <= 1.0e-10
 
 
-def test_ecosystem_advanced_scenario_1() -> None:
+def test_interaction_site_pair_terms_honor_topology_scales() -> None:
     topology = phx.atomistic.MolecularTopologyPlan(
         pair_exceptions=[[0, 1]],
         lennard_jones_scales=[0.0],
@@ -314,6 +314,9 @@ def test_ecosystem_advanced_scenario_1() -> None:
     assert bool(result.successful)
     np.testing.assert_allclose(result.energy, 0.0, atol=1.0e-12)
     np.testing.assert_allclose(result.forces, 0.0, atol=1.0e-12)
+
+
+def test_torsion_series_mapping_preserves_particle_and_parameter_identity() -> None:
     units = phx.atomistic.AtomisticUnitSystem.electronvolt_angstrom_dalton_femtosecond()
     mapping = {
         "unit_system": units.to_dict(),
@@ -357,6 +360,9 @@ def test_ecosystem_advanced_scenario_1() -> None:
         evaluations.append(result)
     np.testing.assert_allclose(evaluations[0].energy, evaluations[1].energy, atol=1e-12)
     np.testing.assert_allclose(evaluations[0].forces, evaluations[1].forces, atol=1e-12)
+
+
+def test_collective_variable_families() -> None:
     cell = phx.discretization.PeriodicCell(jnp.eye(3) * 8.0)
     system = phx.atomistic.AtomisticSystemPlan(
         # ty: ignore[invalid-argument-type]
@@ -1322,7 +1328,7 @@ def test_many_body_terms_evaluate_on_explicit_graph_resources(
     assert bool(jnp.all(jnp.isfinite(evaluation.forces)))
 
 
-def test_ecosystem_advanced_scenario_2() -> None:
+def test_atomistic_rigid_body_particle_mapping_preserves_sites_and_loads() -> None:
     particles = phx.discretization.ParticleSetPlan(
         # ty: ignore[invalid-argument-type]
         [0, 1],
@@ -1372,6 +1378,9 @@ def test_ecosystem_advanced_scenario_2() -> None:
         1.0,
         atol=1.0e-12,
     )
+
+
+def test_atomistic_periodic_many_body_routes_report_finite_response() -> None:
     cell = phx.discretization.PeriodicCell(jnp.eye(3) * 6.0)
     _, system, resources, _, _, _, state = _runtime(cell=cell, charges=[0.4, -0.2, -0.2])
     multipoles = phx.atomistic.PermanentMultipoleSiteData(
@@ -1446,6 +1455,9 @@ def test_ecosystem_advanced_scenario_2() -> None:
     )
     assert bool(jnp.isfinite(gb) & jnp.isfinite(gk))
     assert not bool(jnp.isclose(gb, gk))
+
+
+def test_periodic_atomistic_kernel_rejects_unbounded_support() -> None:
     cell = phx.discretization.PeriodicCell(jnp.eye(3) * 6.0)
     _, system, resources, _, _, _, _ = _runtime(cell=cell)
     # ty: ignore[invalid-argument-type]

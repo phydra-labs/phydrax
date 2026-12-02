@@ -1177,7 +1177,8 @@ class PreparedRobotEnvironment(StrictModule, NonTrainableState):
                 & ~truncated_now
             )
 
-        assert accumulated_rewards is not None
+        if accumulated_rewards is None:
+            raise RuntimeError("The prepared action repeat did not execute a substep.")
         candidate_total_reward = jnp.sum(accumulated_rewards, axis=-1)
         aggregate_outputs_finite = _tree_case_all_finite(
             (

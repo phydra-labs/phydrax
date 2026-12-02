@@ -41,7 +41,7 @@ def _bounded_second_derivative(resolution: Any) -> Any:
     )
 
 
-def test_fd_certification_scenario_1() -> None:
+def test_prepared_stencil_operator_carries_matrix_free_evidence_reports() -> None:
     grid = phx.discretization.TensorGridPlan(
         (
             phx.discretization.UniformAxisSpec(
@@ -66,12 +66,18 @@ def test_fd_certification_scenario_1() -> None:
     assert operator.conservation_report.constant_state_residual < 1e-12
     # ty: ignore[unsupported-operator]
     assert operator.conservation_report.global_balance_residual < 1e-12
+
+
+def test_bounded_derivative_does_not_claim_unverified_global_conservation() -> None:
     _, operator = _bounded_operator(17)
     report = operator.conservation_report
 
     assert report.global_balance_residual is None
     assert report.conservative is None
     assert report.constant_state_residual < 1e-12
+
+
+def test_unknown_stability_evidence_cannot_carry_a_residual() -> None:
     with pytest.raises(ValueError, match="Unknown evidence"):
         phx.discretization.FDStabilityReport(
             "semibounded",

@@ -370,6 +370,161 @@ class HexFrameFieldSolution(StrictModule, NonTrainableState):
         )
 
 
+def _exact_uniform_frame_block_banks(
+    axes_host: np.ndarray,
+    origins_host: np.ndarray,
+    block_axis_knots: tuple[_ExactKnots3, ...],
+    /,
+) -> tuple[tuple[_ExactFrame3, ...], tuple[_ExactAxis3, ...], tuple[_ExactKnots3, ...]]:
+    """Retain exact represented axes/origins and require every chart has uniform rational knots."""
+    exact_axes: tuple[_ExactFrame3, ...] = tuple(
+        (
+            (
+                Fraction.from_float(float(axes[0, 0])),
+                Fraction.from_float(float(axes[0, 1])),
+                Fraction.from_float(float(axes[0, 2])),
+            ),
+            (
+                Fraction.from_float(float(axes[1, 0])),
+                Fraction.from_float(float(axes[1, 1])),
+                Fraction.from_float(float(axes[1, 2])),
+            ),
+            (
+                Fraction.from_float(float(axes[2, 0])),
+                Fraction.from_float(float(axes[2, 1])),
+                Fraction.from_float(float(axes[2, 2])),
+            ),
+        )
+        for axes in axes_host
+    )
+    exact_origins: tuple[_ExactAxis3, ...] = tuple(
+        (
+            Fraction.from_float(float(origin[0])),
+            Fraction.from_float(float(origin[1])),
+            Fraction.from_float(float(origin[2])),
+        )
+        for origin in origins_host
+    )
+    knots: tuple[_ExactKnots3, ...] = tuple(
+        (
+            tuple(chart[0]),
+            tuple(chart[1]),
+            tuple(chart[2]),
+        )
+        for chart in block_axis_knots
+    )
+    if any(
+        len(chart) != 3
+        or any(
+            len(axis) < 2
+            or any(
+                first >= second for first, second in zip(axis[:-1], axis[1:], strict=True)
+            )
+            or any(
+                second - first != axis[1] - axis[0]
+                for first, second in zip(axis[:-1], axis[1:], strict=True)
+            )
+            for axis in chart
+        )
+        for chart in knots
+    ):
+        raise ValueError(
+            "Each frame block requires three exact uniform-spacing knot axes."
+        )
+    return exact_axes, exact_origins, knots
+
+
+def _require_integer_frame_holonomy(
+    cell_count: int,
+    connections: np.ndarray,
+    transitions: np.ndarray,
+    offsets: np.ndarray,
+    identifiers: np.ndarray,
+    /,
+) -> None:
+    """Compose integer chart transitions consistently around every connected cycle."""
+    charts = np.zeros((cell_count, 3, 3), dtype=np.int64)
+    chart_offsets = np.zeros((cell_count, 3), dtype=np.int64)
+    assigned = np.zeros((cell_count,), dtype=np.bool_)
+    adjacency: list[list[tuple[int, np.ndarray, np.ndarray, int]]] = [
+        [] for _ in range(cell_count)
+    ]
+    for connection_row, (left, _, right, _) in enumerate(connections.tolist()):
+        matrix = transitions[connection_row]
+        translation = offsets[connection_row]
+        adjacency[int(left)].append((int(right), matrix, translation, connection_row))
+        adjacency[int(right)].append(
+            (int(left), matrix.T, -matrix.T @ translation, connection_row)
+        )
+    for root in range(cell_count):
+        if assigned[root]:
+            continue
+        charts[root] = np.eye(3, dtype=np.int64)
+        assigned[root] = True
+        stack = [root]
+        while stack:
+            current = stack.pop()
+            for neighbor, matrix, translation, connection_row in adjacency[current]:
+                expected_chart = matrix @ charts[current]
+                expected_offset = matrix @ chart_offsets[current] + translation
+                if not assigned[neighbor]:
+                    charts[neighbor] = expected_chart
+                    chart_offsets[neighbor] = expected_offset
+                    assigned[neighbor] = True
+                    stack.append(neighbor)
+                elif not (
+                    np.array_equal(charts[neighbor], expected_chart)
+                    and np.array_equal(chart_offsets[neighbor], expected_offset)
+                ):
+                    left_row, _, right_row, _ = connections[connection_row]
+                    raise FrameFieldRefusal(
+                        "cross-block-holonomy",
+                        "Frame integer transitions have nonidentity cycle holonomy.",
+                        (
+                            int(identifiers[int(left_row)]),
+                            int(identifiers[int(right_row)]),
+                        ),
+                    )
+
+
+def _require_exact_integer_frame_transitions(
+    connections: np.ndarray,
+    transitions: np.ndarray,
+    offsets: np.ndarray,
+    identifiers: np.ndarray,
+    blocks: np.ndarray,
+    exact_axes: tuple[_ExactFrame3, ...],
+    exact_origins: tuple[_ExactAxis3, ...],
+    knots: tuple[_ExactKnots3, ...],
+    /,
+) -> None:
+    """Validate each independently supplied transition and offset against exact adjacent chart coordinates."""
+    for connection_row, (left, _, right, _) in enumerate(connections.tolist()):
+        left_row, right_row = int(left), int(right)
+        left_block, right_block = int(blocks[left_row]), int(blocks[right_row])
+        expected_matrix, expected_offsets = _exact_frame_transition(
+            exact_axes[left_block],
+            exact_axes[right_block],
+            exact_origins[left_block],
+            exact_origins[right_block],
+            knots[left_block],
+            knots[right_block],
+            (int(identifiers[left_row]), int(identifiers[right_row])),
+        )
+        if not np.array_equal(transitions[connection_row], expected_matrix):
+            raise FrameFieldRefusal(
+                "nonintegrable-face-transition",
+                "Recorded face transport differs from the exact block-chart map.",
+                (int(identifiers[left_row]), int(identifiers[right_row])),
+            )
+        if not np.array_equal(offsets[connection_row], expected_offsets):
+            raise FrameFieldRefusal(
+                "boundary-parity",
+                "Recorded face index offset differs from the exact block-knot transition.",
+                (int(identifiers[left_row]), int(identifiers[right_row])),
+            )
+
+
 @final
 class HexFrameIntegerLayout(StrictModule, NonTrainableState):
     """Exact per-tetrahedron block charts and integer face transitions."""
@@ -496,127 +651,22 @@ class HexFrameIntegerLayout(StrictModule, NonTrainableState):
                 "A frame block has incompatible boundary parity.",
                 tuple(int(identifiers[int(row)]) for row in rows.tolist()),
             )
-        exact_axes: tuple[_ExactFrame3, ...] = tuple(
-            (
-                (
-                    Fraction.from_float(float(axes[0, 0])),
-                    Fraction.from_float(float(axes[0, 1])),
-                    Fraction.from_float(float(axes[0, 2])),
-                ),
-                (
-                    Fraction.from_float(float(axes[1, 0])),
-                    Fraction.from_float(float(axes[1, 1])),
-                    Fraction.from_float(float(axes[1, 2])),
-                ),
-                (
-                    Fraction.from_float(float(axes[2, 0])),
-                    Fraction.from_float(float(axes[2, 1])),
-                    Fraction.from_float(float(axes[2, 2])),
-                ),
-            )
-            for axes in axes_host
+        exact_axes, exact_origins, knots = _exact_uniform_frame_block_banks(
+            axes_host, origins_host, block_axis_knots
         )
-        exact_origins: tuple[_ExactAxis3, ...] = tuple(
-            (
-                Fraction.from_float(float(origin[0])),
-                Fraction.from_float(float(origin[1])),
-                Fraction.from_float(float(origin[2])),
-            )
-            for origin in origins_host
+        _require_integer_frame_holonomy(
+            cell_count, connections, transitions, offsets, identifiers
         )
-        knots: tuple[_ExactKnots3, ...] = tuple(
-            (
-                tuple(chart[0]),
-                tuple(chart[1]),
-                tuple(chart[2]),
-            )
-            for chart in block_axis_knots
+        _require_exact_integer_frame_transitions(
+            connections,
+            transitions,
+            offsets,
+            identifiers,
+            blocks,
+            exact_axes,
+            exact_origins,
+            knots,
         )
-        if any(
-            len(chart) != 3
-            or any(
-                len(axis) < 2
-                or any(
-                    first >= second
-                    for first, second in zip(axis[:-1], axis[1:], strict=True)
-                )
-                or any(
-                    second - first != axis[1] - axis[0]
-                    for first, second in zip(axis[:-1], axis[1:], strict=True)
-                )
-                for axis in chart
-            )
-            for chart in knots
-        ):
-            raise ValueError(
-                "Each frame block requires three exact uniform-spacing knot axes."
-            )
-        charts = np.zeros((cell_count, 3, 3), dtype=np.int64)
-        chart_offsets = np.zeros((cell_count, 3), dtype=np.int64)
-        assigned = np.zeros((cell_count,), dtype=np.bool_)
-        adjacency: list[list[tuple[int, np.ndarray, np.ndarray, int]]] = [
-            [] for _ in range(cell_count)
-        ]
-        for connection_row, (left, _, right, _) in enumerate(connections.tolist()):
-            matrix = transitions[connection_row]
-            translation = offsets[connection_row]
-            adjacency[int(left)].append((int(right), matrix, translation, connection_row))
-            adjacency[int(right)].append(
-                (int(left), matrix.T, -matrix.T @ translation, connection_row)
-            )
-        for root in range(cell_count):
-            if assigned[root]:
-                continue
-            charts[root] = np.eye(3, dtype=np.int64)
-            assigned[root] = True
-            stack = [root]
-            while stack:
-                current = stack.pop()
-                for neighbor, matrix, translation, connection_row in adjacency[current]:
-                    expected_chart = matrix @ charts[current]
-                    expected_offset = matrix @ chart_offsets[current] + translation
-                    if not assigned[neighbor]:
-                        charts[neighbor] = expected_chart
-                        chart_offsets[neighbor] = expected_offset
-                        assigned[neighbor] = True
-                        stack.append(neighbor)
-                    elif not (
-                        np.array_equal(charts[neighbor], expected_chart)
-                        and np.array_equal(chart_offsets[neighbor], expected_offset)
-                    ):
-                        left_row, _, right_row, _ = connections[connection_row]
-                        raise FrameFieldRefusal(
-                            "cross-block-holonomy",
-                            "Frame integer transitions have nonidentity cycle holonomy.",
-                            (
-                                int(identifiers[int(left_row)]),
-                                int(identifiers[int(right_row)]),
-                            ),
-                        )
-        for connection_row, (left, _, right, _) in enumerate(connections.tolist()):
-            left_row, right_row = int(left), int(right)
-            left_block, right_block = int(blocks[left_row]), int(blocks[right_row])
-            expected_matrix, expected_offsets = _exact_frame_transition(
-                exact_axes[left_block],
-                exact_axes[right_block],
-                exact_origins[left_block],
-                exact_origins[right_block],
-                knots[left_block],
-                knots[right_block],
-                (int(identifiers[left_row]), int(identifiers[right_row])),
-            )
-            if not np.array_equal(transitions[connection_row], expected_matrix):
-                raise FrameFieldRefusal(
-                    "nonintegrable-face-transition",
-                    "Recorded face transport differs from the exact block-chart map.",
-                    (int(identifiers[left_row]), int(identifiers[right_row])),
-                )
-            if not np.array_equal(offsets[connection_row], expected_offsets):
-                raise FrameFieldRefusal(
-                    "boundary-parity",
-                    "Recorded face index offset differs from the exact block-knot transition.",
-                    (int(identifiers[left_row]), int(identifiers[right_row])),
-                )
         arrays = (
             identifiers,
             blocks,

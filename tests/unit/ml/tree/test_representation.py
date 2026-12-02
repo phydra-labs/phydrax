@@ -51,7 +51,7 @@ def _stump(
     )
 
 
-def test_representation_scenario_1() -> None:
+def test_numeric_traversal_has_stable_threshold_tie_paths_and_tree_outputs() -> None:
     model = _stump(threshold=2.0, left_value=10.0, right_value=20.0, base_score=3.0)
     points = jnp.array([[1.0], [2.0], [3.0]])
 
@@ -71,6 +71,9 @@ def test_representation_scenario_1() -> None:
             ]
         ),
     )
+
+
+def test_categorical_membership_and_missing_default_direction_are_distinct() -> None:
     left_default = _stump(
         split_kind=1,
         categories=(2.0, 4.0),
@@ -89,6 +92,9 @@ def test_representation_scenario_1() -> None:
 
     assert jnp.array_equal(left_default(points), jnp.array([7.0, -3.0, 7.0, 7.0, 7.0]))
     assert jnp.array_equal(right_default(points), jnp.array([7.0, -3.0, 7.0, -3.0, -3.0]))
+
+
+def test_tree_objectives_labels_weighted_aggregation_and_inactive_trees() -> None:
     binary = _stump(
         threshold=0.0,
         left_value=-2.0,
@@ -153,7 +159,7 @@ def test_representation_scenario_1() -> None:
     )
 
 
-def test_representation_scenario_2() -> None:
+def test_case_dependent_trees_preserve_case_and_point_axes_under_jit() -> None:
     common = dict(
         feature_index=jnp.full((2, 1, 1), -1),
         threshold=jnp.zeros((2, 1, 1)),
@@ -177,6 +183,11 @@ def test_representation_scenario_2() -> None:
     assert jnp.array_equal(jax.jit(model)(points), expected)
     with pytest.raises(ValueError, match="beginning with case_shape"):
         model(jnp.zeros((3, 1)))
+
+
+def test_invalid_structure_complex_inputs_and_bounded_nonconvergence_fail_closed() -> (
+    None
+):
     with pytest.raises(TypeError, match="complex"):
         _stump()(jnp.array([[1.0 + 2.0j]]))
     with pytest.raises(ValueError, match="final feature axis"):

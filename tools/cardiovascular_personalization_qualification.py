@@ -22,8 +22,8 @@ from phydrax.applications.cardiovascular.personalization._design import (
     SensitivitySVDPlan,
 )
 from phydrax.applications.cardiovascular.personalization._inverse import (
-    # ty: ignore[unresolved-import]
-    ElectrophysiologyInverseProblem,
+    CardiovascularInverseProblem,
+    ElectrophysiologyInverseRoute,
 )
 from phydrax.applications.cardiovascular.personalization._likelihood import (
     ModalityLikelihoodChannel,
@@ -83,9 +83,10 @@ def _activation_likelihood(target: float, record_id: str) -> Any:
 def qualify_synthetic_recovery() -> dict[str, object]:
     channel = _activation_likelihood(2.0, "qualification-activation")
     likelihood = MultimodalLikelihoodPlan((channel,)).prepare()
-    inverse = ElectrophysiologyInverseProblem(
+    inverse = CardiovascularInverseProblem(
         _schema(),
         likelihood,
+        ElectrophysiologyInverseRoute(),
         lambda state, physical, args: state - physical[0],
         lambda state, physical, args: (state.reshape((1,)),),
         fixed_topology=lambda state, physical, args: jnp.asarray(True),

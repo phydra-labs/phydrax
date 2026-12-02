@@ -79,7 +79,7 @@ def test_implicit_root_result_recomputes_differentiable_auxiliary_at_root() -> N
     assert jnp.allclose(gradient, 3.0, rtol=1e-8, atol=1e-10)
 
 
-def test_implicit_result_scenario_1() -> None:
+def test_implicit_nonlinear_result_solves_and_certifies_linearization() -> None:
     problem = nl.NonlinearSystemProblem(
         lambda state, target: state**2 - target,
         problem_id="prepared-implicit-square",
@@ -104,6 +104,9 @@ def test_implicit_result_scenario_1() -> None:
     assert refreshed.linear_plan_id == prepared.linear_plan_id
     assert refreshed.numeric_version == prepared.numeric_version + 1
     assert result.provenance.linear_plan_id == prepared.linear_plan_id
+
+
+def test_unconverged_implicit_root_reports_status_and_refuses_gradient() -> None:
     problem = nl.NonlinearSystemProblem(
         lambda state, _: state**2 - 2.0,
         problem_id="failed-implicit-root",
@@ -122,6 +125,9 @@ def test_implicit_result_scenario_1() -> None:
         eqx.EquinoxRuntimeError, match="Implicit nonlinear root solve failed"
     ):
         nl.implicit_root(problem, jnp.asarray(10.0), termination=termination)
+
+
+def test_structured_implicit_setup_preserves_nonlinear_status() -> None:
     target = jnp.asarray([1.0, 4.0, 9.0])
     history = jnp.asarray(0.25)
     problem, initial, space = _structured_setup_root(target)
@@ -145,6 +151,9 @@ def test_implicit_result_scenario_1() -> None:
         nl.implicit_root(
             problem, initial, method=method, termination=termination, args=history
         )
+
+
+def test_implicit_nonnormal_reverse_gradient_matches_transpose_oracle() -> None:
     matrix, problem, method = _nonnormal_root()
     policy = nl.ImplicitRootDerivativePolicy(
         tangent_linear_policy=la.LinearSolvePolicy(la.DenseLU())
@@ -170,6 +179,9 @@ def test_implicit_result_scenario_1() -> None:
         rtol=1e-10,
         atol=1e-11,
     )
+
+
+def test_implicit_gradient_requires_declared_tangent_policy() -> None:
     problem = nl.NonlinearSystemProblem(
         lambda state, target: state**2 - target,
         problem_id="implicit-quasi-newton-policy",
@@ -222,6 +234,8 @@ def test_implicit_result_scenario_1() -> None:
     with pytest.raises(ValueError, match="implicit-requires-c1"):
         _implicit(_NetworkResidual(_network(jax.nn.relu)))
 
+
+def test_implicit_component_execution_enforces_network_inference_state() -> None:
     result = _implicit(_NetworkResidual(_network(jnp.tanh)))
     assert bool(result.successful)
     assert result.component_evidence == ("residual.network:deterministic",)

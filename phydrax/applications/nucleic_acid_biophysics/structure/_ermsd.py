@@ -251,7 +251,7 @@ class ERMSDCollectiveVariableProgram(
         """Host: sorted physical particle slots of the bound nucleotide atoms."""
         indices = np.asarray(self.descriptor.binding.atom_indices).reshape((-1,))
         mask = np.asarray(self.descriptor.binding.atom_mask).reshape((-1,))
-        return tuple(sorted({int(i) for i in indices[mask.astype(bool)]}))
+        return tuple(sorted({int(i) for i in indices[mask.astype(np.bool_)]}))
 
     def evaluate(
         self, geometry: CollectiveVariableGeometry, /

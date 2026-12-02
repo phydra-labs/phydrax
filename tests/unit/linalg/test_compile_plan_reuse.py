@@ -65,6 +65,39 @@ def test_prepared_inverse_serves_repeated_right_hand_sides_and_derivatives() -> 
     np.testing.assert_allclose(transpose(rhs)[0], jnp.linalg.solve(matrix.T, rhs))
 
 
+def test_weighted_riesz_inverse_transposes_in_the_base_pairing() -> None:
+    space = la.ArraySpace(
+        (2,), dtype=jnp.float64, pairing=la.DiagonalPairing(jnp.asarray([2.0, 1.0]))
+    )
+    metric = np.array([[4.0, 1.0], [1.0, 3.0]])
+    op = la.DenseLinearOperator(
+        jnp.asarray(metric / np.array([[2.0], [1.0]])),
+        source=space,
+        target=space,
+        properties=la.OperatorProperties(
+            self_adjoint=True,
+            positive_definite=True,
+            evidence={
+                "self_adjoint": "construction",
+                "positive_definite": "construction",
+            },
+        ),
+    )
+    action = la.OperatorPairing(
+        op,
+        prepared_inverse=la.prepare(
+            la.LinearSystem(op), la.LinearSolvePolicy(la.DenseLU())
+        ),
+    )
+    rhs = jnp.asarray([1.0, -2.0])
+    direction = jnp.asarray([3.0, 4.0])
+    value, pullback = jax.vjp(action.inverse_riesz, rhs)
+    np.testing.assert_allclose(value, np.linalg.solve(metric, rhs), atol=1e-12)
+    np.testing.assert_allclose(
+        pullback(direction)[0], np.linalg.solve(metric.T, direction), atol=1e-12
+    )
+
+
 def test_eager_route_accumulation_reuses_trace_and_preserves_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

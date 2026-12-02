@@ -46,7 +46,9 @@ def _prepared(
     )
 
 
-def test_coupled_off_lattice_dvm_scenario_1() -> None:
+def test_periodic_uniform_departure_transfer_preserves_constant_integral_and_direction() -> (
+    None
+):
     transfer = PeriodicUniformGridDepartureTransfer((4, 3), (0.5, 2.0), (0.25, -0.5))
     constant = jnp.full((4, 3), 2.75, dtype=jnp.float64)
     transported_constant = transfer.primal_operator.mv(constant)
@@ -63,6 +65,9 @@ def test_coupled_off_lattice_dvm_scenario_1() -> None:
     expected = expected.at[2, 0].set(0.125)
     expected = expected.at[2, 1].set(0.125)
     np.testing.assert_allclose(transported, expected, atol=1.0e-14)
+
+
+def test_coupled_d2v37_uses_one_transfer_tuple_and_audits_declared_moments() -> None:
     prepared = _prepared()
     quadrature = prepared.quadrature
     f_constants = jnp.linspace(
@@ -116,6 +121,11 @@ def test_coupled_off_lattice_dvm_scenario_1() -> None:
         shared.candidate_state.particle_populations,
         shared.candidate_state.total_energy_populations,
     )
+
+
+def test_coupled_d2v37_refuses_variable_step_nonperiodic_geometry_and_bad_shapes() -> (
+    None
+):
     prepared = _prepared()
     q = prepared.quadrature.population_count
     shape = prepared.population_transport.source_shape
@@ -150,6 +160,9 @@ def test_coupled_off_lattice_dvm_scenario_1() -> None:
     )
     with pytest.raises(ValueError, match="must have shape"):
         prepared.transport_with_evidence(bad_state, prepared.required_step_size)
+
+
+def test_coupled_d2v37_rejects_integer_roll_and_d2v17_identity_claims() -> None:
     transfer = PeriodicUniformGridDepartureTransfer((4, 5), (1.0, 1.0), (0.25, 0.5))
     with pytest.raises(ValueError, match="integer_roll"):
         SemiLagrangianTransferRequirements(exact_on=("integer_roll",)).validate(transfer)

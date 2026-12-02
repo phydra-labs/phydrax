@@ -27,7 +27,7 @@ def _input(
     return MileusnicSpindleInput(length, velocity, acceleration, dynamic, static)
 
 
-def test_skeletal_muscle_proprioception_scenario_1() -> None:
+def test_published_feline_parameters_and_equilibrium_initialization() -> None:
     runtime = MileusnicSpindle2006Plan().prepare()
     state = runtime.initialize(_input())
     rates = runtime.rates(state, _input())
@@ -43,6 +43,9 @@ def test_skeletal_muscle_proprioception_scenario_1() -> None:
     )
     assert output.primary_afferent_pps >= 0.0
     assert output.secondary_afferent_pps >= 0.0
+
+
+def test_dynamic_and_static_gamma_drive_distinct_branches() -> None:
     runtime = MileusnicSpindle2006Plan().prepare()
     runtime.initialize(_input())
     dynamic = runtime._fusimotor_targets(_input(dynamic=70.0))
@@ -60,6 +63,9 @@ def test_skeletal_muscle_proprioception_scenario_1() -> None:
     )
     assert driven.primary_afferent_pps > 0.0
     assert driven.secondary_afferent_pps > 0.0
+
+
+def test_invalid_input_and_step_roll_back_whole_state() -> None:
     runtime = MileusnicSpindle2006Plan().prepare()
     state = runtime.initialize(_input())
     invalid_input = runtime.candidate(state, _input(length=-1.0), 1.0e-4)

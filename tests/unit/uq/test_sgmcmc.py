@@ -49,7 +49,7 @@ def _transition_keys(chain_keys: Any, update: Any) -> Any:
     return jax.vmap(lambda key: jr.fold_in(jr.fold_in(key, 1), update))(chain_keys)
 
 
-def test_sgmcmc_scenario_1() -> None:
+def test_sgld_first_update_matches_blackjax_diffusion_convention() -> None:
     problem, source = _regression_problem()
     initial = jnp.asarray([[-0.3, 0.2], [0.4, -0.1]])
     step_size = 2.0e-4
@@ -84,6 +84,9 @@ def test_sgmcmc_scenario_1() -> None:
         rtol=0.0,
         atol=jnp.finfo(expected.dtype).eps,
     )
+
+
+def test_sgnht_first_update_matches_blackjax_diffusion_convention() -> None:
     problem, source = _regression_problem()
     initial = jnp.asarray([[-0.2, 0.3], [0.25, -0.15]])
     step_size = 1.0e-4
@@ -126,6 +129,9 @@ def test_sgmcmc_scenario_1() -> None:
     assert jnp.array_equal(result.burnin_states.position, position)
     assert jnp.array_equal(result.burnin_states.momentum, momentum)
     assert jnp.array_equal(result.burnin_states.xi, xi)
+
+
+def test_sgmcmc_sequential_and_vectorized_chains_replay_exactly() -> None:
     for sample in [phx.uq.sample_sgld, phx.uq.sample_sgnht]:
         problem, source = _regression_problem(batch_size=4)
         common: dict[str, Any] = {
@@ -144,6 +150,9 @@ def test_sgmcmc_scenario_1() -> None:
         assert_tree_equal(vectorized.final_states, sequential.final_states)
         assert jnp.array_equal(vectorized.gradient_norm, sequential.gradient_norm)
         assert not jnp.array_equal(vectorized.samples[0], vectorized.samples[1])
+
+
+def test_sgmcmc_result_exposes_honest_diagnostics_and_mixing_gates() -> None:
     problem, source = _regression_problem(batch_size=3)
     result = phx.uq.sample_sgld(
         problem,
@@ -171,6 +180,9 @@ def test_sgmcmc_scenario_1() -> None:
     assert report.as_dict()["approximation"] == "unadjusted_fixed_step"
     with pytest.raises(phx.uq.SGMCMCMixingError):
         report.raise_for_failure()
+
+
+def test_sgmcmc_rejects_invalid_controls_and_reports_nonfinite_locations() -> None:
     problem, source = _regression_problem()
     common: dict[str, Any] = {
         "key": jr.key(26),

@@ -176,7 +176,7 @@ def test_vectorized_contracts() -> None:
     assert jnp.isfinite(vectorized.diagnostics.max_rhat)
 
 
-def test_uq_mcmc_chain_methods_scenario_1() -> None:
+def test_chain_specific_initial_positions_are_checked_and_used() -> None:
     for algorithm in ["nuts", "hmc"]:
         problem = _correlated_problem()
         initial_positions = jnp.asarray([[-1.0, 0.25], [1.0, -0.25]])
@@ -197,6 +197,9 @@ def test_uq_mcmc_chain_methods_scenario_1() -> None:
         assert result.samples.shape == (2, 4, 2)
         assert jnp.all(jnp.isfinite(result.log_density))
         assert len(result.warmup) == 2
+
+
+def test_chain_specific_invalid_initial_positions_fail_before_warmup() -> None:
     for algorithm in ["nuts", "hmc"]:
         problem = _correlated_problem()
         settings: dict[str, Any] = dict(
@@ -212,6 +215,9 @@ def test_uq_mcmc_chain_methods_scenario_1() -> None:
                 phx.uq.sample_nuts(problem, **settings, max_num_doublings=4)
             else:
                 phx.uq.sample_hmc(problem, **settings, num_integration_steps=3)
+
+
+def test_every_chain_specific_initial_log_density_is_checked() -> None:
     for algorithm in ["nuts", "hmc"]:
         space = phx.uq.ParameterSpace(
             jnp.zeros((1,)),
@@ -234,6 +240,9 @@ def test_uq_mcmc_chain_methods_scenario_1() -> None:
                 phx.uq.sample_nuts(problem, **settings, max_num_doublings=4)
             else:
                 phx.uq.sample_hmc(problem, **settings, num_integration_steps=3)
+
+
+def test_interleaved_chain_method_is_nuts_specific() -> None:
     problem = _correlated_problem()
     invalid_hmc_method: Any = "interleaved"
     invalid_nuts_method: Any = "unknown"

@@ -17,7 +17,7 @@ def _mesh() -> Any:
     return phx.discretization.CellMesh.from_triangles(vertices, cells)
 
 
-def test_fem_mixed_executor_scenario_1() -> None:
+def test_darcy_compiles_as_one_product_space_problem() -> None:
     mesh = _mesh()
     discretization = phx.discretization.FiniteElementPlan(
         mesh,
@@ -43,6 +43,9 @@ def test_fem_mixed_executor_scenario_1() -> None:
     assert compiled.state_space.names == ("q", "p")
     assert tuple(value.shape for value in residual) == ((8,), (4,))
     assert not hasattr(compiled, "subproblems")
+
+
+def test_stokes_has_nonzero_off_diagonal_jvp_and_adjoint_identity() -> None:
     mesh = _mesh()
     discretization = phx.discretization.FiniteElementPlan(
         mesh,
@@ -71,6 +74,9 @@ def test_fem_mixed_executor_scenario_1() -> None:
     assert compiled.block_dependency_graph() == ((True, True), (True, False))
     assert jnp.allclose(block_image[0], image[0])
     assert jnp.allclose(block_image[1], image[1])
+
+
+def test_upwind_constant_state_is_preserved_with_matching_inflow() -> None:
     mesh = _mesh()
     discretization = phx.discretization.FiniteElementPlan(
         mesh,
@@ -110,3 +116,11 @@ def test_hdg_local_system_is_generated_and_reconstructed() -> None:
     assert bool(result.successful)
     assert result.local.shape == (4, 6)
     assert result.trace.shape == (8,)
+    # Values on unconstrained faces are not boundary data, even if nonfinite.
+    boundary = mesh.connectivity.boundary_edges
+    polluted = jnp.where(boundary, result.trace, jnp.nan)
+    independent = phx.equations.fem.solve_hdg_poisson(discretization, "u", 0.0, polluted)
+    assert independent.successful
+    assert jnp.allclose(independent.trace, result.trace) and jnp.allclose(
+        independent.local, result.local
+    )

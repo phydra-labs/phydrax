@@ -55,7 +55,7 @@ def _state(topology: Any, values: Any) -> Any:
     return phx.discretization.BlockHierarchyState(topology, levels)
 
 
-def test_block_amr_finite_volume_scenario_1() -> None:
+def test_one_level_periodic_blocks_match_structured_finite_volume_residual() -> None:
     prepared = _prepared(periodic=True)
     topology = prepared.initial_topology()
     global_state = jnp.asarray(
@@ -89,6 +89,9 @@ def test_block_amr_finite_volume_scenario_1() -> None:
     )
     assert result.ledger.topology_epoch_id == topology.epoch.epoch_id
     assert result.ledger.evidence_policy_id == dynamics.plan.precision.policy_id
+
+
+def test_constant_periodic_state_is_zero_and_shared_faces_cancel_once() -> None:
     prepared = _prepared(periodic=True)
     topology = prepared.initial_topology()
     values = jnp.full((3, 4, 1), jnp.nan, dtype=jnp.float64)
@@ -110,6 +113,9 @@ def test_block_amr_finite_volume_scenario_1() -> None:
     assert len(same_level) == 1
     assert same_level[0].flux_rate.shape[0] == 8
     np.testing.assert_allclose(jnp.sum(result.ledger.scatter_content_rate(), axis=0), 0.0)
+
+
+def test_inactive_nonfinite_payload_is_inert_and_fine_interfaces_are_distinct() -> None:
     prepared = _prepared(periodic=False, levels=2)
     initial = prepared.initial_topology()
     tags = jnp.zeros((3, 4), dtype="bool").at[0, 1].set(True)
@@ -192,7 +198,7 @@ def test_physical_boundary_callbacks_are_not_used_on_interblock_faces() -> None:
     )
 
 
-def test_block_amr_finite_volume_scenario_2() -> None:
+def test_covered_cell_restriction_is_volume_weighted_and_leaves_uncovered_cells() -> None:
     prepared = _prepared(periodic=False, levels=2)
     initial = prepared.initial_topology()
     tags = jnp.zeros((3, 4), dtype="bool").at[0, 1].set(True)
@@ -213,6 +219,9 @@ def test_block_amr_finite_volume_scenario_2() -> None:
     )
     np.testing.assert_allclose(np.asarray(restricted)[active_uncovered], 1.0)
     np.testing.assert_array_equal(restricted[2], np.zeros((4, 1)))
+
+
+def test_weno_reconstruction_halo_requirement_uses_stencil_radius() -> None:
     method = phx.discretization.FiniteVolumeMethodPlan(
         phx.discretization.WENOReconstructionPlan(5),
         phx.discretization.RusanovFluxPlan(),

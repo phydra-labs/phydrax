@@ -449,7 +449,7 @@ def _expanded_state_space(
     spatial_factor: Array,
     train_orders: Array,
     query_orders: Array,
-    train_gather: Array,
+    train_gather: np.ndarray,
     schedule_size: int,
     row_capacity: int,
     /,
@@ -468,10 +468,10 @@ def _expanded_state_space(
     all_orders = jnp.concatenate((train_orders, query_orders))
     temporal_rows = _time_observation_rows(temporal, all_orders)
     rows = jax.vmap(jnp.kron)(spatial_factor, temporal_rows)
-    train_indices = np.asarray(jax.device_get(train_gather), dtype=np.int32)
+    # Reuse the host indices from schedule preparation; no device round trip.
     observation_matrices = observation_matrices.at[
-        train_indices[:, 0],
-        train_indices[:, 1],
+        train_gather[:, 0],
+        train_gather[:, 1],
     ].set(rows[:train_count])
     query_matrix = rows[train_count:]
     return _ExpandedStateSpace(
@@ -487,23 +487,41 @@ def _expanded_state_space(
 
 
 def _time_observation_rows(component: _KernelStateSpace, orders: Array, /) -> Array:
-    order_values = np.asarray(jax.device_get(orders), dtype=np.int32)
-    if np.any(order_values < 0):
-        raise ValueError("Time derivative orders must be nonnegative.")
-    maximum_order = int(np.max(order_values, initial=0))
-    rows = [component.observation_row]
-    row = component.observation_row
+    # Prepare only requested orders. In particular a large invalid order must
+    # not allocate an order-by-state table before the first failed feedthrough.
+    requested, inverse = np.unique(
+        np.asarray(jax.device_get(orders)), return_inverse=True
+    )
     tolerance = 256.0 * jnp.finfo(component.drift.dtype).eps
-    for _ in range(maximum_order):
-        feedthrough = row @ component.process_factor
-        host = np.asarray(jax.device_get(feedthrough))
-        if not np.all(np.isfinite(host)) or np.max(np.abs(host)) > float(tolerance):
-            raise ValueError(
-                "Requested temporal derivative is not mean-square defined by this kernel."
+    type Carry = tuple[Array, Array, Array]
+
+    def advance(carry: Carry, target: Array) -> tuple[Carry, Array]:
+        def active(state: Carry) -> Array:
+            order, row, ok = state
+            return (order < target) & ok & jnp.any(row != 0.0)
+
+        def step(state: Carry) -> Carry:
+            order, row, ok = state
+            feedthrough = row @ component.process_factor
+            ok = ok & jnp.all(
+                jnp.isfinite(feedthrough) & (jnp.abs(feedthrough) <= tolerance)
             )
-        row = row @ component.drift
-        rows.append(row)
-    return jnp.stack(tuple(rows))[jnp.asarray(order_values)]
+            row = row @ component.drift
+            return order + 1, row, ok & jnp.all(jnp.isfinite(row))
+
+        _, row, ok = jax.lax.while_loop(active, step, carry)
+        return (target, row, ok), row
+
+    (_, _, ok), rows = jax.lax.scan(
+        advance,
+        (jnp.zeros((), dtype=jnp.int32), component.observation_row, jnp.asarray(True)),
+        jnp.asarray(requested, dtype=jnp.int32),
+    )
+    if not bool(jax.device_get(ok)):
+        raise ValueError(
+            "Requested temporal derivative is not mean-square defined by this kernel."
+        )
+    return rows[jnp.asarray(inverse, dtype=jnp.int32)]
 
 
 def _time_observation_row(component: _KernelStateSpace, order: int, /) -> Array:
@@ -564,6 +582,88 @@ def _spatial_factor(
     return jnp.asarray(factor, dtype=covariance.dtype)
 
 
+class _PackedTimeSchedule(NamedTuple):
+    times: np.ndarray
+    train_gather: np.ndarray
+    query_schedule: np.ndarray
+    train_mask: np.ndarray
+    observation_mask: np.ndarray
+
+    def fingerprint(self, spatial_rank: int, /) -> str:
+        return canonical_fingerprint(
+            {
+                "kind": "state-space-gp-schedule",
+                "times": self.times.tolist(),
+                "train_gather": self.train_gather.tolist(),
+                "query_schedule": self.query_schedule.tolist(),
+                "train_mask": self.train_mask.tolist(),
+                "spatial_rank": spatial_rank,
+            }
+        )
+
+
+def _pack_time_schedule(
+    design: StateSpaceGaussianProcessDesign,
+    row_capacity: int,
+    schedule_limit: int,
+    /,
+) -> _PackedTimeSchedule:
+    """Pack repeated times into fixed rows in original training order."""
+    train_host = np.asarray(jax.device_get(design.train_times))
+    query_host = np.asarray(jax.device_get(design.query_times))
+    combined = np.concatenate((train_host, query_host))
+    schedule_host, combined_inverse = np.unique(combined, return_inverse=True)
+    if schedule_host.size > schedule_limit:
+        raise ValueError(
+            f"Unique schedule size {schedule_host.size} exceeds max_schedule_size={schedule_limit}."
+        )
+    train_schedule = combined_inverse[: design.train_size]
+    query_schedule = combined_inverse[design.train_size :]
+    row_counts = np.zeros((schedule_host.size,), dtype=np.int32)
+    train_gather = np.zeros((design.train_size, 2), dtype=np.int32)
+    for index, schedule_index in enumerate(train_schedule):
+        row = int(row_counts[schedule_index])
+        if row >= row_capacity:
+            raise ValueError(
+                "Observations sharing a time exceed max_observations_per_time."
+            )
+        train_gather[index] = (schedule_index, row)
+        row_counts[schedule_index] += 1
+    schedule_mask = np.zeros((schedule_host.size, row_capacity), dtype=np.bool_)
+    mask_host = np.asarray(jax.device_get(design.train_mask))
+    schedule_mask[train_gather[:, 0], train_gather[:, 1]] = mask_host
+    return _PackedTimeSchedule(
+        schedule_host, train_gather, query_schedule, mask_host, schedule_mask
+    )
+
+
+def _certify_stationary_state_space(
+    expanded: _ExpandedStateSpace,
+    /,
+) -> tuple[Array, Array]:
+    """Verify the stationary Lyapunov equation at the expanded compute dtype."""
+    state_size = expanded.drift.shape[0]
+    process_noise = expanded.process_factor @ expanded.process_factor.T
+    lyapunov = (
+        expanded.drift @ expanded.stationary
+        + expanded.stationary @ expanded.drift.T
+        + process_noise
+    )
+    residual_host = np.asarray(jax.device_get(lyapunov))
+    scale_host = max(
+        1.0,
+        float(np.max(np.abs(np.asarray(jax.device_get(process_noise))))),
+        float(np.max(np.abs(np.asarray(jax.device_get(expanded.stationary))))),
+    )
+    tolerance = 512.0 * np.finfo(residual_host.dtype).eps * scale_host * state_size
+    if (
+        not np.all(np.isfinite(residual_host))
+        or np.max(np.abs(residual_host)) > tolerance
+    ):
+        raise ValueError("Prepared coefficients fail the stationary Lyapunov check.")
+    return process_noise, lyapunov
+
+
 def compile_state_space_kernel(
     temporal_kernel: AbstractPositiveDefiniteKernel,
     design: StateSpaceGaussianProcessDesign,
@@ -590,30 +690,7 @@ def compile_state_space_kernel(
     )
     schedule_limit = _positive_integer(max_schedule_size, name="max_schedule_size")
 
-    train_host = np.asarray(jax.device_get(design.train_times))
-    query_host = np.asarray(jax.device_get(design.query_times))
-    combined = np.concatenate((train_host, query_host))
-    schedule_host, combined_inverse = np.unique(combined, return_inverse=True)
-    if schedule_host.size > schedule_limit:
-        raise ValueError(
-            f"Unique schedule size {schedule_host.size} exceeds max_schedule_size={schedule_limit}."
-        )
-    train_schedule = combined_inverse[: design.train_size]
-    query_schedule = combined_inverse[design.train_size :]
-    row_counts = np.zeros((schedule_host.size,), dtype=np.int32)
-    train_gather = np.zeros((design.train_size, 2), dtype=np.int32)
-    for index, schedule_index in enumerate(train_schedule):
-        row = int(row_counts[schedule_index])
-        if row >= row_capacity:
-            raise ValueError(
-                "Observations sharing a time exceed max_observations_per_time."
-            )
-        train_gather[index] = (schedule_index, row)
-        row_counts[schedule_index] += 1
-    schedule_mask = np.zeros((schedule_host.size, row_capacity), dtype=np.bool_)
-    mask_host = np.asarray(jax.device_get(design.train_mask))
-    for index, (schedule_index, row) in enumerate(train_gather):
-        schedule_mask[schedule_index, row] = bool(mask_host[index])
+    packed = _pack_time_schedule(design, row_capacity, schedule_limit)
 
     temporal = _kernel_state_space(temporal_kernel)
     supported_order = temporal_kernel.max_derivative_order
@@ -634,44 +711,27 @@ def compile_state_space_kernel(
         raise ValueError(
             f"Expanded state dimension {state_size} exceeds max_state_dimension={state_limit}."
         )
-    schedule = jnp.asarray(schedule_host, dtype=design.train_times.dtype)
+    schedule = jnp.asarray(packed.times, dtype=design.train_times.dtype)
     if schedule.dtype != temporal.drift.dtype:
         raise TypeError(
             "Kernel coefficients and schedule times must use one compute dtype."
         )
-    train_gather_array = jnp.asarray(train_gather, dtype=jnp.int32)
-    query_schedule_array = jnp.asarray(query_schedule, dtype=jnp.int32)
+    train_gather_array = jnp.asarray(packed.train_gather, dtype=jnp.int32)
+    query_schedule_array = jnp.asarray(packed.query_schedule, dtype=jnp.int32)
     expanded = _expanded_state_space(
         temporal,
         spatial_factor,
         design.train_time_derivative_order,
         design.query_time_derivative_order,
-        train_gather_array,
-        schedule_host.size,
+        packed.train_gather,
+        packed.times.size,
         row_capacity,
     )
-    process_noise = expanded.process_factor @ expanded.process_factor.T
-    lyapunov = (
-        expanded.drift @ expanded.stationary
-        + expanded.stationary @ expanded.drift.T
-        + process_noise
-    )
-    residual_host = np.asarray(jax.device_get(lyapunov))
-    scale_host = max(
-        1.0,
-        float(np.max(np.abs(np.asarray(jax.device_get(process_noise))))),
-        float(np.max(np.abs(np.asarray(jax.device_get(expanded.stationary))))),
-    )
-    tolerance = 512.0 * np.finfo(residual_host.dtype).eps * scale_host * state_size
-    if (
-        not np.all(np.isfinite(residual_host))
-        or np.max(np.abs(residual_host)) > tolerance
-    ):
-        raise ValueError("Prepared coefficients fail the stationary Lyapunov check.")
+    process_noise, lyapunov = _certify_stationary_state_space(expanded)
 
     inference_times = schedule - schedule[0]
     initial_time = jnp.zeros((), dtype=schedule.dtype)
-    schedule_mask_array = jnp.asarray(schedule_mask, dtype=jnp.bool_)
+    schedule_mask_array = jnp.asarray(packed.observation_mask, dtype=jnp.bool_)
     prior = GaussianStatePrior(
         jnp.zeros((state_size,), dtype=schedule.dtype),
         expanded.stationary,
@@ -697,16 +757,7 @@ def compile_state_space_kernel(
         observation_id="state-space-gp-packed-functional-observations",
     )
     kernel_content_id = _kernel_content_id(temporal_kernel)
-    schedule_id = canonical_fingerprint(
-        {
-            "kind": "state-space-gp-schedule",
-            "times": schedule_host.tolist(),
-            "train_gather": train_gather.tolist(),
-            "query_schedule": query_schedule.tolist(),
-            "train_mask": mask_host.tolist(),
-            "spatial_rank": rank,
-        }
-    )
+    schedule_id = packed.fingerprint(rank)
     model = StateSpaceModel(
         prior,
         transition,
@@ -993,13 +1044,12 @@ def _as_time_vector(value: ArrayLike, /, *, name: str) -> Array:
 def _derivative_orders(value: ArrayLike | None, /, *, size: int, name: str) -> Array:
     if value is None:
         return jnp.zeros((size,), dtype=jnp.int32)
-    orders = jnp.asarray(value)
-    if orders.shape != (size,) or not jnp.issubdtype(orders.dtype, jnp.integer):
+    orders = np.asarray(jax.device_get(value))
+    if orders.shape != (size,) or not np.issubdtype(orders.dtype, np.integer):
         raise ValueError(f"{name} must be an integer vector of shape ({size},).")
-    host = np.asarray(jax.device_get(orders))
-    if np.any(host < 0):
-        raise ValueError(f"{name} must contain nonnegative orders.")
-    return orders.astype(jnp.int32)
+    if np.any(orders < 0) or np.any(orders > np.iinfo(np.int32).max):
+        raise ValueError(f"{name} must contain nonnegative int32-representable orders.")
+    return jnp.asarray(orders, dtype=jnp.int32)
 
 
 def _noise_vector(value: ArrayLike, /, *, size: int, dtype: jnp.dtype) -> Array:

@@ -209,7 +209,7 @@ def _plan(
     )
 
 
-def test_games_mean_field_fixed_point_scenario_1() -> None:
+def test_analytic_one_period_fixed_point_retains_both_evidence_layers() -> None:
     initial = _law(1.0, "initial-fixed-point", "initial-paths")
     problem = _problem(initial, lambda response, args: _induced(response, 1.0))
 
@@ -235,6 +235,11 @@ def test_games_mean_field_fixed_point_scenario_1() -> None:
     np.testing.assert_allclose(result.distance_history[0], 0.0)
     assert result.best_response_validity_history[0]
     assert result.consistency_validity_history[0]
+
+
+def test_successful_frozen_response_does_not_hide_deliberately_wrong_induced_law() -> (
+    None
+):
     initial = _law(0.0, "wrong-law-initial", "wrong-law-input-paths")
     problem = _problem(initial, lambda response, args: _induced(response, 3.0))
 
@@ -247,6 +252,9 @@ def test_games_mean_field_fixed_point_scenario_1() -> None:
     np.testing.assert_allclose(result.distance_history[0], 3.0)
     assert result.status == MeanFieldGameFixedPointStatus.MAX_ITERATIONS
     assert not result.valid
+
+
+def test_half_damping_forms_a_union_support_mixture_instead_of_a_midpoint() -> None:
     initial = _law(-1.0, "damping-initial", "damping-input-paths")
     problem = _problem(initial, lambda response, args: _induced(response, 1.0))
 
@@ -269,7 +277,7 @@ def test_games_mean_field_fixed_point_scenario_1() -> None:
     assert result.law_mixture_id == "exact-union-support-mixture"
 
 
-def test_games_mean_field_fixed_point_scenario_2() -> None:
+def test_subunit_damping_requires_an_identified_law_mixture() -> None:
     initial = _law(-1.0, "missing-mixture-initial", "missing-mixture-paths")
     with pytest.raises(ValueError, match="must be supplied together"):
         _problem(
@@ -288,6 +296,9 @@ def test_games_mean_field_fixed_point_scenario_2() -> None:
 
     with pytest.raises(ValueError, match="law_mixture and law_mixture_id"):
         solve_mean_field_game_fixed_point(problem, _plan(1, damping=0.5))
+
+
+def test_unit_damping_uses_the_induced_law_without_calling_the_mixture() -> None:
     initial = _law(0.0, "unit-damping-initial", "unit-damping-paths")
 
     def forbidden_mixture(
@@ -308,6 +319,9 @@ def test_games_mean_field_fixed_point_scenario_2() -> None:
     assert result.status == MeanFieldGameFixedPointStatus.MAX_ITERATIONS
     assert result.flow is result.induced_flow
     assert result.flow.source_path_id is not None
+
+
+def test_singular_nonconvergent_induced_map_exhausts_fixed_capacity() -> None:
     initial = _law(1.0, "oscillation-initial", "oscillation-input-paths")
     problem = _problem(
         initial,
@@ -365,7 +379,7 @@ def test_invalid_law_mixture_callback_fails_closed() -> None:
         assert not result.valid
 
 
-def test_games_mean_field_fixed_point_scenario_3() -> None:
+def test_low_effective_sample_size_is_rejected_before_distance_acceptance() -> None:
     initial = _law(0.0, "ess-initial", "ess-input-paths")
     problem = _problem(
         initial,
@@ -383,6 +397,9 @@ def test_games_mean_field_fixed_point_scenario_3() -> None:
     assert result.induced_flow_validity_history[0]
     assert not result.consistency_validity_history[0]
     assert jnp.isnan(result.distance_history[0])
+
+
+def test_invalid_response_invalid_law_and_nonfinite_metric_fail_closed() -> None:
     initial = _law(0.0, "failure-initial", "failure-input-paths")
     invalid_response = _problem(
         initial,
@@ -406,6 +423,9 @@ def test_games_mean_field_fixed_point_scenario_3() -> None:
     assert not response_result.valid
     assert not law_result.valid
     assert not distance_result.valid
+
+
+def test_fixed_capacity_histories_and_ids_are_deterministic() -> None:
     initial = _law(0.0, "deterministic-initial", "deterministic-input-paths")
     problem = _problem(initial, lambda response, args: _induced(response, 1.0))
     plan = _plan(3, tolerance=0.0, damping=0.5)

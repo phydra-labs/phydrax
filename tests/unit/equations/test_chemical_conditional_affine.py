@@ -67,7 +67,7 @@ def _drivers(a: Any = 2.0) -> Any:
     )
 
 
-def test_chemical_conditional_affine_scenario_1() -> None:
+def test_compiler_certifies_directional_pivots_and_assembles_operator() -> None:
     mechanism = _association_mechanism()
     plan = phx.equations.ChemicalConditionalAffinePlan(("B", "C"), ("A",))
     certificate = plan.analyze(mechanism)
@@ -84,6 +84,9 @@ def test_chemical_conditional_affine_scenario_1() -> None:
     )
     np.testing.assert_allclose(assembly.forcing, 0.0)
     assert assembly.successful
+
+
+def test_compiler_requires_every_nonpivot_and_rate_dependency_as_driver() -> None:
     mechanism = _association_mechanism()
     invalid = phx.equations.ChemicalConditionalAffinePlan(("C",), ("A",))
     certificate = invalid.analyze(mechanism)
@@ -106,6 +109,9 @@ def test_chemical_conditional_affine_scenario_1() -> None:
         "rate-plan concentration dependencies"
         in (dependency_certificate.rejection_reasons[0])
     )
+
+
+def test_reaction_multiplier_is_shared_by_forward_and_reverse_channels() -> None:
     prepared = phx.equations.ChemicalConditionalAffinePlan(("B", "C"), ("A",)).prepare(
         _association_mechanism()
     )
@@ -113,6 +119,9 @@ def test_chemical_conditional_affine_scenario_1() -> None:
     assembly = prepared.assemble(_drivers(), reaction_multiplier=jnp.asarray((3.0,)))
 
     np.testing.assert_allclose(assembly.directional_coefficients, (24.0, 1.5))
+
+
+def test_extent_reconstruction_preserves_complete_stoichiometric_state() -> None:
     prepared = phx.equations.ChemicalConditionalAffinePlan(("B", "C"), ("A",)).prepare(
         _association_mechanism()
     )

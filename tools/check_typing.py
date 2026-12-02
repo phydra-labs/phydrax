@@ -50,6 +50,7 @@ FIRST_PARTY = (
 )
 ANNOTATION_RULES = "ANN001,ANN002,ANN003,ANN201,ANN202,ANN204,ANN205,ANN206"
 _CHECKER_COMMENT = re.compile(r"#\s*(?:(?:type|pyright|mypy|pytype)\s*:|pyre-)")
+_UNRESOLVED_IMPORT = re.compile(r"#\s*ty:\s*ignore\[[^]]*\bunresolved-import\b")
 _SOURCE_LOCATION = re.compile(r"(\.pyi?):\d+(?::\d+)?")
 
 
@@ -266,6 +267,40 @@ def first_party_python_files(root: Path, /) -> tuple[str, ...]:
     )
 
 
+def _suppressed_first_party_imports(
+    root: Path, file: str, source: str, /
+) -> Iterable[str]:
+    if "unresolved-import" not in source or "phydrax" not in source:
+        return
+    comments = {
+        token.start[0]
+        for token in tokenize.generate_tokens(io.StringIO(source).readline)
+        if token.type == tokenize.COMMENT and _UNRESOLVED_IMPORT.match(token.string)
+    }
+    if not comments:
+        return
+    for node in ast.walk(ast.parse(source, filename=file)):
+        if isinstance(node, ast.ImportFrom):
+            modules = (node.module or "",)
+        elif isinstance(node, ast.Import):
+            modules = tuple(alias.name for alias in node.names)
+        else:
+            continue
+        if not any(
+            line in comments
+            for line in range(node.lineno - 1, (node.end_lineno or node.lineno) + 1)
+        ):
+            continue
+        for module in modules:
+            if module == "phydrax" or module.startswith("phydrax."):
+                path = root.joinpath(*module.split("."))
+                if (
+                    not path.with_suffix(".py").is_file()
+                    and not (path / "__init__.py").is_file()
+                ):
+                    yield f"absent first-party import: {file}:{node.lineno}: {module}"
+
+
 def checker_comment_errors(root: Path, /) -> tuple[str, ...]:
     """Reject comments addressed to type checkers other than ty."""
     errors: list[str] = []
@@ -274,6 +309,7 @@ def checker_comment_errors(root: Path, /) -> tuple[str, ...]:
         if not path.is_file():
             continue
         source = path.read_text(encoding="utf-8")
+        errors.extend(_suppressed_first_party_imports(root, file, source))
         if _CHECKER_COMMENT.search(source) is None:
             continue
         for token in tokenize.generate_tokens(io.StringIO(source).readline):

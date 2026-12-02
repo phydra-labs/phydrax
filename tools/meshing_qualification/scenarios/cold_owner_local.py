@@ -8,13 +8,37 @@ import sys
 from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any, assert_never, Callable, get_args, Literal, TYPE_CHECKING
+from typing import (
+    Any,
+    assert_never,
+    Callable,
+    get_args,
+    Literal,
+    NamedTuple,
+    TYPE_CHECKING,
+)
 
 import numpy as np
 
 
 if TYPE_CHECKING:
+    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+    from phydrax.equations import MaterialTransaction
+    from phydrax.execution import ExecutionGroup
+    from phydrax.graph._partition import GraphPartitionPlan
+    from phydrax.lifecycle import Composition
+    from phydrax.meshing._assembly import MeshAssembly, MeshPartManifest
+    from phydrax.meshing._contracts import SurfaceMeshingSpec
     from phydrax.meshing._device_adaptation import OwnerLocalPeriodicAdaptiveResult
+    from phydrax.meshing._distribution import OwnerLocalGraphMigrationEvidence
+    from phydrax.solver._finite_element_adaptivity import (
+        FiniteElementOwnerLocalTopologyResult,
+        FiniteElementRepartitionResult,
+    )
+    from phydrax.solver._finite_element_schedule import (
+        FiniteElementAcceptedState,
+        FiniteElementRestartManifest,
+    )
 
 _FalseTransferClaim = Literal["stencil", "measures"]
 
@@ -1326,6 +1350,45 @@ def _periodic_adaptation_transfer_oracle(
             "winding_sensitive_lifted_field_image_separation": image_separation,
             "transition_id": adaptation.transition_id,
         }
+    stencil = _require_periodic_target_stencil(
+        view, adaptation, migration, rebound, target_cell_ids, target_vertex_ids
+    )
+    source_vertex_count, transfer_error, nonconstant_error, interpolation_bound = (
+        _measure_periodic_fe_transfer(view, source_view, stencil, rebound)
+    )
+    shared_winding_count, winding_sensitive_separation = _view_winding_images(view)
+    return {
+        "accepted": True,
+        "empty_owner": False,
+        "source_cell_count": int(source_cell_ids.size),
+        "target_cell_count": int(target_cell_ids.size),
+        "topology_changed": not np.array_equal(
+            np.sort(source_cell_ids), np.sort(target_cell_ids)
+        ),
+        "source_vertex_count": source_vertex_count,
+        "target_vertex_count": int(target_vertex_ids.size),
+        "transition_id": adaptation.transition_id,
+        "vertex_stencil_id": stencil.stencil_id,
+        "periodic_topology_id": adaptation.target_periodic_topology_id,
+        "owner_directory_id": adaptation.target_owner_directory_id,
+        "constant_field_transfer_max_error": transfer_error,
+        "nonconstant_periodic_field": "sin(2*pi*(xi_0+2*xi_1))",
+        "nonconstant_interpolation_error": nonconstant_error,
+        "nonconstant_interpolation_bound": interpolation_bound,
+        "orbit_and_winding_identity_preserved": True,
+        "shared_representative_winding_count": shared_winding_count,
+        "winding_sensitive_lifted_field_image_separation": winding_sensitive_separation,
+    }
+
+
+def _require_periodic_target_stencil(
+    view: Any,
+    adaptation: OwnerLocalPeriodicAdaptiveResult,
+    migration: Any,
+    rebound: bool,
+    target_cell_ids: np.ndarray,
+    target_vertex_ids: np.ndarray,
+) -> Any:
     stencil = adaptation.vertex_stencil
     # Owner-local views carry halo cells; an adaptation's local target rows are
     # the owned cells of its accepted view and the vertices of those cells. A
@@ -1444,6 +1507,15 @@ def _periodic_adaptation_transfer_oracle(
         raise RuntimeError(
             "Periodic adaptation changed shared representative or winding identities."
         )
+    return stencil
+
+
+def _measure_periodic_fe_transfer(
+    view: Any,
+    source_view: Any,
+    stencil: Any,
+    rebound: bool,
+) -> tuple[int, float, float, float]:
     # Stencil sources are vertices of the adaptation's source local mesh (the
     # source view's resident vertices); each is a lift of one authored site.
     authored_ids = np.asarray(_INPUT_POINT_IDS, dtype=np.int64)
@@ -1553,29 +1625,7 @@ def _periodic_adaptation_transfer_oracle(
         raise RuntimeError(
             "Periodic sinusoidal FE transfer exceeded its independent Hessian interpolation bound."
         )
-    shared_winding_count, winding_sensitive_separation = _view_winding_images(view)
-    return {
-        "accepted": True,
-        "empty_owner": False,
-        "source_cell_count": int(source_cell_ids.size),
-        "target_cell_count": int(target_cell_ids.size),
-        "topology_changed": not np.array_equal(
-            np.sort(source_cell_ids), np.sort(target_cell_ids)
-        ),
-        "source_vertex_count": int(source_ids.size),
-        "target_vertex_count": int(target_vertex_ids.size),
-        "transition_id": adaptation.transition_id,
-        "vertex_stencil_id": stencil.stencil_id,
-        "periodic_topology_id": adaptation.target_periodic_topology_id,
-        "owner_directory_id": adaptation.target_owner_directory_id,
-        "constant_field_transfer_max_error": transfer_error,
-        "nonconstant_periodic_field": "sin(2*pi*(xi_0+2*xi_1))",
-        "nonconstant_interpolation_error": nonconstant_error,
-        "nonconstant_interpolation_bound": interpolation_bound,
-        "orbit_and_winding_identity_preserved": True,
-        "shared_representative_winding_count": shared_winding_count,
-        "winding_sensitive_lifted_field_image_separation": winding_sensitive_separation,
-    }
+    return source_ids.size, transfer_error, nonconstant_error, interpolation_bound
 
 
 def _mesh_manifest_recipe(manifest: Any, /) -> tuple[Any, ...]:
@@ -2602,23 +2652,12 @@ def _coarse_live_specification(specification: Any, /) -> Any:
 def _read_coarsen_live_family_state(
     archive: Path, group: Any, rank: int, profile: str, /
 ) -> dict[str, Any]:
-    import jax
-    from jax.experimental import multihost_utils
-
     import phydrax as phx
-    from phydrax.discretization._view_support import OwnerLocalCellGeometry
     from phydrax.lifecycle import Composition
     from phydrax.meshing._assembly import MeshAssembly, MeshPart, MeshPartManifest
-    from phydrax.meshing._distribution_migration import (
-        _partition_owner_local_periodic_families,
-    )
     from phydrax.meshing._model_codec import (
         read_model_artifact,
         restore_model_archive_value,
-    )
-    from phydrax.meshing.providers._native_periodic import (
-        _adapt_owner_local_periodic_assembly,
-        _repartition_owner_local_periodic_assembly,
     )
 
     geometry_root = read_model_artifact(
@@ -2656,6 +2695,83 @@ def _read_coarsen_live_family_state(
         composition.entry("mesh/target-graph-plan").value,
     )
     source_state_id = restart.state.accepted_id
+    (
+        reunited,
+        reunited_view,
+        moved,
+        reunited_prepared,
+        fv_source_values,
+        counts,
+        migration_count,
+    ) = _reunite_cold_live_families(
+        assembly, plan, specification, restart, composition, view, fv_entry, group, rank
+    )
+    coarsened, coarse_prepared, coarse_view, coarse_counts = _commit_cold_live_coarsening(
+        reunited, moved, specification, group, rank, counts
+    )
+    fv_coarsened, fv_error, fv_residual = _verify_cold_live_fv_overlap(
+        reunited_view, coarse_view, group, fv_source_values, coarse_prepared, coarsened
+    )
+    integrals, bound = _verify_cold_live_fe_conservation(
+        reunited_view,
+        reunited_prepared,
+        moved,
+        coarse_view,
+        coarse_prepared,
+        coarsened,
+        restart,
+        group,
+    )
+    solve = _solve_physical_problem(
+        coarse_prepared[1],
+        tuple(dof_map.global_dof_count for dof_map in coarse_prepared[0].dof_maps),
+    )
+    return {
+        "phase": "coarsen",
+        "profile_key": profile,
+        "rank": rank,
+        "pid": os.getpid(),
+        "restored_accepted_id": source_state_id,
+        "reunification_migration_count": migration_count,
+        "reunified_owner_cell_counts": counts.tolist(),
+        "coarsened_owner_cell_counts": coarse_counts.tolist(),
+        "geometry_identity": _live_family_geometry_identity(coarse_view, group),
+        "coarsening_committed": bool(np.asarray(coarsened.committed)),
+        "coarsening_refusal_atomic": True,
+        "forged_transfer_claims_refused": list(get_args(_FalseTransferClaim)),
+        "source_content_integral": float(integrals[0]),
+        "target_content_integral": float(integrals[1]),
+        "conservation_bound": bound,
+        "fv_overlap_error": fv_error,
+        "fv_conservation_residual": fv_residual,
+        "fv_source_integral": float(np.asarray(fv_coarsened.source_integral)),
+        "fv_target_integral": float(np.asarray(fv_coarsened.target_integral)),
+        "physical_residual_norm": solve["residual_norm"],
+        "material_history_rng_clock_preserved": True,
+    }
+
+
+def _reunite_cold_live_families(
+    assembly: Any,
+    plan: Any,
+    specification: Any,
+    restart: Any,
+    composition: Any,
+    view: Any,
+    fv_entry: Any,
+    group: Any,
+    rank: int,
+) -> tuple[Any, Any, Any, Any, Any, np.ndarray, int]:
+    from jax.experimental import multihost_utils
+
+    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+    from phydrax.meshing._distribution_migration import (
+        _partition_owner_local_periodic_families,
+    )
+    from phydrax.meshing.providers._native_periodic import (
+        _repartition_owner_local_periodic_assembly,
+    )
+
     proposal = _partition_owner_local_periodic_families(
         assembly, plan, group, axis_name="cold_live_reunification_graph"
     )
@@ -2710,6 +2826,32 @@ def _read_coarsen_live_family_state(
         )
     if moved.rebind_receipt is None:
         raise RuntimeError("Family reunion lost its accepted composition.")
+    return (
+        reunited,
+        reunited_view,
+        moved,
+        reunited_prepared,
+        fv_source_values,
+        counts,
+        proposal.result.migration_count,
+    )
+
+
+def _commit_cold_live_coarsening(
+    reunited: Any,
+    moved: Any,
+    specification: Any,
+    group: Any,
+    rank: int,
+    counts: np.ndarray,
+) -> tuple[Any, Any, Any, np.ndarray]:
+    from jax.experimental import multihost_utils
+
+    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+    from phydrax.meshing.providers._native_periodic import (
+        _adapt_owner_local_periodic_assembly,
+    )
+
     coarse_specification = _coarse_live_specification(specification)
     coarse = _adapt_owner_local_periodic_assembly(reunited, coarse_specification, group)
     before_ids = (
@@ -2775,6 +2917,17 @@ def _read_coarsen_live_family_state(
         raise RuntimeError(
             "Accepted distributed continuation did not coarsen on multiple owners."
         )
+    return coarsened, coarse_prepared, coarse_view, coarse_counts
+
+
+def _verify_cold_live_fv_overlap(
+    reunited_view: Any,
+    coarse_view: Any,
+    group: Any,
+    fv_source_values: Any,
+    coarse_prepared: Any,
+    coarsened: Any,
+) -> tuple[Any, float, float]:
     from phydrax.discretization.finite_volume._owner_local_remap import (
         prepare_owner_local_conservative_remap,
     )
@@ -2818,6 +2971,24 @@ def _read_coarsen_live_family_state(
         group,
         "cold_live_fv_validation",
     )
+    return fv_coarsened, fv_error, fv_residual
+
+
+def _verify_cold_live_fe_conservation(
+    reunited_view: Any,
+    reunited_prepared: Any,
+    moved: Any,
+    coarse_view: Any,
+    coarse_prepared: Any,
+    coarsened: Any,
+    restart: Any,
+    group: Any,
+) -> tuple[np.ndarray, float]:
+    import jax
+    from jax.experimental import multihost_utils
+
+    from phydrax.meshing._distribution import _owner_group_fail_with_reasons
+
     source_integral = _periodic_p0_owner_integral(
         reunited_view,
         reunited_prepared[0],
@@ -2884,33 +3055,7 @@ def _read_coarsen_live_family_state(
     except Exception as error:
         local_error = f"{type(error).__name__}: {error}"
     _owner_group_fail_with_reasons(local_error, group, "cold_live_state_validation")
-    solve = _solve_physical_problem(
-        coarse_prepared[1],
-        tuple(dof_map.global_dof_count for dof_map in coarse_prepared[0].dof_maps),
-    )
-    return {
-        "phase": "coarsen",
-        "profile_key": profile,
-        "rank": rank,
-        "pid": os.getpid(),
-        "restored_accepted_id": source_state_id,
-        "reunification_migration_count": proposal.result.migration_count,
-        "reunified_owner_cell_counts": counts.tolist(),
-        "coarsened_owner_cell_counts": coarse_counts.tolist(),
-        "geometry_identity": _live_family_geometry_identity(coarse_view, group),
-        "coarsening_committed": bool(np.asarray(coarsened.committed)),
-        "coarsening_refusal_atomic": True,
-        "forged_transfer_claims_refused": list(get_args(_FalseTransferClaim)),
-        "source_content_integral": float(integrals[0]),
-        "target_content_integral": float(integrals[1]),
-        "conservation_bound": bound,
-        "fv_overlap_error": fv_error,
-        "fv_conservation_residual": fv_residual,
-        "fv_source_integral": float(np.asarray(fv_coarsened.source_integral)),
-        "fv_target_integral": float(np.asarray(fv_coarsened.target_integral)),
-        "physical_residual_norm": solve["residual_norm"],
-        "material_history_rng_clock_preserved": True,
-    }
+    return integrals, bound
 
 
 def _serial_live_family_reference(profile: str, /) -> dict[str, Any]:
@@ -3053,35 +3198,7 @@ def _cold_placement_entries(source_composition: Any, manifest: Any, /) -> tuple[
 
 
 def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
-    import equinox as eqx
-    import jax
     from jax.experimental import multihost_utils
-
-    import phydrax as phx
-    from phydrax._fingerprint import canonical_fingerprint
-    from phydrax.discretization._view_support import OwnerLocalCellGeometry
-    from phydrax.graph._partition import GraphPartitionPlan
-    from phydrax.lifecycle import Composition
-    from phydrax.meshing._assembly import MeshPartManifest
-    from phydrax.meshing._contracts import SurfaceMeshingSpec
-    from phydrax.meshing._distribution import (
-        OwnerLocalGraphMigrationEvidence,
-        OwnerLocalGraphPartitionEvidence,
-    )
-    from phydrax.meshing._model_codec import read_model_artifact, write_model_artifact
-    from phydrax.meshing.providers._native_periodic import NativePeriodicSource
-    from phydrax.solver._finite_element_adaptivity import (
-        FiniteElementOwnerLocalFieldTransferEvidence,
-        FiniteElementOwnerLocalTopologyResult,
-        FiniteElementRepartitionResult,
-        FiniteElementTopologyTransaction,
-    )
-    from phydrax.solver._finite_element_schedule import (
-        FiniteElementAcceptedState,
-        FiniteElementAcceptedStepSchedule,
-        FiniteElementAttemptResult,
-        FiniteElementRestartManifest,
-    )
 
     if phase not in ("write", "read", "coarsen"):
         raise ValueError(f"Unknown owner-local FE worker phase {phase!r}.")
@@ -3090,74 +3207,57 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         return _read_coarsen_live_family_state(
             archive_root / f"{profile}-live-rank-{rank}.phx", group, rank, profile
         )
-    archive = archive_root / f"{profile}-rank-{rank}.phx"
-    cone_archive = archive_root / f"{profile}-cone-rank-{rank}.phx"
+    run = _ColdRankRun(
+        group,
+        rank,
+        profile,
+        archive_root,
+        archive_root / f"{profile}-rank-{rank}.phx",
+        archive_root / f"{profile}-cone-rank-{rank}.phx",
+        multihost_utils.process_allgather,
+    )
+    if phase == "write":
+        return _write_owner_local_rank(run)
+    return _read_owner_local_rank(run)
 
-    def gather_scalar(value: Any, dtype: Any = np.float64) -> np.ndarray:
+
+class _ColdRankRun(NamedTuple):
+    group: ExecutionGroup
+    rank: int
+    profile: str
+    archive_root: Path
+    archive: Path
+    cone_archive: Path
+    allgather: Callable[[Any], Any]
+
+    def gather_scalar(self, value: Any, dtype: Any = np.float64) -> np.ndarray:
         local = np.asarray(value, dtype=dtype)
-        return np.asarray(multihost_utils.process_allgather(local), dtype=dtype).reshape(
-            (3,)
-        )
+        return np.asarray(self.allgather(local), dtype=dtype).reshape((3,))
 
-    def gather_rows(values: Any, dtype: Any = np.int64) -> np.ndarray:
+    def gather_rows(self, values: Any, dtype: Any = np.int64) -> np.ndarray:
         local = np.asarray(values, dtype=dtype)
-        return np.asarray(multihost_utils.process_allgather(local), dtype=dtype).reshape(
-            (3, local.size)
-        )
+        return np.asarray(self.allgather(local), dtype=dtype).reshape((3, local.size))
 
-    def gather_ragged(values: Any) -> np.ndarray:
+    def gather_ragged(self, values: Any) -> np.ndarray:
         local = np.asarray(values, dtype=np.int64).reshape(-1)
-        counts = gather_scalar(local.size, dtype=np.int64)
+        counts = self.gather_scalar(local.size, dtype=np.int64)
         width = max(int(np.max(counts)), 1)
         padded = np.full((width,), -1, dtype=np.int64)
         padded[: local.size] = local
-        rows = gather_rows(padded)
+        rows = self.gather_rows(padded)
         return np.concatenate(
             [rows[index, : int(count)] for index, count in enumerate(counts)]
         )
 
-    def owned_cells(view: Any) -> np.ndarray:
-        cell_ids = np.asarray(view.cell_ids, dtype=np.int64)
-        owners = np.asarray(view.cell_owner_ranks, dtype=np.int64)
-        return cell_ids[owners == int(view.owner_rank)]
-
-    def cell_owner_rows(view: Any, identifiers: Any) -> np.ndarray:
-        owner_by_id = dict(
-            zip(
-                np.asarray(view.cell_ids, dtype=np.int64).tolist(),
-                np.asarray(view.cell_owner_ranks, dtype=np.int64).tolist(),
-                strict=True,
-            )
-        )
-        return np.asarray(
-            [
-                owner_by_id.get(int(identifier), -1)
-                for identifier in np.asarray(identifiers, dtype=np.int64).tolist()
-            ],
-            dtype=np.int64,
-        )
-
-    def require_global_flag(local_success: bool, /, contract: str) -> None:
-        flags = gather_scalar(int(local_success), dtype=np.int32)
+    def require_global_flag(self, local_success: bool, /, contract: str) -> None:
+        flags = self.gather_scalar(int(local_success), dtype=np.int32)
         if not np.all(flags == 1):
             raise RuntimeError(
                 f"Owner-local FE ranks disagree on {contract}: {flags.tolist()}."
             )
 
-    def solve_record(compiled: Any, discretization: Any, view: Any, /) -> dict[str, Any]:
-        local_dof_counts = tuple(
-            int(dof_map.global_dof_count) for dof_map in discretization.dof_maps
-        )
-        record = _solve_physical_problem(compiled, local_dof_counts)
-        # The local solve covers owned and halo cells; the group integral sums
-        # each rank's owned cells exactly once.
-        record["physical_integral"] = _periodic_p1_owner_integral(
-            view, discretization, record["values"]
-        )
-        return record
-
     def verify_periodic_adaptation(
-        view: Any, source_view: Any, stage: str, /
+        self, view: Any, source_view: Any, stage: str, /
     ) -> dict[str, Any]:
         local_error = None
         record: dict[str, Any]
@@ -3177,12 +3277,12 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
                 "winding_sensitive_lifted_field_image_separation": 0.0,
             }
         if local_error is not None:
-            print(f"{stage} rank {rank}: {local_error}", file=sys.stderr)
-        require_global_flag(
+            print(f"{stage} rank {self.rank}: {local_error}", file=sys.stderr)
+        self.require_global_flag(
             local_error is None and bool(record["accepted"]),
             f"{stage} orbit-synchronized FE adaptation and transfer",
         )
-        counts = gather_rows(
+        counts = self.gather_rows(
             (
                 int(record["source_cell_count"]),
                 int(record["target_cell_count"]),
@@ -3198,22 +3298,22 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             raise RuntimeError(
                 f"{stage} did not publish a nontrivial periodic topology adaptation."
             )
-        constant_errors = gather_scalar(
+        constant_errors = self.gather_scalar(
             float(record["constant_field_transfer_max_error"])
         )
         if float(np.max(constant_errors, initial=0.0)) > 1.0e-12:
             raise RuntimeError(f"{stage} constant FE transfer exceeded 1e-12.")
-        nonconstant_errors = gather_scalar(
+        nonconstant_errors = self.gather_scalar(
             float(record["nonconstant_interpolation_error"])
         )
-        nonconstant_bounds = gather_scalar(
+        nonconstant_bounds = self.gather_scalar(
             float(record["nonconstant_interpolation_bound"])
         )
         if np.any(nonconstant_errors > nonconstant_bounds + 1.0e-12):
             raise RuntimeError(
                 f"{stage} periodic interpolation exceeded its independent analytic bound."
             )
-        winding_separations = gather_scalar(
+        winding_separations = self.gather_scalar(
             float(record["winding_sensitive_lifted_field_image_separation"])
         )
         if not np.any(winding_separations > 0.0):
@@ -3239,570 +3339,883 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         record["stage"] = stage
         return record
 
-    if phase == "write":
-        source_graph_plan = _source_graph_partition_plan(profile)
-        target_graph_plan = _target_graph_partition_plan()
-        (
-            source_assembly,
-            adaptation_assembly,
-            target_assembly,
-            source_view,
-            adaptation_view,
-            target_view,
-            specification,
-            adaptation_specification,
-            source_graph_plan,
-            target_graph_plan,
-            finite_element_graph_evidence,
-            adaptive_result,
-            pre_graph_adaptive_result,
-        ) = _owner_local_views(
-            group,
-            profile,
-            source_graph_plan=source_graph_plan,
-            target_graph_plan=target_graph_plan,
-        )
-        if not (
-            source_view.source_value
-            is adaptation_view.source_value
-            is target_view.source_value
-        ):
-            raise RuntimeError(
-                "Base, adapted, and target views changed the retained source root."
-            )
-        if any(
-            not isinstance(view, OwnerLocalCellGeometry)
-            for view in (source_view, adaptation_view, target_view)
-        ):
-            raise TypeError(
-                "Native periodic FE production did not return compact owner-local views."
-            )
-        source_part = source_assembly.parts[0]
-        source_manifest = MeshPartManifest.from_part(source_part)
-        source_view.require_owner_directory_current(
-            group, axis_name=f"{_AXIS_NAME}_{profile}_writer_source_directory"
-        )
-        adaptation_view.require_owner_directory_current(
-            group, axis_name=f"{_AXIS_NAME}_{profile}_writer_adaptation_directory"
-        )
-        target_view.require_owner_directory_current(
-            group, axis_name=f"{_AXIS_NAME}_{profile}_writer_target_directory"
-        )
-        from phydrax.meshing._distribution import _owner_group_fail_with_reasons
 
-        local_source_error = None
-        try:
-            directory = source_view.owner_directory_data
-            if (
-                not source_assembly.owner_local
-                or source_assembly.local_rank != rank
-                or source_part.name != source_view.source_id
-                or directory.rank != rank
-                or directory.group_id != group.spec.group_id
-                or directory.part_count != 3
-                or not all(
-                    (
-                        directory.source_manifest_id,
-                        directory.source_directory_id,
-                        directory.cell_directory_id,
-                        directory.vertex_directory_id,
-                    )
-                )
-            ):
-                raise ValueError(
-                    "Source assembly lost its compact owner-directory authority."
-                )
-            owned_ids = np.asarray(source_view.owned_cell_ids, dtype=np.int64)
-            if owned_ids.size:
-                scope = source_view.scope(2, owned_ids)
-                if not np.array_equal(
-                    np.sort(np.asarray(scope.entity_ids)), np.sort(owned_ids)
-                ):
-                    raise ValueError("Owned-cell scope changed its stable IDs.")
-        except Exception as error:
-            local_source_error = f"{type(error).__name__}: {error}"
-        _owner_group_fail_with_reasons(
-            local_source_error, group, f"{_AXIS_NAME}_{profile}_source_authority"
+def _worker_owned_cells(view: Any) -> np.ndarray:
+    cell_ids = np.asarray(view.cell_ids, dtype=np.int64)
+    owners = np.asarray(view.cell_owner_ranks, dtype=np.int64)
+    return cell_ids[owners == int(view.owner_rank)]
+
+
+def _worker_cell_owners(view: Any, identifiers: Any) -> np.ndarray:
+    owner_by_id = dict(
+        zip(
+            np.asarray(view.cell_ids, dtype=np.int64).tolist(),
+            np.asarray(view.cell_owner_ranks, dtype=np.int64).tolist(),
+            strict=True,
         )
-        assembly_ids = np.asarray(
-            multihost_utils.process_allgather(
-                np.frombuffer(bytes.fromhex(source_assembly.assembly_id), dtype=np.uint8)
-            )
-        ).reshape((3, -1))
-        if not np.all(assembly_ids == assembly_ids[0]):
-            raise RuntimeError("Source owners disagree on the global assembly identity.")
-        local_measure = float(
-            np.sum(
-                np.asarray(source_view.cell_measures)[
-                    np.asarray(source_view.owned, dtype=np.bool_)
-                ]
-            )
+    )
+    return np.asarray(
+        [
+            owner_by_id.get(int(identifier), -1)
+            for identifier in np.asarray(identifiers, dtype=np.int64).tolist()
+        ],
+        dtype=np.int64,
+    )
+
+
+def _worker_solve_record(
+    compiled: Any, discretization: Any, view: Any, /
+) -> dict[str, Any]:
+    local_dof_counts = tuple(
+        int(dof_map.global_dof_count) for dof_map in discretization.dof_maps
+    )
+    record = _solve_physical_problem(compiled, local_dof_counts)
+    # The local solve covers owned and halo cells; the group integral sums
+    # each rank's owned cells exactly once.
+    record["physical_integral"] = _periodic_p1_owner_integral(
+        view, discretization, record["values"]
+    )
+    return record
+
+
+def _write_owner_local_rank(run: _ColdRankRun, /) -> dict[str, Any]:
+    geometry = _write_rank_geometry(run)
+    state = _write_rank_restart_state(run, geometry)
+    archives = _write_rank_archives(run, geometry, state)
+    balance = _verify_writer_physical_balance(run, state, geometry)
+    return _writer_rank_record(run, geometry, archives, state, balance)
+
+
+class _WriterGeometry(NamedTuple):
+    adaptation_assembly: MeshAssembly
+    adaptation_specification: SurfaceMeshingSpec
+    adaptation_view: OwnerLocalCellGeometry
+    adaptive_result: Any
+    finite_element_graph_evidence: Any
+    pre_graph_adaptive_result: Any
+    source_graph_plan: GraphPartitionPlan
+    source_manifest: MeshPartManifest
+    source_view: OwnerLocalCellGeometry
+    specification: SurfaceMeshingSpec
+    target_assembly: MeshAssembly
+    target_graph_plan: GraphPartitionPlan
+    target_view: OwnerLocalCellGeometry
+
+
+def _write_rank_geometry(
+    run: _ColdRankRun,
+) -> _WriterGeometry:
+    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+    from phydrax.meshing._assembly import MeshPartManifest
+
+    gather_ragged = run.gather_ragged
+    group = run.group
+    profile = run.profile
+
+    source_graph_plan = _source_graph_partition_plan(profile)
+    target_graph_plan = _target_graph_partition_plan()
+    (
+        source_assembly,
+        adaptation_assembly,
+        target_assembly,
+        source_view,
+        adaptation_view,
+        target_view,
+        specification,
+        adaptation_specification,
+        source_graph_plan,
+        target_graph_plan,
+        finite_element_graph_evidence,
+        adaptive_result,
+        pre_graph_adaptive_result,
+    ) = _owner_local_views(
+        group,
+        profile,
+        source_graph_plan=source_graph_plan,
+        target_graph_plan=target_graph_plan,
+    )
+    if not (
+        source_view.source_value
+        is adaptation_view.source_value
+        is target_view.source_value
+    ):
+        raise RuntimeError(
+            "Base, adapted, and target views changed the retained source root."
         )
+    if any(
+        not isinstance(view, OwnerLocalCellGeometry)
+        for view in (source_view, adaptation_view, target_view)
+    ):
+        raise TypeError(
+            "Native periodic FE production did not return compact owner-local views."
+        )
+    source_part = source_assembly.parts[0]
+    source_manifest = MeshPartManifest.from_part(source_part)
+    source_view.require_owner_directory_current(
+        group, axis_name=f"{_AXIS_NAME}_{profile}_writer_source_directory"
+    )
+    adaptation_view.require_owner_directory_current(
+        group, axis_name=f"{_AXIS_NAME}_{profile}_writer_adaptation_directory"
+    )
+    target_view.require_owner_directory_current(
+        group, axis_name=f"{_AXIS_NAME}_{profile}_writer_target_directory"
+    )
+    _verify_writer_source_authority(run, source_assembly, source_part.name, source_view)
+
+    def _optional_id(value: Any, attribute: str, /) -> Any:
+        return None if value is None else getattr(value, attribute)
+
+    group_adapted_cells = gather_ragged(adaptive_result.target_cell_ids)
+    group_target_owned_cells = gather_ragged(_worker_owned_cells(target_view))
+    ancestry_checks = {
+        "target_view_result": adaptive_result is target_view.adaptive_result,
+        "adaptation_view_result": pre_graph_adaptive_result
+        is adaptation_view.adaptive_result,
+        "source_topology": adaptive_result.source_topology_id
+        == pre_graph_adaptive_result.source_topology_id,
+        "target_topology": adaptive_result.target_topology_id
+        == pre_graph_adaptive_result.target_topology_id,
+        "specification": adaptive_result.specification_id
+        == pre_graph_adaptive_result.specification_id,
+        "transition": adaptive_result.transition_id
+        == pre_graph_adaptive_result.transition_id,
+        "lineage": _optional_id(adaptive_result.lineage, "lineage_id")
+        == _optional_id(pre_graph_adaptive_result.lineage, "lineage_id"),
+        "vertex_transfer": _optional_id(adaptive_result.vertex_transfer, "transfer_id")
+        == _optional_id(pre_graph_adaptive_result.vertex_transfer, "transfer_id"),
+        "vertex_stencil": _optional_id(adaptive_result.vertex_stencil, "stencil_id")
+        == _optional_id(pre_graph_adaptive_result.vertex_stencil, "stencil_id"),
+        "view_topology": adaptive_result.target_topology_id
+        == target_view.source_topology_id,
+        "view_local_view": adaptive_result.target_local_view_id
+        == target_view.local_view_id,
+        "view_distribution": adaptive_result.target_distribution_id
+        == target_view.distribution_id,
+        "view_owner_directory": adaptive_result.target_owner_directory_id
+        == target_view.distribution_id,
+        # The rebound result keeps this rank's accepted adaptation rows (its
+        # pre-graph owned cells); the repartitioned view owns the migration's
+        # target rows and carries halo cells besides. Across the group the
+        # owned adapted cells are conserved exactly once.
+        "adaptation_cells": np.array_equal(
+            np.sort(np.asarray(adaptive_result.target_cell_ids, dtype=np.int64)),
+            np.sort(_worker_owned_cells(adaptation_view)),
+        ),
+        "adaptation_cell_owners": np.array_equal(
+            np.asarray(adaptive_result.target_cell_owner_ranks, dtype=np.int64),
+            _worker_cell_owners(adaptation_view, adaptive_result.target_cell_ids),
+        ),
+        "migrated_cells": target_view.graph_migration_evidence is not None
+        and np.array_equal(
+            np.sort(_worker_owned_cells(target_view)),
+            np.sort(
+                np.asarray(
+                    target_view.graph_migration_evidence.target_cell_ids,
+                    dtype=np.int64,
+                )
+            ),
+        ),
+        "conserved_cells": np.array_equal(
+            np.sort(group_adapted_cells), np.unique(group_target_owned_cells)
+        )
+        and group_target_owned_cells.size == np.unique(group_target_owned_cells).size,
+    }
+    failed_ancestry = sorted(
+        name for name, passed in ancestry_checks.items() if not passed
+    )
+    if failed_ancestry:
+        raise RuntimeError(
+            "Rebound writer adaptation lost its pre-graph ancestry or target-view "
+            f"authority: {', '.join(failed_ancestry)}."
+        )
+    return _WriterGeometry(
+        adaptation_assembly=adaptation_assembly,
+        adaptation_specification=adaptation_specification,
+        adaptation_view=adaptation_view,
+        adaptive_result=adaptive_result,
+        finite_element_graph_evidence=finite_element_graph_evidence,
+        pre_graph_adaptive_result=pre_graph_adaptive_result,
+        source_graph_plan=source_graph_plan,
+        source_manifest=source_manifest,
+        source_view=source_view,
+        specification=specification,
+        target_assembly=target_assembly,
+        target_graph_plan=target_graph_plan,
+        target_view=target_view,
+    )
+
+
+def _verify_writer_source_authority(
+    run: _ColdRankRun,
+    source_assembly: MeshAssembly,
+    source_part_name: str,
+    source_view: OwnerLocalCellGeometry,
+) -> None:
+    from phydrax.meshing._distribution import _owner_group_fail_with_reasons
+
+    group, profile, rank = run.group, run.profile, run.rank
+    allgather = run.allgather
+    gather_scalar = run.gather_scalar
+    local_source_error = None
+    try:
+        directory = source_view.owner_directory_data
         if (
-            abs(
-                float(np.sum(gather_scalar(local_measure)))
-                - abs(float(np.linalg.det(_CELL_BASIS)))
+            not source_assembly.owner_local
+            or source_assembly.local_rank != rank
+            or source_part_name != source_view.source_id
+            or directory.rank != rank
+            or directory.group_id != group.spec.group_id
+            or directory.part_count != 3
+            or not all(
+                (
+                    directory.source_manifest_id,
+                    directory.source_directory_id,
+                    directory.cell_directory_id,
+                    directory.vertex_directory_id,
+                )
             )
-            > 1.0e-10
         ):
-            raise RuntimeError(
-                "Owned quotient cell measure differs from the analytic lattice."
+            raise ValueError(
+                "Source assembly lost its compact owner-directory authority."
             )
+        owned_ids = np.asarray(source_view.owned_cell_ids, dtype=np.int64)
+        if owned_ids.size:
+            scope = source_view.scope(2, owned_ids)
+            if not np.array_equal(
+                np.sort(np.asarray(scope.entity_ids)), np.sort(owned_ids)
+            ):
+                raise ValueError("Owned-cell scope changed its stable IDs.")
+    except Exception as error:
+        local_source_error = f"{type(error).__name__}: {error}"
+    _owner_group_fail_with_reasons(
+        local_source_error, group, f"{_AXIS_NAME}_{profile}_source_authority"
+    )
+    assembly_ids = np.asarray(
+        allgather(
+            np.frombuffer(bytes.fromhex(source_assembly.assembly_id), dtype=np.uint8)
+        )
+    ).reshape((3, -1))
+    if not np.all(assembly_ids == assembly_ids[0]):
+        raise RuntimeError("Source owners disagree on the global assembly identity.")
+    local_measure = float(
+        np.sum(
+            np.asarray(source_view.cell_measures)[
+                np.asarray(source_view.owned, dtype=np.bool_)
+            ]
+        )
+    )
+    if (
+        abs(
+            float(np.sum(gather_scalar(local_measure)))
+            - abs(float(np.linalg.det(_CELL_BASIS)))
+        )
+        > 1.0e-10
+    ):
+        raise RuntimeError(
+            "Owned quotient cell measure differs from the analytic lattice."
+        )
 
-        def _optional_id(value: Any, attribute: str, /) -> Any:
-            return None if value is None else getattr(value, attribute)
 
-        group_adapted_cells = gather_ragged(adaptive_result.target_cell_ids)
-        group_target_owned_cells = gather_ragged(owned_cells(target_view))
-        ancestry_checks = {
-            "target_view_result": adaptive_result is target_view.adaptive_result,
-            "adaptation_view_result": pre_graph_adaptive_result
-            is adaptation_view.adaptive_result,
-            "source_topology": adaptive_result.source_topology_id
-            == pre_graph_adaptive_result.source_topology_id,
-            "target_topology": adaptive_result.target_topology_id
-            == pre_graph_adaptive_result.target_topology_id,
-            "specification": adaptive_result.specification_id
-            == pre_graph_adaptive_result.specification_id,
-            "transition": adaptive_result.transition_id
-            == pre_graph_adaptive_result.transition_id,
-            "lineage": _optional_id(adaptive_result.lineage, "lineage_id")
-            == _optional_id(pre_graph_adaptive_result.lineage, "lineage_id"),
-            "vertex_transfer": _optional_id(
-                adaptive_result.vertex_transfer, "transfer_id"
-            )
-            == _optional_id(pre_graph_adaptive_result.vertex_transfer, "transfer_id"),
-            "vertex_stencil": _optional_id(adaptive_result.vertex_stencil, "stencil_id")
-            == _optional_id(pre_graph_adaptive_result.vertex_stencil, "stencil_id"),
-            "view_topology": adaptive_result.target_topology_id
-            == target_view.source_topology_id,
-            "view_local_view": adaptive_result.target_local_view_id
-            == target_view.local_view_id,
-            "view_distribution": adaptive_result.target_distribution_id
-            == target_view.distribution_id,
-            "view_owner_directory": adaptive_result.target_owner_directory_id
-            == target_view.distribution_id,
-            # The rebound result keeps this rank's accepted adaptation rows (its
-            # pre-graph owned cells); the repartitioned view owns the migration's
-            # target rows and carries halo cells besides. Across the group the
-            # owned adapted cells are conserved exactly once.
-            "adaptation_cells": np.array_equal(
-                np.sort(np.asarray(adaptive_result.target_cell_ids, dtype=np.int64)),
-                np.sort(owned_cells(adaptation_view)),
-            ),
-            "adaptation_cell_owners": np.array_equal(
-                np.asarray(adaptive_result.target_cell_owner_ranks, dtype=np.int64),
-                cell_owner_rows(adaptation_view, adaptive_result.target_cell_ids),
-            ),
-            "migrated_cells": target_view.graph_migration_evidence is not None
-            and np.array_equal(
-                np.sort(owned_cells(target_view)),
-                np.sort(
-                    np.asarray(
-                        target_view.graph_migration_evidence.target_cell_ids,
-                        dtype=np.int64,
-                    )
-                ),
-            ),
-            "conserved_cells": np.array_equal(
-                np.sort(group_adapted_cells), np.unique(group_target_owned_cells)
-            )
-            and group_target_owned_cells.size == np.unique(group_target_owned_cells).size,
-        }
-        failed_ancestry = sorted(
-            name for name, passed in ancestry_checks.items() if not passed
-        )
-        if failed_ancestry:
-            raise RuntimeError(
-                "Rebound writer adaptation lost its pre-graph ancestry or target-view "
-                f"authority: {', '.join(failed_ancestry)}."
-            )
-        writer_pre_graph_adaptation = verify_periodic_adaptation(
-            adaptation_view, source_view, "fresh-writer-pre-graph-orbit-adaptation"
-        )
-        writer_adaptation = verify_periodic_adaptation(
-            target_view, source_view, "fresh-writer-rebound-orbit-adaptation"
-        )
-        if source_view.source_value is None:
-            raise ValueError("Owner-local FE source lacks its exact authored point root.")
-        source_discretization, source_compiled, source_identities, field_layouts = (
-            _compile_owner_local_problem(source_view, group, rank)
-        )
-        if len(source_identities) != 2 or len(field_layouts) != 2:
-            raise RuntimeError(
-                "Cold FE source plan omitted its P1/P0 identity or layout."
-            )
-        source_identity, content_identity = source_identities
-        u_layout, content_layout = field_layouts
-        domain_measure = abs(
-            float(
-                np.linalg.det(
-                    np.asarray(
-                        source_view.source_value.domain.cell.vectors, dtype=np.float64
-                    )
-                )
-            )
-        )
-        physical = solve_record(source_compiled, source_discretization, source_view)
-        source_content_reference = _periodic_p0_content_values(
-            source_view, source_discretization
-        )
-        source_content_full = np.asarray(physical["content_values"], dtype=np.float64)
-        if source_content_full.shape != source_content_reference.shape:
-            raise RuntimeError(
-                "P0 FE mass/source rows differ from the periodic cell rows: "
-                f"{source_content_full.shape} != {source_content_reference.shape}."
-            )
-        content_error = np.abs(source_content_full - source_content_reference)
-        if np.max(content_error, initial=0.0) > 2.0e-10:
-            source_cell_dofs = np.asarray(
-                source_discretization.dof_maps[1].cell_dofs[0], dtype=np.int64
-            )[:, 0]
-            bad_rows = np.flatnonzero(content_error[source_cell_dofs] > 2.0e-10)
-            raise RuntimeError(
-                "P0 FE mass/source solution differs from independent periodic cell "
-                f"averages on {bad_rows.size}/{source_cell_dofs.size} cells: "
-                f"cell_ids={np.asarray(source_view.cell_ids)[bad_rows[:8]].tolist()}, "
-                f"owned={np.asarray(source_view.owned)[bad_rows[:8]].tolist()}, "
-                f"solved={source_content_full[source_cell_dofs[bad_rows[:8]]].tolist()}, "
-                "reference="
-                f"{source_content_reference[source_cell_dofs[bad_rows[:8]]].tolist()}."
-            )
-        source_content_values, source_content_ownership = content_identity.shard_values(
-            source_content_full
-        )
-        source_content_integral_local = _periodic_p0_owner_integral(
-            source_view,
-            source_discretization,
-            content_identity,
-            source_content_values,
-        )
-        source_content_minimum_local = float(
-            np.min(np.asarray(source_content_values, dtype=np.float64), initial=np.inf)
-        )
-        source_values, source_ownership = source_identity.shard_values(physical["values"])
-        material_site = phx.equations.MaterialSiteId("steel:integration-site:0")
-        materials = phx.equations.MaterialTransaction(
-            (
-                phx.equations.MaterialState(
-                    material_site,
-                    "linear-elastic:steel",
-                    np.asarray((2.5, 3.5), dtype=np.float64),
-                    trial=np.asarray((2.5, 3.5), dtype=np.float64),
-                    state_version=3,
-                ),
-            )
-        )
-        state = FiniteElementAcceptedState(
-            (source_values, source_content_values),
-            np.asarray(0.125, dtype=np.float64),
-            7,
-            source_view.source_topology_id,
-            source_discretization.prepared_id,
-            source_compiled.compilation_id,
-            field_layouts=field_layouts,
-            materials=materials,
-            schedule_cursor=3,
-            state_version=5,
-            field_ownership=(source_ownership, source_content_ownership),
-        )
-        u_history_name = "accepted-u-history"
-        content_history_name = "accepted-content-history"
-        clock_history_name = "time-history"
-        previous_name = "previous-step"
-        rng_name = "rng"
-        u_history = source_values
-        content_history = source_content_values
-        clock_history = np.asarray((0.0, float(np.asarray(state.time))), dtype=np.float64)
-        previous_step = np.asarray((0.125,), dtype=np.float64)
-        rng = jax.random.key(2026)
-        u_history_layout = phx.solver.FiniteElementRestartStateLayout(
-            u_history_name,
-            phx.solver.FiniteElementRestartStateRole.HISTORY,
-            phx.solver.FiniteElementRestartStateAssociation.OWNED_ROWS,
-            ownership=source_ownership,
-        )
-        content_history_layout = phx.solver.FiniteElementRestartStateLayout(
-            content_history_name,
-            phx.solver.FiniteElementRestartStateRole.HISTORY,
-            phx.solver.FiniteElementRestartStateAssociation.OWNED_ROWS,
-            ownership=source_content_ownership,
-        )
-        clock_history_layout = phx.solver.FiniteElementRestartStateLayout(
-            clock_history_name,
-            phx.solver.FiniteElementRestartStateRole.HISTORY,
-            phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
-        )
-        previous_layout = phx.solver.FiniteElementRestartStateLayout(
-            previous_name,
-            phx.solver.FiniteElementRestartStateRole.HISTORY,
-            phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
-        )
-        rng_layout = phx.solver.FiniteElementRestartStateLayout(
-            rng_name,
-            phx.solver.FiniteElementRestartStateRole.RNG,
-            phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
-            prng_impl=str(jax.random.key_impl(rng)),
-        )
-        material_layout = phx.solver.FiniteElementRestartStateLayout(
-            material_site.key,
-            phx.solver.FiniteElementRestartStateRole.MODEL_STATE,
-            phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
-        )
-        restart_manifest = FiniteElementRestartManifest(
-            state,
-            auxiliary_state=(
-                (u_history_name, u_history),
-                (content_history_name, content_history),
-                (clock_history_name, clock_history),
-            ),
-            integrator_state=((previous_name, previous_step), (rng_name, rng)),
-            auxiliary_layouts=(
-                u_history_layout,
-                content_history_layout,
-                clock_history_layout,
-            ),
-            integrator_layouts=(previous_layout, rng_layout),
-            material_layouts=(material_layout,),
-        )
-        composition = _source_composition(
-            source_view,
-            source_manifest,
-            restart_manifest,
-            field_layouts,
-            specification,
-            adaptation_specification,
-            source_graph_plan,
-            target_graph_plan,
-            archive_safe=True,
-        )
-        write_model_artifact(archive, composition, limits=None)
-        from .cold_fe_cone_writer import write_physical_cone_restart
+class _WriterRestart(NamedTuple):
+    content_identity: Any
+    domain_measure: float
+    field_layouts: Any
+    physical: dict[str, Any]
+    restart_manifest: FiniteElementRestartManifest
+    source_compiled: Any
+    source_content_integral_local: float
+    source_content_minimum_local: float
+    source_content_values: np.ndarray
+    source_discretization: Any
+    source_identities: Any
+    source_values: np.ndarray
+    state: FiniteElementAcceptedState
+    writer_adaptation: dict[str, Any]
+    writer_pre_graph_adaptation: dict[str, Any]
 
-        cone_manifest, _, _ = write_physical_cone_restart(
-            cone_archive,
-            source_view,
-            source_manifest,
-            source_discretization,
-            source_compiled,
-            source_identities,
-            field_layouts,
-            (source_values, source_content_values),
-            specification,
-            adaptation_specification,
-            source_graph_plan,
-            target_graph_plan,
-            group=group,
-            rank=rank,
-        )
-        from .cold_fe_cone_reader import continue_cone_restart
 
-        cone_live_composition = _source_composition(
-            source_view,
-            source_manifest,
-            cone_manifest,
-            field_layouts,
-            specification,
-            adaptation_specification,
-            source_graph_plan,
-            target_graph_plan,
+def _write_rank_restart_state(
+    run: _ColdRankRun,
+    geometry: _WriterGeometry,
+) -> _WriterRestart:
+    import jax
+
+    import phydrax as phx
+    from phydrax.solver._finite_element_schedule import (
+        FiniteElementAcceptedState,
+        FiniteElementRestartManifest,
+    )
+
+    adaptation_view = geometry.adaptation_view
+    source_view = geometry.source_view
+    target_view = geometry.target_view
+    group = run.group
+    rank = run.rank
+    verify_periodic_adaptation = run.verify_periodic_adaptation
+
+    writer_pre_graph_adaptation = verify_periodic_adaptation(
+        adaptation_view, source_view, "fresh-writer-pre-graph-orbit-adaptation"
+    )
+    writer_adaptation = verify_periodic_adaptation(
+        target_view, source_view, "fresh-writer-rebound-orbit-adaptation"
+    )
+    if source_view.source_value is None:
+        raise ValueError("Owner-local FE source lacks its exact authored point root.")
+    source_discretization, source_compiled, source_identities, field_layouts = (
+        _compile_owner_local_problem(source_view, group, rank)
+    )
+    if len(source_identities) != 2 or len(field_layouts) != 2:
+        raise RuntimeError("Cold FE source plan omitted its P1/P0 identity or layout.")
+    source_identity, content_identity = source_identities
+    u_layout, content_layout = field_layouts
+    domain_measure = abs(
+        float(
+            np.linalg.det(
+                np.asarray(source_view.source_value.domain.cell.vectors, dtype=np.float64)
+            )
         )
-        _, cone_adapted_compiled, cone_adapted_identities, _ = (
-            _compile_owner_local_problem(adaptation_view, group, rank)
+    )
+    physical = _worker_solve_record(source_compiled, source_discretization, source_view)
+    source_content_reference = _periodic_p0_content_values(
+        source_view, source_discretization
+    )
+    source_content_full = np.asarray(physical["content_values"], dtype=np.float64)
+    if source_content_full.shape != source_content_reference.shape:
+        raise RuntimeError(
+            "P0 FE mass/source rows differ from the periodic cell rows: "
+            f"{source_content_full.shape} != {source_content_reference.shape}."
         )
-        _, cone_target_compiled, cone_target_identities, _ = _compile_owner_local_problem(
-            target_view, group, rank
+    content_error = np.abs(source_content_full - source_content_reference)
+    if np.max(content_error, initial=0.0) > 2.0e-10:
+        source_cell_dofs = np.asarray(
+            source_discretization.dof_maps[1].cell_dofs[0], dtype=np.int64
+        )[:, 0]
+        bad_rows = np.flatnonzero(content_error[source_cell_dofs] > 2.0e-10)
+        raise RuntimeError(
+            "P0 FE mass/source solution differs from independent periodic cell "
+            f"averages on {bad_rows.size}/{source_cell_dofs.size} cells: "
+            f"cell_ids={np.asarray(source_view.cell_ids)[bad_rows[:8]].tolist()}, "
+            f"owned={np.asarray(source_view.owned)[bad_rows[:8]].tolist()}, "
+            f"solved={source_content_full[source_cell_dofs[bad_rows[:8]]].tolist()}, "
+            "reference="
+            f"{source_content_reference[source_cell_dofs[bad_rows[:8]]].tolist()}."
         )
-        cone_reference = continue_cone_restart(
+    source_content_values, source_content_ownership = content_identity.shard_values(
+        source_content_full
+    )
+    source_content_integral_local = _periodic_p0_owner_integral(
+        source_view,
+        source_discretization,
+        content_identity,
+        source_content_values,
+    )
+    source_content_minimum_local = float(
+        np.min(np.asarray(source_content_values, dtype=np.float64), initial=np.inf)
+    )
+    source_values, source_ownership = source_identity.shard_values(physical["values"])
+    material_site = phx.equations.MaterialSiteId("steel:integration-site:0")
+    materials = phx.equations.MaterialTransaction(
+        (
+            phx.equations.MaterialState(
+                material_site,
+                "linear-elastic:steel",
+                np.asarray((2.5, 3.5), dtype=np.float64),
+                trial=np.asarray((2.5, 3.5), dtype=np.float64),
+                state_version=3,
+            ),
+        )
+    )
+    state = FiniteElementAcceptedState(
+        (source_values, source_content_values),
+        np.asarray(0.125, dtype=np.float64),
+        7,
+        source_view.source_topology_id,
+        source_discretization.prepared_id,
+        source_compiled.compilation_id,
+        field_layouts=field_layouts,
+        materials=materials,
+        schedule_cursor=3,
+        state_version=5,
+        field_ownership=(source_ownership, source_content_ownership),
+    )
+    u_history_name = "accepted-u-history"
+    content_history_name = "accepted-content-history"
+    clock_history_name = "time-history"
+    previous_name = "previous-step"
+    rng_name = "rng"
+    u_history = source_values
+    content_history = source_content_values
+    clock_history = np.asarray((0.0, float(np.asarray(state.time))), dtype=np.float64)
+    previous_step = np.asarray((0.125,), dtype=np.float64)
+    rng = jax.random.key(2026)
+    u_history_layout = phx.solver.FiniteElementRestartStateLayout(
+        u_history_name,
+        phx.solver.FiniteElementRestartStateRole.HISTORY,
+        phx.solver.FiniteElementRestartStateAssociation.OWNED_ROWS,
+        ownership=source_ownership,
+    )
+    content_history_layout = phx.solver.FiniteElementRestartStateLayout(
+        content_history_name,
+        phx.solver.FiniteElementRestartStateRole.HISTORY,
+        phx.solver.FiniteElementRestartStateAssociation.OWNED_ROWS,
+        ownership=source_content_ownership,
+    )
+    clock_history_layout = phx.solver.FiniteElementRestartStateLayout(
+        clock_history_name,
+        phx.solver.FiniteElementRestartStateRole.HISTORY,
+        phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
+    )
+    previous_layout = phx.solver.FiniteElementRestartStateLayout(
+        previous_name,
+        phx.solver.FiniteElementRestartStateRole.HISTORY,
+        phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
+    )
+    rng_layout = phx.solver.FiniteElementRestartStateLayout(
+        rng_name,
+        phx.solver.FiniteElementRestartStateRole.RNG,
+        phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
+        prng_impl=str(jax.random.key_impl(rng)),
+    )
+    material_layout = phx.solver.FiniteElementRestartStateLayout(
+        material_site.key,
+        phx.solver.FiniteElementRestartStateRole.MODEL_STATE,
+        phx.solver.FiniteElementRestartStateAssociation.REPLICATED,
+    )
+    restart_manifest = FiniteElementRestartManifest(
+        state,
+        auxiliary_state=(
+            (u_history_name, u_history),
+            (content_history_name, content_history),
+            (clock_history_name, clock_history),
+        ),
+        integrator_state=((previous_name, previous_step), (rng_name, rng)),
+        auxiliary_layouts=(
+            u_history_layout,
+            content_history_layout,
+            clock_history_layout,
+        ),
+        integrator_layouts=(previous_layout, rng_layout),
+        material_layouts=(material_layout,),
+    )
+    return _WriterRestart(
+        content_identity=content_identity,
+        domain_measure=domain_measure,
+        field_layouts=field_layouts,
+        physical=physical,
+        restart_manifest=restart_manifest,
+        source_compiled=source_compiled,
+        source_content_integral_local=source_content_integral_local,
+        source_content_minimum_local=source_content_minimum_local,
+        source_content_values=source_content_values,
+        source_discretization=source_discretization,
+        source_identities=source_identities,
+        source_values=source_values,
+        state=state,
+        writer_adaptation=writer_adaptation,
+        writer_pre_graph_adaptation=writer_pre_graph_adaptation,
+    )
+
+
+class _WriterArchives(NamedTuple):
+    cone_manifest: FiniteElementRestartManifest
+    cone_reference: dict[str, Any]
+
+
+def _write_rank_archives(
+    run: _ColdRankRun,
+    geometry: _WriterGeometry,
+    state: _WriterRestart,
+) -> _WriterArchives:
+    from phydrax.meshing._assembly import MeshPartManifest
+    from phydrax.meshing._model_codec import write_model_artifact
+
+    adaptation_assembly = geometry.adaptation_assembly
+    adaptation_specification = geometry.adaptation_specification
+    adaptation_view = geometry.adaptation_view
+    field_layouts = state.field_layouts
+    pre_graph_adaptive_result = geometry.pre_graph_adaptive_result
+    restart_manifest = state.restart_manifest
+    source_compiled = state.source_compiled
+    source_content_values = state.source_content_values
+    source_discretization = state.source_discretization
+    source_graph_plan = geometry.source_graph_plan
+    source_identities = state.source_identities
+    source_manifest = geometry.source_manifest
+    source_values = state.source_values
+    source_view = geometry.source_view
+    specification = geometry.specification
+    target_assembly = geometry.target_assembly
+    target_graph_plan = geometry.target_graph_plan
+    target_view = geometry.target_view
+    archive = run.archive
+    cone_archive = run.cone_archive
+    group = run.group
+    rank = run.rank
+
+    composition = _source_composition(
+        source_view,
+        source_manifest,
+        restart_manifest,
+        field_layouts,
+        specification,
+        adaptation_specification,
+        source_graph_plan,
+        target_graph_plan,
+        archive_safe=True,
+    )
+    write_model_artifact(archive, composition, limits=None)
+    from .cold_fe_cone_writer import write_physical_cone_restart
+
+    cone_manifest, _, _ = write_physical_cone_restart(
+        cone_archive,
+        source_view,
+        source_manifest,
+        source_discretization,
+        source_compiled,
+        source_identities,
+        field_layouts,
+        (source_values, source_content_values),
+        specification,
+        adaptation_specification,
+        source_graph_plan,
+        target_graph_plan,
+        group=group,
+        rank=rank,
+    )
+    from .cold_fe_cone_reader import continue_cone_restart
+
+    cone_live_composition = _source_composition(
+        source_view,
+        source_manifest,
+        cone_manifest,
+        field_layouts,
+        specification,
+        adaptation_specification,
+        source_graph_plan,
+        target_graph_plan,
+    )
+    _, cone_adapted_compiled, cone_adapted_identities, _ = _compile_owner_local_problem(
+        adaptation_view, group, rank
+    )
+    _, cone_target_compiled, cone_target_identities, _ = _compile_owner_local_problem(
+        target_view, group, rank
+    )
+    cone_reference = continue_cone_restart(
+        cone_live_composition,
+        cone_manifest,
+        source_view,
+        adaptation_view,
+        target_view,
+        source_compiled,
+        cone_adapted_compiled,
+        cone_target_compiled,
+        source_identities,
+        cone_adapted_identities,
+        cone_target_identities,
+        pre_graph_adaptive_result,
+        target_view.graph_migration_evidence,
+        group,
+        _cold_placement_entries(
             cone_live_composition,
-            cone_manifest,
-            source_view,
-            adaptation_view,
-            target_view,
-            source_compiled,
-            cone_adapted_compiled,
-            cone_target_compiled,
-            source_identities,
-            cone_adapted_identities,
-            cone_target_identities,
-            pre_graph_adaptive_result,
-            target_view.graph_migration_evidence,
-            group,
-            _cold_placement_entries(
-                cone_live_composition,
-                MeshPartManifest.from_part(adaptation_assembly.parts[0]),
-            ),
-            _cold_placement_entries(
-                cone_live_composition,
-                MeshPartManifest.from_part(target_assembly.parts[0]),
-            ),
-            (
-                "mesh/source",
-                "mesh/specification",
-                "mesh/adaptation-specification",
-                "mesh/source-graph-plan",
-                "mesh/target-graph-plan",
-            ),
-            rank=rank,
+            MeshPartManifest.from_part(adaptation_assembly.parts[0]),
+        ),
+        _cold_placement_entries(
+            cone_live_composition,
+            MeshPartManifest.from_part(target_assembly.parts[0]),
+        ),
+        (
+            "mesh/source",
+            "mesh/specification",
+            "mesh/adaptation-specification",
+            "mesh/source-graph-plan",
+            "mesh/target-graph-plan",
+        ),
+        rank=rank,
+    )
+    return _WriterArchives(
+        cone_manifest=cone_manifest,
+        cone_reference=cone_reference,
+    )
+
+
+class _WriterPhysicalBalance(NamedTuple):
+    source_content_absolute_integral: float
+    source_content_integral: float
+    source_content_maximum: float
+    source_content_maximum_by_rank: np.ndarray
+    source_content_minimum: float
+    source_content_minimum_by_rank: np.ndarray
+    source_content_rounding_bound: float
+    source_integral: float
+    source_minimum: float
+    source_placement: np.ndarray
+
+
+def _verify_writer_physical_balance(
+    run: _ColdRankRun,
+    state: _WriterRestart,
+    geometry: _WriterGeometry,
+) -> _WriterPhysicalBalance:
+    content_identity = state.content_identity
+    domain_measure = state.domain_measure
+    physical = state.physical
+    source_content_integral_local = state.source_content_integral_local
+    source_content_minimum_local = state.source_content_minimum_local
+    source_content_values = state.source_content_values
+    source_discretization = state.source_discretization
+    source_view = geometry.source_view
+    gather_rows = run.gather_rows
+    gather_scalar = run.gather_scalar
+
+    source_placement = gather_rows(
+        (
+            int(np.asarray(source_view.owned_cell_ids).size),
+            int(np.asarray(source_view.cell_ids).size),
+            int(source_discretization.dof_maps[0].global_dof_count),
         )
-        source_placement = gather_rows(
-            (
-                int(np.asarray(source_view.owned_cell_ids).size),
-                int(np.asarray(source_view.cell_ids).size),
-                int(source_discretization.dof_maps[0].global_dof_count),
-            )
-        )
-        source_integral = float(np.sum(gather_scalar(physical["physical_integral"])))
-        source_content_integral = float(
-            np.sum(gather_scalar(source_content_integral_local))
-        )
-        source_content_absolute_integral = float(
-            np.sum(
-                gather_scalar(
-                    _periodic_p0_owner_integral(
-                        source_view,
-                        source_discretization,
-                        content_identity,
-                        np.abs(np.asarray(source_content_values, dtype=np.float64)),
-                    )
+    )
+    source_integral = float(np.sum(gather_scalar(physical["physical_integral"])))
+    source_content_integral = float(np.sum(gather_scalar(source_content_integral_local)))
+    source_content_absolute_integral = float(
+        np.sum(
+            gather_scalar(
+                _periodic_p0_owner_integral(
+                    source_view,
+                    source_discretization,
+                    content_identity,
+                    np.abs(np.asarray(source_content_values, dtype=np.float64)),
                 )
             )
         )
-        source_content_rounding_bound = (
-            16.0
-            * np.finfo(np.float64).eps
-            * max(1.0, source_content_absolute_integral)
-            * max(1, int(np.sum(source_placement[:, 0])) + 8)
+    )
+    source_content_rounding_bound = (
+        16.0
+        * np.finfo(np.float64).eps
+        * max(1.0, source_content_absolute_integral)
+        * max(1, int(np.sum(source_placement[:, 0])) + 8)
+    )
+    source_content_minimum_by_rank = gather_scalar(source_content_minimum_local)
+    source_content_maximum_by_rank = gather_scalar(
+        float(
+            np.max(np.asarray(source_content_values, dtype=np.float64), initial=-np.inf)
         )
-        source_content_minimum_by_rank = gather_scalar(source_content_minimum_local)
-        source_content_maximum_by_rank = gather_scalar(
-            float(
-                np.max(
-                    np.asarray(source_content_values, dtype=np.float64), initial=-np.inf
-                )
+    )
+    source_content_minimum = float(np.min(source_content_minimum_by_rank, initial=np.inf))
+    source_content_maximum = float(
+        np.max(source_content_maximum_by_rank, initial=-np.inf)
+    )
+    source_minimum = float(
+        np.min(
+            gather_scalar(
+                np.inf if physical["minimum_value"] is None else physical["minimum_value"]
             )
         )
-        source_content_minimum = float(
-            np.min(source_content_minimum_by_rank, initial=np.inf)
+    )
+    source_checks = {
+        "owned_placement": not np.any(source_placement[:2, 0] <= 0),
+        "empty_rank_dofs": source_placement[2, 0] == 0,
+        "p1_integral": abs(source_integral - domain_measure)
+        <= 2.0e-9 * max(1.0, abs(domain_measure)),
+        "p0_integral": abs(source_content_integral) <= source_content_rounding_bound,
+        "p1_positive": source_minimum > 0.0,
+        "p0_finite": np.isfinite(source_content_minimum)
+        and np.isfinite(source_content_maximum),
+        "p0_nonconstant": source_content_maximum - source_content_minimum > 1.0e-8,
+    }
+    failed_source_checks = sorted(
+        name for name, passed in source_checks.items() if not passed
+    )
+    if failed_source_checks:
+        raise RuntimeError(
+            "Native source FE state failed its placement or P1/P0 physical "
+            f"oracle: {', '.join(failed_source_checks)} (placement="
+            f"{source_placement.tolist()}, p1_integral={source_integral!r}, "
+            f"domain_measure={domain_measure!r}, "
+            f"p0_integral={source_content_integral!r}, "
+            f"p0_bound={source_content_rounding_bound!r})."
         )
-        source_content_maximum = float(
-            np.max(source_content_maximum_by_rank, initial=-np.inf)
-        )
-        source_minimum = float(
-            np.min(
-                gather_scalar(
-                    np.inf
-                    if physical["minimum_value"] is None
-                    else physical["minimum_value"]
-                )
-            )
-        )
-        source_checks = {
-            "owned_placement": not np.any(source_placement[:2, 0] <= 0),
-            "empty_rank_dofs": source_placement[2, 0] == 0,
-            "p1_integral": abs(source_integral - domain_measure)
-            <= 2.0e-9 * max(1.0, abs(domain_measure)),
-            "p0_integral": abs(source_content_integral) <= source_content_rounding_bound,
-            "p1_positive": source_minimum > 0.0,
-            "p0_finite": np.isfinite(source_content_minimum)
-            and np.isfinite(source_content_maximum),
-            "p0_nonconstant": source_content_maximum - source_content_minimum > 1.0e-8,
-        }
-        failed_source_checks = sorted(
-            name for name, passed in source_checks.items() if not passed
-        )
-        if failed_source_checks:
-            raise RuntimeError(
-                "Native source FE state failed its placement or P1/P0 physical "
-                f"oracle: {', '.join(failed_source_checks)} (placement="
-                f"{source_placement.tolist()}, p1_integral={source_integral!r}, "
-                f"domain_measure={domain_measure!r}, "
-                f"p0_integral={source_content_integral!r}, "
-                f"p0_bound={source_content_rounding_bound!r})."
-            )
-        return {
-            "phase": phase,
-            "profile_key": profile,
-            "rank": rank,
-            "pid": os.getpid(),
-            "source_id": source_view.source_value.source_id,
-            "source_revision": source_view.source_value.source_revision,
-            "source_view_id": source_view.local_view_id,
-            "source_manifest_id": source_manifest.manifest_id,
-            "specification_id": specification.specification_id,
-            "adaptation_specification_id": adaptation_specification.specification_id,
-            "adaptation_view_id": adaptation_view.local_view_id,
-            "adapted_topology_id": adaptive_result.target_topology_id,
-            "adapted_geometry_id": adaptive_result.target_geometry_id,
-            "adaptive_result_id": adaptive_result.result_id,
-            "pre_graph_adaptive_result_id": pre_graph_adaptive_result.result_id,
-            "adaptive_lineage_id": (
-                None
-                if adaptive_result.lineage is None
-                else adaptive_result.lineage.lineage_id
-            ),
-            "pre_graph_lineage_id": (
-                None
-                if pre_graph_adaptive_result.lineage is None
-                else pre_graph_adaptive_result.lineage.lineage_id
-            ),
-            "adaptive_vertex_transfer_id": (
-                None
-                if adaptive_result.vertex_transfer is None
-                else adaptive_result.vertex_transfer.transfer_id
-            ),
-            "pre_graph_vertex_transfer_id": (
-                None
-                if pre_graph_adaptive_result.vertex_transfer is None
-                else pre_graph_adaptive_result.vertex_transfer.transfer_id
-            ),
-            "finite_element_graph_evidence_id": finite_element_graph_evidence.evidence_id,
-            "finite_element_graph_result_id": finite_element_graph_evidence.result.result_id,
-            "finite_element_graph_plan_id": finite_element_graph_evidence.result.plan_id,
-            "finite_element_graph_owner_directory_id": (
-                finite_element_graph_evidence.owner_directory_id
-            ),
-            "source_graph_plan_id": source_graph_plan.plan_id,
-            "target_graph_plan_id": target_graph_plan.plan_id,
-            "source_topology_id": source_manifest.source_topology_id,
-            "source_geometry_id": source_manifest.source_geometry_id,
-            "source_state_id": state.accepted_id,
-            "restart_manifest_id": restart_manifest.manifest_id,
-            "accepted_time": float(np.asarray(state.time)),
-            "accepted_step": int(state.step),
-            "source_owned_cell_counts": source_placement[:, 0].tolist(),
-            "source_resident_cell_counts": source_placement[:, 1].tolist(),
-            "source_dof_counts": source_placement[:, 2].tolist(),
-            "source_content_integral": source_content_integral,
-            "source_content_absolute_integral": source_content_absolute_integral,
-            "source_content_rounding_bound": source_content_rounding_bound,
-            "source_content_minimum": source_content_minimum,
-            "source_content_maximum": source_content_maximum,
-            "source_content_minimum_by_rank": [
-                float(value) if np.isfinite(value) else None
-                for value in source_content_minimum_by_rank
-            ],
-            "source_content_maximum_by_rank": [
-                float(value) if np.isfinite(value) else None
-                for value in source_content_maximum_by_rank
-            ],
-            "source_field_layout_ids": [layout.layout_id for layout in field_layouts],
-            "source_identity_plan_ids": [
-                identity.plan_id for identity in source_identities
-            ],
-            "source_integral": source_integral,
-            "domain_measure": domain_measure,
-            "positive_state_minimum": source_minimum,
-            "source_residual_norm": float(
-                np.max(gather_scalar(physical["residual_norm"]))
-            ),
-            "periodic_adaptation_transfer": writer_adaptation,
-            "periodic_pre_graph_adaptation_transfer": writer_pre_graph_adaptation,
-            "archive_bytes": archive.stat().st_size,
-            "cone_archive_bytes": cone_archive.stat().st_size,
-            "cone_restart_manifest_id": cone_manifest.manifest_id,
-            "cone_uninterrupted": cone_reference,
-        }
+    return _WriterPhysicalBalance(
+        source_content_absolute_integral=source_content_absolute_integral,
+        source_content_integral=source_content_integral,
+        source_content_maximum=source_content_maximum,
+        source_content_maximum_by_rank=source_content_maximum_by_rank,
+        source_content_minimum=source_content_minimum,
+        source_content_minimum_by_rank=source_content_minimum_by_rank,
+        source_content_rounding_bound=source_content_rounding_bound,
+        source_integral=source_integral,
+        source_minimum=source_minimum,
+        source_placement=source_placement,
+    )
+
+
+def _writer_rank_record(
+    run: _ColdRankRun,
+    geometry: _WriterGeometry,
+    archives: _WriterArchives,
+    state: _WriterRestart,
+    balance: _WriterPhysicalBalance,
+) -> dict[str, Any]:
+    gather_scalar = run.gather_scalar
+    phase = "write"
+
+    return {
+        "phase": phase,
+        "profile_key": run.profile,
+        "rank": run.rank,
+        "pid": os.getpid(),
+        "source_id": geometry.source_view.source_value.source_id,
+        "source_revision": geometry.source_view.source_value.source_revision,
+        "source_view_id": geometry.source_view.local_view_id,
+        "source_manifest_id": geometry.source_manifest.manifest_id,
+        "specification_id": geometry.specification.specification_id,
+        "adaptation_specification_id": geometry.adaptation_specification.specification_id,
+        "adaptation_view_id": geometry.adaptation_view.local_view_id,
+        "adapted_topology_id": geometry.adaptive_result.target_topology_id,
+        "adapted_geometry_id": geometry.adaptive_result.target_geometry_id,
+        "adaptive_result_id": geometry.adaptive_result.result_id,
+        "pre_graph_adaptive_result_id": geometry.pre_graph_adaptive_result.result_id,
+        "adaptive_lineage_id": (
+            None
+            if geometry.adaptive_result.lineage is None
+            else geometry.adaptive_result.lineage.lineage_id
+        ),
+        "pre_graph_lineage_id": (
+            None
+            if geometry.pre_graph_adaptive_result.lineage is None
+            else geometry.pre_graph_adaptive_result.lineage.lineage_id
+        ),
+        "adaptive_vertex_transfer_id": (
+            None
+            if geometry.adaptive_result.vertex_transfer is None
+            else geometry.adaptive_result.vertex_transfer.transfer_id
+        ),
+        "pre_graph_vertex_transfer_id": (
+            None
+            if geometry.pre_graph_adaptive_result.vertex_transfer is None
+            else geometry.pre_graph_adaptive_result.vertex_transfer.transfer_id
+        ),
+        "finite_element_graph_evidence_id": geometry.finite_element_graph_evidence.evidence_id,
+        "finite_element_graph_result_id": geometry.finite_element_graph_evidence.result.result_id,
+        "finite_element_graph_plan_id": geometry.finite_element_graph_evidence.result.plan_id,
+        "finite_element_graph_owner_directory_id": (
+            geometry.finite_element_graph_evidence.owner_directory_id
+        ),
+        "source_graph_plan_id": geometry.source_graph_plan.plan_id,
+        "target_graph_plan_id": geometry.target_graph_plan.plan_id,
+        "source_topology_id": geometry.source_manifest.source_topology_id,
+        "source_geometry_id": geometry.source_manifest.source_geometry_id,
+        "source_state_id": state.state.accepted_id,
+        "restart_manifest_id": state.restart_manifest.manifest_id,
+        "accepted_time": float(np.asarray(state.state.time)),
+        "accepted_step": int(state.state.step),
+        "source_owned_cell_counts": balance.source_placement[:, 0].tolist(),
+        "source_resident_cell_counts": balance.source_placement[:, 1].tolist(),
+        "source_dof_counts": balance.source_placement[:, 2].tolist(),
+        "source_content_integral": balance.source_content_integral,
+        "source_content_absolute_integral": balance.source_content_absolute_integral,
+        "source_content_rounding_bound": balance.source_content_rounding_bound,
+        "source_content_minimum": balance.source_content_minimum,
+        "source_content_maximum": balance.source_content_maximum,
+        "source_content_minimum_by_rank": [
+            float(value) if np.isfinite(value) else None
+            for value in balance.source_content_minimum_by_rank
+        ],
+        "source_content_maximum_by_rank": [
+            float(value) if np.isfinite(value) else None
+            for value in balance.source_content_maximum_by_rank
+        ],
+        "source_field_layout_ids": [layout.layout_id for layout in state.field_layouts],
+        "source_identity_plan_ids": [
+            identity.plan_id for identity in state.source_identities
+        ],
+        "source_integral": balance.source_integral,
+        "domain_measure": state.domain_measure,
+        "positive_state_minimum": balance.source_minimum,
+        "source_residual_norm": float(
+            np.max(gather_scalar(state.physical["residual_norm"]))
+        ),
+        "periodic_adaptation_transfer": state.writer_adaptation,
+        "periodic_pre_graph_adaptation_transfer": state.writer_pre_graph_adaptation,
+        "archive_bytes": run.archive.stat().st_size,
+        "cone_archive_bytes": run.cone_archive.stat().st_size,
+        "cone_restart_manifest_id": archives.cone_manifest.manifest_id,
+        "cone_uninterrupted": archives.cone_reference,
+    }
+
+
+def _read_owner_local_rank(run: _ColdRankRun, /) -> dict[str, Any]:
+    loaded = _load_archived_rank_roots(run)
+    geometry = _prepare_restored_rank_geometry(run, loaded)
+    source = _prepare_restored_rank_source(run, loaded, geometry)
+    transaction = _prepare_rank_rebind(source, geometry, loaded)
+    cone = _continue_archived_rank_cone(run, source, transaction, loaded, geometry)
+    migration = _commit_rank_migration(run, transaction, source, geometry, loaded)
+    placement = _verify_migrated_rank_placement(run, source, geometry, migration)
+    identities = _verify_rank_field_transfer_identity(
+        source, geometry, migration, placement
+    )
+    balance = _verify_rebound_rank_balance(
+        run, migration, identities, placement, source, geometry
+    )
+    history = _verify_rebound_rank_history(
+        run, transaction, migration, source, placement, loaded, geometry, balance
+    )
+    solver = _rank_next_step_program(run, source, balance, geometry)
+    advance = _advance_rebound_rank(
+        run, transaction, migration, source, history, solver, balance, placement
+    )
+    live_family_archive = _write_split_live_family_state(
+        geometry.target_assembly,
+        advance.next_restart_manifest,
+        loaded.specification,
+        loaded.adaptation_specification,
+        loaded.source_graph_plan,
+        loaded.target_graph_plan,
+        run.group,
+        run.rank,
+        run.archive_root / f"{run.profile}-live-rank-{run.rank}.phx",
+    )
+    return _reader_rank_record(
+        run,
+        loaded,
+        geometry,
+        migration,
+        cone,
+        identities,
+        balance,
+        source,
+        live_family_archive,
+        transaction,
+        advance,
+        solver,
+    )
+
+
+class _ReaderArchive(NamedTuple):
+    adaptation_specification: SurfaceMeshingSpec
+    archived_source_entry: Any
+    composition: Any
+    restart_manifest: FiniteElementRestartManifest
+    source_graph_plan: GraphPartitionPlan
+    specification: SurfaceMeshingSpec
+    stored_state: FiniteElementAcceptedState
+    target_graph_plan: GraphPartitionPlan
+
+
+def _load_archived_rank_roots(
+    run: _ColdRankRun,
+) -> _ReaderArchive:
+    from phydrax.graph._partition import GraphPartitionPlan
+    from phydrax.lifecycle import Composition
+    from phydrax.meshing._contracts import SurfaceMeshingSpec
+    from phydrax.meshing._model_codec import read_model_artifact
+    from phydrax.meshing.providers._native_periodic import NativePeriodicSource
+    from phydrax.solver._finite_element_schedule import (
+        FiniteElementAcceptedState,
+        FiniteElementRestartManifest,
+    )
+
+    archive = run.archive
 
     composition = read_model_artifact(
         archive,
@@ -3872,6 +4285,50 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         raise TypeError(
             "Cold FE archive lost its exact accepted state or typed restart manifest."
         )
+    return _ReaderArchive(
+        adaptation_specification=adaptation_specification,
+        archived_source_entry=archived_source_entry,
+        composition=composition,
+        restart_manifest=restart_manifest,
+        source_graph_plan=source_graph_plan,
+        specification=specification,
+        stored_state=stored_state,
+        target_graph_plan=target_graph_plan,
+    )
+
+
+class _ReaderGeometry(NamedTuple):
+    adaptation_manifest: MeshPartManifest
+    adaptation_view: OwnerLocalCellGeometry
+    adaptive_result: Any
+    finite_element_graph_evidence: Any
+    pre_graph_adaptive_result: Any
+    reader_adaptation: dict[str, Any]
+    reader_pre_graph_adaptation: dict[str, Any]
+    source_manifest: MeshPartManifest
+    source_view: OwnerLocalCellGeometry
+    target_assembly: MeshAssembly
+    target_manifest: MeshPartManifest
+    target_view: OwnerLocalCellGeometry
+
+
+def _prepare_restored_rank_geometry(
+    run: _ColdRankRun,
+    loaded: _ReaderArchive,
+) -> _ReaderGeometry:
+    from phydrax.discretization._view_support import OwnerLocalCellGeometry
+    from phydrax.meshing._assembly import MeshPartManifest
+    from phydrax.meshing._distribution import OwnerLocalGraphPartitionEvidence
+
+    adaptation_specification = loaded.adaptation_specification
+    archived_source_entry = loaded.archived_source_entry
+    source_graph_plan = loaded.source_graph_plan
+    specification = loaded.specification
+    target_graph_plan = loaded.target_graph_plan
+    group = run.group
+    profile = run.profile
+    verify_periodic_adaptation = run.verify_periodic_adaptation
+
     (
         source_assembly,
         adaptation_assembly,
@@ -3980,15 +4437,15 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         # view owns the migration target rows (views also carry halo cells).
         or not np.array_equal(
             np.sort(np.asarray(adaptive_result.target_cell_ids, dtype=np.int64)),
-            np.sort(owned_cells(adaptation_view)),
+            np.sort(_worker_owned_cells(adaptation_view)),
         )
         or not np.array_equal(
             np.asarray(adaptive_result.target_cell_owner_ranks, dtype=np.int64),
-            cell_owner_rows(adaptation_view, adaptive_result.target_cell_ids),
+            _worker_cell_owners(adaptation_view, adaptive_result.target_cell_ids),
         )
         or target_view.graph_migration_evidence is None
         or not np.array_equal(
-            np.sort(owned_cells(target_view)),
+            np.sort(_worker_owned_cells(target_view)),
             np.sort(
                 np.asarray(
                     target_view.graph_migration_evidence.target_cell_ids,
@@ -4020,6 +4477,43 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
     source_manifest = MeshPartManifest.from_part(source_part)
     adaptation_manifest = MeshPartManifest.from_part(adaptation_part)
     target_manifest = MeshPartManifest.from_part(target_part)
+    _verify_rank_archive_authority(
+        loaded,
+        source_view,
+        adaptive_result,
+        source_manifest,
+        adaptation_manifest,
+        target_manifest,
+    )
+    return _ReaderGeometry(
+        adaptation_manifest=adaptation_manifest,
+        adaptation_view=adaptation_view,
+        adaptive_result=adaptive_result,
+        finite_element_graph_evidence=finite_element_graph_evidence,
+        pre_graph_adaptive_result=pre_graph_adaptive_result,
+        reader_adaptation=reader_adaptation,
+        reader_pre_graph_adaptation=reader_pre_graph_adaptation,
+        source_manifest=source_manifest,
+        source_view=source_view,
+        target_assembly=target_assembly,
+        target_manifest=target_manifest,
+        target_view=target_view,
+    )
+
+
+def _verify_rank_archive_authority(
+    loaded: _ReaderArchive,
+    source_view: OwnerLocalCellGeometry,
+    adaptive_result: OwnerLocalPeriodicAdaptiveResult,
+    source_manifest: MeshPartManifest,
+    adaptation_manifest: MeshPartManifest,
+    target_manifest: MeshPartManifest,
+) -> None:
+    archived_source_entry = loaded.archived_source_entry
+    specification = loaded.specification
+    adaptation_specification = loaded.adaptation_specification
+    composition = loaded.composition
+    stored_state = loaded.stored_state
     if (
         archived_source_entry.value is not source_view.source_value
         or archived_source_entry.entry_id != "mesh/source"
@@ -4042,6 +4536,62 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         raise RuntimeError(
             "Fresh source or adapted geometry differs from the archived periodic evidence."
         )
+
+
+class _ReaderSource(NamedTuple):
+    adaptation_compiled: Any
+    adaptation_content_identity: Any
+    adaptation_discretization: Any
+    adaptation_identities: Any
+    adaptation_u_identity: Any
+    domain_measure: float
+    source_cell_count: int
+    source_compiled: Any
+    source_composition: Any
+    source_content_absolute_integral: float
+    source_content_identity: Any
+    source_content_integral: float
+    source_content_maximum: float
+    source_content_maximum_by_rank: np.ndarray
+    source_content_minimum: float
+    source_content_minimum_by_rank: np.ndarray
+    source_content_rounding_bound: float
+    source_identities: Any
+    source_integral: float
+    source_layouts: Any
+    source_placement: np.ndarray
+    source_restore_error: float
+    source_u_identity: Any
+    target_compiled: Any
+    target_content_identity: Any
+    target_discretization: Any
+    target_identities: Any
+    target_layouts: Any
+    target_placement: np.ndarray
+    target_u_identity: Any
+
+
+def _prepare_restored_rank_source(
+    run: _ColdRankRun,
+    loaded: _ReaderArchive,
+    geometry: _ReaderGeometry,
+) -> _ReaderSource:
+    adaptation_specification = loaded.adaptation_specification
+    adaptation_view = geometry.adaptation_view
+    restart_manifest = loaded.restart_manifest
+    source_graph_plan = loaded.source_graph_plan
+    source_manifest = geometry.source_manifest
+    source_view = geometry.source_view
+    specification = loaded.specification
+    stored_state = loaded.stored_state
+    target_graph_plan = loaded.target_graph_plan
+    target_manifest = geometry.target_manifest
+    target_view = geometry.target_view
+    gather_rows = run.gather_rows
+    gather_scalar = run.gather_scalar
+    group = run.group
+    rank = run.rank
+
     source_discretization, source_compiled, source_identities, source_layouts = (
         _compile_owner_local_problem(source_view, group, rank)
     )
@@ -4082,46 +4632,16 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             )
         )
     )
-    source_physical = solve_record(source_compiled, source_discretization, source_view)
-    expected_source_values, _ = source_u_identity.shard_values(source_physical["values"])
-    expected_source_content_reference = _periodic_p0_content_values(
-        source_view, source_discretization
-    )
-    expected_source_content_full = np.asarray(
-        source_physical["content_values"], dtype=np.float64
-    )
-    if (
-        expected_source_content_full.shape != expected_source_content_reference.shape
-        or np.max(
-            np.abs(expected_source_content_full - expected_source_content_reference),
-            initial=0.0,
+    source_physical, stored_content_values, source_restore_error = (
+        _verify_restored_source_field_values(
+            source_view,
+            source_discretization,
+            source_compiled,
+            source_u_identity,
+            source_content_identity,
+            stored_state,
         )
-        > 2.0e-10
-    ):
-        raise RuntimeError(
-            "Fresh P0 mass/source solve differs from independent periodic cell averages."
-        )
-    expected_source_content, _ = source_content_identity.shard_values(
-        expected_source_content_full
     )
-    stored_u_values = np.asarray(stored_state.fields[0], dtype=np.float64)
-    stored_content_values = np.asarray(stored_state.fields[1], dtype=np.float64)
-    expected_source_values_np = np.asarray(expected_source_values, dtype=np.float64)
-    expected_source_content_np = np.asarray(expected_source_content, dtype=np.float64)
-    if (
-        stored_u_values.shape != expected_source_values_np.shape
-        or stored_content_values.shape != expected_source_content_np.shape
-    ):
-        raise RuntimeError(
-            "Restored FE state rows differ from rebuilt P1/P0 identity plans."
-        )
-    source_u_restore_error = float(
-        np.max(np.abs(stored_u_values - expected_source_values_np), initial=0.0)
-    )
-    source_content_restore_error = float(
-        np.max(np.abs(stored_content_values - expected_source_content_np), initial=0.0)
-    )
-    source_restore_error = max(source_u_restore_error, source_content_restore_error)
     source_integral = float(np.sum(gather_scalar(source_physical["physical_integral"])))
     source_content_integral = float(
         np.sum(
@@ -4216,6 +4736,130 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         source_graph_plan,
         target_graph_plan,
     )
+    return _ReaderSource(
+        adaptation_compiled=adaptation_compiled,
+        adaptation_content_identity=adaptation_content_identity,
+        adaptation_discretization=adaptation_discretization,
+        adaptation_identities=adaptation_identities,
+        adaptation_u_identity=adaptation_u_identity,
+        domain_measure=domain_measure,
+        source_cell_count=source_cell_count,
+        source_compiled=source_compiled,
+        source_composition=source_composition,
+        source_content_absolute_integral=source_content_absolute_integral,
+        source_content_identity=source_content_identity,
+        source_content_integral=source_content_integral,
+        source_content_maximum=source_content_maximum,
+        source_content_maximum_by_rank=source_content_maximum_by_rank,
+        source_content_minimum=source_content_minimum,
+        source_content_minimum_by_rank=source_content_minimum_by_rank,
+        source_content_rounding_bound=source_content_rounding_bound,
+        source_identities=source_identities,
+        source_integral=source_integral,
+        source_layouts=source_layouts,
+        source_placement=source_placement,
+        source_restore_error=source_restore_error,
+        source_u_identity=source_u_identity,
+        target_compiled=target_compiled,
+        target_content_identity=target_content_identity,
+        target_discretization=target_discretization,
+        target_identities=target_identities,
+        target_layouts=target_layouts,
+        target_placement=target_placement,
+        target_u_identity=target_u_identity,
+    )
+
+
+def _verify_restored_source_field_values(
+    source_view: OwnerLocalCellGeometry,
+    source_discretization: Any,
+    source_compiled: Any,
+    source_u_identity: Any,
+    source_content_identity: Any,
+    stored_state: FiniteElementAcceptedState,
+) -> tuple[dict[str, Any], np.ndarray, float]:
+    source_physical = _worker_solve_record(
+        source_compiled, source_discretization, source_view
+    )
+    expected_source_values, _ = source_u_identity.shard_values(source_physical["values"])
+    expected_source_content_reference = _periodic_p0_content_values(
+        source_view, source_discretization
+    )
+    expected_source_content_full = np.asarray(
+        source_physical["content_values"], dtype=np.float64
+    )
+    if (
+        expected_source_content_full.shape != expected_source_content_reference.shape
+        or np.max(
+            np.abs(expected_source_content_full - expected_source_content_reference),
+            initial=0.0,
+        )
+        > 2.0e-10
+    ):
+        raise RuntimeError(
+            "Fresh P0 mass/source solve differs from independent periodic cell averages."
+        )
+    expected_source_content, _ = source_content_identity.shard_values(
+        expected_source_content_full
+    )
+    stored_u_values = np.asarray(stored_state.fields[0], dtype=np.float64)
+    stored_content_values = np.asarray(stored_state.fields[1], dtype=np.float64)
+    expected_source_values_np = np.asarray(expected_source_values, dtype=np.float64)
+    expected_source_content_np = np.asarray(expected_source_content, dtype=np.float64)
+    if (
+        stored_u_values.shape != expected_source_values_np.shape
+        or stored_content_values.shape != expected_source_content_np.shape
+    ):
+        raise RuntimeError(
+            "Restored FE state rows differ from rebuilt P1/P0 identity plans."
+        )
+    source_u_restore_error = float(
+        np.max(np.abs(stored_u_values - expected_source_values_np), initial=0.0)
+    )
+    source_content_restore_error = float(
+        np.max(np.abs(stored_content_values - expected_source_content_np), initial=0.0)
+    )
+    source_restore_error = max(source_u_restore_error, source_content_restore_error)
+    return source_physical, stored_content_values, source_restore_error
+
+
+class _ReaderTransaction(NamedTuple):
+    adaptation_auxiliary_layouts: Any
+    adaptation_reprepared_entries: Any
+    auxiliary_entry_ids: tuple[tuple[str, str], ...]
+    clock_history_name: str
+    content_history_name: str
+    field_entry_ids: tuple[tuple[str, str], ...]
+    integrator_entry_ids: tuple[tuple[str, str], ...]
+    integrator_layouts: Any
+    material_layouts: Any
+    migration: OwnerLocalGraphMigrationEvidence
+    previous_name: str
+    retained_mesh_entry_ids: tuple[str, ...]
+    rng_name: str
+    target_auxiliary_layouts: Any
+    target_reprepared_entries: Any
+    transaction: Any
+    u_history_name: str
+
+
+def _prepare_rank_rebind(
+    source: _ReaderSource,
+    geometry: _ReaderGeometry,
+    loaded: _ReaderArchive,
+) -> _ReaderTransaction:
+    import phydrax as phx
+    from phydrax.solver._finite_element_adaptivity import FiniteElementTopologyTransaction
+
+    adaptation_identities = source.adaptation_identities
+    adaptation_manifest = geometry.adaptation_manifest
+    adaptation_view = geometry.adaptation_view
+    restart_manifest = loaded.restart_manifest
+    source_composition = source.source_composition
+    target_graph_plan = loaded.target_graph_plan
+    target_identities = source.target_identities
+    target_manifest = geometry.target_manifest
+    target_view = geometry.target_view
 
     def placement_entries(manifest: Any, /) -> tuple[Any, Any]:
         return _cold_placement_entries(source_composition, manifest)
@@ -4312,6 +4956,67 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         "mesh/source-graph-plan",
         "mesh/target-graph-plan",
     )
+    return _ReaderTransaction(
+        adaptation_auxiliary_layouts=adaptation_auxiliary_layouts,
+        adaptation_reprepared_entries=adaptation_reprepared_entries,
+        auxiliary_entry_ids=auxiliary_entry_ids,
+        clock_history_name=clock_history_name,
+        content_history_name=content_history_name,
+        field_entry_ids=field_entry_ids,
+        integrator_entry_ids=integrator_entry_ids,
+        integrator_layouts=integrator_layouts,
+        material_layouts=material_layouts,
+        migration=migration,
+        previous_name=previous_name,
+        retained_mesh_entry_ids=retained_mesh_entry_ids,
+        rng_name=rng_name,
+        target_auxiliary_layouts=target_auxiliary_layouts,
+        target_reprepared_entries=target_reprepared_entries,
+        transaction=transaction,
+        u_history_name=u_history_name,
+    )
+
+
+class _ReaderCone(NamedTuple):
+    cone_evidence: dict[str, Any]
+    cone_manifest: FiniteElementRestartManifest
+
+
+def _continue_archived_rank_cone(
+    run: _ColdRankRun,
+    source: _ReaderSource,
+    transaction: _ReaderTransaction,
+    loaded: _ReaderArchive,
+    geometry: _ReaderGeometry,
+) -> _ReaderCone:
+    from phydrax.lifecycle import Composition
+    from phydrax.meshing._model_codec import read_model_artifact
+    from phydrax.solver._finite_element_schedule import FiniteElementRestartManifest
+
+    adaptation_compiled = source.adaptation_compiled
+    adaptation_identities = source.adaptation_identities
+    adaptation_reprepared_entries = transaction.adaptation_reprepared_entries
+    adaptation_specification = loaded.adaptation_specification
+    adaptation_view = geometry.adaptation_view
+    migration = transaction.migration
+    pre_graph_adaptive_result = geometry.pre_graph_adaptive_result
+    retained_mesh_entry_ids = transaction.retained_mesh_entry_ids
+    source_compiled = source.source_compiled
+    source_graph_plan = loaded.source_graph_plan
+    source_identities = source.source_identities
+    source_layouts = source.source_layouts
+    source_manifest = geometry.source_manifest
+    source_view = geometry.source_view
+    specification = loaded.specification
+    target_compiled = source.target_compiled
+    target_graph_plan = loaded.target_graph_plan
+    target_identities = source.target_identities
+    target_reprepared_entries = transaction.target_reprepared_entries
+    target_view = geometry.target_view
+    cone_archive = run.cone_archive
+    group = run.group
+    rank = run.rank
+
     from .cold_fe_cone_reader import continue_cone_restart
 
     cone_composition = read_model_artifact(
@@ -4353,32 +5058,84 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         retained_mesh_entry_ids,
         rank=rank,
     )
+    return _ReaderCone(
+        cone_evidence=cone_evidence,
+        cone_manifest=cone_manifest,
+    )
+
+
+class _ReaderMigration(NamedTuple):
+    adapted_state: FiniteElementAcceptedState
+    bank_refused: bool
+    continued_state: FiniteElementAcceptedState
+    moved: Any
+    refused_bank: Any
+    refused_migration: Any
+    result: Any
+    source_composition_id: str
+    stale_refused: bool
+    target_materials: MaterialTransaction
+
+
+def _commit_rank_migration(
+    run: _ColdRankRun,
+    transaction: _ReaderTransaction,
+    source: _ReaderSource,
+    geometry: _ReaderGeometry,
+    loaded: _ReaderArchive,
+) -> _ReaderMigration:
+    import phydrax as phx
+    from phydrax.solver._finite_element_adaptivity import (
+        FiniteElementOwnerLocalTopologyResult,
+        FiniteElementRepartitionResult,
+    )
+
+    adaptation_auxiliary_layouts = transaction.adaptation_auxiliary_layouts
+    adaptation_compiled = source.adaptation_compiled
+    adaptation_discretization = source.adaptation_discretization
+    adaptation_identities = source.adaptation_identities
+    adaptation_u_identity = source.adaptation_u_identity
+    adaptation_view = geometry.adaptation_view
+    content_history_name = transaction.content_history_name
+    migration = transaction.migration
+    restart_manifest = loaded.restart_manifest
+    rng_name = transaction.rng_name
+    source_composition = source.source_composition
+    stored_state = loaded.stored_state
+    target_compiled = source.target_compiled
+    target_discretization = source.target_discretization
+    target_identities = source.target_identities
+    target_view = geometry.target_view
+    native_transaction = transaction.transaction
+    group = run.group
+    rank = run.rank
+    require_global_flag = run.require_global_flag
 
     def adapt(
         declared_auxiliary_layouts: tuple[Any, ...], /
     ) -> FiniteElementOwnerLocalTopologyResult:
-        return transaction.adapt_owner_local(
+        return native_transaction.adapt_owner_local(
             restart_manifest,
-            source_compiled,
+            source.source_compiled,
             adaptation_compiled,
-            source_identities,
+            source.source_identities,
             adaptation_identities,
-            pre_graph_adaptive_result,
+            geometry.pre_graph_adaptive_result,
             source_composition,
             group,
-            source_view,
+            geometry.source_view,
             adaptation_view,
             state_entry_id="solver/state",
             geometry_entry_id="mesh/geometry",
-            field_entry_ids=field_entry_ids,
+            field_entry_ids=transaction.field_entry_ids,
             material_entry_id="solver/state/materials",
-            auxiliary_entry_ids=auxiliary_entry_ids,
-            integrator_entry_ids=integrator_entry_ids,
+            auxiliary_entry_ids=transaction.auxiliary_entry_ids,
+            integrator_entry_ids=transaction.integrator_entry_ids,
             target_auxiliary_layouts=declared_auxiliary_layouts,
-            target_integrator_layouts=integrator_layouts,
-            target_material_layouts=material_layouts,
-            retain_entry_ids=retained_mesh_entry_ids,
-            reprepare_entries=adaptation_reprepared_entries,
+            target_integrator_layouts=transaction.integrator_layouts,
+            target_material_layouts=transaction.material_layouts,
+            retain_entry_ids=transaction.retained_mesh_entry_ids,
+            reprepare_entries=transaction.adaptation_reprepared_entries,
             axis_name=f"{_AXIS_NAME}_topology_adaptation",
         )
 
@@ -4392,7 +5149,7 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             raise RuntimeError(
                 "Adapted FE state has no published composition or target migration."
             )
-        return transaction.repartition(
+        return native_transaction.repartition(
             adapted.manifest,
             adaptation_compiled,
             target_compiled,
@@ -4405,114 +5162,20 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             candidate_target_view,
             state_entry_id="solver/state",
             geometry_entry_id="mesh/geometry",
-            field_entry_ids=field_entry_ids,
+            field_entry_ids=transaction.field_entry_ids,
             material_entry_id="solver/state/materials",
-            auxiliary_entry_ids=auxiliary_entry_ids,
-            integrator_entry_ids=integrator_entry_ids,
-            target_auxiliary_layouts=target_auxiliary_layouts,
-            target_integrator_layouts=integrator_layouts,
-            target_material_layouts=material_layouts,
-            retain_entry_ids=retained_mesh_entry_ids,
-            reprepare_entries=target_reprepared_entries,
+            auxiliary_entry_ids=transaction.auxiliary_entry_ids,
+            integrator_entry_ids=transaction.integrator_entry_ids,
+            target_auxiliary_layouts=transaction.target_auxiliary_layouts,
+            target_integrator_layouts=transaction.integrator_layouts,
+            target_material_layouts=transaction.material_layouts,
+            retain_entry_ids=transaction.retained_mesh_entry_ids,
+            reprepare_entries=transaction.target_reprepared_entries,
             axis_name=f"{_AXIS_NAME}_adapted_repartition",
         )
 
     source_composition_id = source_composition.composition_id
 
-    def refused_without_partial_commit(
-        refusal: FiniteElementOwnerLocalTopologyResult | FiniteElementRepartitionResult,
-        expected_state: FiniteElementAcceptedState,
-        expected_manifest: FiniteElementRestartManifest,
-        /,
-    ) -> bool:
-        def same_bytes(left: Any, right: Any, /) -> bool:
-            left_array = np.asarray(left)
-            right_array = np.asarray(right)
-            return (
-                left_array.dtype == right_array.dtype
-                and left_array.shape == right_array.shape
-                and left_array.tobytes() == right_array.tobytes()
-            )
-
-        def layout_ids(layouts: Any, /) -> tuple[str, ...] | None:
-            return (
-                None if layouts is None else tuple(layout.layout_id for layout in layouts)
-            )
-
-        if (
-            not isinstance(
-                refusal,
-                (FiniteElementOwnerLocalTopologyResult, FiniteElementRepartitionResult),
-            )
-            or bool(np.asarray(refusal.committed))
-            or refusal.state.accepted_id != expected_state.accepted_id
-            or refusal.manifest.manifest_id != expected_manifest.manifest_id
-            or (refusal.rebind_receipt is not None and refusal.rebind_receipt.published)
-            or refusal.state.time != expected_state.time
-            or refusal.state.step != expected_state.step
-            or refusal.state.state_version != expected_state.state_version
-            or refusal.state.schedule_cursor != expected_state.schedule_cursor
-            or refusal.state.topology_id != expected_state.topology_id
-            or refusal.state.prepared_id != expected_state.prepared_id
-            or refusal.state.compilation_id != expected_state.compilation_id
-            or layout_ids(refusal.state.field_layouts)
-            != layout_ids(expected_state.field_layouts)
-            or len(refusal.state.fields) != 2
-            or any(
-                not same_bytes(actual, expected)
-                for actual, expected in zip(
-                    refusal.state.fields, expected_state.fields, strict=True
-                )
-            )
-            or layout_ids(refusal.manifest.auxiliary_layouts)
-            != layout_ids(expected_manifest.auxiliary_layouts)
-            or layout_ids(refusal.manifest.integrator_layouts)
-            != layout_ids(expected_manifest.integrator_layouts)
-            or layout_ids(refusal.manifest.material_layouts)
-            != layout_ids(expected_manifest.material_layouts)
-        ):
-            return False
-        expected_auxiliary = dict(expected_manifest.auxiliary_state)
-        refused_auxiliary = dict(refusal.manifest.auxiliary_state)
-        expected_integrators = dict(expected_manifest.integrator_state)
-        refused_integrators = dict(refusal.manifest.integrator_state)
-        if (
-            expected_auxiliary.keys() != refused_auxiliary.keys()
-            or expected_integrators.keys() != refused_integrators.keys()
-            or any(
-                not same_bytes(refused_auxiliary[name], expected_auxiliary[name])
-                for name in expected_auxiliary
-            )
-            or any(
-                not same_bytes(
-                    jax.random.key_data(refused_integrators[name]),
-                    jax.random.key_data(expected_integrators[name]),
-                )
-                if name == rng_name
-                else not same_bytes(refused_integrators[name], expected_integrators[name])
-                for name in expected_integrators
-            )
-        ):
-            return False
-        expected_materials = expected_state.materials
-        refused_materials = refusal.state.materials
-        if expected_materials is None or refused_materials is None:
-            return expected_materials is refused_materials
-        site = phx.equations.MaterialSiteId("steel:integration-site:0")
-        try:
-            expected_material = expected_materials.state(site)
-            refused_material = refused_materials.state(site)
-        except KeyError:
-            return False
-        return (
-            expected_material.model_id == refused_material.model_id
-            and expected_material.state_version == refused_material.state_version
-            and same_bytes(expected_material.committed, refused_material.committed)
-            and same_bytes(expected_material.trial, refused_material.trial)
-        )
-
-    # A history bank declared with another field's ownership on one rank refuses
-    # the adaptation on every rank without a partial commit.
     invalid_content_history_layout = phx.solver.FiniteElementRestartStateLayout(
         content_history_name,
         phx.solver.FiniteElementRestartStateRole.HISTORY,
@@ -4530,7 +5193,9 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
     )
     refused_bank = adapt(rank_layouts)
     bank_refused = (
-        refused_without_partial_commit(refused_bank, stored_state, restart_manifest)
+        _rank_refused_without_partial_commit(
+            refused_bank, stored_state, restart_manifest, rng_name
+        )
         and bool(refused_bank.diagnostics)
         and source_composition.composition_id == source_composition_id
     )
@@ -4547,6 +5212,80 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             diagnostics = result.diagnostics
         raise RuntimeError(f"Owner-local FE topology adaptation refused: {diagnostics!r}")
     adapted_composition_id = result.rebind_receipt.composition.composition_id
+    refused_migration, stale_refused = _verify_stale_rank_migration_refusal(
+        run,
+        migration,
+        target_view,
+        result,
+        repartition,
+        result.rebind_receipt.composition,
+        adapted_composition_id,
+        rng_name,
+    )
+    moved = repartition(result, target_view)
+    if (
+        not isinstance(moved, FiniteElementRepartitionResult)
+        or not bool(np.asarray(moved.committed))
+        or moved.rebind_receipt is None
+        or not moved.rebind_receipt.published
+        or tuple(plan.plan_id for plan in moved.target_identity_plans)
+        != tuple(plan.plan_id for plan in target_identities)
+    ):
+        diagnostics = "invalid owner-local FE repartition result"
+        if isinstance(moved, FiniteElementRepartitionResult):
+            diagnostics = moved.diagnostics
+        raise RuntimeError(f"Adapted owner-local FE repartition refused: {diagnostics!r}")
+    adapted_state = result.state
+    continued_state = moved.state
+    target_materials = continued_state.materials
+    if (
+        continued_state.time <= 0.0
+        or continued_state.time != stored_state.time
+        or continued_state.step != stored_state.step
+        or continued_state.topology_id != target_view.source_topology_id
+        or continued_state.prepared_id != target_discretization.prepared_id
+        or continued_state.compilation_id != target_compiled.compilation_id
+        or moved.manifest.state.accepted_id != continued_state.accepted_id
+        or adapted_state.time != stored_state.time
+        or adapted_state.topology_id != adaptation_view.source_topology_id
+        or adapted_state.prepared_id != adaptation_discretization.prepared_id
+        or adapted_state.compilation_id != adaptation_compiled.compilation_id
+        or target_materials is None
+    ):
+        raise RuntimeError(
+            "FE commit lost accepted clock, target solver authority, or material state."
+        )
+    return _ReaderMigration(
+        adapted_state=adapted_state,
+        bank_refused=bank_refused,
+        continued_state=continued_state,
+        moved=moved,
+        refused_bank=refused_bank,
+        refused_migration=refused_migration,
+        result=result,
+        source_composition_id=source_composition_id,
+        stale_refused=stale_refused,
+        target_materials=target_materials,
+    )
+
+
+def _verify_stale_rank_migration_refusal(
+    run: _ColdRankRun,
+    migration: OwnerLocalGraphMigrationEvidence,
+    target_view: OwnerLocalCellGeometry,
+    result: FiniteElementOwnerLocalTopologyResult,
+    repartition: Callable[
+        [FiniteElementOwnerLocalTopologyResult, OwnerLocalCellGeometry],
+        FiniteElementRepartitionResult,
+    ],
+    adapted_composition: Composition,
+    adapted_composition_id: str,
+    rng_name: str,
+) -> tuple[FiniteElementRepartitionResult, bool]:
+    import equinox as eqx
+
+    from phydrax.meshing._distribution import OwnerLocalGraphMigrationEvidence
+
     # A migration naming another target directory refuses the repartition on
     # every rank and leaves the adapted state unpublished.
     stale_migration = OwnerLocalGraphMigrationEvidence(
@@ -4569,44 +5308,52 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
     )
     refused_migration = repartition(result, stale_target_view)
     stale_refused = (
-        refused_without_partial_commit(refused_migration, result.state, result.manifest)
-        and bool(refused_migration.diagnostics)
-        and result.rebind_receipt.composition.composition_id == adapted_composition_id
-    )
-    require_global_flag(stale_refused, "collective stale graph-migration refusal")
-    moved = repartition(result, target_view)
-    if (
-        not isinstance(moved, FiniteElementRepartitionResult)
-        or not bool(np.asarray(moved.committed))
-        or moved.rebind_receipt is None
-        or not moved.rebind_receipt.published
-        or tuple(plan.plan_id for plan in moved.target_identity_plans)
-        != tuple(plan.plan_id for plan in target_identities)
-    ):
-        diagnostics = "invalid owner-local FE repartition result"
-        if isinstance(moved, FiniteElementRepartitionResult):
-            diagnostics = moved.diagnostics
-        raise RuntimeError(f"Adapted owner-local FE repartition refused: {diagnostics!r}")
-    adapted_state = result.state
-    continued_state = moved.state
-    if (
-        continued_state.time <= 0.0
-        or continued_state.time != stored_state.time
-        or continued_state.step != stored_state.step
-        or continued_state.topology_id != target_view.source_topology_id
-        or continued_state.prepared_id != target_discretization.prepared_id
-        or continued_state.compilation_id != target_compiled.compilation_id
-        or moved.manifest.state.accepted_id != continued_state.accepted_id
-        or adapted_state.time != stored_state.time
-        or adapted_state.topology_id != adaptation_view.source_topology_id
-        or adapted_state.prepared_id != adaptation_discretization.prepared_id
-        or adapted_state.compilation_id != adaptation_compiled.compilation_id
-        or continued_state.materials is None
-    ):
-        raise RuntimeError(
-            "FE commit lost accepted clock, target solver authority, or material state."
+        _rank_refused_without_partial_commit(
+            refused_migration, result.state, result.manifest, rng_name
         )
-    target_physical = solve_record(target_compiled, target_discretization, target_view)
+        and bool(refused_migration.diagnostics)
+        and adapted_composition.composition_id == adapted_composition_id
+    )
+    run.require_global_flag(stale_refused, "collective stale graph-migration refusal")
+    return refused_migration, stale_refused
+
+
+class _ReaderPlacement(NamedTuple):
+    expected_values: np.ndarray
+    migrated_values: np.ndarray
+    target_content_values: np.ndarray
+    target_integral: float
+    target_minimum: float
+    target_normalized_residual: float
+    target_residual: float
+    transfer_by_layout: Any
+
+
+def _verify_migrated_rank_placement(
+    run: _ColdRankRun,
+    source: _ReaderSource,
+    geometry: _ReaderGeometry,
+    migration: _ReaderMigration,
+) -> _ReaderPlacement:
+    from phydrax.solver._finite_element_adaptivity import (
+        FiniteElementOwnerLocalFieldTransferEvidence,
+    )
+
+    adaptation_identities = source.adaptation_identities
+    adaptation_view = geometry.adaptation_view
+    continued_state = migration.continued_state
+    pre_graph_adaptive_result = geometry.pre_graph_adaptive_result
+    result = migration.result
+    target_compiled = source.target_compiled
+    target_discretization = source.target_discretization
+    target_layouts = source.target_layouts
+    target_u_identity = source.target_u_identity
+    target_view = geometry.target_view
+    gather_scalar = run.gather_scalar
+
+    target_physical = _worker_solve_record(
+        target_compiled, target_discretization, target_view
+    )
     target_integral = float(np.sum(gather_scalar(target_physical["physical_integral"])))
     target_minimum = float(
         np.min(
@@ -4657,6 +5404,46 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         raise RuntimeError(
             "Atomic FE topology result omitted a registered P1 or P0 field transfer."
         )
+    return _ReaderPlacement(
+        expected_values=expected_values,
+        migrated_values=migrated_values,
+        target_content_values=target_content_values,
+        target_integral=target_integral,
+        target_minimum=target_minimum,
+        target_normalized_residual=target_normalized_residual,
+        target_residual=target_residual,
+        transfer_by_layout=transfer_by_layout,
+    )
+
+
+class _ReaderTransfers(NamedTuple):
+    content_transfer: Any
+    expected_content_values: np.ndarray
+    u_transfer: Any
+
+
+def _verify_rank_field_transfer_identity(
+    source: _ReaderSource,
+    geometry: _ReaderGeometry,
+    migration: _ReaderMigration,
+    placement: _ReaderPlacement,
+) -> _ReaderTransfers:
+    import phydrax as phx
+    from phydrax._fingerprint import canonical_fingerprint
+
+    adaptation_content_identity = source.adaptation_content_identity
+    adaptation_u_identity = source.adaptation_u_identity
+    adaptation_view = geometry.adaptation_view
+    adapted_state = migration.adapted_state
+    pre_graph_adaptive_result = geometry.pre_graph_adaptive_result
+    result = migration.result
+    source_composition = source.source_composition
+    source_content_identity = source.source_content_identity
+    source_identities = source.source_identities
+    source_u_identity = source.source_u_identity
+    target_layouts = source.target_layouts
+    transfer_by_layout = placement.transfer_by_layout
+
     u_transfer = transfer_by_layout[target_layouts[0].layout_id]
     content_transfer = transfer_by_layout[target_layouts[1].layout_id]
     expected_content_values = np.asarray(content_transfer.target_values, dtype=np.float64)
@@ -4774,6 +5561,54 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             "Conservative P0 content transfer omitted its exact identity or integral "
             f"evidence: {', '.join(content_failures)}."
         )
+    return _ReaderTransfers(
+        content_transfer=content_transfer,
+        expected_content_values=expected_content_values,
+        u_transfer=u_transfer,
+    )
+
+
+class _ReaderBalance(NamedTuple):
+    content_transfer_bound: float
+    content_transfer_defect: float
+    content_transfer_source_integral: float
+    content_transfer_target_integral: float
+    target_content_absolute_integral: float
+    target_content_integral: float
+    target_content_maximum: float
+    target_content_maximum_by_rank: np.ndarray
+    target_content_minimum: float
+    target_content_minimum_by_rank: np.ndarray
+    target_content_rounding_bound: float
+    target_content_transfer_error: float
+    transfer_error: float
+
+
+def _verify_rebound_rank_balance(
+    run: _ColdRankRun,
+    migration: _ReaderMigration,
+    identities: _ReaderTransfers,
+    placement: _ReaderPlacement,
+    source: _ReaderSource,
+    geometry: _ReaderGeometry,
+) -> _ReaderBalance:
+    adapted_state = migration.adapted_state
+    content_transfer = identities.content_transfer
+    expected_content_values = identities.expected_content_values
+    expected_values = placement.expected_values
+    migrated_values = placement.migrated_values
+    source_cell_count = source.source_cell_count
+    source_content_absolute_integral = source.source_content_absolute_integral
+    source_content_integral = source.source_content_integral
+    source_content_rounding_bound = source.source_content_rounding_bound
+    target_content_identity = source.target_content_identity
+    target_content_values = placement.target_content_values
+    target_discretization = source.target_discretization
+    target_placement = source.target_placement
+    target_view = geometry.target_view
+    u_transfer = identities.u_transfer
+    gather_scalar = run.gather_scalar
+
     u_transfer_values = np.asarray(u_transfer.target_values, dtype=np.float64)
     adapted_values = np.asarray(adapted_state.fields[0], dtype=np.float64)
     if u_transfer_values.shape != adapted_values.shape:
@@ -4870,6 +5705,65 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         raise RuntimeError(
             "Conservative periodic P0 content failed its owner-reduced integral or variation oracle."
         )
+    return _ReaderBalance(
+        content_transfer_bound=content_transfer_bound,
+        content_transfer_defect=content_transfer_defect,
+        content_transfer_source_integral=content_transfer_source_integral,
+        content_transfer_target_integral=content_transfer_target_integral,
+        target_content_absolute_integral=target_content_absolute_integral,
+        target_content_integral=target_content_integral,
+        target_content_maximum=target_content_maximum,
+        target_content_maximum_by_rank=target_content_maximum_by_rank,
+        target_content_minimum=target_content_minimum,
+        target_content_minimum_by_rank=target_content_minimum_by_rank,
+        target_content_rounding_bound=target_content_rounding_bound,
+        target_content_transfer_error=target_content_transfer_error,
+        transfer_error=transfer_error,
+    )
+
+
+class _ReaderHistory(NamedTuple):
+    material_site: Any
+    source_integrators: Any
+    source_material: Any
+
+
+def _verify_rebound_rank_history(
+    run: _ColdRankRun,
+    transaction: _ReaderTransaction,
+    migration: _ReaderMigration,
+    source: _ReaderSource,
+    placement: _ReaderPlacement,
+    loaded: _ReaderArchive,
+    geometry: _ReaderGeometry,
+    balance: _ReaderBalance,
+) -> _ReaderHistory:
+    import jax
+
+    import phydrax as phx
+
+    clock_history_name = transaction.clock_history_name
+    content_history_name = transaction.content_history_name
+    continued_state = migration.continued_state
+    domain_measure = source.domain_measure
+    migrated_values = placement.migrated_values
+    moved = migration.moved
+    previous_name = transaction.previous_name
+    restart_manifest = loaded.restart_manifest
+    rng_name = transaction.rng_name
+    source_composition = source.source_composition
+    source_composition_id = migration.source_composition_id
+    source_integral = source.source_integral
+    stored_state = loaded.stored_state
+    target_integral = placement.target_integral
+    target_manifest = geometry.target_manifest
+    target_minimum = placement.target_minimum
+    target_normalized_residual = placement.target_normalized_residual
+    target_residual = placement.target_residual
+    transfer_error = balance.transfer_error
+    u_history_name = transaction.u_history_name
+    archive = run.archive
+
     committed_banks = dict(moved.manifest.auxiliary_state)
     source_banks = dict(restart_manifest.auxiliary_state)
     if (
@@ -4908,7 +5802,7 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             "Owner-local FE integrator or typed RNG banks changed during commit."
         )
     source_materials = stored_state.materials
-    target_materials = continued_state.materials
+    target_materials = migration.target_materials
     if source_materials is None:
         raise RuntimeError("Cold FE source state lost its material transaction.")
     material_site = phx.equations.MaterialSiteId("steel:integration-site:0")
@@ -4954,6 +5848,38 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         raise RuntimeError(
             "Owner-local FE next solve failed conservation, positivity, or rebind oracles."
         )
+    return _ReaderHistory(
+        material_site=material_site,
+        source_integrators=source_integrators,
+        source_material=source_material,
+    )
+
+
+class _ReaderStepProgram(NamedTuple):
+    next_step_evidence: Any
+    solve_next_step: Any
+    target_content_reference_values: np.ndarray
+
+
+def _rank_next_step_program(
+    run: _ColdRankRun,
+    source: _ReaderSource,
+    balance: _ReaderBalance,
+    geometry: _ReaderGeometry,
+) -> _ReaderStepProgram:
+    from phydrax.solver._finite_element_schedule import FiniteElementAttemptResult
+
+    domain_measure = source.domain_measure
+    target_compiled = source.target_compiled
+    target_content_absolute_integral = balance.target_content_absolute_integral
+    target_content_identity = source.target_content_identity
+    target_content_integral = balance.target_content_integral
+    target_discretization = source.target_discretization
+    target_placement = source.target_placement
+    target_u_identity = source.target_u_identity
+    target_view = geometry.target_view
+    gather_scalar = run.gather_scalar
+
     next_step_evidence: dict[str, float] = {}
 
     target_content_reference_full = _periodic_p0_content_values(
@@ -4972,12 +5898,12 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
     ) -> FiniteElementAttemptResult:
         local_ok = len(accepted.fields) == 2
         candidate_values = accepted.fields[0]
-        candidate_content_values = accepted.fields[1] if len(accepted.fields) == 2 else ()
+        candidate_content_values = accepted.fields[1] if local_ok else candidate_values
         physical_next: dict[str, Any] | None = None
         content_reanalysis_error = float("inf")
         try:
             law_value = float(np.asarray(time_law.value(end_time, args)))
-            physical_next = solve_record(
+            physical_next = _worker_solve_record(
                 target_compiled, target_discretization, target_view
             )
             candidate_values, _ = target_u_identity.shard_values(physical_next["values"])
@@ -5116,6 +6042,58 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
             diagnostics={"accepted_physical_solve": True},
         )
 
+    return _ReaderStepProgram(
+        next_step_evidence=next_step_evidence,
+        solve_next_step=solve_next_step,
+        target_content_reference_values=target_content_reference_values,
+    )
+
+
+class _ReaderAdvance(NamedTuple):
+    next_diagnostics: Any
+    next_restart_manifest: FiniteElementRestartManifest
+    next_state: FiniteElementAcceptedState
+
+
+def _advance_rebound_rank(
+    run: _ColdRankRun,
+    transaction: _ReaderTransaction,
+    migration: _ReaderMigration,
+    source: _ReaderSource,
+    history: _ReaderHistory,
+    solver: _ReaderStepProgram,
+    balance: _ReaderBalance,
+    placement: _ReaderPlacement,
+) -> _ReaderAdvance:
+    import jax
+
+    import phydrax as phx
+    from phydrax.solver._finite_element_schedule import (
+        FiniteElementAcceptedStepSchedule,
+        FiniteElementRestartManifest,
+    )
+
+    clock_history_name = transaction.clock_history_name
+    content_history_name = transaction.content_history_name
+    continued_state = migration.continued_state
+    domain_measure = source.domain_measure
+    integrator_layouts = transaction.integrator_layouts
+    material_layouts = transaction.material_layouts
+    material_site = history.material_site
+    next_step_evidence = solver.next_step_evidence
+    previous_name = transaction.previous_name
+    rng_name = transaction.rng_name
+    solve_next_step = solver.solve_next_step
+    source_integrators = history.source_integrators
+    source_material = history.source_material
+    target_auxiliary_layouts = transaction.target_auxiliary_layouts
+    target_content_integral = balance.target_content_integral
+    target_content_reference_values = solver.target_content_reference_values
+    target_integral = placement.target_integral
+    u_history_name = transaction.u_history_name
+    profile = run.profile
+    require_global_flag = run.require_global_flag
+
     step_size = float(
         np.asarray(source_integrators[previous_name], dtype=np.float64).reshape(-1)[0]
     )
@@ -5245,161 +6223,275 @@ def _worker(phase: str, archive_root: Path, profile: str, /) -> dict[str, Any]:
         raise RuntimeError(
             "Accepted FE next solve changed positive P1 or nonconstant P0 state."
         )
-    live_family_archive = _write_split_live_family_state(
-        target_assembly,
-        next_restart_manifest,
-        specification,
-        adaptation_specification,
-        source_graph_plan,
-        target_graph_plan,
-        group,
-        rank,
-        archive_root / f"{profile}-live-rank-{rank}.phx",
+    return _ReaderAdvance(
+        next_diagnostics=next_diagnostics,
+        next_restart_manifest=next_restart_manifest,
+        next_state=next_state,
     )
+
+
+def _reader_rank_record(
+    run: _ColdRankRun,
+    loaded: _ReaderArchive,
+    geometry: _ReaderGeometry,
+    migration: _ReaderMigration,
+    cone: _ReaderCone,
+    identities: _ReaderTransfers,
+    balance: _ReaderBalance,
+    source: _ReaderSource,
+    live_family_archive: dict[str, Any],
+    transaction: _ReaderTransaction,
+    advance: _ReaderAdvance,
+    solver: _ReaderStepProgram,
+) -> dict[str, Any]:
+    phase = "read"
+
     return {
         "phase": phase,
-        "cone_continuation": cone_evidence,
-        "cone_restored_manifest_id": cone_manifest.manifest_id,
+        "cone_continuation": cone.cone_evidence,
+        "cone_restored_manifest_id": cone.cone_manifest.manifest_id,
         "live_family_archive": live_family_archive,
-        "profile_key": profile,
-        "rank": rank,
+        "profile_key": run.profile,
+        "rank": run.rank,
         "pid": os.getpid(),
-        "source_id": source_view.source_value.source_id,
-        "source_revision": source_view.source_value.source_revision,
-        "source_view_id": source_view.local_view_id,
-        "target_view_id": target_view.local_view_id,
-        "source_manifest_id": source_manifest.manifest_id,
-        "target_manifest_id": target_manifest.manifest_id,
-        "source_topology_id": source_manifest.source_topology_id,
-        "target_topology_id": target_manifest.source_topology_id,
-        "source_geometry_id": source_manifest.source_geometry_id,
-        "target_geometry_id": target_manifest.source_geometry_id,
-        "source_distribution_id": source_view.distribution_id,
-        "specification_id": specification.specification_id,
-        "source_graph_plan_id": source_graph_plan.plan_id,
-        "target_graph_plan_id": target_graph_plan.plan_id,
-        "finite_element_graph_evidence_id": finite_element_graph_evidence.evidence_id,
-        "finite_element_graph_result_id": finite_element_graph_evidence.result.result_id,
-        "finite_element_graph_plan_id": finite_element_graph_evidence.result.plan_id,
+        "source_id": geometry.source_view.source_value.source_id,
+        "source_revision": geometry.source_view.source_value.source_revision,
+        "source_view_id": geometry.source_view.local_view_id,
+        "target_view_id": geometry.target_view.local_view_id,
+        "source_manifest_id": geometry.source_manifest.manifest_id,
+        "target_manifest_id": geometry.target_manifest.manifest_id,
+        "source_topology_id": geometry.source_manifest.source_topology_id,
+        "target_topology_id": geometry.target_manifest.source_topology_id,
+        "source_geometry_id": geometry.source_manifest.source_geometry_id,
+        "target_geometry_id": geometry.target_manifest.source_geometry_id,
+        "source_distribution_id": geometry.source_view.distribution_id,
+        "specification_id": loaded.specification.specification_id,
+        "source_graph_plan_id": loaded.source_graph_plan.plan_id,
+        "target_graph_plan_id": loaded.target_graph_plan.plan_id,
+        "finite_element_graph_evidence_id": geometry.finite_element_graph_evidence.evidence_id,
+        "finite_element_graph_result_id": geometry.finite_element_graph_evidence.result.result_id,
+        "finite_element_graph_plan_id": geometry.finite_element_graph_evidence.result.plan_id,
         "finite_element_graph_owner_directory_id": (
-            finite_element_graph_evidence.owner_directory_id
+            geometry.finite_element_graph_evidence.owner_directory_id
         ),
-        "target_distribution_id": target_view.distribution_id,
-        "adaptation_specification_id": adaptation_specification.specification_id,
-        "adaptation_view_id": adaptation_view.local_view_id,
-        "adaptation_distribution_id": adaptation_view.distribution_id,
-        "adapted_topology_id": adaptive_result.target_topology_id,
-        "adapted_geometry_id": adaptive_result.target_geometry_id,
-        "adaptive_result_id": adaptive_result.result_id,
-        "pre_graph_adaptive_result_id": pre_graph_adaptive_result.result_id,
+        "target_distribution_id": geometry.target_view.distribution_id,
+        "adaptation_specification_id": loaded.adaptation_specification.specification_id,
+        "adaptation_view_id": geometry.adaptation_view.local_view_id,
+        "adaptation_distribution_id": geometry.adaptation_view.distribution_id,
+        "adapted_topology_id": geometry.adaptive_result.target_topology_id,
+        "adapted_geometry_id": geometry.adaptive_result.target_geometry_id,
+        "adaptive_result_id": geometry.adaptive_result.result_id,
+        "pre_graph_adaptive_result_id": geometry.pre_graph_adaptive_result.result_id,
         "adaptive_lineage_id": (
             None
-            if adaptive_result.lineage is None
-            else adaptive_result.lineage.lineage_id
+            if geometry.adaptive_result.lineage is None
+            else geometry.adaptive_result.lineage.lineage_id
         ),
         "pre_graph_lineage_id": (
             None
-            if pre_graph_adaptive_result.lineage is None
-            else pre_graph_adaptive_result.lineage.lineage_id
+            if geometry.pre_graph_adaptive_result.lineage is None
+            else geometry.pre_graph_adaptive_result.lineage.lineage_id
         ),
         "adaptive_vertex_transfer_id": (
             None
-            if adaptive_result.vertex_transfer is None
-            else adaptive_result.vertex_transfer.transfer_id
+            if geometry.adaptive_result.vertex_transfer is None
+            else geometry.adaptive_result.vertex_transfer.transfer_id
         ),
         "pre_graph_vertex_transfer_id": (
             None
-            if pre_graph_adaptive_result.vertex_transfer is None
-            else pre_graph_adaptive_result.vertex_transfer.transfer_id
+            if geometry.pre_graph_adaptive_result.vertex_transfer is None
+            else geometry.pre_graph_adaptive_result.vertex_transfer.transfer_id
         ),
-        "source_field_layout_ids": [layout.layout_id for layout in source_layouts],
-        "target_field_layout_ids": [layout.layout_id for layout in target_layouts],
-        "source_identity_plan_ids": [plan.plan_id for plan in source_identities],
-        "target_identity_plan_ids": [plan.plan_id for plan in target_identities],
-        "finite_element_topology_adaptive_result_id": result.adaptive_result_id,
-        "finite_element_topology_vertex_stencil_id": result.vertex_stencil_id,
-        "graph_migration_evidence_id": migration.evidence_id,
-        "graph_partition_result_id": migration.result.result_id,
-        "graph_migration_plan_id": migration.result.plan_id,
-        "graph_migration_source_directory_id": migration.source_directory_id,
-        "graph_migration_target_directory_id": migration.target_directory_id,
-        "p1_field_transfer_id": u_transfer.transfer_id,
-        "p1_field_transfer_stencil_id": u_transfer.vertex_stencil_id,
-        "p0_field_transfer_id": content_transfer.transfer_id,
-        "p0_conservation_evidence_id": content_transfer.conservation_evidence_id,
-        "restored_state_id": stored_state.accepted_id,
-        "restored_restart_manifest_id": restart_manifest.manifest_id,
-        "next_restart_manifest_id": next_restart_manifest.manifest_id,
-        "continued_state_id": continued_state.accepted_id,
-        "next_solve_state_id": next_state.accepted_id,
-        "restored_time": float(np.asarray(stored_state.time)),
-        "restored_step": int(stored_state.step),
-        "topology_adaptation_time": float(np.asarray(continued_state.time)),
-        "topology_adaptation_step": int(continued_state.step),
-        "accepted_time": float(np.asarray(next_state.time)),
-        "accepted_step": int(next_state.step),
-        "source_owned_cell_counts": source_placement[:, 0].tolist(),
-        "target_owned_cell_counts": target_placement[:, 0].tolist(),
-        "source_integral": source_integral,
-        "continued_integral": next_step_evidence["integral"],
-        "domain_measure": domain_measure,
-        "source_content_integral": source_content_integral,
-        "source_content_absolute_integral": source_content_absolute_integral,
-        "source_content_rounding_bound": source_content_rounding_bound,
-        "source_content_minimum": source_content_minimum,
-        "source_content_maximum": source_content_maximum,
+        "source_field_layout_ids": [layout.layout_id for layout in source.source_layouts],
+        "target_field_layout_ids": [layout.layout_id for layout in source.target_layouts],
+        "source_identity_plan_ids": [plan.plan_id for plan in source.source_identities],
+        "target_identity_plan_ids": [plan.plan_id for plan in source.target_identities],
+        "finite_element_topology_adaptive_result_id": migration.result.adaptive_result_id,
+        "finite_element_topology_vertex_stencil_id": migration.result.vertex_stencil_id,
+        "graph_migration_evidence_id": transaction.migration.evidence_id,
+        "graph_partition_result_id": transaction.migration.result.result_id,
+        "graph_migration_plan_id": transaction.migration.result.plan_id,
+        "graph_migration_source_directory_id": transaction.migration.source_directory_id,
+        "graph_migration_target_directory_id": transaction.migration.target_directory_id,
+        "p1_field_transfer_id": identities.u_transfer.transfer_id,
+        "p1_field_transfer_stencil_id": identities.u_transfer.vertex_stencil_id,
+        "p0_field_transfer_id": identities.content_transfer.transfer_id,
+        "p0_conservation_evidence_id": identities.content_transfer.conservation_evidence_id,
+        "restored_state_id": loaded.stored_state.accepted_id,
+        "restored_restart_manifest_id": loaded.restart_manifest.manifest_id,
+        "next_restart_manifest_id": advance.next_restart_manifest.manifest_id,
+        "continued_state_id": migration.continued_state.accepted_id,
+        "next_solve_state_id": advance.next_state.accepted_id,
+        "restored_time": float(np.asarray(loaded.stored_state.time)),
+        "restored_step": int(loaded.stored_state.step),
+        "topology_adaptation_time": float(np.asarray(migration.continued_state.time)),
+        "topology_adaptation_step": int(migration.continued_state.step),
+        "accepted_time": float(np.asarray(advance.next_state.time)),
+        "accepted_step": int(advance.next_state.step),
+        "source_owned_cell_counts": source.source_placement[:, 0].tolist(),
+        "target_owned_cell_counts": source.target_placement[:, 0].tolist(),
+        "source_integral": source.source_integral,
+        "continued_integral": solver.next_step_evidence["integral"],
+        "domain_measure": source.domain_measure,
+        "source_content_integral": source.source_content_integral,
+        "source_content_absolute_integral": source.source_content_absolute_integral,
+        "source_content_rounding_bound": source.source_content_rounding_bound,
+        "source_content_minimum": source.source_content_minimum,
+        "source_content_maximum": source.source_content_maximum,
         "source_content_minimum_by_rank": [
             float(value) if np.isfinite(value) else None
-            for value in source_content_minimum_by_rank
+            for value in source.source_content_minimum_by_rank
         ],
         "source_content_maximum_by_rank": [
             float(value) if np.isfinite(value) else None
-            for value in source_content_maximum_by_rank
+            for value in source.source_content_maximum_by_rank
         ],
-        "target_content_integral": target_content_integral,
-        "target_content_absolute_integral": target_content_absolute_integral,
-        "target_content_rounding_bound": target_content_rounding_bound,
-        "target_content_minimum": target_content_minimum,
-        "target_content_maximum": target_content_maximum,
+        "target_content_integral": balance.target_content_integral,
+        "target_content_absolute_integral": balance.target_content_absolute_integral,
+        "target_content_rounding_bound": balance.target_content_rounding_bound,
+        "target_content_minimum": balance.target_content_minimum,
+        "target_content_maximum": balance.target_content_maximum,
         "target_content_minimum_by_rank": [
             float(value) if np.isfinite(value) else None
-            for value in target_content_minimum_by_rank
+            for value in balance.target_content_minimum_by_rank
         ],
         "target_content_maximum_by_rank": [
             float(value) if np.isfinite(value) else None
-            for value in target_content_maximum_by_rank
+            for value in balance.target_content_maximum_by_rank
         ],
-        "p0_transfer_source_integral": content_transfer_source_integral,
-        "p0_transfer_target_integral": content_transfer_target_integral,
-        "p0_transfer_conservation_defect": content_transfer_defect,
-        "p0_transfer_conservation_bound": content_transfer_bound,
-        "p0_transfer_conservative": content_transfer.conservative,
-        "p0_transfer_max_error": target_content_transfer_error,
-        "next_content_integral": next_step_evidence["content_integral"],
-        "next_content_minimum": next_step_evidence["content_minimum"],
-        "next_content_maximum": next_step_evidence["content_maximum"],
-        "next_content_rounding_bound": next_step_evidence["content_rounding_bound"],
-        "field_minimum": next_step_evidence["minimum"],
-        "fe_residual_norm": next_step_evidence["residual"],
-        "fe_normalized_residual": next_step_evidence["normalized_residual"],
-        "source_restore_max_error": source_restore_error,
-        "state_transfer_max_error": transfer_error,
-        "periodic_adaptation_transfer": reader_adaptation,
-        "periodic_pre_graph_adaptation_transfer": reader_pre_graph_adaptation,
-        "stale_migration_collectively_refused": stale_refused,
-        "stale_migration_refusal_diagnostics": refused_migration.diagnostics,
-        "invalid_bank_refusal_diagnostics": refused_bank.diagnostics,
-        "invalid_bank_collectively_refused": bank_refused,
-        "source_reused_after_refusal": source_composition.composition_id
-        == source_composition_id,
+        "p0_transfer_source_integral": balance.content_transfer_source_integral,
+        "p0_transfer_target_integral": balance.content_transfer_target_integral,
+        "p0_transfer_conservation_defect": balance.content_transfer_defect,
+        "p0_transfer_conservation_bound": balance.content_transfer_bound,
+        "p0_transfer_conservative": identities.content_transfer.conservative,
+        "p0_transfer_max_error": balance.target_content_transfer_error,
+        "next_content_integral": solver.next_step_evidence["content_integral"],
+        "next_content_minimum": solver.next_step_evidence["content_minimum"],
+        "next_content_maximum": solver.next_step_evidence["content_maximum"],
+        "next_content_rounding_bound": solver.next_step_evidence[
+            "content_rounding_bound"
+        ],
+        "field_minimum": solver.next_step_evidence["minimum"],
+        "fe_residual_norm": solver.next_step_evidence["residual"],
+        "fe_normalized_residual": solver.next_step_evidence["normalized_residual"],
+        "source_restore_max_error": source.source_restore_error,
+        "state_transfer_max_error": balance.transfer_error,
+        "periodic_adaptation_transfer": geometry.reader_adaptation,
+        "periodic_pre_graph_adaptation_transfer": geometry.reader_pre_graph_adaptation,
+        "stale_migration_collectively_refused": migration.stale_refused,
+        "stale_migration_refusal_diagnostics": migration.refused_migration.diagnostics,
+        "invalid_bank_refusal_diagnostics": migration.refused_bank.diagnostics,
+        "invalid_bank_collectively_refused": migration.bank_refused,
+        "source_reused_after_refusal": source.source_composition.composition_id
+        == migration.source_composition_id,
         "history_rebound": True,
         "clock_history_rebound": True,
         "integrator_rebound": True,
         "rng_rebound": True,
         "material_rebound": True,
         "rebind_published": True,
-        "next_fe_solve_accepted": bool(np.asarray(next_diagnostics.accepted)),
+        "next_fe_solve_accepted": bool(np.asarray(advance.next_diagnostics.accepted)),
     }
+
+
+def _rank_refused_without_partial_commit(
+    refusal: FiniteElementOwnerLocalTopologyResult | FiniteElementRepartitionResult,
+    expected_state: FiniteElementAcceptedState,
+    expected_manifest: FiniteElementRestartManifest,
+    rng_name: str,
+    /,
+) -> bool:
+    import jax
+
+    import phydrax as phx
+    from phydrax.solver._finite_element_adaptivity import (
+        FiniteElementOwnerLocalTopologyResult,
+        FiniteElementRepartitionResult,
+    )
+
+    def same_bytes(left: Any, right: Any, /) -> bool:
+        left_array = np.asarray(left)
+        right_array = np.asarray(right)
+        return (
+            left_array.dtype == right_array.dtype
+            and left_array.shape == right_array.shape
+            and left_array.tobytes() == right_array.tobytes()
+        )
+
+    def layout_ids(layouts: Any, /) -> tuple[str, ...] | None:
+        return None if layouts is None else tuple(layout.layout_id for layout in layouts)
+
+    if (
+        not isinstance(
+            refusal,
+            (FiniteElementOwnerLocalTopologyResult, FiniteElementRepartitionResult),
+        )
+        or bool(np.asarray(refusal.committed))
+        or refusal.state.accepted_id != expected_state.accepted_id
+        or refusal.manifest.manifest_id != expected_manifest.manifest_id
+        or (refusal.rebind_receipt is not None and refusal.rebind_receipt.published)
+        or refusal.state.time != expected_state.time
+        or refusal.state.step != expected_state.step
+        or refusal.state.state_version != expected_state.state_version
+        or refusal.state.schedule_cursor != expected_state.schedule_cursor
+        or refusal.state.topology_id != expected_state.topology_id
+        or refusal.state.prepared_id != expected_state.prepared_id
+        or refusal.state.compilation_id != expected_state.compilation_id
+        or layout_ids(refusal.state.field_layouts)
+        != layout_ids(expected_state.field_layouts)
+        or len(refusal.state.fields) != 2
+        or any(
+            not same_bytes(actual, expected)
+            for actual, expected in zip(
+                refusal.state.fields, expected_state.fields, strict=True
+            )
+        )
+        or layout_ids(refusal.manifest.auxiliary_layouts)
+        != layout_ids(expected_manifest.auxiliary_layouts)
+        or layout_ids(refusal.manifest.integrator_layouts)
+        != layout_ids(expected_manifest.integrator_layouts)
+        or layout_ids(refusal.manifest.material_layouts)
+        != layout_ids(expected_manifest.material_layouts)
+    ):
+        return False
+    expected_auxiliary = dict(expected_manifest.auxiliary_state)
+    refused_auxiliary = dict(refusal.manifest.auxiliary_state)
+    expected_integrators = dict(expected_manifest.integrator_state)
+    refused_integrators = dict(refusal.manifest.integrator_state)
+    if (
+        expected_auxiliary.keys() != refused_auxiliary.keys()
+        or expected_integrators.keys() != refused_integrators.keys()
+        or any(
+            not same_bytes(refused_auxiliary[name], expected_auxiliary[name])
+            for name in expected_auxiliary
+        )
+        or any(
+            not same_bytes(
+                jax.random.key_data(refused_integrators[name]),
+                jax.random.key_data(expected_integrators[name]),
+            )
+            if name == rng_name
+            else not same_bytes(refused_integrators[name], expected_integrators[name])
+            for name in expected_integrators
+        )
+    ):
+        return False
+    expected_materials = expected_state.materials
+    refused_materials = refusal.state.materials
+    if expected_materials is None or refused_materials is None:
+        return expected_materials is refused_materials
+    site = phx.equations.MaterialSiteId("steel:integration-site:0")
+    try:
+        expected_material = expected_materials.state(site)
+        refused_material = refused_materials.state(site)
+    except KeyError:
+        return False
+    return (
+        expected_material.model_id == refused_material.model_id
+        and expected_material.state_version == refused_material.state_version
+        and same_bytes(expected_material.committed, refused_material.committed)
+        and same_bytes(expected_material.trial, refused_material.trial)
+    )
 
 
 def _launch_ranks(
@@ -5519,6 +6611,160 @@ def _qualify_profile(
     reader = _launch_ranks("read", archive_root, environment, profile_key)
     serial_reference = _launch_serial_reference(archive_root, environment, profile_key)
     coarsened = _launch_ranks("coarsen", archive_root, environment, profile_key)
+    writer_by_rank, reader_by_rank = _verify_cold_rank_roots(
+        profile_key, writer, reader, coarsened, serial_reference
+    )
+    adaptations = _verify_cold_adaptation_parity(profile_key, writer, reader)
+    _verify_restored_owner_state(profile_key, source_id, writer_by_rank, reader_by_rank)
+    source_owned, target_owned, p0 = _verify_periodic_content_balance(
+        profile_key, writer, reader
+    )
+    source_integral, continued_integral, exact_lattice_measure = (
+        _verify_cold_quotient_measure(profile_key, writer, reader)
+    )
+    return {
+        "status": "passed",
+        "profile": profile_name,
+        "profile_key": profile_key,
+        "source": {
+            "source_id": source_id,
+            "source_revision": writer[0]["source_revision"],
+            "requested_size": requested_size,
+            "periodic_cell_basis": _CELL_BASIS.tolist(),
+            "fractional_point_ids": _INPUT_POINT_IDS.tolist(),
+            "fractional_points": _INPUT_FRACTIONAL_POINTS.tolist(),
+            "point_owner_ranks": _INPUT_POINT_OWNERS.tolist(),
+            "source_graph_target_shares": list(source_graph_shares),
+            "source_topology_id": writer[0]["source_topology_id"],
+            "source_geometry_id": writer[0]["source_geometry_id"],
+            "source_manifest_id": writer[0]["source_manifest_id"],
+            "specification_id": writer[0]["specification_id"],
+            "adaptation_specification_id": writer[0]["adaptation_specification_id"],
+            "adapted_topology_id": writer[0]["adapted_topology_id"],
+            "adapted_geometry_id": writer[0]["adapted_geometry_id"],
+            "adaptive_result_id": writer[0]["adaptive_result_id"],
+            "source_content_integral": writer[0]["source_content_integral"],
+            "source_content_absolute_integral": writer[0][
+                "source_content_absolute_integral"
+            ],
+            "source_content_rounding_bound": writer[0]["source_content_rounding_bound"],
+            "source_content_minimum_by_rank": writer[0]["source_content_minimum_by_rank"],
+            "source_content_maximum_by_rank": writer[0]["source_content_maximum_by_rank"],
+            "source_graph_plan_id": writer[0]["source_graph_plan_id"],
+            "target_graph_plan_id": writer[0]["target_graph_plan_id"],
+        },
+        "producer_processes_exited_before_reader": True,
+        "fresh_processes": True,
+        "archive_bytes_by_rank": list(archive_bytes),
+        "physical_cone_continuation_by_rank": [
+            reader_by_rank[rank]["cone_continuation"] for rank in range(3)
+        ],
+        "physical_cone_archive_bytes_by_rank": [
+            writer_by_rank[rank]["cone_archive_bytes"] for rank in range(3)
+        ],
+        "physical_cone_writer_manifest_ids_by_rank": [
+            writer_by_rank[rank]["cone_restart_manifest_id"] for rank in range(3)
+        ],
+        **_cold_rank_root_records(writer_by_rank, reader_by_rank),
+        "periodic_p0_content_oracle": {
+            "field": "content",
+            "field_layout_id": reader[0]["target_field_layout_ids"][1],
+            "analytic_field": "sin(2*pi*(xi_0+2*xi_1))",
+            "transfer_semantics": "conservative_cell_average",
+            "source_owner_reduced_integral": p0.source_integral,
+            "target_owner_reduced_integral": p0.target_integral,
+            "source_absolute_cell_content_sum": p0.source_absolute_integral,
+            "target_absolute_cell_content_sum": p0.target_absolute_integral,
+            "source_integral_rounding_bound": p0.source_rounding_bound,
+            "target_integral_rounding_bound": p0.target_rounding_bound,
+            "summed_absolute_content_rounding_bound": p0.summed_rounding_bound,
+            "source_minimum_by_rank": p0.source_minima,
+            "source_maximum_by_rank": p0.source_maxima,
+            "target_minimum_by_rank": p0.target_minima,
+            "target_maximum_by_rank": p0.target_maxima,
+            "transfer_id": reader[0]["p0_field_transfer_id"],
+            "conservation_evidence_id": reader[0]["p0_conservation_evidence_id"],
+            "transfer_source_integral": reader[0]["p0_transfer_source_integral"],
+            "transfer_target_integral": reader[0]["p0_transfer_target_integral"],
+            "conservation_defect": p0.transfer_defect,
+            "conservation_bound": p0.transfer_bound,
+        },
+        "producer": writer,
+        "reader": reader,
+        "coarsening_reader": coarsened,
+        "serial_coarsening_reference": serial_reference,
+        **_periodic_adaptation_records(*adaptations),
+        **_cold_lineage_placement_records(
+            writer_by_rank, reader_by_rank, reader, source_owned, target_owned
+        ),
+        "scientific_oracles": {
+            "source_integral": source_integral,
+            "continued_integral": continued_integral,
+            "independent_periodic_quotient_measure": exact_lattice_measure,
+            "positive_state_minimum": reader[0]["field_minimum"],
+            "accepted_time": reader[0]["accepted_time"],
+            "accepted_step": reader[0]["accepted_step"],
+            "source_state_ids": [
+                writer_by_rank[rank]["source_state_id"] for rank in range(3)
+            ],
+            "restored_state_ids": [
+                reader_by_rank[rank]["restored_state_id"] for rank in range(3)
+            ],
+            "state_transfer_max_errors": [
+                reader_by_rank[rank]["state_transfer_max_error"] for rank in range(3)
+            ],
+            "fe_normalized_residual": reader[0]["fe_normalized_residual"],
+            "signed_p0_source_integral": p0.source_integral,
+            "signed_p0_target_integral": p0.target_integral,
+            "signed_p0_integral_defect": p0.transfer_defect,
+            "signed_p0_integral_rounding_bound": p0.summed_rounding_bound,
+        },
+        "collective_oracles": {
+            "stale_migration_refused_without_partial_commit": True,
+            "one_rank_restart_layout_refusal_without_partial_commit": True,
+            "saved_source_reused_after_both_refusals": True,
+            "history_clock_integrator_rng_material_rebound": True,
+            "target_rebind_published": True,
+            "next_compiled_fe_solve_accepted": True,
+            "stale_graph_migration_refusal_diagnostics_by_rank": [
+                reader_by_rank[rank]["stale_migration_refusal_diagnostics"]
+                for rank in range(3)
+            ],
+            "invalid_bank_refusal_diagnostics_by_rank": [
+                reader_by_rank[rank]["invalid_bank_refusal_diagnostics"]
+                for rank in range(3)
+            ],
+            "rollback_evidence_by_rank": [
+                {
+                    "stale_refusal": reader_by_rank[rank][
+                        "stale_migration_collectively_refused"
+                    ],
+                    "invalid_bank_refusal": reader_by_rank[rank][
+                        "invalid_bank_collectively_refused"
+                    ],
+                    "source_reused": reader_by_rank[rank]["source_reused_after_refusal"],
+                }
+                for rank in range(3)
+            ],
+        },
+        "tolerances": {
+            "quotient_measure_absolute": 1.0e-10,
+            "fe_normalized_residual": 2.0e-9,
+            "source_and_target_integral_relative": 2.0e-9,
+            "owner_local_state_transfer_absolute": 2.0e-9,
+            "p0_owner_reduced_integral_rounding": p0.summed_rounding_bound,
+            "p0_transaction_conservation_bound": p0.transfer_bound,
+        },
+    }
+
+
+def _verify_cold_rank_roots(
+    profile_key: str,
+    writer: list[dict[str, Any]],
+    reader: list[dict[str, Any]],
+    coarsened: list[dict[str, Any]],
+    serial_reference: dict[str, Any],
+) -> tuple[dict[int, dict[str, Any]], dict[int, dict[str, Any]]]:
     if set(record["pid"] for record in reader).intersection(
         record["pid"] for record in coarsened
     ):
@@ -5564,7 +6810,16 @@ def _qualify_profile(
                 raise RuntimeError(
                     f"{profile_key} {stage} ranks disagree on typed request root {field}."
                 )
+    return writer_by_rank, reader_by_rank
 
+
+def _verify_cold_adaptation_parity(
+    profile_key: str,
+    writer: list[dict[str, Any]],
+    reader: list[dict[str, Any]],
+) -> tuple[
+    list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]
+]:
     def require_adaptation_records(
         records: list[dict[str, Any]],
         stage: str,
@@ -5647,6 +6902,20 @@ def _qualify_profile(
                 raise RuntimeError(
                     f"{profile_key} fresh reader changed the {stage} constant-transfer oracle."
                 )
+    return (
+        writer_adaptation,
+        reader_adaptation,
+        writer_pre_graph_adaptation,
+        reader_pre_graph_adaptation,
+    )
+
+
+def _verify_restored_owner_state(
+    profile_key: str,
+    source_id: str,
+    writer_by_rank: dict[int, dict[str, Any]],
+    reader_by_rank: dict[int, dict[str, Any]],
+) -> None:
     for rank in range(3):
         written = writer_by_rank[rank]
         restored = reader_by_rank[rank]
@@ -5733,6 +7002,29 @@ def _qualify_profile(
             raise RuntimeError(
                 f"{profile_key} rank {rank} lacks complete migration or next-solve evidence."
             )
+
+
+class _PeriodicContentBalance(NamedTuple):
+    source_integral: float
+    source_absolute_integral: float
+    source_rounding_bound: float
+    source_minima: list[float | None]
+    source_maxima: list[float | None]
+    target_integral: float
+    target_absolute_integral: float
+    target_rounding_bound: float
+    target_minima: list[float | None]
+    target_maxima: list[float | None]
+    summed_rounding_bound: float
+    transfer_defect: float
+    transfer_bound: float
+
+
+def _verify_periodic_content_balance(
+    profile_key: str,
+    writer: list[dict[str, Any]],
+    reader: list[dict[str, Any]],
+) -> tuple[np.ndarray, np.ndarray, _PeriodicContentBalance]:
     source_owned = np.asarray(writer[0]["source_owned_cell_counts"], dtype=np.int64)
     target_owned = np.asarray(reader[0]["target_owned_cell_counts"], dtype=np.int64)
     if (
@@ -5823,6 +7115,32 @@ def _qualify_profile(
         raise RuntimeError(
             f"{profile_key} conservative signed periodic P0 content failed its owner-reduced rounding oracle."
         )
+    return (
+        source_owned,
+        target_owned,
+        _PeriodicContentBalance(
+            source_integral=source_content_integral,
+            source_absolute_integral=source_content_absolute_integral,
+            source_rounding_bound=source_content_rounding_bound,
+            source_minima=source_content_minima,
+            source_maxima=source_content_maxima,
+            target_integral=target_content_integral,
+            target_absolute_integral=target_content_absolute_integral,
+            target_rounding_bound=target_content_rounding_bound,
+            target_minima=target_content_minima,
+            target_maxima=target_content_maxima,
+            summed_rounding_bound=p0_summed_absolute_rounding_bound,
+            transfer_defect=p0_transfer_defect,
+            transfer_bound=p0_transfer_bound,
+        ),
+    )
+
+
+def _verify_cold_quotient_measure(
+    profile_key: str,
+    writer: list[dict[str, Any]],
+    reader: list[dict[str, Any]],
+) -> tuple[float, float, float]:
     source_integral = float(writer[0]["source_integral"])
     continued_integral = float(reader[0]["continued_integral"])
     quotient_measure = float(reader[0]["domain_measure"])
@@ -5839,49 +7157,14 @@ def _qualify_profile(
         raise RuntimeError(
             f"{profile_key} failed its independent quotient-measure or solve-balance oracle."
         )
+    return source_integral, continued_integral, exact_lattice_measure
+
+
+def _cold_rank_root_records(
+    writer_by_rank: dict[int, dict[str, Any]],
+    reader_by_rank: dict[int, dict[str, Any]],
+) -> dict[str, Any]:
     return {
-        "status": "passed",
-        "profile": profile_name,
-        "profile_key": profile_key,
-        "source": {
-            "source_id": source_id,
-            "source_revision": writer[0]["source_revision"],
-            "requested_size": requested_size,
-            "periodic_cell_basis": _CELL_BASIS.tolist(),
-            "fractional_point_ids": _INPUT_POINT_IDS.tolist(),
-            "fractional_points": _INPUT_FRACTIONAL_POINTS.tolist(),
-            "point_owner_ranks": _INPUT_POINT_OWNERS.tolist(),
-            "source_graph_target_shares": list(source_graph_shares),
-            "source_topology_id": writer[0]["source_topology_id"],
-            "source_geometry_id": writer[0]["source_geometry_id"],
-            "source_manifest_id": writer[0]["source_manifest_id"],
-            "specification_id": writer[0]["specification_id"],
-            "adaptation_specification_id": writer[0]["adaptation_specification_id"],
-            "adapted_topology_id": writer[0]["adapted_topology_id"],
-            "adapted_geometry_id": writer[0]["adapted_geometry_id"],
-            "adaptive_result_id": writer[0]["adaptive_result_id"],
-            "source_content_integral": writer[0]["source_content_integral"],
-            "source_content_absolute_integral": writer[0][
-                "source_content_absolute_integral"
-            ],
-            "source_content_rounding_bound": writer[0]["source_content_rounding_bound"],
-            "source_content_minimum_by_rank": writer[0]["source_content_minimum_by_rank"],
-            "source_content_maximum_by_rank": writer[0]["source_content_maximum_by_rank"],
-            "source_graph_plan_id": writer[0]["source_graph_plan_id"],
-            "target_graph_plan_id": writer[0]["target_graph_plan_id"],
-        },
-        "producer_processes_exited_before_reader": True,
-        "fresh_processes": True,
-        "archive_bytes_by_rank": list(archive_bytes),
-        "physical_cone_continuation_by_rank": [
-            reader_by_rank[rank]["cone_continuation"] for rank in range(3)
-        ],
-        "physical_cone_archive_bytes_by_rank": [
-            writer_by_rank[rank]["cone_archive_bytes"] for rank in range(3)
-        ],
-        "physical_cone_writer_manifest_ids_by_rank": [
-            writer_by_rank[rank]["cone_restart_manifest_id"] for rank in range(3)
-        ],
         "typed_request_roots": {
             "specification_ids_by_writer_rank": [
                 writer_by_rank[rank]["specification_id"] for rank in range(3)
@@ -5960,33 +7243,16 @@ def _qualify_profile(
                 reader_by_rank[rank]["target_identity_plan_ids"] for rank in range(3)
             ],
         },
-        "periodic_p0_content_oracle": {
-            "field": "content",
-            "field_layout_id": reader[0]["target_field_layout_ids"][1],
-            "analytic_field": "sin(2*pi*(xi_0+2*xi_1))",
-            "transfer_semantics": "conservative_cell_average",
-            "source_owner_reduced_integral": source_content_integral,
-            "target_owner_reduced_integral": target_content_integral,
-            "source_absolute_cell_content_sum": source_content_absolute_integral,
-            "target_absolute_cell_content_sum": target_content_absolute_integral,
-            "source_integral_rounding_bound": source_content_rounding_bound,
-            "target_integral_rounding_bound": target_content_rounding_bound,
-            "summed_absolute_content_rounding_bound": p0_summed_absolute_rounding_bound,
-            "source_minimum_by_rank": source_content_minima,
-            "source_maximum_by_rank": source_content_maxima,
-            "target_minimum_by_rank": target_content_minima,
-            "target_maximum_by_rank": target_content_maxima,
-            "transfer_id": reader[0]["p0_field_transfer_id"],
-            "conservation_evidence_id": reader[0]["p0_conservation_evidence_id"],
-            "transfer_source_integral": reader[0]["p0_transfer_source_integral"],
-            "transfer_target_integral": reader[0]["p0_transfer_target_integral"],
-            "conservation_defect": p0_transfer_defect,
-            "conservation_bound": p0_transfer_bound,
-        },
-        "producer": writer,
-        "reader": reader,
-        "coarsening_reader": coarsened,
-        "serial_coarsening_reference": serial_reference,
+    }
+
+
+def _periodic_adaptation_records(
+    writer_adaptation: list[dict[str, Any]],
+    reader_adaptation: list[dict[str, Any]],
+    writer_pre_graph_adaptation: list[dict[str, Any]],
+    reader_pre_graph_adaptation: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
         "periodic_adaptation_transfer": {
             "producer": writer_adaptation,
             "fresh_reader": reader_adaptation,
@@ -6027,6 +7293,17 @@ def _qualify_profile(
                 "global_shared_representative_winding_count"
             ],
         },
+    }
+
+
+def _cold_lineage_placement_records(
+    writer_by_rank: dict[int, dict[str, Any]],
+    reader_by_rank: dict[int, dict[str, Any]],
+    reader: list[dict[str, Any]],
+    source_owned: np.ndarray,
+    target_owned: np.ndarray,
+) -> dict[str, Any]:
+    return {
         "adaptive_result_identity": {
             "pre_graph_result_ids_by_writer_rank": [
                 writer_by_rank[rank]["pre_graph_adaptive_result_id"] for rank in range(3)
@@ -6067,64 +7344,6 @@ def _qualify_profile(
             "migration_evidence_ids_by_rank": [
                 reader_by_rank[rank]["graph_migration_evidence_id"] for rank in range(3)
             ],
-        },
-        "scientific_oracles": {
-            "source_integral": source_integral,
-            "continued_integral": continued_integral,
-            "independent_periodic_quotient_measure": exact_lattice_measure,
-            "positive_state_minimum": reader[0]["field_minimum"],
-            "accepted_time": reader[0]["accepted_time"],
-            "accepted_step": reader[0]["accepted_step"],
-            "source_state_ids": [
-                writer_by_rank[rank]["source_state_id"] for rank in range(3)
-            ],
-            "restored_state_ids": [
-                reader_by_rank[rank]["restored_state_id"] for rank in range(3)
-            ],
-            "state_transfer_max_errors": [
-                reader_by_rank[rank]["state_transfer_max_error"] for rank in range(3)
-            ],
-            "fe_normalized_residual": reader[0]["fe_normalized_residual"],
-            "signed_p0_source_integral": source_content_integral,
-            "signed_p0_target_integral": target_content_integral,
-            "signed_p0_integral_defect": p0_transfer_defect,
-            "signed_p0_integral_rounding_bound": p0_summed_absolute_rounding_bound,
-        },
-        "collective_oracles": {
-            "stale_migration_refused_without_partial_commit": True,
-            "one_rank_restart_layout_refusal_without_partial_commit": True,
-            "saved_source_reused_after_both_refusals": True,
-            "history_clock_integrator_rng_material_rebound": True,
-            "target_rebind_published": True,
-            "next_compiled_fe_solve_accepted": True,
-            "stale_graph_migration_refusal_diagnostics_by_rank": [
-                reader_by_rank[rank]["stale_migration_refusal_diagnostics"]
-                for rank in range(3)
-            ],
-            "invalid_bank_refusal_diagnostics_by_rank": [
-                reader_by_rank[rank]["invalid_bank_refusal_diagnostics"]
-                for rank in range(3)
-            ],
-            "rollback_evidence_by_rank": [
-                {
-                    "stale_refusal": reader_by_rank[rank][
-                        "stale_migration_collectively_refused"
-                    ],
-                    "invalid_bank_refusal": reader_by_rank[rank][
-                        "invalid_bank_collectively_refused"
-                    ],
-                    "source_reused": reader_by_rank[rank]["source_reused_after_refusal"],
-                }
-                for rank in range(3)
-            ],
-        },
-        "tolerances": {
-            "quotient_measure_absolute": 1.0e-10,
-            "fe_normalized_residual": 2.0e-9,
-            "source_and_target_integral_relative": 2.0e-9,
-            "owner_local_state_transfer_absolute": 2.0e-9,
-            "p0_owner_reduced_integral_rounding": p0_summed_absolute_rounding_bound,
-            "p0_transaction_conservation_bound": p0_transfer_bound,
         },
     }
 

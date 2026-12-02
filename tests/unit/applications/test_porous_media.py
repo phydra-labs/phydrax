@@ -59,7 +59,7 @@ def _exterior(discretization: Any) -> Any:
     return np.flatnonzero(np.asarray(discretization.neighbor_cells) < 0)
 
 
-def test_porous_media_scenario_1() -> None:
+def test_mimetic_diffusion_continuity_residual_matches_flux() -> None:
     discretization = _geometry()
     diffusion = HybridMimeticDiffusion(discretization)
     gradient = jnp.asarray([1.0, -2.0, 0.5])
@@ -76,6 +76,9 @@ def test_porous_media_scenario_1() -> None:
         diffusion.continuity_residual(local)[interior], 0.0, atol=2.0e-14
     )
     np.testing.assert_allclose(jnp.sum(local, axis=1), 0.0, atol=2.0e-14)
+
+
+def test_hybrid_mimetic_diffusion_operator_matches_discrete_solution() -> None:
     discretization = _geometry()
     diffusion = HybridMimeticDiffusion(discretization)
     gradient = jnp.asarray([0.3, -0.5, 0.9])
@@ -106,6 +109,9 @@ def test_porous_media_scenario_1() -> None:
     np.testing.assert_allclose(
         default_result.value[expected_cells.size :], expected_faces, rtol=0.0, atol=1.0e-8
     )
+
+
+def test_hydrostatic_porous_media_flux_and_well_step_balance() -> None:
     plan, pressure, face_pressure = _hydrostatic_plan()
     previous = plan.initialize(pressure, face_pressure)
     flux = plan.fluxes(previous.pressure_Pa, previous.face_pressure_Pa)

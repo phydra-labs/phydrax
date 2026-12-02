@@ -1155,62 +1155,15 @@ def _tet_mesh_periodic_state_payload(
     )
 
 
-def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodicPayload:
-    if not isinstance(edit, TetMeshPeriodicEdit):
-        raise TypeError("periodic must be a TetMeshPeriodicEdit.")
-    if not isinstance(edit.target_identity_map, TetMeshPeriodicIdentityMap):
-        raise TypeError("target_identity_map must be a TetMeshPeriodicIdentityMap.")
-    target_identity, identity_keepalive = _periodic_identity_view(
-        edit.target_identity_map
-    )
-    target_cell_map = edit.target_identity_map.entity_maps[3]
-    target_cell_quotient_ids = np.asarray(
-        target_cell_map.quotient_entity_ids, dtype=np.uint64
-    )
-    target_cell_id_rows = {
-        int(identifier): row
-        for row, identifier in enumerate(target_cell_quotient_ids.tolist())
-    }
-    removed_orbits_raw = np.asarray(edit.removed_periodic_orbit_ids)
-    if removed_orbits_raw.ndim != 1:
-        raise TypeError("removed_periodic_orbit_ids must be a one-dimensional bank.")
-    removed_orbits = _require_tet_mesh_global_ids(
-        removed_orbits_raw, removed_orbits_raw.size, "removed_periodic_orbit_ids"
-    )
-    removed_cells_raw = np.asarray(edit.removed_quotient_cell_ids)
-    if removed_cells_raw.ndim != 1:
-        raise TypeError("removed_quotient_cell_ids must be a one-dimensional bank.")
-    removed_cells = _require_tet_mesh_global_ids(
-        removed_cells_raw, removed_cells_raw.size, "removed_quotient_cell_ids"
-    )
-    if not isinstance(edit.periodic_members, tuple):
-        raise TypeError("periodic_members must be a tuple of exact member records.")
-    members = edit.periodic_members
-    member_descriptors = (_TetPeriodicVertexMember * len(members))()
-    member_keepalive: list[object] = []
-    for row, member in enumerate(members):
-        if not isinstance(member, TetMeshPeriodicMember):
-            raise TypeError(
-                "periodic_members must contain TetMeshPeriodicMember records."
-            )
-        member_descriptors[row].vertex_id = _tet_mesh_uint64(
-            member.vertex_id, "periodic member vertex ID"
-        )
-        member_winding = _periodic_integer_bank(
-            member.winding, "periodic member winding", np.dtype(np.int64), (3,)
-        )
-        member_isometry = _periodic_float_bank(
-            member.representative_to_member, "periodic member isometry", (3, 4)
-        )
-        for index, value in enumerate(member_winding.tolist()):
-            member_descriptors[row].winding[index] = int(value)
-        for index, value in enumerate(member_isometry.reshape(-1).tolist()):
-            member_descriptors[row].representative_to_member[index] = float(value)
-        member_keepalive.extend((member_winding, member_isometry))
-
-    if not isinstance(edit.replacement_periodic_orbits, tuple):
+def _replacement_periodic_orbit_payload(
+    replacement_orbits: tuple[TetMeshPeriodicOrbit, ...],
+    /,
+) -> tuple[
+    ctypes.Array[_TetPeriodicOrbit], ctypes.Array[_TetPeriodicVertexMember], list[object]
+]:
+    """Pack replacement orbits and the member ranges they own."""
+    if not isinstance(replacement_orbits, tuple):
         raise TypeError("replacement_periodic_orbits must be a tuple.")
-    replacement_orbits = edit.replacement_periodic_orbits
     replacement_orbit_descriptors = (_TetPeriodicOrbit * len(replacement_orbits))()
     replacement_orbit_members: list[TetMeshPeriodicMember] = []
     replacement_orbit_ids: set[int] = set()
@@ -1274,10 +1227,23 @@ def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodi
                 value
             )
         replacement_member_keepalive.extend((member_winding, member_isometry))
+    return (
+        replacement_orbit_descriptors,
+        replacement_member_descriptors,
+        replacement_member_keepalive,
+    )
 
-    if not isinstance(edit.replacement_quotient_cells, tuple):
+
+def _replacement_periodic_cell_payload(
+    replacement_cells: tuple[TetMeshPeriodicQuotientCell, ...],
+    target_cell_map: TetMeshPeriodicEntityOrbitMap,
+    target_cell_id_rows: dict[int, int],
+    member_keepalive: list[object],
+    /,
+) -> tuple[ctypes.Array[_TetPeriodicQuotientCell], np.ndarray]:
+    """Bind replacement cell descriptors to exact target lifted ancestry."""
+    if not isinstance(replacement_cells, tuple):
         raise TypeError("replacement_quotient_cells must be a tuple.")
-    replacement_cells = edit.replacement_quotient_cells
     replacement_cell_descriptors = (_TetPeriodicQuotientCell * len(replacement_cells))()
     replacement_lifted_ids: list[int] = []
     seen_replacement_lifted: set[int] = set()
@@ -1352,26 +1318,99 @@ def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodi
         replacement_lifted_ids, dtype=np.uint64
     )
     replacement_lifted_bank.setflags(write=False)
+    return replacement_cell_descriptors, replacement_lifted_bank
+
+
+def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodicPayload:
+    if not isinstance(edit, TetMeshPeriodicEdit):
+        raise TypeError("periodic must be a TetMeshPeriodicEdit.")
+    if not isinstance(edit.target_identity_map, TetMeshPeriodicIdentityMap):
+        raise TypeError("target_identity_map must be a TetMeshPeriodicIdentityMap.")
+    target_identity, identity_keepalive = _periodic_identity_view(
+        edit.target_identity_map
+    )
+    target_cell_map = edit.target_identity_map.entity_maps[3]
+    target_cell_quotient_ids = np.asarray(
+        target_cell_map.quotient_entity_ids, dtype=np.uint64
+    )
+    target_cell_id_rows = {
+        int(identifier): row
+        for row, identifier in enumerate(target_cell_quotient_ids.tolist())
+    }
+    removed_orbits_raw = np.asarray(edit.removed_periodic_orbit_ids)
+    if removed_orbits_raw.ndim != 1:
+        raise TypeError("removed_periodic_orbit_ids must be a one-dimensional bank.")
+    removed_orbits = _require_tet_mesh_global_ids(
+        removed_orbits_raw, removed_orbits_raw.size, "removed_periodic_orbit_ids"
+    )
+    removed_cells_raw = np.asarray(edit.removed_quotient_cell_ids)
+    if removed_cells_raw.ndim != 1:
+        raise TypeError("removed_quotient_cell_ids must be a one-dimensional bank.")
+    removed_cells = _require_tet_mesh_global_ids(
+        removed_cells_raw, removed_cells_raw.size, "removed_quotient_cell_ids"
+    )
+    if not isinstance(edit.periodic_members, tuple):
+        raise TypeError("periodic_members must be a tuple of exact member records.")
+    members = edit.periodic_members
+    member_descriptors = (_TetPeriodicVertexMember * len(members))()
+    member_keepalive: list[object] = []
+    for row, member in enumerate(members):
+        if not isinstance(member, TetMeshPeriodicMember):
+            raise TypeError(
+                "periodic_members must contain TetMeshPeriodicMember records."
+            )
+        member_descriptors[row].vertex_id = _tet_mesh_uint64(
+            member.vertex_id, "periodic member vertex ID"
+        )
+        member_winding = _periodic_integer_bank(
+            member.winding, "periodic member winding", np.dtype(np.int64), (3,)
+        )
+        member_isometry = _periodic_float_bank(
+            member.representative_to_member, "periodic member isometry", (3, 4)
+        )
+        for index, value in enumerate(member_winding.tolist()):
+            member_descriptors[row].winding[index] = int(value)
+        for index, value in enumerate(member_isometry.reshape(-1).tolist()):
+            member_descriptors[row].representative_to_member[index] = float(value)
+        member_keepalive.extend((member_winding, member_isometry))
+
+    (
+        replacement_orbit_descriptors,
+        replacement_member_descriptors,
+        replacement_member_keepalive,
+    ) = _replacement_periodic_orbit_payload(edit.replacement_periodic_orbits)
+    replacement_cell_descriptors, replacement_lifted_bank = (
+        _replacement_periodic_cell_payload(
+            edit.replacement_quotient_cells,
+            target_cell_map,
+            target_cell_id_rows,
+            member_keepalive,
+        )
+    )
     view = _TetPeriodicEditView()
     view.periodic_member_count = len(members)
     view.periodic_members = ctypes.cast(member_descriptors, _P) if members else None
     view.removed_periodic_orbit_count = removed_orbits.size
     view.removed_periodic_orbit_ids = _tet_mesh_pointer(removed_orbits)
-    view.replacement_periodic_orbit_count = len(replacement_orbits)
+    view.replacement_periodic_orbit_count = len(replacement_orbit_descriptors)
     view.replacement_periodic_orbits = (
-        ctypes.cast(replacement_orbit_descriptors, _P) if replacement_orbits else None
+        ctypes.cast(replacement_orbit_descriptors, _P)
+        if replacement_orbit_descriptors
+        else None
     )
-    view.replacement_periodic_member_count = len(replacement_orbit_members)
+    view.replacement_periodic_member_count = len(replacement_member_descriptors)
     view.replacement_periodic_members = (
         ctypes.cast(replacement_member_descriptors, _P)
-        if replacement_orbit_members
+        if replacement_member_descriptors
         else None
     )
     view.removed_quotient_cell_count = removed_cells.size
     view.removed_quotient_cell_ids = _tet_mesh_pointer(removed_cells)
-    view.replacement_quotient_cell_count = len(replacement_cells)
+    view.replacement_quotient_cell_count = len(replacement_cell_descriptors)
     view.replacement_quotient_cells = (
-        ctypes.cast(replacement_cell_descriptors, _P) if replacement_cells else None
+        ctypes.cast(replacement_cell_descriptors, _P)
+        if replacement_cell_descriptors
+        else None
     )
     view.replacement_quotient_lifted_count = replacement_lifted_bank.size
     view.replacement_quotient_lifted_cell_ids = _tet_mesh_pointer(replacement_lifted_bank)
@@ -1394,12 +1433,7 @@ def _tet_mesh_periodic_edit_payload(edit: TetMeshPeriodicEdit, /) -> _TetPeriodi
     )
 
 
-def _periodic_snapshot_from_buffers(
-    identity_strings: tuple[str, str, str, str, str, str] | None,
-    orbit_descriptors: ctypes.Array[_TetPeriodicOrbit],
-    member_descriptors: ctypes.Array[_TetPeriodicVertexMember],
-    quotient_descriptors: ctypes.Array[_TetPeriodicQuotientCell],
-    quotient_lifted_ids: np.ndarray,
+def _periodic_entity_maps_from_buffers(
     entity_map_descriptors: ctypes.Array[_TetPeriodicEntityOrbitMap],
     entity_lifted_ids: np.ndarray,
     entity_quotient_ids: np.ndarray,
@@ -1409,44 +1443,8 @@ def _periodic_snapshot_from_buffers(
     entity_corner_permutations: np.ndarray,
     entity_representative_rows: np.ndarray,
     /,
-) -> TetMeshPeriodicSnapshot | None:
-    descriptor_banks = (
-        orbit_descriptors,
-        member_descriptors,
-        quotient_descriptors,
-        entity_map_descriptors,
-    )
-    array_banks = (
-        quotient_lifted_ids,
-        entity_lifted_ids,
-        entity_quotient_ids,
-        entity_lifted_to_quotient,
-        entity_orientation_signs,
-        entity_winding_shifts,
-        entity_corner_permutations,
-        entity_representative_rows,
-    )
-    if identity_strings is None:
-        if any(len(bank) for bank in descriptor_banks) or any(
-            bank.size for bank in array_banks
-        ):
-            raise MeshcoreError(
-                MeshcoreStatus.INTERNAL_ERROR,
-                "unbound periodic identity has nonempty snapshot banks",
-            )
-        return None
-    if len(identity_strings) != 6 or len(entity_map_descriptors) != 4:
-        raise MeshcoreError(
-            MeshcoreStatus.INTERNAL_ERROR, "invalid periodic identity map extent"
-        )
-    source_mesh_id = canonical_identifier(identity_strings[0], "source_mesh_id")
-    source_topology_id = canonical_identifier(identity_strings[1], "source_topology_id")
-    lifted_topology_id = canonical_identifier(identity_strings[2], "lifted_topology_id")
-    periodic_topology_id = canonical_identifier(
-        identity_strings[3], "periodic_topology_id"
-    )
-    cell_entity_set_id = canonical_identifier(identity_strings[4], "cell_entity_set_id")
-    edge_entity_set_id = canonical_identifier(identity_strings[5], "edge_entity_set_id")
+) -> tuple[TetMeshPeriodicEntityOrbitMap, ...]:
+    """Decode the four dimension-ordered maps and exhaust their flat banks."""
     entity_maps: list[TetMeshPeriodicEntityOrbitMap] = []
     lifted_cursor = quotient_cursor = winding_cursor = corner_cursor = (
         representative_cursor
@@ -1592,16 +1590,15 @@ def _periodic_snapshot_from_buffers(
         raise MeshcoreError(
             MeshcoreStatus.INTERNAL_ERROR, "periodic entity-map banks are not exhausted"
         )
-    identity_map = TetMeshPeriodicIdentityMap(
-        source_mesh_id,
-        source_topology_id,
-        lifted_topology_id,
-        periodic_topology_id,
-        cell_entity_set_id,
-        edge_entity_set_id,
-        tuple(entity_maps),
-    )
+    return tuple(entity_maps)
 
+
+def _periodic_vertex_orbits_from_buffers(
+    orbit_descriptors: ctypes.Array[_TetPeriodicOrbit],
+    member_descriptors: ctypes.Array[_TetPeriodicVertexMember],
+    /,
+) -> tuple[TetMeshPeriodicOrbit, ...]:
+    """Decode each vertex orbit and validate exclusive ownership of members."""
     members_seen = np.zeros((len(member_descriptors),), dtype=np.bool_)
     seen_vertex_ids: set[int] = set()
     orbits: list[TetMeshPeriodicOrbit] = []
@@ -1667,11 +1664,19 @@ def _periodic_snapshot_from_buffers(
         raise MeshcoreError(
             MeshcoreStatus.INTERNAL_ERROR, "periodic vertex orbit bank is not exhausted"
         )
+    return tuple(orbits)
 
+
+def _periodic_quotient_cells_from_buffers(
+    quotient_descriptors: ctypes.Array[_TetPeriodicQuotientCell],
+    quotient_lifted_ids: np.ndarray,
+    dim3_map: TetMeshPeriodicEntityOrbitMap,
+    /,
+) -> tuple[TetMeshPeriodicQuotientCell, ...]:
+    """Reconstruct cells and check full coverage of the dim-3 identity map."""
     quotient_seen = np.zeros((quotient_lifted_ids.size,), dtype=np.bool_)
     quotient_cells: list[TetMeshPeriodicQuotientCell] = []
     seen_qcell_ids: set[int] = set()
-    dim3_map = entity_maps[3]
     qrow_by_id = {
         int(identifier): row
         for row, identifier in enumerate(dim3_map.quotient_entity_ids.tolist())
@@ -1747,7 +1752,87 @@ def _periodic_snapshot_from_buffers(
             MeshcoreStatus.INTERNAL_ERROR,
             "periodic quotient cells do not cover the dim-3 entity map",
         )
-    return TetMeshPeriodicSnapshot(identity_map, tuple(orbits), tuple(quotient_cells))
+    return tuple(quotient_cells)
+
+
+def _periodic_snapshot_from_buffers(
+    identity_strings: tuple[str, str, str, str, str, str] | None,
+    orbit_descriptors: ctypes.Array[_TetPeriodicOrbit],
+    member_descriptors: ctypes.Array[_TetPeriodicVertexMember],
+    quotient_descriptors: ctypes.Array[_TetPeriodicQuotientCell],
+    quotient_lifted_ids: np.ndarray,
+    entity_map_descriptors: ctypes.Array[_TetPeriodicEntityOrbitMap],
+    entity_lifted_ids: np.ndarray,
+    entity_quotient_ids: np.ndarray,
+    entity_lifted_to_quotient: np.ndarray,
+    entity_orientation_signs: np.ndarray,
+    entity_winding_shifts: np.ndarray,
+    entity_corner_permutations: np.ndarray,
+    entity_representative_rows: np.ndarray,
+    /,
+) -> TetMeshPeriodicSnapshot | None:
+    descriptor_banks = (
+        orbit_descriptors,
+        member_descriptors,
+        quotient_descriptors,
+        entity_map_descriptors,
+    )
+    array_banks = (
+        quotient_lifted_ids,
+        entity_lifted_ids,
+        entity_quotient_ids,
+        entity_lifted_to_quotient,
+        entity_orientation_signs,
+        entity_winding_shifts,
+        entity_corner_permutations,
+        entity_representative_rows,
+    )
+    if identity_strings is None:
+        if any(len(bank) for bank in descriptor_banks) or any(
+            bank.size for bank in array_banks
+        ):
+            raise MeshcoreError(
+                MeshcoreStatus.INTERNAL_ERROR,
+                "unbound periodic identity has nonempty snapshot banks",
+            )
+        return None
+    if len(identity_strings) != 6 or len(entity_map_descriptors) != 4:
+        raise MeshcoreError(
+            MeshcoreStatus.INTERNAL_ERROR, "invalid periodic identity map extent"
+        )
+    source_mesh_id = canonical_identifier(identity_strings[0], "source_mesh_id")
+    source_topology_id = canonical_identifier(identity_strings[1], "source_topology_id")
+    lifted_topology_id = canonical_identifier(identity_strings[2], "lifted_topology_id")
+    periodic_topology_id = canonical_identifier(
+        identity_strings[3], "periodic_topology_id"
+    )
+    cell_entity_set_id = canonical_identifier(identity_strings[4], "cell_entity_set_id")
+    edge_entity_set_id = canonical_identifier(identity_strings[5], "edge_entity_set_id")
+    entity_maps = _periodic_entity_maps_from_buffers(
+        entity_map_descriptors,
+        entity_lifted_ids,
+        entity_quotient_ids,
+        entity_lifted_to_quotient,
+        entity_orientation_signs,
+        entity_winding_shifts,
+        entity_corner_permutations,
+        entity_representative_rows,
+    )
+    identity_map = TetMeshPeriodicIdentityMap(
+        source_mesh_id,
+        source_topology_id,
+        lifted_topology_id,
+        periodic_topology_id,
+        cell_entity_set_id,
+        edge_entity_set_id,
+        entity_maps,
+    )
+
+    orbits = _periodic_vertex_orbits_from_buffers(orbit_descriptors, member_descriptors)
+    quotient_cells = _periodic_quotient_cells_from_buffers(
+        quotient_descriptors, quotient_lifted_ids, entity_maps[3]
+    )
+    return TetMeshPeriodicSnapshot(identity_map, orbits, quotient_cells)
 
 
 register_signatures(
