@@ -736,30 +736,44 @@ def _run_amg_variant(
             converged = bool(result.successful)
             eq_mat_bytes = 0
         case "symmetric-jacobi":
-            resilient_policy = la.ResilientSolvePolicy(
-                base_policy,
-                equilibration=la.EquilibrationPolicy(
-                    "symmetric-jacobi",
-                    materialization=la.MaterializationPolicy(max_entries=1, max_bytes=8),
+            refinement_policy = la.LinearSolvePolicy(
+                la.IterativeRefinement(
+                    base_policy,
+                    equilibration=la.EquilibrationPolicy(
+                        "symmetric-jacobi",
+                        materialization=la.MaterializationPolicy(
+                            max_entries=1, max_bytes=8
+                        ),
+                    ),
+                    acceptance=la.RefinementAcceptancePolicy(
+                        dynamic_child_tolerance=False,
+                    ),
                 ),
-                refinement=la.RefinementPolicy(max_steps=0, tolerance=solve_tol),
+                tolerance=la.TolerancePolicy(
+                    relative=solve_tol.relative,
+                    absolute=solve_tol.absolute,
+                    max_steps=1,
+                ),
+                differentiation=la.DifferentiationPolicy("none"),
                 failure=la.FailurePolicy("status"),
             )
-            r_plan = la.plan_resilient_solve(system, resilient_policy)
-            eq_mat_bytes = r_plan.cost.materialization_bytes
+            r_plan = la.plan(system, refinement_policy)
+            eq_mat_bytes = r_plan.candidates[-1].additional_matrix_bytes
             r_prepared, setup_seconds = measure_synchronized(
-                lambda: la.prepare_resilient_solve(system, r_plan)
+                lambda: la.prepare(system, r_plan)
             )
-            pc_state = r_prepared.base_prepared.preconditioning_state
+            pc_state = r_prepared.state.child_prepared.preconditioning_state
             if pc_state is None or not isinstance(
                 pc_state.action, la.MultigridPreconditioner
             ):
                 raise RuntimeError("Expected MultigridPreconditioner state.")
             hierarchy = pc_state.action.hierarchy
             r_result, solve_seconds = measure_synchronized(
-                lambda: la.solve_resilient(r_prepared, rhs)
+                lambda: la.solve(r_prepared, rhs)
             )
-            pcg_iterations = int(r_result.diagnostics.base_iterations)
+            if r_result.refinement is None:
+                raise RuntimeError("Expected RefinementDiagnostics.")
+            pcg_iterations = int(r_result.refinement.child_iterations)
             final_rel_res = float(r_result.diagnostics.relative_residual)
             converged = bool(r_result.successful)
         case _ as unreachable:

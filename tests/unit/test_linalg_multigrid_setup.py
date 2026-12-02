@@ -999,37 +999,37 @@ def test_smoothed_aggregation_accepts_two_sided_scaled_sparse_without_materializ
     jitted_val = jax.jit(refresh_and_apply)(new_scale)
     assert jnp.allclose(jitted_val, eager_val, rtol=0.0, atol=1e-13)
 
-    # End-to-end symmetric-jacobi resilient PCG + SA-AMG without dense materialization.
+    # End-to-end symmetric-jacobi equilibrated PCG + SA-AMG without dense materialization.
     ill_scale = jnp.geomspace(1.0e-3, 1.0e3, size, dtype=jnp.float64)
     ill_op = la.assemble_sparse(
         la.TwoSidedScaledLinearOperator(sparse_op, ill_scale, congruence=True)
     )
-    resilient_policy = la.ResilientSolvePolicy(
-        la.LinearSolvePolicy(
-            la.PCG(),
-            preconditioning=la.PreconditioningPolicy(
-                _jacobi_smoothed_aggregation(minimum_coarse_size=12)
+    refinement_policy = la.LinearSolvePolicy(
+        la.IterativeRefinement(
+            la.LinearSolvePolicy(
+                la.PCG(),
+                preconditioning=la.PreconditioningPolicy(
+                    _jacobi_smoothed_aggregation(minimum_coarse_size=12)
+                ),
+                tolerance=la.TolerancePolicy(relative=1e-10, absolute=0.0, max_steps=100),
+                differentiation=la.DifferentiationPolicy("none"),
+                materialization=coarse_only_mat,
+                failure=la.FailurePolicy("status"),
             ),
-            tolerance=la.TolerancePolicy(relative=1e-10, absolute=0.0, max_steps=100),
-            differentiation=la.DifferentiationPolicy("none"),
-            materialization=coarse_only_mat,
-            failure=la.FailurePolicy("status"),
+            equilibration=la.EquilibrationPolicy(
+                "symmetric-jacobi",
+                materialization=la.MaterializationPolicy(max_entries=1, max_bytes=8),
+            ),
         ),
-        equilibration=la.EquilibrationPolicy(
-            "symmetric-jacobi",
-            materialization=la.MaterializationPolicy(max_entries=1, max_bytes=8),
-        ),
-        refinement=la.RefinementPolicy(
-            max_steps=2,
-            tolerance=la.TolerancePolicy(relative=1e-9, absolute=1e-12),
-        ),
+        tolerance=la.TolerancePolicy(relative=1e-9, absolute=1e-12, max_steps=3),
+        differentiation=la.DifferentiationPolicy("none"),
         failure=la.FailurePolicy("status"),
     )
-    resilient_plan = la.plan_resilient_solve(la.LinearSystem(ill_op), resilient_policy)
-    assert resilient_plan.cost.materialization_bytes == 0
-    resilient_result = la.solve_resilient(la.LinearSystem(ill_op), rhs, resilient_plan)
-    assert bool(resilient_result.successful)
-    assert float(resilient_result.diagnostics.relative_residual) < 1e-9
+    refinement_plan = la.plan(la.LinearSystem(ill_op), refinement_policy)
+    assert refinement_plan.candidates[-1].additional_matrix_bytes == 0
+    refinement_result = la.solve(la.LinearSystem(ill_op), rhs, policy=refinement_plan)
+    assert bool(refinement_result.successful)
+    assert float(refinement_result.diagnostics.relative_residual) < 1e-9
 
     # TwoSidedScaledLinearOperator wrapping opaque matrix-free operator is rejected.
     opaque = la.FunctionLinearOperator(

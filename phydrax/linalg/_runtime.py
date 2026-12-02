@@ -92,6 +92,7 @@ from ._problems import (
 )
 from ._rank import exact_spectrum_fixed_rank, singular_value_backward_error
 from ._rectangular_rank import RectangularRankCertificate
+from ._refinement import _DEFAULT_REFINEMENT_MAX_STEPS
 from ._results import (
     InitialGuessDiagnostics,
     LinearIterationMetrics,
@@ -103,6 +104,7 @@ from ._results import (
     LinearSolveResult,
     LinearSolveStatus,
     MinimumNormEvidence,
+    RefinementDiagnostics,
 )
 from ._spaces import (
     _coordinate_dtype,
@@ -124,6 +126,12 @@ from .backends._jax_dense import (
 from .backends._jax_sparse import HostSparseState
 from .backends._native_block_krylov import NativeBlockKrylovBackendOutput
 from .backends._native_krylov import _minimum_norm_lsmr, NativeKrylovBackendOutput
+from .backends._native_refinement import (
+    NativeRefinementBackendOutput,
+    NativeRefinementState,
+    NativeRefinementSymbolicState,
+    refinement_derivative_preconditioner,
+)
 from .backends._provider import AbstractLinearProvider, provider_for
 from .krylov._results import KrylovBreakdownStatus
 
@@ -191,7 +199,11 @@ def _template_for_plan(
 ) -> LinearSolveTemplate:
     provider = provider_for(selected_plan.backend)
     symbolic_state = provider.analyze(problem, selected_plan)
-    device_bindable = selected_plan.backend not in ("host-sparse", "lineax")
+    device_bindable = (
+        symbolic_state.device_bindable
+        if isinstance(symbolic_state, NativeRefinementSymbolicState)
+        else selected_plan.backend not in ("host-sparse", "lineax")
+    )
     rejection_reason = (
         None
         if device_bindable
@@ -409,6 +421,7 @@ def _bind_for_template(
             execution_problem,
             preparation_plan,
             preconditioner=action,
+            numeric_version=numeric_version,
         )
         if previous_state is None
         else provider.refresh(
@@ -417,6 +430,7 @@ def _bind_for_template(
             execution_problem,
             preparation_plan,
             preconditioner=action,
+            numeric_version=numeric_version,
         )
     )
     return PreparedLinearSolve(
@@ -480,10 +494,57 @@ def _preconditioner_provenance(
 
 
 def _precision_provenance(prepared: PreparedLinearSolve, /) -> dict[str, Any]:
+    state = prepared.state
+    if isinstance(state, NativeRefinementState):
+        observed = dict(state.precision_evidence.observed)
+        operator_dtype_name = state.coordinate_dtype
+        residual_role = observed.get("residual")
+        accum_role = observed.get("accumulation")
+        residual_dtype_name = (
+            residual_role if isinstance(residual_role, str) else state.coordinate_dtype
+        )
+        accumulation_dtype_name = (
+            accum_role if isinstance(accum_role, str) else state.coordinate_dtype
+        )
+        factorization_dtype = state.child_dtype if state.child_is_direct else None
+        child_precond_dtype = (
+            None
+            if state.child_prepared.preconditioning_state is None
+            else state.child_prepared.preconditioning_state.plan.compute_dtype
+        )
+        child_precision = state.child_prepared.plan.policy.precision
+        krylov_dtype = None if child_precision is None else child_precision.krylov_dtype
+        max_ref = (
+            _DEFAULT_REFINEMENT_MAX_STEPS - 1
+            if prepared.plan.policy.tolerance.max_steps is None
+            else max(0, prepared.plan.policy.tolerance.max_steps - 1)
+        )
+        requested_synth = MixedPrecisionPolicy(
+            operator_dtype=operator_dtype_name,
+            factorization_dtype=factorization_dtype,
+            preconditioner_dtype=child_precond_dtype,
+            krylov_dtype=krylov_dtype,
+            residual_dtype=residual_dtype_name,
+            accumulation_dtype=accumulation_dtype_name,
+            maximum_refinement_steps=max_ref,
+        )
+        evidence = LinearPrecisionEvidence(
+            operator_dtype=operator_dtype_name,
+            factorization_dtype=factorization_dtype,
+            preconditioner_dtype=child_precond_dtype,
+            krylov_dtype=krylov_dtype,
+            residual_dtype=residual_dtype_name,
+            accumulation_dtype=accumulation_dtype_name,
+            condition_limit=None,
+            maximum_refinement_steps=max_ref,
+        )
+        return {
+            "requested_precision": requested_synth,
+            "effective_precision": evidence,
+        }
     requested = prepared.plan.policy.precision
     if requested is None:
         return {}
-    state = prepared.state
     if isinstance(state, DenseMixedPrecisionLUState):
         operator_dtype = state.matrix.dtype
         factorization_dtype = state.factor.dtype.name
@@ -491,7 +552,7 @@ def _precision_provenance(prepared: PreparedLinearSolve, /) -> dict[str, Any]:
         condition_limit = state.condition_limit
         maximum_refinement_steps = state.maximum_refinement_steps
     elif isinstance(state, DenseLUState):
-        operator_dtype = state.matrix.dtype
+        operator_dtype = _coordinate_dtype(prepared.problem.operator.source)
         factorization_dtype = state.factor.dtype.name
         preconditioner_dtype = None
         condition_limit = None
@@ -520,6 +581,40 @@ def _precision_provenance(prepared: PreparedLinearSolve, /) -> dict[str, Any]:
         "requested_precision": requested,
         "effective_precision": evidence,
     }
+
+
+def _restore_refinement_diagnostics(
+    diagnostics: RefinementDiagnostics,
+    layout: _PackedRHSLayout,
+    /,
+) -> RefinementDiagnostics:
+    return RefinementDiagnostics(
+        initial_residual_norm=_restore_rhs_axes(
+            diagnostics.initial_residual_norm, layout
+        ),
+        backward_error=_restore_rhs_axes(diagnostics.backward_error, layout),
+        accepted_steps=_restore_rhs_axes(diagnostics.accepted_steps, layout),
+        rejected_steps=_restore_rhs_axes(diagnostics.rejected_steps, layout),
+        active_tier=_restore_rhs_axes(diagnostics.active_tier, layout),
+        escalations=_restore_rhs_axes(diagnostics.escalations, layout),
+        identity_substitutions=_restore_rhs_axes(
+            diagnostics.identity_substitutions, layout
+        ),
+        last_contraction_ratio=_restore_rhs_axes(
+            diagnostics.last_contraction_ratio, layout
+        ),
+        worst_contraction_ratio=_restore_rhs_axes(
+            diagnostics.worst_contraction_ratio, layout
+        ),
+        child_status=_restore_rhs_axes(diagnostics.child_status, layout),
+        child_iterations=_restore_rhs_axes(diagnostics.child_iterations, layout),
+        child_matvec_count=_restore_rhs_axes(diagnostics.child_matvec_count, layout),
+        equilibration_row_spread=diagnostics.equilibration_row_spread,
+        equilibration_column_spread=diagnostics.equilibration_column_spread,
+        condition_before=diagnostics.condition_before,
+        condition_after=diagnostics.condition_after,
+        precision_evidence=diagnostics.precision_evidence,
+    )
 
 
 def _execution_rhs_layout(
@@ -628,7 +723,7 @@ def _initial_linear_iteration(
     capabilities = provider.iteration_capabilities
     if (
         iteration.granularity == "inner-iteration"
-        and prepared.plan.backend == "native-krylov"
+        and prepared.plan.backend in ("native-krylov", "native-refinement")
         and canonical_rhs.shape[-1] != 1
     ):
         raise ValueError(
@@ -744,7 +839,10 @@ def solve(
         raise TypeError("Expected an AbstractLinearProblem or PreparedLinearSolve.")
     execute = (
         _compiled_solve_prepared
-        if provider_for(prepared.plan.backend).compiled_execution
+        if (
+            provider_for(prepared.plan.backend).compiled_execution
+            and prepared.template.device_bindable
+        )
         else _solve_prepared
     )
     return execute(prepared, rhs, rhs_layout, initial_guess, control, iteration)
@@ -768,9 +866,12 @@ def _solve_prepared(
             control.minimum_steps,
         )
     )
-    if has_runtime_overrides and prepared.plan.backend != "native-krylov":
+    if has_runtime_overrides and prepared.plan.backend not in (
+        "native-krylov",
+        "native-refinement",
+    ):
         raise ValueError(
-            "LinearSolveControl overrides require the native-krylov backend."
+            "LinearSolveControl overrides require the native-krylov or native-refinement backend."
         )
     if (
         control is not None
@@ -869,7 +970,14 @@ def _solve_prepared(
         iteration=iteration,
         iteration_state=iteration_state,
     )
-    if isinstance(backend, (NativeKrylovBackendOutput, NativeBlockKrylovBackendOutput)):
+    if isinstance(
+        backend,
+        (
+            NativeKrylovBackendOutput,
+            NativeBlockKrylovBackendOutput,
+            NativeRefinementBackendOutput,
+        ),
+    ):
         iteration_state = backend.iteration_state
 
     if (
@@ -1081,7 +1189,10 @@ def _solve_prepared(
     condition_out = _restore_rhs_axes(
         _rhs_broadcast(backend.condition_estimate, status.shape), layout
     )
-    if isinstance(backend, (DenseBackendOutput, CudssBackendOutput)):
+    if isinstance(
+        backend,
+        (DenseBackendOutput, CudssBackendOutput, NativeRefinementBackendOutput),
+    ):
         refinement_steps_out = _restore_rhs_axes(
             jnp.broadcast_to(backend.refinement_steps, status.shape),
             layout,
@@ -1094,6 +1205,7 @@ def _solve_prepared(
     if prepared.plan.backend in (
         "native-krylov",
         "native-block-krylov",
+        "native-refinement",
         "lineax",
     ):
         matvec_count = _rhs_broadcast(backend.matvec_count, status.shape)
@@ -1258,6 +1370,11 @@ def _solve_prepared(
             None
             if derivative_regular is None
             else _restore_rhs_axes(derivative_regular, layout)
+        ),
+        refinement=(
+            _restore_refinement_diagnostics(backend.refinement, layout)
+            if isinstance(backend, NativeRefinementBackendOutput)
+            else None
         ),
     )
 
@@ -2274,6 +2391,17 @@ def _solve_prepared_transformed(
             original.target,
             canonical_value,
         )
+    if (
+        prepared.plan.policy.differentiation.mode in ("mathematical", "rhs-only")
+        and provider.supports_implicit_differentiation
+    ):
+        canonical_value = _implicit_transformed_root_value(
+            prepared,
+            transformed_problem,
+            canonical_rhs,
+            canonical_value,
+            adjoint_mode=adjoint_mode,
+        )
     canonical_value, gauge_residual, nullity = _apply_nullspace_gauge(
         transformed_problem,
         canonical_value,
@@ -2345,11 +2473,37 @@ def _solve_prepared_transformed(
         int(LinearSolveStatus.NONFINITE_OUTPUT),
         status,
     )
+    if prepared.plan.policy.differentiation.mode in ("mathematical", "rhs-only"):
+        canonical_value = guard_derivative_validity(
+            canonical_value,
+            (status == int(LinearSolveStatus.SUCCESS))[..., None, :],
+            failure=prepared.plan.policy.failure.mode,
+            message=(
+                "A failed transformed linear solve has no valid mathematical "
+                "derivative; inspect status-mode diagnostics."
+            ),
+        )
     status_out = _restore_rhs_axes(status, layout)
     transformed_refinement_steps = (
         backend.refinement_steps
-        if isinstance(backend, (DenseBackendOutput, CudssBackendOutput))
+        if isinstance(
+            backend,
+            (DenseBackendOutput, CudssBackendOutput, NativeRefinementBackendOutput),
+        )
         else jnp.zeros(status.shape, dtype=jnp.int32)
+    )
+    transformed_matvec_count = (
+        _restore_rhs_axes(_rhs_broadcast(backend.matvec_count, status.shape), layout)
+        if isinstance(backend, NativeRefinementBackendOutput)
+        else _restore_rhs_axes(jnp.zeros(status.shape, dtype=jnp.int32), layout)
+    )
+    transformed_adjoint_matvec_count = (
+        _restore_rhs_axes(
+            _rhs_broadcast(backend.adjoint_matvec_count, status.shape),
+            layout,
+        )
+        if isinstance(backend, NativeRefinementBackendOutput)
+        else _restore_rhs_axes(jnp.zeros(status.shape, dtype=jnp.int32), layout)
     )
     diagnostics = LinearSolveDiagnostics(
         residual_norm=_restore_rhs_axes(residual_norm, layout),
@@ -2361,6 +2515,8 @@ def _solve_prepared_transformed(
         condition_estimate=_restore_rhs_axes(
             _rhs_broadcast(backend.condition_estimate, status.shape), layout
         ),
+        matvec_count=transformed_matvec_count,
+        adjoint_matvec_count=transformed_adjoint_matvec_count,
         refinement_steps=_restore_rhs_axes(
             jnp.broadcast_to(transformed_refinement_steps, status.shape),
             layout,
@@ -2420,6 +2576,11 @@ def _solve_prepared_transformed(
         diagnostics,
         provenance,
         differentiation=prepared.plan.policy.differentiation,
+        refinement=(
+            _restore_refinement_diagnostics(backend.refinement, layout)
+            if isinstance(backend, NativeRefinementBackendOutput)
+            else None
+        ),
     )
 
 
@@ -2609,12 +2770,10 @@ def _require_rhs_resources(
     /,
 ) -> None:
     estimate = plan.candidates[-1]
-    required_krylov = rhs_count * estimate.krylov_basis_bytes_per_rhs
+    primal_krylov = plan.primal_krylov_basis_bytes_per_rhs
+    required_krylov = rhs_count * primal_krylov
     available_krylov = plan.policy.resources.krylov_basis_bytes
-    if (
-        plan.backend in ("native-krylov", "native-block-krylov", "lineax")
-        and required_krylov > available_krylov
-    ):
+    if primal_krylov > 0 and required_krylov > available_krylov:
         raise ValueError(
             f"Selected {estimate.method} requires {required_krylov} Krylov basis "
             f"bytes for {rhs_count} right-hand sides, exceeding the policy budget "
@@ -2774,7 +2933,7 @@ def _canonical_action(
     /,
 ) -> Array:
     state = prepared.state
-    if isinstance(state, (DenseLUState, DenseCholeskyState)):
+    if isinstance(state, (DenseLUState, DenseCholeskyState)) and state.matrix is not None:
         return jnp.matmul(state.matrix, value)
     if isinstance(state, (DenseQRState, DenseSVDState)):
         return jnp.matmul(state.original_matrix, value)
@@ -3026,7 +3185,7 @@ def _implicit_root_value(
                         (DenseLUState, DenseCholeskyState, DenseMixedPrecisionLUState),
                     )
                     or (
-                        prepared.plan.backend == "jax-structured"
+                        prepared.plan.backend in ("jax-structured", "native-refinement")
                         and provider_for(prepared.plan.backend).supports_transformed(
                             prepared.state
                         )
@@ -3125,6 +3284,14 @@ def _derivative_preconditioner(
     ``AᵀA``, which the prepared action does not approximate. Its arrays are
     stopped: an accelerator carries no derivative.
     """
+    if isinstance(prepared.state, NativeRefinementState):
+        if not isinstance(problem, LinearSystem) or problem.operator.batch_shape:
+            return None
+        if not prepared.state.child_prepared.template.device_bindable:
+            return None
+        return _stop_arrays(
+            refinement_derivative_preconditioner(prepared.state, prepared.plan)
+        )
     state = prepared.preconditioning_state
     if (
         state is None
@@ -3403,7 +3570,7 @@ def _implicit_factored_value(
     against the declared derivative-solve tolerances.
     """
     provider = provider_for(prepared.plan.backend)
-    fixed_state = jax.tree.map(jax.lax.stop_gradient, prepared.state)
+    fixed_state = _stop_arrays(prepared.state)
     failure_mode = prepared.plan.policy.failure.mode
     derivative_policy = prepared.plan.policy.derivative_solve
 
@@ -3416,15 +3583,31 @@ def _implicit_factored_value(
         *,
         transposed: bool,
     ) -> Array:
-        output = (
-            provider.solve_transformed(fixed_state, right, prepared.plan, adjoint=False)
-            if transposed
-            else provider.solve(fixed_state, right, prepared.plan)
-        )
         dtype = right.real.dtype
-        right_norm = jnp.linalg.norm(right, axis=-2)
-        residual_norm = jnp.linalg.norm(action(output.value) - right, axis=-2)
         relative, absolute = _derivative_tolerances(derivative_policy, dtype)
+        control = (
+            LinearSolveControl(
+                relative_tolerance=relative,
+                absolute_tolerance=absolute,
+                maximum_steps=derivative_policy.maximum_steps,
+            )
+            if prepared.plan.backend == "native-refinement"
+            else None
+        )
+        output = (
+            provider.solve_transformed(
+                fixed_state,
+                right,
+                prepared.plan,
+                adjoint=False,
+                control=control,
+            )
+            if transposed
+            else provider.solve(fixed_state, right, prepared.plan, control=control)
+        )
+        norm_space = problem.operator.source if transposed else problem.operator.target
+        right_norm = _coordinate_norm(norm_space, right)
+        residual_norm = _coordinate_norm(norm_space, action(output.value) - right)
         threshold = (
             jnp.asarray(absolute, dtype=dtype)
             + jnp.asarray(relative, dtype=dtype) * right_norm
@@ -3461,6 +3644,186 @@ def _implicit_factored_value(
         jax.lax.stop_gradient(initial),
         solve=lambda _, value: value,
         tangent_solve=tangent_solve,
+    )
+
+
+def _transformed_derivative_preconditioner(
+    prepared: PreparedLinearSolve,
+    *,
+    adjoint_mode: bool,
+) -> AbstractPreconditioner | None:
+    if not isinstance(prepared.problem, LinearSystem):
+        return None
+    base = _derivative_preconditioner(prepared, prepared.problem)
+    if base is None:
+        return None
+    is_self_adjoint = base.properties.certifies("self_adjoint")
+    is_complex = bool(jnp.issubdtype(_coordinate_dtype(base.space), jnp.complexfloating))
+    is_euclidean = _has_euclidean_pairing(base.space)
+    if is_self_adjoint and (adjoint_mode or (not is_complex and is_euclidean)):
+        return base
+    if _supports_adjoint_action(base) or (is_self_adjoint and not adjoint_mode):
+        return (
+            _AdjointPreconditioner(base)
+            if adjoint_mode
+            else _TransposePreconditioner(base)
+        )
+    return None
+
+
+def _implicit_transformed_factored_value(
+    prepared: PreparedLinearSolve,
+    transformed_problem: LinearSystem,
+    rhs: Array,
+    initial: Array,
+    /,
+    *,
+    adjoint_mode: bool,
+) -> Array:
+    """Implicit derivative for transformed solves reusing prepared primal factors."""
+    provider = provider_for(prepared.plan.backend)
+    fixed_state = _stop_arrays(prepared.state)
+    failure_mode = prepared.plan.policy.failure.mode
+    derivative_policy = prepared.plan.policy.derivative_solve
+    original = prepared.problem.operator
+    metric_transform = adjoint_mode and isinstance(
+        prepared.state,
+        (DenseLUState, DenseMixedPrecisionLUState, HostSparseState),
+    )
+
+    def residual(value: Array) -> Array:
+        return _operator_action(transformed_problem.operator, value) - rhs
+
+    def solve_transformed_factor(
+        action: Callable[[Array], Array],
+        right: Array,
+        *,
+        transposed: bool,
+    ) -> Array:
+        dtype = right.real.dtype
+        relative, absolute = _derivative_tolerances(derivative_policy, dtype)
+        control = (
+            LinearSolveControl(
+                relative_tolerance=relative,
+                absolute_tolerance=absolute,
+                maximum_steps=derivative_policy.maximum_steps,
+            )
+            if prepared.plan.backend == "native-refinement"
+            else None
+        )
+        if not transposed:
+            backend_right = (
+                _riesz_coordinates(original.source, right) if metric_transform else right
+            )
+            output = provider.solve_transformed(
+                fixed_state,
+                backend_right,
+                prepared.plan,
+                adjoint=adjoint_mode,
+                control=control,
+            )
+            sol_value = (
+                _inverse_riesz_coordinates(original.target, output.value)
+                if metric_transform
+                else output.value
+            )
+            norm_space = transformed_problem.operator.target
+        elif not adjoint_mode:
+            output = provider.solve(fixed_state, right, prepared.plan, control=control)
+            sol_value = output.value
+            norm_space = transformed_problem.operator.source
+        else:
+            # For T = A* = G_U^{-1} A^H G_V, T^T = conj(G_V) conj(A) conj(G_U)^{-1},
+            # so (T^T)^{-1} g = conj(G_U A^{-1} G_V^{-1} conj(g)).
+            is_complex = bool(jnp.issubdtype(right.dtype, jnp.complexfloating))
+            work = jnp.conj(right) if is_complex else right
+            work = _inverse_riesz_coordinates(original.target, work)
+            output = provider.solve(fixed_state, work, prepared.plan, control=control)
+            sol_value = _riesz_coordinates(original.source, output.value)
+            if is_complex:
+                sol_value = jnp.conj(sol_value)
+            norm_space = transformed_problem.operator.source
+        right_norm = _coordinate_norm(norm_space, right)
+        residual_norm = _coordinate_norm(norm_space, action(sol_value) - right)
+        threshold = (
+            jnp.asarray(absolute, dtype=dtype)
+            + jnp.asarray(relative, dtype=dtype) * right_norm
+        )
+        valid = (
+            jnp.all(output.status == int(LinearSolveStatus.SUCCESS))
+            & jnp.all(jnp.isfinite(sol_value), axis=-2)
+            & jnp.isfinite(residual_norm)
+            & (residual_norm <= threshold)
+        )
+        if failure_mode == "error":
+            return eqx.error_if(
+                sol_value,
+                ~valid,
+                "Implicit transformed linear derivative solve failed its "
+                "primal-factor residual contract.",
+            )
+        return jnp.where(
+            valid[..., None, :], sol_value, jnp.full_like(sol_value, jnp.nan)
+        )
+
+    def tangent_solve(linearized: Callable[[Array], Array], target: Array) -> Array:
+        return jax.lax.custom_linear_solve(
+            linearized,
+            target,
+            solve=lambda action, right: solve_transformed_factor(
+                action, right, transposed=False
+            ),
+            transpose_solve=lambda action, right: solve_transformed_factor(
+                action, right, transposed=True
+            ),
+        )
+
+    return custom_root(
+        residual,
+        jax.lax.stop_gradient(initial),
+        solve=lambda _, value: value,
+        tangent_solve=tangent_solve,
+    )
+
+
+@eqx.filter_jit
+def _implicit_transformed_root_value(
+    prepared: PreparedLinearSolve,
+    transformed_problem: LinearSystem,
+    rhs: Array,
+    initial: Array,
+    /,
+    *,
+    adjoint_mode: bool,
+) -> Array:
+    """Implicit root derivative for prepared transpose and adjoint solves."""
+    route = prepared.plan.policy.derivative_solve.route
+    if (
+        route == "primal-factors"
+        and transformed_problem.nullspace_policy is None
+        and provider_for(prepared.plan.backend).supports_transformed(prepared.state)
+    ):
+        return _implicit_transformed_factored_value(
+            prepared,
+            transformed_problem,
+            rhs,
+            initial,
+            adjoint_mode=adjoint_mode,
+        )
+    stopped_operator = _stop_arrays(transformed_problem.operator)
+
+    def residual(value: Array) -> Array:
+        return _operator_action(transformed_problem.operator, value) - rhs
+
+    def block_action(value: Array) -> Array:
+        return _operator_action(stopped_operator, value)
+
+    return _implicit_custom_root(
+        residual,
+        jax.lax.stop_gradient(initial),
+        prepared.plan,
+        _transformed_derivative_preconditioner(prepared, adjoint_mode=adjoint_mode),
+        block_action,
     )
 
 

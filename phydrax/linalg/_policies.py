@@ -18,6 +18,7 @@ from .._dtype_names import precision_dtype_name
 from .._execution_resources import ExecutionGroupSpec
 from .._model import register_artifact_value
 from .._strict import StrictModule
+from .._trainable import NonTrainableState
 from ..backends.cudss import CudssExecutionMode
 from ..typing import parse
 from ._assembly import SparseAssemblyPolicy
@@ -750,7 +751,7 @@ def _runtime_minimum_steps(value: ArrayLike | None, /) -> Array | None:
     return scalar
 
 
-class MixedPrecisionPolicy(StrictModule):
+class MixedPrecisionPolicy(StrictModule, NonTrainableState):
     """Explicit arithmetic precision for each linear-solve execution stage."""
 
     operator_dtype: PrecisionDType | None = eqx.field(static=True)
@@ -1125,7 +1126,7 @@ class LinearSolvePolicy(StrictModule):
         self.require_device_binding = bool(require_device_binding)
 
 
-for _artifact_value in (DifferentiationPolicy, FailurePolicy):
+for _artifact_value in (DifferentiationPolicy, FailurePolicy, MixedPrecisionPolicy):
     register_artifact_value(
         f"phydrax.linalg.policy:{_artifact_value.__name__}",
         _artifact_value,

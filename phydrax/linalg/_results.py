@@ -26,6 +26,7 @@ from ..typing import checked, parse
 from ._policies import DifferentiationMode, DifferentiationPolicy, MixedPrecisionPolicy
 from ._rectangular_rank import RectangularRankCertificate
 from ._recycling import RecyclingState
+from ._refinement import RefinementDiagnostics
 
 
 def _numeric_versions(
@@ -752,6 +753,7 @@ class LinearSolveResult(StrictModule):
     derivative_contract: DerivativeContract
     minimum_norm: MinimumNormEvidence | None
     derivative_regular: Array | None
+    refinement: RefinementDiagnostics | None
 
     @checked
     def __init__(
@@ -767,6 +769,7 @@ class LinearSolveResult(StrictModule):
         initial_guess: InitialGuessDiagnostics | None = None,
         minimum_norm: MinimumNormEvidence | None = None,
         derivative_regular: ArrayLike | None = None,
+        refinement: RefinementDiagnostics | None = None,
     ) -> None:
         if iteration_evidence is not None and not isinstance(
             iteration_evidence, IterationEvidence
@@ -789,6 +792,7 @@ class LinearSolveResult(StrictModule):
             if derivative_regular is None
             else jnp.asarray(derivative_regular, dtype=jnp.bool_)
         )
+        self.refinement = refinement
 
     @property
     def successful(self) -> Array:
@@ -1077,5 +1081,6 @@ __all__ = [
     "MatrixInversionResult",
     "MinimumNormEvidence",
     "RecycledLinearSolveResult",
+    "RefinementDiagnostics",
     "linear_status_message",
 ]
