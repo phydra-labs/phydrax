@@ -642,6 +642,38 @@ PHX_MC_API int32_t phx_mc_affine_tet_locator_query(
     double* residual, double* condition, int32_t* status, int32_t* containing,
     int32_t* candidates, double* candidate_reference, int32_t parallelism);
 
+/* Oriented triangle ray intersection over one three-dimensional BVH view.
+ * Status codes match phydrax.geometry.TriangleRayIntersectionStatus.
+ * entity_ids may be null (each triangle defaults to its own index);
+ * max_distances may be null (unbounded forward rays). any_hit is 0 (closest
+ * hit with tie and ambiguity detection) or 1 (early exit on first valid hit).
+ * stack_capacity >= 1 bounds DFS stack slots. max_traversal_steps caps total
+ * visited nodes across passes. Zero selects tree->node_count (any-hit or zero
+ * tie tolerance) or twice that (closest with a nonzero tolerance), capped at
+ * INT32_MAX. Triangle tests count revisits in a second pass.
+ * Outputs have one row per ray and must be disjoint from one another and inputs.
+ * Results are bit-identical for every valid parallelism >= 1. */
+enum phx_mc_ray_status {
+  PHX_MC_RAY_SUCCESS = 0,
+  PHX_MC_RAY_MISS = 1,
+  PHX_MC_RAY_NONFINITE_INPUT = 2,
+  PHX_MC_RAY_DEGENERATE_DIRECTION = 3,
+  PHX_MC_RAY_AMBIGUOUS_HIT = 4,
+  PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED = 5,
+  PHX_MC_RAY_INVALID_GEOMETRY = 6
+};
+PHX_MC_API int32_t phx_mc_bvh_query_rays(
+    const phx_mc_bvh_tree_view* tree, int64_t vertex_count, const double* vertices,
+    const int32_t* faces, const int32_t* entity_ids, int64_t count, const double* origins,
+    const double* directions, const double* max_distances, int32_t any_hit,
+    int32_t stack_capacity, int32_t max_traversal_steps, double determinant_tolerance,
+    double barycentric_tolerance, double forward_tolerance, double tie_tolerance,
+    int32_t* triangles_out, int32_t* entity_ids_out, double* distances_out,
+    double* points_out, double* barycentric_out, double* normals_out,
+    uint8_t* front_facing_out, int32_t* tie_count_out, double* uniqueness_margin_out,
+    int32_t* traversal_steps_out, int32_t* triangle_tests_out, int32_t* status_out,
+    int32_t parallelism);
+
 /* Batched binary64 partial-pivoting small-matrix inverse (1 <= dim <= 6).
  * Singular matrices write zeros (matching Krawczyk preconditioner contract). */
 PHX_MC_API int32_t phx_mc_invert_small_matrices(int64_t count, int32_t dim,

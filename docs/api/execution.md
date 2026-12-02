@@ -747,3 +747,111 @@ Jacobian functions are model semantics rather than lifecycle callbacks.
 `python -m tools.iteration_execution_benchmarks --smoke` compares the disabled,
 constant-memory count, and bounded-trace paths with synchronized timing and
 compiler memory evidence.
+
+## Compiled multi-stage GPU pipelines and static arenas
+
+See the [Compiled GPU Pipelines Guide](../guides_compiled_gpu_pipelines.md) for port
+address-stability negotiation, pre-allocation block/memory/latency admission, five-tier
+aligned bump arenas, and hybrid CUDA Graph child-graph splicing.
+
+::: phydrax.execution.MemorySpaceKind
+
+---
+
+::: phydrax.execution.ConnectionCopyMode
+
+---
+
+::: phydrax.execution.PipelineArenaTier
+
+---
+
+::: phydrax.execution.PIPELINE_ARENA_TIERS
+
+---
+
+::: phydrax.execution.BufferAddressContract
+
+---
+
+::: phydrax.execution.negotiate_port_copy_mode
+
+---
+
+::: phydrax.execution.StageBufferRequirement
+
+---
+
+::: phydrax.execution.StageBufferSlice
+
+---
+
+::: phydrax.execution.PipelineBufferPlan
+
+---
+
+::: phydrax.execution.resolve_pipeline_buffer_plan
+
+---
+
+::: phydrax.execution.BlockSizingPreference
+
+---
+
+::: phydrax.execution.StageResourceModel
+
+---
+
+::: phydrax.execution.StageResourceEstimate
+
+---
+
+::: phydrax.execution.BlockSizingObjective
+
+---
+
+::: phydrax.execution.BlockSizingPlan
+
+---
+
+::: phydrax.execution.plan_execution_block_size
+
+---
+
+::: phydrax.execution.PipelineExecutionMode
+
+---
+
+::: phydrax.execution.PipelineStageKind
+
+---
+
+::: phydrax.execution.PipelineStepStatus
+
+---
+
+::: phydrax.execution.PipelineStageSpec
+
+---
+
+::: phydrax.execution.PipelineEdgeSpec
+
+---
+
+::: phydrax.execution.CompiledPipelinePlan
+
+---
+
+::: phydrax.execution.PipelineStepEvidence
+
+---
+
+::: phydrax.execution.PreparedCompiledPipeline
+
+---
+
+::: phydrax.execution.prepare_compiled_pipeline
+
+---
+
+::: phydrax.execution.execute_compiled_pipeline

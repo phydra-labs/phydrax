@@ -27,6 +27,7 @@ from ._kernel import (
 from ._model import (
     DiscreteFactorGraph,
     EnumeratedFactorGroup,
+    EvenParityFactorGroup,
     factor_count,
     factor_graph_contains,
     factor_graph_log_score,
@@ -323,22 +324,26 @@ def prepare_chromatic_gibbs(
             raise ValueError(
                 f"Factor group {group_index} does not support scalar conditionals."
             )
-        dense_configurations = prod(signature)
-        represented = (
-            group.configurations.shape[0]
-            if isinstance(group, EnumeratedFactorGroup)
-            else dense_configurations
-        )
+        if isinstance(group, EvenParityFactorGroup):
+            represented = 2 * len(signature)
+            dense_elements = 0
+        else:
+            dense_configurations = prod(signature)
+            represented = (
+                group.configurations.shape[0]
+                if isinstance(group, EnumeratedFactorGroup)
+                else dense_configurations
+            )
+            dense_elements = (
+                0
+                if isinstance(group, EnumeratedFactorGroup)
+                else factor_count(group) * dense_configurations
+            )
         if represented > cap:
             raise ValueError(
                 f"Factor group {group_index} requires {represented} represented "
                 f"configurations, exceeding max_factor_configurations={cap}."
             )
-        dense_elements = (
-            0
-            if isinstance(group, EnumeratedFactorGroup)
-            else factor_count(group) * dense_configurations
-        )
         dense_total += dense_elements
         if dense_total > resources_.maximum_dense_elements:
             raise ValueError(
@@ -349,6 +354,8 @@ def prepare_chromatic_gibbs(
             precision_.evaluation(
                 group.log_potentials
                 if isinstance(group, EnumeratedFactorGroup)
+                else jnp.zeros((factor_count(group), 1), dtype=jnp.float64)
+                if isinstance(group, EvenParityFactorGroup)
                 else factor_group_dense_tables(graph, group_index)
             )
         )
@@ -435,6 +442,8 @@ def refresh_chromatic_gibbs(
         prepared.precision.evaluation(
             group.log_potentials
             if isinstance(group, EnumeratedFactorGroup)
+            else jnp.zeros((factor_count(group), 1), dtype=jnp.float64)
+            if isinstance(group, EvenParityFactorGroup)
             else factor_group_dense_tables(graph, index)
         )
         for index, group in enumerate(graph.factor_groups)
@@ -488,6 +497,13 @@ def _conditional_logits(
                         prepared.factor_tables[group_index][factor],
                         -jnp.inf,
                     )
+                )
+            elif isinstance(group, EvenParityFactorGroup):
+                parity = jnp.sum(states) % 2
+                contribution = jnp.where(
+                    parity == 0,
+                    jnp.asarray(0.0, dtype=prepared.precision.accumulation_dtype),
+                    jnp.asarray(-jnp.inf, dtype=prepared.precision.accumulation_dtype),
                 )
             else:
                 contribution = prepared.factor_tables[group_index][factor][tuple(states)]

@@ -4,7 +4,7 @@ This page is generated from `phydrax.qualification` declarations. It is an
 inventory, not a release index. Only a trusted signed release index can
 authorize a released support tuple.
 
-Catalog ID: `6205b71eb3673a102c94c1da67b03c191ce2c20841e22def2b1abbe69e505cf0`
+Catalog ID: `6c9de80de021f073e24d6af5e0b215cd34f337fb2e0192624b4b80d247eb1793`
 
 ## Dispositions
 
@@ -12,7 +12,7 @@ Catalog ID: `6205b71eb3673a102c94c1da67b03c191ce2c20841e22def2b1abbe69e505cf0`
 | --- | ---: |
 | released | 0 |
 | candidate | 354 |
-| research | 182 |
+| research | 183 |
 | internal | 5 |
 | retired | 0 |
 
@@ -105,6 +105,7 @@ Catalog ID: `6205b71eb3673a102c94c1da67b03c191ce2c20841e22def2b1abbe69e505cf0`
 | `application.reactor-physics` | `phydrax.applications.reactor_physics` | research | application-research | 0 |
 | `application.relativistic-scattering` | `phydrax.applications.relativistic_scattering` | research | application-research | 0 |
 | `application.reservoir` | `phydrax.applications.reservoir` | research | application-research | 0 |
+| `application.rf` | `phydrax.applications.rf` | research | application-research | 0 |
 | `application.robotics` | `phydrax.applications.robotics` | research | application-research | 0 |
 | `application.rotordynamics` | `phydrax.applications.rotordynamics` | research | application-research | 0 |
 | `application.semiclassical-qed` | `phydrax.applications.semiclassical_qed` | research | application-research | 0 |

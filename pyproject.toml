@@ -204,6 +204,11 @@ rosbag = [
   "apsw>=3.54.1.0,<4",
   "rosbags>=0.11.11,<0.12",
 ]
+tensorrt = [
+  "mlir-tensorrt-compiler==0.4.9.dev20260218+cuda13.trt1013; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+  "mlir-tensorrt-runtime==0.4.9.dev20260218+cuda13.trt1013; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+  "tensorrt-cu13-libs==10.13.3.9.post1; sys_platform == 'linux' and (platform_machine == 'aarch64' or platform_machine == 'x86_64')",
+]
 xarray = [
   "xarray>=2026.9.0,<2027",
 ]
@@ -249,11 +254,25 @@ conflicts = [
 ]
 
 [tool.uv.sources]
+mlir-tensorrt-compiler = [
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+mlir-tensorrt-runtime = [
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", marker = "sys_platform == 'linux' and platform_machine == 'aarch64'" },
+  { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", marker = "sys_platform == 'linux' and platform_machine == 'x86_64'" },
+]
+tensorrt-cu13-libs = { index = "nvidia" }
 phydrax-meshcore = { path = "native/meshcore" }
 phydrax-cuda-major = { path = "packaging/cuda-major/13" }
 phydrax-cuda13 = { path = "native/cuda13", extra = "cuda13" }
 phydrax-cuda13-pjrt = { path = "native/cuda13_pjrt", extra = "cuda13" }
 phydrax-metal = { path = "native/metal", extra = "metal" }
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com"
+explicit = true
 
 [tool.uv.extra-build-variables]
 # Developer builds target only the local GPU; release wheels use tools/build_cuda_wheels.py.
@@ -376,6 +395,7 @@ replace-imports-with-any = [
   # Imported only by the marimo examples (notebooks extra).
   "matplotlib.**",
   "mini_studies.**",
+  "mlir_tensorrt.**",
   # tools/generate_cubature_data.py imports ModePy from an explicit --modepy-root.
   "modepy.**",
   "mpi4jax.**",
@@ -402,6 +422,7 @@ replace-imports-with-any = [
   "sklearn.**",
   "sksparse.**",
   "sparseqr.**",
+  "tensorrt.**",
   # TetGen runs only in the benchmark reference environment
   # (benchmarks/native_meshing_mmg3d.py prepare), never in the package.
   "tetgen.**",

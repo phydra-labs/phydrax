@@ -2753,3 +2753,31 @@ and operator training currently use the Euclidean metric and do not inspect
 optimizer state. Results distinguish feasible identity, projection, zero
 proposal, no effective objectives, nonfinite input, invalid metric, dual-solve
 failure, and failed post-certification.
+
+## Resource allocation and WMMSE beamforming
+
+See the [Factor-Graph Coding & Allocation Guide](../guides_factor_graph_coding_allocation.md)
+for batched alpha-fair utility maximization with implicit dual derivatives and multi-user
+MIMO WMMSE beamforming.
+
+::: phydrax.optim.AlphaFairAllocationPlan
+
+---
+
+::: phydrax.optim.AlphaFairAllocationResult
+
+---
+
+::: phydrax.optim.solve_alpha_fair_allocation
+
+---
+
+::: phydrax.optim.WMMSEBeamformingPlan
+
+---
+
+::: phydrax.optim.WMMSEBeamformingResult
+
+---
+
+::: phydrax.optim.solve_wmmse_beamforming

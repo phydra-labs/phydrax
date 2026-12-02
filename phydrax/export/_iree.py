@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import platform
 import re
@@ -15,13 +16,13 @@ import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from types import ModuleType
+from typing import Any, assert_never, final, Literal
 
 import jax
-import jax.numpy as jnp
+import jax.core
 import numpy as np
 from jax.extend.mlir import ir
-from jax.extend.mlir.dialects import stablehlo as hlo
 
 from phydrax.domain import DomainFunction
 
@@ -35,12 +36,20 @@ from .._identity import (
     NumericRevision,
     SemanticProvenance,
 )
+from .._jax_context import inside_jax_transformation
 from .._model._component import ExecutionCapabilities
 from .._publication import publish_resource_set, ResourceSetPublicationReceipt
 from .._resource_set import open_bounded_resource_set, ResourceSetLimits
+from ..backends._types import BackendUnavailableError
 from ..backends.iree import import_iree, iree_availability
 from ..typing import parse
 from ._inference import make_inference_export_callable
+from ._stablehlo_mlir import (
+    _normalize_export_input,
+    export_stablehlo_module,
+    legalize_stablehlo_scatters_and_gathers,
+    stablehlo_ir_context,
+)
 
 
 _IREE_ARTIFACT_FORMAT = "phydrax-iree-inference"
@@ -48,457 +57,6 @@ _IREE_ARTIFACT_FORMAT = "phydrax-iree-inference"
 
 def _sha256_bytes(value: bytes, /) -> str:
     return hashlib.sha256(value).hexdigest()
-
-
-@jax.jit
-def _dialect_probe() -> jax.Array:
-    return jnp.zeros(())
-
-
-def _ir_context() -> ir.Context:
-    # A JAX lowering context registers every dialect exported modules use.
-    module = _dialect_probe.lower().compiler_ir("stablehlo")
-    if module is None:
-        raise RuntimeError("JAX produced no StableHLO module for the dialect context.")
-    return module.context
-
-
-def _ranked(value: ir.Value, role: str, /) -> ir.RankedTensorType:
-    try:
-        return ir.RankedTensorType(value.type)
-    except ValueError as error:
-        raise ValueError(
-            f"IREE input legalization refuses an unranked {role}."
-        ) from error
-
-
-def _static_shape(kind: ir.RankedTensorType, role: str, /) -> list[int]:
-    if not kind.has_static_shape:
-        raise ValueError(f"IREE input legalization requires a static {role} shape here.")
-    return list(kind.shape)
-
-
-def _inverse_permutation(permutation: Sequence[int], /) -> list[int]:
-    inverse = [0] * len(permutation)
-    for position, axis in enumerate(permutation):
-        inverse[axis] = position
-    return inverse
-
-
-def _transposed(value: ir.Value, permutation: Sequence[int], /) -> ir.Value:
-    """Exact transpose that keeps a transposed broadcast one broadcast.
-
-    IREE 3.11 compiles ``transpose(broadcast(x))`` into its own dispatch; when
-    ``x`` is a constant that dispatch has no operands and stream copy elision
-    shares its buffer between in-place consumers. The equivalent permuted
-    broadcast stays a splat, which IREE materializes per consumer.
-    """
-
-    permutation = list(permutation)
-    if permutation == list(range(len(permutation))):
-        return value
-    owner = value.owner
-    if (
-        not isinstance(owner, ir.Block)
-        and owner.operation.name == "stablehlo.broadcast_in_dim"
-    ):
-        broadcast = owner.operation
-        position = _inverse_permutation(permutation)
-        dimensions = [
-            position[axis]
-            for axis in ir.DenseI64ArrayAttr(broadcast.attributes["broadcast_dimensions"])
-        ]
-        if dimensions == sorted(dimensions):
-            kind = ir.RankedTensorType(value.type)
-            return hlo.BroadcastInDimOp(
-                ir.RankedTensorType.get(
-                    [kind.shape[axis] for axis in permutation], kind.element_type
-                ),
-                broadcast.operands[0],
-                ir.DenseI64ArrayAttr.get(dimensions),
-            ).result
-    return hlo.TransposeOp(value, ir.DenseI64ArrayAttr.get(permutation)).result
-
-
-def _integer_splat(kind: ir.RankedTensorType, value: int, /) -> ir.Value:
-    return hlo.ConstantOp(
-        ir.DenseElementsAttr.get_splat(kind, ir.IntegerAttr.get(kind.element_type, value))
-    ).result
-
-
-def _integer_vector(values: Sequence[int], element: ir.Type, /) -> ir.Value:
-    integer = ir.IntegerType(element)
-    dtype = np.dtype(f"{'u' if integer.is_unsigned else 'i'}{integer.width // 8}")
-    return hlo.ConstantOp(
-        ir.DenseElementsAttr.get(
-            np.asarray(values, dtype=dtype),
-            type=ir.RankedTensorType.get([len(values)], element),
-        )
-    ).result
-
-
-def _index_compare(lhs: ir.Value, rhs: ir.Value, direction: str, /) -> ir.Value:
-    element = ir.IntegerType(ir.RankedTensorType(lhs.type).element_type)
-    return hlo.CompareOp(
-        lhs,
-        rhs,
-        hlo.ComparisonDirectionAttr.get(direction),
-        compare_type=hlo.ComparisonTypeAttr.get(
-            "UNSIGNED" if element.is_unsigned else "SIGNED"
-        ),
-    ).result
-
-
-def _clamp_gather_indices(operation: ir.Operation, /) -> None:
-    """Clamp gather start indices exactly as StableHLO specifies, in place.
-
-    StableHLO clamps each start index into ``[0, operand_dim - slice_size]``
-    and JAX lowers ``promise_in_bounds`` and ``clip`` gathers onto that rule;
-    IREE 3.11 instead reads zeros for out-of-range starts of point gathers.
-    """
-
-    numbers = hlo.GatherDimensionNumbers(operation.attributes["dimension_numbers"])
-    starts = list(numbers.start_index_map)
-    vector = int(numbers.index_vector_dim)
-    sizes = list(ir.DenseI64ArrayAttr(operation.attributes["slice_sizes"]))
-    operand = _static_shape(
-        _ranked(operation.operands[0], "gather operand"), "gather operand"
-    )
-    indices = operation.operands[1]
-    kind = _ranked(indices, "gather index")
-    _static_shape(kind, "gather index")
-    limits = [operand[axis] - sizes[axis] for axis in starts]
-    with ir.InsertionPoint(operation):
-        upper = (
-            _integer_splat(kind, limits[0])
-            if vector == kind.rank
-            else hlo.BroadcastInDimOp(
-                kind,
-                _integer_vector(limits, kind.element_type),
-                ir.DenseI64ArrayAttr.get([vector]),
-            ).result
-        )
-        clamped = hlo.ClampOp(_integer_splat(kind, 0), indices, upper).result
-    operation.operands[1] = clamped
-
-
-def _within(indices: ir.Value, upper: Sequence[int], /) -> ir.Value:
-    """``[batch...]`` truth of ``0 <= indices[..., k] <= upper[k]`` for all ``k``."""
-
-    kind = _ranked(indices, "scatter index")
-    shape = _static_shape(kind, "scatter index")
-    inside = hlo.AndOp(
-        _index_compare(indices, _integer_splat(kind, 0), "GE"),
-        _index_compare(
-            indices,
-            hlo.BroadcastInDimOp(
-                kind,
-                _integer_vector(upper, kind.element_type),
-                ir.DenseI64ArrayAttr.get([len(shape) - 1]),
-            ).result,
-            "LE",
-        ),
-    ).result
-    column_type = ir.RankedTensorType.get(shape[:-1], ir.IntegerType.get_signless(1))
-    columns = [
-        hlo.ReshapeOp(
-            column_type,
-            hlo.SliceOp(
-                inside,
-                [0] * (len(shape) - 1) + [component],
-                [*shape[:-1], component + 1],
-                [1] * len(shape),
-            ).result,
-        ).result
-        for component in range(shape[-1])
-    ]
-    valid = columns[0]
-    for column in columns[1:]:
-        valid = hlo.AndOp(valid, column).result
-    return valid
-
-
-def _broadcast_rows(valid: ir.Value, shape: Sequence[int], /) -> ir.Value:
-    return hlo.BroadcastInDimOp(
-        ir.RankedTensorType.get(list(shape), ir.IntegerType.get_signless(1)),
-        valid,
-        ir.DenseI64ArrayAttr.get(list(range(ir.RankedTensorType(valid.type).rank))),
-    ).result
-
-
-def _window_points(
-    indices: ir.Value,
-    windowed: Sequence[int],
-    extents: Sequence[int],
-    sizes: Sequence[int],
-    batch_rank: int,
-    /,
-) -> ir.Value:
-    """Expand window starts on scattered axes into per-point scatter indices.
-
-    ``indices`` is ``[batch..., K]`` over leading scattered axes of extents
-    ``sizes``; component ``windowed[j]`` gains an iota over a new batch axis of
-    length ``extents[j]``. StableHLO drops a whole update window when its start
-    leaves ``[0, size - window]`` on any scattered axis; every point of such a
-    window gets an out-of-range index so each point is dropped too.
-    """
-
-    kind = _ranked(indices, "scatter index")
-    shape = _static_shape(kind, "scatter index")
-    element = kind.element_type
-    components = shape[-1]
-    points_shape = [*shape[:-1], *extents, components]
-    points_type = ir.RankedTensorType.get(points_shape, element)
-    component_type = ir.RankedTensorType.get([*points_shape[:-1], 1], element)
-    starts = hlo.BroadcastInDimOp(
-        points_type,
-        indices,
-        ir.DenseI64ArrayAttr.get([*range(batch_rank), len(points_shape) - 1]),
-    ).result
-    offsets = hlo.ConcatenateOp(
-        [
-            hlo.IotaOp(component_type, batch_rank + windowed.index(component)).result
-            if component in windowed
-            else _integer_splat(component_type, 0)
-            for component in range(components)
-        ],
-        len(points_shape) - 1,
-    ).result
-    window_starts = _within(
-        indices,
-        [
-            size - (extents[windowed.index(component)] if component in windowed else 1)
-            for component, size in enumerate(sizes)
-        ],
-    )
-    # Every point of a dropped window is out of range on its widest axis.
-    return hlo.SelectOp(
-        _broadcast_rows(window_starts, points_shape),
-        hlo.AddOp(starts, offsets).result,
-        _integer_splat(points_type, max(sizes)),
-    ).result
-
-
-def _trash_row_points(indices: ir.Value, sizes: Sequence[int], /) -> ir.Value:
-    """Send every out-of-range point index to row ``sizes[0]`` of axis 0.
-
-    JAX relies on XLA dropping out-of-range scatter updates; IREE 3.11 writes
-    them past the result buffer. The scatter operand gains one discarded trash
-    row on its leading scattered axis, so redirected points stay in bounds.
-    """
-
-    kind = _ranked(indices, "scatter index")
-    shape = _static_shape(kind, "scatter index")
-    trash = hlo.BroadcastInDimOp(
-        kind,
-        _integer_vector([sizes[0], *([0] * (len(sizes) - 1))], kind.element_type),
-        ir.DenseI64ArrayAttr.get([len(shape) - 1]),
-    ).result
-    valid = _within(indices, [size - 1 for size in sizes])
-    return hlo.SelectOp(_broadcast_rows(valid, shape), indices, trash).result
-
-
-def _splat_scalar(value: ir.Value, /) -> ir.Value | None:
-    """Rank-0 value that ``value`` broadcasts everywhere, or ``None``."""
-
-    owner = value.owner
-    if isinstance(owner, ir.Block):
-        return None
-    operation = owner.operation
-    if operation.name == "stablehlo.constant":
-        try:
-            attribute = ir.DenseElementsAttr(operation.attributes["value"])
-        except ValueError:
-            return None
-        if not attribute.is_splat:
-            return None
-        element = ir.RankedTensorType(value.type).element_type
-        return hlo.ConstantOp(
-            ir.DenseElementsAttr.get_splat(
-                ir.RankedTensorType.get([], element), attribute.get_splat_value()
-            )
-        ).result
-    if operation.name in ("stablehlo.broadcast_in_dim", "stablehlo.reshape"):
-        source = operation.operands[0]
-        if ir.RankedTensorType(source.type).rank == 0:
-            return source
-        return _splat_scalar(source)
-    return None
-
-
-def _with_trash_row(value: ir.Value, /) -> ir.Value:
-    """``value`` with one more row on axis 0; a splat stays a splat."""
-
-    kind = ir.RankedTensorType(value.type)
-    shape = list(kind.shape)
-    scalar = _splat_scalar(value)
-    if scalar is not None:
-        return hlo.BroadcastInDimOp(
-            ir.RankedTensorType.get([shape[0] + 1, *shape[1:]], kind.element_type),
-            scalar,
-            ir.DenseI64ArrayAttr.get([]),
-        ).result
-    row = hlo.SliceOp(value, [0] * len(shape), [1, *shape[1:]], [1] * len(shape))
-    return hlo.ConcatenateOp([value, row.result], 0).result
-
-
-def _legalize_scatter(operation: ir.Operation, /) -> None:
-    """Rewrite one scatter into IREE's canonical point form, in place.
-
-    The rewrite is exact: the index vector becomes the trailing index
-    dimension; operand/indices batching dimensions become explicit iota index
-    components and inserted axes without an index become zero components; the
-    scattered operand axes lead in index-vector order and update windows trail
-    in operand order; an update window on a scattered axis (dynamic-update-
-    slice style) is expanded into per-point indices that keep StableHLO's
-    whole-window out-of-bounds drop; out-of-range points land in one discarded
-    trash row (``_trash_row_points``). Every input/update of a variadic scatter
-    is permuted alike, the update region and the unique flag are kept (only
-    trash points may repeat), and each result is sliced and transposed back to
-    its original type. Updates are fenced by an optimization barrier so their
-    producers are materialized rather than fused into the scatter dispatch.
-    """
-
-    count = len(operation.results)
-    inputs = list(operation.operands[:count])
-    indices = operation.operands[count]
-    updates = list(operation.operands[count + 1 :])
-    numbers = hlo.ScatterDimensionNumbers(
-        operation.attributes["scatter_dimension_numbers"]
-    )
-    window = list(numbers.update_window_dims)
-    inserted = list(numbers.inserted_window_dims)
-    operand_batching = list(numbers.input_batching_dims)
-    index_batching = list(numbers.scatter_indices_batching_dims)
-    scattered = list(numbers.scattered_dims_to_operand_dims)
-    vector = int(numbers.index_vector_dim)
-    operand_shape = _static_shape(
-        _ranked(inputs[0], "scatter operand"), "scatter operand"
-    )
-    operand_rank = len(operand_shape)
-    update_shape = _static_shape(_ranked(updates[0], "scatter update"), "scatter update")
-    update_rank = len(update_shape)
-    index_type = _ranked(indices, "scatter index")
-    reordered = False
-    with ir.InsertionPoint(operation):
-        if vector == index_type.rank:
-            shape = _static_shape(index_type, "scatter index")
-            indices = hlo.ReshapeOp(
-                ir.RankedTensorType.get([*shape, 1], index_type.element_type), indices
-            ).result
-        elif vector != index_type.rank - 1:
-            order = [axis for axis in range(index_type.rank) if axis != vector]
-            indices = _transposed(indices, [*order, vector])
-            index_batching = [order.index(axis) for axis in index_batching]
-        vector = _ranked(indices, "scatter index").rank - 1
-        unindexed = [
-            axis
-            for axis in inserted
-            if axis not in scattered and axis not in operand_batching
-        ]
-        if operand_batching or unindexed:
-            index_type = _ranked(indices, "scatter index")
-            component = _static_shape(index_type, "scatter index")
-            component[vector] = 1
-            component_type = ir.RankedTensorType.get(component, index_type.element_type)
-            indices = hlo.ConcatenateOp(
-                [
-                    indices,
-                    *(hlo.IotaOp(component_type, axis).result for axis in index_batching),
-                    *(_integer_splat(component_type, 0) for _ in unindexed),
-                ],
-                vector,
-            ).result
-            scattered = [*scattered, *operand_batching, *unindexed]
-            inserted = sorted({*inserted, *operand_batching})
-            # Appended iota components change the lexicographic index order.
-            reordered = reordered or bool(operand_batching)
-        operand_window = [axis for axis in range(operand_rank) if axis not in inserted]
-        if len(operand_window) != len(window):
-            raise ValueError(
-                "Scatter window dimensions are inconsistent with its operand."
-            )
-        update_of = dict(zip(operand_window, window, strict=True))
-        operand_order = [
-            *scattered,
-            *(axis for axis in range(operand_rank) if axis not in scattered),
-        ]
-        update_batch = [axis for axis in range(update_rank) if axis not in window]
-        update_order = [
-            *update_batch,
-            *(update_of[axis] for axis in operand_order if axis not in inserted),
-        ]
-        canonical_inserted = sorted(operand_order.index(axis) for axis in inserted)
-        windowed = [
-            position
-            for position in range(len(scattered))
-            if position not in canonical_inserted
-        ]
-        batch_rank = len(update_batch)
-        if windowed:
-            extents = [
-                update_shape[update_of[operand_order[position]]] for position in windowed
-            ]
-            indices = _window_points(
-                indices,
-                windowed,
-                extents,
-                [operand_shape[axis] for axis in operand_order[: len(scattered)]],
-                batch_rank,
-            )
-            vector = batch_rank + len(windowed)
-            batch_rank = vector
-            canonical_inserted = sorted({*canonical_inserted, *windowed})
-            reordered = True
-        sizes = [operand_shape[axis] for axis in operand_order[: len(scattered)]]
-        permuted_inputs = [_transposed(value, operand_order) for value in inputs]
-        destinations = permuted_inputs
-        if scattered:
-            if 0 in operand_shape:
-                raise ValueError(
-                    "IREE scatter legalization refuses an empty scatter operand."
-                )
-            indices = _trash_row_points(indices, sizes)
-            destinations = [_with_trash_row(value) for value in permuted_inputs]
-            reordered = True
-        fenced = hlo.OptimizationBarrierOp(
-            [_transposed(value, update_order) for value in updates]
-        ).results
-    for index, value in enumerate(destinations):
-        operation.operands[index] = value
-    if reordered:
-        operation.attributes["indices_are_sorted"] = ir.BoolAttr.get(False)
-    operation.operands[count] = indices
-    for index, value in enumerate(fenced):
-        operation.operands[count + 1 + index] = value
-    operation.attributes["scatter_dimension_numbers"] = hlo.ScatterDimensionNumbers.get(
-        update_window_dims=list(range(batch_rank, update_rank)),
-        inserted_window_dims=canonical_inserted,
-        input_batching_dims=[],
-        scatter_indices_batching_dims=[],
-        scattered_dims_to_operand_dims=list(range(len(scattered))),
-        index_vector_dim=vector,
-    )
-    restore = _inverse_permutation(operand_order)
-    with ir.InsertionPoint.after(operation):
-        for result, destination, value in zip(
-            operation.results, destinations, permuted_inputs, strict=True
-        ):
-            result.set_type(destination.type)
-            shape = list(ir.RankedTensorType(value.type).shape)
-            kept = (
-                result
-                if destination == value
-                else hlo.SliceOp(result, [0] * len(shape), shape, [1] * len(shape)).result
-            )
-            restored = _transposed(kept, restore)
-            if restored != result:
-                consumer = (kept if kept != result else restored).owner
-                if isinstance(consumer, ir.Block):
-                    raise RuntimeError(
-                        "Internal invariant failed: restore has no producer."
-                    )
-                result.replace_all_uses_except(restored, consumer.operation)
 
 
 def _in_place_destinations(operation: Any, /) -> list[Any]:
@@ -776,7 +334,7 @@ def _iree_in_place_hazards(module: str, /) -> tuple[str, ...]:
         ],
         immediate_input=module.encode("utf-8"),
     )
-    with _ir_context():
+    with stablehlo_ir_context():
         parsed = ir.Module.parse(inlined.decode("utf-8"))
         operations: list[Any] = []
 
@@ -802,35 +360,12 @@ def _iree_in_place_hazards(module: str, /) -> tuple[str, ...]:
 def _legalized_iree_input(module: str, /) -> str:
     """Return exported StableHLO in the form IREE compiles exactly.
 
-    IREE's ``llvm-cpu`` input conversion rejects scatters whose scattered axes
-    are not leading (for example ``vmap`` of a segment sum) or carry update
-    windows, stack-allocates producers it fuses into scatter dispatches, and
-    reads zeros for out-of-range gather starts. Scatters are rewritten into
-    IREE's point form (see ``_legalize_scatter``) and gather starts are
-    clamped as StableHLO specifies (``_clamp_gather_indices``); both rewrites
-    are exact. Forms that cannot be expressed statically, and in-place update
-    patterns IREE's stream lowering would alias (``_iree_in_place_hazards``),
-    refuse with ``ValueError``.
+    Scatters are rewritten into point form and gather starts are clamped via the
+    shared StableHLO AST pass; in-place update patterns IREE's stream lowering
+    would alias (``_iree_in_place_hazards``) refuse with ``ValueError``.
     """
 
-    with _ir_context(), ir.Location.unknown():
-        parsed = ir.Module.parse(module)
-        rewrites: list[ir.Operation] = []
-
-        def collect(operation: ir.Operation) -> ir.WalkResult:
-            if operation.name in ("stablehlo.scatter", "stablehlo.gather"):
-                rewrites.append(operation)
-            return ir.WalkResult.ADVANCE
-
-        parsed.operation.walk(collect)
-        for operation in rewrites:
-            if operation.name == "stablehlo.scatter":
-                _legalize_scatter(operation)
-            else:
-                _clamp_gather_indices(operation)
-        if not parsed.operation.verify():
-            raise ValueError("Legalized IREE input module failed verification.")
-        legalized = str(parsed)
+    legalized = legalize_stablehlo_scatters_and_gathers(module)
     hazards = _iree_in_place_hazards(legalized)
     if hazards:
         raise ValueError(
@@ -841,23 +376,137 @@ def _legalized_iree_input(module: str, /) -> str:
     return legalized
 
 
-IREEExecutableFormat: TypeAlias = Literal["embedded-elf", "system-library"]
+type IREETargetBackend = Literal[
+    "llvm-cpu", "vmvx", "cuda", "rocm", "metal-spirv", "vulkan-spirv"
+]
+"""Closed set of supported IREE compilation target backends."""
+
+type IREERuntimeDriver = Literal[
+    "local-task", "local-sync", "cuda", "hip", "metal", "vulkan"
+]
+"""Closed set of supported IREE HAL runtime drivers."""
+
+type IREEExecutableFormat = Literal["embedded-elf", "system-library"]
+"""Executable linkage format for CPU IREE compilations."""
 
 
-def _executable_platform(executable_format: IREEExecutableFormat, /) -> str:
-    """Host constraint of one compiled executable format.
+def _validate_iree_backend_driver(
+    target_backend: IREETargetBackend,
+    runtime_driver: IREERuntimeDriver,
+    /,
+) -> None:
+    """Refuse incompatible target backend and runtime driver pairings."""
+    match target_backend:
+        case "llvm-cpu" | "vmvx":
+            compatible = runtime_driver in ("local-task", "local-sync")
+            expected = "local-task or local-sync"
+        case "cuda":
+            compatible = runtime_driver == "cuda"
+            expected = "cuda"
+        case "rocm":
+            compatible = runtime_driver == "hip"
+            expected = "hip"
+        case "metal-spirv":
+            compatible = runtime_driver == "metal"
+            expected = "metal"
+        case "vulkan-spirv":
+            compatible = runtime_driver == "vulkan"
+            expected = "vulkan"
+        case _:
+            assert_never(target_backend)
+    if not compatible:
+        raise ValueError(
+            f"IREE target_backend {target_backend!r} is incompatible with "
+            f"runtime_driver {runtime_driver!r}; expected {expected}."
+        )
 
-    An embedded ELF is OS-independent but bound to the compiling machine
-    architecture; a system library is a host shared library bound to the
-    compiling OS, architecture, and system linker/C math library.
+
+_IREE_ARCH_ARGUMENTS = {
+    "cuda": "--iree-cuda-target",
+    "rocm": "--iree-rocm-target",
+    "vulkan-spirv": "--iree-vulkan-target",
+}
+
+
+def _validate_target_arch(target_backend: IREETargetBackend, arch: str | None, /) -> None:
+    if arch is None:
+        return
+    if target_backend not in _IREE_ARCH_ARGUMENTS:
+        raise ValueError(f"IREE target {target_backend!r} does not accept target_arch.")
+    if (
+        not isinstance(arch, str)
+        or re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*", arch) is None
+    ):
+        raise ValueError("IREE target_arch must be one architecture or device name.")
+
+
+def _require_iree_feature(
+    requested: str, offered: Sequence[str], feature: str, /
+) -> None:
+    if requested not in offered:
+        raise BackendUnavailableError(
+            "iree",
+            "compiled-inference",
+            "install phydrax[iree]",
+            f"installed provider has no {feature} {requested!r}; "
+            f"available: {', '.join(sorted(offered)) or 'none'}.",
+        )
+
+
+def _is_host_runtime_driver(runtime_driver: IREERuntimeDriver, /) -> bool:
+    """Whether ``runtime_driver`` executes solely on the host CPU."""
+    match runtime_driver:
+        case "local-task" | "local-sync":
+            return True
+        case "cuda" | "hip" | "metal" | "vulkan":
+            return False
+        case _:
+            assert_never(runtime_driver)
+
+
+def _iree_execution_capabilities(
+    runtime_driver: IREERuntimeDriver, /
+) -> ExecutionCapabilities:
+    """Truthful execution capabilities for an IREE runtime driver."""
+    host_only = _is_host_runtime_driver(runtime_driver)
+    return ExecutionCapabilities(
+        "compiled-inference",
+        host_only=host_only,
+        jit=False,
+        vmap=False,
+    )
+
+
+def _executable_platform(
+    executable_format: IREEExecutableFormat,
+    target_backend: IREETargetBackend = "llvm-cpu",
+    /,
+) -> str:
+    """Host and target constraint of one compiled executable format.
+
+    An embedded ELF for CPU is OS-independent and bound to the compiling machine
+    architecture; a system library is bound to OS, architecture, and system
+    linker/C math library; GPU target binaries bind the target backend, OS, and
+    host architecture.
     """
 
     machine = platform.machine().lower()
-    if executable_format == "embedded-elf":
-        return f"embedded-elf-{machine}"
-    return f"system-library-{sys.platform}-{machine}"
+    match target_backend:
+        case "llvm-cpu" | "vmvx":
+            match executable_format:
+                case "embedded-elf":
+                    return f"embedded-elf-{machine}"
+                case "system-library":
+                    return f"system-library-{sys.platform}-{machine}"
+                case _:
+                    assert_never(executable_format)
+        case "cuda" | "rocm" | "metal-spirv" | "vulkan-spirv":
+            return f"{target_backend}-{sys.platform}-{machine}"
+        case _:
+            assert_never(target_backend)
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class IREEExportPolicy:
     """Static IREE compilation target, runtime driver, and executable format.
@@ -871,22 +520,32 @@ class IREEExportPolicy:
     ``llvm-cpu`` backend. ``system_linker`` is the linker executable; when
     omitted it is resolved once from ``PATH`` as ``ld`` and recorded as an
     absolute path, so compilation never searches the environment again.
+    ``target_arch`` optionally supplies the compiler's CUDA, ROCm, or Vulkan
+    architecture/device name; when omitted, IREE chooses its own default.
     """
 
-    target_backend: str = "llvm-cpu"
-    runtime_driver: str = "local-task"
+    target_backend: IREETargetBackend = "llvm-cpu"
+    runtime_driver: IREERuntimeDriver = "local-task"
     executable_format: IREEExecutableFormat = "embedded-elf"
     system_linker: str | None = None
+    target_arch: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.target_backend or not self.runtime_driver:
-            raise ValueError("IREE target_backend and runtime_driver must be non-empty.")
-        parse(self.executable_format, IREEExecutableFormat, "executable_format")
-        if self.executable_format == "embedded-elf":
+        target_backend = parse(self.target_backend, IREETargetBackend, "target_backend")
+        runtime_driver = parse(self.runtime_driver, IREERuntimeDriver, "runtime_driver")
+        executable_format = parse(
+            self.executable_format, IREEExecutableFormat, "executable_format"
+        )
+        object.__setattr__(self, "target_backend", target_backend)
+        object.__setattr__(self, "runtime_driver", runtime_driver)
+        object.__setattr__(self, "executable_format", executable_format)
+        _validate_iree_backend_driver(target_backend, runtime_driver)
+        _validate_target_arch(target_backend, self.target_arch)
+        if executable_format == "embedded-elf":
             if self.system_linker is not None:
                 raise ValueError("Embedded-ELF IREE executables use no system linker.")
             return
-        if self.target_backend != "llvm-cpu":
+        if target_backend != "llvm-cpu":
             raise ValueError(
                 "IREE system-library executables require the llvm-cpu target backend."
             )
@@ -899,6 +558,11 @@ class IREEExportPolicy:
         object.__setattr__(self, "system_linker", str(resolved))
 
     @property
+    def execution_capabilities(self) -> ExecutionCapabilities:
+        """Truthful execution capabilities of artifacts compiled under this policy."""
+        return _iree_execution_capabilities(self.runtime_driver)
+
+    @property
     def compiler_arguments(self) -> tuple[str, ...]:
         linkage = (
             (
@@ -908,14 +572,23 @@ class IREEExportPolicy:
             if self.executable_format == "system-library"
             else ()
         )
+        arch = (
+            ()
+            if self.target_arch is None
+            else (f"{_IREE_ARCH_ARGUMENTS[self.target_backend]}={self.target_arch}",)
+        )
         return (
             "--iree-input-demote-f64-to-f32=false",
             "--iree-input-demote-i64-to-i32=false",
+            "--iree-input-demote-f32-to-f16=false",
+            "--iree-global-opt-demote-contraction-inputs-operations=none",
             "--iree-opt-const-expr-hoisting=false",
             *linkage,
+            *arch,
         )
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class IREEArtifactManifest:
     """Canonical executable identity, ABI, and validation evidence."""
@@ -926,8 +599,8 @@ class IREEArtifactManifest:
     module_sha256: str
     compiler_version: str
     runtime_version: str
-    target_backend: str
-    runtime_driver: str
+    target_backend: IREETargetBackend
+    runtime_driver: IREERuntimeDriver
     executable_format: IREEExecutableFormat
     executable_platform: str
     system_linker: str | None
@@ -947,8 +620,33 @@ class IREEArtifactManifest:
     maximum_absolute_errors: tuple[float, ...] | None
     maximum_relative_errors: tuple[float, ...] | None
     domain_contract: str | None = None
+    target_arch: str | None = None
 
     def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "target_backend",
+            parse(self.target_backend, IREETargetBackend, "target_backend"),
+        )
+        object.__setattr__(
+            self,
+            "runtime_driver",
+            parse(self.runtime_driver, IREERuntimeDriver, "runtime_driver"),
+        )
+        object.__setattr__(
+            self,
+            "executable_format",
+            parse(self.executable_format, IREEExecutableFormat, "executable_format"),
+        )
+        _validate_iree_backend_driver(self.target_backend, self.runtime_driver)
+        _validate_target_arch(self.target_backend, self.target_arch)
+        if (
+            self.executable_format == "system-library"
+            and self.target_backend != "llvm-cpu"
+        ):
+            raise ValueError(
+                "IREE system-library executables require the llvm-cpu target backend."
+            )
         if (
             not self.input_names
             or len(self.input_names) != len(self.input_shapes)
@@ -991,7 +689,7 @@ class IREEArtifactManifest:
     @classmethod
     def from_dict(cls, value: Mapping[str, Any], /) -> "IREEArtifactManifest":
         expected = set(cls.__dataclass_fields__)
-        missing = expected - set(value)
+        missing = (expected - {"target_arch"}) - set(value)
         unknown = set(value) - expected
         if missing or unknown:
             if {"executable_format", "executable_platform"} <= missing:
@@ -1010,8 +708,12 @@ class IREEArtifactManifest:
             module_sha256=str(value["module_sha256"]),
             compiler_version=str(value["compiler_version"]),
             runtime_version=str(value["runtime_version"]),
-            target_backend=str(value["target_backend"]),
-            runtime_driver=str(value["runtime_driver"]),
+            target_backend=parse(
+                value["target_backend"], IREETargetBackend, "target_backend"
+            ),
+            runtime_driver=parse(
+                value["runtime_driver"], IREERuntimeDriver, "runtime_driver"
+            ),
             executable_format=parse(
                 value["executable_format"], IREEExecutableFormat, "executable_format"
             ),
@@ -1049,6 +751,7 @@ class IREEArtifactManifest:
                 if value["domain_contract"] is None
                 else str(value["domain_contract"])
             ),
+            target_arch=value.get("target_arch"),
         )
 
     def binding_identity(self) -> ArtifactBindingIdentity:
@@ -1094,6 +797,7 @@ class IREEArtifactManifest:
                     "runtime_driver": self.runtime_driver,
                     "executable_format": self.executable_format,
                     "executable_platform": self.executable_platform,
+                    **({"target_arch": self.target_arch} if self.target_arch else {}),
                     **(
                         {}
                         if self.system_linker is None
@@ -1118,6 +822,7 @@ class IREEArtifactManifest:
         return value
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class IREEExportResult:
     """Published executable bundle and native-parity evidence."""
@@ -1262,14 +967,25 @@ def _require_declared_abi(
                 )
 
 
+def _admit_iree_entry(module: Any, manifest: IREEArtifactManifest, /) -> Any:
+    entry = module.lookup_function(manifest.entry_point)
+    if entry is None:
+        raise ValueError(f"IREE module has no entry point {manifest.entry_point!r}.")
+    _require_declared_abi(manifest, entry.reflection)
+    return entry
+
+
+@final
 class IREEExecutable:
     """Loaded IREE executable with exact positional input and output ABI checks.
 
-    The executable runs on the host (`capabilities.tier == "compiled-inference"`,
-    host-only): `jit`, `vmap`, `grad`, `jvp`, and `vjp` are refused before the
-    module is invoked. `binding` is the manifest's artifact binding identity.
-    The manifest's input and output ABI must equal the entry point's reflected
-    ``iree.abi.declaration``.
+    The executable declares ``capabilities.tier == "compiled-inference"`` with
+    ``host_only`` truthfully matching its HAL ``runtime_driver`` (``True`` for
+    ``local-task`` / ``local-sync``, ``False`` for GPU HAL drivers ``cuda``,
+    ``hip``, ``metal``, ``vulkan``). ``jit``, ``vmap``, ``grad``, ``jvp``, and
+    ``vjp`` are refused before the module is invoked. ``binding`` is the
+    manifest's artifact binding identity. The manifest's input and output ABI
+    must equal the entry point's reflected ``iree.abi.declaration``.
 
     Invocation uses IREE's VM/HAL contract directly (``VmContext.invoke`` with
     HAL buffer views). Each result's HAL element type and shape are compared
@@ -1280,7 +996,9 @@ class IREEExecutable:
     output buffer for the life of the process.
     """
 
-    capabilities = ExecutionCapabilities("compiled-inference", host_only=True)
+    capabilities: ExecutionCapabilities = ExecutionCapabilities(
+        "compiled-inference", host_only=True
+    )
 
     def __init__(
         self,
@@ -1290,15 +1008,24 @@ class IREEExecutable:
     ) -> None:
         compiler, runtime = import_iree()
         del compiler
-        config = runtime.Config(manifest.runtime_driver)
+        _require_iree_feature(
+            manifest.runtime_driver, runtime.HalDriver.query(), "HAL runtime driver"
+        )
+        try:
+            config = runtime.Config(manifest.runtime_driver)
+        except (ValueError, RuntimeError) as error:
+            raise BackendUnavailableError(
+                "iree",
+                "compiled-inference",
+                f"usable {manifest.runtime_driver} device",
+                str(error),
+            ) from error
         context = runtime.SystemContext(config=config)
         module = runtime.VmModule.copy_buffer(context.instance, module_bytes)
         context.add_vm_module(module)
-        function = module.lookup_function(manifest.entry_point)
-        if function is None:
-            raise ValueError(f"IREE module has no entry point {manifest.entry_point!r}.")
-        _require_declared_abi(manifest, function.reflection)
+        function = _admit_iree_entry(module, manifest)
         self.manifest = manifest
+        self.capabilities = _iree_execution_capabilities(manifest.runtime_driver)
         self.binding = manifest.binding_identity()
         self._runtime = runtime
         self._device = config.device
@@ -1323,8 +1050,7 @@ class IREEExecutable:
             arguments.push_ref(
                 self._device.allocator.allocate_buffer_copy(
                     memory_type=runtime.MemoryType.DEVICE_LOCAL,
-                    allowed_usage=runtime.BufferUsage.DEFAULT
-                    | runtime.BufferUsage.MAPPING,
+                    allowed_usage=runtime.BufferUsage.DEFAULT,
                     device=self._device,
                     buffer=np.require(array, requirements="C"),
                     element_type=interop.map_dtype_to_element_type(array.dtype),
@@ -1369,14 +1095,38 @@ class IREEExecutable:
             expected = np.dtype(dtype)
             boolean = expected == np.bool_
             stored = np.dtype(np.uint8) if boolean else expected
-            if view.byte_length != int(np.prod(shape, dtype=np.int64)) * stored.itemsize:
+            element_count = math.prod(shape)
+            if view.byte_length != element_count * stored.itemsize:
                 raise RuntimeError(
                     f"{label} byte length differs from its {dtype} shape {shape}."
                 )
-            mapped = view.map()
-            with memoryview(mapped) as memory:
-                values = np.frombuffer(memory, dtype=stored).reshape(shape).copy()
-            del mapped
+            if element_count == 0:
+                values = np.empty(shape, dtype=stored)
+            else:
+                source = view.get_buffer()
+                if source.memory_type() & int(
+                    runtime.MemoryType.HOST_VISIBLE
+                ) and source.allowed_usage() & int(runtime.BufferUsage.MAPPING_SCOPED):
+                    mapped = view.map()
+                else:
+                    staging = self._device.allocator.allocate_buffer(
+                        memory_type=runtime.MemoryType.HOST_LOCAL
+                        | runtime.MemoryType.DEVICE_VISIBLE,
+                        allowed_usage=runtime.BufferUsage.TRANSFER_TARGET
+                        | runtime.BufferUsage.MAPPING_SCOPED,
+                        allocation_size=source.byte_length(),
+                    )
+                    semaphore = self._device.create_semaphore(0)
+                    self._device.queue_copy(source, staging, [], [(semaphore, 1)])
+                    semaphore.wait(1)
+                    mapped = staging.map()
+                with memoryview(mapped) as memory:
+                    values = (
+                        np.frombuffer(memory, dtype=stored, count=element_count)
+                        .reshape(shape)
+                        .copy()
+                    )
+                del mapped
             if boolean:
                 if np.any(values > 1):
                     raise RuntimeError(
@@ -1388,6 +1138,13 @@ class IREEExecutable:
 
     def __call__(self, *args: Any) -> np.ndarray | tuple[np.ndarray, ...]:
         _require_execution(self.capabilities, args)
+        if inside_jax_transformation() or any(
+            isinstance(leaf, jax.core.Tracer) for leaf in jax.tree_util.tree_leaves(args)
+        ):
+            raise TypeError(
+                "Compiled IREE executable cannot run inside JAX transformations "
+                "(jit, vmap, grad, jvp, vjp); call it eagerly with concrete values."
+            )
         if len(args) != len(self.manifest.input_shapes):
             raise ValueError(
                 f"IREE executable expected {len(self.manifest.input_shapes)} inputs; got {len(args)}."
@@ -1483,12 +1240,103 @@ def load_iree(
         raise ValueError(
             "IREE artifact compiler/runtime versions differ from the runtime."
         )
-    if manifest.executable_platform != _executable_platform(manifest.executable_format):
+    if manifest.executable_platform != _executable_platform(
+        manifest.executable_format, manifest.target_backend
+    ):
         raise ValueError(
             f"IREE {manifest.executable_format} executable was compiled for "
             f"{manifest.executable_platform}, not this host."
         )
     return IREEExecutable(manifest, module_bytes)
+
+
+def _compile_iree_module(
+    exported: jax.export.Exported, policy: IREEExportPolicy, /
+) -> tuple[bytes, ModuleType]:
+    compiler, runtime = import_iree()
+    _require_iree_feature(
+        policy.target_backend, compiler.query_available_targets(), "compiler target"
+    )
+    _require_iree_feature(
+        policy.runtime_driver, runtime.HalDriver.query(), "HAL runtime driver"
+    )
+    binary = compiler.tools.compile_str(
+        _legalized_iree_input(exported.mlir_module()),
+        target_backends=[policy.target_backend],
+        extra_args=policy.compiler_arguments,
+    )
+    return bytes(binary), runtime
+
+
+def _validate_iree_parity(
+    executable: IREEExecutable,
+    export_function: Callable[..., Any],
+    input_arrays: Sequence[jax.Array],
+    rtol: float,
+    atol: float,
+    /,
+) -> IREEArtifactManifest:
+    manifest = executable.manifest
+    native_result = export_function(*input_arrays)
+    native_outputs = (
+        native_result if isinstance(native_result, tuple) else (native_result,)
+    )
+    output_count = len(manifest.output_names)
+    if len(native_outputs) != output_count:
+        raise RuntimeError(
+            f"Native output arity changed after export: expected {output_count}; "
+            f"got {len(native_outputs)}."
+        )
+    deployed_result = executable(*(np.asarray(value) for value in input_arrays))
+    deployed_outputs = (
+        deployed_result if isinstance(deployed_result, tuple) else (deployed_result,)
+    )
+    absolute_errors: list[float] = []
+    relative_errors: list[float] = []
+    for index, (name, native_value, deployed) in enumerate(
+        zip(manifest.output_names, native_outputs, deployed_outputs, strict=True)
+    ):
+        native = np.asarray(native_value)
+        expected_shape = manifest.output_shapes[index]
+        expected_dtype = manifest.output_dtypes[index]
+        label = f"IREE output {index} ({name!r})"
+        if tuple(native.shape) != expected_shape:
+            raise RuntimeError(
+                f"Native {label.lower()} shape changed after export: expected "
+                f"{expected_shape}; got {native.shape}."
+            )
+        if native.dtype.str != expected_dtype:
+            raise RuntimeError(
+                f"Native {label.lower()} dtype changed after export: expected "
+                f"{expected_dtype}; got {native.dtype.str}."
+            )
+        if not np.all(np.isfinite(native)):
+            raise RuntimeError(f"Native {label.lower()} contains non-finite values.")
+        if np.issubdtype(native.dtype, np.inexact):
+            absolute = np.abs(native - deployed)
+            scale = np.maximum(np.abs(native), np.finfo(native.real.dtype).tiny)
+            output_ok = bool(np.allclose(native, deployed, rtol=rtol, atol=atol))
+        else:
+            native_numeric = native.astype(np.float64)
+            deployed_numeric = deployed.astype(np.float64)
+            absolute = np.abs(native_numeric - deployed_numeric)
+            scale = np.maximum(np.abs(native_numeric), np.finfo(np.float64).tiny)
+            output_ok = bool(np.array_equal(native, deployed))
+        max_absolute_error = float(np.max(absolute, initial=0.0))
+        max_relative_error = float(np.max(absolute / scale, initial=0.0))
+        if not output_ok:
+            raise RuntimeError(
+                f"{label} failed native parity: max_abs={max_absolute_error:.3e}, "
+                f"max_rel={max_relative_error:.3e}."
+            )
+        absolute_errors.append(max_absolute_error)
+        relative_errors.append(max_relative_error)
+    return replace(
+        manifest,
+        validation_ok=True,
+        maximum_absolute_errors=tuple(absolute_errors),
+        maximum_relative_errors=tuple(relative_errors),
+    )
 
 
 def save_iree(
@@ -1515,11 +1363,9 @@ def save_iree(
     manifest and bound into the artifact identity, for domain owners whose ABI
     carries semantics beyond array names, shapes, and dtypes.
 
-    The body is one publication transaction on purpose: export, legalized
-    compile, manifest identity (including executable format/platform/linker),
-    native-parity validation, and atomic publication share the same module
-    bytes and provisional manifest, so nothing is published unless every
-    earlier step succeeded on exactly those bytes.
+    The publication transaction binds ABI reflection, optional parity, and
+    atomic publication to the same VMFB bytes and manifest. A failed phase
+    cannot publish a partial or unvalidated replacement.
     """
 
     contract_json = (
@@ -1535,12 +1381,22 @@ def save_iree(
 
     if key is not None:
         raise ValueError("IREE export requires key=None for deterministic inference.")
+    if not isinstance(validate, bool):
+        raise TypeError("validate must be a bool.")
+    if not all(
+        math.isfinite(float(value)) and float(value) >= 0.0 for value in (rtol, atol)
+    ):
+        raise ValueError("rtol and atol must be finite and non-negative.")
     policy_ = IREEExportPolicy() if policy is None else policy
     if not isinstance(policy_, IREEExportPolicy):
         raise TypeError("policy must be IREEExportPolicy or None.")
-    input_arrays = tuple(jnp.asarray(value) for value in inputs)
-    if not input_arrays:
-        raise ValueError("IREE export requires at least one concrete input array.")
+    input_arrays = tuple(_normalize_export_input(value) for value in inputs)
+    if not input_arrays or any(
+        isinstance(value, jax.ShapeDtypeStruct) for value in input_arrays
+    ):
+        raise ValueError(
+            "IREE export requires at least one concrete input array and no abstract inputs."
+        )
     names = (
         tuple(f"input_{index}" for index in range(len(input_arrays)))
         if input_names is None
@@ -1558,7 +1414,7 @@ def save_iree(
         postprocess=postprocess,
         vectorize=bool(vectorize),
     )
-    exported = jax.export.export(jax.jit(export_function))(*input_arrays)
+    exported = export_stablehlo_module(export_function, input_arrays, platforms=("cpu",))
     output_avals = exported.out_avals
     output_count = len(output_avals)
     single_array_tree = jax.tree.structure(0)
@@ -1580,14 +1436,7 @@ def save_iree(
     if len(set(output_names_)) != len(output_names_):
         raise ValueError("output_names must be unique.")
 
-    compiler, _ = import_iree()
-    module_bytes = bytes(
-        compiler.tools.compile_str(
-            _legalized_iree_input(exported.mlir_module()),
-            target_backends=[policy_.target_backend],
-            extra_args=policy_.compiler_arguments,
-        )
-    )
+    module_bytes, runtime = _compile_iree_module(exported, policy_)
     module_hash = _sha256_bytes(module_bytes)
     versions = dict(iree_availability().versions)
     compiler_version = versions["iree-base-compiler"]
@@ -1600,7 +1449,9 @@ def save_iree(
         "target_backend": policy_.target_backend,
         "runtime_driver": policy_.runtime_driver,
         "executable_format": policy_.executable_format,
-        "executable_platform": _executable_platform(policy_.executable_format),
+        "executable_platform": _executable_platform(
+            policy_.executable_format, policy_.target_backend
+        ),
         "system_linker": policy_.system_linker,
         "function_name": exported.fun_name,
         "calling_convention_version": exported.calling_convention_version,
@@ -1614,6 +1465,8 @@ def save_iree(
         "has_preprocess": preprocess is not None,
         "has_postprocess": postprocess is not None,
     }
+    if policy_.target_arch is not None:
+        metadata["target_arch"] = policy_.target_arch
     if contract_json is not None:
         metadata["domain_contract"] = contract_json
     artifact_id = canonical_fingerprint(metadata)
@@ -1645,74 +1498,20 @@ def save_iree(
         maximum_absolute_errors=None,
         maximum_relative_errors=None,
         domain_contract=contract_json,
+        target_arch=policy_.target_arch,
     )
-    executable = IREEExecutable(provisional, module_bytes)
-    validation_ok = None
-    maximum_absolute_errors = None
-    maximum_relative_errors = None
     if validate:
-        native_result = export_function(*input_arrays)
-        native_outputs = (
-            native_result if isinstance(native_result, tuple) else (native_result,)
+        manifest = _validate_iree_parity(
+            IREEExecutable(provisional, module_bytes),
+            export_function,
+            input_arrays,
+            float(rtol),
+            float(atol),
         )
-        if len(native_outputs) != len(output_names_):
-            raise RuntimeError(
-                f"Native output arity changed after export: expected {len(output_names_)}; got {len(native_outputs)}."
-            )
-        deployed_result = executable(*(np.asarray(value) for value in input_arrays))
-        deployed_outputs = (
-            deployed_result if isinstance(deployed_result, tuple) else (deployed_result,)
-        )
-        absolute_errors: list[float] = []
-        relative_errors: list[float] = []
-        for index, (name, native_value, deployed) in enumerate(
-            zip(output_names_, native_outputs, deployed_outputs, strict=True)
-        ):
-            native = np.asarray(native_value)
-            expected_shape = provisional.output_shapes[index]
-            expected_dtype = provisional.output_dtypes[index]
-            label = f"IREE output {index} ({name!r})"
-            if tuple(native.shape) != expected_shape:
-                raise RuntimeError(
-                    f"Native {label.lower()} shape changed after export: expected {expected_shape}; got {native.shape}."
-                )
-            if native.dtype.str != expected_dtype:
-                raise RuntimeError(
-                    f"Native {label.lower()} dtype changed after export: expected "
-                    f"{expected_dtype}; got {native.dtype.str}."
-                )
-            if not np.all(np.isfinite(native)):
-                raise RuntimeError(f"Native {label.lower()} contains non-finite values.")
-
-            if np.issubdtype(native.dtype, np.inexact):
-                absolute = np.abs(native - deployed)
-                scale = np.maximum(np.abs(native), np.finfo(native.real.dtype).tiny)
-                output_ok = bool(
-                    np.allclose(native, deployed, rtol=float(rtol), atol=float(atol))
-                )
-            else:
-                native_numeric = native.astype(np.float64)
-                deployed_numeric = deployed.astype(np.float64)
-                absolute = np.abs(native_numeric - deployed_numeric)
-                scale = np.maximum(np.abs(native_numeric), np.finfo(np.float64).tiny)
-                output_ok = bool(np.array_equal(native, deployed))
-            max_absolute_error = float(np.max(absolute, initial=0.0))
-            max_relative_error = float(np.max(absolute / scale, initial=0.0))
-            absolute_errors.append(max_absolute_error)
-            relative_errors.append(max_relative_error)
-            if not output_ok:
-                raise RuntimeError(
-                    f"{label} failed native parity: max_abs={max_absolute_error:.3e}, max_rel={max_relative_error:.3e}."
-                )
-        validation_ok = True
-        maximum_absolute_errors = tuple(absolute_errors)
-        maximum_relative_errors = tuple(relative_errors)
-    manifest = replace(
-        provisional,
-        validation_ok=validation_ok,
-        maximum_absolute_errors=maximum_absolute_errors,
-        maximum_relative_errors=maximum_relative_errors,
-    )
+    else:
+        module = runtime.VmModule.copy_buffer(runtime.VmInstance(), module_bytes)
+        _admit_iree_entry(module, provisional)
+        manifest = provisional
     destination = Path(path)
     publication = publish_resource_set(
         destination,
@@ -1745,6 +1544,8 @@ __all__ = [
     "IREEExecutableFormat",
     "IREEExportPolicy",
     "IREEExportResult",
+    "IREERuntimeDriver",
+    "IREETargetBackend",
     "load_iree",
     "save_iree",
 ]

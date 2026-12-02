@@ -2,6 +2,10 @@
 # Copyright © 2026 PHYDRA, Inc. All rights reserved.
 #
 
+from importlib import import_module
+from typing import Any, TYPE_CHECKING
+
+from .._jax_config import process_numerics
 from ._cold_plasma import (
     ColdPlasmaCharacteristicFrequencies,
     ColdPlasmaDielectric,
@@ -163,6 +167,17 @@ from ._uniform_motion_field import (
 )
 
 
+if TYPE_CHECKING:
+    from . import propagation as propagation
+
+
+def __getattr__(name: str) -> Any:
+    with process_numerics():
+        if name == "propagation":
+            return import_module(f"{__name__}.propagation")
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "AbstractGyrotropicDistribution",
     "AbstractMagneticFieldProvider",
@@ -286,6 +301,7 @@ __all__ = [
     "emns_field_actuation_matrix",
     "emns_wrench_actuation_matrix",
     "pack_symmetric_traceless_gradient",
+    "propagation",
     "read_srw_output",
     "read_symphony_output",
     "read_ufgc_output",

@@ -4,22 +4,34 @@ requires-python = "==3.13.*"
 resolution-markers = [
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra == 'extra-7-phydrax-tpu'",
     "sys_platform == 'emscripten' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra == 'extra-7-phydrax-tpu'",
-    "sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra == 'extra-7-phydrax-tpu'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra == 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra == 'extra-7-phydrax-tpu'",
+    "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra == 'extra-7-phydrax-tpu') or (sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra == 'extra-7-phydrax-tpu')",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'emscripten' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
-    "sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra == 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'emscripten' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
-    "sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
-    "sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra == 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cpu' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra == 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'win32' and extra == 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'emscripten' and extra == 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
-    "sys_platform != 'emscripten' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra == 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
     "sys_platform == 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
     "sys_platform == 'emscripten' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
-    "sys_platform != 'emscripten' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu'",
+    "(platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu') or (sys_platform != 'emscripten' and sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-7-phydrax-cpu' and extra != 'extra-7-phydrax-cuda13' and extra != 'extra-7-phydrax-metal' and extra != 'extra-7-phydrax-rocm10' and extra != 'extra-7-phydrax-tpu')",
 ]
 conflicts = [[
     { package = "phydrax", extra = "cpu" },
@@ -79,6 +91,19 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/a1/98/7e457a3b014976887a050561955c0b76e1e7e2d6e27b78ecef2ef80518f2/anyio-4.16.0.tar.gz", hash = "sha256:59bb03251907983d1603d27c3087ddb1e93299ea2163adcdba37899a4fb12ffb", size = 310971, upload-time = "2026-11-01T11:20:07.282Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a9/16/7757fb84c819accc7d7e9af5291b261e4abb8627ee040f99e7d35ef2457a/anyio-4.16.0-py3-none-any.whl", hash = "sha256:c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026", size = 134521, upload-time = "2026-11-01T11:20:05.59Z" },
+]
+
+[[package]]
+name = "apache-tvm-ffi"
+version = "0.1.16"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2f/73/a7b59c9a7a4cc4ff232dbdf1d0faf923196eb0ccaaf8bb03dbcd978b84bb/apache_tvm_ffi-0.1.16.tar.gz", hash = "sha256:2e8926324a69779d1447f1b04d5b0268caefe7353bfa67a9aa56989d45e5aab3", size = 2365511, upload-time = "2026-11-11T11:04:37.176Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/c7/44/db0878a2738c1704285c2e7f9d2a91d377581cc33b2d75b87be614c46d34/apache_tvm_ffi-0.1.16-cp313-cp313-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl", hash = "sha256:0c4c5ee5f2b96ef084536329da68622242db8e740c9f3ac422ec84a9f542bff5", size = 3292150, upload-time = "2026-11-11T11:03:40.27Z" },
+    { url = "https://files.pythonhosted.org/packages/e0/f3/4f1d763c1ee00c90d42e766c73920dfa9581ec63383ae1f93447b661f4aa/apache_tvm_ffi-0.1.16-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:2778aa58d4dfa681cb9bf0f745daf22abf2b3a82ea14526fcc9fda52809f564e", size = 3531620, upload-time = "2026-11-11T11:03:41.857Z" },
 ]
 
 [[package]]
@@ -584,7 +609,9 @@ name = "cuda-toolkit"
 version = "13.5.0"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 wheels = [
@@ -595,6 +622,9 @@ wheels = [
 cublas = [
     { name = "nvidia-cublas", version = "13.10.0.20", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
     { name = "nvidia-cuda-nvrtc", version = "13.5.37", source = { registry = "https://pypi.org/simple" }, marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
+]
+cudart = [
+    { name = "nvidia-cuda-runtime", version = "13.5.37", source = { registry = "https://pypi.org/simple" } },
 ]
 
 [[package]]
@@ -1845,6 +1875,84 @@ wheels = [
 ]
 
 [[package]]
+name = "mlir-tensorrt-compiler"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }
+resolution-markers = [
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", hash = "sha256:11f218432fc9224880b93e61312cd9e3bcaf601b9f710e12715f8a2c25d28129" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" }]
+
+[[package]]
+name = "mlir-tensorrt-compiler"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", hash = "sha256:d5ba66ff24674f597a6525b86d98111becf472bfc96c3e2e0d89751b01937360" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" }]
+
+[[package]]
+name = "mlir-tensorrt-runtime"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }
+resolution-markers = [
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl", hash = "sha256:9328d45c3ad38c47643e87ea8f6ec3e5139a2089cb25a84ea8cc27b666733753" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu12'", specifier = "==0.5.0rc3+cu129" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu13'", specifier = "==0.5.0rc3+cu130" },
+]
+provides-extras = ["cu12", "cu13"]
+
+[[package]]
+name = "mlir-tensorrt-runtime"
+version = "0.4.9.dev20260218+cuda13.trt1013"
+source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }
+resolution-markers = [
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+]
+dependencies = [
+    { name = "apache-tvm-ffi" },
+]
+wheels = [
+    { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl", hash = "sha256:9e354994b1731c669c6cc9d462d26a62c17294c15161f1db2458ff4317b289a8" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "apache-tvm-ffi", specifier = ">=0.1.0,<0.2.0" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu12'", specifier = "==0.5.0rc3+cu129" },
+    { name = "flashinfer-jit-cache", marker = "extra == 'cu13'", specifier = "==0.5.0rc3+cu130" },
+]
+provides-extras = ["cu12", "cu13"]
+
+[[package]]
 name = "mmtf-python"
 version = "1.1.3"
 source = { registry = "https://pypi.org/simple" }
@@ -2057,7 +2165,9 @@ name = "nvidia-cublas"
 version = "13.10.0.20"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 dependencies = [
@@ -2110,7 +2220,9 @@ name = "nvidia-cuda-cupti"
 version = "13.5.25"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/62/69/72df99d6efa85017e7ef5404ecf33dffc28be0f876d16db898acab457eae/nvidia_cuda_cupti-13.5.25-py3-none-manylinux_2_25_aarch64.whl", hash = "sha256:d7e4d908315461b6ecbdadfd3c403cc796ed218b293ad117568c947e811cff28", size = 12236153, upload-time = "2026-11-04T23:22:38.648Z" },
@@ -2154,7 +2266,9 @@ name = "nvidia-cuda-nvrtc"
 version = "13.5.37"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 wheels = [
@@ -2183,7 +2297,9 @@ name = "nvidia-cuda-runtime"
 version = "13.5.37"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 wheels = [
@@ -2214,13 +2330,17 @@ name = "nvidia-cudnn-cu13"
 version = "9.29.0.40"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
 dependencies = [
     { name = "nvidia-cublas", version = "13.10.0.20", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/47/bb/55ab9fc71b3b8ca3957ca725ac494dabc619763fc50d2740b42b145e6a94/nvidia_cudnn_cu13-9.29.0.40-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:3adbba481f59362871f90aa538bb8e38821a2017e4e6853ecfd52e9057d25379", size = 582142148, upload-time = "2026-12-02T18:25:46.09Z" },
+    { url = "https://files.pythonhosted.org/packages/b7/93/026d80a7faa58a6df3e2fbefb68f8951362d62d91ef9a7f2cea3d586612f/nvidia_cudnn_cu13-9.29.0.40-py3-none-manylinux_2_27_x86_64.whl", hash = "sha256:281e8733cf5fa4b43c062d39b4286a053567ac21f786de87a7c1794bd5e92c82", size = 498414755, upload-time = "2026-12-02T20:43:23.201Z" },
+    { url = "https://files.pythonhosted.org/packages/b3/c7/a238244ac41973287f863ec7b11a900e2d8fab1741c09d8abd2eee4b14ef/nvidia_cudnn_cu13-9.29.0.40-py3-none-win_arm64.whl", hash = "sha256:cd738126611a966646694d5915e5fc68f0299bc603c1c676b58b28e29e7d656a", size = 257751431, upload-time = "2026-12-02T20:46:23.015Z" },
 ]
 
 [[package]]
@@ -2259,7 +2379,9 @@ name = "nvidia-cufft"
 version = "12.5.0.14"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
 ]
 dependencies = [
     { name = "nvidia-nvjitlink", version = "13.5.37", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
@@ -2290,7 +2412,9 @@ name = "nvidia-curand"
 version = "10.4.5.25"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 wheels = [
@@ -2324,7 +2448,9 @@ name = "nvidia-cusolver"
 version = "12.4.1.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 dependencies = [
@@ -2361,7 +2487,9 @@ name = "nvidia-cusparse"
 version = "12.9.4.2"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 dependencies = [
@@ -2402,7 +2530,9 @@ name = "nvidia-nvjitlink"
 version = "13.5.37"
 source = { registry = "https://pypi.org/simple" }
 resolution-markers = [
-    "sys_platform == 'linux'",
+    "platform_machine == 'aarch64' and sys_platform == 'linux'",
+    "platform_machine == 'x86_64' and sys_platform == 'linux'",
+    "platform_machine != 'aarch64' and platform_machine != 'x86_64' and sys_platform == 'linux'",
     "sys_platform != 'linux' and sys_platform != 'win32'",
 ]
 wheels = [
@@ -2842,6 +2972,13 @@ solvers = [
     { name = "clarabel" },
     { name = "pyscipopt" },
 ]
+tensorrt = [
+    { name = "mlir-tensorrt-compiler", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "mlir-tensorrt-compiler", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "mlir-tensorrt-runtime", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" }, marker = "platform_machine == 'aarch64' and sys_platform == 'linux'" },
+    { name = "mlir-tensorrt-runtime", version = "0.4.9.dev20260218+cuda13.trt1013", source = { url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
+    { name = "tensorrt-cu13-libs", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux') or (platform_machine == 'x86_64' and sys_platform == 'linux')" },
+]
 tests = [
     { name = "hypothesis" },
     { name = "pytest" },
@@ -2902,6 +3039,10 @@ requires-dist = [
     { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9.8.2,<10" },
     { name = "mkdocstrings", marker = "extra == 'docs'", specifier = ">=1.0.8,<2" },
     { name = "mkdocstrings-python", marker = "extra == 'docs'", specifier = ">=2.0.11,<3" },
+    { name = "mlir-tensorrt-compiler", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" },
+    { name = "mlir-tensorrt-compiler", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_compiler-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" },
+    { name = "mlir-tensorrt-runtime", marker = "platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_aarch64.whl" },
+    { name = "mlir-tensorrt-runtime", marker = "platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tensorrt'", url = "https://github.com/NVIDIA/TensorRT-Incubator/releases/download/mlir-tensorrt-v0.4.9/mlir_tensorrt_runtime-0.4.9.dev20260218%2Bcuda13.trt1013-cp313-cp313-linux_x86_64.whl" },
     { name = "mpmath", specifier = ">=1.3.0,<2" },
     { name = "mujoco", marker = "extra == 'robotics'", specifier = ">=3.12.0,<3.13" },
     { name = "mujoco-mjx", marker = "extra == 'robotics'", specifier = ">=3.12.0,<3.13" },
@@ -2937,6 +3078,7 @@ requires-dist = [
     { name = "scikit-learn", marker = "extra == 'ml'", specifier = ">=1.9.1,<1.11" },
     { name = "scipy", specifier = ">=1.18.1,<2" },
     { name = "scipy-stubs", marker = "extra == 'qa'", specifier = ">=1.18.1.1,<1.19" },
+    { name = "tensorrt-cu13-libs", marker = "(platform_machine == 'aarch64' and sys_platform == 'linux' and extra == 'tensorrt') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'tensorrt')", specifier = "==10.13.3.9.post1", index = "https://pypi.nvidia.com/" },
     { name = "ty", marker = "extra == 'qa'", specifier = "==1.0.0" },
     { name = "typing-extensions", specifier = ">=4.16.0,<5" },
     { name = "uproot", marker = "extra == 'root'", specifier = ">=5.7.8,<6" },
@@ -2946,7 +3088,7 @@ requires-dist = [
     { name = "zarr", marker = "extra == 'geo'", specifier = ">=3.4.2,<4" },
     { name = "zospy", marker = "sys_platform == 'win32' and extra == 'opticstudio'", specifier = ">=2.2.0,<3" },
 ]
-provides-extras = ["cpu", "cuda13", "cuda13-tensor", "metal", "rocm10", "tpu", "meshcore", "atomistic", "chemistry", "energy", "geo", "imaging", "ml", "robotics", "root", "solvers", "uq", "grib", "ipopt", "iree", "layout", "onnx", "onnx-export", "opticstudio", "privacy", "pygmt", "rosbag", "xarray", "docs", "notebooks", "qa", "tests"]
+provides-extras = ["cpu", "cuda13", "cuda13-tensor", "metal", "rocm10", "tpu", "meshcore", "atomistic", "chemistry", "energy", "geo", "imaging", "ml", "robotics", "root", "solvers", "uq", "grib", "ipopt", "iree", "layout", "onnx", "onnx-export", "opticstudio", "privacy", "pygmt", "rosbag", "tensorrt", "xarray", "docs", "notebooks", "qa", "tests"]
 
 [[package]]
 name = "phydrax-cuda-major"
@@ -3761,6 +3903,18 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/83/d3/803453b36afefb7c2bb238361cd4ae6125a569b4db67cd9e79846ba2d68c/sympy-1.14.0.tar.gz", hash = "sha256:d3d3fe8df1e5a0b42f0e7bdf50541697dbe7d23746e894990c030e2b05e72517", size = 7793921, upload-time = "2025-04-27T18:05:01.611Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/a2/09/77d55d46fd61b4a135c444fc97158ef34a095e5681d0a6c10b75bf356191/sympy-1.14.0-py3-none-any.whl", hash = "sha256:e091cc3e99d2141a0ba2847328f5479b05d94a6635cb96148ccb3f34671bd8f5", size = 6299353, upload-time = "2025-04-27T18:04:59.103Z" },
+]
+
+[[package]]
+name = "tensorrt-cu13-libs"
+version = "10.13.3.9.post1"
+source = { registry = "https://pypi.nvidia.com/" }
+dependencies = [
+    { name = "cuda-toolkit", version = "13.5.0", source = { registry = "https://pypi.org/simple" }, extra = ["cudart"] },
+]
+wheels = [
+    { url = "https://pypi.nvidia.com/tensorrt-cu13-libs/tensorrt_cu13_libs-10.13.3.9.post1-py2.py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:f5b010fc16982cb131cd3cf171ef9074f01876c21ec5797ed1802fc43fe09b6d" },
+    { url = "https://pypi.nvidia.com/tensorrt-cu13-libs/tensorrt_cu13_libs-10.13.3.9.post1-py2.py3-none-manylinux_2_35_aarch64.whl", hash = "sha256:4175a5a2d2886e4543cb4820cbcf79c56e78c04f146ee145724cc9534d6b0a66" },
 ]
 
 [[package]]

@@ -883,4 +883,286 @@ int32_t tetrahedron_locate(const LocateItems& tree, const LocateTree& nodes,
   });
 }
 
+namespace {
+
+inline bool ray_box_hit(const double* origin, const double* direction, const double* lower,
+                        const double* upper, double max_distance, double tie_tolerance,
+                        double& near_out) noexcept {
+  double t_near = 0.0;
+  double t_far = kInfinity;
+  for (int axis = 0; axis < 3; ++axis) {
+    const double d = direction[axis];
+    if (d == 0.0) {
+      if (origin[axis] < lower[axis] || origin[axis] > upper[axis]) return false;
+    } else {
+      const double inv = 1.0 / d;
+      double lo = (lower[axis] - origin[axis]) * inv;
+      double hi = (upper[axis] - origin[axis]) * inv;
+      if (lo > hi) std::swap(lo, hi);
+      if (lo > t_near) t_near = lo;
+      if (hi < t_far) t_far = hi;
+    }
+  }
+  const double bound =
+      std::isfinite(max_distance)
+          ? (max_distance + tie_tolerance * std::max(1.0, std::abs(max_distance)))
+          : kInfinity;
+  near_out = t_near;
+  return (t_far >= t_near) && (t_near <= bound);
+}
+
+bool in_ray_tie_band(double distance, double nearest, double tolerance) noexcept {
+  return std::isfinite(distance) &&
+         distance - nearest <= tolerance * std::max(1.0, nearest);
+}
+
+struct RayCandidate {
+  double distance = kInfinity;
+  double nearest = kInfinity;
+  int32_t triangle = -1;
+  int32_t entity = -1;
+  double barycentric[3] = {0.0, 0.0, 0.0};
+  int32_t tie_count = 0;
+  bool ambiguous = false;
+  double second_distance = kInfinity;
+};
+
+void merge_ray_hit(double distance, int32_t triangle, int32_t entity, double u, double v,
+                   double tie_anchor, double tie_tolerance, RayCandidate& best) noexcept {
+  if (!std::isfinite(tie_anchor) && distance < best.nearest) {
+    best.second_distance = best.nearest;
+    best.nearest = distance;
+    best.triangle = -1;
+    best.tie_count = 0;
+    best.ambiguous = false;
+  }
+  const bool tied = std::isfinite(tie_anchor)
+                        ? in_ray_tie_band(distance, tie_anchor, tie_tolerance)
+                        : distance == best.nearest;
+  if (!tied) {
+    best.second_distance = std::min(best.second_distance, distance);
+    return;
+  }
+  ++best.tie_count;
+  best.ambiguous |= best.triangle >= 0 && best.entity != entity;
+  if (best.triangle < 0 || triangle < best.triangle) {
+    best.distance = distance;
+    best.triangle = triangle;
+    best.entity = entity;
+    best.barycentric[0] = 1.0 - u - v;
+    best.barycentric[1] = u;
+    best.barycentric[2] = v;
+  }
+}
+
+bool traverse_ray_pass(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup,
+                       const int32_t* entity_ids, const double* origin, const double* u_dir,
+                       double max_distance, const RayQueryConfig& config, int32_t step_limit,
+                       double tie_anchor, std::vector<int64_t>& stack, RayCandidate& best,
+                       int32_t& steps, int32_t& tests) noexcept {
+  const auto stack_cap = static_cast<std::size_t>(config.stack_capacity);
+  stack.clear();
+  stack.push_back(0);
+  while (!stack.empty() && steps < step_limit) {
+    const int64_t node = stack.back();
+    stack.pop_back();
+    ++steps;
+
+    const double search_limit = std::min(max_distance, best.second_distance);
+    double node_near = 0.0;
+    if (!ray_box_hit(origin, u_dir, tree.node_min + 3 * node, tree.node_max + 3 * node,
+                     search_limit, config.tie_tolerance, node_near)) {
+      continue;
+    }
+    const int64_t leaf = tree.leaf[node];
+    if (leaf >= 0) {
+      const int64_t* items = tree.leaf_items + leaf * tree.leaf_width;
+      for (int64_t slot = 0; slot < tree.leaf_width; ++slot) {
+        const int64_t item = items[slot];
+        if (item < 0) continue;
+        if (tests == std::numeric_limits<int32_t>::max()) return false;
+        ++tests;
+        const int32_t* face = soup.faces + 3 * item;
+        const double* v0 = soup.vertices + 3 * static_cast<int64_t>(face[0]);
+        const double* v1 = soup.vertices + 3 * static_cast<int64_t>(face[1]);
+        const double* v2 = soup.vertices + 3 * static_cast<int64_t>(face[2]);
+        double e1[3], e2[3], rel[3], p[3], q[3];
+        subtract3(v1, v0, e1);
+        subtract3(v2, v0, e2);
+        subtract3(origin, v0, rel);
+        cross3(u_dir, e2, p);
+        const double det = dot3(e1, p);
+        const double det_scale = std::sqrt(dot3(e1, e1) * dot3(e2, e2));
+        if (!(std::abs(det) > config.determinant_tolerance * det_scale)) continue;
+        const double u = dot3(rel, p) / det;
+        cross3(rel, e1, q);
+        const double v = dot3(u_dir, q) / det;
+        const double dist = dot3(e2, q) / det;
+        if (!(u >= -config.barycentric_tolerance && v >= -config.barycentric_tolerance &&
+              u + v <= 1.0 + config.barycentric_tolerance && dist > config.forward_tolerance &&
+              dist <= max_distance && std::isfinite(dist))) {
+          continue;
+        }
+        const int32_t tri = static_cast<int32_t>(item);
+        const int32_t ent = entity_ids != nullptr ? entity_ids[item] : tri;
+        merge_ray_hit(dist, tri, ent, u, v, tie_anchor, config.tie_tolerance, best);
+        if (config.any_hit) return true;
+      }
+      continue;
+    }
+
+    const int64_t left = tree.left[node];
+    const int64_t right = tree.right[node];
+    double left_near = 0.0;
+    double right_near = 0.0;
+    const bool left_hit = ray_box_hit(origin, u_dir, tree.node_min + 3 * left,
+                                      tree.node_max + 3 * left, search_limit,
+                                      config.tie_tolerance, left_near);
+    const bool right_hit = ray_box_hit(origin, u_dir, tree.node_min + 3 * right,
+                                       tree.node_max + 3 * right, search_limit,
+                                       config.tie_tolerance, right_near);
+    const auto push_count = static_cast<std::size_t>(left_hit) + right_hit;
+    if (stack.size() + push_count > stack_cap) return false;
+    if (left_near <= right_near) {
+      if (right_hit) stack.push_back(right);
+      if (left_hit) stack.push_back(left);
+    } else {
+      if (left_hit) stack.push_back(left);
+      if (right_hit) stack.push_back(right);
+    }
+  }
+  return stack.empty();
+}
+
+void ray_intersect_one(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup,
+                       const int32_t* entity_ids, const double* origin, const double* direction,
+                       double max_distance, const RayQueryConfig& config,
+                       std::vector<int64_t>& stack, int64_t query,
+                       const RayOutput& output) noexcept {
+  double* point_out = output.points + 3 * query;
+  double* bary_out = output.barycentric + 3 * query;
+  double* normal_out = output.normals + 3 * query;
+
+  const auto write_failure = [&](int32_t status, int32_t tie_count, int32_t steps, int32_t tests) {
+    output.triangles[query] = -1;
+    output.entity_ids[query] = -1;
+    output.distances[query] = 0.0;
+    std::copy(origin, origin + 3, point_out);
+    std::fill(bary_out, bary_out + 3, 0.0);
+    std::fill(normal_out, normal_out + 3, 0.0);
+    output.front_facing[query] = 0;
+    output.tie_count[query] = tie_count;
+    output.uniqueness_margin[query] = 0.0;
+    output.traversal_steps[query] = steps;
+    output.triangle_tests[query] = tests;
+    output.status[query] = status;
+  };
+
+  const bool max_d_valid =
+      std::isfinite(max_distance) || (std::isinf(max_distance) && max_distance > 0.0);
+  const bool finite = std::isfinite(origin[0]) && std::isfinite(origin[1]) &&
+                      std::isfinite(origin[2]) && std::isfinite(direction[0]) &&
+                      std::isfinite(direction[1]) && std::isfinite(direction[2]) &&
+                      max_d_valid;
+  if (!finite) {
+    write_failure(PHX_MC_RAY_NONFINITE_INPUT, 0, 0, 0);
+    return;
+  }
+  const double scale =
+      std::max({std::abs(direction[0]), std::abs(direction[1]), std::abs(direction[2])});
+  if (scale == 0.0) {
+    write_failure(PHX_MC_RAY_DEGENERATE_DIRECTION, 0, 0, 0);
+    return;
+  }
+  const double scaled[3] = {direction[0] / scale, direction[1] / scale, direction[2] / scale};
+  const double dir_norm = std::sqrt(dot3(scaled, scaled));
+  const double u_dir[3] = {scaled[0] / dir_norm, scaled[1] / dir_norm, scaled[2] / dir_norm};
+  if (max_distance <= config.forward_tolerance || tree.item_count == 0) {
+    write_failure(PHX_MC_RAY_MISS, 0, 0, 0);
+    return;
+  }
+
+  constexpr int64_t max_steps = std::numeric_limits<int32_t>::max();
+  const int64_t passes = !config.any_hit && config.tie_tolerance > 0.0 ? 2 : 1;
+  const auto automatic_steps = std::min(max_steps, passes * std::min(tree.node_count, max_steps));
+  const int32_t step_limit = config.max_traversal_steps > 0
+                                 ? config.max_traversal_steps
+                                 : static_cast<int32_t>(automatic_steps);
+  RayCandidate best;
+  int32_t steps = 0;
+  int32_t tests = 0;
+  bool complete = traverse_ray_pass(tree, soup, entity_ids, origin, u_dir, max_distance, config,
+                                    step_limit, kInfinity, stack, best, steps, tests);
+  if (complete && !config.any_hit && config.tie_tolerance > 0.0 &&
+      in_ray_tie_band(best.second_distance, best.nearest, config.tie_tolerance)) {
+    const double anchor = best.nearest;
+    best = {};
+    complete = traverse_ray_pass(tree, soup, entity_ids, origin, u_dir, max_distance, config,
+                                 step_limit, anchor, stack, best, steps, tests);
+  }
+
+  if (!complete) {
+    write_failure(PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED, 0, steps, tests);
+    return;
+  }
+  if (best.ambiguous) {
+    write_failure(PHX_MC_RAY_AMBIGUOUS_HIT, best.tie_count, steps, tests);
+    return;
+  }
+  if (!std::isfinite(best.distance) || best.triangle < 0) {
+    write_failure(PHX_MC_RAY_MISS, 0, steps, tests);
+    return;
+  }
+
+  const int32_t* face = soup.faces + 3 * static_cast<int64_t>(best.triangle);
+  const double* v0 = soup.vertices + 3 * static_cast<int64_t>(face[0]);
+  const double* v1 = soup.vertices + 3 * static_cast<int64_t>(face[1]);
+  const double* v2 = soup.vertices + 3 * static_cast<int64_t>(face[2]);
+  double e1[3], e2[3], area_vec[3];
+  subtract3(v1, v0, e1);
+  subtract3(v2, v0, e2);
+  cross3(e1, e2, area_vec);
+  const double area_norm = std::sqrt(dot3(area_vec, area_vec));
+  if (!(area_norm > 0.0 && std::isfinite(area_norm))) {
+    write_failure(PHX_MC_RAY_INVALID_GEOMETRY, best.tie_count, steps, tests);
+    return;
+  }
+  const double unit_n[3] = {area_vec[0] / area_norm, area_vec[1] / area_norm,
+                            area_vec[2] / area_norm};
+
+  output.triangles[query] = best.triangle;
+  output.entity_ids[query] = best.entity;
+  output.distances[query] = best.distance;
+  for (int axis = 0; axis < 3; ++axis) {
+    point_out[axis] = origin[axis] + best.distance * u_dir[axis];
+    bary_out[axis] = best.barycentric[axis];
+    normal_out[axis] = unit_n[axis];
+  }
+  output.front_facing[query] = dot3(u_dir, unit_n) < 0.0 ? uint8_t{1} : uint8_t{0};
+  output.tie_count[query] = best.tie_count;
+  output.uniqueness_margin[query] =
+      std::isfinite(best.second_distance) ? (best.second_distance - best.distance) : kInfinity;
+  output.traversal_steps[query] = steps;
+  output.triangle_tests[query] = tests;
+  output.status[query] = PHX_MC_RAY_SUCCESS;
+}
+
+}  // namespace
+
+int32_t triangle_ray_intersect(const phx_mc_bvh_tree_view& tree, const TriangleSoup& soup,
+                               const int32_t* entity_ids, int64_t count, const double* origins,
+                               const double* directions, const double* max_distances,
+                               const RayQueryConfig& config, const RayOutput& output,
+                               int32_t parallelism) {
+  return query_chunks(origins, count, parallelism, [&](std::span<const int64_t> queries) {
+    std::vector<int64_t> stack;
+    stack.reserve(static_cast<std::size_t>(std::min<int64_t>(tree.node_count, config.stack_capacity)));
+    for (const int64_t query : queries) {
+      const double max_d = max_distances != nullptr ? max_distances[query] : kInfinity;
+      ray_intersect_one(tree, soup, entity_ids, origins + 3 * query, directions + 3 * query, max_d,
+                        config, stack, query, output);
+    }
+  });
+}
+
 }  // namespace phx::mc::bvh

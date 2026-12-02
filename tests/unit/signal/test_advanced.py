@@ -145,3 +145,159 @@ def test_signal_topology_sizes_require_exact_integers(call: Any) -> None:
 def test_multitaper_rejects_invalid_parameter_domains(keywords: Any) -> None:
     with pytest.raises(ValueError):
         phx.signal.multitaper_spectrum(jnp.ones((8,)), **keywords)
+
+
+def test_complex_stft_roundtrip_non_power_of_two_and_single_frame() -> None:
+    # Non-power-of-two complex I/Q chirp signal with negative & positive frequencies.
+    n = jnp.arange(95, dtype=jnp.float64)
+    signal = jnp.exp(1.0j * 2.0 * jnp.pi * (-0.17 * n + 0.001 * n * n))
+    plan = phx.signal.STFTPlan(jnp.hanning(25), 5, fft_size=30)
+
+    spectrum = jax.jit(plan.transform)(signal)
+    assert spectrum.shape == (15, 30)
+    restored = jax.jit(lambda s: plan.inverse(s, length=95))(spectrum)
+    assert jnp.iscomplexobj(restored)
+    np.testing.assert_allclose(restored[1:-1], signal[1:-1], atol=1.0e-11)
+
+    # Single-frame exact reconstruction when length == window size.
+    short = signal[:25]
+    single_plan = phx.signal.STFTPlan(
+        jnp.ones((25,), dtype=jnp.float64), 25, complex_input=True
+    )
+    single_spec = single_plan.transform(short)
+    assert single_spec.shape == (1, 25)
+    np.testing.assert_allclose(single_plan.inverse(single_spec), short, atol=1.0e-12)
+
+    # complex_input=False refuses complex signals explicitly.
+    real_only = phx.signal.STFTPlan(jnp.hanning(16), 8, complex_input=False)
+    with pytest.raises(TypeError, match="real-valued"):
+        real_only.transform(signal[:32])
+
+
+@pytest.mark.strict_jax
+def test_stft_inverse_preserves_small_but_nonzero_window_weights() -> None:
+    signal = jnp.asarray([1.0, -2.0, 3.0, -4.0], dtype=jnp.float32)
+    plan = phx.signal.STFTPlan(np.full(4, 1.0e-4, dtype=np.float64), 4)
+    np.testing.assert_allclose(plan.inverse(plan.transform(signal)), signal, rtol=1.0e-6)
+
+
+@pytest.mark.strict_jax
+def test_short_complex_stft_requires_explicit_spectrum_kind() -> None:
+    signal = jnp.asarray([1.0 + 2.0j, -3.0 + 4.0j], dtype=jnp.complex128)
+    with pytest.raises(ValueError, match="complex_input=True"):
+        phx.signal.STFTPlan(np.ones(2), 2).transform(signal)
+    plan = phx.signal.STFTPlan(np.ones(2), 2, complex_input=True)
+    np.testing.assert_allclose(plan.inverse(plan.transform(signal)), signal)
+
+
+def test_complex_cross_spectrum_analytic_signal_and_nco_mix() -> None:
+    # Complex two-sided cross-spectrum identifies negative-frequency tone.
+    n = jnp.arange(128, dtype=jnp.float64)
+    left = jnp.exp(-1.0j * 2.0 * jnp.pi * 0.2 * n)
+    right = (1.5j) * left
+    freqs, cross, coherence = phx.signal.cross_spectrum_and_coherence(left, right)
+    assert freqs.shape == (128,)
+    peak = int(jnp.argmax(jnp.abs(cross)))
+    np.testing.assert_allclose(freqs[peak], -0.2, atol=1.0 / 128)
+    assert float(coherence[peak]) > 0.999
+
+    # Analytic signal matches scipy.signal.hilbert for odd and even lengths.
+    from scipy.signal import hilbert
+
+    for length in (16, 17):
+        t = np.arange(length, dtype=np.float64)
+        x = np.cos(2.0 * np.pi * 0.15 * t) + 0.4 * np.sin(2.0 * np.pi * 0.31 * t)
+        actual = phx.signal.analytic_signal(jnp.asarray(x))
+        expected = hilbert(x)
+        np.testing.assert_allclose(actual, expected, rtol=1.0e-12, atol=1.0e-12)
+
+    with pytest.raises(TypeError, match="real-valued"):
+        phx.signal.analytic_signal(left)
+
+    # NCO mix down-converts a complex tone to DC and is differentiable wrt frequency.
+    fs = 1.0e6
+    f_tone = 1.25e5
+    tone = jnp.exp(
+        1.0j * 2.0 * jnp.pi * f_tone * (jnp.arange(64, dtype=jnp.float64) / fs)
+    )
+    baseband = jax.jit(lambda x: phx.signal.nco_mix(x, f_tone, fs, sign=-1))(tone)
+    np.testing.assert_allclose(baseband, np.ones(64, dtype=np.complex128), atol=1.0e-12)
+
+    grad_f = jax.grad(
+        lambda f: jnp.real(jnp.sum(phx.signal.nco_mix(tone, f, fs, sign=-1)))
+    )(jnp.asarray(f_tone, dtype=jnp.float64))
+    assert bool(jnp.isfinite(grad_f))
+
+
+@pytest.mark.strict_jax
+def test_nco_compensates_phase_increment_before_multiplying_by_sample_index() -> None:
+    signal = jnp.ones((128,), dtype=jnp.float32)
+    fs = 1.0e6
+    frequency = jnp.asarray(32_768_002_048.0, dtype=jnp.float32)
+
+    def mix(f: jax.Array) -> jax.Array:
+        return phx.signal.nco_mix(signal, f, fs)
+
+    result, derivative = jax.jit(lambda f: jax.jvp(mix, (f,), (jnp.ones_like(f),)))(
+        frequency
+    )
+    t = np.arange(128, dtype=np.float64) / fs
+    expected = np.exp(-2.0j * np.pi * (float(frequency) - 32_768 * fs) * t)
+    np.testing.assert_allclose(result, expected, atol=5.0e-7)
+    np.testing.assert_allclose(derivative, -2.0j * np.pi * t * expected, atol=5.0e-10)
+
+
+def test_sample_covariance_matrix_mask_spatial_smoothing_and_fb_averaging() -> None:
+    # Two coherent ULA sources produce rank-1 SCM; spatial smoothing + FB restores rank 2.
+    n_ant = 6
+    n_snap = 12
+    idx = np.arange(n_ant, dtype=np.float64)
+    a1 = np.exp(-1.0j * np.pi * idx * np.sin(0.2))
+    a2 = np.exp(-1.0j * np.pi * idx * np.sin(-0.35))
+    rng = np.random.default_rng(7)
+    s = rng.standard_normal(n_snap) + 1.0j * rng.standard_normal(n_snap)
+    snapshots = (a1[:, None] + 0.8 * a2[:, None]) * s[None, :]
+
+    mask = np.ones(n_snap, dtype=bool)
+    mask[-2:] = False
+    scm_masked = phx.signal.sample_covariance_matrix(jnp.asarray(snapshots), mask=mask)
+    expected_masked = (snapshots[:, :-2] @ snapshots[:, :-2].conj().T) / (n_snap - 2)
+    np.testing.assert_allclose(scm_masked, expected_masked, rtol=1.0e-12, atol=1.0e-12)
+
+    scm_fb_ss = phx.signal.sample_covariance_matrix(
+        jnp.asarray(snapshots),
+        subarray_size=4,
+        forward_backward=True,
+    )
+    assert scm_fb_ss.shape == (4, 4)
+    # Hermitian and centrosymmetric J R* J == R.
+    np.testing.assert_allclose(scm_fb_ss, jnp.conj(scm_fb_ss.T), atol=1.0e-13)
+    np.testing.assert_allclose(scm_fb_ss, jnp.conj(scm_fb_ss[::-1, ::-1]), atol=1.0e-13)
+    eigs = np.linalg.eigvalsh(np.asarray(scm_fb_ss))
+    # Two largest eigenvalues are strictly positive (decorrelated coherent sources).
+    assert eigs[-2] > 1.0e-3 * eigs[-1]
+
+
+@pytest.mark.strict_jax
+@pytest.mark.parametrize("center", (False, True), ids=("raw", "centered"))
+def test_sample_covariance_excludes_missing_snapshots(center: bool) -> None:
+    data = jnp.asarray([[1.0, 2.0, np.nan], [3.0, 5.0, np.nan]], dtype=jnp.float64)
+    mask = jnp.asarray([True, True, False])
+    actual = jax.jit(
+        lambda x: phx.signal.sample_covariance_matrix(x, mask=mask, center=center)
+    )(data)
+    expected = np.asarray([[2.5, 6.5], [6.5, 17.0]])
+    if center:
+        expected = np.asarray([[0.25, 0.5], [0.5, 1.0]])
+    np.testing.assert_allclose(actual, expected, atol=1.0e-14)
+
+
+@pytest.mark.strict_jax
+def test_sample_covariance_has_finite_weight_derivative_at_zero() -> None:
+    data = jnp.asarray([[1.0, 3.0]], dtype=jnp.float64)
+
+    def covariance(weight: jax.Array) -> jax.Array:
+        weights = jnp.stack((jnp.ones_like(weight), weight))
+        return phx.signal.sample_covariance_matrix(data, mask=weights)[0, 0]
+
+    np.testing.assert_allclose(jax.grad(covariance)(jnp.asarray(0.0)), 8.0)

@@ -96,3 +96,10 @@ route weights.
     options:
       show_root_heading: true
       show_source: false
+
+## Synthetic Aperture Radar (SAR)
+
+Differentiable direct-FP64 and two-leg block-Taylor backprojection, NUFFT Polar Format
+and Range Migration (omega-k) operators, Phase Gradient Autofocus, and regularized SAR
+objectives live in `phydrax.imaging.sar`. See the
+[SAR Imaging API](imaging/sar.md) and [RF Sensing & SAR Guide](../guides_rf_sensing_sar.md).

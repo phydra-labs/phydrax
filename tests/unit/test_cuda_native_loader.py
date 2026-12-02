@@ -706,3 +706,50 @@ def test_windows_cleanup_drains_each_components_own_runtime(
         ("amgx.synchronize", 0),
         ("amgx.set", 3),
     ]
+
+
+@pytest.mark.parametrize(
+    ("component", "expected_handlers", "env_key"),
+    [
+        (
+            "graph_pipeline",
+            ("phydrax_graph_pipeline_execute",),
+            "PHYDRAX_CUDA_GRAPH_PIPELINE_LIBRARY",
+        ),
+        (
+            "ray_trace",
+            ("phydrax_ray_trace_triangles",),
+            "PHYDRAX_CUDA_RAY_TRACE_LIBRARY",
+        ),
+    ],
+)
+def test_graph_pipeline_and_ray_trace_component_registrations(
+    component: native.CudaNativeComponentName,
+    expected_handlers: tuple[str, ...],
+    env_key: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert native.CUDA_NATIVE_HANDLERS[component] == expected_handlers
+    setting = native._SETTINGS[component]
+    assert native.LIBRARY_ENVIRONMENT[setting] == env_key
+    # Verify companion manifest lookup admits the component name.
+    manifest_mod_path = (
+        Path(__file__).resolve().parents[2]
+        / "native/cuda13/python/phydrax_cuda13/__init__.py"
+    )
+    spec = native.importlib.util.spec_from_file_location(
+        f"_test_cuda13_{component}", manifest_mod_path
+    )
+    assert spec is not None and spec.loader is not None
+    module = native.importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "__init__.py"))
+    lib_rel = f"lib/libphydrax_cuda_{component}.so"
+    (tmp_path / "components.json").write_text(
+        json.dumps({component: lib_rel}), encoding="utf-8"
+    )
+    lib_path = tmp_path / lib_rel
+    lib_path.parent.mkdir(parents=True)
+    lib_path.write_bytes(b"fixture")
+    assert module.component_library(component) == lib_path

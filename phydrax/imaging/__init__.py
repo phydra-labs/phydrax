@@ -11,6 +11,7 @@ _DEFERRED_EXPORTS = {
     "camera": "module:.camera",
     "interchange": "module:.interchange",
     "mri": "module:.mri",
+    "sar": "module:.sar",
     "tomography": "module:.tomography",
     "ImageAsset": "._asset",
     "ImageFieldSpec": "._asset",
@@ -99,7 +100,7 @@ __getattr__, __dir__ = deferred_exports(__name__, globals(), _DEFERRED_EXPORTS)
 
 
 if TYPE_CHECKING:
-    from . import camera, interchange, mri, tomography
+    from . import camera, interchange, mri, sar, tomography
     from ._asset import ImageAsset, ImageFieldSpec
     from ._core import (
         DeidentificationEvidence,
@@ -204,6 +205,7 @@ __all__ = [
     "imaging_candidate_profile",
     "imaging_candidate_profiles",
     "mri",
+    "sar",
     "tomography",
     "ANTsRegistrationProvider",
     "camera",

@@ -344,3 +344,239 @@ caller keeps the previous state and the chains do not advance.
 ---
 
 ::: phydrax.pgm.read_factor_graph_checkpoint
+
+## Even-parity factors and LLR parity belief propagation
+
+See the [Factor-Graph Coding & Allocation Guide](../guides_factor_graph_coding_allocation.md)
+for QC-LDPC lifting, Neural BP, implicit fixed-point BP, Polar, Trellis, Turbo, and
+Expectation Propagation workflows.
+
+::: phydrax.pgm.EvenParityFactorGroup
+
+---
+
+::: phydrax.pgm.ParityCheckDim
+
+---
+
+::: phydrax.pgm.ParityVariableDim
+
+---
+
+::: phydrax.pgm.ParityEdgeDim
+
+---
+
+::: phydrax.pgm.BaseRowDim
+
+---
+
+::: phydrax.pgm.BaseColumnDim
+
+---
+
+::: phydrax.pgm.LLRIterationDim
+
+---
+
+::: phydrax.pgm.LLRCheckUpdateRule
+
+---
+
+::: phydrax.pgm.LLRScheduleKind
+
+---
+
+::: phydrax.pgm.LLRBeliefPropagationStatus
+
+---
+
+::: phydrax.pgm.QuasiCyclicLiftingSpec
+
+---
+
+::: phydrax.pgm.ParityCheckGraph
+
+---
+
+::: phydrax.pgm.parity_graph_from_matrix
+
+---
+
+::: phydrax.pgm.build_quasi_cyclic_parity_graph
+
+---
+
+::: phydrax.pgm.parity_graph_from_alist
+
+---
+
+::: phydrax.pgm.LLRBeliefPropagationPlan
+
+---
+
+::: phydrax.pgm.PreparedLLRBeliefPropagation
+
+---
+
+::: phydrax.pgm.LLRBeliefPropagationResult
+
+---
+
+::: phydrax.pgm.ImplicitLLRBeliefPropagationResult
+
+---
+
+::: phydrax.pgm.prepare_llr_belief_propagation
+
+---
+
+::: phydrax.pgm.run_llr_belief_propagation
+
+---
+
+::: phydrax.pgm.WeightedLLRBeliefPropagation
+
+---
+
+::: phydrax.pgm.run_implicit_llr_belief_propagation
+
+## Polar coding
+
+::: phydrax.pgm.PolarBlockDim
+
+---
+
+::: phydrax.pgm.PolarInfoDim
+
+---
+
+::: phydrax.pgm.PolarOpDim
+
+---
+
+::: phydrax.pgm.PolarBPBoxplusRule
+
+---
+
+::: phydrax.pgm.PolarOpKind
+
+---
+
+::: phydrax.pgm.PolarCodeSpec
+
+---
+
+::: phydrax.pgm.polar_code_from_bhattacharyya
+
+---
+
+::: phydrax.pgm.polar_code_from_reed_muller
+
+---
+
+::: phydrax.pgm.polar_code_from_reliability
+
+---
+
+::: phydrax.pgm.polar_transform
+
+---
+
+::: phydrax.pgm.polar_encode
+
+---
+
+::: phydrax.pgm.PolarDecodeResult
+
+---
+
+::: phydrax.pgm.PolarBeliefPropagationPlan
+
+---
+
+::: phydrax.pgm.CompiledPolarOpList
+
+---
+
+::: phydrax.pgm.FastSSCPolarPlan
+
+---
+
+::: phydrax.pgm.CRCSCLPolarPlan
+
+## Binary trellises, BCJR, Viterbi, and Turbo decoding
+
+::: phydrax.pgm.TrellisStateDim
+
+---
+
+::: phydrax.pgm.TrellisOutputDim
+
+---
+
+::: phydrax.pgm.TurboFrameDim
+
+---
+
+::: phydrax.pgm.TrellisMetricMode
+
+---
+
+::: phydrax.pgm.BinaryTrellisSpec
+
+---
+
+::: phydrax.pgm.convolutional_trellis
+
+---
+
+::: phydrax.pgm.trellis_encode
+
+---
+
+::: phydrax.pgm.TrellisBCJRResult
+
+---
+
+::: phydrax.pgm.TrellisBCJRPlan
+
+---
+
+::: phydrax.pgm.TrellisViterbiResult
+
+---
+
+::: phydrax.pgm.TrellisViterbiPlan
+
+---
+
+::: phydrax.pgm.IterativeTurboResult
+
+---
+
+::: phydrax.pgm.IterativeTurboPlan
+
+## Hybrid Expectation Propagation and MMSE-PIC
+
+::: phydrax.pgm.EPPriorKind
+
+---
+
+::: phydrax.pgm.ExpectationPropagationStatus
+
+---
+
+::: phydrax.pgm.ExpectationPropagationResult
+
+---
+
+::: phydrax.pgm.ExpectationPropagationPlan
+
+---
+
+::: phydrax.pgm.MMSEPICResult
+
+---
+
+::: phydrax.pgm.MMSEPICPlan

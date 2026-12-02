@@ -1,0 +1,471 @@
+{
+  "base_commit": "1b158819371d3c2562cfa50c0758bde0d31339ef",
+  "benchmarks": {
+    "compiled_pipeline": {
+      "configuration": {
+        "alignment_bytes": 128,
+        "buffer_elements": [
+          128,
+          1024
+        ],
+        "candidate_block_sizes": [
+          1,
+          2,
+          4,
+          8,
+          16,
+          32,
+          64
+        ],
+        "repeats": 3,
+        "stage_counts": [
+          2
+        ],
+        "warmup": 1
+      },
+      "diagnostics": [
+        {
+          "all_finite": true,
+          "composed_zero_vs_staged_max_abs_diff": 0.0,
+          "elements": 128,
+          "pipeline_vs_composed_chain_max_abs_diff": 0.0,
+          "staged_copy_negotiation_exact": true,
+          "stages": 2,
+          "zero_copy_negotiation_exact": true,
+          "zero_vs_staged_max_abs_diff": 0.0
+        },
+        {
+          "all_finite": true,
+          "composed_zero_vs_staged_max_abs_diff": 0.0,
+          "elements": 1024,
+          "pipeline_vs_composed_chain_max_abs_diff": 0.0,
+          "staged_copy_negotiation_exact": true,
+          "stages": 2,
+          "zero_copy_negotiation_exact": true,
+          "zero_vs_staged_max_abs_diff": 0.0
+        }
+      ],
+      "environment_id": "bbcc3add4d07b0ff5cc67d7f781a990ffc3203766c82c4d86a3d5f8c01304875",
+      "evidence_sha256": "50eebcb92359b353ba5e0743b511ce0dac1ec13da208d759e34ba0132d31c6f0"
+    },
+    "llr_and_allocation": {
+      "configuration": {
+        "alpha_fair_batches": [
+          4
+        ],
+        "alpha_fair_users": [
+          16
+        ],
+        "lifting_factors": [
+          8
+        ],
+        "llr_batch_sizes": [
+          4
+        ],
+        "llr_bpsk_es_n0_db": 0.0,
+        "llr_max_iterations": 6,
+        "llr_rule": "normalized-min-sum",
+        "max_exact_agents": 10,
+        "pairing_entities": [
+          8
+        ],
+        "pairing_feature_dim": 8,
+        "partition_agents": 5,
+        "partition_blocks": [
+          8
+        ],
+        "repeats": 3,
+        "sections": [
+          "llr",
+          "combinatorial",
+          "alpha-fair"
+        ],
+        "seed": 2026,
+        "warmup": 1
+      },
+      "decoder_diagnostics": [
+        {
+          "flooding": {
+            "all_finite": true,
+            "all_valid": true,
+            "bit_error_rate": 0.00390625,
+            "frame_error_rate": 0.25,
+            "mean_iterations_used": 2.75,
+            "syndrome_satisfaction_rate": 0.75
+          },
+          "layered": {
+            "all_finite": true,
+            "all_valid": true,
+            "bit_error_rate": 0.0,
+            "frame_error_rate": 0.0,
+            "mean_iterations_used": 1.0,
+            "syndrome_satisfaction_rate": 1.0
+          }
+        }
+      ],
+      "environment_id": "bbcc3add4d07b0ff5cc67d7f781a990ffc3203766c82c4d86a3d5f8c01304875",
+      "evidence_sha256": "86503188779c77bba3b5f6bd1766def18dac30a105879ed8b1e021619ea66c26"
+    },
+    "radar_sparse_dsp": {
+      "configuration": {
+        "angle_grid_size": 33,
+        "doa_methods": [
+          "mvdr",
+          "music"
+        ],
+        "grid_sizes": [
+          32
+        ],
+        "max_clusters": 8,
+        "max_detections": 16,
+        "num_elements": 8,
+        "repeats": 3,
+        "snapshot_counts": [
+          16
+        ],
+        "warmup": 1
+      },
+      "diagnostics": {
+        "music": {
+          "all_outputs_finite": true,
+          "cfar_overflow": false,
+          "cfar_status_ok": true,
+          "cfar_valid_count": 6,
+          "dbscan_cluster_count": 2,
+          "dbscan_status_ok": true,
+          "doa_all_successful": true
+        },
+        "mvdr": {
+          "all_outputs_finite": true,
+          "cfar_overflow": false,
+          "cfar_status_ok": true,
+          "cfar_valid_count": 6,
+          "dbscan_cluster_count": 2,
+          "dbscan_status_ok": true,
+          "doa_all_successful": true
+        }
+      },
+      "environment_id": "bbcc3add4d07b0ff5cc67d7f781a990ffc3203766c82c4d86a3d5f8c01304875",
+      "evidence_sha256": "bf5ac3727b9b104a1fc415acc47f29b9e8a22e20eb0f7fecf1923a27823ba715"
+    },
+    "wave_ray_tracing": {
+      "configuration": {
+        "grid_sizes": [
+          4
+        ],
+        "leaf_size": 8,
+        "max_exhaustive_pairs": 16000000,
+        "ray_counts": [
+          32,
+          64
+        ],
+        "repeats": 3,
+        "traversal_stack_capacity": 64,
+        "warmup": 1
+      },
+      "environment_id": "bbcc3add4d07b0ff5cc67d7f781a990ffc3203766c82c4d86a3d5f8c01304875",
+      "evidence_sha256": "c261468398ebaf8baaa9520c69ba1e97f1d2b081407e8d87f9546f6c4ed78195",
+      "native_cuda": [
+        {
+          "available": true,
+          "compilation_seconds": 0.189944741,
+          "compiler": {
+            "argument_bytes": 6054,
+            "bytes_accessed": 29891,
+            "estimated_device_memory_bytes": 12342,
+            "flops": 7682,
+            "generated_code_bytes": 0,
+            "output_bytes": 4192,
+            "temporary_bytes": 2096,
+            "unavailable_reason": null
+          },
+          "diagnostics": {
+            "all_hits_finite": true,
+            "hit_count": 32,
+            "hit_fraction": 1.0,
+            "max_traversal_steps": 5,
+            "max_triangle_tests": 16,
+            "mean_traversal_steps": 3.09375,
+            "mean_triangle_tests": 8.5,
+            "ray_count": 32
+          },
+          "execution": {
+            "count": 3,
+            "max_ms": 0.744225,
+            "mean_ms": 0.6964420000000001,
+            "median_ms": 0.718832,
+            "min_ms": 0.6262690000000001,
+            "samples_ms": [
+              0.6262690000000001,
+              0.744225,
+              0.718832
+            ],
+            "std_ms": 0.050691146886479736
+          },
+          "input_logical_bytes": 8758,
+          "lowering_seconds": 0.020800723,
+          "output_logical_bytes": 4064,
+          "parity": {
+            "max_distance_abs_diff": 0.0,
+            "status_exact_match": true
+          },
+          "rays": 32,
+          "rays_per_second": 44516.66036013978,
+          "route": "native-cuda",
+          "triangles": 32
+        },
+        {
+          "available": true,
+          "compilation_seconds": 0.127055091,
+          "compiler": {
+            "argument_bytes": 7590,
+            "bytes_accessed": 49027,
+            "estimated_device_memory_bytes": 19478,
+            "flops": 13954,
+            "generated_code_bytes": 0,
+            "output_bytes": 8256,
+            "temporary_bytes": 3632,
+            "unavailable_reason": null
+          },
+          "diagnostics": {
+            "all_hits_finite": true,
+            "hit_count": 64,
+            "hit_fraction": 1.0,
+            "max_traversal_steps": 4,
+            "max_triangle_tests": 16,
+            "mean_traversal_steps": 3.015625,
+            "mean_triangle_tests": 8.125,
+            "ray_count": 64
+          },
+          "execution": {
+            "count": 3,
+            "max_ms": 0.45941200000000004,
+            "mean_ms": 0.35601533333333335,
+            "median_ms": 0.34785499999999997,
+            "min_ms": 0.260779,
+            "samples_ms": [
+              0.45941200000000004,
+              0.260779,
+              0.34785499999999997
+            ],
+            "std_ms": 0.08129661925046797
+          },
+          "input_logical_bytes": 10294,
+          "lowering_seconds": 0.014403357,
+          "output_logical_bytes": 8128,
+          "parity": {
+            "max_distance_abs_diff": 1.7763568394002505e-15,
+            "status_exact_match": true
+          },
+          "rays": 64,
+          "rays_per_second": 183984.70627129122,
+          "route": "native-cuda",
+          "triangles": 32
+        }
+      ]
+    }
+  },
+  "build_fingerprint": "a5e5c106977777cc0e5322b3559a3b2073c036b55db5733109ba13cf9af6af1c",
+  "device": "NVIDIA GB10, 12.1, 580.159.03",
+  "environment": {
+    "default_float_dtype": "float64",
+    "fingerprint": "bbcc3add4d07b0ff5cc67d7f781a990ffc3203766c82c4d86a3d5f8c01304875",
+    "frontend_index_patch": {
+      "algorithm": "signed-index-normalization-and-point-bounds-before-narrowing",
+      "jax_version": "0.12.0",
+      "patch_source_sha256": "a1bb2359e77cd4a58a94bdf32734b57715c8b9d9a7c8d70f8d8153a9ead85aa5",
+      "upstream_dynamic_slice_sha256": "7c04da9f492fc428b55462343482b64bbe2293a8e8fdd64ee973e8a9f6225030",
+      "upstream_function_sha256": "3c3135e9a98d915edace7506c4c8fe536518c1f54f75f1e5cee2f0c45edf51d2",
+      "upstream_lax_slice_indices_sha256": "2ae0b01ce2e78e357da0705916b6564c8cb4d29b574965a2d2e3d11743b02ef4",
+      "upstream_lax_utils_source_sha256": "8dc38ad2619097f8bc326fd5b6b5ea4cf22a46d82a74991a959640cffa86994d",
+      "upstream_slicing_source_sha256": "8fbcfdf64ce47867e4e8b5138be094337a7496bc9baa0ada620e442a885c1582",
+      "upstream_source_sha256": "85ed8552ad648cdae8d0e70b280381adad87a7ee5424e0f6287e076091caa6bc",
+      "upstream_take_along_axis_sha256": "4da7cb8b1e5f3cb031db61ac9e29ec01ce9fd9adbd7c1ec54b95bde502713808",
+      "upstream_take_sha256": "a7b6ebe62544755ecd804225c77b3d3925a30f2cddb7d82bf526263b825e6a29"
+    },
+    "jax": {
+      "backend": "gpu",
+      "devices": [
+        {
+          "device_id": 0,
+          "kind": "NVIDIA GB10",
+          "local_hardware_id": 0,
+          "normalized_platform": "cuda",
+          "platform": "gpu",
+          "process_index": 0,
+          "runtime_version": "cuda 13050",
+          "vendor": "nvidia"
+        }
+      ],
+      "version": "0.12.0",
+      "x64_enabled": true
+    },
+    "jaxlib_version": "0.12.0",
+    "logical_cpus": 20,
+    "machine": "aarch64",
+    "numpy_version": "2.5.4",
+    "package_fingerprint": "66446effafa5639b9f7a43ea17ba830c0d10eb9886d9490ae9e9ae16229f4998",
+    "performance_environment": {
+      "CUDA_CACHE_MAXSIZE": null,
+      "CUDA_CACHE_PATH": null,
+      "CUDA_MODULE_LOADING": null,
+      "CUDA_VISIBLE_DEVICES": null,
+      "GPU_DEVICE_ORDINAL": null,
+      "HIP_DEVICE_LIB_PATH": null,
+      "HIP_PATH": null,
+      "HIP_VISIBLE_DEVICES": null,
+      "HSA_ENABLE_SDMA": null,
+      "HSA_OVERRIDE_GFX_VERSION": null,
+      "JAX_COMPILATION_CACHE_DIR": null,
+      "JAX_CUDA_VISIBLE_DEVICES": null,
+      "JAX_PLATFORMS": "cuda",
+      "JAX_PLATFORM_NAME": null,
+      "LD_LIBRARY_PATH": null,
+      "LLVM_PATH": null,
+      "MKL_NUM_THREADS": null,
+      "NCCL_DEBUG": null,
+      "NCCL_IB_DISABLE": null,
+      "NCCL_LAUNCH_ORDER_IMPLICIT": null,
+      "NCCL_LAUNCH_RACE_FATAL": null,
+      "NCCL_NVLS_ENABLE": null,
+      "NCCL_P2P_DISABLE": null,
+      "NCCL_SOCKET_IFNAME": null,
+      "NPROC": null,
+      "OMP_NUM_THREADS": "1",
+      "OPENBLAS_NUM_THREADS": "1",
+      "PHYDRAX_LOCAL_DEVICE_IDS": null,
+      "ROCM_PATH": null,
+      "ROCR_VISIBLE_DEVICES": null,
+      "UCX_MEMTYPE_CACHE": null,
+      "VECLIB_MAXIMUM_THREADS": null,
+      "XLA_CLIENT_MEM_FRACTION": "0.035",
+      "XLA_FLAGS": null,
+      "XLA_PYTHON_CLIENT_ALLOCATOR": null,
+      "XLA_PYTHON_CLIENT_MEM_FRACTION": null,
+      "XLA_PYTHON_CLIENT_PREALLOCATE": "false"
+    },
+    "phydrax_version": "0.2.2",
+    "platform": "Linux-6.17.0-1026-nvidia-aarch64-with-glibc2.39",
+    "processor": "aarch64",
+    "python_version": "3.13.14",
+    "rocm_packages": {},
+    "windows_cuda_runtime": null
+  },
+  "host_bvh_reference": {
+    "library_sha256": "ac2f5b867b816c478a87e15df40b3594d392c46174991d4c007229ea5aff9ba8",
+    "tests": [
+      "tests.unit.geometry.test_triangle_ray::test_meshcore_triangle_ties_are_global_and_share_the_step_budget",
+      "tests.unit.geometry.test_triangle_ray::test_triangle_ray_preserves_entity_labels_and_admits_barycentric_fringe"
+    ]
+  },
+  "limits": [
+    "Single GB10 on aarch64; no release-architecture, multi-GPU, or multi-host qualification.",
+    "Native pipeline covers linear device-copy chains, not arbitrary kernels or engines.",
+    "Root-MUSIC and ESPRIT require the CPU Schur provider.",
+    "Smoke timings do not establish throughput at production capacities."
+  ],
+  "native_build": {
+    "architectures": [
+      "121-real"
+    ],
+    "build_hash": "5095cc8157197ce53ffb2fded891340859d5fa7ae12cdefb3904f2a3faa9ec8b",
+    "components": [
+      "graph_pipeline",
+      "ray_trace"
+    ],
+    "cuda_compiler": "NVIDIA 13.5.37",
+    "host_architecture": "aarch64"
+  },
+  "native_device_code": {
+    "graph_pipeline": {
+      "device_code_absent": true,
+      "ptx": [],
+      "sass": []
+    },
+    "ray_trace": {
+      "device_code_absent": false,
+      "ptx": [],
+      "sass": [
+        "121"
+      ]
+    }
+  },
+  "native_wheel": {
+    "filename": "phydrax_cuda13-0.2.2-py3-none-manylinux_2_39_aarch64.whl",
+    "sha256": "7133b414a4e6b96a9090b821bf6636af74a007dabe99702f93dd9b94314557a5"
+  },
+  "tensorrt": {
+    "artifact": ".rtexe",
+    "custom_plugin_execution": "not qualified",
+    "device_architecture": "sm_121",
+    "external_stream_capture": "not supported",
+    "packages": {
+      "apache-tvm-ffi": "0.1.16",
+      "mlir-tensorrt-compiler": "0.4.9.dev20260218+cuda13.trt1013",
+      "mlir-tensorrt-runtime": "0.4.9.dev20260218+cuda13.trt1013",
+      "nvidia-cuda-runtime": "13.5.37",
+      "tensorrt-cu13-libs": "10.13.3.9.post1"
+    },
+    "qualified": true,
+    "workspace_limit_bytes": 67108864
+  },
+  "tests": {
+    "final-consumers": [
+      "tests.unit.acoustics.test_acoustic_ray_tracing::test_direct_arrival_uses_delay_once_in_pressure_and_transfer_function",
+      "tests.unit.electromagnetics.test_propagation_solver::test_radio_map_does_not_report_clear_path_when_traversal_is_incomplete",
+      "tests.unit.geometry.test_wave_geometry::test_path_visibility_refuses_incomplete_ray_traversal"
+    ],
+    "final-native": [
+      "tests.integration.test_cuda_graph_pipeline::test_cuda_stream_vs_graph_parity_and_child_capture",
+      "tests.unit.geometry.test_triangle_ray::test_native_cuda_triangle_ties_are_global_and_share_the_step_budget",
+      "tests.unit.geometry.test_triangle_ray::test_native_cuda_triangle_traversal_and_refinement[float32-fp64-refined]",
+      "tests.unit.geometry.test_triangle_ray::test_native_cuda_triangle_traversal_and_refinement[float64-native]"
+    ],
+    "imaging": [
+      "tests.unit.imaging.test_sar::test_block_taylor_remainder_admission_guard_and_accumulator",
+      "tests.unit.imaging.test_sar::test_nufft_polar_format_and_range_migration_sar",
+      "tests.unit.imaging.test_sar::test_phase_gradient_autofocus_recovery_and_differentiability",
+      "tests.unit.imaging.test_sar::test_sar_backprojection_direct_and_block_taylor_adjointness_and_psf"
+    ],
+    "iree": [
+      "tests.unit.export.test_iree::test_iree_cuda_live_roundtrip"
+    ],
+    "numerics": [
+      "tests.unit.applications.test_marine_dynamics::test_seakeeping_linearization_at_rest_and_constant_forcing",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_boundary_cases_k1_identity_zero_and_nonhermitian",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_is_differentiable_and_supports_batches",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_matches_closed_form_reference[complex-diagonal-loading]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_matches_closed_form_reference[complex-oas]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_matches_closed_form_reference[complex-rblw]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_matches_closed_form_reference[real-diagonal-loading]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_matches_closed_form_reference[real-oas]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_matches_closed_form_reference[real-rblw]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_covariance_shrinkage_rejects_invalid_arguments",
+      "tests.unit.linalg.test_covariance_shrinkage::test_saturated_shrinkage_has_zero_derivative_near_sphericity",
+      "tests.unit.linalg.test_covariance_shrinkage::test_shrinkage_intensity_is_invariant_to_covariance_units[complex-oas]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_shrinkage_intensity_is_invariant_to_covariance_units[complex-rblw]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_shrinkage_intensity_is_invariant_to_covariance_units[real-oas]",
+      "tests.unit.linalg.test_covariance_shrinkage::test_shrinkage_intensity_is_invariant_to_covariance_units[real-rblw]",
+      "tests.unit.signal.test_advanced::test_nco_compensates_phase_increment_before_multiplying_by_sample_index",
+      "tests.unit.signal.test_pulse_compression_ofdm::test_ofdm_dense_lmmse_uses_each_frames_noise_variance",
+      "tests.unit.signal.test_pulse_compression_ofdm::test_ofdm_odd_fft_matches_centered_reference_in_low_precision",
+      "tests.unit.stochastic.test_rf_and_discrete_channels::test_jakes_theoretical_autocorrelation_matches_bessel_value_and_derivative",
+      "tests.unit.test_error_free_numerics::test_compensated_phasor_preserves_precision_reference_delay_and_dtypes",
+      "tests.unit.test_error_free_numerics::test_error_free_numerics_reject_invalid_inputs",
+      "tests.unit.test_error_free_numerics::test_kahan_sum_eliminates_cancellation_and_supports_complex_and_ad",
+      "tests.unit.test_error_free_numerics::test_reduced_cycles_preserve_the_side_of_the_half_open_cut",
+      "tests.unit.test_error_free_numerics::test_reduced_product_cycles_handles_nonfinite_and_exact_jvp_vjp",
+      "tests.unit.test_error_free_numerics::test_reduced_product_cycles_matches_exact_fraction_at_thz_delays",
+      "tests.unit.test_error_free_numerics::test_two_sum_and_two_product_are_bit_exact_against_rationals"
+    ],
+    "tensorrt": [
+      "tests.unit.export.test_tensorrt::test_tensorrt_live_compile_and_execute_parity"
+    ],
+    "wmmse": [
+      "tests.unit.optim.test_resource_allocation::test_wmmse_beamforming_monotonic_ascent_power_constraint_and_single_user_capacity",
+      "tests.unit.optim.test_resource_allocation::test_wmmse_preserves_weak_interference_next_to_strong_desired_signal",
+      "tests.unit.optim.test_resource_allocation::test_wmmse_regularization_preserves_rate_and_small_power_budget",
+      "tests.unit.optim.test_resource_allocation::test_wmmse_rejects_lossy_user_labels_and_stream_counts"
+    ]
+  }
+}

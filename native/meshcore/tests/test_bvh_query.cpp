@@ -753,6 +753,167 @@ void test_tetrahedron_locate_handles_empty_tree_item_banks() {
   PHX_CHECK(found[0] == -1 && found[1] == -1 && containing[0] == 0 && containing[1] == 0);
 }
 
+void test_ray_queries() {
+  // 1. Torus closest-hit parity against brute force + parallel worker determinism.
+  std::vector<double> vertices;
+  std::vector<int32_t> faces;
+  torus(20, vertices, faces);
+  const Tree tree = build_tree(vertices, faces, 3, 4);
+  const phx_mc_bvh_tree_view view = tree.view();
+  const int64_t vertex_count = static_cast<int64_t>(vertices.size() / 3);
+  const std::size_t face_count = faces.size() / 3;
+
+  const std::size_t count = kParallelQueryCount;
+  std::vector<double> origins = random_points(count, 2.5, 19);
+  std::vector<double> targets = random_points(count, 0.8, 23);
+  std::vector<double> directions(3 * count);
+  for (std::size_t idx = 0; idx < 3 * count; ++idx) directions[idx] = targets[idx] - origins[idx];
+  // Inject edge cases in the last 3 rows: nonfinite origin, zero direction, -inf max_distance.
+  origins[3 * (count - 3)] = NAN;
+  directions[3 * (count - 2) + 0] = 0.0;
+  directions[3 * (count - 2) + 1] = 0.0;
+  directions[3 * (count - 2) + 2] = 0.0;
+  std::vector<double> max_distances(count, INFINITY);
+  max_distances[count - 1] = -INFINITY;
+
+  std::vector<int32_t> triangles(count), entities(count), tie_count(count), steps(count),
+      tests(count), status(count);
+  std::vector<double> distances(count), points(3 * count), barycentric(3 * count),
+      normals(3 * count), uniqueness_margin(count);
+  std::vector<uint8_t> front_facing(count);
+
+  check_query_workers(
+      [&](int32_t workers, auto&... output) {
+        return phx_mc_bvh_query_rays(&view, vertex_count, vertices.data(), faces.data(), nullptr,
+                                     static_cast<int64_t>(count), origins.data(), directions.data(),
+                                     max_distances.data(), 0, 64, 0, 1.0e-12, 1.0e-10, 1.0e-9,
+                                     1.0e-9, output.data()..., workers);
+      },
+      triangles, entities, distances, points, barycentric, normals, front_facing, tie_count,
+      uniqueness_margin, steps, tests, status);
+
+  PHX_CHECK(status[count - 3] == PHX_MC_RAY_NONFINITE_INPUT);
+  PHX_CHECK(status[count - 2] == PHX_MC_RAY_DEGENERATE_DIRECTION);
+  PHX_CHECK(status[count - 1] == PHX_MC_RAY_NONFINITE_INPUT);
+
+  for (std::size_t q = 0; q < 200; ++q) {
+    const double* o = &origins[3 * q];
+    const double* d = &directions[3 * q];
+    const double dn = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+    const double ud[3] = {d[0] / dn, d[1] / dn, d[2] / dn};
+    double best_t = INFINITY;
+    int32_t best_f = -1;
+    for (std::size_t f = 0; f < face_count; ++f) {
+      const double* v0 = corner(vertices, faces[3 * f]);
+      const double* v1 = corner(vertices, faces[3 * f + 1]);
+      const double* v2 = corner(vertices, faces[3 * f + 2]);
+      double e1[3], e2[3], rel[3], p[3], qv[3];
+      for (int a = 0; a < 3; ++a) {
+        e1[a] = v1[a] - v0[a];
+        e2[a] = v2[a] - v0[a];
+        rel[a] = o[a] - v0[a];
+      }
+      p[0] = ud[1] * e2[2] - ud[2] * e2[1];
+      p[1] = ud[2] * e2[0] - ud[0] * e2[2];
+      p[2] = ud[0] * e2[1] - ud[1] * e2[0];
+      const double det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+      const double e1n2 = e1[0] * e1[0] + e1[1] * e1[1] + e1[2] * e1[2];
+      const double e2n2 = e2[0] * e2[0] + e2[1] * e2[1] + e2[2] * e2[2];
+      if (!(std::abs(det) > 1.0e-12 * std::sqrt(e1n2 * e2n2))) continue;
+      const double u = (rel[0] * p[0] + rel[1] * p[1] + rel[2] * p[2]) / det;
+      qv[0] = rel[1] * e1[2] - rel[2] * e1[1];
+      qv[1] = rel[2] * e1[0] - rel[0] * e1[2];
+      qv[2] = rel[0] * e1[1] - rel[1] * e1[0];
+      const double v = (ud[0] * qv[0] + ud[1] * qv[1] + ud[2] * qv[2]) / det;
+      const double t = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) / det;
+      if (u >= -1.0e-10 && v >= -1.0e-10 && u + v <= 1.0 + 1.0e-10 && t > 1.0e-9 && t < best_t) {
+        best_t = t;
+        best_f = static_cast<int32_t>(f);
+      }
+    }
+    if (best_f < 0) {
+      PHX_CHECK(status[q] == PHX_MC_RAY_MISS);
+    } else if (status[q] == PHX_MC_RAY_SUCCESS) {
+      PHX_CHECK_NEAR(distances[q], best_t, 1.0e-9);
+      PHX_CHECK(triangles[q] >= 0);
+      PHX_CHECK(tests[q] <= static_cast<int32_t>(face_count));
+      PHX_CHECK(steps[q] >= 1);
+    }
+  }
+
+  // 2. any_hit early exit on torus.
+  std::vector<int32_t> any_tri(200), any_ent(200), any_tie(200), any_steps(200), any_tests(200),
+      any_status(200);
+  std::vector<double> any_dist(200), any_pts(600), any_bary(600), any_norm(600), any_margin(200);
+  std::vector<uint8_t> any_front(200);
+  PHX_CHECK(phx_mc_bvh_query_rays(&view, vertex_count, vertices.data(), faces.data(), nullptr, 200,
+                                  origins.data(), directions.data(), nullptr, 1, 64, 0, 1.0e-12,
+                                  1.0e-10, 1.0e-9, 1.0e-9, any_tri.data(), any_ent.data(),
+                                  any_dist.data(), any_pts.data(), any_bary.data(), any_norm.data(),
+                                  any_front.data(), any_tie.data(), any_margin.data(),
+                                  any_steps.data(), any_tests.data(), any_status.data(), 2) ==
+            PHX_MC_OK);
+  for (std::size_t q = 0; q < 200; ++q) {
+    if (status[q] == PHX_MC_RAY_SUCCESS) {
+      PHX_CHECK(any_status[q] == PHX_MC_RAY_SUCCESS);
+      PHX_CHECK(any_dist[q] >= distances[q] - 1.0e-9);
+      PHX_CHECK(any_tests[q] <= tests[q]);
+    } else if (status[q] == PHX_MC_RAY_MISS) {
+      PHX_CHECK(any_status[q] == PHX_MC_RAY_MISS);
+    }
+  }
+
+  // 3. Coplanar shared-edge tie, grazing ray, ray starting on triangle plane, and stack/step caps.
+  const std::vector<double> quad_v = {-1, -1, 0, 1, -1, 0, 1, 1, 0, -1, 1, 0};
+  const std::vector<int32_t> quad_f = {0, 1, 2, 0, 2, 3};
+  const Tree quad_tree = build_tree(quad_v, quad_f, 3, 1);
+  const phx_mc_bvh_tree_view quad_view = quad_tree.view();
+  const int32_t same_ent[2] = {7, 7};
+  const int32_t diff_ent[2] = {7, 8};
+  const double tie_orig[9] = {0.0, 0.0, 1.0, 0.0, 0.0, 0.0, -2.0, 0.0, 0.0};
+  const double tie_dir[9] = {0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0};
+  int32_t qt[3], qe[3], qtie[3], qst[3], qtt[3], qs[3];
+  double qd[3], qp[9], qb[9], qn[9], qm[3];
+  uint8_t qf[3];
+  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 3,
+                                  tie_orig, tie_dir, nullptr, 0, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
+            PHX_MC_OK);
+  PHX_CHECK(qs[0] == PHX_MC_RAY_SUCCESS && qtie[0] == 2 && qe[0] == 7 && qf[0] == 1);
+  PHX_CHECK(qs[1] == PHX_MC_RAY_MISS);  // origin on plane, forward_tolerance > 0
+  PHX_CHECK(qs[2] == PHX_MC_RAY_MISS);  // grazing ray parallel to plane
+
+  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), diff_ent, 1,
+                                  tie_orig, tie_dir, nullptr, 0, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
+            PHX_MC_OK);
+  PHX_CHECK(qs[0] == PHX_MC_RAY_AMBIGUOUS_HIT && qtie[0] == 2);
+
+  // Stack overflow (stack_capacity = 1 on a 2-leaf tree) and step cap (max_traversal_steps = 1).
+  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 1,
+                                  tie_orig, tie_dir, nullptr, 0, 1, 0, 1.0e-12, 1.0e-10, 1.0e-9,
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
+            PHX_MC_OK);
+  PHX_CHECK(qs[0] == PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED);
+
+  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 1,
+                                  tie_orig, tie_dir, nullptr, 0, 16, 1, 1.0e-12, 1.0e-10, 1.0e-9,
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
+            PHX_MC_OK);
+  PHX_CHECK(qs[0] == PHX_MC_RAY_TRAVERSAL_CAPACITY_EXHAUSTED);
+
+  // Argument validation.
+  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), same_ent, 1,
+                                  tie_orig, tie_dir, nullptr, 2, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
+            PHX_MC_INVALID_ARGUMENT);
+  const int32_t neg_ent[2] = {-1, 0};
+  PHX_CHECK(phx_mc_bvh_query_rays(&quad_view, 4, quad_v.data(), quad_f.data(), neg_ent, 1,
+                                  tie_orig, tie_dir, nullptr, 0, 16, 0, 1.0e-12, 1.0e-10, 1.0e-9,
+                                  1.0e-9, qt, qe, qd, qp, qb, qn, qf, qtie, qm, qst, qtt, qs, 1) ==
+            PHX_MC_INVALID_ARGUMENT);
+}
+
 }  // namespace
 
 int main() {
@@ -763,5 +924,6 @@ int main() {
   test_tetrahedron_locate();
   test_tetrahedron_locate_refuses_malformed_input_without_writes();
   test_tetrahedron_locate_handles_empty_tree_item_banks();
+  test_ray_queries();
   return phx::mc::test::finish("test_bvh_query");
 }

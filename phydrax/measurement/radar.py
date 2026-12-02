@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from numbers import Integral
 from pathlib import Path
+from typing import assert_never, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -22,9 +23,18 @@ from .._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from .._physical import SpatialCoordinateContract
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from .._validation import positive_finite_float, positive_integer
 from ..interchange._netcdf_core import NetCDFReader, open_netcdf_resource
 from ..qualification import open_reference_artifact, ReferenceArtifactManifest
-from ..typing import checked
+from ..sensing._waveforms import FMCWWaveform, RadarTimelinePlan
+from ..signal._windows import (
+    blackman_harris_window,
+    blackman_window,
+    dolph_chebyshev_window,
+    hamming_window,
+    taylor_window,
+)
+from ..typing import checked, parse
 from ..units import (
     ANGLE,
     AREA,
@@ -35,6 +45,7 @@ from ..units import (
     METER,
     ONE,
     RADIAN,
+    SECOND,
     TIME,
     UnitDefinition,
 )
@@ -182,6 +193,86 @@ class FMCWAcquisition:
         )
 
 
+type FMCWWindowKind = Literal[
+    "hann",
+    "hamming",
+    "blackman",
+    "blackman-harris",
+    "rectangular",
+    "taylor",
+    "dolph-chebyshev",
+]
+
+
+def _build_fmcw_window(
+    kind: FMCWWindowKind,
+    length: int,
+    sidelobe_db: float,
+    taylor_nbar: int,
+    /,
+) -> Array:
+    match kind:
+        case "hann":
+            return jnp.hanning(length)
+        case "rectangular":
+            return jnp.ones((length,), dtype=jnp.asarray(0.0).dtype)
+        case "hamming":
+            return hamming_window(length, periodic=False)
+        case "blackman":
+            return blackman_window(length, periodic=False)
+        case "blackman-harris":
+            return blackman_harris_window(length, periodic=False)
+        case "taylor":
+            return taylor_window(
+                length, nbar=taylor_nbar, sidelobe_db=sidelobe_db, periodic=False
+            )
+        case "dolph-chebyshev":
+            return dolph_chebyshev_window(length, sidelobe_db, periodic=False)
+        case _:
+            assert_never(kind)
+
+
+@checked
+def fmcw_acquisition_from_waveform(
+    waveform: FMCWWaveform,
+    sample_rate_hz: float,
+    receiver_positions: ArrayLike,
+    coordinate_contract: SpatialCoordinateContract,
+    /,
+    *,
+    timeline: RadarTimelinePlan | None = None,
+    chirp_interval_s: float | None = None,
+    acquisition_id: str = "fmcw-waveform",
+    time_unit: UnitDefinition = SECOND,
+) -> FMCWAcquisition:
+    """Construct an :class:`FMCWAcquisition` from an :class:`FMCWWaveform` and timeline."""
+    fs = positive_finite_float(sample_rate_hz, "sample_rate_hz")
+    if timeline is not None and chirp_interval_s is not None:
+        raise ValueError("Provide at most one of timeline or chirp_interval_s.")
+    if timeline is not None:
+        pri_s = timeline.nominal_pri_s
+        if pri_s <= 0.0:
+            raise ValueError("timeline must define a strictly positive nominal PRI.")
+    elif chirp_interval_s is not None:
+        pri_s = positive_finite_float(chirp_interval_s, "chirp_interval_s")
+    else:
+        pri_s = waveform.duration_s
+    if time_unit.dimension != TIME:
+        raise ValueError("time_unit must be a time UnitDefinition.")
+    s_to_tu = float(conversion_factor(SECOND, time_unit))
+    positions = np.asarray(receiver_positions, dtype=np.float64)
+    return FMCWAcquisition(
+        carrier_frequency=waveform.carrier_frequency_hz / s_to_tu,
+        chirp_slope=abs(waveform.chirp_slope_hz_per_s) / (s_to_tu * s_to_tu),
+        sample_interval=(1.0 / fs) * s_to_tu,
+        chirp_interval=pri_s * s_to_tu,
+        receiver_positions=positions,
+        acquisition_id=acquisition_id,
+        coordinate_contract=coordinate_contract,
+        time_unit=time_unit,
+    )
+
+
 class FMCWTransformResult(StrictModule, NonTrainableState):
     range_doppler_channels: Array
     range_doppler_power: Array
@@ -210,12 +301,20 @@ class FMCWTransformPlan(StrictModule, NonTrainableState):
         *,
         propagation_speed: float,
         propagation_speed_unit: UnitDefinition,
+        window_fast: FMCWWindowKind = "hann",
+        window_slow: FMCWWindowKind = "hann",
+        window_sidelobe_db: float = 40.0,
+        taylor_nbar: int = 4,
     ) -> None:
         for name, value in (("fast_samples", fast_samples), ("chirps", chirps)):
             if isinstance(value, bool) or not isinstance(value, Integral):
                 raise TypeError(f"{name} must be an integer.")
             if value < 1:
                 raise ValueError(f"{name} must be positive.")
+        fast_kind = parse(window_fast, FMCWWindowKind, "window_fast")
+        slow_kind = parse(window_slow, FMCWWindowKind, "window_slow")
+        sidelobe = positive_finite_float(window_sidelobe_db, "window_sidelobe_db")
+        nbar = positive_integer(taylor_nbar, "taylor_nbar")
         target_speed_unit = derived_unit(
             "fmcw-length-per-time",
             (
@@ -229,8 +328,8 @@ class FMCWTransformPlan(StrictModule, NonTrainableState):
         if not np.isfinite(speed) or speed <= 0.0:
             raise ValueError("propagation_speed must be finite and positive.")
         self.acquisition = acquisition
-        self.window_fast = jnp.hanning(fast_samples)
-        self.window_slow = jnp.hanning(chirps)
+        self.window_fast = _build_fmcw_window(fast_kind, fast_samples, sidelobe, nbar)
+        self.window_slow = _build_fmcw_window(slow_kind, chirps, sidelobe, nbar)
         self.propagation_speed = speed
 
     def evaluate(self, adc: ArrayLike, /) -> FMCWTransformResult:
@@ -245,7 +344,9 @@ class FMCWTransformPlan(StrictModule, NonTrainableState):
         ):
             raise ValueError(f"adc must be complex with shape {expected}.")
         windowed = (
-            values * self.window_slow[:, None, None] * self.window_fast[None, :, None]
+            values
+            * self.window_slow.astype(values.dtype)[:, None, None]
+            * self.window_fast.astype(values.dtype)[None, :, None]
         )
         range_spectrum = jnp.fft.fft(windowed, axis=1, norm="ortho")[
             :, : self.window_fast.size // 2
@@ -256,11 +357,15 @@ class FMCWTransformPlan(StrictModule, NonTrainableState):
         beat = jnp.fft.fftfreq(self.window_fast.size, d=self.acquisition.sample_interval)[
             : self.window_fast.size // 2
         ]
-        ranges = self.propagation_speed * beat / (2.0 * self.acquisition.chirp_slope)
+        ranges = (
+            jnp.asarray(self.propagation_speed, dtype=beat.dtype)
+            * beat
+            / jnp.asarray(2.0 * self.acquisition.chirp_slope, dtype=beat.dtype)
+        )
         doppler = jnp.fft.fftshift(
             jnp.fft.fftfreq(self.window_slow.size, d=self.acquisition.chirp_interval)
         )
-        power = jnp.sum(jnp.abs(range_doppler) ** 2, axis=-1)
+        power = jnp.sum(jnp.real(range_doppler * jnp.conj(range_doppler)), axis=-1)
         finite = jnp.all(jnp.isfinite(power))
         return FMCWTransformResult(
             range_doppler,
@@ -583,5 +688,7 @@ __all__ = [
     "FMCWAcquisition",
     "FMCWTransformPlan",
     "FMCWTransformResult",
+    "FMCWWindowKind",
     "PolarVolumeSupport",
+    "fmcw_acquisition_from_waveform",
 ]

@@ -8,7 +8,7 @@ import re
 from collections.abc import Mapping, Sequence
 from importlib import import_module
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, assert_never, cast, Literal
 
 import equinox as eqx
 import jax.numpy as jnp
@@ -20,7 +20,140 @@ from .._external_resource import read_bounded_resource, ResourceLimits, Resource
 from .._fingerprint import canonical_fingerprint
 from .._strict import StrictModule
 from .._trainable import NonTrainableState
+from ..typing import parse
 from ._geospatial import GeospatialContract, GeospatialTransform
+
+
+type VerticalDatumMode = Literal["preserve", "wgs84-ellipsoidal"]
+
+_ELLIPSOIDAL_TARGET_KINDS: frozenset[str] = frozenset(
+    ("ellipsoidal_height", "cartesian_z")
+)
+_WGS84_VERTICAL_DATUMS: frozenset[str] = frozenset(
+    ("wgs84", "wgs 84", "wgs84-ellipsoid", "wgs84_ellipsoid", "earth-center")
+)
+
+
+def _has_forward_vertical_shift(pipeline: str, /) -> bool:
+    for step in re.split(r"(?<!\S)\+step(?=\s|$)", pipeline)[1:]:
+        tokens = set(step.split())
+        if "+omit_fwd" in tokens:
+            continue
+        if "+proj=vgridshift" in tokens and any(
+            token.startswith("+grids=") and token != "+grids=null" for token in tokens
+        ):
+            return True
+        if "+proj=affine" in tokens:
+            for token in tokens:
+                if token.startswith("+zoff="):
+                    offset = float(token.removeprefix("+zoff="))
+                    if np.isfinite(offset) and offset != 0.0:
+                        return True
+    return False
+
+
+def _validate_vertical_datum_contract(
+    source: GeospatialContract,
+    target: GeospatialContract,
+    pipeline: str,
+    vertical_datum_mode: VerticalDatumMode,
+    reject_ballpark_transforms: bool,
+    /,
+) -> None:
+    match vertical_datum_mode:
+        case "preserve":
+            return
+        case "wgs84-ellipsoidal":
+            target_datum = (target.vertical_datum or "").casefold()
+            if (
+                target.vertical_kind not in _ELLIPSOIDAL_TARGET_KINDS
+                or target_datum not in _WGS84_VERTICAL_DATUMS
+                or (
+                    target.vertical_kind == "ellipsoidal_height"
+                    and target_datum == "earth-center"
+                )
+            ):
+                raise ValueError(
+                    "vertical_datum_mode='wgs84-ellipsoidal' requires a WGS84 ellipsoidal "
+                    "or geocentric target vertical contract."
+                )
+            source_datum = (
+                ""
+                if source.vertical_datum is None
+                else source.vertical_datum.strip().lower()
+            )
+            needs_vertical_shift = source.vertical_kind == "orthometric_height" or (
+                bool(source_datum)
+                and source_datum not in _WGS84_VERTICAL_DATUMS
+                and source_datum not in ("unknown", "unspecified", "undefined")
+            )
+            if (
+                reject_ballpark_transforms
+                and needs_vertical_shift
+                and not _has_forward_vertical_shift(pipeline)
+            ):
+                raise ValueError(
+                    "Strict 'wgs84-ellipsoidal' vertical datum mode refuses ballpark "
+                    "height passthrough; provide an explicit +proj=vgridshift, "
+                    "or nonzero +zoff affine step in the PROJ pipeline."
+                )
+        case _ as unreachable:
+            assert_never(unreachable)
+
+
+def _validate_proj_grids(
+    pipeline: str,
+    required_grid_names: Sequence[str],
+    reject_ballpark_transforms: bool,
+    /,
+) -> tuple[str, ...]:
+    grids = tuple(str(name).strip() for name in required_grid_names)
+    if any(not name or Path(name).name != name for name in grids):
+        raise ValueError("Required grids must be local base names without traversal.")
+    if len(set(grids)) != len(grids):
+        raise ValueError("Required grid names must be unique.")
+    referenced_grids: list[str] = []
+    for encoded in re.findall(r"\+(?:grids|nadgrids|geoidgrids)=([^\s]+)", pipeline):
+        for name in encoded.split(","):
+            if name == "null":
+                if reject_ballpark_transforms:
+                    raise ValueError(
+                        "Ballpark PROJ grid fallback ('null') is refused when "
+                        "reject_ballpark_transforms=True."
+                    )
+                continue
+            if name.startswith("@") or Path(name).name != name:
+                raise ValueError(
+                    "PROJ grid references must be required local base names."
+                )
+            referenced_grids.append(name)
+    if set(referenced_grids) != set(grids):
+        raise ValueError(
+            "Declared PROJ grid resources must exactly match pipeline references."
+        )
+    if "proj.db" in grids:
+        raise ValueError("proj.db is pinned implicitly and must not be a grid name.")
+    return grids
+
+
+def _validate_transformer_not_ballpark(
+    plan: CoordinateTransformPlan, transformer: Any, /
+) -> None:
+    if not plan.reject_ballpark_transforms:
+        return
+    description = str(transformer.description).casefold()
+    definition = str(transformer.definition).casefold()
+    if (
+        "ballpark" in description
+        or "ballpark" in definition
+        or ",null" in definition
+        or "=null" in definition
+    ):
+        raise ValueError(
+            f"PROJ produced a ballpark or fallback pipeline "
+            f"({transformer.description!r}), which is refused when "
+            "reject_ballpark_transforms=True."
+        )
 
 
 class GeodeticDependencyError(RuntimeError):
@@ -46,6 +179,8 @@ class CoordinateTransformPlan(StrictModule, NonTrainableState):
     expected_proj_version: str = eqx.field(static=True)
     expected_resource_sha256: tuple[tuple[str, str], ...] = eqx.field(static=True)
     maximum_resource_bytes: int = eqx.field(static=True)
+    reject_ballpark_transforms: bool = eqx.field(static=True)
+    vertical_datum_mode: VerticalDatumMode = eqx.field(static=True)
     plan_id: str = eqx.field(static=True)
 
     def __init__(
@@ -62,6 +197,8 @@ class CoordinateTransformPlan(StrictModule, NonTrainableState):
         expected_resource_sha256: Mapping[str, str],
         maximum_accuracy_m: float | None = None,
         maximum_resource_bytes: int = 1 << 30,
+        reject_ballpark_transforms: bool = True,
+        vertical_datum_mode: VerticalDatumMode = "preserve",
     ) -> None:
         if not isinstance(source, GeospatialContract) or not isinstance(
             target, GeospatialContract
@@ -69,6 +206,11 @@ class CoordinateTransformPlan(StrictModule, NonTrainableState):
             raise TypeError(
                 "Coordinate transformation endpoints must be geospatial contracts."
             )
+        if not isinstance(reject_ballpark_transforms, bool):
+            raise TypeError("reject_ballpark_transforms must be a bool.")
+        vertical_mode = parse(
+            vertical_datum_mode, VerticalDatumMode, "vertical_datum_mode"
+        )
         pipeline_ = str(pipeline).strip()
         if not pipeline_ or "+proj=pipeline" not in pipeline_:
             raise ValueError("An explicit complete PROJ pipeline is required.")
@@ -85,27 +227,12 @@ class CoordinateTransformPlan(StrictModule, NonTrainableState):
                     raise ValueError("Source bounds must be finite ordered intervals.")
                 normalized.append((lower_, upper_))
             bounds = tuple(normalized)
-        grids = tuple(str(name).strip() for name in required_grid_names)
-        if any(not name or Path(name).name != name for name in grids):
-            raise ValueError("Required grids must be local base names without traversal.")
-        if len(set(grids)) != len(grids):
-            raise ValueError("Required grid names must be unique.")
-        referenced_grids: list[str] = []
-        for encoded in re.findall(r"\+(?:grids|nadgrids|geoidgrids)=([^\s]+)", pipeline_):
-            for name in encoded.split(","):
-                if name == "null":
-                    continue
-                if name.startswith("@") or Path(name).name != name:
-                    raise ValueError(
-                        "PROJ grid references must be required local base names."
-                    )
-                referenced_grids.append(name)
-        if set(referenced_grids) != set(grids):
-            raise ValueError(
-                "Declared PROJ grid resources must exactly match pipeline references."
-            )
-        if "proj.db" in grids:
-            raise ValueError("proj.db is pinned implicitly and must not be a grid name.")
+        grids = _validate_proj_grids(
+            pipeline_, required_grid_names, reject_ballpark_transforms
+        )
+        _validate_vertical_datum_contract(
+            source, target, pipeline_, vertical_mode, reject_ballpark_transforms
+        )
         if not isinstance(expected_resource_sha256, Mapping):
             raise TypeError("Expected PROJ resource SHA-256 values must be a mapping.")
         pyproj_version = str(expected_pyproj_version).strip()
@@ -143,21 +270,26 @@ class CoordinateTransformPlan(StrictModule, NonTrainableState):
         self.expected_proj_version = proj_version
         self.expected_resource_sha256 = tuple(sorted(expected_resources.items()))
         self.maximum_resource_bytes = resource_bytes
-        self.plan_id = canonical_fingerprint(
-            {
-                "kind": "coordinate-transform-plan",
-                "source": source.coordinate_id,
-                "target": target.coordinate_id,
-                "pipeline": pipeline_,
-                "source_bounds": bounds,
-                "required_grid_names": grids,
-                "maximum_accuracy_m": accuracy,
-                "expected_pyproj_version": pyproj_version,
-                "expected_proj_version": proj_version,
-                "expected_resource_sha256": expected_resources,
-                "maximum_resource_bytes": resource_bytes,
-            }
-        )
+        self.reject_ballpark_transforms = reject_ballpark_transforms
+        self.vertical_datum_mode = vertical_mode
+        fingerprint_payload: dict[str, Any] = {
+            "kind": "coordinate-transform-plan",
+            "source": source.coordinate_id,
+            "target": target.coordinate_id,
+            "pipeline": pipeline_,
+            "source_bounds": bounds,
+            "required_grid_names": grids,
+            "maximum_accuracy_m": accuracy,
+            "expected_pyproj_version": pyproj_version,
+            "expected_proj_version": proj_version,
+            "expected_resource_sha256": expected_resources,
+            "maximum_resource_bytes": resource_bytes,
+        }
+        if not reject_ballpark_transforms:
+            fingerprint_payload["reject_ballpark_transforms"] = False
+        if vertical_mode != "preserve":
+            fingerprint_payload["vertical_datum_mode"] = vertical_mode
+        self.plan_id = canonical_fingerprint(fingerprint_payload)
 
     def execute(self, coordinates: ArrayLike) -> CoordinateTransformResult:
         return execute_coordinate_transform(self, coordinates)
@@ -257,6 +389,10 @@ def execute_coordinate_transform(
     values = np.asarray(coordinates, dtype=np.float64)
     if values.ndim < 2 or values.shape[-1] not in (2, 3, 4):
         raise ValueError("Coordinates must have trailing arity two, three, or four.")
+    if plan.vertical_datum_mode == "wgs84-ellipsoidal" and values.shape[-1] < 3:
+        raise ValueError(
+            "An ellipsoidal coordinate transform requires a vertical coordinate."
+        )
     if np.any(~np.isfinite(values)):
         raise ValueError("Source coordinates must be finite.")
     if plan.source_bounds is not None:
@@ -281,6 +417,7 @@ def execute_coordinate_transform(
         dict(plan.expected_resource_sha256),
     )
     transformer = pyproj.Transformer.from_pipeline(plan.pipeline)
+    _validate_transformer_not_ballpark(plan, transformer)
     reported = float(transformer.accuracy)
     accuracy = None if reported < 0 else reported
     if plan.maximum_accuracy_m is not None:
@@ -295,20 +432,25 @@ def execute_coordinate_transform(
     output = np.stack(transformed, axis=-1).reshape(values.shape)
     if np.any(~np.isfinite(output)):
         raise ValueError("PROJ transformation produced non-finite coordinates.")
+    transform_parameters: dict[str, Any] = {
+        "pipeline": plan.pipeline,
+        "definition": transformer.definition,
+        "description": transformer.description,
+        "pyproj_version": pyproj_version,
+        "proj_version": proj_version,
+        "network_enabled": False,
+        "reported_accuracy_m": accuracy,
+        "source_bounds": plan.source_bounds,
+    }
+    if not plan.reject_ballpark_transforms:
+        transform_parameters["reject_ballpark_transforms"] = False
+    if plan.vertical_datum_mode != "preserve":
+        transform_parameters["vertical_datum_mode"] = plan.vertical_datum_mode
     record = GeospatialTransform(
         "proj-pipeline",
         plan.source.coordinate_id,
         plan.target.coordinate_id,
-        parameters={
-            "pipeline": plan.pipeline,
-            "definition": transformer.definition,
-            "description": transformer.description,
-            "pyproj_version": pyproj_version,
-            "proj_version": proj_version,
-            "network_enabled": False,
-            "reported_accuracy_m": accuracy,
-            "source_bounds": plan.source_bounds,
-        },
+        parameters=transform_parameters,
         resources=resources,
     )
     return CoordinateTransformResult(
@@ -325,5 +467,6 @@ __all__ = [
     "CoordinateTransformPlan",
     "CoordinateTransformResult",
     "GeodeticDependencyError",
+    "VerticalDatumMode",
     "execute_coordinate_transform",
 ]

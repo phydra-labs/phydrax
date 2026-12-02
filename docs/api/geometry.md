@@ -2112,3 +2112,221 @@ narrow-band `PreparedQuantizedSubgridSDF` (see also the
 [spatial discretization API](discretization/spatial.md)).
 
 ::: phydrax.geometry.sample_quantized_subgrid_sdf_from_geometry
+
+## Wave-propagation geometry, wedges, surface hashing, and path discovery
+
+See the [High-Frequency Wave Propagation Guide](../guides_wave_propagation.md) for ray
+core precision modes, surface conditioning, wedge extraction, octahedral Morton hashing,
+and Fermat implicit differentiation.
+
+The optional `ray_trace` CUDA companion executes triangle BVH traversal for
+`acceleration="native-cuda"` on a CUDA device. It supports float32 and float64
+triangle geometry and up to 128 traversal stack slots. The selected triangle is
+refined in JAX: points, distances, barycentric coordinates, and normals support
+derivatives while the selected hit remains fixed. Hit selection itself is
+discrete. A query that exceeds its stack or visited-node budget does not report
+a hit or a miss.
+
+Closest queries anchor their tie tolerance to the global nearest distance,
+independent of leaf layout. The lowest triangle index wins a same-entity tie;
+different entities in the band report `AMBIGUOUS_HIT`. The uniqueness margin
+measures the gap from the selected hit to the first hit outside the tie band.
+If distinct depths fall in the band, a second BVH pass determines the full
+cohort and the next depth. Both passes share the caller's explicit visited-node
+budget, and revisits count as work. With no explicit budget, closest BVH queries
+with nonzero tie tolerance admit up to twice the node count; any-hit and
+zero-tolerance queries admit one pass.
+
+Path discovery requires a proven miss on every active segment before accepting
+a clear path. A traversal failure without a known blocker raises during host
+discovery; compiled Fermat refinement reports `VISIBILITY_UNRESOLVED` instead
+of treating the segment as clear or proven occluded.
+
+::: phydrax.geometry.TriangleRayAcceleration
+
+---
+
+::: phydrax.geometry.TriangleRayPrecisionMode
+
+---
+
+::: phydrax.geometry.TriangleRayHitMode
+
+---
+
+::: phydrax.geometry.SceneActorDim
+
+---
+
+::: phydrax.geometry.SceneActorVelocities
+
+---
+
+::: phydrax.geometry.MeshConditioningPolicy
+
+---
+
+::: phydrax.geometry.MeshConditioningEvidence
+
+---
+
+::: phydrax.geometry.condition_surface_for_wave_propagation
+
+---
+
+::: phydrax.geometry.condition_triangles_for_wave_propagation
+
+---
+
+::: phydrax.geometry.extrude_footprint_surface
+
+---
+
+::: phydrax.geometry.WedgeEdgeDim
+
+---
+
+::: phydrax.geometry.WedgeExtractionPolicy
+
+---
+
+::: phydrax.geometry.WedgeExtractionEvidence
+
+---
+
+::: phydrax.geometry.WedgeTopology
+
+---
+
+::: phydrax.geometry.extract_wedge_topology
+
+---
+
+::: phydrax.geometry.RESERVED_CLASS_PREFIX_BITS
+
+---
+
+::: phydrax.geometry.SurfaceHashClass
+
+---
+
+::: phydrax.geometry.SpatialSurfaceHashConfig
+
+---
+
+::: phydrax.geometry.encode_surface_class_hash
+
+---
+
+::: phydrax.geometry.is_reserved_surface_hash
+
+---
+
+::: phydrax.geometry.encode_octahedral_morton_hash
+
+---
+
+::: phydrax.geometry.decode_octahedral_morton_hash
+
+---
+
+::: phydrax.geometry.coarsen_surface_hash
+
+---
+
+::: phydrax.geometry.FermatDerivativeMode
+
+---
+
+::: phydrax.geometry.PathInteractionKind
+
+---
+
+::: phydrax.geometry.PathRejectionReason
+
+---
+
+::: phydrax.geometry.PathDim
+
+---
+
+::: phydrax.geometry.PathInteractionDim
+
+---
+
+::: phydrax.geometry.PathVertexDim
+
+---
+
+::: phydrax.geometry.PathSegmentDim
+
+---
+
+::: phydrax.geometry.fibonacci_sphere_directions
+
+---
+
+::: phydrax.geometry.PathDiscoveryPolicy
+
+---
+
+::: phydrax.geometry.PathDiscoveryPlan
+
+---
+
+::: phydrax.geometry.build_look_anchor_plan
+
+---
+
+::: phydrax.geometry.PathCandidateTopology
+
+---
+
+::: phydrax.geometry.discover_wave_paths
+
+---
+
+::: phydrax.geometry.FermatStationPlan
+
+---
+
+::: phydrax.geometry.RefinedWavePaths
+
+---
+
+::: phydrax.geometry.refine_fermat_paths
+
+## Navmesh-free GPU BVH mobility planning
+
+See the [Urban Digital Twins Guide](../guides_urban_digital_twins.md) for pure-JAX
+multi-agent BVH RRT trajectory planning and timeline synthesis.
+
+::: phydrax.geometry.MobilityDomainMode
+
+---
+
+::: phydrax.geometry.MobilityAgentDim
+
+---
+
+::: phydrax.geometry.MobilityWaypointDim
+
+---
+
+::: phydrax.geometry.BVHMobilityPolicy
+
+---
+
+::: phydrax.geometry.BVHMobilityPlan
+
+---
+
+::: phydrax.geometry.BVHMobilityResult
+
+---
+
+::: phydrax.geometry.plan_bvh_rrt_trajectories
+
+---
+
+::: phydrax.geometry.trajectories_to_frame_timelines

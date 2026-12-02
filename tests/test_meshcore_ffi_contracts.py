@@ -648,3 +648,77 @@ def test_verify_chart_partition_and_metric_adapt_2d_box_validate_shapes() -> Non
             next_cell_id=1,
             lower=0.7,
         )
+
+
+def test_bvh_native_triangle_ray_intersect_contracts() -> None:
+    """Verify phx_mc_bvh_query_rays Python wrapper validation and live execution."""
+    from phydrax._bvh import BVHBuildPolicy, host_tree_arrays, prepare_bvh
+
+    verts = np.array(
+        [[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]],
+        dtype=np.float64,
+    )
+    tris = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int32)
+    tri_v = verts[tris]
+    bvh = prepare_bvh(
+        np.min(tri_v, axis=1) - 1e-12,
+        np.max(tri_v, axis=1) + 1e-12,
+        policy=BVHBuildPolicy(leaf_size=1),
+    )
+    tree = host_tree_arrays(bvh)
+    origins = np.array([[0.0, 0.0, 2.0], [5.0, 5.0, 2.0]], dtype=np.float64)
+    directions = np.array([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]], dtype=np.float64)
+
+    with pytest.raises(ValueError, match="entity_ids"):
+        _bvh_native.triangle_ray_intersect(
+            tree, verts, tris, origins, directions, entity_ids=np.array([-1, 0])
+        )
+    with pytest.raises(TypeError, match="any_hit"):
+        _bvh_native.triangle_ray_intersect(
+            tree,
+            verts,
+            tris,
+            origins,
+            directions,
+            any_hit=1,  # ty: ignore[invalid-argument-type]
+        )
+    with pytest.raises(ValueError, match="max_distances"):
+        _bvh_native.triangle_ray_intersect(
+            tree, verts, tris, origins, directions, np.array([1.0], dtype=np.float64)
+        )
+    with pytest.raises(ValueError, match="parallelism"):
+        _bvh_native.triangle_ray_intersect(
+            tree, verts, tris, origins, directions, parallelism=0
+        )
+
+    if not _meshcore.meshcore_available():
+        pytest.skip("phydrax-meshcore is not installed")
+
+    hits = _bvh_native.triangle_ray_intersect(
+        tree,
+        verts,
+        tris,
+        origins,
+        directions,
+        np.array([10.0, 10.0], dtype=np.float64),
+        entity_ids=np.array([3, 3], dtype=np.int32),
+        parallelism=2,
+    )
+    assert hits.status.tolist() == [0, 1]
+    assert int(hits.entity_ids[0]) == 3
+    assert int(hits.tie_count[0]) == 2
+    assert bool(hits.front_facing[0]) is True
+    np.testing.assert_allclose(hits.distances[0], 2.0, atol=1e-12)
+    np.testing.assert_allclose(hits.points[0], [0.0, 0.0, 0.0], atol=1e-12)
+
+    any_hits = _bvh_native.triangle_ray_intersect(
+        tree,
+        verts,
+        tris,
+        origins,
+        directions,
+        any_hit=True,
+        parallelism=1,
+    )
+    assert any_hits.status.tolist() == [0, 1]
+    np.testing.assert_allclose(any_hits.distances[0], 2.0, atol=1e-12)

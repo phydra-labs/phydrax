@@ -37,6 +37,7 @@ from jax.typing import ArrayLike
 
 import phydrax.axes as cx
 
+from ..._execution_plan import BufferAddressContract
 from ..._fingerprint import array_tree_fingerprint, canonical_fingerprint
 from ..._frozendict import frozendict
 from ..._strict import StrictModule
@@ -639,6 +640,7 @@ class InterfaceEndpoint(StrictModule, NonTrainableState):
     role: str = eqx.field(static=True)
     attachment: InterfaceAttachment
     fields: tuple[tuple[str, str], ...] = eqx.field(static=True)
+    address_contract: BufferAddressContract | None
     endpoint_id: str = eqx.field(static=True)
 
     def __init__(
@@ -648,11 +650,16 @@ class InterfaceEndpoint(StrictModule, NonTrainableState):
         /,
         *,
         fields: Mapping[str, str],
+        address_contract: BufferAddressContract | None = None,
     ) -> None:
         role_ = _identifier(role, "role")
         facts = _facts(attachment)
         if not isinstance(fields, Mapping):
             raise TypeError("fields must map attachment roles to field identities.")
+        if address_contract is not None and not isinstance(
+            address_contract, BufferAddressContract
+        ):
+            raise TypeError("address_contract must be BufferAddressContract or None.")
         pairs = tuple(
             sorted(
                 (_identifier(name, "field role"), _identifier(value, "field identity"))
@@ -664,14 +671,16 @@ class InterfaceEndpoint(StrictModule, NonTrainableState):
         self.role = role_
         self.attachment = attachment
         self.fields = pairs
-        self.endpoint_id = canonical_fingerprint(
-            {
-                "kind": "interface-endpoint",
-                "role": role_,
-                "attachment": facts.attachment_id,
-                "fields": [list(pair) for pair in pairs],
-            }
-        )
+        self.address_contract = address_contract
+        payload: dict[str, object] = {
+            "kind": "interface-endpoint",
+            "role": role_,
+            "attachment": facts.attachment_id,
+            "fields": [list(pair) for pair in pairs],
+        }
+        if address_contract is not None:
+            payload["address_contract"] = address_contract.contract_id
+        self.endpoint_id = canonical_fingerprint(payload)
 
     @property
     def orientation(self) -> int:

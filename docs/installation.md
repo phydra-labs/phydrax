@@ -28,7 +28,7 @@ atomistic structure stores.
 
 ## Optional extras
 
-All 32 public optional extras are conflict-free across domain bundles and
+All 33 public optional extras are conflict-free across domain bundles and
 toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
 `rocm10`, `tpu`) are mutually exclusive.
 
@@ -51,7 +51,7 @@ toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
 | | `root` | `awkward`, `uproot` | HEP ROOT columnar trees and radiation-biophysics `dnadamage1` ROOT import |
 | | `solvers` | `clarabel`, `pyscipopt` | Clarabel host conic solver and SCIP host MILP solver |
 | | `uq` | `arviz`, `blackjax` | ArviZ `InferenceData` export (`to_arviz`) and optional `BlackJAXKernel` interop |
-| **Isolated toolchains (11)** | `grib` | `cfgrib`, `eccodes` | GRIB geophysical datasets (requires system `libeccodes`) |
+| **Isolated toolchains (12)** | `grib` | `cfgrib`, `eccodes` | GRIB geophysical datasets (requires system `libeccodes`) |
 | | `ipopt` | `cyipopt` | IPOPT nonlinear programming bridge (requires system `libipopt` + C compiler) |
 | | `iree` | `iree-base-compiler`, `iree-base-runtime` | Matched IREE AOT compiler and runtime |
 | | `layout` | `gdstk` | GDSII and OASIS planar layout interchange |
@@ -61,6 +61,7 @@ toolchains. The five execution platform extras (`cpu`, `cuda13`, `metal`,
 | | `privacy` | `dp-accounting` | Audited Google PLD/RDP differential-privacy accounting (DP-SGD is native) |
 | | `pygmt` | `pygmt`, `xarray` | PyGMT geospatial map rendering (requires system GMT + Ghostscript) |
 | | `rosbag` | `apsw`, `rosbags` | ROS 1/2 bag and MCAP sensor admission |
+| | `tensorrt` | `mlir-tensorrt-compiler`, `mlir-tensorrt-runtime`, `tensorrt-cu13-libs` (Linux) | Pinned MLIR-TensorRT compiled inference export (`save_tensorrt`) |
 | | `xarray` | `xarray` | Standalone `xarray` DataArray/Dataset bridge without GDAL/rasterio |
 | **Contributor (4)** | `docs` | `griffelib`, `mkdocs`, `mkdocs-material`, `mkdocstrings`, `mkdocstrings-python`, `pymdown-extensions` | Documentation site build |
 | | `notebooks` | `marimo`, `matplotlib` | Interactive notebooks and plotting |

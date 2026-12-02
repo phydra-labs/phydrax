@@ -469,3 +469,89 @@ approach zero. Inspect `relative_perturbation`, `feature_change_norm`, and
 ---
 
 ::: phydrax.combinatorial.blackbox_solution
+
+## Contiguous partitioning
+
+See the [Factor-Graph Coding & Allocation Guide](../guides_factor_graph_coding_allocation.md).
+
+::: phydrax.combinatorial.ContiguousPartitionDecision
+
+---
+
+::: phydrax.combinatorial.ContiguousPartitionSpace
+
+---
+
+::: phydrax.combinatorial.ExactContiguousPartition
+
+---
+
+::: phydrax.combinatorial.HybridRidingPeaks
+
+## Incremental Gram state and orthogonality pairing
+
+::: phydrax.combinatorial.EntityDim
+
+---
+
+::: phydrax.combinatorial.PackedGramDim
+
+---
+
+::: phydrax.combinatorial.OrthogonalityScoringMode
+
+---
+
+::: phydrax.combinatorial.IncrementalGramState
+
+---
+
+::: phydrax.combinatorial.initialize_incremental_gram
+
+---
+
+::: phydrax.combinatorial.update_dirty_rows
+
+---
+
+::: phydrax.combinatorial.unpack_gram_matrix
+
+---
+
+::: phydrax.combinatorial.OrthogonalityPairingResult
+
+---
+
+::: phydrax.combinatorial.OrthogonalityPairingPlan
+
+## Smooth Sinkhorn and perturbed combinatorial relaxations
+
+::: phydrax.combinatorial.SinkhornDifferentiationMode
+
+---
+
+::: phydrax.combinatorial.PerturbationNoiseKind
+
+---
+
+::: phydrax.combinatorial.PerturbationEstimatorKind
+
+---
+
+::: phydrax.combinatorial.SinkhornAssignmentPlan
+
+---
+
+::: phydrax.combinatorial.SinkhornAssignmentResult
+
+---
+
+::: phydrax.combinatorial.solve_sinkhorn_assignment
+
+---
+
+::: phydrax.combinatorial.PerturbedCombinatorialPolicy
+
+---
+
+::: phydrax.combinatorial.perturbed_combinatorial_solution

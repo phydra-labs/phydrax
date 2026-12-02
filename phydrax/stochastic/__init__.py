@@ -49,6 +49,12 @@ from ._cubature_path import (
     straight_wiener_cubature_path,
     WienerCubaturePathData,
 )
+from ._discrete_channels import (
+    BinaryErasureChannel,
+    BinarySymmetricChannel,
+    BinaryZChannel,
+    DiscreteMemorylessChannel,
+)
 from ._discrete_diffusion import (
     AncestralGaussianDiffusion,
     DDIMTransport,
@@ -298,6 +304,20 @@ from ._relaxed_chemical_jump import (
     RelaxedChemicalJumpParameters,
     RelaxedChemicalJumpPlan,
     RelaxedChemicalJumpResult,
+)
+from ._rf_channels import (
+    ClusteredDelayLineChannel,
+    ClutterDistributionKind,
+    ClutterDomain,
+    exponential_correlation_matrix,
+    FadingEnvelopeLaw,
+    FadingKind,
+    JakesDopplerProcess,
+    KroneckerSpatialCorrelation,
+    RadarClutterLaw,
+    SwerlingCase,
+    SwerlingRCSLaw,
+    TappedDelayLineChannel,
 )
 from ._rough import (
     AbstractRoughControl,
@@ -732,4 +752,20 @@ __all__ = [
     "compress_trajectory_blocks",
     "trajectory_block_coreset_to_operator_dataset",
     "path_sampling",
+    "BinaryErasureChannel",
+    "BinarySymmetricChannel",
+    "BinaryZChannel",
+    "ClusteredDelayLineChannel",
+    "ClutterDistributionKind",
+    "ClutterDomain",
+    "DiscreteMemorylessChannel",
+    "FadingEnvelopeLaw",
+    "FadingKind",
+    "JakesDopplerProcess",
+    "KroneckerSpatialCorrelation",
+    "RadarClutterLaw",
+    "SwerlingCase",
+    "SwerlingRCSLaw",
+    "TappedDelayLineChannel",
+    "exponential_correlation_matrix",
 ]

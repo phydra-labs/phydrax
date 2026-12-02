@@ -6,15 +6,19 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, Literal, TypeAlias
+from typing import Any, assert_never, final, Literal, TypeAlias
+
+import equinox as eqx
 
 from ._execution_sampling import DeviceMemorySample, HostMemorySample
 from ._fingerprint import canonical_fingerprint
+from ._strict import StrictModule
+from ._trainable import NonTrainableState
 from ._validation import normalized_identifier
-from .typing import parse
+from .typing import checked, parse
 
 
 MemoryEnvelope: TypeAlias = Literal["declared", "certified"]
@@ -25,6 +29,11 @@ ResourceMemoryBasis: TypeAlias = Literal[
     "declared", "compiler_analysis", "sampled", "provider_estimate"
 ]
 """Peak-byte provenance; samples and vendor estimates are not allocation bounds."""
+
+type BlockSizingPreference = Literal[
+    "largest-feasible", "lowest-latency", "smallest-memory"
+]
+"""Deterministic selection criterion among feasible candidate block sizes."""
 
 
 def _identifier(value: str, name: str) -> str:
@@ -40,6 +49,22 @@ def _identifiers(values: Sequence[str], name: str) -> tuple[str, ...]:
     return normalized
 
 
+def _nonnegative_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    if value < 0:
+        raise ValueError(f"{name} must be non-negative")
+    return value
+
+
+def _positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
+    return value
+
+
 def _optional_byte_count(value: int | None, name: str) -> int | None:
     if value is None:
         return None
@@ -47,6 +72,16 @@ def _optional_byte_count(value: int | None, name: str) -> int | None:
         raise TypeError(f"{name} must be an integer or None")
     if value < 0:
         raise ValueError(f"{name} must be non-negative")
+    return value
+
+
+def _optional_positive_int(value: int | None, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer or None")
+    if value <= 0:
+        raise ValueError(f"{name} must be positive")
     return value
 
 
@@ -67,6 +102,10 @@ def _process_host_records(
     return records
 
 
+class ExecutionAdmissionError(RuntimeError):
+    """No owner-approved execution candidate satisfies policy and resources."""
+
+
 class MemoryBudgetError(MemoryError):
     """Preflight refusal: an operation's admitted bytes exceed a declared budget.
 
@@ -77,8 +116,17 @@ class MemoryBudgetError(MemoryError):
     budget: str
     required_bytes: int
     limit_bytes: int
+    detail: str | None
 
-    def __init__(self, budget: str, required_bytes: int, limit_bytes: int, /) -> None:
+    def __init__(
+        self,
+        budget: str,
+        required_bytes: int,
+        limit_bytes: int,
+        /,
+        *,
+        detail: str | None = None,
+    ) -> None:
         name = _identifier(budget, "budget")
         for value, label in (
             (required_bytes, "required_bytes"),
@@ -88,12 +136,18 @@ class MemoryBudgetError(MemoryError):
                 raise TypeError(f"{label} must be an integer.")
             if value < 0:
                 raise ValueError(f"{label} must be non-negative.")
+        if detail is not None and not isinstance(detail, str):
+            raise TypeError("detail must be a string or None.")
         self.budget = name
         self.required_bytes = required_bytes
         self.limit_bytes = limit_bytes
-        super().__init__(
+        self.detail = detail
+        message = (
             f"{name} admits {limit_bytes} bytes; the operation requires {required_bytes}."
         )
+        if detail:
+            message = f"{message} {detail}"
+        super().__init__(message)
 
 
 class DistributionMode(str, Enum):
@@ -142,6 +196,7 @@ class ResourceRequest:
     required_backends: tuple[str, ...] = ()
     required_collectives: tuple[str, ...] = ()
     memory_envelope: MemoryEnvelope = "declared"
+    maximum_step_latency_ns: int | None = None
 
     def __post_init__(self) -> None:
         parse(self.memory_envelope, MemoryEnvelope, "memory_envelope")
@@ -194,6 +249,13 @@ class ResourceRequest:
             )
         object.__setattr__(
             self,
+            "maximum_step_latency_ns",
+            _optional_positive_int(
+                self.maximum_step_latency_ns, "maximum_step_latency_ns"
+            ),
+        )
+        object.__setattr__(
+            self,
             "required_dtypes",
             _identifiers(self.required_dtypes, "required dtype"),
         )
@@ -235,6 +297,7 @@ class ResourceRequest:
             or self.required_backends
             or self.required_collectives
             or self.memory_envelope != "declared"
+            or self.maximum_step_latency_ns is not None
         ):
             payload.update(
                 {
@@ -255,6 +318,8 @@ class ResourceRequest:
             )
             if self.memory_envelope != "declared":
                 payload["memory_envelope"] = self.memory_envelope
+            if self.maximum_step_latency_ns is not None:
+                payload["maximum_step_latency_ns"] = self.maximum_step_latency_ns
         return payload
 
     @classmethod
@@ -283,6 +348,7 @@ class ResourceRequest:
             required_backends=tuple(value.get("required_backends", ())),
             required_collectives=tuple(value.get("required_collectives", ())),
             memory_envelope=value.get("memory_envelope", "declared"),
+            maximum_step_latency_ns=value.get("maximum_step_latency_ns"),
         )
 
 
@@ -697,10 +763,457 @@ class ExecutionPolicy:
         }
 
 
+@final
+class StageResourceEstimate(StrictModule, NonTrainableState):
+    """Per-stage pre-allocation memory and latency estimate at one block size."""
+
+    stage_id: str = eqx.field(static=True)
+    device_bytes: int = eqx.field(static=True)
+    host_bytes: int = eqx.field(static=True)
+    latency_ns: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        stage_id: str,
+        device_bytes: int,
+        host_bytes: int,
+        latency_ns: int,
+        /,
+    ) -> None:
+        self.stage_id = _identifier(stage_id, "stage_id")
+        self.device_bytes = _nonnegative_int(device_bytes, "device_bytes")
+        self.host_bytes = _nonnegative_int(host_bytes, "host_bytes")
+        self.latency_ns = _nonnegative_int(latency_ns, "latency_ns")
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "stage_id": self.stage_id,
+            "device_bytes": self.device_bytes,
+            "host_bytes": self.host_bytes,
+            "latency_ns": self.latency_ns,
+        }
+
+
+@final
+class StageResourceModel(StrictModule, NonTrainableState):
+    """Pre-allocation memory and step-latency model for one pipeline stage.
+
+    By default, device bytes, host bytes, and latency follow affine models
+    ``fixed + per_item * block_size``. Supplying an explicit estimator callable
+    overrides the corresponding affine formula for non-linear stage scaling.
+    """
+
+    stage_id: str = eqx.field(static=True)
+    fixed_device_bytes: int = eqx.field(static=True)
+    per_item_device_bytes: int = eqx.field(static=True)
+    fixed_host_bytes: int = eqx.field(static=True)
+    per_item_host_bytes: int = eqx.field(static=True)
+    fixed_latency_ns: int = eqx.field(static=True)
+    per_item_latency_ns: int = eqx.field(static=True)
+    device_bytes_estimator: Callable[[int], int] | None
+    host_bytes_estimator: Callable[[int], int] | None
+    latency_ns_estimator: Callable[[int], int] | None
+
+    def __init__(
+        self,
+        stage_id: str,
+        /,
+        *,
+        fixed_device_bytes: int = 0,
+        per_item_device_bytes: int = 0,
+        fixed_host_bytes: int = 0,
+        per_item_host_bytes: int = 0,
+        fixed_latency_ns: int = 0,
+        per_item_latency_ns: int = 0,
+        device_bytes_estimator: Callable[[int], int] | None = None,
+        host_bytes_estimator: Callable[[int], int] | None = None,
+        latency_ns_estimator: Callable[[int], int] | None = None,
+    ) -> None:
+        stage = _identifier(stage_id, "stage_id")
+        fixed_dev = _nonnegative_int(fixed_device_bytes, "fixed_device_bytes")
+        per_dev = _nonnegative_int(per_item_device_bytes, "per_item_device_bytes")
+        fixed_host = _nonnegative_int(fixed_host_bytes, "fixed_host_bytes")
+        per_host = _nonnegative_int(per_item_host_bytes, "per_item_host_bytes")
+        fixed_lat = _nonnegative_int(fixed_latency_ns, "fixed_latency_ns")
+        per_lat = _nonnegative_int(per_item_latency_ns, "per_item_latency_ns")
+        for label, estimator in (
+            ("device_bytes_estimator", device_bytes_estimator),
+            ("host_bytes_estimator", host_bytes_estimator),
+            ("latency_ns_estimator", latency_ns_estimator),
+        ):
+            if estimator is not None and not callable(estimator):
+                raise TypeError(f"{label} must be callable or None.")
+        self.stage_id = stage
+        self.fixed_device_bytes = fixed_dev
+        self.per_item_device_bytes = per_dev
+        self.fixed_host_bytes = fixed_host
+        self.per_item_host_bytes = per_host
+        self.fixed_latency_ns = fixed_lat
+        self.per_item_latency_ns = per_lat
+        self.device_bytes_estimator = device_bytes_estimator
+        self.host_bytes_estimator = host_bytes_estimator
+        self.latency_ns_estimator = latency_ns_estimator
+
+    def estimate(self, block_size: int, /) -> StageResourceEstimate:
+        size = _positive_int(block_size, "block_size")
+        device_bytes = (
+            _nonnegative_int(
+                self.device_bytes_estimator(size),
+                f"stage {self.stage_id!r} device_bytes_estimator result",
+            )
+            if self.device_bytes_estimator is not None
+            else self.fixed_device_bytes + self.per_item_device_bytes * size
+        )
+        host_bytes = (
+            _nonnegative_int(
+                self.host_bytes_estimator(size),
+                f"stage {self.stage_id!r} host_bytes_estimator result",
+            )
+            if self.host_bytes_estimator is not None
+            else self.fixed_host_bytes + self.per_item_host_bytes * size
+        )
+        latency_ns = (
+            _nonnegative_int(
+                self.latency_ns_estimator(size),
+                f"stage {self.stage_id!r} latency_ns_estimator result",
+            )
+            if self.latency_ns_estimator is not None
+            else self.fixed_latency_ns + self.per_item_latency_ns * size
+        )
+        return StageResourceEstimate(self.stage_id, device_bytes, host_bytes, latency_ns)
+
+
+@final
+class BlockSizingObjective(StrictModule, NonTrainableState):
+    """Pre-allocation block-sizing search space and stage cost models."""
+
+    candidate_block_sizes: tuple[int, ...] = eqx.field(static=True)
+    stages: tuple[StageResourceModel, ...]
+    prefer: BlockSizingPreference = eqx.field(static=True)
+    shared_overhead_device_bytes: int = eqx.field(static=True)
+    shared_overhead_host_bytes: int = eqx.field(static=True)
+
+    def __init__(
+        self,
+        candidate_block_sizes: Sequence[int],
+        stages: Sequence[StageResourceModel],
+        /,
+        *,
+        prefer: BlockSizingPreference = "largest-feasible",
+        shared_overhead_device_bytes: int = 0,
+        shared_overhead_host_bytes: int = 0,
+    ) -> None:
+        if isinstance(candidate_block_sizes, (str, bytes)):
+            raise TypeError("candidate_block_sizes must be a sequence of integers.")
+        raw_sizes = tuple(
+            _positive_int(size, "candidate block size") for size in candidate_block_sizes
+        )
+        if not raw_sizes:
+            raise ValueError("candidate_block_sizes must be non-empty.")
+        if len(set(raw_sizes)) != len(raw_sizes):
+            raise ValueError("candidate_block_sizes must be unique.")
+        stage_models = tuple(stages)
+        if not stage_models:
+            raise ValueError("stages must be non-empty.")
+        if any(not isinstance(stage, StageResourceModel) for stage in stage_models):
+            raise TypeError("stages must contain StageResourceModel instances.")
+        if len({stage.stage_id for stage in stage_models}) != len(stage_models):
+            raise ValueError("stage_id values must be unique across stages.")
+        prefer_ = parse(prefer, BlockSizingPreference, "prefer")
+        shared_dev = _nonnegative_int(
+            shared_overhead_device_bytes, "shared_overhead_device_bytes"
+        )
+        shared_host = _nonnegative_int(
+            shared_overhead_host_bytes, "shared_overhead_host_bytes"
+        )
+        self.candidate_block_sizes = tuple(sorted(raw_sizes))
+        self.stages = stage_models
+        self.prefer = prefer_
+        self.shared_overhead_device_bytes = shared_dev
+        self.shared_overhead_host_bytes = shared_host
+
+
+@final
+class BlockSizingPlan(StrictModule, NonTrainableState):
+    """Admitted fixed-capacity block size and its per-stage resource budget proof."""
+
+    block_size: int = eqx.field(static=True)
+    total_device_bytes: int = eqx.field(static=True)
+    total_host_bytes: int = eqx.field(static=True)
+    total_memory_bytes: int = eqx.field(static=True)
+    estimated_step_latency_ns: int = eqx.field(static=True)
+    stage_estimates: tuple[StageResourceEstimate, ...]
+    rejected_candidates: tuple[tuple[int, str], ...] = eqx.field(static=True)
+    prefer: BlockSizingPreference = eqx.field(static=True)
+    plan_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        block_size: int,
+        total_device_bytes: int,
+        total_host_bytes: int,
+        estimated_step_latency_ns: int,
+        stage_estimates: Sequence[StageResourceEstimate],
+        /,
+        *,
+        rejected_candidates: Sequence[tuple[int, str]] = (),
+        prefer: BlockSizingPreference = "largest-feasible",
+    ) -> None:
+        size = _positive_int(block_size, "block_size")
+        dev = _nonnegative_int(total_device_bytes, "total_device_bytes")
+        host = _nonnegative_int(total_host_bytes, "total_host_bytes")
+        latency = _nonnegative_int(estimated_step_latency_ns, "estimated_step_latency_ns")
+        estimates = tuple(stage_estimates)
+        if not estimates or any(
+            not isinstance(item, StageResourceEstimate) for item in estimates
+        ):
+            raise TypeError(
+                "stage_estimates must be a non-empty sequence of StageResourceEstimate."
+            )
+        prefer_ = parse(prefer, BlockSizingPreference, "prefer")
+        rejected = tuple(
+            (_positive_int(cand, "rejected block size"), str(reason))
+            for cand, reason in rejected_candidates
+        )
+        self.block_size = size
+        self.total_device_bytes = dev
+        self.total_host_bytes = host
+        self.total_memory_bytes = dev + host
+        self.estimated_step_latency_ns = latency
+        self.stage_estimates = estimates
+        self.rejected_candidates = rejected
+        self.prefer = prefer_
+        self.plan_id = canonical_fingerprint(self.to_payload())
+
+    def to_payload(self) -> dict[str, object]:
+        return {
+            "kind": "block-sizing-plan",
+            "block_size": self.block_size,
+            "total_device_bytes": self.total_device_bytes,
+            "total_host_bytes": self.total_host_bytes,
+            "total_memory_bytes": self.total_memory_bytes,
+            "estimated_step_latency_ns": self.estimated_step_latency_ns,
+            "stage_estimates": [stage.to_payload() for stage in self.stage_estimates],
+            "prefer": self.prefer,
+        }
+
+    def to_resource_evidence(
+        self, /, *, memory_basis: ResourceMemoryBasis = "declared"
+    ) -> ExecutionResourceEvidence:
+        return ExecutionResourceEvidence(
+            per_device_peak_bytes=self.total_device_bytes,
+            per_device_reserve_bytes=0,
+            per_host_peak_bytes=self.total_host_bytes,
+            per_host_reserve_bytes=0,
+            memory_basis=memory_basis,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _CandidateEvaluation:
+    block_size: int
+    device_bytes: int
+    host_bytes: int
+    total_memory_bytes: int
+    latency_ns: int
+    stage_estimates: tuple[StageResourceEstimate, ...]
+    memory_violation: tuple[str, int, int] | None
+    latency_violation: tuple[int, int] | None
+
+    @property
+    def feasible(self) -> bool:
+        return self.memory_violation is None and self.latency_violation is None
+
+    def rejection_summary(self) -> str:
+        parts: list[str] = []
+        if self.memory_violation is not None:
+            budget, required, limit = self.memory_violation
+            parts.append(f"{budget} requires {required} B > {limit} B")
+        if self.latency_violation is not None:
+            required_ns, limit_ns = self.latency_violation
+            parts.append(
+                f"maximum_step_latency_ns requires {required_ns} ns > {limit_ns} ns"
+            )
+        return "; ".join(parts)
+
+
+def _format_stage_breakdown(evaluation: _CandidateEvaluation, /) -> str:
+    entries = ", ".join(
+        f"{stage.stage_id}(dev={stage.device_bytes}B, host={stage.host_bytes}B, "
+        f"lat={stage.latency_ns}ns)"
+        for stage in evaluation.stage_estimates
+    )
+    return f"block_size={evaluation.block_size} stages=[{entries}]"
+
+
+def _evaluate_block_candidate(
+    request: ResourceRequest,
+    objective: BlockSizingObjective,
+    block_size: int,
+    arena_overhead: Callable[[int], tuple[int, int]] | None,
+    /,
+) -> _CandidateEvaluation:
+    estimates = tuple(stage.estimate(block_size) for stage in objective.stages)
+    extra_device, extra_host = (
+        (0, 0) if arena_overhead is None else arena_overhead(block_size)
+    )
+    device_bytes = (
+        extra_device
+        + objective.shared_overhead_device_bytes
+        + sum(stage.device_bytes for stage in estimates)
+    )
+    host_bytes = (
+        extra_host
+        + objective.shared_overhead_host_bytes
+        + sum(stage.host_bytes for stage in estimates)
+    )
+    total_memory_bytes = device_bytes + host_bytes
+    latency_ns = sum(stage.latency_ns for stage in estimates)
+    memory_violation: tuple[str, int, int] | None = None
+    if (
+        request.maximum_device_bytes is not None
+        and device_bytes > request.maximum_device_bytes
+    ):
+        memory_violation = (
+            "maximum_device_bytes",
+            device_bytes,
+            request.maximum_device_bytes,
+        )
+    elif (
+        request.maximum_host_bytes is not None and host_bytes > request.maximum_host_bytes
+    ):
+        memory_violation = ("maximum_host_bytes", host_bytes, request.maximum_host_bytes)
+    elif total_memory_bytes > request.memory_bytes:
+        memory_violation = ("memory_bytes", total_memory_bytes, request.memory_bytes)
+    latency_violation: tuple[int, int] | None = None
+    if (
+        request.maximum_step_latency_ns is not None
+        and latency_ns > request.maximum_step_latency_ns
+    ):
+        latency_violation = (latency_ns, request.maximum_step_latency_ns)
+    return _CandidateEvaluation(
+        block_size=block_size,
+        device_bytes=device_bytes,
+        host_bytes=host_bytes,
+        total_memory_bytes=total_memory_bytes,
+        latency_ns=latency_ns,
+        stage_estimates=estimates,
+        memory_violation=memory_violation,
+        latency_violation=latency_violation,
+    )
+
+
+def _select_feasible_candidate(
+    feasible: Sequence[_CandidateEvaluation],
+    prefer: BlockSizingPreference,
+    /,
+) -> _CandidateEvaluation:
+    match prefer:
+        case "largest-feasible":
+            return max(
+                feasible,
+                key=lambda item: (
+                    item.block_size,
+                    -item.latency_ns,
+                    -item.total_memory_bytes,
+                ),
+            )
+        case "lowest-latency":
+            return min(
+                feasible,
+                key=lambda item: (
+                    item.latency_ns,
+                    item.total_memory_bytes,
+                    -item.block_size,
+                ),
+            )
+        case "smallest-memory":
+            return min(
+                feasible,
+                key=lambda item: (
+                    item.total_memory_bytes,
+                    item.latency_ns,
+                    -item.block_size,
+                ),
+            )
+        case _:
+            assert_never(prefer)
+
+
+@checked
+def plan_execution_block_size(
+    request: ResourceRequest,
+    objective: BlockSizingObjective,
+    /,
+) -> BlockSizingPlan:
+    """Select the optimal fixed-capacity block size before allocating memory.
+
+    Evaluates every candidate block size against ``request`` memory ceilings
+    (``maximum_device_bytes``, ``maximum_host_bytes``, ``memory_bytes``) and
+    step-latency ceiling (``maximum_step_latency_ns``). Raises
+    :class:`MemoryBudgetError` when no candidate fits memory budgets or
+    :class:`ExecutionAdmissionError` when memory-feasible candidates all exceed
+    the step latency budget, reporting exact per-stage breakdowns.
+    """
+    return _plan_execution_block_size(request, objective)
+
+
+def _plan_execution_block_size(
+    request: ResourceRequest,
+    objective: BlockSizingObjective,
+    /,
+    *,
+    arena_overhead: Callable[[int], tuple[int, int]] | None = None,
+) -> BlockSizingPlan:
+    evaluations = tuple(
+        _evaluate_block_candidate(request, objective, size, arena_overhead)
+        for size in objective.candidate_block_sizes
+    )
+    feasible = tuple(item for item in evaluations if item.feasible)
+    rejected = tuple(
+        (item.block_size, item.rejection_summary())
+        for item in evaluations
+        if not item.feasible
+    )
+    if feasible:
+        selected = _select_feasible_candidate(feasible, objective.prefer)
+        return BlockSizingPlan(
+            selected.block_size,
+            selected.device_bytes,
+            selected.host_bytes,
+            selected.latency_ns,
+            selected.stage_estimates,
+            rejected_candidates=rejected,
+            prefer=objective.prefer,
+        )
+    memory_only_ok = tuple(item for item in evaluations if item.memory_violation is None)
+    if memory_only_ok:
+        fastest = min(memory_only_ok, key=lambda item: (item.latency_ns, item.block_size))
+        breakdown = _format_stage_breakdown(fastest)
+        raise ExecutionAdmissionError(
+            "No candidate block size satisfies maximum_step_latency_ns="
+            f"{request.maximum_step_latency_ns} ns; fastest memory-feasible candidate "
+            f"requires {fastest.latency_ns} ns ({breakdown})."
+        )
+    smallest = min(
+        evaluations, key=lambda item: (item.total_memory_bytes, item.block_size)
+    )
+    if smallest.memory_violation is None:
+        raise RuntimeError("Infeasible block-sizing candidate lacked memory violation.")
+    budget, required, limit = smallest.memory_violation
+    raise MemoryBudgetError(
+        budget, required, limit, detail=_format_stage_breakdown(smallest)
+    )
+
+
 __all__ = (
+    "BlockSizingObjective",
+    "BlockSizingPlan",
+    "BlockSizingPreference",
     "DeterminismScope",
     "DeviceResource",
     "DistributionMode",
+    "ExecutionAdmissionError",
     "ExecutionGroupSpec",
     "ExecutionPolicy",
     "ExecutionResourceEvidence",
@@ -710,4 +1223,7 @@ __all__ = (
     "ResourceInventory",
     "ResourceMemoryBasis",
     "ResourceRequest",
+    "StageResourceEstimate",
+    "StageResourceModel",
+    "plan_execution_block_size",
 )

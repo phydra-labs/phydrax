@@ -27,6 +27,18 @@ if TYPE_CHECKING:
         solve_bubbly_medium_dispersion,
         wood_sound_speed,
     )
+    from ._ray_tracing import (
+        AcousticBoundaryKind,
+        AcousticImpulseResponseResult,
+        AcousticPathDim,
+        AcousticRayTracingPlan,
+        AcousticResponseMode,
+        AcousticSampleDim,
+        AcousticSurfaceMaterial,
+        AcousticTraceStatus,
+        iso9613_air_attenuation_np_m,
+        trace_acoustic_impulse_response,
+    )
 
 
 # `_bubbly` composes `phydrax.bubble_dynamics`, whose solver import chain reaches
@@ -44,28 +56,55 @@ _BUBBLY_EXPORTS = frozenset(
     }
 )
 
+_RAY_TRACING_EXPORTS = frozenset(
+    {
+        "AcousticBoundaryKind",
+        "AcousticImpulseResponseResult",
+        "AcousticPathDim",
+        "AcousticRayTracingPlan",
+        "AcousticResponseMode",
+        "AcousticSampleDim",
+        "AcousticSurfaceMaterial",
+        "AcousticTraceStatus",
+        "iso9613_air_attenuation_np_m",
+        "trace_acoustic_impulse_response",
+    }
+)
+
 
 def __getattr__(name: str) -> Any:
     with process_numerics():
         if name in _BUBBLY_EXPORTS:
             return import_module(f"{__name__}._bubbly").__dict__[name]
+        if name in _RAY_TRACING_EXPORTS:
+            return import_module(f"{__name__}._ray_tracing").__dict__[name]
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [
-    "VibroacousticResult",
-    "VibroacousticSystem",
+    "AcousticBoundaryKind",
+    "AcousticImpulseResponseResult",
     "AcousticMedium",
-    "acoustics_candidate_profiles",
-    "monopole_pressure",
-    "normal_incidence_transmission_loss",
-    "vibroacoustic_power",
-    "solve_helmholtz",
+    "AcousticPathDim",
+    "AcousticRayTracingPlan",
+    "AcousticResponseMode",
+    "AcousticSampleDim",
+    "AcousticSurfaceMaterial",
+    "AcousticTraceStatus",
     "BubblyMediumDispersionEvidence",
     "BubblyMediumDispersionPlan",
     "BubblyMediumDispersionResult",
     "BubblyMediumDispersionStatus",
+    "VibroacousticResult",
+    "VibroacousticSystem",
+    "acoustics_candidate_profiles",
     "bubbly_medium_candidate_profiles",
+    "iso9613_air_attenuation_np_m",
+    "monopole_pressure",
+    "normal_incidence_transmission_loss",
     "solve_bubbly_medium_dispersion",
+    "solve_helmholtz",
+    "trace_acoustic_impulse_response",
+    "vibroacoustic_power",
     "wood_sound_speed",
 ]

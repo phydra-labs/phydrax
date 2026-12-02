@@ -1098,3 +1098,310 @@ security rules, semantic accounting, and runnable examples.
 ::: phydrax.interchange.usd_physics_document_from_robot
 
 ::: phydrax.interchange.usd_physics_document_from_deformable
+
+## Strict vertical-datum geodesy and three-tier external transport
+
+See the [Urban Digital Twins Guide](../guides_urban_digital_twins.md) and
+[Geospatial Interchange Guide](../guides_geospatial_interchange.md).
+
+::: phydrax.interchange.VerticalDatumMode
+
+---
+
+::: phydrax.interchange.ExternalTransport
+
+---
+
+::: phydrax.interchange.ExternalTransportNegotiationPolicy
+
+---
+
+::: phydrax.interchange.ExternalTransportSelection
+
+---
+
+::: phydrax.interchange.negotiate_external_transport
+
+## Urban vector GIS-to-3D scene synthesis
+
+::: phydrax.interchange.DEFAULT_URBAN_GIS_LIMITS
+
+---
+
+::: phydrax.interchange.UrbanSourceKind
+
+---
+
+::: phydrax.interchange.UrbanWindowCoordinateKind
+
+---
+
+::: phydrax.interchange.CityGMLSurfaceKind
+
+---
+
+::: phydrax.interchange.FootprintVertexDim
+
+---
+
+::: phydrax.interchange.SemanticRingVertexDim
+
+---
+
+::: phydrax.interchange.UrbanGISAdapterError
+
+---
+
+::: phydrax.interchange.citygml_surface_to_itu_material
+
+---
+
+::: phydrax.interchange.UrbanBoundingWindow
+
+---
+
+::: phydrax.interchange.UrbanSemanticSurface
+
+---
+
+::: phydrax.interchange.UrbanBuildingFootprint
+
+---
+
+::: phydrax.interchange.UrbanSceneBuilderPolicy
+
+---
+
+::: phydrax.interchange.UrbanSceneDocument
+
+---
+
+::: phydrax.interchange.UrbanSceneBuildResult
+
+---
+
+::: phydrax.interchange.UrbanSceneBuilderPlan
+
+---
+
+::: phydrax.interchange.read_geojson_buildings
+
+---
+
+::: phydrax.interchange.read_citygml_buildings
+
+---
+
+::: phydrax.interchange.read_osm_xml_buildings
+
+## OpenUSD RF scene interchange
+
+::: phydrax.interchange.DEFAULT_USD_RF_LIMITS
+
+---
+
+::: phydrax.interchange.UsdRFFormatKind
+
+---
+
+::: phydrax.interchange.UsdRFUpAxis
+
+---
+
+::: phydrax.interchange.UsdRFVertexDim
+
+---
+
+::: phydrax.interchange.UsdRFTriangleDim
+
+---
+
+::: phydrax.interchange.UsdRFVegetationDim
+
+---
+
+::: phydrax.interchange.UsdRFAdapterError
+
+---
+
+::: phydrax.interchange.UsdRFGeoreference
+
+---
+
+::: phydrax.interchange.UsdRFMeshPrim
+
+---
+
+::: phydrax.interchange.UsdRFVegetationInstance
+
+---
+
+::: phydrax.interchange.UsdRFSceneDocument
+
+---
+
+::: phydrax.interchange.encode_usd_rf_usda
+
+---
+
+::: phydrax.interchange.read_usd_rf_scene
+
+---
+
+::: phydrax.interchange.write_usd_rf_scene
+
+## Mitsuba XML scene interchange
+
+::: phydrax.interchange.DEFAULT_MITSUBA_LIMITS
+
+---
+
+::: phydrax.interchange.MitsubaShapeKind
+
+---
+
+::: phydrax.interchange.MitsubaMeshFormat
+
+---
+
+::: phydrax.interchange.MitsubaBSDFKind
+
+---
+
+::: phydrax.interchange.MitsubaEndpointKind
+
+---
+
+::: phydrax.interchange.MitsubaVertexDim
+
+---
+
+::: phydrax.interchange.MitsubaTriangleDim
+
+---
+
+::: phydrax.interchange.MitsubaAdapterError
+
+---
+
+::: phydrax.interchange.MitsubaTransform
+
+---
+
+::: phydrax.interchange.MitsubaRadioMaterial
+
+---
+
+::: phydrax.interchange.MitsubaShapeEntry
+
+---
+
+::: phydrax.interchange.MitsubaEndpointMetadata
+
+---
+
+::: phydrax.interchange.MitsubaSceneDocument
+
+---
+
+::: phydrax.interchange.read_mitsuba_scene
+
+---
+
+::: phydrax.interchange.write_mitsuba_scene
+
+## Apache Parquet columnar interchange
+
+::: phydrax.interchange.DEFAULT_PARQUET_LIMITS
+
+---
+
+::: phydrax.interchange.PARQUET_BACKEND_CAPABILITIES
+
+---
+
+::: phydrax.interchange.ParquetCompression
+
+---
+
+::: phydrax.interchange.ParquetAdapterError
+
+---
+
+::: phydrax.interchange.parquet_pyarrow_availability
+
+---
+
+::: phydrax.interchange.ParquetTableRecord
+
+---
+
+::: phydrax.interchange.read_parquet_table
+
+---
+
+::: phydrax.interchange.write_parquet_table
+
+## CPHD 1.1.0 and SigMF RF recordings
+
+::: phydrax.interchange.DEFAULT_RF_RECORDING_LIMITS
+
+---
+
+::: phydrax.interchange.CPHDDomainType
+
+---
+
+::: phydrax.interchange.CPHDSignalFormat
+
+---
+
+::: phydrax.interchange.SigMFDatatype
+
+---
+
+::: phydrax.interchange.RFRecordingAdapterError
+
+---
+
+::: phydrax.interchange.CPHDChannelData
+
+---
+
+::: phydrax.interchange.CPHDRecord
+
+---
+
+::: phydrax.interchange.encode_cphd_bytes
+
+---
+
+::: phydrax.interchange.decode_cphd_bytes
+
+---
+
+::: phydrax.interchange.read_cphd
+
+---
+
+::: phydrax.interchange.write_cphd
+
+---
+
+::: phydrax.interchange.SigMFCapture
+
+---
+
+::: phydrax.interchange.SigMFAnnotation
+
+---
+
+::: phydrax.interchange.SigMFRecord
+
+---
+
+::: phydrax.interchange.read_sigmf
+
+---
+
+::: phydrax.interchange.write_sigmf

@@ -24,6 +24,12 @@ from ._cardinality import (
     CardinalitySpace,
     StableCardinalityOracle,
 )
+from ._contiguous_partition import (
+    ContiguousPartitionDecision,
+    ContiguousPartitionSpace,
+    ExactContiguousPartition,
+    HybridRidingPeaks,
+)
 from ._explicit import ExhaustiveLinearOracle, ExplicitDecision, ExplicitDecisionSpace
 from ._method import (
     AbstractBoundableLinearCombinatorialMethod,
@@ -38,7 +44,28 @@ from ._min_cost_flow import (
     CycleCancelingMinCostFlow,
     FlowDecision,
 )
+from ._orthogonality_pairing import (
+    EntityDim,
+    IncrementalGramState,
+    initialize_incremental_gram,
+    OrthogonalityPairingPlan,
+    OrthogonalityPairingResult,
+    OrthogonalityScoringMode,
+    PackedGramDim,
+    unpack_gram_matrix,
+    update_dirty_rows,
+)
 from ._problem import AbstractCombinatorialSpace, LinearCombinatorialProblem
+from ._relaxation import (
+    PerturbationEstimatorKind,
+    PerturbationNoiseKind,
+    perturbed_combinatorial_solution,
+    PerturbedCombinatorialPolicy,
+    SinkhornAssignmentPlan,
+    SinkhornAssignmentResult,
+    SinkhornDifferentiationMode,
+    solve_sinkhorn_assignment,
+)
 from ._restriction import (
     AbstractBoundableCombinatorialSpace,
     audit_combinatorial_restriction,
@@ -126,4 +153,25 @@ __all__ = [
     "plan_combinatorial",
     "solve_combinatorial",
     "solve_restricted_combinatorial",
+    "ContiguousPartitionDecision",
+    "ContiguousPartitionSpace",
+    "EntityDim",
+    "ExactContiguousPartition",
+    "HybridRidingPeaks",
+    "IncrementalGramState",
+    "OrthogonalityPairingPlan",
+    "OrthogonalityPairingResult",
+    "OrthogonalityScoringMode",
+    "PackedGramDim",
+    "PerturbationEstimatorKind",
+    "PerturbationNoiseKind",
+    "PerturbedCombinatorialPolicy",
+    "SinkhornAssignmentPlan",
+    "SinkhornAssignmentResult",
+    "SinkhornDifferentiationMode",
+    "initialize_incremental_gram",
+    "perturbed_combinatorial_solution",
+    "solve_sinkhorn_assignment",
+    "unpack_gram_matrix",
+    "update_dirty_rows",
 ]

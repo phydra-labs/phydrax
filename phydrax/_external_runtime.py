@@ -23,8 +23,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
-from typing import Any, BinaryIO, Literal, TYPE_CHECKING
+from typing import Any, assert_never, BinaryIO, final, Literal, TYPE_CHECKING
 
+import equinox as eqx
 import jax
 import jax.core
 import jax.numpy as jnp
@@ -45,6 +46,8 @@ from ._identity import ArtifactBindingIdentity
 from ._jax_context import inside_jax_transformation
 from ._model._component import ExecutionCapabilities
 from ._publication import publish_file
+from ._strict import StrictModule
+from ._trainable import NonTrainableState
 from .artifacts import ScientificArtifactEnvelope
 from .logging import emit
 from .typing import checked, parse
@@ -1263,8 +1266,285 @@ def run_opendss(
 
 # External model tiers ---------------------------------------------------------------
 
-type ExternalTransport = Literal["copy", "dlpack"]
+type ExternalTransport = Literal["copy", "dlpack", "cuda-ipc", "ucx", "chunked-stream"]
 type ExternalDerivativeRoute = Literal["external-adjoint", "none"]
+
+
+@final
+class ExternalTransportNegotiationPolicy(StrictModule, NonTrainableState):
+    """Immutable admission policy governing 3-tier host/device transport negotiation."""
+
+    prefer_zero_copy: bool = eqx.field(static=True)
+    allow_cuda_ipc: bool = eqx.field(static=True)
+    allow_ucx: bool = eqx.field(static=True)
+    allow_chunked_stream: bool = eqx.field(static=True)
+    managed_spillover_allowed: bool = eqx.field(static=True)
+    max_chunk_bytes: int = eqx.field(static=True)
+    policy_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        *,
+        prefer_zero_copy: bool = True,
+        allow_cuda_ipc: bool = True,
+        allow_ucx: bool = True,
+        allow_chunked_stream: bool = True,
+        managed_spillover_allowed: bool = False,
+        max_chunk_bytes: int = 64 * 1024 * 1024,
+    ) -> None:
+        for flag_name, flag_val in (
+            ("prefer_zero_copy", prefer_zero_copy),
+            ("allow_cuda_ipc", allow_cuda_ipc),
+            ("allow_ucx", allow_ucx),
+            ("allow_chunked_stream", allow_chunked_stream),
+            ("managed_spillover_allowed", managed_spillover_allowed),
+        ):
+            if not isinstance(flag_val, bool):
+                raise TypeError(f"{flag_name} must be a bool.")
+        if type(max_chunk_bytes) is not int or max_chunk_bytes <= 0:
+            raise ValueError("max_chunk_bytes must be a positive integer.")
+        self.prefer_zero_copy = prefer_zero_copy
+        self.allow_cuda_ipc = allow_cuda_ipc
+        self.allow_ucx = allow_ucx
+        self.allow_chunked_stream = allow_chunked_stream
+        self.managed_spillover_allowed = managed_spillover_allowed
+        self.max_chunk_bytes = max_chunk_bytes
+        self.policy_id = canonical_fingerprint(
+            {
+                "kind": "external-transport-negotiation-policy",
+                "prefer_zero_copy": prefer_zero_copy,
+                "allow_cuda_ipc": allow_cuda_ipc,
+                "allow_ucx": allow_ucx,
+                "allow_chunked_stream": allow_chunked_stream,
+                "managed_spillover_allowed": managed_spillover_allowed,
+                "max_chunk_bytes": max_chunk_bytes,
+            }
+        )
+
+
+@final
+class ExternalTransportSelection(StrictModule, NonTrainableState):
+    """Deterministic negotiated transport decision with explicit tier and evidence."""
+
+    transport: ExternalTransport = eqx.field(static=True)
+    tier: int = eqx.field(static=True)
+    same_host: bool = eqx.field(static=True)
+    zero_copy: bool = eqx.field(static=True)
+    managed_spillover_allowed: bool = eqx.field(static=True)
+    local_device_uuid: str | None = eqx.field(static=True)
+    remote_device_uuid: str | None = eqx.field(static=True)
+    max_chunk_bytes: int | None = eqx.field(static=True)
+    rationale: str = eqx.field(static=True)
+    selection_id: str = eqx.field(static=True)
+
+    def __init__(
+        self,
+        transport: ExternalTransport,
+        /,
+        *,
+        tier: int,
+        same_host: bool,
+        zero_copy: bool,
+        managed_spillover_allowed: bool,
+        local_device_uuid: str | None,
+        remote_device_uuid: str | None,
+        max_chunk_bytes: int | None,
+        rationale: str,
+    ) -> None:
+        selected = parse(transport, ExternalTransport, "transport")
+        if type(tier) is not int or tier not in (1, 2, 3):
+            raise ValueError("Transport tier must be 1, 2, or 3.")
+        if not isinstance(same_host, bool) or not isinstance(zero_copy, bool):
+            raise TypeError("same_host and zero_copy must be bool.")
+        if not isinstance(managed_spillover_allowed, bool):
+            raise TypeError("managed_spillover_allowed must be a bool.")
+        local_device = _normalize_device_uuid(local_device_uuid, "local_device_uuid")
+        remote_device = _normalize_device_uuid(remote_device_uuid, "remote_device_uuid")
+        match selected:
+            case "dlpack" | "cuda-ipc":
+                if (
+                    tier != 1
+                    or not same_host
+                    or not zero_copy
+                    or local_device != remote_device
+                    or (selected == "cuda-ipc" and local_device is None)
+                ):
+                    raise ValueError(
+                        "Tier 1 requires a matching local device and zero-copy."
+                    )
+            case "ucx":
+                if tier != 2:
+                    raise ValueError("UCX requires Tier 2.")
+            case "copy":
+                if (
+                    tier != 3
+                    or zero_copy
+                    or not same_host
+                    or local_device is not None
+                    or remote_device is not None
+                ):
+                    raise ValueError(
+                        "Tier 3 copy requires local CPU endpoints and is not zero-copy."
+                    )
+            case "chunked-stream":
+                if tier != 3 or zero_copy:
+                    raise ValueError(
+                        "Chunked streaming requires Tier 3 and is not zero-copy."
+                    )
+            case _ as unreachable:
+                assert_never(unreachable)
+        if selected == "chunked-stream":
+            if type(max_chunk_bytes) is not int or max_chunk_bytes <= 0:
+                raise ValueError("Chunked streaming requires a positive byte limit.")
+        elif max_chunk_bytes is not None:
+            raise ValueError("Only chunked streaming carries a chunk byte limit.")
+        if not isinstance(rationale, str):
+            raise TypeError("Transport selection rationale must be a string.")
+        rationale_ = rationale.strip()
+        if not rationale_:
+            raise ValueError("Transport selection rationale must be non-empty.")
+        self.transport = selected
+        self.tier = tier
+        self.same_host = same_host
+        self.zero_copy = zero_copy
+        self.managed_spillover_allowed = managed_spillover_allowed
+        self.local_device_uuid = local_device
+        self.remote_device_uuid = remote_device
+        self.max_chunk_bytes = max_chunk_bytes
+        self.rationale = rationale_
+        self.selection_id = canonical_fingerprint(
+            {
+                "kind": "external-transport-selection",
+                "transport": selected,
+                "tier": tier,
+                "same_host": same_host,
+                "zero_copy": zero_copy,
+                "managed_spillover_allowed": managed_spillover_allowed,
+                "local_device_uuid": local_device,
+                "remote_device_uuid": remote_device,
+                "max_chunk_bytes": max_chunk_bytes,
+                "rationale": rationale_,
+            }
+        )
+
+
+def _normalize_device_uuid(value: str | None, name: str, /) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{name} must be a string UUID or None.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{name} must be a non-empty UUID string or None.")
+    return cleaned
+
+
+def negotiate_external_transport(
+    local_device_uuid: str | None = None,
+    remote_device_uuid: str | None = None,
+    same_host: bool = True,
+    ucx_available: bool = False,
+    managed_spillover_allowed: bool | None = None,
+    *,
+    same_process: bool = False,
+    cuda_ipc_available: bool = False,
+    ucx_zero_copy: bool = False,
+    chunked_stream_available: bool = False,
+    dlpack_supported: bool = True,
+    policy: ExternalTransportNegotiationPolicy | None = None,
+) -> ExternalTransportSelection:
+    """Select a route from caller-declared endpoint and provider capabilities.
+
+    This function does not discover providers, establish a connection, or
+    transfer data. Only in-process endpoints on the same device can share
+    DLPack buffers; cross-process CUDA IPC requires matching GPU UUIDs and
+    explicit provider support. UCX does not imply zero-copy: set
+    ``ucx_zero_copy`` only when the chosen provider route guarantees it.
+    Chunked streaming also requires an available provider. If no available
+    route is permitted, raise rather than report a transport that cannot run.
+    """
+    active_policy = ExternalTransportNegotiationPolicy() if policy is None else policy
+    if not isinstance(active_policy, ExternalTransportNegotiationPolicy):
+        raise TypeError("policy must be an ExternalTransportNegotiationPolicy or None.")
+    for flag_name, flag_val in (
+        ("same_host", same_host),
+        ("ucx_available", ucx_available),
+        ("same_process", same_process),
+        ("dlpack_supported", dlpack_supported),
+        ("cuda_ipc_available", cuda_ipc_available),
+        ("ucx_zero_copy", ucx_zero_copy),
+        ("chunked_stream_available", chunked_stream_available),
+    ):
+        if not isinstance(flag_val, bool):
+            raise TypeError(f"{flag_name} must be a bool.")
+    if same_process and not same_host:
+        raise ValueError("Endpoints in the same process must be on the same host.")
+    if ucx_zero_copy and not ucx_available:
+        raise ValueError("ucx_zero_copy requires an available UCX provider route.")
+    spillover = (
+        active_policy.managed_spillover_allowed
+        if managed_spillover_allowed is None
+        else managed_spillover_allowed
+    )
+    if not isinstance(spillover, bool):
+        raise TypeError("managed_spillover_allowed must be a bool or None.")
+    local_uuid = _normalize_device_uuid(local_device_uuid, "local_device_uuid")
+    remote_uuid = _normalize_device_uuid(remote_device_uuid, "remote_device_uuid")
+
+    def _select(
+        transport: ExternalTransport,
+        tier: int,
+        zero_copy: bool,
+        rationale: str,
+        chunk_bytes: int | None = None,
+    ) -> ExternalTransportSelection:
+        return ExternalTransportSelection(
+            transport,
+            tier=tier,
+            same_host=same_host,
+            zero_copy=zero_copy,
+            managed_spillover_allowed=spillover,
+            local_device_uuid=local_uuid,
+            remote_device_uuid=remote_uuid,
+            max_chunk_bytes=chunk_bytes,
+            rationale=rationale,
+        )
+
+    shared_device = local_uuid == remote_uuid
+    if same_process and shared_device:
+        if active_policy.prefer_zero_copy and dlpack_supported:
+            return _select(
+                "dlpack", 1, True, "Same-process endpoints share DLPack buffers."
+            )
+        if local_uuid is None:
+            return _select(
+                "copy", 3, False, "Same-process CPU endpoints use detached host copy."
+            )
+
+    if (
+        same_host
+        and not same_process
+        and local_uuid is not None
+        and shared_device
+        and cuda_ipc_available
+        and active_policy.allow_cuda_ipc
+        and active_policy.prefer_zero_copy
+    ):
+        return _select(
+            "cuda-ipc", 1, True, "Matching CUDA devices have a CUDA IPC provider."
+        )
+    if ucx_available and active_policy.allow_ucx:
+        return _select("ucx", 2, ucx_zero_copy, "A UCX provider route is available.")
+    if chunked_stream_available and active_policy.allow_chunked_stream:
+        return _select(
+            "chunked-stream",
+            3,
+            False,
+            "A bounded chunked-stream provider route is available.",
+            active_policy.max_chunk_bytes,
+        )
+    raise ValueError("No admitted external transport for the available provider routes.")
+
 
 # Phydrax methods that need only function values. A provider without an adjoint
 # reports them; none is ever selected on the caller's behalf.
@@ -1415,8 +1695,13 @@ def _host_transport_input(
             # Borrow the producer's host buffer; a producer that cannot share
             # one (for example a device-resident array) is refused, not copied.
             array = np.from_dlpack(value, copy=False)
-        case _:
-            raise ValueError(f"Unknown host transport {transport!r}.")
+        case "cuda-ipc" | "ucx" | "chunked-stream":
+            raise ValueError(
+                f"HostInferenceAdapter does not support device/remote transport "
+                f"{transport!r}; use 'copy' or 'dlpack'."
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
     return spec.check(array, "Host inference input")
 
 
@@ -1435,8 +1720,13 @@ def _host_transport_output(
             # Alias the runtime's host buffer; JAX refuses (rather than copies)
             # a buffer it cannot adopt, such as one not 64-byte aligned.
             return jnp.from_dlpack(host, copy=False)
-        case _:
-            raise ValueError(f"Unknown host transport {transport!r}.")
+        case "cuda-ipc" | "ucx" | "chunked-stream":
+            raise ValueError(
+                f"HostInferenceAdapter does not support device/remote transport "
+                f"{transport!r}; use 'copy' or 'dlpack'."
+            )
+        case _ as unreachable:
+            assert_never(unreachable)
 
 
 _HOST_INFERENCE_CAPABILITIES = ExecutionCapabilities("host-inference", host_only=True)
@@ -1485,9 +1775,19 @@ class HostInferenceAdapter:
         )
         if not isinstance(self.binding, ArtifactBindingIdentity):
             raise TypeError("binding must be an ArtifactBindingIdentity.")
-        object.__setattr__(
-            self, "transport", parse(self.transport, ExternalTransport, "transport")
-        )
+        parsed_transport = parse(self.transport, ExternalTransport, "transport")
+        match parsed_transport:
+            case "copy" | "dlpack":
+                pass
+            case "cuda-ipc" | "ucx" | "chunked-stream":
+                raise ValueError(
+                    f"HostInferenceAdapter supports host-local 'copy' and 'dlpack' "
+                    f"transports only; {parsed_transport!r} requires a device/remote "
+                    "transport runtime."
+                )
+            case _ as unreachable:
+                assert_never(unreachable)
+        object.__setattr__(self, "transport", parsed_transport)
 
     @property
     def capabilities(self) -> ExecutionCapabilities:
@@ -1806,6 +2106,9 @@ __all__ = [
     "ExternalPrimalStage",
     "ExternalRuntimeError",
     "ExternalTensorSpec",
+    "ExternalTransport",
+    "ExternalTransportNegotiationPolicy",
+    "ExternalTransportSelection",
     "OpenDSSRunResult",
     "PinnedExecutable",
     "PinnedFileArtifact",
@@ -1813,6 +2116,7 @@ __all__ = [
     "PinnedFileRequest",
     "PinnedOutput",
     "PinnedRunResult",
+    "negotiate_external_transport",
     "pin_executable",
     "run_energyplus",
     "run_opendss",

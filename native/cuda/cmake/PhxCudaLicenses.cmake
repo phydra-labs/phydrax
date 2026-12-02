@@ -13,6 +13,7 @@ function(phx_install_cuda_licenses destination components)
   if("quda" IN_LIST components)
     list(APPEND licenses EIGEN-MPL-2.0.txt EIGEN-SOURCE.txt QUDA-MIT.txt QUDA-TROVE-BSD-3-CLAUSE.txt)
   endif()
+  # graph_pipeline and ray_trace are first-party Phydrax components covered by LICENSE and NOTICE.
   if(licenses)
     list(TRANSFORM licenses PREPEND "${repo}/LICENSES/")
     install(FILES ${licenses} DESTINATION "${destination}/LICENSES")

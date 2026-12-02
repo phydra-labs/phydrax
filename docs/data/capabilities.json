@@ -1,5 +1,5 @@
 {
-  "catalog_id": "6205b71eb3673a102c94c1da67b03c191ce2c20841e22def2b1abbe69e505cf0",
+  "catalog_id": "6c9de80de021f073e24d6af5e0b215cd34f337fb2e0192624b4b80d247eb1793",
   "declarations": [
     {
       "capability": "accelerator.csr-1d",
@@ -3139,6 +3139,28 @@
       "profiles": [],
       "public_symbols": [
         "phydrax.applications.reservoir"
+      ]
+    },
+    {
+      "capability": "application.rf",
+      "declaration_id": "811885019e4304279d809bfb998eae9b3190ffa82be924a4d89d2c1d72c8a7e2",
+      "dependencies": [],
+      "disposition": "research",
+      "documentation": [],
+      "domain_maturity": "application-research",
+      "evidence": [],
+      "examples": [],
+      "intended_uses": [
+        "bounded-application-research"
+      ],
+      "kind": "capability-declaration",
+      "nonclaims": [
+        "no-umbrella-application-release-profile"
+      ],
+      "owner": "phydrax.applications.rf",
+      "profiles": [],
+      "public_symbols": [
+        "phydrax.applications.rf"
       ]
     },
     {

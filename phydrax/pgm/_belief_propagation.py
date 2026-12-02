@@ -30,6 +30,7 @@ from ._model import (
     DenseTableFactorGroup,
     DiscreteFactorGraph,
     EnumeratedFactorGroup,
+    EvenParityFactorGroup,
     factor_count,
     factor_graph_log_score,
     factor_group_capabilities,
@@ -45,6 +46,10 @@ from ._model import (
 from ._sparse_factor import enumerated_factor_messages, enumerated_joint_scores
 from ._structured_messages import (
     cardinality_factor_messages,
+    even_parity_factor_marginals_and_entropy,
+    even_parity_factor_messages,
+    even_parity_forest_decode,
+    even_parity_single_message,
     ising_factor_messages,
     logical_factor_messages,
 )
@@ -216,6 +221,8 @@ def _graph_numeric_tables(graph: DiscreteFactorGraph, /) -> tuple[Array, ...]:
     return tuple(
         group.log_potentials
         if isinstance(group, EnumeratedFactorGroup)
+        else jnp.zeros((factor_count(group), 1), dtype=jnp.float64)
+        if isinstance(group, EvenParityFactorGroup)
         else factor_group_dense_tables(graph, index)
         for index, group in enumerate(graph.factor_groups)
     )
@@ -442,22 +449,26 @@ def prepare_belief_propagation(
             capabilities.max_product
         ):
             raise ValueError(f"Factor group {group_index} does not support max-product.")
-        dense_configurations = prod(signature)
-        represented = (
-            group.configurations.shape[0]
-            if isinstance(group, EnumeratedFactorGroup)
-            else dense_configurations
-        )
+        if isinstance(group, EvenParityFactorGroup):
+            represented = 2 * len(signature)
+            dense_elements = 0
+        else:
+            dense_configurations = prod(signature)
+            represented = (
+                group.configurations.shape[0]
+                if isinstance(group, EnumeratedFactorGroup)
+                else dense_configurations
+            )
+            dense_elements = (
+                0
+                if isinstance(group, EnumeratedFactorGroup)
+                else scope_host.shape[0] * dense_configurations
+            )
         if represented > cap:
             raise ValueError(
                 f"Factor group {group_index} requires {represented} represented "
                 f"configurations, exceeding max_factor_configurations={cap}."
             )
-        dense_elements = (
-            0
-            if isinstance(group, EnumeratedFactorGroup)
-            else scope_host.shape[0] * dense_configurations
-        )
         dense_total += dense_elements
         if dense_total > resources_.maximum_dense_elements:
             raise ValueError(
@@ -467,6 +478,8 @@ def prepare_belief_propagation(
         table = precision_.evaluation(
             group.log_potentials
             if isinstance(group, EnumeratedFactorGroup)
+            else jnp.zeros((factor_count(group), 1), dtype=jnp.float64)
+            if isinstance(group, EvenParityFactorGroup)
             else factor_group_dense_tables(graph, group_index)
         )
         tables.append(table)
@@ -575,6 +588,8 @@ def refresh_belief_propagation(
         prepared.precision.evaluation(
             group.log_potentials
             if isinstance(group, EnumeratedFactorGroup)
+            else jnp.zeros((factor_count(group), 1), dtype=jnp.float64)
+            if isinstance(group, EvenParityFactorGroup)
             else factor_group_dense_tables(graph, index)
         )
         for index, group in enumerate(graph.factor_groups)
@@ -738,6 +753,12 @@ def _factor_update(
                 tuple(incoming),
                 mode="sum" if sum_product else "max",
             )
+        elif isinstance(group, EvenParityFactorGroup):
+            structured_outputs = even_parity_factor_messages(
+                group,
+                tuple(incoming),
+                mode="sum" if sum_product else "max",
+            )
         elif isinstance(group, BinaryCardinalityFactorGroup):
             structured_outputs = cardinality_factor_messages(
                 group,
@@ -807,6 +828,12 @@ def _factor_group_message(
         )
     elif isinstance(group, LogicalFactorGroup):
         outputs = logical_factor_messages(
+            group,
+            tuple(incoming),
+            mode="sum" if sum_product else "max",
+        )
+    elif isinstance(group, EvenParityFactorGroup):
+        outputs = even_parity_factor_messages(
             group,
             tuple(incoming),
             mode="sum" if sum_product else "max",
@@ -995,6 +1022,12 @@ def _forest_edge_message(
                 jsp.special.logsumexp(candidates) if sum_product else jnp.max(candidates)
             )
         values = jnp.stack(reduced)
+    elif isinstance(group, EvenParityFactorGroup):
+        values = even_parity_single_message(
+            incoming,
+            target_position,
+            mode="sum" if sum_product else "max",
+        )
     else:
         joint = prepared.factor_tables[group_index][local_factor]
         arity = len(incoming)
@@ -1338,6 +1371,9 @@ def _factor_joint_scores(
         if isinstance(group, EnumeratedFactorGroup):
             outputs.append(enumerated_joint_scores(group, table, incoming))
             continue
+        if isinstance(group, EvenParityFactorGroup):
+            outputs.append(jnp.zeros((factor_count(group), 1), dtype=vtof.dtype))
+            continue
         arity = len(layout)
         joint = prepared.precision.accumulation(table)
         for position, values in enumerate(incoming):
@@ -1349,9 +1385,22 @@ def _factor_joint_scores(
 def _factor_probabilities(
     prepared: PreparedBeliefPropagation, state: BeliefPropagationState
 ) -> tuple[Array, ...]:
-    joints, _ = _factor_joint_scores(prepared, state)
+    joints, vtof = _factor_joint_scores(prepared, state)
     outputs: list[Array] = []
-    for joint in joints:
+    for group_index, (joint, layout) in enumerate(
+        zip(joints, prepared.message_layout, strict=True)
+    ):
+        group = prepared.graph.factor_groups[group_index]
+        if isinstance(group, EvenParityFactorGroup):
+            incoming = tuple(
+                vtof[start:stop].reshape((count, cardinality))
+                for start, stop, count, cardinality in layout
+            )
+            marginals, _entropy = even_parity_factor_marginals_and_entropy(
+                group, incoming
+            )
+            outputs.append(marginals)
+            continue
         axes = tuple(range(1, joint.ndim))
         normalizer = jsp.special.logsumexp(joint, axis=axes, keepdims=True)
         outputs.append(
@@ -1384,14 +1433,39 @@ def _bethe_log_normalizer(
     expected_evidence = jnp.sum(variable_probabilities * safe_evidence)
     factor_energy = jnp.asarray(0.0, dtype=variable_probabilities.dtype)
     factor_entropy = jnp.asarray(0.0, dtype=variable_probabilities.dtype)
-    for table, probabilities in zip(prepared.factor_tables, factor_probabilities):
+    has_parity = any(
+        isinstance(group, EvenParityFactorGroup) for group in graph.factor_groups
+    )
+    vtof = (
+        _variable_to_factor(prepared, state.messages, state.evidence.values)
+        if has_parity
+        else None
+    )
+    for group_index, (table, probabilities) in enumerate(
+        zip(prepared.factor_tables, factor_probabilities, strict=True)
+    ):
+        group = graph.factor_groups[group_index]
+        if isinstance(group, EvenParityFactorGroup) and vtof is not None:
+            layout = prepared.message_layout[group_index]
+            incoming = tuple(
+                vtof[start:stop].reshape((count, cardinality))
+                for start, stop, count, cardinality in layout
+            )
+            _marginals, parity_entropy = even_parity_factor_marginals_and_entropy(
+                group, incoming
+            )
+            factor_entropy = factor_entropy + jnp.sum(parity_entropy)
+            continue
         table = prepared.precision.accumulation(table)
         safe_table = jnp.where(jnp.isfinite(table), table, 0.0)
         factor_energy = factor_energy + jnp.sum(probabilities * safe_table)
         factor_entropy = factor_entropy - jnp.sum(
             probabilities * jnp.log(jnp.where(probabilities > 0, probabilities, 1.0))
         )
-    variable_correction = jnp.sum((1 - prepared.variable_degrees) * variable_entropies)
+    variable_correction = jnp.sum(
+        (1 - prepared.variable_degrees).astype(variable_entropies.dtype)
+        * variable_entropies
+    )
     return factor_energy + expected_evidence + factor_entropy + variable_correction
 
 
@@ -1412,7 +1486,7 @@ def _decode_forest_map(
 ) -> tuple[Array, Array]:
     graph = prepared.graph
     assignment = _local_modes(graph, max_marginals)
-    joints, _ = _factor_joint_scores(prepared, state)
+    joints, vtof = _factor_joint_scores(prepared, state)
     for (
         group_index,
         local_factor,
@@ -1427,6 +1501,17 @@ def _decode_forest_map(
             valid = group.configurations[:, parent_position] == parent_state
             config_index = jnp.argmax(jnp.where(valid, joint, -jnp.inf))
             configuration = group.configurations[config_index]
+        elif isinstance(group, EvenParityFactorGroup):
+            layout = prepared.message_layout[group_index]
+            single_incoming = [
+                vtof[start:stop].reshape((count, cardinality))[local_factor]
+                for start, stop, count, cardinality in layout
+            ]
+            configuration = even_parity_forest_decode(
+                single_incoming,
+                parent_position,
+                parent_state,
+            )
         else:
             signature = factor_group_cardinality_signature(graph, group_index)
             parent_axis = jnp.arange(signature[parent_position], dtype=jnp.int32)
