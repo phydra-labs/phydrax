@@ -22,10 +22,12 @@ from ._belief_propagation import _broadcast_message, PreparedBeliefPropagation
 from ._elimination import _eliminate, VariableEliminationPlan
 from ._model import (
     EnumeratedFactorGroup,
+    EvenParityFactorGroup,
     factor_graph_log_score,
     pack_evidence,
     VariableStateValues,
 )
+from ._structured_messages import even_parity_log_partition
 
 
 class SmoothDualLP(StrictModule):
@@ -127,6 +129,18 @@ def _dual_objective(
                 )
                 joint = joint - jnp.take_along_axis(values, indices, axis=-1)
             objective = objective + jnp.sum(_smooth_max(joint, temperature, axis=-1))
+            continue
+        if isinstance(group, EvenParityFactorGroup):
+            incoming = [
+                -messages[start:stop].reshape((count, cardinality))
+                for start, stop, count, cardinality in layout
+            ]
+            if temperature == 0.0:
+                parity_value = even_parity_log_partition(incoming, mode="max")
+            else:
+                scaled = [values / temperature for values in incoming]
+                parity_value = temperature * even_parity_log_partition(scaled, mode="sum")
+            objective = objective + jnp.sum(parity_value)
             continue
         arity = len(layout)
         joint = table

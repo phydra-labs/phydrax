@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from math import prod
-from typing import Any, Literal, TypeAlias
+from typing import Any, final, Literal, TypeAlias
 
 import equinox as eqx
 import jax
@@ -347,6 +347,19 @@ class LogicalFactorGroup(StrictModule, NonTrainableState):
         self.factor_id = _factor_id(f"logical-{kind}", scope, {})
 
 
+@final
+class EvenParityFactorGroup(StrictModule, NonTrainableState):
+    """Batch of exact binary GF(2) even-parity constraints (XOR == 0)."""
+
+    selections: tuple[VariableSelection, ...]
+    factor_id: str = eqx.field(static=True)
+
+    def __init__(self, selections: Sequence[VariableSelection], /) -> None:
+        scope = _selection_tuple(selections)
+        self.selections = scope
+        self.factor_id = _factor_id("even-parity", scope, {})
+
+
 class BinaryCardinalityFactorGroup(StrictModule, ParameterOwner):
     """Batch of binary factors whose log potential depends only on active count."""
 
@@ -422,6 +435,7 @@ FactorGroup: TypeAlias = (
     | IsingFactorGroup
     | PottsFactorGroup
     | LogicalFactorGroup
+    | EvenParityFactorGroup
     | BinaryCardinalityFactorGroup
     | KernelFactorGroup
 )
@@ -436,6 +450,7 @@ def factor_selections(group: FactorGroup, /) -> tuple[VariableSelection, ...]:
             IsingFactorGroup,
             PottsFactorGroup,
             LogicalFactorGroup,
+            EvenParityFactorGroup,
             BinaryCardinalityFactorGroup,
             KernelFactorGroup,
         ),
@@ -459,6 +474,8 @@ def factor_kernel_id(group: FactorGroup, /) -> str:
         return "potts"
     if isinstance(group, LogicalFactorGroup):
         return f"logical-{group.kind}"
+    if isinstance(group, EvenParityFactorGroup):
+        return "even-parity"
     if isinstance(group, BinaryCardinalityFactorGroup):
         return "binary-cardinality"
     if isinstance(group, KernelFactorGroup):
@@ -478,6 +495,7 @@ def factor_group_capabilities(group: FactorGroup, /) -> FactorKernelCapabilities
             IsingFactorGroup,
             PottsFactorGroup,
             LogicalFactorGroup,
+            EvenParityFactorGroup,
             BinaryCardinalityFactorGroup,
         ),
     ):
@@ -489,6 +507,7 @@ def factor_group_capabilities(group: FactorGroup, /) -> FactorKernelCapabilities
             EnumeratedFactorGroup,
             PottsFactorGroup,
             LogicalFactorGroup,
+            EvenParityFactorGroup,
             BinaryCardinalityFactorGroup,
         ),
     )
@@ -500,7 +519,9 @@ def factor_group_capabilities(group: FactorGroup, /) -> FactorKernelCapabilities
         joint_conditional=True,
         sparse_support=isinstance(group, EnumeratedFactorGroup),
         hard_constraints=hard_constraints,
-        smooth_parameters=not isinstance(group, LogicalFactorGroup),
+        smooth_parameters=not isinstance(
+            group, (LogicalFactorGroup, EvenParityFactorGroup)
+        ),
         prepared_refresh=True,
         batched=True,
         shardable=True,
@@ -516,7 +537,7 @@ def _factor_parameter_signature(group: FactorGroup, /) -> tuple[tuple[int, ...],
         value = group.weights
     elif isinstance(group, BinaryCardinalityFactorGroup):
         value = group.log_count_potentials
-    elif isinstance(group, LogicalFactorGroup):
+    elif isinstance(group, (LogicalFactorGroup, EvenParityFactorGroup)):
         return (), "none"
     elif isinstance(group, KernelFactorGroup):
         leaves = tuple(
@@ -672,6 +693,7 @@ class DiscreteFactorGraph(StrictModule):
                     IsingFactorGroup,
                     PottsFactorGroup,
                     LogicalFactorGroup,
+                    EvenParityFactorGroup,
                     BinaryCardinalityFactorGroup,
                     KernelFactorGroup,
                 ),
@@ -841,7 +863,13 @@ def _empty_scope_cardinality(group: FactorGroup, position: int, /) -> int:
         configs = np.asarray(group.configurations)
         return int(configs[:, position].max()) + 1 if configs.shape[0] else 1
     if isinstance(
-        group, (IsingFactorGroup, LogicalFactorGroup, BinaryCardinalityFactorGroup)
+        group,
+        (
+            IsingFactorGroup,
+            LogicalFactorGroup,
+            EvenParityFactorGroup,
+            BinaryCardinalityFactorGroup,
+        ),
     ):
         return 2
     if isinstance(group, KernelFactorGroup):
@@ -865,7 +893,13 @@ def _validate_factor_signature(group: FactorGroup, signature: tuple[int, ...], /
             ):
                 raise ValueError("Enumerated configuration is outside variable support.")
     elif isinstance(
-        group, (IsingFactorGroup, LogicalFactorGroup, BinaryCardinalityFactorGroup)
+        group,
+        (
+            IsingFactorGroup,
+            LogicalFactorGroup,
+            EvenParityFactorGroup,
+            BinaryCardinalityFactorGroup,
+        ),
     ):
         if any(cardinality != 2 for cardinality in signature):
             raise ValueError(
@@ -927,6 +961,10 @@ def factor_group_dense_tables(
             jnp.any(parents, axis=-1) if group.kind == "or" else jnp.all(parents, axis=-1)
         )
         values = jnp.where(expected == child, 0.0, -jnp.inf)
+        values = jnp.broadcast_to(values[None, :], (count, values.shape[0]))
+    elif isinstance(group, EvenParityFactorGroup):
+        parity = jnp.sum(configurations, axis=-1) % 2
+        values = jnp.where(parity == 0, 0.0, -jnp.inf)
         values = jnp.broadcast_to(values[None, :], (count, values.shape[0]))
     elif isinstance(group, BinaryCardinalityFactorGroup):
         counts = jnp.sum(configurations, axis=-1).astype(jnp.int32)
@@ -999,6 +1037,9 @@ def factor_group_scores(
             jnp.any(parents, axis=-1) if group.kind == "or" else jnp.all(parents, axis=-1)
         )
         return jnp.where(expected == child, 0.0, -jnp.inf)
+    if isinstance(group, EvenParityFactorGroup):
+        parity = jnp.sum(scope_states, axis=-1) % 2
+        return jnp.where(parity == 0, 0.0, -jnp.inf)
     if isinstance(group, BinaryCardinalityFactorGroup):
         counts = jnp.sum(scope_states, axis=-1).astype(jnp.int32)
         factor_count_ = counts.shape[-1]
@@ -1031,7 +1072,8 @@ def factor_graph_contains(
         )
     if not jnp.issubdtype(states.dtype, jnp.integer):
         return jnp.zeros(states.shape[:-1], dtype=jnp.bool_)
-    return jnp.all((states >= 0) & (states < graph.cardinalities), axis=-1)
+    cards = graph.cardinalities.reshape((1,) * (states.ndim - 1) + (graph.num_variables,))
+    return jnp.all((states >= 0) & (states < cards), axis=-1)
 
 
 def factor_graph_log_score(
@@ -1186,6 +1228,7 @@ __all__ = [
     "DiscreteFactorGraph",
     "DiscreteVariableGroup",
     "EnumeratedFactorGroup",
+    "EvenParityFactorGroup",
     "FactorGroup",
     "KernelFactorGroup",
     "IsingFactorGroup",
