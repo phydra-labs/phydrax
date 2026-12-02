@@ -285,6 +285,11 @@ privacy-jax = [
 sklearn-interop = [
   "scikit-learn>=1.9.1,<1.11",
 ]
+tensorrt = [
+  # MLIR-TensorRT compiler/runtime wheels are installed from NVIDIA's release
+  # channel alongside TensorRT on Linux/Windows CUDA hosts.
+  "tensorrt>=10.0.0,<11; sys_platform == 'linux' or sys_platform == 'win32'",
+]
 wandb = [
   "wandb>=0.30.0,<0.31",
 ]
@@ -493,6 +498,7 @@ replace-imports-with-any = [
   # Imported only by the marimo examples (notebooks extra).
   "matplotlib.**",
   "mini_studies.**",
+  "mlir_tensorrt.**",
   # tools/generate_cubature_data.py imports ModePy from an explicit --modepy-root.
   "modepy.**",
   "mpi4jax.**",
@@ -521,6 +527,7 @@ replace-imports-with-any = [
   "sklearn.**",
   "sksparse.**",
   "sparseqr.**",
+  "tensorrt.**",
   # TetGen runs only in the benchmark reference environment
   # (benchmarks/native_meshing_mmg3d.py prepare), never in the package.
   "tetgen.**",

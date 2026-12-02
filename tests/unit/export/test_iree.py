@@ -77,8 +77,8 @@ def test_iree_export_rejects_dynamic_key_empty_inputs_and_invalid_policy(
         )
     with pytest.raises(ValueError, match="at least one"):
         phx.export.save_iree(model, tmp_path / "empty", inputs=())
-    with pytest.raises(ValueError, match="non-empty"):
-        phx.export.IREEExportPolicy(target_backend="")
+    with pytest.raises(ValueError, match="expected one of"):
+        phx.export.IREEExportPolicy(target_backend="")  # ty: ignore[invalid-argument-type]
 
     def multi_output_model(x: Any, *, key: Any = None) -> Any:
         del key
@@ -421,3 +421,137 @@ def test_iree_exports_differentiated_one_step_checkpointed_scans(
         np.testing.assert_allclose(
             deployed_value, np.asarray(native_value), rtol=1.0e-6, atol=1.0e-6
         )
+
+
+@pytest.mark.parametrize(
+    ("target_backend", "runtime_driver", "expected_host_only"),
+    (
+        ("llvm-cpu", "local-task", True),
+        ("llvm-cpu", "local-sync", True),
+        ("vmvx", "local-task", True),
+        ("vmvx", "local-sync", True),
+        ("cuda", "cuda", False),
+        ("rocm", "hip", False),
+        ("metal-spirv", "metal", False),
+        ("vulkan-spirv", "vulkan", False),
+    ),
+)
+def test_iree_policy_valid_targets_and_host_only_capabilities(
+    target_backend: phx.export.IREETargetBackend,
+    runtime_driver: phx.export.IREERuntimeDriver,
+    expected_host_only: bool,
+) -> None:
+    policy = phx.export.IREEExportPolicy(
+        target_backend=target_backend,
+        runtime_driver=runtime_driver,
+    )
+    caps = policy.execution_capabilities
+    assert caps.tier == "compiled-inference"
+    assert caps.host_only is expected_host_only
+    assert caps.jit is False
+    assert caps.vmap is False
+    if target_backend != "llvm-cpu":
+        with pytest.raises(ValueError, match="llvm-cpu target backend"):
+            phx.export.IREEExportPolicy(
+                target_backend=target_backend,
+                runtime_driver=runtime_driver,
+                executable_format="system-library",
+            )
+
+
+@pytest.mark.parametrize(
+    ("target_backend", "runtime_driver"),
+    (
+        ("cuda", "local-task"),
+        ("rocm", "cuda"),
+        ("metal-spirv", "vulkan"),
+        ("vulkan-spirv", "metal"),
+        ("llvm-cpu", "cuda"),
+        ("vmvx", "hip"),
+    ),
+)
+def test_iree_policy_refuses_incompatible_backend_driver_pairs(
+    target_backend: phx.export.IREETargetBackend,
+    runtime_driver: phx.export.IREERuntimeDriver,
+) -> None:
+    with pytest.raises(ValueError, match="incompatible"):
+        phx.export.IREEExportPolicy(
+            target_backend=target_backend,
+            runtime_driver=runtime_driver,
+        )
+
+
+def test_iree_policy_refuses_unknown_target_backend_and_runtime_driver() -> None:
+    with pytest.raises(ValueError, match="expected one of"):
+        phx.export.IREEExportPolicy(
+            target_backend="tpu",  # ty: ignore[invalid-argument-type]
+        )
+    with pytest.raises(ValueError, match="expected one of"):
+        phx.export.IREEExportPolicy(
+            runtime_driver="opencl",  # ty: ignore[invalid-argument-type]
+        )
+
+
+def test_iree_executable_sets_truthful_host_only_capabilities_per_driver(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import phydrax.export._iree as iree_mod
+
+    class _FakeFunction:
+        reflection = {
+            "iree.abi.declaration": (
+                "sync func @main(%input0: tensor<2xf32>) -> (%output0: tensor<2xf32>)"
+            )
+        }
+
+    class _FakeVmModule:
+        @staticmethod
+        def copy_buffer(_instance: Any, _data: bytes) -> _FakeVmModule:
+            return _FakeVmModule()
+
+        def lookup_function(self, _name: str) -> _FakeFunction:
+            return _FakeFunction()
+
+    class _FakeConfig:
+        def __init__(self, driver: str) -> None:
+            self.driver = driver
+            self.device = object()
+
+    class _FakeSystemContext:
+        def __init__(self, *, config: _FakeConfig) -> None:
+            self.config = config
+            self.instance = object()
+
+        def add_vm_module(self, _module: Any) -> None:
+            return None
+
+    class _FakeHalElementType:
+        FLOAT_32 = 1
+
+    class _FakeRuntime:
+        Config = _FakeConfig
+        SystemContext = _FakeSystemContext
+        VmModule = _FakeVmModule
+        HalElementType = _FakeHalElementType
+
+    monkeypatch.setattr(iree_mod, "import_iree", lambda: (object(), _FakeRuntime()))
+
+    cpu_manifest = _manifest()
+    cpu_exec = phx.export.IREEExecutable(cpu_manifest, b"vmfb")
+    assert cpu_exec.capabilities.tier == "compiled-inference"
+    assert cpu_exec.capabilities.host_only is True
+
+    gpu_manifest = replace(
+        cpu_manifest,
+        target_backend="cuda",
+        runtime_driver="cuda",
+        executable_platform="cuda-linux-x86_64",
+    )
+    gpu_exec = phx.export.IREEExecutable(gpu_manifest, b"vmfb")
+    assert gpu_exec.capabilities.tier == "compiled-inference"
+    assert gpu_exec.capabilities.host_only is False
+    assert gpu_exec.capabilities.jit is False
+    assert gpu_exec.capabilities.vmap is False
+    # Calling inside jax.jit still fails closed even when host_only=False.
+    with pytest.raises(TypeError, match="JAX transformations"):
+        jax.jit(lambda x: gpu_exec(x))(jnp.ones((2,), dtype=jnp.float32))

@@ -120,7 +120,10 @@ from ..typing import parse
 from ._iree import (
     IREEArtifactManifest,
     IREEExecutable,
+    IREEExecutableFormat,
     IREEExportPolicy,
+    IREERuntimeDriver,
+    IREETargetBackend,
     load_iree,
 )
 
@@ -1155,9 +1158,9 @@ def _read_export_request(path: Path, /) -> _ExportRequest:
         units,
         AtomisticIREEContract.from_dict(manifest["contract"]),
         IREEExportPolicy(
-            str(policy["target_backend"]),
-            str(policy["runtime_driver"]),
-            policy["executable_format"],
+            parse(policy["target_backend"], IREETargetBackend, "target_backend"),
+            parse(policy["runtime_driver"], IREERuntimeDriver, "runtime_driver"),
+            parse(policy["executable_format"], IREEExecutableFormat, "executable_format"),
             policy["system_linker"],
         ),
         dict(manifest["runtime"]),
